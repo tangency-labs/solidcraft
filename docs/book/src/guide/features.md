@@ -45,8 +45,10 @@ dialog opens. Type 20 and press Enter. Everything after it (shell, fillet, hole 
 rebuilds on the taller block. The Extrude window's **Name** row (the first one) shows what the
 feature is called, the name it will get while you make it: type another to name it yourself, or
 change it when editing (the rename is a step of its own to undo; a name another feature has is
-refused). Left blank it keeps the default name. Right-click › Rename (F2) on the timeline does
-the same for any feature.
+refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face and
+Mirror windows have a **Name** row while you make the feature too: leave it empty for the
+default. Editing, every feature window has one, and Right-click › Rename (F2) on the timeline
+does the same.
 
 <video src="../media/features/edit.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Double-clicking Extrude1 on the timeline, changing its distance to 20: the shell, fillet, hole and pattern rebuild"></video>
 
@@ -68,6 +70,13 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
+turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
+shows their count and combined length, including arc lengths, and updates as the selection changes.
+The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
+For one or two items, use the readout or the Measure tool (I); two items show their distance and
+angle rather than a cumulative path length.
+
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
 number (1, 2 or 5 times a power of ten) in the design's units, and it changes as you zoom. In an
@@ -82,16 +91,29 @@ face), **New Body** when it would be a separate piece, and **Cut** when it goes 
 (Extrude) or lies inside one (Revolve and the Box, Cylinder, Sphere and Torus). The window finds
 out by running the Join on a copy of the design in the background, so its choice is what OK
 makes; it changes only when that check is in, and OK waits for it. An operation you pick stays,
-and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body. Only
-shown bodies take part: with some bodies hidden, the feature names the shown ones as its targets,
-so a hidden body is never joined or cut, and showing it again later changes nothing.
+and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body.
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
+**Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
+Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
+those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
+whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+the other features, leave it empty. Until you pick or remove a body there, the box follows your
+other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
+body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
+intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
+bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
+or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
+shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
+nothing.
+
 A Join you pick whose material touches none of its target bodies still joins it, to the first
 one as a separate piece, and the feature's warning says so: "`Body1` is now in 2 separate
-pieces". Combine joins the bodies it is given without that warning. Changing the default does not
-alter operations already saved in a design.
+pieces". Combine Join also reports when disconnected pieces remain in one body. It keeps their
+shared body name and does not split the pieces into separate Browser entries. Undo the Combine to
+keep the original bodies separate. Changing the default does not alter operations already saved
+in a design.
 
 **A clearance round a Combine cut.** Parts that fit into each other, such as a pin in a hole
 or a slider in a slot, need a small gap. With the operation Cut, Combine's **Offset** grows each
@@ -128,6 +150,16 @@ existing picks. With the setting off, picks only add profiles.
 **To Object** and **From Object** also take a point that isn't on the model: hover a sketch line
 or an edge and click one of the points that light up, its ends or its middle (a hole's centre
 too), the way Move's points are picked. So an extrude can end where two sketch lines meet.
+
+A Join **To Object** joins the body it runs to only when that body is one of its **Target
+Bodies**. Picking the To Object puts that body in the box, so you can see it. Take it out of the
+box and it stays a separate body that only sets where the extrusion ends, as long as another body
+is still in the box: an empty box is All, which joins every body the extrusion touches, the To
+body too. A hidden body is not put
+in. With **Two Sides**, each side whose extent is To Object puts its own body in the box, and
+each can be taken out on its own. A Join To Object saved by an earlier release joins the bodies it
+runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
+which shows those bodies in **Target Bodies** too.
 
 Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
 `to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the
@@ -262,7 +294,8 @@ start **Cylinder**: it stands where you clicked, and the window has **Reference 
 **Reference 2**. Pick one or two straight edges of that face; each gets a **Distance**, measured
 from where you clicked, which you can also type in the window or in its box on the canvas. The
 cylinder's base centre then follows the edges when the part changes, and the distances are
-parameters like its radius. Edit Feature picks the edges again.
+parameters like its radius. Edit Feature picks the edges again. A **Cone** takes its face and
+reference edges in the same way, and so does its base centre.
 
 A **Hole** with **Single** placement drills where you pick a planar face. A pick on or near a
 point of a shown sketch that lies on that face, such as a circle's centre, places the hole
@@ -308,9 +341,20 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
+A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
+face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
+section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
+**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+back into the part from the face where the hole comes out of the bodies it cuts for the last time:
+through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
+has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use
+`far: {type: "countersink", cs_diameter, cs_angle}`, `far: {type: "counterbore", cb_diameter, cb_depth}`
+or `far: "same"` (the hole's own counterbore or countersink) on `solid.hole`.
+
 The **Thread** feature's **Hand** is **Right** (the default), **Left**, or **Both** (a right- and
 a left-handed groove crossing, as on a reversing screw). Scripts use `hand: "left"` (or `"right"`,
-`"both"`) on `solid.thread`; omitted, a thread is right-handed. Tapped holes are right-handed.
+`"both"`) on `solid.thread`; omitted, a thread is right-handed, unless its designation ends in LH
+(`M8x1-LH`). A tapped hole's **Hand** is Right or Left.
 
 **Shaft Spline** (MODEL › CREATE, in the Create menu) is one History feature that cuts a spline into a
 picked round shaft or bore, or, with nothing picked, makes a new splined shaft, a hub or both. Pick
@@ -350,6 +394,11 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "type": "curvature"}}
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
+
+**Two distances** gives each adjacent face its own setback on straight edges between
+planes and circular rims between a cylinder and its cap. The conic is tangent to both
+faces and becomes circular when the distances are equal. Distance 1 starts on the
+more upward-facing face. **Flip sides** exchanges the two setbacks.
 
 To round several edges at different radii in one fillet (where rounding them one after another
 cannot meet at their shared corners), scripts give `edge_radii`: one radius per picked edge, in
@@ -571,7 +620,7 @@ still be added through `set`. The fields of the common features:
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body` |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
-| Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each) |
+| Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
 | Offset face | `distance`, `faces`, `body` |

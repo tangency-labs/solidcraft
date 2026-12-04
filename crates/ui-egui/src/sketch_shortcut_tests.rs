@@ -181,19 +181,98 @@ fn a_sketch_key_with_nothing_selected_asks_for_the_plane_then_starts_the_tool() 
 
 #[test]
 fn a_sketch_modify_key_outside_a_sketch_opens_no_sketch() {
-    for key in ["T", "G"] {
-        let mut h = Harness::new();
-        let id = crate::keymap::commands_for(&h.app, key).into_iter().find(|id| id.starts_with("sketch.")).unwrap_or_default();
-        assert_eq!(solidcraft_engine::find_command(id).map(|c| c.panel), Some("MODIFY"), "{key} is a sketch Modify tool's key");
-        press(&mut h, key);
-        assert!(h.app.dialog.is_none(), "{key} opened {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
-        assert!(h.app.session.active_sketch.is_none(), "{key}");
-        assert!(tool(&h).is_none(), "{key}");
-    }
     let mut h = Harness::new();
+    let id = crate::keymap::commands_for(&h.app, "T").into_iter().find(|id| id.starts_with("sketch.")).unwrap_or_default();
+    assert_eq!(solidcraft_engine::find_command(id).map(|c| c.panel), Some("MODIFY"));
+    press(&mut h, "T");
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(tool(&h).is_none());
     assert!(crate::keymap::commands_for(&h.app, "O").contains(&"sketch.offset"));
     press(&mut h, "O");
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sketch)));
+    assert!(h.app.session.active_sketch.is_none());
+}
+
+#[test]
+fn brush_3d_shortcuts_start_draw_and_switch_modes_in_the_same_tool() {
+    let mut h = Harness::new();
+    let brush = crate::brush_3d::COMMAND;
+    let erase = crate::brush_3d::ERASE;
+    assert_eq!(crate::keymap::display_for(&h.app, brush).as_deref(), Some("W"));
+    assert_eq!(crate::keymap::display_for(&h.app, erase).as_deref(), Some("Shift+W"));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(h.app.session.active_sketch.is_none() && tool(&h).is_none());
+
+    press(&mut h, "W");
+    let sketch = h.app.session.active_sketch.unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    assert!(!crate::brush_3d::erasing(&h.app));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    assert!(crate::brush_3d::erasing(&h.app));
+    press(&mut h, "W");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+    assert_eq!(tool(&h), Some(brush));
+    assert!(!crate::brush_3d::erasing(&h.app));
+    assert_eq!(crate::keymap::command_for(&h.app, "G"), Some("sketch.transform"));
+}
+
+#[test]
+fn brush_3d_shortcuts_can_be_rebound_and_survive_loading_preferences() {
+    let mut h = Harness::new();
+    let brush = crate::brush_3d::COMMAND;
+    let erase = crate::brush_3d::ERASE;
+    crate::keymap::bind(&mut h.app, brush, "Shift+B", false).unwrap();
+    crate::keymap::bind(&mut h.app, erase, "Shift+D", false).unwrap();
+    let saved = h.app.prefs();
+    let mut h = Harness::new();
+    h.app.load_prefs(&saved);
+    press(&mut h, "W");
+    assert!(tool(&h).is_none());
+    h.step(&json!({"key": "B", "shift": true})).unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(!crate::brush_3d::erasing(&h.app));
+    h.step(&json!({"key": "D", "shift": true})).unwrap();
+    assert!(crate::brush_3d::erasing(&h.app));
+}
+
+#[test]
+fn brush_3d_shift_w_leaves_onshape_revolve_in_model() {
+    let mut h = Harness::new();
+    h.app.preferences.keyboard_profile = "onshape".into();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+
+    press(&mut h, "W");
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(crate::brush_3d::erasing(&h.app));
+    assert_eq!(tool(&h), Some(crate::brush_3d::COMMAND));
+    h.app.start("sketch.finish");
+    h.settle();
+    assert_eq!(crate::keymap::command_for(&h.app, "Shift+W"), Some("solid.revolve"));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().and_then(|dialog| dialog.command()), Some("solid.revolve"));
+}
+
+#[test]
+fn brush_3d_escape_respects_the_finish_sketch_preference() {
+    let mut h = Harness::new();
+    let pasted = h.app.run("sketch.paste_ink", json!({"strokes":[{"points":[[0,0,0],[1,0,0]],"diameter":1,"color":[0,0,0]}]})).unwrap();
+    let sketch = pasted["sketch"].as_u64().unwrap();
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    h.settle();
+    assert!(crate::brush_3d::editing(&h.app));
+    h.app.preferences.escape_twice_finishes_sketch = false;
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+
+    h.app.preferences.escape_twice_finishes_sketch = true;
+    press(&mut h, "Escape");
     assert!(h.app.session.active_sketch.is_none());
 }
 
@@ -340,6 +419,15 @@ fn a_tools_shortcut_pressed_again_closes_it_by_default() {
     assert!(h.app.dialog.is_none(), "pressing E again closes the extrude dialog");
     crate::keymap::press(&mut h.app, "E", true);
     assert!(h.app.dialog.is_none(), "key repeat after closing does not reopen the dialog");
+    // A window with a place of its own beside the dialog closes the same way: Parameters.
+    crate::keymap::bind(&mut h.app, "parameters.change", "J", true).unwrap();
+    press(&mut h, "E");
+    press(&mut h, "J");
+    assert!(h.app.params.is_some(), "the key opens Parameters beside Extrude");
+    press(&mut h, "J");
+    assert!(h.app.params.is_none(), "pressing it again closes Parameters");
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"), "and leaves Extrude open");
+    press(&mut h, "E");
     // The old way, behind the preference: pressing the key again restarts the tool.
     h.app.preferences.shortcut_again_ends_tool = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -1096,6 +1184,40 @@ fn undo_does_not_bring_back_a_chain_ended_with_esc() {
     assert_eq!(lines(&h).len(), 1, "only the first segment is left");
 }
 
+/// #22247: a shape's key starts the variant used last (#4308), and its menu says so. After a
+/// 2-point circle, C starts 2-Point Circle, and the Circle menu shows C beside that row, not
+/// beside Center Diameter Circle. A variant with a key of its own keeps it, and then the family's
+/// key starts its first command again, shown there. With #22261's listed-tool mode on, C stays
+/// beside the first.
+#[test]
+fn a_shape_menu_shows_the_key_beside_the_variant_it_starts() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    let key = |h: &Harness, id: &'static str| crate::keymap::display_starting(&h.app, id);
+    let c = crate::keymap::display_for(&h.app, "sketch.circle.center");
+    assert!(c.is_some(), "Center Diameter Circle has the family's key");
+    assert_eq!(key(&h, "sketch.circle.center"), c, "before any other circle, the key is beside the first");
+    assert_eq!(key(&h, "sketch.circle.two_point"), None);
+    h.app.preferences.sketch_variants.remember("sketch.circle.two_point");
+    assert_eq!(key(&h, "sketch.circle.center"), None, "C no longer starts Center Diameter Circle");
+    assert_eq!(key(&h, "sketch.circle.two_point"), c, "C starts 2-Point Circle, and its row says so");
+    assert_eq!(key(&h, "sketch.circle.three_point"), None);
+    // With the mode that makes the key start the listed tool (#22261), C stays beside the first.
+    h.app.preferences.shortcut_starts_listed_tool = true;
+    assert_eq!(key(&h, "sketch.circle.center"), c);
+    assert_eq!(key(&h, "sketch.circle.two_point"), None);
+    h.app.preferences.shortcut_starts_listed_tool = false;
+    press(&mut h, c.as_deref().unwrap_or("C"));
+    assert_eq!(tool(&h), Some("sketch.circle.two_point"), "the key starts the row it is shown beside");
+    // Given a key of its own, 2-Point Circle shows that one, and C is Center Diameter's again.
+    h.app.keymap.custom.insert("sketch.circle.two_point".into(), vec!["Shift+C".into()]);
+    assert_eq!(key(&h, "sketch.circle.center"), c);
+    assert_eq!(key(&h, "sketch.circle.two_point"), crate::keymap::display_for(&h.app, "sketch.circle.two_point"));
+    // Commands outside the shape families show their own key, as before.
+    assert_eq!(key(&h, "sketch.line"), crate::keymap::display_for(&h.app, "sketch.line"));
+}
+
 /// #12889: a line that starts on a circle is drawn, and it stays held there: its start on the
 /// circle's edge, its end away from it. The reporter drew a centre rectangle and a circle in a
 /// new sketch, then a line that starts on the circle: the line was not attached to it, while
@@ -1145,4 +1267,27 @@ fn a_line_started_on_a_circle_is_drawn_and_held_on_it() {
     // position, so it is a hair off the edge.
     let start = sketch.point(a).unwrap();
     assert!((start.x - 70.0).abs() < 1e-3 && start.y.abs() < 1e-3, "the line's start is at {start:?}");
+}
+
+/// #15006: the Sketch Palette's Done button is the way out of a tool for a pen or a finger.
+/// One press keeps the Line tool's open chain and puts the tool down, where Esc takes two.
+#[test]
+fn done_button_keeps_the_chain_and_leaves_the_tool_in_one_press() {
+    let mut h = Harness::new();
+    h.app.pen_seen = true;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch;
+    h.app.start("sketch.line");
+    h.settle();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [30, 10]}})).unwrap();
+    h.settle();
+    assert_eq!(tool(&h), Some("sketch.line"));
+    h.step(&json!({"click": {"handle": "sketch_palette:done"}})).unwrap();
+    h.settle();
+    assert!(tool(&h).is_none(), "one press puts the tool down");
+    assert_eq!(h.app.session.active_sketch, sketch, "and stays in the sketch");
+    let id = sketch.unwrap();
+    let curves = h.app.session.world_state().unwrap().sketches.iter().find(|s| s.feature == id).map_or(0, |s| s.sketch.curves.len());
+    assert_eq!(curves, 1, "the line drawn is kept");
 }

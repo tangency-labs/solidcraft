@@ -19,7 +19,7 @@
 //! a `MoveSeam` with split recomputes after the move (`HasSeamProblem` over the face's own
 //! objects) runs as upstream's does. The split that follows defers: the caller's
 //! classification geometry here cannot borrow the B-rep the call mutates, so its merges
-//! resolve no topology (`plan/findings.md`).
+//! resolve no topology.
 //!
 //! After a seam op the runner also counts the B-rep's geometry owners (`owners`): how many
 //! faces' surfaces, edges' curves and edge uses' UV trim curves are owned by their own
@@ -1574,7 +1574,11 @@ mod tests {
             let out = run_rust(&inputs).expect("row runs");
             // the checks before the op take the B-rep `&mut`; the row must still be the
             // committed golden one, so they changed nothing the row records
-            if golden.get(&case.name) != Some(&crate::golden::encode(&case.name, &out)) {
+            let now = crate::golden::encode(&case.name, &out);
+            if golden
+                .get(&case.name)
+                .is_none_or(|line| crate::golden::diff(line, &now, &[]).is_some())
+            {
                 problems.push(format!("{}: the replay is not the committed golden row", case.name));
             }
             match AFTER_MOVE_SEAM.with(|c| c.borrow_mut().take()) {
@@ -1696,7 +1700,11 @@ mod tests {
             let out = run_rust(&inputs).expect("row runs");
             // the checks before the op take the B-rep `&mut`; the row must still be the
             // committed golden one, so they changed nothing the row records
-            if golden.get(&case.name) != Some(&crate::golden::encode(&case.name, &out)) {
+            let now = crate::golden::encode(&case.name, &out);
+            if golden
+                .get(&case.name)
+                .is_none_or(|line| crate::golden::diff(line, &now, &[]).is_some())
+            {
                 problems.push(format!("{}: the replay is not the committed golden row", case.name));
             }
             match AFTER_MOVE_SEAM.with(|c| c.borrow_mut().take()) {

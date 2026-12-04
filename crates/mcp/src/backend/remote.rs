@@ -23,6 +23,14 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the app may take to answer `document.revision` when observing design changes.
 const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default `assistant.wait` duration when `timeout_ms` is omitted.
+const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
+/// Maximum `assistant.wait` duration accepted by the app.
+const MAX_ASSISTANT_WAIT_MS: u64 = 120_000;
+/// Extra socket read margin above `assistant.wait`'s `timeout_ms` so the app's timeout reply
+/// arrives before the TCP client gives up.
+const ASSISTANT_WAIT_MARGIN_MS: u64 = 5_000;
+
 /// How long to wait for a request still running (tests shorten them).
 #[cfg(test)]
 pub(crate) use solidcraft_control::client::Waits;
@@ -37,6 +45,9 @@ fn echoed(v: &Value) -> Option<ParamCheck> {
 /// folders on every request and the calls checked against their commands' contracts.
 pub struct Remote {
     conn: Connection,
+    /// When created as a side-channel for an active [`Remote`], carries the primary connection's
+    /// owner token so `control.cancel` can cancel that connection's active request.
+    cancel_target_owner: Option<String>,
     /// How calls are checked (`--param-check`): by the app, when it checks a request's own
     /// level, else here before they are sent.
     param_check: ParamCheck,
@@ -47,6 +58,21 @@ pub struct Remote {
     plugin_tools: Option<(u64, bool)>,
     /// The level the app said it checked the last reply at (`param_check` beside `ok`).
     echoed: Option<ParamCheck>,
+}
+
+/// Whether `method` with `params` is a pure read-only inspection query that should never wait
+/// behind an earlier pending/wedged request on the connection.
+fn is_read_only_query(method: &str, params: &Value) -> bool {
+    match method {
+        "document.revision" | "document.selection" | "mcp.options" => true,
+        "engine.execute" | "command" => params
+            .get("command")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")),
+        "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        _ => false,
+    }
 }
 
 /// A long wait for a request still running, on stderr.
@@ -68,11 +94,17 @@ impl Remote {
         Ok(r)
     }
 
+    /// The port this bridge calls.
+    pub(crate) fn port(&self) -> u16 {
+        self.conn.port()
+    }
+
     /// A bridge to the app at `addr` that connects when a call needs it: an MCP server started
     /// before the app keeps its tools, and they reach the app once it runs.
     pub fn new(addr: &str, token: Option<&str>) -> Self {
         Self {
             conn: Connection::new(solidcraft_engine::control_auth::APP, addr, token).with_progress(note),
+            cancel_target_owner: None,
             param_check: ParamCheck::Off,
             app_checks: None,
             plugin_tools: None,
@@ -103,7 +135,11 @@ impl Remote {
     /// `notifications/cancelled`). Unlike [`Backend::call`] for `control.cancel`, this connects
     /// first because a side channel starts unconnected.
     pub(crate) fn cancel_side_channel(&mut self) -> Result<Value, String> {
-        self.conn.quick("control.cancel", Self::scoped(json!({})), OPTIONS_TIMEOUT).map_err(Into::into)
+        let mut params = json!({});
+        if let Some(owner) = &self.cancel_target_owner {
+            params["owner"] = json!(owner);
+        }
+        self.conn.quick("control.cancel", Self::scoped(params), OPTIONS_TIMEOUT).map_err(Into::into)
     }
 
     /// See whether the app is there now (`new` does not); the error says why not. The connection
@@ -123,6 +159,9 @@ impl Remote {
             if !scope.design_roots().is_empty() {
                 o.insert("design_folders".into(), json!(scope.design_roots().iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>()));
             }
+            if scope.follows_open_design() {
+                o.insert("allow_open_design".into(), json!(true));
+            }
         }
         params
     }
@@ -132,17 +171,29 @@ impl Remote {
     /// reply at kept.
     fn call_once(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, String> {
         self.echoed = None;
+        let read_timeout = (method == "assistant.wait").then(|| {
+            let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
+            Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
+        });
+        let read_only = is_read_only_query(method, &params);
         let request = Request {
             method: method.to_string(),
             what: control_pending::describe(method, &params),
             effect: control_pending::effect(method, &params),
-            // A lost close/new reply must not close another tab or open a second one.
+            // A lost close/new reply must not close another tab or open a second one; a lost
+            // `assistant.send` reply must not send the same prompt to the Assistant twice, a lost
+            // `assistant.stop` reply must not cancel a later turn, and a lost `assistant.reset`
+            // reply must not wipe a later conversation.
             once: method == "engine.batch"
                 || method == "app.quit"
+                || method == "assistant.send"
+                || method == "assistant.stop"
+                || method == "assistant.reset"
                 || (method == "ui.documents" && params.get("action").and_then(Value::as_str).is_some()),
+            read_only,
             params: Self::scoped(params),
         };
-        let reply = self.conn.exchange(request, retry_busy)?;
+        let reply = self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?;
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
@@ -321,7 +372,9 @@ impl Backend for Remote {
     }
     /// The same app with this bridge's token, not yet connected: it connects when asked.
     fn side_channel(&self) -> Option<Remote> {
-        Some(Remote::new(self.conn.addr(), self.conn.explicit_token()).with_param_check(self.param_check))
+        let mut r = Remote::new(self.conn.addr(), self.conn.explicit_token()).with_param_check(self.param_check);
+        r.cancel_target_owner = Some(self.conn.owner().to_string());
+        Some(r)
     }
     fn set_progress(&mut self, progress: Option<ProgressReporter>) {
         let sink = progress.map(|reporter| {
@@ -427,12 +480,31 @@ impl Auto {
             if self.render_gpu {
                 solidcraft_engine::note!("solidcraft mcp: --render-gpu is ignored while bridged to the running app");
             }
-            let level = self.param_check();
-            let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
-            remote.set_progress(self.progress.clone());
-            remote.set_cancel_flag(self.cancel_flag.clone());
-            self.remote = Some(remote);
+            self.bridge(port);
             self.headless = None;
+        }
+    }
+
+    /// Bridge to the app at `port`, with this server's token, progress and cancel flag.
+    fn bridge(&mut self, port: u16) {
+        let level = self.param_check();
+        let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
+        remote.set_progress(self.progress.clone());
+        remote.set_cancel_flag(self.cancel_flag.clone());
+        self.remote = Some(remote);
+    }
+
+    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
+    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    fn follow_app(&mut self) -> bool {
+        let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
+        match (self.discover)() {
+            Some(port) if port != old => {
+                solidcraft_engine::note!("solidcraft mcp: the SolidCraft app moved from port {old} to {port}; bridged there");
+                self.bridge(port);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -463,7 +535,17 @@ impl Backend for Auto {
             self.look_for_app();
         }
         match (&mut self.remote, &mut self.headless) {
-            (Some(r), _) => r.call(method, params),
+            (Some(r), _) => {
+                // A refused connection sent nothing, so the call can go to the app's new port.
+                let out = r.call(method, params.clone());
+                match out {
+                    Err(e) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => match &mut self.remote {
+                        Some(r) => r.call(method, params),
+                        None => Err(e),
+                    },
+                    out => out,
+                }
+            }
             (None, Some(h)) => {
                 let before_token = h.session.design_token();
                 let out = h.call(method, params);

@@ -1,0 +1,646 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "loft",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "degree": 1,
+        "sections": [
+          [
+            {
+              "nurbs": {
+                "degree": 4,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.25,
+                  0.25,
+                  0.25,
+                  0.75,
+                  0.75,
+                  0.75,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    -25.0,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -21.875,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -18.75,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -15.625,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -6.25,
+                    -15.000000000000002,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    0.0,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    6.25,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    15.625,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    18.75,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    21.875,
+                    -15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    25.0,
+                    -15.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  0.0,
+                  25.0,
+                  15.0
+                ],
+                "start": [
+                  0.0,
+                  25.0,
+                  -15.0
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 4,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.25,
+                  0.25,
+                  0.25,
+                  0.75,
+                  0.75,
+                  0.75,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    25.0,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    21.875,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    18.75,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    15.625,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    6.25,
+                    15.000000000000002,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    0.0,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -6.25,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -15.625,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -18.75,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -21.875,
+                    15.0,
+                    1.0
+                  ],
+                  [
+                    0.0,
+                    -25.0,
+                    15.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "line": {
+                "end": [
+                  0.0,
+                  -25.0,
+                  -15.0
+                ],
+                "start": [
+                  0.0,
+                  -25.0,
+                  15.0
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "nurbs": {
+                "degree": 4,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.25,
+                  0.25,
+                  0.25,
+                  0.75,
+                  0.75,
+                  0.75,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    60.0,
+                    -8.574929257125442,
+                    -5.1449575542752655,
+                    1.0
+                  ],
+                  [
+                    59.99999999999999,
+                    -7.919946426468841,
+                    -6.2365956053696,
+                    0.9675499766883697
+                  ],
+                  [
+                    60.0,
+                    -7.07358454020503,
+                    -7.233588118280128,
+                    0.950622962357271
+                  ],
+                  [
+                    60.00000000000001,
+                    -6.04272210200671,
+                    -8.083022245730437,
+                    0.9497454590131664
+                  ],
+                  [
+                    60.00000000000001,
+                    -2.5895400262450416,
+                    -10.0,
+                    0.9976307409709179
+                  ],
+                  [
+                    59.999999999999986,
+                    2.6262188862305908e-15,
+                    -10.398768857247749,
+                    1.0145899388168593
+                  ],
+                  [
+                    60.00000000000002,
+                    2.5895400262450434,
+                    -10.000000000000002,
+                    0.9976307409709178
+                  ],
+                  [
+                    60.00000000000001,
+                    6.04272210200671,
+                    -8.083022245730437,
+                    0.9497454590131664
+                  ],
+                  [
+                    60.0,
+                    7.073584540205031,
+                    -7.233588118280127,
+                    0.950622962357271
+                  ],
+                  [
+                    59.99999999999999,
+                    7.919946426468841,
+                    -6.2365956053696,
+                    0.9675499766883697
+                  ],
+                  [
+                    60.0,
+                    8.574929257125442,
+                    -5.144957554275265,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "arc": {
+                "axis": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "center": [
+                  60.0,
+                  0.0,
+                  0.0
+                ],
+                "end": 0.540419500270584,
+                "radius": 10.0,
+                "reference": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "start": -0.540419500270584
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 4,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.25,
+                  0.25,
+                  0.25,
+                  0.75,
+                  0.75,
+                  0.75,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    60.0,
+                    8.574929257125442,
+                    5.144957554275265,
+                    1.0
+                  ],
+                  [
+                    59.99999999999999,
+                    7.919946426468841,
+                    6.2365956053696,
+                    0.9675499766883697
+                  ],
+                  [
+                    60.0,
+                    7.073584540205031,
+                    7.233588118280127,
+                    0.950622962357271
+                  ],
+                  [
+                    60.00000000000001,
+                    6.04272210200671,
+                    8.083022245730437,
+                    0.9497454590131664
+                  ],
+                  [
+                    60.00000000000001,
+                    2.5895400262450443,
+                    10.0,
+                    0.9976307409709179
+                  ],
+                  [
+                    59.999999999999986,
+                    -1.750812590820394e-15,
+                    10.398768857247749,
+                    1.0145899388168593
+                  ],
+                  [
+                    60.00000000000002,
+                    -2.5895400262450416,
+                    10.000000000000002,
+                    0.9976307409709178
+                  ],
+                  [
+                    60.00000000000001,
+                    -6.04272210200671,
+                    8.083022245730437,
+                    0.9497454590131664
+                  ],
+                  [
+                    60.0,
+                    -7.07358454020503,
+                    7.233588118280127,
+                    0.950622962357271
+                  ],
+                  [
+                    59.99999999999999,
+                    -7.919946426468841,
+                    6.2365956053696,
+                    0.9675499766883697
+                  ],
+                  [
+                    60.0,
+                    -8.574929257125442,
+                    5.1449575542752655,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "arc": {
+                "axis": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "center": [
+                  60.0,
+                  0.0,
+                  0.0
+                ],
+                "end": 3.682012153860377,
+                "radius": 10.0,
+                "reference": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "start": 2.601173153319209
+              }
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "center": [
+                60.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                0.0,
+                1.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 0
+            },
+            {
+              "at": [],
+              "index": 6
+            }
+          ]
+        },
+        "thickness": -1.0
+      }
+    }
+  ],
+  "case": "16806-shell-loft-rectangle-to-circle-joined-cylinder-open-both-ends",
+  "expected": {
+    "bbox": {
+      "max": [
+        80.0,
+        25.0,
+        15.0
+      ],
+      "min": [
+        0.0,
+        -25.0,
+        -15.0
+      ]
+    },
+    "body_count": 1,
+    "faces": 12,
+    "method": "the four walls are ruled, R(l, v) = (1 - l) L(v) + l C(v) with L on the rectangle (x = 0) and C on the circle (x = 60), so x = 60 l, and their offsets are R - n, n the unit normal outwards. The edges from the rectangle's corners are convex (90 deg at the rectangle, tangent at the circle), so about the axis the cavity's section at x has the least of the radii of the walls' offset sections; the circle is a concave edge (the walls close in on the cylinder at 4.8 to 14 deg), where the walls' offsets run on along their rulings to the cylinder's offset r = 9, so the section's radius is the greater of that and 9, and from x = 60 on it is the circle r 9. V = body - cavity, each the integral over x of its section's area (the body's from the walls' own sections, plus pi 10^2 20; the cavity's plus pi 9^2 20): Gauss-Legendre over x, each section from 1601 points per wall read on 96000 directions about the axis, gives body 56607.104, cavity 48946.119, V = 7660.984 (7660.985 at half as many points and directions). The thin-wall estimate, the wall times half the sum of the outer and inner walls' areas, is within 2e-4 of it. Faces: the 4 walls and the cylinder, outside and inside, the frame at the rectangle and the ring at the cylinder's end: 12",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#16806"
+    ],
+    "tolerance": {
+      "rel": 1e-05
+    },
+    "volume_mm3": 7660.984,
+    "what": "a ruled loft from a 50 x 30 rectangle to a circle of diameter 20 on its axis, 60 away, with a cylinder of diameter 20 and length 20 joined on the circle, shelled 1 mm open at the rectangle and at the cylinder's far end"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 30,
+      "faces": 12,
+      "vertices": 20
+    }
+  },
+  "records": "16806-shell-loft-rectangle-to-circle-joined-cylinder-open-both-ends.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b11"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 15540.15464618149,
+      "body_count": 1,
+      "edges": 30,
+      "faces": 12,
+      "vertices": 20,
+      "volume_mm3": 7660.9856124774215
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#16806"
+  ],
+  "traced_ops": [
+    "loft",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "a ruled loft from a 50 x 30 rectangle to a circle of diameter 20 on its axis, 60 away, with a cylinder of diameter 20 and length 20 joined on the circle, shelled 1 mm open at the rectangle and at the cylinder's far end",
+  "why_not": []
+}

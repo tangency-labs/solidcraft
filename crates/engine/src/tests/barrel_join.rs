@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 
 /// A barrel joined under a plate's back edge, its ends flush with the sides of the leaf it hangs
 /// from (#827 without its fillets): the join is exact, so the command's reply carries no warning,

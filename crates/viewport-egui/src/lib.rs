@@ -13,6 +13,12 @@ use std::sync::Arc;
 
 use solidcraft_viewport_gpu::view::{DrawStatsHandle, Frame, GpuTarget, Renderer};
 
+/// The overlay glyph under the pointer, preferring the nearest centre when they overlap.
+/// Coordinates and reach are in egui's screen points.
+pub fn nearest_glyph<K>(glyphs: impl IntoIterator<Item = (K, egui::Pos2)>, pos: egui::Pos2, reach: f32) -> Option<(K, egui::Pos2)> {
+    glyphs.into_iter().filter(|(_, centre)| centre.distance(pos) <= reach).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos)))
+}
+
 /// A frame of the viewport as an egui paint callback.
 pub struct ViewportCallback(pub Frame);
 /// A frame of one of several views drawn in the same window (tiles): the view `.0` keeps its own
@@ -164,10 +170,10 @@ pub fn adopt(rs: &egui_wgpu::RenderState, built: Built) -> (GpuTarget, DrawStats
 /// default handler panics with "wgpu error: ...", which would close the app with the open design
 /// (#5486 reported "wgpu error: Out of Memory" from such a panic). The headless picture devices do
 /// the same (`Capturer::headless`). Errors the code expects are caught under error scopes where
-/// they happen, and those take priority over this handler. Errors before [`install`] (egui's own
-/// pipelines at startup) still reach the default handler, so a startup failure stays a crash
-/// report with its startup step. Only the first few are reported: an invalid resource repeats its
-/// error on every frame.
+/// they happen, and those take priority over this handler. The desktop host installs it as soon
+/// as it has the window's device (`gpu::log_window_errors` in the UI crate); only egui's own
+/// pipelines, made before that, reach the default handler. Only the first few are reported: an
+/// invalid resource repeats its error on every frame.
 pub fn log_uncaptured_errors(device: &wgpu::Device, report: impl Fn(&wgpu::Error) + Send + Sync + 'static) {
     use std::sync::atomic::{AtomicU32, Ordering};
     let reported = Arc::new(AtomicU32::new(0));
