@@ -1,0 +1,41 @@
+# Penumbra render archive
+
+The cards are made from archived actual renderer outputs or explicitly labeled external reference/denoise derivatives. No generative illustrations. Contact sheets preserve source color within JPEG display and may resize or crop for layout; keep linear EXRs for measurement. See the [milestone history](HISTORY.md) for what each experiment qualified.
+
+## First images and reference checks
+
+| Capture | What the image shows |
+|---|---|
+| ![First wavefront render studies](gallery/first-wavefront-prototypes.jpg) | Software Vulkan: the first gear studio, macro focus and punctual lighting pilots. |
+| ![First native CAD image](gallery/first-native-cad-image.jpg) | First experimental native CAD image job on Radeon, before material and optical expansion. |
+| ![Early analytic solid glass](gallery/first-analytic-glass.jpg) | Closed smooth solid glass, neutral versus selective absorption; native Radeon display. |
+| ![Early lens caustic focus](gallery/lens-caustic-focus.jpg) | Three receiver positions around a 587.6 nm focus in software Vulkan. False color encodes the scalar result. |
+| ![Early OIDN derivative](gallery/early-oidn-derivative.jpg) | Native prototype source at 32 spp before and after external filtering. This illustrates both noise removal and potential detail loss. |
+| ![Roughness reference comparison](gallery/roughness-reference-comparison.jpg) | A Cycles CPU reference and a Penumbra software Vulkan diagnostic at the same requested roughness; no parity inference. |
+
+## Material, assembly and geometry validation
+
+| Capture | What the image shows |
+|---|---|
+| ![Glass roughness ladder](gallery/glass-roughness.jpg) | Polished, satin and frosted closed-mesh glass under matched lighting. |
+| ![Glass torus polish and frosting](gallery/torus-frosted-comparison.jpg) | A certified Opus torus with polished and frosted mesh interfaces. |
+| ![Walnut and ABS coat controls](gallery/walnut-and-abs-coats.jpg) | Native coat-on/off controls for materials which must not be treated as metals. |
+| ![Opus mixed materials](gallery/opus-346-parts.jpg) | Authored 346-body subset, with 104 texture assignments and two glass parts, at 192 spp. |
+| ![Opus seed and budget comparison](gallery/opus-seed-and-budget.jpg) | The same detail with 48 spp, 192 spp and a distinct seed; no filtering. |
+| ![Machined finish controls](gallery/machined-finishes.jpg) | Isotropic, linear and concentric conductor response under one lighting rig. |
+| ![Editable brushing](gallery/assembly-editable-brushing.jpg) | Rotate one occurrence while the other instance and its finish remain unchanged. |
+| ![Brushing with an embedded normal map](gallery/embedded-normal-map.jpg) | Raw native display output from a saved embedded map and independent 90-degree edit. |
+
+## Lights, color, optics and motion
+
+| Capture | What the image shows |
+|---|---|
+| ![Directional transparency shadows](gallery/directional-glass-shadows.jpg) | Directional straight-shadow attenuation compared with unattenuated and Beer controls. Not refractive caustics. |
+| ![Finite emitter extent](gallery/caustic-emitter-extent.jpg) | Two physical rectangular lamp sizes give different receiver patterns. |
+| ![Caustic occluder controls](gallery/caustic-occluder.jpg) | One optical rig with an open path, an opaque stop before the glass, or an opaque stop after the glass. |
+| ![Independent RGB light panels](gallery/two-panel-color.jpg) | Neutral and independent colored light panels with channel/placement controls. RGB, not spectral tracing. |
+| ![Amber absorption through glass](gallery/amber-caustic-absorption.jpg) | Native receiver showing the attenuation change through tinted glass at fixed refractive index. |
+| ![Wavelength-controlled receiver](gallery/spectral-receiver.jpg) | Three native receiver passes fed certified wavelength-specific flux. |
+| ![Five Opus motion poses](gallery/opus-motion-pilot.jpg) | Real Radeon source frames for a camera/light/rotor pilot, not the final 4K sequence. |
+
+The branch does not distribute proprietary builds, raw authored CAD projects, source texture archives, or scores containing private filesystem information.
