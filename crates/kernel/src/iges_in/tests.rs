@@ -702,3 +702,91 @@ fn iges_max_bytes_follows_set_max_bytes() {
     assert_eq!(max_bytes(), MAX_IGES_BYTES);
     set_max_bytes(initial);
 }
+
+/// A box exported as IGES with its Global section replaced by `global` (cut into 72-column cards).
+fn with_global(global: &str) -> String {
+    let box_text = iges_export_bodies(
+        &[ExportBody { name: "Box".into(), body: &box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap(), color: None }],
+        &StepHeader::default(),
+    )
+    .unwrap();
+    let cards: Vec<String> =
+        global.as_bytes().chunks(72).enumerate().map(|(k, c)| format!("{:<72}G{:>7}", String::from_utf8_lossy(c), k + 1)).collect();
+    let mut out = Vec::new();
+    let mut put = false;
+    for l in box_text.lines() {
+        if l.as_bytes().get(72) == Some(&b'G') {
+            if !std::mem::replace(&mut put, true) {
+                out.extend(cards.iter().cloned());
+            }
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+/// A Global section with `name` as its file name (field 4) and `units` as fields 13 to 15.
+fn global_with(name: &str, units: &str) -> String {
+    format!(",,8HSendProd,{name},5HSolid,3H1.0,32,38,6,308,15,6HRecvrr,{units},1,0.5,13H20260101.0000,1E-6,100.,4HAuth,3HOrg,11,0,;")
+}
+
+fn read_units(global: &str) -> (f64, Vec<String>) {
+    let f = parse(with_global(global).as_bytes(), &utf8_field).unwrap();
+    (f.unit, f.warnings)
+}
+
+/// A file name that claims more characters than it has used to swallow the fields after it,
+/// units flag and label included: a part in metres read 1000 times too small.
+#[test]
+fn a_short_hollerith_in_the_global_section_does_not_swallow_the_units() {
+    let text = with_global(&global_with("99Hshort_name.igs", "1.0,6,1HM"));
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
+    assert_eq!(f.unit, 1000.0, "{:?}", f.warnings);
+    let w = f.warnings.iter().find(|w| w.contains("field 4")).unwrap_or_else(|| panic!("{:?}", f.warnings));
+    assert!(w.contains("declares 99") && w.contains("has 14"), "{w}");
+    assert!(f.warnings.iter().any(|w| w.contains("1000 mm per unit")), "{:?}", f.warnings);
+    let imp = iges_import(&text).unwrap();
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 24.0e9) < 1e-6, "volume {}", m.volume);
+}
+
+/// A well-formed string may hold the delimiters, and the count is believed.
+#[test]
+fn a_well_formed_global_hollerith_with_a_comma_keeps_its_count() {
+    let g = global_with("11Ha,b;c,d.igs", "1.0,6,1HM");
+    let mut warnings = Vec::new();
+    let (_, _, fields) = global_fields(g.as_bytes(), &utf8_field, &mut warnings);
+    assert_eq!(fields[1], "a,b;c,d.igs");
+    assert_eq!(fields[2], "Solid");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (unit, w) = read_units(&g);
+    assert_eq!(unit, 1000.0);
+    assert!(!w.iter().any(|w| w.contains("field 4")), "{w:?}");
+}
+
+#[test]
+fn a_blank_unit_flag_takes_a_known_label_with_a_warning() {
+    for (label, mm) in [("2HMM", 1.0), ("1HM", 1000.0), ("2HIN", 25.4)] {
+        let (unit, w) = read_units(&global_with("4Hname", &format!("1.0,,{label}")));
+        assert_eq!(unit, mm, "{label}");
+        assert!(w.iter().any(|w| w.contains("flag is blank or invalid; using the label")), "{label}: {w:?}");
+    }
+    let (unit, w) = read_units(&global_with("4Hname", "1.0,,"));
+    assert_eq!(unit, 1.0);
+    assert!(w.iter().any(|w| w.contains("no usable unit")), "{w:?}");
+}
+
+/// The flag wins over a label that disagrees (as before); agreeing ones are not mentioned.
+#[test]
+fn a_unit_flag_and_label_that_disagree_keep_the_flag_and_warn() {
+    let (unit, w) = read_units(&global_with("4Hname", "1.0,2,1HM"));
+    assert_eq!(unit, 1.0);
+    assert!(w.iter().any(|w| w.contains("disagree")), "{w:?}");
+    let (unit, w) = read_units(&global_with("4Hname", "1.0,6,1HM"));
+    assert_eq!(unit, 1000.0);
+    assert!(!w.iter().any(|w| w.contains("disagree")), "{w:?}");
+    let (unit, w) = read_units(&global_with("4Hname", "2.0,2,2HMM"));
+    assert_eq!(unit, 1.0);
+    assert!(w.iter().any(|w| w.contains("model scale is 2")), "{w:?}");
+}
