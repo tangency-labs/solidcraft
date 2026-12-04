@@ -93,7 +93,8 @@ fn a_whole_turn_circles_form_holds_no_hair_quarters() {
                 [w[0][0] / w[0][3], w[0][1] / w[0][3], w[0][2] / w[0][3]],
                 [w[1][0] / w[1][3], w[1][1] / w[1][3], w[1][2] / w[1][3]],
             );
-            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+            let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
         })
         .fold(f64::MAX, f64::min);
     assert!(least > radius * 0.1, "control points {least:e} apart");
