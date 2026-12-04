@@ -422,6 +422,26 @@ fn model_parameters_respect_the_document_limit() {
     }
 }
 
+/// A design at the parameter limit whose parameters each read the next one: a change to the last
+/// reaches a feature that reads the first. Walking the whole list once per link took minutes
+/// here (#23823), so the limit could not be raised.
+#[test]
+fn a_chain_of_parameters_at_the_document_limit_finds_its_feature() {
+    let mut doc = Document::new("Chain");
+    doc.params = (0..MAX_PARAMS)
+        .map(|i| {
+            let expr = if i + 1 < MAX_PARAMS { format!("p{}", i + 1) } else { "1 mm".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    let kind = serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some("Plate")).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(doc.features_using_param(&format!("p{}", MAX_PARAMS - 1)), [id]);
+    assert_eq!(doc.features_using_param("p0"), [id]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
 /// 40 x 30 rectangle with its width and height driven by `width` / d2.
 fn plate_doc() -> (Document, u64) {
     let mut doc = Document::new("plate");

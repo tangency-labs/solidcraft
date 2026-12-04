@@ -2317,3 +2317,107 @@ fn editing_a_revolve_can_rename_it_with_the_edit() {
     assert!(h.app.session.doc.find_feature("Collar").is_some());
     assert!(h.app.session.doc.find_feature("Turned").is_none());
 }
+
+/// #18668: a feature can be named in its window as it is made, not only by Extrude.
+#[test]
+fn other_feature_windows_take_a_name_as_the_feature_is_made() {
+    let top = json!({"faces": [[20, 15, 20]]});
+    let edge = json!({"edges": [[20, 0, 20]]});
+    let body = json!({"bodies": ["Body1"]});
+    for (command, pick) in
+        [("solid.fillet", &edge), ("solid.chamfer", &edge), ("solid.shell", &top), ("solid.offset_face", &top), ("solid.mirror", &body)]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("select.set", pick.clone()).unwrap();
+        // Fillet and chamfer pick an edge of the box: the one along the front of its top.
+        if command == "solid.fillet" || command == "solid.chamfer" {
+            h.frames(2);
+            let sel = crate::dialogs::edge_sel_on(&h.app.session, Some("Body1"), [20.0, 0.0, 20.0].into());
+            h.app.session.selection = vec![sel.expect("an edge there")];
+        }
+        // The face tools take the top of the box.
+        if matches!(command, "solid.shell" | "solid.offset_face") {
+            h.frames(2);
+            let sel = crate::dialogs::face_sel(&h.app.session, [20.0, 15.0, 20.0].into());
+            h.app.session.selection = vec![sel.expect("the top face")];
+        }
+        h.app.start(command);
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        if command == "solid.mirror" {
+            d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+        }
+        d.extra.insert("feature_edit_name".into(), json!("  Mine "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(
+            h.app.dialog.is_none(),
+            "{command}: {:?}",
+            h.app.dialog.as_ref().map(|d| (
+                d.error.clone(),
+                d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>(),
+                crate::dialogs::apply_commands(&h.app, d),
+                h.app.preview.error.clone()
+            ))
+        );
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
+    }
+}
+
+/// #18668: a name another feature has is refused as the feature is made, and nothing is made.
+#[test]
+fn a_taken_name_is_refused_for_a_new_shell() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    // Names that differ only in case are the same name.
+    let taken = h.app.session.doc.features[0].name.to_lowercase();
+    h.app.start("solid.shell");
+    h.frames(4);
+    let d = h.app.dialog.as_mut().expect("the shell window");
+    d.extra.insert("feature_edit_name".into(), json!(taken));
+    let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(said.starts_with("another feature is called"), "{said}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+}
+
+/// #18668: a fillet on two bodies makes two features; the first takes the name, and Apply does not
+/// keep it for the next one.
+#[test]
+fn a_named_fillet_on_two_bodies_is_made_and_apply_clears_the_name() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "at": [100, 0, 0], "operation": "new"})).unwrap();
+    h.frames(2);
+    h.app.session.selection = [("Body1", 20.0), ("Body2", 120.0)]
+        .map(|(body, x)| crate::dialogs::edge_sel_on(&h.app.session, Some(body), [x, 0.0, 20.0].into()).expect("an edge there"))
+        .to_vec();
+    h.app.start("solid.fillet");
+    h.frames(8);
+    h.app.dialog.as_mut().expect("the fillet window").extra.insert("feature_edit_name".into(), json!("Soft"));
+    h.frames(2);
+    h.step(&json!({"widget":"Apply"})).unwrap();
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("Apply keeps the window");
+    assert_eq!(d.error, None);
+    assert_eq!(d.extra.get("feature_edit_name").and_then(|v| v.as_str()).unwrap_or_default(), "");
+    let names: Vec<&str> = h.app.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.iter().filter(|n| **n == "Soft").count(), 1, "{names:?}");
+}
+
+/// #18668: editing, a name another feature has in a different case is refused too.
+#[test]
+fn editing_refuses_a_name_that_differs_from_another_only_in_case() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+    let taken = h.app.session.doc.features[0].name.to_lowercase();
+    let id = h.app.session.doc.features[1].id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    h.app.dialog.as_mut().expect("the box window").extra.insert("feature_edit_name".into(), json!(taken));
+    let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(said.starts_with("another feature is called"), "{said}");
+}

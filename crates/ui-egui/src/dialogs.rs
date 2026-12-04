@@ -2108,6 +2108,20 @@ impl Dialog {
         }
     }
 
+    /// Is a required pick still missing after others were made? Then the next input asked for is a
+    /// pick, so no value field (the optional Offset, say) takes the keyboard yet (#25925). Combine
+    /// needs both its Target Body and its Tool Bodies.
+    pub(crate) fn awaits_required_pick(&self) -> bool {
+        match &self.kind {
+            Kind::Combine { .. } => {
+                // The first two inputs; Offset Faces and the placement references come after.
+                let required = &self.inputs[..self.inputs.len().min(2)];
+                required.iter().any(|i| i.items.is_empty()) && required.iter().any(|i| !i.items.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// Does this dialog make a feature that can be previewed live?
     pub fn previews(&self) -> bool {
         match &self.kind {
@@ -5179,9 +5193,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     {
         d.refuse(app, error);
     }
-    // An Extrude's taken name is refused by `apply_commands` before any preview runs (#18668), so
+    // A taken name typed for a new or edited feature (an Extrude's here, #18668) is refused by `apply_commands` before any preview runs (#18668), so
     // it is said here; its other refusals (a missing profile) keep their own way of showing.
-    if matches!(d.kind, Kind::Extrude { .. })
+    if (matches!(d.kind, Kind::Extrude { .. }) || dense::names_when_new(d))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
         && error.starts_with("another feature is called")
@@ -6294,6 +6308,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.focus = false;
         d.restore_value_focus = true;
     }
+    // A required pick still missing: neither a pick nor a click in the view (which asks for the
+    // field the click took the keyboard from) gives it to a value field yet (#25925).
+    if d.awaits_required_pick() {
+        d.restore_value_focus = false;
+    }
     // The editor loses the keyboard while the click is still being handled, possibly in a later
     // pass of the same frame, so give it back once the pointer is idle again.
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
@@ -6522,6 +6541,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
         d.picked_edges.clear();
+        // The name typed went to the feature just applied (#18668).
+        d.extra.remove("feature_edit_name");
         // Target Bodies follow the next feature's picks afresh: the box emptied here
         // was not cleared by hand.
         d.auto_targets = AutoTargets::default();
@@ -8336,7 +8357,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String>, String> {
     let extrude = matches!(d.kind, Kind::Extrude { .. });
     let key = if extrude { "name" } else { "feature_edit_name" };
-    if !extrude && d.editing.is_none() {
+    if !extrude && d.editing.is_none() && !dense::names_when_new(d) {
         return Ok(None);
     }
     let name = d.extra.remove(key).and_then(|v| v.as_str().map(|n| n.trim().to_string())).unwrap_or_default();
@@ -8347,6 +8368,9 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
     match d.editing {
         None => {
             if suggested.as_deref() != Some(name.as_str()) {
+                if !extrude && app.session.doc.features.iter().any(|f| solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
+                    return Err(format!("another feature is called `{name}`"));
+                }
                 d.extra.insert("name".into(), json!(name));
             }
             Ok(None)
@@ -8356,7 +8380,7 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
             if feature.name == name {
                 return Ok(None);
             }
-            if app.session.doc.features.iter().any(|f| f.name == name && f.id != id) {
+            if app.session.doc.features.iter().any(|f| f.id != id && solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
                 return Err(format!("another feature is called `{name}`"));
             }
             Ok(Some(name))
@@ -10105,8 +10129,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             return groups
                 .into_iter()
-                .map(|(body, pts)| {
+                .enumerate()
+                .map(|(i, (body, pts))| {
                     let mut p = params.clone();
+                    // One name is for one feature: of several made at once, the first takes it.
+                    if i > 0
+                        && let Some(map) = p.as_object_mut()
+                    {
+                        map.remove("name");
+                    }
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
                     if fillet {
