@@ -1600,8 +1600,10 @@ fn an_inward_offset_keeps_the_exact_flanks_at_the_m20_caps() {
     use solidcore::primitive::api_primitives::create_cylinder;
     use solidcore::sweep::screw::verified_screw_definition;
 
-    let mut k = Kernel::default();
-    k.fixes = solidcore::kernel::UpstreamFixes::all();
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
     let axis_origin = Point3::new(-1.0, -64.0, 0.0);
     let pitch = 2.5;
     let crest = 10.0;
