@@ -165,7 +165,9 @@ fn window_and_outline_agree_at_every_preset_scale() {
             }
         }
     }
-    assert_eq!(checked, 18 * 18 * 2 - 6 * 18 * 2);
+    // 23 presets (ISO 5455's 18 plus 1.5:1, 1:3, 1:4, 1:6, 1:8), every parent with every detail and
+    // both boundaries, less the 6 detail scales at 1:200 and below, where both 1.5 mm wide boundaries are refused.
+    assert_eq!(checked, 23 * 23 * 2 - 6 * 23 * 2);
 }
 
 #[test]

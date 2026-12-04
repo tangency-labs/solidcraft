@@ -710,6 +710,58 @@ fn parts_made_by_booleans_are_only_read_whether_the_bead_is_built_or_refused() {
     );
 }
 
+/// A fault reading a face's edge is `joints_between`'s error in either order, not fewer joints or
+/// none (#26408): the tee's web foot given a B-spline line and a zero-length interval, which the
+/// curve does not trim to. Both orders give the trim's own error.
+#[test]
+fn a_fault_trimming_a_face_s_edge_is_the_joints_error_in_either_order() {
+    use solidcore::blend::weld_bead::joints_between;
+    use solidcore::error::EntityRef;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::b_spline_curve_n_lib::TrimMode;
+    use solidcore::topology::edge::NotifyEnv;
+
+    let mut k = kernel();
+    let (mut web, side, base, top) = tee(&mut k);
+    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
+    let curve = Curve::from(
+        BSplineCurve::create_line_segment(
+            3,
+            Point3::new(45.0, 0.0, 10.0),
+            Point3::new(45.0, 100.0, 10.0),
+        )
+        .unwrap(),
+    );
+    let middle = curve.natural_interval().evaluate(0.5);
+    let point = Extent1d::from_min_max(middle, middle);
+    let mut records = NotifyRecords::new();
+    let mut attributes = AttributeStore::default();
+    let key_of = |_: EntityRef| ObjectRef {
+        type_code: 0,
+        key: ObjectKey(1),
+    };
+    let mut env = NotifyEnv {
+        records: &mut records,
+        attributes: &mut attributes,
+        context: None,
+        key_of: &key_of,
+    };
+    edge::replace_3d_curve(&mut web, foot, Some(curve.clone()), &mut env).unwrap();
+    edge::set_interval(&mut web, foot, &point).unwrap();
+    let (mut trimmed, mut asked) = (curve, point);
+    let want = trimmed.trim(&k, &mut asked, TrimMode::Silent).unwrap_err();
+    assert_eq!(
+        joints_between(&k, &web, side, &base, top).unwrap_err(),
+        want
+    );
+    assert_eq!(
+        joints_between(&k, &base, top, &web, side).unwrap_err(),
+        want
+    );
+}
+
 /// A web only 3 high with a hole through it from 1 to 2 above the base (y from 41 to 49),
 /// legs 6: no toe up the web at 6, and the leg its feet are found at, 3, puts the web's strip
 /// over the hole. Refused as a station with no toe, with a leg a retry passes: the strip's, 1
@@ -800,4 +852,53 @@ fn a_cancelled_strip_proof_stops_at_its_next_pair() {
         ),
         "{got:?}"
     );
+}
+
+/// Joints of the two faces that overlap only in part are refused by `joints_between` in either
+/// order (#26408). A base ending at x = 45 and a web standing beyond it at x = 45, touching it
+/// along the line x = 45, z = 10: the base's top edge and the web's foot both lie on that line
+/// along y from 0 to 100, found from both faces as one joint. The web's foot shortened to y from
+/// 0 to 60 (its interval set over that stretch) overlaps the base's edge in part.
+#[test]
+fn joints_overlapping_only_in_part_are_refused_in_either_order() {
+    use solidcore::blend::weld_bead::joints_between;
+    use solidcore::geom::extent1d::Extent1d;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let mut web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 100.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, 0.0, 35.0]);
+    let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    for joints in [
+        joints_between(&k, &web, side, &base, top).unwrap(),
+        joints_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        assert_eq!(joints.len(), 1, "one joint found from both faces");
+    }
+    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
+    let whole = edge::interval(&web, foot).unwrap();
+    let curve = edge::curve(&web, foot).unwrap().unwrap().clone();
+    let at_y0 = curve.evaluate_point(&k, whole.min()).unwrap().y.abs() < 1e-9;
+    let (t0, t1) = (whole.min(), whole.max());
+    let cut = 0.6 * (t1 - t0);
+    let part = if at_y0 {
+        Extent1d::from_min_max(t0, t0 + cut)
+    } else {
+        Extent1d::from_min_max(t1 - cut, t1)
+    };
+    edge::set_interval(&mut web, foot, &part).unwrap();
+    for got in [
+        joints_between(&k, &web, side, &base, top),
+        joints_between(&k, &base, top, &web, side),
+    ] {
+        assert!(
+            matches!(
+                &got,
+                Err(SolidError::InvalidInput {
+                    reason: "joints of the two faces that overlap only in part",
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+    }
 }
