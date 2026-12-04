@@ -3217,9 +3217,20 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             return Err(failed);
         };
         let solver = *solver;
+        let Some(stage) = failed.cause() else {
+            return Err(failed);
+        };
+        // The session may have diagnosed the off-face rail without finding a size.
+        // Keep its sized refusals and let the support-face bound size the unsized ones.
+        let trace = match stage.blend_failure() {
+            Some(BlendFailure::NoRoom(NoRoomReason::RailLeavesFace)) if stage.fit().is_none() => {
+                stage.root_cause()
+            }
+            _ => stage,
+        };
         if self.classify_only
             || !matches!(
-                failed.cause().and_then(SolidError::blend_failure),
+                trace.blend_failure(),
                 Some(BlendFailure::Solver(SolverFailure::NoTracePoints))
             )
         {
