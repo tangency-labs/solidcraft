@@ -1373,13 +1373,16 @@ fn execute<H: PluginHost + 'static>(
                 .map_err(|e| HostError::InvalidInput { field: "result".into(), reason: format!("entry result is not JSON: {e}") })?
         };
         if let Ok(remaining) = store.get_fuel() {
+            let fuel_consumed = limits.fuel.saturating_sub(remaining);
             ::log::debug!(
                 target: "craft_plugin_wasm",
-                "plugin entry completed: entry={}, fuel_consumed={}, fuel_remaining={remaining}, fuel_limit={}",
+                "plugin entry completed: entry={}, fuel_consumed={fuel_consumed}, fuel_remaining={remaining}, fuel_limit={}",
                 entry.name,
-                limits.fuel.saturating_sub(remaining),
                 limits.fuel
             );
+            let state = store.data_mut();
+            let usage = craft_plugin::RunUsage { fuel_consumed, fuel_limit: limits.fuel, host_calls: state.calls, host_calls_limit: state.max_calls };
+            state.host.run_usage(usage);
         }
         Ok(value)
     })();

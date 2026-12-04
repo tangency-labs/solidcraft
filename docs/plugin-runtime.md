@@ -323,8 +323,13 @@ even if the guest catches the error.
 After an entry returns valid JSON, the runtime writes consumed fuel, remaining fuel and the
 configured fuel limit to the `craft_plugin_wasm` debug log target. These counters describe guest
 execution before the application commits changes or publishes staged files. In the CLI, pass `--debug` to see these counters on stderr.
-Normal command output and plugin result JSON are unchanged. The counter message contains no
-model data or package paths.
+The counter message contains no model data or package paths.
+
+A finished `plugin.run` also reports them in its reply, beside `result` and `messages`:
+`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256}`.
+Each figure stands beside the budget the run had, so an author sees how much headroom a heavy
+input leaves before a run fails. The entry's own `result` is unchanged. A plugin that wants the
+figure during its run calls `get` of `craft:host/limits` (capability `host@0.1`) and reads `fuel-left`.
 
 Plugins install from a `.zip` with `plugin.install` (see [Plugins](plugins.md#installing)).
 Compiled components are kept between sessions in Wasmtime's own compilation cache, in

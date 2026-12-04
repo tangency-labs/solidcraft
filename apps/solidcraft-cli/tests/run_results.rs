@@ -1119,6 +1119,9 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(consumed > 0 && remaining < limit);
     assert_eq!(limit, 200_000_000_000);
     assert_eq!(consumed + remaining, limit);
+    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
+    assert_eq!(usage, json!({"fuel_consumed": consumed, "fuel_limit": limit, "host_calls": 2, "host_calls_limit": 300}));
     let mut bom = vec![0xef, 0xbb, 0xbf];
     bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
     std::fs::write(&policy, bom).unwrap();
