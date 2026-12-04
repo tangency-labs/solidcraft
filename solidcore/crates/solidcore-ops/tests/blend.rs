@@ -27,6 +27,7 @@ use solidcore::kernel::Kernel;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 use solidcore::surface::ball_patch::{BallPatch, ON_SPHERE_REL_TOL};
+use solidcore::surface::procedural_blend::chamfer::SetbacksKept;
 use solidcore::surface::procedural_blend::{BlendRef, ProceduralBlend};
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::write_brep_to_file;
@@ -4265,16 +4266,16 @@ fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
 
 /// A tangent chain chamfered 1 and 2 is one chamfer: the tilted cylinder's elliptical rim, in
 /// two arcs whose middles have different wedges (the kernel case
-/// `2893-chamfer-two-distances-elliptical-rim`), measured at the narrowest wedge at which no
-/// station folds: the wedge opens to 90 degrees plus the tilt at the rim's far tip, inside an
-/// arc, and the smallest setback there keeps 1000 edge tolerances. Its one pair of offsets
-/// puts the ball's centre on the cylinder of radius 5 less the wall's offset, at the
-/// top's offset under the plane z = 10, so the top's rail is that cylinder's ellipse there,
-/// lifted to the plane: semi-axes `R` along y and `R sqrt(5) / 2` along x, centred at
-/// x = 10 less half the top's offset (the axis runs 1 along x to 2 along z).
+/// `2893-chamfer-two-distances-elliptical-rim`), its setbacks held at every station (#13710).
+/// The rim is the ellipse in the plane z = 10 with semi-axes 5 along y and 5 sqrt(5) / 2 along
+/// x, centred at x = 10 (the cylinder of radius 5, its axis running 1 along x to 2 along z).
+/// The top's foot lies 1 from the rim in the plane square to it, so along the top's normal to
+/// the rim: the top's rail is the ellipse's inner parallel curve at 1, which does not fold, as
+/// the least radius of curvature, 5^2 / (5 sqrt(5) / 2) = 2 sqrt 5, exceeds 1. A parallel
+/// curve's extent in each direction is the curve's less its distance, so the top face spans
+/// y in [-4, 4] and x in [10 - (5 sqrt(5) / 2 - 1), 10 + (5 sqrt(5) / 2 - 1)].
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
+fn a_tangent_chain_is_one_chamfer_of_its_setbacks_at_every_station() {
     const SQRT_5: f64 = 2.236_067_977_499_79;
     all_fixes();
     let case = concat!(
@@ -4309,27 +4310,6 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
         assert!(rel(t.1, 1.0) < 1e-12);
         top = t.0;
     }
-    let (_k, before) = kernel_copy(&b);
-    let tolerance = rim
-        .iter()
-        .map(|&e| edge::tolerance(&before, before.edge_list()[e]).unwrap())
-        .fold(0.0, f64::max);
-    // At the widest wedge cos w = -1 / sqrt 5, sin w = 2 / sqrt 5. The kernel encloses it from
-    // above, its normals' cosine within a gap of `tolerance / (1 + 2)`, so the cos w it uses lies
-    // in [cos w - gap, cos w]; `unfolded_wedge`'s bound at each end of that range gives the rail's
-    // ellipse at each end, and the built one lies between.
-    let gap = tolerance / 3.0;
-    let ellipse = |cos_w: f64| {
-        let sin_w = (1.0 - cos_w * cos_w).sqrt();
-        let c = (1.0 + 2.0 * cos_w - 1000.0 * tolerance * sin_w) / (2.0 + cos_w);
-        let s = det::sin(det::acos(c));
-        let (r_top, r_wall) = ((2.0 - c) / s, (1.0 - 2.0 * c) / s);
-        let radius = 5.0 - r_wall;
-        let half_x = radius * SQRT_5 / 2.0;
-        let middle = 10.0 - r_top / 2.0;
-        [radius, middle + half_x, middle - half_x]
-    };
-    let ends = [ellipse(-1.0 / SQRT_5), ellipse(-1.0 / SQRT_5 - gap)];
     chamfer_sides(&b, &rim, &[top, top], 1.0, ChamferSecond::Distance(2.0)).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report:?}");
@@ -4342,15 +4322,165 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
             ((bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9).then_some(bx)
         })
         .unwrap();
-    // each measure between its values at the two ends, to 1e-8 of it
-    let between = |got: f64, i: usize| {
-        let (a, b) = (ends[0][i], ends[1][i]);
-        got >= a.min(b) - 1e-8 * a.abs() && got <= a.max(b) + 1e-8 * a.abs()
-    };
-    assert!(between(bx.max().y, 0), "{} {ends:?}", bx.max().y);
-    assert!(between(-bx.min().y, 0), "{} {ends:?}", bx.min().y);
-    assert!(between(bx.max().x, 1), "{} {ends:?}", bx.max().x);
-    assert!(between(bx.min().x, 2), "{} {ends:?}", bx.min().x);
+    // each extent to within the made body's largest edge tolerance (the top's rail lies within
+    // its tolerance of its curve)
+    let bound = made
+        .edge_list()
+        .iter()
+        .map(|&e| edge::tolerance(&made, e).unwrap())
+        .fold(0.0, f64::max);
+    let half_x = 5.0 * SQRT_5 / 2.0 - 1.0;
+    for (got, want) in [
+        (bx.max().y, 4.0),
+        (-bx.min().y, 4.0),
+        (bx.max().x, 10.0 + half_x),
+        (bx.min().x, 10.0 - half_x),
+    ] {
+        assert!(
+            (got - want).abs() <= bound,
+            "{got} against {want}, bound {bound}"
+        );
+    }
+}
+
+/// The kernel case `14283-chamfer-tangent-bore-edges` (#13710): a chamfer of 1 by 1 on the two
+/// curves where a bore of radius 25 meets a revolved cut, which end where the two faces are
+/// tangent (the corner's `check_nx1_degeneracy`: the side faces' normals parallel at the
+/// vertex, where a chamfer runs out). Setbacks held at every station do not run out there
+/// (their feet stay 2 apart at the vertex), so the chain stays today's chamfer of offsets,
+/// with the warning that says so, and builds its analytic volume: the body's 741105.5166023
+/// less the two offsets' wedges, 272.7938832, to the case's 0.03.
+#[test]
+fn a_chamfer_chain_ending_where_its_faces_are_tangent_keeps_its_offsets_and_says_so() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "14283-chamfer-tangent-bore-edges.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let curves = [
+        nearest_edge(
+            &b,
+            [-8.920266366476916, 23.353199686113832, 42.23357370337894],
+        ),
+        nearest_edge(
+            &b,
+            [-8.920266239232022, -23.353199910526428, 42.23357404687319],
+        ),
+    ];
+    assert_ne!(curves[0], curves[1]);
+    let made = blend(
+        &b,
+        Blend::Chamfer,
+        &curves,
+        &[1.0, 1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(made
+        .setbacks_kept
+        .iter()
+        .any(|&(_, why)| why == SetbacksKept::DegenerateEnd));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let v = volume(&b);
+    assert!(
+        (v - (741_105.516_602_3 - 272.793_883_2)).abs() < 0.03,
+        "{v}"
+    );
+}
+
+/// The kernel case `5835-chamfer-sloped-basin-1-mm-rim-2-two-edges` (#13710): the front and
+/// right top rim edges of a sloped basin chamfered 2, the front chamfer's leg running off the
+/// rim over the slab's front face. The setback path refuses the chain (not as setbacks proved
+/// to cross), so it is built as today's chamfer of offsets, with the warning naming the setback
+/// path's reason, and takes the case's analytic volume: the prismatoid's 144533.333333 less
+/// the strips Simpson's rule integrates exactly, 161.279149, to its 1e-6.
+#[test]
+fn a_chain_the_setback_path_refuses_builds_as_offsets_and_says_why() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "5835-chamfer-sloped-basin-1-mm-rim-2-two-edges.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let rim = [
+        nearest_edge(&b, [50.0, 1.0, 30.0]),
+        nearest_edge(&b, [80.0, 25.5, 30.0]),
+    ];
+    assert_ne!(rim[0], rim[1]);
+    let made = blend(&b, Blend::Chamfer, &rim, &[2.0, 2.0], &[], Corners::Filled).unwrap();
+    assert!(
+        made.setbacks_kept
+            .iter()
+            .any(|&(_, why)| matches!(why, SetbacksKept::Refused(Some(_)))),
+        "{:?}",
+        made.setbacks_kept
+    );
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert!(
+        rel(volume(&b), 144_372.054_184_239_12) < 1e-6,
+        "{}",
+        volume(&b)
+    );
+}
+
+/// A stop is no refusal of a routed chain's own (#13710): the setback path of the 5835 basin's
+/// rim (routed, and refused there: `a_chain_the_setback_path_refuses_builds_as_offsets_and_says_why`)
+/// cancelled from its token's `m`-th poll returns `Cancelled` with the token polled exactly once
+/// after that poll (as `a_cancelled_long_fillet_stops_promptly` reads it). A retry as offsets
+/// would poll the cancelled token again. `m` runs over fractions of the whole call's polls
+/// (counted on a token that never cancels), so some fall in the setback path's try, before
+/// its refusal.
+#[test]
+fn a_cancel_in_a_routed_chain_s_setback_path_passes_through_with_no_retry() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "5835-chamfer-sloped-basin-1-mm-rim-2-two-edges.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let load = || Body::from_record(&record, true).unwrap().0;
+    let b = load();
+    let rim = [
+        nearest_edge(&b, [50.0, 1.0, 30.0]),
+        nearest_edge(&b, [80.0, 25.5, 30.0]),
+    ];
+    let chamfer = |b: &Body| blend(b, Blend::Chamfer, &rim, &[2.0, 2.0], &[], Corners::Filled);
+    let whole = CancelToken::after_polls(u64::MAX);
+    within(&whole, || chamfer(&b)).unwrap();
+    let total = whole.polls().unwrap();
+    eprintln!("the routed chamfer polled {total}");
+    for m in [total / 32, total / 8, total / 3] {
+        let token = CancelToken::after_polls(m);
+        let fresh = load();
+        let r = within(&token, || chamfer(&fresh));
+        assert_eq!(r.map(|_| ()), Err(Error::Cancelled), "cancelled at {m}");
+        assert_eq!(token.polls(), Some(m + 1), "cancelled at {m} of {total}");
+    }
 }
 
 #[test]
@@ -7396,16 +7526,35 @@ fn both_flat_face_loops_of_a_notched_half_torus_round() {
 /// The volume a round of radius `r` (`chamfer: false`) or a chamfer of distance `r` takes off
 /// one rim of the upper half of a torus (ring radius `a`, tube radius `b`) cut by the plane
 /// through its axis' middle: the outer rim for `side` 1, the inner for -1. The blend is the
-/// revolved meridian blend of the tube's circle and the cut line, which meet square. Both are
-/// fixed by where the circle's and the line's offsets by `r` meet, the centre (x, r) with
-/// |x - a| = sqrt((b - r)^2 - r^2): the round is the circle about it, and the chamfer joins its
-/// feet, (x, 0) on the line and the point of the tube's circle along the centre's direction from
-/// the tube's centre. By Pappus, the volume is 2 pi times the first moment about the axis of the
+/// revolved meridian blend of the tube's circle and the cut line, which meet square. The round
+/// is fixed by where the circle's and the line's offsets by `r` meet, the centre (x, r) with
+/// |x - a| = sqrt((b - r)^2 - r^2): the round is the circle about it, from (x, 0) on the line to
+/// the point of the tube's circle along the centre's direction from the tube's centre. The
+/// chamfer holds its setbacks at every station (#13710): each foot a straight `r` from the rim
+/// (a + side b, 0) in the meridian plane, (a + side (b - r), 0) on the line and, a chord `r` up
+/// the tube's circle, the angle phi = 2 asin(r / 2b) from the rim, (a + side b cos phi,
+/// b sin phi); it joins the two. With `setbacks` false the chamfer is today's chamfer of offsets
+/// instead, joining the round's two contacts. By Pappus, the volume is 2 pi times the first moment about the axis of the
 /// region between the blend and the corner, integrated over z (the substitution
 /// z = h (1 - cos t) / 2 takes the square roots' ends smoothly).
-fn half_torus_rim_blend_takes(a: f64, b: f64, r: f64, side: f64, chamfer: bool) -> f64 {
-    let x = a + side * (det::powi(b - r, 2) - r * r).sqrt();
-    let foot = [a + (x - a) * b / (b - r), r * b / (b - r)];
+fn half_torus_rim_blend_takes(
+    a: f64,
+    b: f64,
+    r: f64,
+    side: f64,
+    chamfer: bool,
+    setbacks: bool,
+) -> f64 {
+    let (x, foot) = if chamfer && setbacks {
+        let phi = 2.0 * det::asin(r / (2.0 * b));
+        (
+            a + side * (b - r),
+            [a + side * b * det::cos(phi), b * det::sin(phi)],
+        )
+    } else {
+        let x = a + side * (det::powi(b - r, 2) - r * r).sqrt();
+        (x, [a + (x - a) * b / (b - r), r * b / (b - r)])
+    };
     let n = 20_000;
     let mut moment = 0.0;
     for i in 0..n {
@@ -7473,9 +7622,21 @@ fn both_flat_face_rims_of_a_large_half_torus_blend_to_their_closed_forms() {
             assert!(report.is_valid(), "{}", report.text);
             assert_eq!(body.solid_count().unwrap(), 1);
             let chamfer = kind == Blend::Chamfer;
+            // (#13710) the chamfer holds its setbacks at every station, except on the Ø1000 /
+            // Ø1 ring, whose setback path refuses both rims (`OutsideDomain`): they are built as
+            // today's chamfer of offsets, and the result says so
+            let kept = chamfer && b < 1.0;
+            let warned: Vec<_> = result.setbacks_kept.iter().map(|&(_, why)| why).collect();
+            if kept {
+                let outside =
+                    SetbacksKept::Refused(Some(solidcore::error::ErrorKind::OutsideDomain));
+                assert_eq!(warned, [outside; 2], "{kind:?} a {a} b {b}");
+            } else {
+                assert!(warned.is_empty(), "{kind:?} a {a} b {b}: {warned:?}");
+            }
             let expected = PI * PI * a * b * b
-                - half_torus_rim_blend_takes(a, b, r, 1.0, chamfer)
-                - half_torus_rim_blend_takes(a, b, r, -1.0, chamfer);
+                - half_torus_rim_blend_takes(a, b, r, 1.0, chamfer, !kept)
+                - half_torus_rim_blend_takes(a, b, r, -1.0, chamfer, !kept);
             let actual = volume(&body);
             assert!(
                 rel(actual, expected) < 1e-6,
@@ -7563,8 +7724,9 @@ fn a_half_torus_s_flat_rim_notched_beside_its_seam_rounds_at_every_gap() {
     let notch_centroid = notch_r + r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
     let expected = PI * PI * ring * tube * tube
         - notch
-        - half_torus_rim_blend_takes(ring, tube, r, -1.0, false)
-        - half_torus_rim_blend_takes(ring, tube, r, 1.0, false) * (2.0 * PI - chord) / (2.0 * PI)
+        - half_torus_rim_blend_takes(ring, tube, r, -1.0, false, false)
+        - half_torus_rim_blend_takes(ring, tube, r, 1.0, false, false) * (2.0 * PI - chord)
+            / (2.0 * PI)
         - notch_section * notch_centroid * notch_arc;
     let corners = 2.0 * (2.0 * (rim_area + notch_section) * 2.0 * r);
     assert!((expected - 6.3503282).abs() < 5e-7, "{expected}");
@@ -12105,6 +12267,167 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
     );
 }
 
+/// A routed chain's chamfer rolls over onto the next face where its foot crosses a tangent
+/// seam mid-edge (#13710, the deferred Join in `fillet_corner/topology/join.rs`). The 18823
+/// window case s1p65-top5p1: the chain of four edges along the wall's top chamfered 0.4 runs
+/// over the top's tangent seams (slope to r1 round, round to groove). Built as today's chamfer
+/// of offsets it has 27 faces, 70 edges and 46 vertices (the case's derivation). Its setbacks
+/// put the top's foot across each of the two seams partway along an edge, where the Join on
+/// the seam is deferred and the chamfer rolls onto the next face. Each such piece adds one
+/// face, its rib (one edge), the wall rail split at the rib's foot (an edge and a vertex),
+/// the top rail split at its other foot (an edge and a vertex) and the seam cut at that foot
+/// (an edge): +1 face, +3 edges, +2 vertices; two pieces give 29, 76 and 50, the genus kept
+/// (4 - 6 + 2 = 0). The body is closed and valid, with no warning.
+#[test]
+fn a_routed_chain_rolls_over_onto_the_next_face_at_each_seam_its_foot_crosses() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "18823-chain-and-wall-window-s1p65-top5p1-d0p4-bands-apart.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b38"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let chain: Vec<usize> = [
+        [2.2579133505932862, -9.31067840417481, 5.689321595825189],
+        [2.0088234181935745, -8.776506367000039, 5.1],
+        [1.6944143898890736, -8.102257875551375, 6.809353988713904],
+        [1.3819266007904916, -7.432129471376564, 7.3393808355079955],
+    ]
+    .into_iter()
+    .map(|p| nearest_edge(&b, p))
+    .collect();
+    let made = blend(&b, Blend::Chamfer, &chain, &[0.4; 4], &[], Corners::Filled).unwrap();
+    assert!(made.setbacks_kept.is_empty(), "{:?}", made.setbacks_kept);
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!(b.counts().unwrap(), [27 + 2, 70 + 6, 46 + 4]);
+}
+
+/// Setbacks proved to cross are retried as offsets and say so (#13710). The 2893 tilted
+/// cylinder's rim (axis (1, 0, 2)/sqrt5 through (0, 0, -10), r 5, cut at z = 10): the ellipse
+/// with semi-axes a = 5 sqrt5 / 2 along x and b = 5 along y, a tangent chain of two arcs and
+/// not in setbacks' exact class (the plane is not square to the axis), so routed. The edge is
+/// planar and horizontal, so every station plane is vertical and holds the ellipse's normal
+/// there: the top's foot is the edge point moved d inward along that normal, the inner
+/// parallel curve at d. That folds where d passes the radius of curvature, least at the x
+/// vertices, b² / a = 2 sqrt5 = 4.4721. An equal chamfer of 4.4 holds its setbacks
+/// everywhere (no warning); one of 4.6 folds by the x vertices, so its setbacks cross
+/// (`NoRoom(SetbacksCross)`): it is built as today's chamfer of offsets (the cylinder taken
+/// in, an ellipse again, no fold), with the `Cross` warning. Both closed and valid.
+#[test]
+fn setbacks_that_cross_past_the_rim_s_curvature_are_retried_as_offsets_and_say_so() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "2893-chamfer-two-distances-elliptical-rim.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let fold = 2.0 * 5.0_f64.sqrt();
+    for (d, crossed) in [(4.4, false), (4.6, true)] {
+        assert_eq!(d > fold, crossed);
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let rim = [
+            nearest_edge(&b, [10.0, 5.0, 10.0]),
+            nearest_edge(&b, [10.0, -5.0, 10.0]),
+        ];
+        assert_ne!(rim[0], rim[1]);
+        let made = blend(&b, Blend::Chamfer, &rim, &[d, d], &[], Corners::Filled).unwrap();
+        let cross = made
+            .setbacks_kept
+            .iter()
+            .any(|&(_, why)| why == SetbacksKept::Cross);
+        assert_eq!(cross, crossed, "{d}: {:?}", made.setbacks_kept);
+        if !crossed {
+            assert!(
+                made.setbacks_kept.is_empty(),
+                "{d}: {:?}",
+                made.setbacks_kept
+            );
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {report:?}");
+    }
+}
+
+/// A chamfer of setbacks whose chord would cut into the boss it lands on is not built on the
+/// setback path but as today's chamfer of offsets, and one that leaves the boss is (#13710). A plate (the box x -60..60,
+/// y 0..30, z 0..20) with a boss (the cylinder of radius R = 12.9034879 about the line x = 0,
+/// y = -c, c = 3.5383014, z 0..20) standing out of its front face y = 0: the concave edge is
+/// the line x = e = sqrt(R^2 - c^2), y = 0 (or its mirror image, x = -e). In each station plane (z = const) the plate's foot
+/// is p = (e + d1, 0) and the boss's is q, a chord d2 round the circle from the edge, the
+/// angle 2 asin(d2 / 2R) away. With 9 and 12 the line from q to p leaves the circle at q: the
+/// chamfer's section is the triangle of the edge, p and q less the circle's segment on the
+/// edge and q, and its material that over the 20 mm. With 12 and 15 the line from q towards
+/// p runs into the circle (q's outward normal makes an obtuse angle with p - q): that chamfer
+/// would gouge the boss, and the setback path does not build it (on this body it is refused
+/// before the station's gouge check, which `setback.rs`'s unit test and the SolidCraft
+/// kernel's carried-on boss chamfers pin), so it is today's, its offsets `(d2 - d1 cos a) / sin a` off the plate
+/// and `(d1 - d2 cos a) / sin a` off the boss at the edge's wedge a (cos a = c / R), its
+/// contacts the feet of the point that far from each.
+#[test]
+fn a_setback_chamfer_that_would_cut_into_its_boss_is_built_as_today_s() {
+    all_fixes();
+    let (big, c, h) = (12.90348790056394_f64, 3.538301415494109_f64, 20.0);
+    let e = (big * big - c * c).sqrt();
+    let a0 = det::atan2(c, e); // the edge's angle about the boss's axis
+    let segment = |turn: f64| 0.5 * big * big * (turn - det::sin(turn));
+    let triangle = |p: (f64, f64), q: (f64, f64)| 0.5 * ((p.0 - e) * q.1 - (q.0 - e) * p.1).abs();
+    let setbacks = |d1: f64, d2: f64| {
+        let turn = 2.0 * det::asin(d2 / (2.0 * big));
+        let q = (big * det::cos(a0 - turn), -c + big * det::sin(a0 - turn));
+        let p = (e + d1, 0.0);
+        // q's outward normal against the chord back to p: positive where the chord leaves
+        let leaves = (p.0 - q.0) * q.0 + (p.1 - q.1) * (q.1 + c);
+        (triangle(p, q) - segment(turn), leaves > 0.0)
+    };
+    let offsets = |d1: f64, d2: f64| {
+        let (cos, sin) = (c / big, e / big);
+        let (rp, rb) = ((d2 - d1 * cos) / sin, (d1 - d2 * cos) / sin);
+        let oy = -rp + c;
+        let ox = ((big + rb).powi(2) - oy * oy).sqrt();
+        let p = (ox, 0.0);
+        let q = (ox * big / (big + rb), -c + oy * big / (big + rb));
+        let turn = a0 - det::atan2(q.1 + c, q.0);
+        triangle(p, q) - segment(turn)
+    };
+    for (d1, d2, gouges) in [(9.0, 12.0, false), (12.0, 15.0, true)] {
+        let (area, leaves) = setbacks(d1, d2);
+        assert_eq!(leaves, !gouges, "{d1} and {d2}");
+        let plate = make_box([-60.0, 0.0, 0.0], [120.0, 30.0, h]).unwrap();
+        let boss = make_cylinder([0.0, -c, 0.0], big, h).unwrap();
+        let b = solidcore_ops::boolean::boolean(plate, boss, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        // the edge at x = -e, the mirror image of the one described: the boss's seam lies along
+        // +x, so its foot there stays on one face
+        let edge = nearest_edge(&b, [-e, 0.0, 0.5 * h]);
+        let [f, g] = edge_faces_along(&b, edge, [0.0, -1.0, 0.0]).unwrap();
+        let front = if f.1 > g.1 { f.0 } else { g.0 };
+        chamfer_sides(&b, &[edge], &[front], d1, ChamferSecond::Distance(d2)).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d1} and {d2}: {report:?}");
+        let want = h * if gouges { offsets(d1, d2) } else { area };
+        let added = volume(&b) - before;
+        assert!(
+            rel(added, want) < 1e-7,
+            "{d1} and {d2}: added {added} against {want}"
+        );
+    }
+}
+
 /// #23834's part: a base 40 x 30 x 3, a wall 2 thick and 17 tall from x = 18 to 20, and a rib
 /// 3.5 x 1.2 standing out from the wall's face to x = 14.5, from z = 3 up to its top at z = 15.
 /// The two edges where the rib meets the wall are rounded r 1.25 first (concave: each round
@@ -14967,20 +15290,25 @@ fn split_disc_rim_chamfered(both: bool) -> Body {
 /// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
 /// as a planar one is, rather than refused as larger than its faces allow at the largest size
 /// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
-/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
-/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
-/// about it. What each takes off, slice by slice through the cones, is the closed form below,
-/// the same on both edges.
+/// seams at x = 25. A round rolls on the plane and the cylinder at the edge: the spine at `d`
+/// from both, the rails its feet, the arc about it. A chamfer is of setbacks (#13710: a plane
+/// and a cylinder whose axis lies in it are not setbacks' exact class): its feet stand `d`
+/// from the edge in the plane square to it, `P = E + d x` on the split face and `Q` on the
+/// circle with `|Q - E| = d` (central angle `t = 2 asin(d / 2R)`), and it cuts the chord
+/// between them, a section of `d R sin(t) / 2 + R^2 (t - sin t) / 2` along the cylinder; in the
+/// cones, the half disc of radius `25 - (z - 9)` (or `25 - (1 - z)`) on E's side of that chord.
+/// What each takes off, slice by slice through the cones, is the closed form below, the same
+/// on both edges.
 #[test]
 fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
     all_fixes();
     for x in [-25.0, 25.0] {
         for (both, kind, d, removed) in [
-            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
-            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
-            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
-            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
-            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (false, Blend::Chamfer, 0.4, 0.732_605_918_6),
+            (true, Blend::Chamfer, 0.4, 0.663_104_063_3),
+            (false, Blend::Chamfer, 0.5, 1.149_630_105_2),
+            (false, Blend::Chamfer, 2.0, 19.412_855_411_6),
+            (true, Blend::Chamfer, 2.0, 18.574_922_451_9),
             (true, Blend::Round, 0.4, 0.288_027_579_4),
             (false, Blend::Round, 0.5, 0.504_564_681_1),
             (false, Blend::Round, 2.0, 9.243_631_012_4),
@@ -15000,6 +15328,86 @@ fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
                 "{at}: took off {took}, not {removed}"
             );
         }
+    }
+}
+
+/// #13710: a chamfer of setbacks on an acute edge whose chord points into the retained face.
+/// A rod of radius `R = 25` and length 10, cut by the plane x = -20 (the part with x <= -20):
+/// the straight edge at `E = (-20, 15)` meets the cylinder at a wedge of `acos(0.8)`, about
+/// 36.9 degrees, and a plane and a cylinder whose axis lies in it are not setbacks' exact
+/// class, so the chamfer is routed through setbacks. Its feet stand `d_p` from the edge on the
+/// plane, `P = E - d_p y`, and `d_c` on the cylinder, `Q` on the circle with `|Q - E| = d_c`
+/// (central angle `t = 2 asin(d_c / 2R)`, towards (-25, 0)). With `d_c cos w > d_p` (1 and 3:
+/// 2.4 > 1) or `d_p cos w > d_c` (3 and 1) the chord from one foot leans back towards the
+/// retained face, past the square to the edge. Either way the chamfer takes off the triangle
+/// `E P Q` and the circular segment on the chord `E Q`, over the rod's length.
+#[test]
+fn an_acute_edge_chamfered_by_setbacks_cuts_the_triangle_of_its_feet() {
+    all_fixes();
+    let r = 25.0;
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let e = [-20.0, 15.0];
+    let phi = det::atan2(e[1], e[0]);
+    let cap = 10.0 * 0.5 * r * r * {
+        let a = 2.0 * det::acos(0.8);
+        a - det::sin(a)
+    };
+    for (dp, dc) in [(1.0, 3.0), (3.0, 1.0), (1.0, 1.0), (2.0, 2.0)] {
+        let b = extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // the part behind the plane x = -20 (its normal y cross z = x points out of what is kept)
+        let tool = solidcore_ops::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [-20.0, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        let body = solidcore_ops::split::split_body(&b, &tool)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!((volume(&body) - cap).abs() < 1e-9, "{}", volume(&body));
+        let t = 2.0 * det::asin(dc / (2.0 * r));
+        let p = [e[0], e[1] - dp];
+        let q = [r * det::cos(phi + t), r * det::sin(phi + t)];
+        let triangle = 0.5 * ((p[0] - e[0]) * (q[1] - e[1]) - (p[1] - e[1]) * (q[0] - e[0])).abs();
+        let removed = 10.0 * (triangle + 0.5 * r * r * (t - det::sin(t)));
+        let edge = edge_at(&body, [-20.0, 15.0, 5.0]);
+        // the plane's outward normal is +x; the cylinder's here, (-0.8, 0.6), is not
+        chamfer_sides_facing(
+            &body,
+            &[edge],
+            dp,
+            ChamferSecond::Distance(dc),
+            [1.0, 0.0, 0.0],
+        )
+        .unwrap_or_else(|err| panic!("{dp} / {dc}: {err}"));
+        body.check_solid().unwrap();
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "{dp} / {dc}"
+        );
+        let took = cap - volume(&body);
+        assert!(
+            (took - removed).abs() < 1e-8,
+            "{dp} / {dc}: took off {took}, not {removed}"
+        );
     }
 }
 

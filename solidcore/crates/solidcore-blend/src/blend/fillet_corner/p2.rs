@@ -111,7 +111,9 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, VariableRadiusFs};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, FilletSetUp, SolverFailure};
+use crate::error::blend::{
+    BlendFailure, CornerInput, CornerPatchMiss, CornerStep, FilletSetUp, SolverFailure,
+};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionObject;
@@ -311,19 +313,25 @@ impl FilletCorner {
     /// a classification object that is not an edge use, and for a cross section at the
     /// vertex with no fillet geometry on either of its edge uses; those of the side
     /// surface's extension; [`SolidError::Unported`] (module docs).
+    /// [`BlendFailure::CornerUnbuildable`] with [`CornerStep::ChamferMitreEndsOnSideFace`]
+    /// where the blend whose rail meets the side edge nearer the vertex is a chamfer of
+    /// setbacks (not upstream, #13710), before anything changes.
     pub fn adjust_concave_corner_topology(&mut self, env: &mut CornerEnv<'_>) -> Result<()> {
+        let solvers = &*env.solvers;
         self.adjust_concave_corner_topology_with(
             env.k,
             env.target,
             env.pseudo,
             env.corner,
             &mut env.exec.extended_surfaces_map,
+            &|id| solvers.get(id.0 as usize).is_some_and(chamfer_of_setbacks),
         )
     }
 
     /// [`FilletCorner::adjust_concave_corner_topology`] against explicit objects: the
     /// executive's kernel, target and pseudo-B-rep, this corner's identity and the
     /// executive's extended-surface map (the legacy [`CornerEnv`] or a live session).
+    /// `setbacks` tells whether a fillet solver is a chamfer of setbacks.
     ///
     /// # Errors
     ///
@@ -336,6 +344,7 @@ impl FilletCorner {
         pseudo: &mut FilletBrep,
         corner: Option<FilletCornerId>,
         extended_surfaces: &mut BTreeMap<FaceId, Surface>,
+        setbacks: &dyn Fn(FilletSolverId) -> bool,
     ) -> Result<()> {
         // Find the fillet vertex to be adjusted, pAdjustVert.
         // It's the only SM_FV_RAIL_X_EDGEUSE.
@@ -409,6 +418,23 @@ impl FilletCorner {
         } else {
             (fillet_geom1, fillet_geom2, vu1, vu2)
         };
+        // Not upstream (#13710): the smaller blend (its rail meets the side edge nearer the
+        // vertex) a chamfer of setbacks. A round is tangent
+        // to its face at its rail, so the side face's continuation past the side edge is the
+        // smaller round's own continuation, and the gap filled on it is the round's. A
+        // chamfer's continuation is its own plane: the two chamfers' mitre runs on past the
+        // smaller one's rail and ends on the larger one's rail on its own face, and the
+        // smaller chamfer's plane cuts that face back to the side edge. Filled on the side
+        // face's continuation instead, the gap left a step on that face's plane behind the
+        // vertex, in what was material, a face neither chamfer makes. That corner is not
+        // built yet: it is refused, before anything changes, rather than built wrong.
+        let small_is_setbacks = pseudo.geom(small_fg)?.fillet_solver().is_some_and(setbacks);
+        if small_is_setbacks {
+            return Err(SolidError::blend(
+                OP_CONCAVE_TOPO,
+                BlendFailure::CornerUnbuildable(CornerStep::ChamferMitreEndsOnSideFace),
+            ));
+        }
         let side_face = if near1 {
             eu1::face(target, side_eu1)?
         } else {
@@ -546,6 +572,11 @@ impl FilletCorner {
 
         Ok(())
     }
+}
+
+/// Whether `fs` is a chamfer of setbacks held at every station.
+pub(crate) fn chamfer_of_setbacks(fs: &FilletSolver) -> bool {
+    fs.chamfer.is_some_and(|c| c.is_setbacks())
 }
 
 impl FilletCorner {
