@@ -2712,22 +2712,60 @@ fn by_nesting(
             let h = dot(sub(*x, p), n);
             h * h <= 4.0 * SAME_CORNER * SAME_CORNER * size
         };
+        // Where a corner of a piece lies round the given facet's edge: at its own corners 0, 1
+        // and 2, or a part of the way along one of its sides (a split puts a corner within the
+        // weld of a side). A corner elsewhere has none.
+        let sides_of_g = [(p, q), (q, r), (r, p)];
+        let round = |i: u32| -> Option<f64> {
+            if let Some(k) = g.iter().position(|c| *c == i) {
+                return Some(k as f64);
+            }
+            let x = points.get(i as usize)?;
+            let mut best: Option<(f64, f64)> = None;
+            for (k, (u, v)) in sides_of_g.iter().enumerate() {
+                let side = sub(*v, *u);
+                let long = dot(side, side);
+                if long <= 0.0 {
+                    continue;
+                }
+                let t = dot(sub(*x, *u), side) / long;
+                if !(t > 0.0 && t < 1.0) {
+                    continue;
+                }
+                let off = sub(
+                    *x,
+                    [u[0] + t * side[0], u[1] + t * side[1], u[2] + t * side[2]],
+                );
+                let d = dot(off, off);
+                if d <= 4.0 * SAME_CORNER * SAME_CORNER && best.is_none_or(|(e, _)| d < e) {
+                    best = Some((d, k as f64 + t));
+                }
+            }
+            best.map(|(_, at)| at)
+        };
         let mut found = None;
         for (me, t) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
             charge(&mut work, 1, cancelled)?;
-            let m = normal(t);
-            let along = dot(n, m);
             let corners_on = t
                 .iter()
                 .filter_map(|i| points.get(*i as usize))
                 .filter(|x| on_plane(x))
                 .count();
-            // Facing the plane's way or against it, not standing across it.
-            let facing = along * along >= 0.25 * size * dot(m, m);
-            if size > 0.0 && corners_on == 3 && facing && within(centre(t)) {
-                found = Some((*me, along));
-                break;
+            if !(size > 0.0 && corners_on == 3 && within(centre(t))) {
+                continue;
             }
+            // A piece whose corners all lie round the edge runs the given facet's way when they
+            // go round it forward, one turn in all (three), and against it when backward (two
+            // turns, six): however much a narrow piece leans off the plane. Only a piece with a
+            // corner inside is judged by its normal.
+            let [Some(a), Some(b), Some(c)] = t.map(round) else {
+                found = Some((*me, dot(n, normal(t))));
+                break;
+            };
+            let step = |from: f64, to: f64| (to - from).rem_euclid(3.0);
+            let turns = step(a, b) + step(b, c) + step(c, a);
+            found = Some((*me, if turns < 4.5 { 1.0 } else { -1.0 }));
+            break;
         }
         if let Some(slot) =
             found.and_then(|(me, along)| given_votes.get_mut(me).map(|s| (s, along)))

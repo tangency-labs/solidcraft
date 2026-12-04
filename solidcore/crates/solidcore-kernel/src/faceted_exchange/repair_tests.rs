@@ -1675,6 +1675,48 @@ fn a_facet_split_on_all_three_sides_still_counts_its_way() {
 }
 
 #[test]
+fn a_narrow_facet_split_off_its_plane_keeps_its_way() {
+    // CodeRabbit's case: the base A-C-B is 0.2 µm wide (C 0.2 µm off A-B) and is split at M,
+    // half the weld above A-B. Its pieces lean far off its plane, yet they run its way, so it
+    // keeps its vote; with A-M-D and C-A-D given reversed it is one of three votes out of five,
+    // and the tetrahedron stays a solid, its volume added.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+    points.extend([
+        [4.0, 4.0, 4.0],
+        [6.0, 4.0, 4.0],
+        [4.9, 4.0002, 4.0],
+        [4.0, 4.0, 6.0],
+        [5.0, 4.0, 4.0005],
+    ]);
+    // The closed tetrahedron the repair should make, and the facets as given.
+    let mut closed = vec![
+        [a, c, m],
+        [m, c, b],
+        [a, m, d],
+        [m, b, d],
+        [b, c, d],
+        [c, a, d],
+    ];
+    let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
+    if volume(&points, &closed) < 0.0 {
+        for t in closed.iter_mut().chain(tetra.iter_mut()) {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &closed);
+    assert!(solid > 1e-4 && solid < 2e-4, "{solid}");
+    for t in tetra.iter_mut().skip(1).step_by(3) {
+        t.swap(1, 2);
+    }
+    triangles.extend(tetra);
+    let r = repaired(&points, &triangles);
+    // Turned inward, it would take `solid` away: 2.7e-4 mm³ from the right answer.
+    assert_solid(&r, 1000.0 + solid, 1e-9);
+}
+
+#[test]
 fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
     // A tetrahedron given looking out inside a box (material over material, kept as given): its
     // facet A-B-C meets two facets that run to M, halfway along A-B, so the repair splits it. The
