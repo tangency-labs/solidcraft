@@ -52,7 +52,7 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
              which the {op} does not build; move the feature clear of the edge"
         )),
         // solidcore's one construction: a face curves tighter than the wall is thick.
-        SmError::WallFolds { largest } => KernelError::WallFolds { op: op.to_string(), largest },
+        SmError::WallFolds { largest, at } => KernelError::WallFolds { op: op.to_string(), largest, at },
         // A face the drafted face runs into without meeting it, a hole's wall near the side
         // (#19686): the draft trims only the faces around the drafted one.
         SmError::DraftCutsThrough { at: [x, y, z], depth } => KernelError::Invalid(format!(
@@ -256,7 +256,7 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
 pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, mut builds: impl FnMut(f64) -> bool) -> KernelError {
     let largest = match failure {
-        SmError::WallFolds { largest } => *largest,
+        SmError::WallFolds { largest, .. } => *largest,
         _ => None,
     };
     let walls = thinner_walls(thickness, largest);

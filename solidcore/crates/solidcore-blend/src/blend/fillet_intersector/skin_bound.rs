@@ -87,7 +87,7 @@
 //! Deviations: not upstream. No recursion: the pieces wait on a work list, at most
 //! [`MAX_PIECES`] per span.
 
-use crate::geom::certified::above;
+use crate::geom::certified::{above, next_down, next_up};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, EFF_ZERO};
@@ -418,6 +418,128 @@ fn quotient_range(n: &Poly, d: &Poly, bi: &Binomials) -> Result<Option<(f64, f64
         hi = hi.max(q_hi + gamma(1) * q_hi.abs());
     }
     Ok((lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
+}
+
+/// Encloses the radius about the stored centre curve at the same longitudinal
+/// parameter over the skin's full natural domain. This checks the NURBS fit
+/// against the traced spine, including the portions used for trimming.
+pub(crate) fn round_within_radius(
+    k: &Kernel,
+    skin: &crate::nurbs::b_spline_surface::BSplineSurface,
+    centre: &crate::nurbs::b_spline_curve::BSplineCurve,
+    radius: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::srf_basic::Surface as Net;
+    if !(tolerance > 0.0 && radius > tolerance && radius.is_finite()) {
+        return Ok(false);
+    }
+    let Some(curve) = centre.gw_nurb() else {
+        return Ok(false);
+    };
+    let extent = skin.natural_uv_domain();
+    let span = centre.natural_interval();
+    if extent.min().x < span.min() || extent.max().x > span.max() {
+        return Ok(false);
+    }
+    // A tensor net constant in v represents the centre in its original u
+    // parameters, without fitting or reparameterising it.
+    let net = Net::new(
+        curve.cpts().iter().map(|&p| vec![p, p]).collect(),
+        curve.degree(),
+        1,
+        curve.knots().to_vec(),
+        vec![
+            extent.min().y,
+            extent.min().y,
+            extent.max().y,
+            extent.max().y,
+        ],
+    )?;
+    let origin = centre.evaluate_point(span.min())?;
+    let (skin, _) = pieces_about(k, &Surface::from(skin.copy()), None, origin)?;
+    let (mut spine, _) = pieces_about(
+        k,
+        &Surface::from(BSplineSurface::from_nurb(net, false)),
+        None,
+        origin,
+    )?;
+    spine.sort_by(|a, b| a.uv[1].total_cmp(&b.uv[1]));
+    let lower = next_up(radius - tolerance);
+    let upper = next_down(radius + tolerance);
+    let limit_lo = next_up(lower * lower);
+    let limit_hi = next_down(upper * upper);
+    let bi = Binomials::new();
+    let mut pairs = 0;
+    for patch in &skin {
+        k.check_cancelled(OP)?;
+        let [start, end, _, _] = patch.uv;
+        let mut covered = start;
+        for axis in spine
+            .iter()
+            .skip(spine.partition_point(|p| p.uv[1] <= start))
+        {
+            if axis.uv[0] >= end {
+                break;
+            }
+            let lo = start.max(axis.uv[0]);
+            let hi = end.min(axis.uv[1]);
+            pairs += 1;
+            if lo > covered || hi <= lo || pairs > crate::query::distance_bound::MAX_PATCHES {
+                return Ok(false);
+            }
+            let [x, y, z, w] = over_radius_span(patch, lo, hi);
+            let [a, b, c, d] = over_radius_span(axis, lo, hi);
+            let weight = w.mul(&d, &bi)?;
+            let square = |p: &Poly, q: &Poly| -> Result<Poly> {
+                let delta = p.mul(&d, &bi)?.add_scaled(&w.mul(q, &bi)?, -1.0, &bi)?;
+                delta.mul(&delta, &bi)
+            };
+            let distance = square(&x, &a)?
+                .add_scaled(&square(&y, &b)?, 1.0, &bi)?
+                .add_scaled(&square(&z, &c)?, 1.0, &bi)?;
+            if !quotient_range(&distance, &weight.mul(&weight, &bi)?, &bi)?
+                .is_some_and(|(min, max)| min >= limit_lo && max <= limit_hi)
+            {
+                return Ok(false);
+            }
+            covered = hi;
+        }
+        if covered != end {
+            return Ok(false);
+        }
+    }
+    Ok(!skin.is_empty())
+}
+
+/// Restriction to the common knot span. The two ratios used by de Casteljau
+/// carry the rounding of a difference and division. Two splits of a degree-p
+/// row, including the relative coordinate of the second split, are covered by
+/// gamma(24(p+1)) of the original coefficient magnitude.
+fn over_radius_span(piece: &Piece, lo: f64, hi: f64) -> [Poly; 4] {
+    let [start, end, _, _] = piece.uv;
+    let u = |t: f64| ((t - start) / (end - start)).clamp(0.0, 1.0);
+    let (a, b) = (u(lo), u(hi));
+    piece.h.each_ref().map(|p| {
+        if (lo, hi) == (start, end) {
+            return Poly {
+                p: p.clone(),
+                e: piece.err,
+            };
+        }
+        // Use the larger range for the first split. The next relative
+        // parameter then divides by at least 1/2, even next to a knot.
+        let restricted = if b >= 0.5 {
+            p.split_u(b).0.split_u(a / b).1
+        } else {
+            p.split_u(a).1.split_u((b - a) / (1.0 - a)).0
+        };
+        Poly {
+            p: restricted,
+            e: piece.err + gamma(24 * (p.degrees().0 + 1)) * (p.max_abs_coefficient() + piece.err),
+        }
+    })
 }
 
 impl BallFamily {
@@ -980,6 +1102,39 @@ pub(super) mod tests {
             })
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn radius_fit_checks_between_sections_and_at_spine_knots() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::SurfaceKind;
+        let spine = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.8, 0.0, 0.0, NOW),
+                CPoint::new(0.9999999999, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 0.8, 0.9999999999, 1.0, 1.0],
+        )
+        .unwrap();
+        let spine = BSplineCurve::from_gw_nurb(3, &spine);
+        let k = Kernel::default();
+        // A cubic bulge vanishes at both ends and at the midpoint.
+        let exact = bulged_tube(0.5, 0.0);
+        let wrong = bulged_tube(0.5, 0.004);
+        for (surface, inside) in [(exact, true), (wrong, false)] {
+            let SurfaceKind::BSpline(surface) = surface.kind() else {
+                panic!("the tube has a B-spline net");
+            };
+            assert_eq!(
+                round_within_radius(&k, surface, &spine, 0.5, 4e-5).unwrap(),
+                inside
+            );
+        }
     }
 
     fn ball(x: f64, r: f64) -> Ball {

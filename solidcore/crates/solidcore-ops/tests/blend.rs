@@ -14214,6 +14214,103 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
     }
 }
 
+/// SolidCraft #25576 (the case #19679 left): a sphere r 2 cut flat at z = 1.2 (its rim a circle
+/// r 1.6), a notch r 0.19 from z = -0.4 up through the rim, its axis at 1.6 (cos a, sin a), then
+/// R0.22 on the rim (its smooth chain: every edge it is split into) and on the notch's edge on the flat, the notch
+/// built as SolidCraft's cylinder is (its circle from 0.6131 rad). Before the notch the body is a solid of
+/// revolution about z, so where the notch lies along the rim cannot change the result: turned
+/// by t about z, the part is the first one turned by t. At a = 6.805 degrees the notch's side
+/// lies beside the sphere's seam meridian and the round failed ("failure to calculate
+/// intersection of fillet surface with side face"); 20 and 45 degrees further on it built, both
+/// to 29.823861188 (0.53.0 and main 23ccfa4da2). All three build valid, to that volume and to
+/// each other's; and the one beside the seam, its sphere's seam left turned, takes a cut after it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
+fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
+    all_fixes();
+    // the notch as SolidCraft's `solid.cylinder` makes it: its circle from SEAM_ANGLE
+    // (0.6131 rad) about +z, extruded up
+    let notch = |axis: [f64; 2]| {
+        let circle = Curve::Arc {
+            center: [axis[0], axis[1], -0.4],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.19,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.6,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let mut volumes = Vec::new();
+    for turn in [20.0_f64, 45.0, 0.0] {
+        // the issue's own coordinates at no turn, the same turned about z otherwise
+        let (c, s) = if turn == 0.0 {
+            (1.0, 0.0)
+        } else {
+            let t = turn.to_radians();
+            (det::cos(t), det::sin(t))
+        };
+        let at = |[x, y]: [f64; 2]| [c * x - s * y, s * x + c * y];
+        let axis = at([1.588_729_631_161_595, 0.189_573_624_402_610_83]);
+        let pick = at([1.400_067_987_461_155_7, 0.167_061_756_504_800_82]);
+        let sphere = solidcore_ops::make_sphere([0.0; 3], 2.0).unwrap();
+        let cut = solidcore_ops::boolean::boolean(
+            sphere,
+            make_box([-3.0, -3.0, 1.2], [6.0, 6.0, 2.0]).unwrap(),
+            solidcore_ops::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let part =
+            solidcore_ops::boolean::boolean(cut, notch(axis), solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        // the issue's two picks, the rim's and the notch's edge on the flat, each with its smooth
+        // chain, as SolidCraft's fillet takes them: the rim is split where the sphere's seam
+        // crosses it (into a piece 0.00002 long beside the notch, before the turn)
+        let rim = at([0.0, -1.6]);
+        let picks = [
+            edge_at(&part, [rim[0], rim[1], 1.2]),
+            edge_at(&part, [pick[0], pick[1], 1.2]),
+        ];
+        let edges = tangent_chain(&part, None, &picks, &[], PI / 90.0)
+            .unwrap()
+            .members;
+        blend(&part, Blend::Round, &edges, &[0.22], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("turned {turn}: {e:?}"));
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "turned {turn}"
+        );
+        let v = volume(&part);
+        assert!((v - 29.823_861_188).abs() < 1e-6, "turned {turn}: {v}");
+        volumes.push(v);
+        // beside the seam the sphere's seam is left turned into the notch's gap: the body takes
+        // the next operation as any other, here a unit cube cut from its middle (wholly inside
+        // it, so it takes off exactly 1)
+        if turn == 0.0 {
+            let cube = make_box([-0.5, -0.5, -0.5], [1.0, 1.0, 1.0]).unwrap();
+            let cut =
+                solidcore_ops::boolean::boolean(part, cube, solidcore_ops::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+            assert!((volume(&cut) - (v - 1.0)).abs() < 1e-6, "{}", volume(&cut));
+        }
+    }
+    for v in &volumes {
+        assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");
+    }
+}
+
 /// A 20 x 20 x 10 block with the corner under V = (0, 0, 10) cut off by the plane
 /// x + y + z = 10 through V, so four edges meet at V: the top's edges along x and y and the
 /// cut's edges down the faces x = 0 and y = 0. The cut is the tetrahedron (0, 0, 0),
@@ -14609,4 +14706,575 @@ fn a_rail_past_the_end_of_its_side_edge_at_a_vertex_of_four_edges_is_refused_in_
         [0.0, 0.0, 10.0],
         "has a rail whose end was not found on the edge between its other face and the face",
     );
+}
+
+/// A disc of radius 25 and height 10, its top rim chamfered 1 and, with `both`, its bottom rim
+/// too, split along its diameter in the plane y = 0: the half with y >= 0. The disc's cylinder
+/// and the rim chamfers' cones start their turn at +X, so the split edge at x = 25 lies on
+/// their seams. Each straight edge where the split face meets the cylinder ends on the cones,
+/// 1 wide.
+fn split_disc_rim_chamfered(both: bool) -> Body {
+    let r = 25.0;
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let b = extrude(
+        &circle,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let mut rims = vec![[0.0, r, 10.0]];
+    if both {
+        rims.push([0.0, r, 0.0]);
+    }
+    for rim in rims {
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[edge_at(&b, rim)],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    // the part behind the plane y = 0 (its normal x cross z = -y points out of what is kept)
+    let tool = solidcore_ops::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-100.0, 100.0], [-100.0, 100.0]],
+    };
+    solidcore_ops::split::split_body(&b, &tool)
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// #26203: a chamfer or round on either straight edge of a rim-chamfered disc split in half,
+/// on the edge at x = -25 and on the one at x = 25 that lies on the cylinder's and the cones'
+/// seams. Wider than the rim chamfers' cones, the blend runs past the cones' edges at its ends
+/// onto the top and bottom faces: its wedge, run on through the cones, is cut off by the
+/// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
+/// as a planar one is, rather than refused as larger than its faces allow at the largest size
+/// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
+/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
+/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
+/// about it. What each takes off, slice by slice through the cones, is the closed form below,
+/// the same on both edges.
+#[test]
+fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
+    all_fixes();
+    for x in [-25.0, 25.0] {
+        for (both, kind, d, removed) in [
+            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
+            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
+            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
+            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
+            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (true, Blend::Round, 0.4, 0.288_027_579_4),
+            (false, Blend::Round, 0.5, 0.504_564_681_1),
+            (false, Blend::Round, 2.0, 9.243_631_012_4),
+            (true, Blend::Round, 2.0, 8.690_545_619_9),
+        ] {
+            let at = format!("{kind:?} {d} on x = {x} (both rims {both})");
+            let b = split_disc_rim_chamfered(both);
+            let before = volume(&b);
+            let e = edge_at(&b, [x, 0.0, 4.5]);
+            blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            b.check_solid().unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            let took = before - volume(&b);
+            assert!(
+                (took - removed).abs() < 1e-8,
+                "{at}: took off {took}, not {removed}"
+            );
+        }
+    }
+}
+
+/// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]):
+///
+/// 1. On a clean 90° L-block (`30 x 30 x 10` less a `15 x 15 x 10` notch at `x > 15, y > 15`,
+///    volume `6750`, perimeter `L0 = 120`, 5 convex and 1 reflex 90° corners), rounding all 6 top
+///    edges (`Mitre`, group 0) together with all 6 bottom edges + the convex vertical edge at
+///    `(30, 15)` (`Auto`, group 1) at `r = 2` keeps the top reflex corner `(15, 15, 10)` Mitred
+///    while sweeping the bottom reflex corner `(15, 15, 0)` as a 90° horn torus; flipping the
+///    groups sweeps top and mitres bottom.
+///    Closed-form volume: with `A = 1 - pi/4` and `M = 5/6 - pi/4`, a Mitred loop removes
+///    `120 r^2 A - 8 r^3 M`, a Swept loop removes `120 r^2 A - (10 - pi/2) r^3 M`, and the
+///    vertical edge at `(30, 15)` (meeting both loops in radius-`r` sphere octants) removes an
+///    additional `(H - 2 r) r^2 A + 2 (2/3 - pi/6) r^3` (`H = 10`, `r = 2`).
+///    Topology: 8 planes + 12 horizontal rounds + 1 vertical round + 2 sphere octants + 1 horn
+///    torus = 24 faces, 49 edges, 27 vertices (`27 - 49 + 24 = 2`).
+/// 2. Explicit `Turn::Swept` on group 0 refuses the convex top corners even when `options.turn`
+///    is `Turn::Mitre`.
+/// 3. Descending-group `Auto -> Mitre` fallback: on a `60 x 40 x 25` block with a wide `10 x 10`
+///    notch on the bottom `-Y` edge (group 0 `Auto`, sweeps cleanly at `r = 2.8`) and a narrow
+///    `4.8 x 2.4` notch on the top `+Y` edge (group 1 `Auto`, side edges `2.4 < 2.8` must fall
+///    back to `Mitre`), only group 1 demotes to `Mitre` while group 0's bottom turns stay Swept.
+/// 4. Collinear split-edge merge (`without_splits_at_picks`): on a U-block (`45 x 30 x 10` less a
+///    `15 x 15 x 10` cutout at `x in [15, 30], y in [15, 30]`) split across `x = 22.5`, merging
+///    the left rim half (`Mitre`, group 0) with the right rim half (`Auto`, group 1) preserves
+///    endpoint turn ownership: `(15, 15, 10)` stays Mitred while `(30, 15, 10)` sweeps.
+#[test]
+fn blend_with_turns_preserves_per_corner_turn_by_group() {
+    use solidcore_ops::{
+        blend_ordered_with_turns, blend_with_turns,
+        boolean::boolean,
+        split::{split_faces, Tool},
+        BooleanOp, EdgeTurn, PointClass,
+    };
+    all_fixes();
+
+    let make_l_block = || -> Body {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            [30.0, 15.0, 0.0],
+            [15.0, 15.0, 0.0],
+            [15.0, 30.0, 0.0],
+            [0.0, 30.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let dist_to_surface = |b: &Body, p: [f64; 3]| -> f64 {
+        let (rec, order) = b.to_record().unwrap();
+        let faces: Vec<usize> = (0..rec.faces.len()).collect();
+        b.closest_to_point(&order, &faces, &[], p)
+            .unwrap()
+            .unwrap()
+            .distance
+    };
+    let is_inside = |b: &Body, p: [f64; 3]| b.classify_point(p).unwrap() == PointClass::Inside;
+
+    // Reflex corner B at (15, 15): material bisector (-1/sqrt(2), -1/sqrt(2)).
+    // At radial distance s = 1 along that bisector (r = 2, u = 1/sqrt(2)):
+    // - Swept 90° horn torus sits at z = 8 + sqrt(3) (top) / 2 - sqrt(3) (bottom);
+    // - Mitred cylinders meet at z = 8 + sqrt(4 - (2 - u)^2) ≈ 9.5246 (top) / 0.4754 (bottom).
+    let r = 2.0_f64;
+    let a = 1.0 - PI / 4.0;
+    let m = 5.0 / 6.0 - PI / 4.0;
+    let expected_l_vol = 6750.0 - 246.0 * r * r * a + (18.0 - PI / 2.0) * det::powi(r, 3) * m
+        - 2.0 * (2.0 / 3.0 - PI / 6.0) * det::powi(r, 3);
+
+    let u = std::f64::consts::FRAC_1_SQRT_2;
+    let (bx, by) = (15.0 - u, 15.0 - u);
+    let dz_swept = 3.0_f64.sqrt();
+    let dz_mitre = (4.0 - (2.0 - u).powi(2)).sqrt();
+    let top_swept = [bx, by, 8.0 + dz_swept];
+    let top_mitre = [bx, by, 8.0 + dz_mitre];
+    let top_mid = [bx, by, 8.0 + 0.5 * (dz_swept + dz_mitre)];
+    let bot_swept = [bx, by, 2.0 - dz_swept];
+    let bot_mitre = [bx, by, 2.0 - dz_mitre];
+    let bot_mid = [bx, by, 2.0 - 0.5 * (dz_swept + dz_mitre)];
+    // Exact points on the Corner C (30, 15) sphere octants and vertical cylinder:
+    let s3 = r / 3.0_f64.sqrt();
+    let top_sphere = [28.0 + s3, 13.0 + s3, 8.0 + s3];
+    let bot_sphere = [28.0 + s3, 13.0 + s3, 2.0 - s3];
+    let vert_cyl = [28.0 + r * u, 13.0 + r * u, 5.0];
+
+    let top_pts = [
+        [15.0, 0.0, 10.0],
+        [30.0, 7.5, 10.0],
+        [22.5, 15.0, 10.0],
+        [15.0, 22.5, 10.0],
+        [7.5, 30.0, 10.0],
+        [0.0, 15.0, 10.0],
+    ];
+    let bot_pts = [
+        [15.0, 0.0, 0.0],
+        [30.0, 7.5, 0.0],
+        [22.5, 15.0, 0.0],
+        [15.0, 22.5, 0.0],
+        [7.5, 30.0, 0.0],
+        [0.0, 15.0, 0.0],
+    ];
+    let corner_c = [30.0, 15.0, 5.0];
+
+    // Case 1: top = Mitre (group 0), bottom + Corner C = Auto (group 1).
+    let b1 = make_l_block();
+    let mut edges: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b1, p)).collect();
+    edges.push(edge_at(&b1, corner_c));
+    edges.extend(bot_pts.iter().map(|&p| edge_at(&b1, p)));
+    let sizes = vec![r; edges.len()];
+    let mut turns = vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0,
+        };
+        top_pts.len()
+    ];
+    turns.extend(vec![
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 1,
+        };
+        1 + bot_pts.len()
+    ]);
+    blend_with_turns(
+        &b1,
+        Blend::Round,
+        &edges,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Auto,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(b1.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b1.counts().unwrap(), [24, 49, 27]);
+    let v1 = b1.volume(1e-10).unwrap();
+    assert!(rel(v1, expected_l_vol) < 1e-9, "{v1} vs {expected_l_vol}");
+    assert!(!is_inside(&b1, top_mid) && is_inside(&b1, bot_mid));
+    assert!(dist_to_surface(&b1, top_mitre) < 1e-6);
+    assert!(dist_to_surface(&b1, top_swept) > 0.1);
+    assert!(dist_to_surface(&b1, bot_swept) < 1e-6);
+    assert!(dist_to_surface(&b1, bot_mitre) > 0.1);
+    assert!(dist_to_surface(&b1, top_sphere) < 1e-6);
+    assert!(dist_to_surface(&b1, bot_sphere) < 1e-6);
+    assert!(dist_to_surface(&b1, vert_cyl) < 1e-6);
+
+    // Case 2: explicit Swept on group 0 refuses the convex top turns with
+    // Error::TurnRefused even when options.turn is Mitre, proving per-edge Swept is enforced.
+    let b_swept_err = make_l_block();
+    let mut edges_err: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b_swept_err, p)).collect();
+    edges_err.push(edge_at(&b_swept_err, corner_c));
+    edges_err.extend(bot_pts.iter().map(|&p| edge_at(&b_swept_err, p)));
+    let mut turns_err = vec![
+        EdgeTurn {
+            turn: Turn::Swept,
+            group: 0,
+        };
+        top_pts.len()
+    ];
+    turns_err.extend(vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 1,
+        };
+        1 + bot_pts.len()
+    ]);
+    assert!(matches!(
+        blend_with_turns(
+            &b_swept_err,
+            Blend::Round,
+            &edges_err,
+            &sizes,
+            &turns_err,
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..BlendOptions::default()
+            },
+        ),
+        Err(Error::TurnRefused { room: true, .. })
+    ));
+
+    // Case 3: reverse — top = Auto (group 0, sweeps reflex Corner B), bottom + Corner C = Mitre
+    // (group 1).
+    let b2 = make_l_block();
+    let mut edges2: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b2, p)).collect();
+    edges2.push(edge_at(&b2, corner_c));
+    edges2.extend(bot_pts.iter().map(|&p| edge_at(&b2, p)));
+    let mut turns2 = vec![
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 0,
+        };
+        top_pts.len()
+    ];
+    turns2.extend(vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 1,
+        };
+        1 + bot_pts.len()
+    ]);
+    blend_with_turns(
+        &b2,
+        Blend::Round,
+        &edges2,
+        &sizes,
+        &turns2,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Mitre,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(b2.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b2.counts().unwrap(), [24, 49, 27]);
+    let v2 = b2.volume(1e-10).unwrap();
+    assert!(rel(v2, expected_l_vol) < 1e-9, "{v2} vs {expected_l_vol}");
+    assert!(is_inside(&b2, top_mid) && !is_inside(&b2, bot_mid));
+    assert!(dist_to_surface(&b2, top_swept) < 1e-6);
+    assert!(dist_to_surface(&b2, top_mitre) > 0.1);
+    assert!(dist_to_surface(&b2, bot_mitre) < 1e-6);
+    assert!(dist_to_surface(&b2, bot_swept) > 0.1);
+    assert!(dist_to_surface(&b2, top_sphere) < 1e-6);
+    assert!(dist_to_surface(&b2, bot_sphere) < 1e-6);
+    assert!(dist_to_surface(&b2, vert_cyl) < 1e-6);
+
+    // Case 4: descending-group Auto -> Mitre fallback preserves earlier Auto group's swept turns
+    // when only the newer Auto group's swept turn runs out of room.
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+    let bot_notch = make_box([-5.0, -20.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let top_notch = make_box([-2.4, 17.6, 12.5], [4.8, 4.8, 12.5]).unwrap();
+    let b_fb = boolean(block, bot_notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b_fb = boolean(b_fb, top_notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (rec_fb, order_fb) = b_fb.to_record().unwrap();
+    let bot_edges: Vec<usize> = (0..rec_fb.edges.len())
+        .filter(|&i| {
+            let [s, t] = rec_fb.edges[i].vertices;
+            rec_fb.vertices[s as usize].point[2].abs() < 1e-9
+                && rec_fb.vertices[t as usize].point[2].abs() < 1e-9
+        })
+        .collect();
+    let top_edges: Vec<usize> = (0..rec_fb.edges.len())
+        .filter(|&i| {
+            let [s, t] = rec_fb.edges[i].vertices;
+            (rec_fb.vertices[s as usize].point[2] - 25.0).abs() < 1e-9
+                && (rec_fb.vertices[t as usize].point[2] - 25.0).abs() < 1e-9
+        })
+        .collect();
+    assert_eq!(bot_edges.len(), 8);
+    assert_eq!(top_edges.len(), 8);
+    let mut fb_edges = bot_edges;
+    fb_edges.extend(top_edges);
+    let mut fb_turns = vec![
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 0,
+        };
+        8
+    ];
+    fb_turns.extend(vec![
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 1,
+        };
+        8
+    ]);
+    let rf = 2.8_f64;
+    blend_ordered_with_turns(
+        &b_fb,
+        &order_fb,
+        Blend::Round,
+        &fb_edges,
+        &vec![rf; fb_edges.len()],
+        &fb_turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Auto,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(b_fb.check(CheckLevel::All).unwrap().is_valid());
+    // 14 planar faces + 16 cylindrical rounds + 2 bottom swept horn tori (top fell back to Mitre):
+    // 32 faces, 72 edges, 42 vertices (42 - 72 + 32 = 2).
+    assert_eq!(b_fb.counts().unwrap(), [32, 72, 42]);
+    let want_fb = 58_856.0 - (204.8 + 220.0) * rf * rf * a + (20.0 - PI) * det::powi(rf, 3) * m;
+    let v_fb = b_fb.volume(1e-10).unwrap();
+    assert!(rel(v_fb, want_fb) < 1e-9, "{v_fb} vs {want_fb}");
+    // Bottom reflex corner (5, -10, 0) swept along material bisector (+u, +u) at radial s = 1:
+    let (fbx, fby) = (5.0 + u, -10.0 + u);
+    let fdz_swept = (rf * rf - (rf - 1.0).powi(2)).sqrt();
+    let fdz_mitre = (rf * rf - (rf - u).powi(2)).sqrt();
+    assert!(dist_to_surface(&b_fb, [fbx, fby, rf - fdz_swept]) < 1e-6);
+    assert!(dist_to_surface(&b_fb, [fbx, fby, rf - fdz_mitre]) > 0.1);
+    // Top reflex corner (2.4, 17.6, 25) fell back to Mitre along material bisector (+u, -u):
+    let (ftx, fty) = (2.4 + u, 17.6 - u);
+    assert!(dist_to_surface(&b_fb, [ftx, fty, 25.0 - rf + fdz_mitre]) < 1e-6);
+    assert!(dist_to_surface(&b_fb, [ftx, fty, 25.0 - rf + fdz_swept]) > 0.1);
+
+    // Case 5: collinear split-edge merge (`without_splits_at_picks`) preserves per-endpoint turn
+    // ownership when two collinear rim pieces with different turns merge across a split vertex.
+    let u_pts = [
+        [0.0, 0.0, 0.0],
+        [45.0, 0.0, 0.0],
+        [45.0, 30.0, 0.0],
+        [30.0, 30.0, 0.0],
+        [30.0, 15.0, 0.0],
+        [15.0, 15.0, 0.0],
+        [15.0, 30.0, 0.0],
+        [0.0, 30.0, 0.0],
+    ];
+    let u_profile: Vec<Curve> = (0..u_pts.len())
+        .map(|i| Curve::Line {
+            start: u_pts[i],
+            end: u_pts[(i + 1) % u_pts.len()],
+        })
+        .collect();
+    let u_raw = extrude(
+        &u_profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (_, u_order) = u_raw.to_record().unwrap();
+    let top_f = u_raw
+        .face_at(&u_order, [22.5, 5.0, 10.0], 1e-4)
+        .unwrap()
+        .unwrap();
+    let wall_f = u_raw
+        .face_at(&u_order, [22.5, 15.0, 5.0], 1e-4)
+        .unwrap()
+        .unwrap();
+    let (u_split, _) = split_faces(
+        &u_raw,
+        &u_order,
+        &[top_f, wall_f],
+        &[Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin: [22.5, 0.0, 0.0],
+                u_axis: [0.0, 1.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-50.0, 50.0], [-50.0, 50.0]],
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    let u_edges = [
+        edge_at(&u_split, [15.0, 22.5, 10.0]),
+        edge_at(&u_split, [18.75, 15.0, 10.0]),
+        edge_at(&u_split, [26.25, 15.0, 10.0]),
+        edge_at(&u_split, [30.0, 22.5, 10.0]),
+    ];
+    assert_ne!(
+        u_edges[1], u_edges[2],
+        "middle rim must be split into two picks"
+    );
+    let u_turns = [
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0,
+        },
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0,
+        },
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 1,
+        },
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0,
+        },
+    ];
+    blend_with_turns(
+        &u_split,
+        Blend::Round,
+        &u_edges,
+        &[r; 4],
+        &u_turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Mitre,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(u_split.check(CheckLevel::All).unwrap().is_valid());
+    // Split edges at (22.5, 15, 10) removed cleanly: 10 U-block planes + 3 rounds + 1 right horn
+    // torus = 14 faces; 21 blended U-block vertices + 2 kept far split-edge vertices on the
+    // unblended bottom/front edges = 23 vertices; 35 edges (23 - 35 + 14 = 2).
+    assert_eq!(u_split.counts().unwrap(), [14, 35, 23]);
+    let want_u = 11_250.0 - 45.0 * r * r * a - (2.0 + PI / 2.0) * det::powi(r, 3) * m;
+    let v_u = u_split.volume(1e-10).unwrap();
+    assert!(rel(v_u, want_u) < 1e-9, "{v_u} vs {want_u}");
+    // Left reflex corner (15, 15, 10) stays Mitred (material bisector (-u, -u));
+    // right reflex corner (30, 15, 10) sweeps (material bisector (+u, -u)).
+    assert!(dist_to_surface(&u_split, [15.0 - u, 15.0 - u, 8.0 + dz_mitre]) < 1e-6);
+    assert!(dist_to_surface(&u_split, [15.0 - u, 15.0 - u, 8.0 + dz_swept]) > 0.1);
+    assert!(dist_to_surface(&u_split, [30.0 + u, 15.0 - u, 8.0 + dz_swept]) < 1e-6);
+    assert!(dist_to_surface(&u_split, [30.0 + u, 15.0 - u, 8.0 + dz_mitre]) > 0.1);
+
+    // Argument validation: mismatched edge_turns length and Swept on a chamfer are refused.
+    let b3 = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let e0 = edge_at(&b3, [5.0, 0.0, 10.0]);
+    assert!(matches!(
+        blend_with_turns(
+            &b3,
+            Blend::Round,
+            &[e0],
+            &[1.0],
+            &[
+                EdgeTurn {
+                    turn: Turn::Mitre,
+                    group: 0
+                },
+                EdgeTurn {
+                    turn: Turn::Auto,
+                    group: 1
+                },
+            ],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        ),
+        Err(Error::Argument)
+    ));
+    assert!(matches!(
+        blend_with_turns(
+            &b3,
+            Blend::Chamfer,
+            &[e0],
+            &[1.0],
+            &[EdgeTurn {
+                turn: Turn::Swept,
+                group: 0
+            }],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        ),
+        Err(Error::Argument)
+    ));
 }
