@@ -1194,10 +1194,10 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
             DENOMINATORS.iter().position(|d| *d == denominator).or_else(|| DENOMINATORS.iter().position(|d| *d == DEFAULT_DENOMINATOR)).unwrap_or(0);
         let mut chosen = current;
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.fraction_round"), "drawing:settings:fraction", &mut chosen, &labels);
-        if chosen != current {
-            if let Some(next) = DENOMINATORS.get(chosen) {
-                change_drawing(app, "fraction_denominator", json!(next));
-            }
+        if chosen != current
+            && let Some(next) = DENOMINATORS.get(chosen)
+        {
+            change_drawing(app, "fraction_denominator", json!(next));
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
