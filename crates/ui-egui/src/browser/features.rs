@@ -1774,14 +1774,14 @@ mod tests {
         is_open(app, key, key == "c0" || rows_start_open(app))
     }
 
-    /// While the Browser's rows start closed (Preferences › Layout, #8768), Find in Browser
-    /// opens the rows down to the body it finds and no others, and lights them from the path it
-    /// found, without walking the placements again. The next find closes the rows the last one
-    /// opened, but not rows opened or closed by hand since.
+    /// While the Browser's rows start closed (Preferences › Layout, #8768) and Follow 3D selection
+    /// is off (#25420), Find in Browser opens the rows down to the body it finds and no others, and
+    /// lights them from the path it found, without walking the placements again. The next find closes
+    /// the rows the last one opened, but not rows opened or closed by hand since.
     #[test]
     fn browser_find_opens_only_the_found_bodys_rows_and_the_next_find_closes_them() {
         let mut h = Harness::new();
-        assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true}))["ok"], true);
+        assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true, "browser_follows_view": false}))["ok"], true);
         // Part placed twice, through two placements of Assembly, and Leaf inside Other.
         let assembly = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
         let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();

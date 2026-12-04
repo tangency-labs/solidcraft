@@ -41,11 +41,12 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
     !app.preferences.browser_rows_start_closed
 }
 
-/// Whether the Browser follows the 3D view: a body picked there opens the Browser down to its row
-/// (#3005), and the rows above what is selected or under the pointer are marked (#3009). It does
-/// while the rows start open; while they start closed, only Find in Browser opens them.
+/// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
+/// down to its row (#3005), and the rows above what is selected or under the pointer are marked
+/// (#3009). Controlled independently of [`rows_start_open`] so starting rows closed does not
+/// silently disable 3D selection reveal (#25420).
 fn follows_view(app: &SolveApp) -> bool {
-    rows_start_open(app)
+    app.preferences.browser_follows_view
 }
 
 /// Whether the Browser tree panel is open now. The panel layout holds the effective state (a
