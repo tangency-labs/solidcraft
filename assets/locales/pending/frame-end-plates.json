@@ -63,7 +63,8 @@
     "error.end_plate_holes_stay": "Holes placed by expressions stay where they are ({n})",
     "error.end_plate_mirror_skipped": "Mirror images that would break the Hole Edge Limit are left out ({n})",
     "ui.end_plate.apply_to": "Apply to {n}",
-    "ui.end_plate.remove_from": "Remove from {n}"
+    "ui.end_plate.remove_from": "Remove from {n}",
+    "ui.end_plate.leave_out_unresolved": "Leave out the ends that can't be found"
   },
   "en-GB": {
     "ui.end_plate.centre_plate": "Centre Plate",
@@ -135,7 +136,8 @@
     "error.end_plate_holes_stay": "式で位置が決まる穴はそのままです（{n}）",
     "error.end_plate_mirror_skipped": "穴縁距離の下限を破るミラーの穴は追加しません（{n}）",
     "ui.end_plate.apply_to": "{n} 箇所に適用",
-    "ui.end_plate.remove_from": "{n} 箇所から削除"
+    "ui.end_plate.remove_from": "{n} 箇所から削除",
+    "ui.end_plate.leave_out_unresolved": "見つからない端を除外する"
   },
   "zh": {
     "cmd.frame.end_plate": "端板连接",
@@ -201,7 +203,8 @@
     "error.end_plate_holes_stay": "由表达式定位的孔保持不动（{n}）",
     "error.end_plate_mirror_skipped": "会违反孔边距下限的镜像孔未添加（{n}）",
     "ui.end_plate.apply_to": "应用到 {n} 处",
-    "ui.end_plate.remove_from": "从 {n} 处移除"
+    "ui.end_plate.remove_from": "从 {n} 处移除",
+    "ui.end_plate.leave_out_unresolved": "去掉找不到的端部"
   },
   "de": {
     "cmd.frame.end_plate": "Kopfplattenanschluss",
@@ -267,7 +270,8 @@
     "error.end_plate_holes_stay": "Bohrungen, die Ausdrücke platzieren, bleiben, wo sie sind ({n})",
     "error.end_plate_mirror_skipped": "Spiegelbilder, die den Mindest-Randabstand verletzen, werden ausgelassen ({n})",
     "ui.end_plate.apply_to": "Auf {n} anwenden",
-    "ui.end_plate.remove_from": "Von {n} entfernen"
+    "ui.end_plate.remove_from": "Von {n} entfernen",
+    "ui.end_plate.leave_out_unresolved": "Nicht gefundene Enden weglassen"
   },
   "ko": {
     "cmd.frame.end_plate": "엔드 플레이트 연결",
@@ -333,7 +337,8 @@
     "error.end_plate_holes_stay": "식으로 위치가 정해진 구멍은 그대로 둡니다({n})",
     "error.end_plate_mirror_skipped": "구멍 가장자리 최소 거리를 어기는 대칭 구멍은 넣지 않습니다({n})",
     "ui.end_plate.apply_to": "{n}곳에 적용",
-    "ui.end_plate.remove_from": "{n}곳에서 제거"
+    "ui.end_plate.remove_from": "{n}곳에서 제거",
+    "ui.end_plate.leave_out_unresolved": "찾을 수 없는 끝 제외"
   },
   "ar": {
     "cmd.frame.end_plate": "وصلة صفيحة طرفية",
@@ -399,7 +404,8 @@
     "error.end_plate_holes_stay": "تبقى الثقوب التي تحدد التعابير مواضعها في أماكنها ({n})",
     "error.end_plate_mirror_skipped": "حُذفت الصور المعكوسة التي تخالف الحد الأدنى لبعد الثقب عن الحافة ({n})",
     "ui.end_plate.apply_to": "تطبيق على {n}",
-    "ui.end_plate.remove_from": "إزالة من {n}"
+    "ui.end_plate.remove_from": "إزالة من {n}",
+    "ui.end_plate.leave_out_unresolved": "استبعاد الأطراف التي يتعذر العثور عليها"
   },
   "he": {
     "cmd.frame.end_plate": "חיבור לוח קצה",
@@ -465,7 +471,8 @@
     "error.end_plate_holes_stay": "חורים שביטויים קובעים את מיקומם נשארים במקומם ({n})",
     "error.end_plate_mirror_skipped": "תמונות ראי שמפרות את המרחק המינימלי של חור מהקצה הושמטו ({n})",
     "ui.end_plate.apply_to": "החל על {n}",
-    "ui.end_plate.remove_from": "הסר מ-{n}"
+    "ui.end_plate.remove_from": "הסר מ-{n}",
+    "ui.end_plate.leave_out_unresolved": "השמט את הקצוות שלא נמצאו"
   },
   "vi": {
     "cmd.frame.end_plate": "Liên kết tấm đầu",
@@ -531,7 +538,8 @@
     "error.end_plate_holes_stay": "Các lỗ do biểu thức định vị giữ nguyên chỗ ({n})",
     "error.end_plate_mirror_skipped": "Các lỗ đối xứng vi phạm Giới hạn mép lỗ bị bỏ qua ({n})",
     "ui.end_plate.apply_to": "Áp dụng cho {n}",
-    "ui.end_plate.remove_from": "Xóa khỏi {n}"
+    "ui.end_plate.remove_from": "Xóa khỏi {n}",
+    "ui.end_plate.leave_out_unresolved": "Bỏ các đầu không tìm thấy"
   },
   "fr": {
     "cmd.frame.end_plate": "Assemblage par platine d’about",
@@ -597,6 +605,7 @@
     "error.end_plate_holes_stay": "Les perçages placés par des expressions restent où ils sont ({n})",
     "error.end_plate_mirror_skipped": "Les symétriques qui ne respecteraient pas la distance au bord minimale sont écartés ({n})",
     "ui.end_plate.apply_to": "Appliquer à {n}",
-    "ui.end_plate.remove_from": "Retirer de {n}"
+    "ui.end_plate.remove_from": "Retirer de {n}",
+    "ui.end_plate.leave_out_unresolved": "Écarter les extrémités introuvables"
   }
 }

@@ -353,6 +353,43 @@ fn end_plate_edges_push_holes_and_stop_where_they_cannot_fit() {
     assert!(((120.0 - h.x - h.y) / std::f64::consts::SQRT_2 - 19.0).abs() < 1e-3, "{h:?}");
 }
 
+/// A push never lets two slots cross: their centre lines 0 apart overlap, though their ends are
+/// farther apart than the holes.
+#[test]
+fn end_plate_edges_never_push_a_slot_across_another() {
+    let mut base = params();
+    base["plate"]["edge_limit"] = json!("10 mm");
+    base["plate"]["y1"] = json!("130 mm");
+    base["slot"] = json!("80 mm");
+    base["holes"] = json!([{"x": "0 mm", "y": "65 mm", "vertical": true}, {"x": "0 mm", "y": "0 mm", "vertical": false}]);
+    let grid = Snap::new(&[], 1.0, Some(5.0));
+    let mut p = base.clone();
+    // Down to 59 would push the vertical slot to (0, 0), across the horizontal one.
+    let note = drag_to(&mut p, &base, false, (&Hit::Edge(Side::Y1), [0.0; 2]), [0.0, 59.0], &none(), &grid);
+    let y = holes(&p, &none())[0].unwrap().y;
+    assert_eq!(note, Some(stopped()));
+    // Its lower end stays 18 (two radii) above the horizontal slot.
+    assert!(y - 40.0 >= 18.0 - 1e-3, "{y}");
+}
+
+/// A push keeps the holes clear on every plate, each with its own hole size and slot: round holes
+/// on the plate being edited, slots on the face plate.
+#[test]
+fn end_plate_edges_keep_the_face_plates_slots_clear() {
+    let mut base = params();
+    base["plate"]["edge_limit"] = json!("10 mm");
+    base["holes"] = json!([{"x": "20 mm", "y": "0 mm"}, {"x": "-30 mm", "y": "0 mm"}]);
+    crate::dialogs_end_plate::set_face_plate(&mut base, true);
+    base["face_plate"]["slot"] = json!("30 mm");
+    let grid = Snap::new(&[], 1.0, Some(5.0));
+    let mut p = base.clone();
+    // In to 20 would push hole 1 to 1: round holes 31 apart clear, 30 slots don't (48 needed).
+    let note = drag_to(&mut p, &base, false, (&Hit::Edge(Side::X1), [0.0; 2]), [20.0, 0.0], &none(), &grid);
+    let h = holes(&p, &none());
+    assert_eq!(note, Some(stopped()));
+    assert!(h[0].unwrap().x - h[1].unwrap().x >= 48.0 - 1e-3, "{h:?}");
+}
+
 /// Hole Edge Limit 0 (or unset) is no rule at all: a hole drags past the plate's edge, an edge
 /// moves through a hole, a typed move off the plate is taken and Mirror skips nothing.
 #[test]

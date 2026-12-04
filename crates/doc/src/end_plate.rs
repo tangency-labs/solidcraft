@@ -385,6 +385,9 @@ pub struct EndFrame {
     pub to_member: crate::Mat,
     /// The member's length as cut.
     pub len: f64,
+    /// How deep a cut parallel to the end face goes before it meets the member's other end: less
+    /// than `len` on a mitred end's short side.
+    pub back: f64,
     /// The projected section in plate mm: outer loop first, then holes.
     pub section: Vec<Vec<[f64; 2]>>,
 }
@@ -482,6 +485,18 @@ pub fn end_frame(
     if member_far.is_finite() && !(farthest(true) >= member_far - slack) {
         return Err(invalid("the picked face is not an end of the member".into()));
     }
+    // The other end's edges (sampled, so a round one counts where it reaches furthest), each
+    // measured back from the face.
+    let edge_points: Vec<Vec3> = match body.body.edge_polylines(0.05) {
+        Ok(lines) => lines.into_iter().flatten().map(|v| crate::apply_point(&to_author, v)).collect(),
+        Err(_) => vertices.clone(),
+    };
+    let back = edge_points
+        .iter()
+        .filter(|v| along(origin, out, **v) < -len / 2.0)
+        .map(|v| -along(face.origin, n, *v))
+        .fold(f64::INFINITY, f64::min)
+        .min(len);
     let (tilt, tilt_axis, sign) = tilt_of(axis, n, sec.x, sec.y)?;
     if !(at.is_finite() && (-len / 2.0..=1.5 * len).contains(&at)) {
         return Err(lost());
@@ -504,7 +519,16 @@ pub fn end_frame(
         .map(|lp| lp.polyline(0.05).iter().map(|q| [(q.x - pu) * kx, (q.y - pv) * ky]).collect())
         .collect();
     let to_member = crate::mat_inverse(&to_author).ok_or_else(degenerate)?;
-    Ok(EndFrame { plane, hand, variant: Variant { profile, tilt, axis: tilt_axis, sign }, body: anchor.target.body.clone(), to_member, len, section })
+    Ok(EndFrame {
+        plane,
+        hand,
+        variant: Variant { profile, tilt, axis: tilt_axis, sign },
+        body: anchor.target.body.clone(),
+        to_member,
+        len,
+        back,
+        section,
+    })
 }
 
 /// The hole a bolt of diameter `bolt` (mm) gets when the plate gives none: ISO 273's medium
@@ -661,7 +685,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             skipped.push(format!("{name}: {why}"));
             continue;
         }
-        if inward && t + ft >= fr.len - 1e-3 {
+        if inward && t + ft >= fr.back - 1e-3 {
             skipped.push(format!("{name} needs a longer member for an inward plate {} mm thick", frame::short(t + ft)));
             continue;
         }
@@ -693,7 +717,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             if face_solids.is_some() {
                 names.push(named(face_slot, format!("{name} FP")));
             }
-            if let Some(b) = names.iter().find(|n| st.body(n).is_some()) {
+            // Taken already, or the end plate pinned as the name its face plate gets.
+            if let Some((_, b)) = names.iter().enumerate().find(|&(k, n)| st.body(n).is_some() || names.iter().take(k).any(|m| m == n)) {
                 return Err(invalid(format!("another body is already named {b}")));
             }
             let cut = if inward { Some(cut_back(st, fr, t + ft)?) } else { None };
@@ -1603,6 +1628,52 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_trailing_end_keeps_its_pinned_name() {
+        let mut doc = Document::new("end plates");
+        add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], beam("200"), "B1", serde_json::json!({}));
+        let second = add_member(&mut doc, [[0.0, 500.0], [600.0, 500.0]], beam("200"), "B2", serde_json::json!({}));
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let ends = vec![end_at(&doc, &st, "B1", Vec3::X, 600.0, 1), end_at(&doc, &st, "B2", Vec3::X, 600.0, 2)];
+        let kind = connector(&doc, &st, ends, rect(-60.0, 60.0, -110.0, 110.0, 10.0), vec![], None, crate::end_cap::Direction::Inward);
+        let fid = doc.add_feature(kind, None).unwrap();
+        let (_, st) = run(&doc, fid);
+        pin(&mut doc, &st, fid);
+        doc.feature_mut(fid).unwrap().body_names[2] = "Right plate".into();
+        let fitting = doc.feature(second).unwrap().kind.clone();
+        let FeatureKind::FrameMember { path_sketch: Some(sketch), .. } = &fitting else { panic!() };
+        doc.feature_mut(second).unwrap().kind = member_kind(sketch.0, beam("220"), "B2", serde_json::json!({}));
+        let (_, st) = run(&doc, fid);
+        pin(&mut doc, &st, fid);
+        // The last end is skipped for now: its pinned name stays for when it comes back.
+        assert_eq!(doc.feature(fid).unwrap().body_names, ["EP-1.1", "", "Right plate"]);
+        doc.feature_mut(second).unwrap().kind = fitting;
+        let (_, st) = run(&doc, fid);
+        let names: Vec<&str> = st.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["EP-1.1", "Right plate"]);
+    }
+
+    #[test]
+    fn an_end_plate_pinned_as_its_face_plates_name_is_skipped_before_the_cut() {
+        let (mut doc, st) = tube_doc();
+        let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1), end_at(&doc, &st, "T", Vec3::X, 600.0, 2)];
+        let face = FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+        let kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Inward);
+        let fid = doc.add_feature(kind, None).unwrap();
+        // End 1's plate is pinned as the name its unpinned face plate would get.
+        doc.feature_mut(fid).unwrap().body_names = vec!["EP-1.1 FP".into()];
+        let (warning, st) = run(&doc, fid);
+        let warning = warning.unwrap_or_default();
+        assert!(warning.contains("EP-1.1") && warning.contains("already named EP-1.1 FP"), "{warning}");
+        let names: Vec<&str> = st.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["EP-1.2", "EP-1.2 FP"]);
+        // The skipped end is not cut back.
+        let t = bounds(&st, "T");
+        assert!(t.min.x.abs() < 1e-6 && (t.max.x - 578.0).abs() < 1e-6, "{t:?}");
+    }
+
+    #[test]
     fn turning_the_face_plate_on_keeps_the_pinned_names() {
         let (mut doc, st) = tube_doc();
         let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1), end_at(&doc, &st, "T", Vec3::X, 600.0, 2)];
@@ -1652,6 +1723,43 @@ mod tests {
         assert!((z + 22.0).abs() < 1e-6, "{z}");
         let overlap = solidcraft_kernel::boolean(member, &st.body("EP-1.1").unwrap().body, solidcraft_kernel::BoolOp::Intersect).unwrap();
         assert!(overlap.is_none_or(|b| volume(&b) < 1e-6));
+    }
+
+    #[test]
+    fn an_inward_stack_reaching_past_a_short_mitred_members_other_end_is_refused() {
+        // An L of 40 tubes mitred at (100, 0): the first member's mitred end is 100 from its
+        // square one at the centre but only 100 - 20 on the corner side (56.6 across the face).
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p: Vec<usize> = [(0.0, 0.0), (100.0, 0.0), (100.0, 400.0)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_line_pts(p[0], p[1], None).unwrap();
+        sk.add_line_pts(p[1], p[2], None).unwrap();
+        let mut doc = Document::new("end plates");
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(member_kind(sketch, tube(), "T", serde_json::json!({"corner": "mitre"})), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let name = st.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.x < 1.0).unwrap().name.clone();
+        let dir = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let end = end_at(&doc, &st, &name, dir, 100.0 * dir.x, 1);
+        let with = |t: f64| {
+            let mut doc = doc.clone();
+            let kind = connector(&doc, &st, vec![end.clone()], rect(-40.0, 40.0, -40.0, 40.0, t), vec![], None, crate::end_cap::Direction::Inward);
+            let fid = doc.add_feature(kind, None).unwrap();
+            (doc, fid)
+        };
+        // 60 normal to the face is 84.9 along the member: past the corner side's 80.
+        let (doc60, fid) = with(60.0);
+        let mut model = crate::Model::new();
+        model.evaluate(&doc60);
+        let err = model.results.iter().find(|r| r.id == fid).unwrap().error.clone().unwrap_or_default();
+        assert!(err.contains("needs a longer member"), "{err}");
+        // 50 leaves the square end whole.
+        let (doc50, fid) = with(50.0);
+        let (warning, st) = run(&doc50, fid);
+        assert_eq!(warning, None);
+        let b = bounds(&st, &name);
+        assert!(b.min.x.abs() < 1e-6, "{b:?}");
     }
 
     #[test]

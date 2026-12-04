@@ -201,19 +201,22 @@ pub(crate) fn through(section: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bo
     inside || edges(section).any(|(p, q)| meets(p, q))
 }
 
-/// The nearest points of two slot centre segments, and how far apart they are (segments that
-/// don't cross are nearest at an end of one of them).
+/// The nearest points of two slot centre segments (a round hole's is a point), and how far apart
+/// they are: where they cross, that point and 0; else nearest at an end of one of them. By the
+/// kernel's queries ([`solidcraft_kernel::affine::segment_crossings`],
+/// [`solidcraft_kernel::points::polyline_2d_closest_point`]).
 fn closest(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> ([f64; 2], [f64; 2], f64) {
-    let onto = |p: [f64; 2], [s, e]: [[f64; 2]; 2]| {
-        let (dx, dy) = (e[0] - s[0], e[1] - s[1]);
-        let l = dx * dx + dy * dy;
-        let t = if l > 0.0 { (((p[0] - s[0]) * dx + (p[1] - s[1]) * dy) / l).clamp(0.0, 1.0) } else { 0.0 };
-        [s[0] + t * dx, s[1] + t * dy]
-    };
-    let pairs = a.map(|p| (p, onto(p, b))).into_iter().chain(b.map(|q| (onto(q, a), q)));
-    pairs
-        .map(|(p, q)| (p, q, solidcraft_kernel::planar::distance(p, q)))
-        .fold(([0.0; 2], [0.0; 2], f64::INFINITY), |m, c| if c.2 < m.2 { c } else { m })
+    use solidcraft_kernel::api::record::{Seg2, Vec2};
+    use solidcraft_kernel::{affine, points};
+    let near = |p: [f64; 2], s: [[f64; 2]; 2]| points::polyline_2d_closest_point(p, &s).ok().flatten();
+    let line = |[s, e]: [[f64; 2]; 2]| Seg2::Line { a: Vec2::new(s[0], s[1]), b: Vec2::new(e[0], e[1]) };
+    let on = |x: [f64; 2], s: [[f64; 2]; 2]| near(x, s).is_some_and(|(d, _)| d < 1e-6);
+    if let Some(x) = affine::segment_crossings(&line(a), &line(b)).into_iter().map(|x| [x.x, x.y]).find(|&x| on(x, a) && on(x, b)) {
+        return (x, x, 0.0);
+    }
+    let from_a = a.into_iter().filter_map(|p| near(p, b).map(|(d, q)| (p, q, d)));
+    let from_b = b.into_iter().filter_map(|q| near(q, a).map(|(d, p)| (p, q, d)));
+    from_a.chain(from_b).fold(([0.0; 2], [0.0; 2], f64::INFINITY), |m, c| if c.2 < m.2 { c } else { m })
 }
 
 /// The hole nearest hole `i`, edge to edge, whose shortest line to it doesn't pass through the
@@ -527,7 +530,12 @@ fn push(params: &mut Value, face: bool, from: &Plate, vals: &Vals) -> bool {
     }
     let after = holes(params, vals);
     let n = before.len();
-    (0..n).all(|i| (i + 1..n).all(|j| !apart(&before, r, slot, i, j) || apart(&after, r, slot, i, j)))
+    // On every plate, with its own hole size and slot: a pair that stood clear still does.
+    let params: &Value = params;
+    plates(params).all(|plate| {
+        let (r, slot) = hole_size(params, plate, vals);
+        (0..n).all(|i| (i + 1..n).all(|j| !apart(&before, r, slot, i, j) || apart(&after, r, slot, i, j)))
+    })
 }
 
 /// Why an edge stopped short: the holes it pushes can't go further.

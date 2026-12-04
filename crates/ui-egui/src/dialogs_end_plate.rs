@@ -27,6 +27,12 @@ pub struct EndPlate {
     /// Editing: the numbers of the saved ends no face could be found for. The picks start empty
     /// then, as End Cap's do, so OK never drops those ends unasked.
     pub unresolved: Vec<u64>,
+    /// The user chose to save the ends picked without the `unresolved` ones; until then OK keeps
+    /// the saved list.
+    pub leave_out_unresolved: bool,
+    /// The plate sides a new type's section gave it ([`fill_plate`]): a first end of another
+    /// section moves those the user hasn't changed.
+    pub generated: Option<Value>,
     /// The sketch canvas's own state (`end_plate_canvas`).
     pub canvas: crate::end_plate_canvas::Canvas,
     /// The Plates row shows every plate's name (else the first and last).
@@ -42,6 +48,8 @@ impl Default for EndPlate {
             inspect: None,
             left_out: Vec::new(),
             unresolved: Vec::new(),
+            leave_out_unresolved: false,
+            generated: None,
             canvas: Default::default(),
             plates_open: false,
         }
@@ -159,9 +167,11 @@ pub(crate) fn mm(x: f64) -> String {
 
 /// A new type has no plate block until the preview has the section: then it gets the engine's
 /// defaults (the section's bounding box and 20 mm all round, 10 mm thick, no chamfers, an M16
-/// bolt, round holes), shown as an edited type shows them. The preview does not change.
-fn fill_plate(params: &mut Value, inspect: &Value) {
-    if params.get("plate").is_some() {
+/// bolt, round holes), shown as an edited type shows them. The preview does not change. The sides
+/// it gave are kept in `generated`: a first end of another section moves each one still as it
+/// gave it. An edited type's plate (none `generated`) is its own.
+fn fill_plate(params: &mut Value, inspect: &Value, generated: &mut Option<Value>) {
+    if params.get("plate").is_some() && generated.is_none() {
         return;
     }
     let outline = inspect.pointer("/section/0").and_then(Value::as_array).into_iter().flatten();
@@ -171,10 +181,22 @@ fn fill_plate(params: &mut Value, inspect: &Value) {
     if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
         return;
     }
-    if let Some(m) = params.as_object_mut() {
+    let sides = json!({"x0": mm(lo[0] - 20.0), "x1": mm(hi[0] + 20.0), "y0": mm(lo[1] - 20.0), "y1": mm(hi[1] + 20.0)});
+    let old = generated.replace(sides.clone());
+    if let Some(plate) = params.get_mut("plate").and_then(Value::as_object_mut) {
+        for key in ["x0", "x1", "y0", "y1"] {
+            if plate.get(key) == old.as_ref().and_then(|o| o.get(key)) {
+                plate.insert(key.into(), sides[key].clone());
+            }
+        }
+    } else if let Some(m) = params.as_object_mut() {
         let chamfer: Map<String, Value> = CHAMFERS.iter().map(|k| ((*k).to_string(), json!("0 mm"))).collect();
-        let (x0, x1, y0, y1) = (mm(lo[0] - 20.0), mm(hi[0] + 20.0), mm(lo[1] - 20.0), mm(hi[1] + 20.0));
-        m.insert("plate".into(), json!({"x0": x0, "x1": x1, "y0": y0, "y1": y1, "thickness": "10 mm", "chamfer": chamfer}));
+        let mut plate = sides;
+        if let Some(p) = plate.as_object_mut() {
+            p.insert("thickness".into(), json!("10 mm"));
+            p.insert("chamfer".into(), Value::Object(chamfer));
+        }
+        m.insert("plate".into(), plate);
         m.entry("bolt").or_insert_with(|| json!("16 mm"));
         m.entry("slot").or_insert_with(|| json!("0 mm"));
     }
@@ -370,12 +392,15 @@ pub(crate) fn rows(
                 tr!(app, "ui.end_plate.left_out", n = &n.to_string(), reason = l["reason"].as_str().unwrap_or("")).to_string()
             })
             .collect();
-        fill_plate(&mut k.params, report);
+        fill_plate(&mut k.params, report, &mut k.generated);
         k.inspect = Some(report.clone());
     }
     ends_buttons(app, host, k, inputs, undo);
-    if !k.unresolved.is_empty() && crate::selection::items(inputs, 0).is_empty() {
+    // Until the user decides, OK keeps the saved ends: picks alone never drop one not found.
+    if !k.unresolved.is_empty() {
         host.show([Field::hint("end_plate_unresolved", &unresolved(app, k))]);
+        let label = tr!(app, "ui.end_plate.leave_out_unresolved");
+        host.show([Field::toggle("end_plate_leave_out_unresolved", label, &mut k.leave_out_unresolved)]);
     }
     let ty = k.inspect.as_ref().map_or_else(
         || tr!(app, "ui.end_plate.new_type").to_string(),
@@ -483,8 +508,11 @@ pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<S
             _ => None,
         })
         .collect();
+    if !k.unresolved.is_empty() && !k.leave_out_unresolved {
+        return Err(unresolved(app, k));
+    }
     if faces.is_empty() {
-        return Err(if k.unresolved.is_empty() { tr!(app, "error.end_plate_faces").into() } else { unresolved(app, k) });
+        return Err(tr!(app, "error.end_plate_faces").into());
     }
     let mut args = k.params.clone();
     if let Value::Object(args) = &mut args {
@@ -645,7 +673,7 @@ mod tests {
     #[test]
     fn a_new_end_plate_gets_the_default_plate_from_the_section() {
         let mut p = json!({});
-        fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, -30.0], [20.0, 30.0], [-20.0, 30.0]]]}));
+        fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, -30.0], [20.0, 30.0], [-20.0, 30.0]]]}), &mut None);
         assert_eq!(
             (&p["plate"]["x0"], &p["plate"]["x1"], &p["plate"]["y0"], &p["plate"]["y1"]),
             (&json!("-40 mm"), &json!("40 mm"), &json!("-50 mm"), &json!("50 mm"))
@@ -657,8 +685,39 @@ mod tests {
         assert_eq!((field(&p, false, "bolt"), field(&p, false, "slot")), ("16 mm".into(), "0 mm".into()));
         // A bolt already chosen stays.
         let mut p = json!({"bolt": "20 mm"});
-        fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, 30.0]]]}));
+        fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, 30.0]]]}), &mut None);
         assert_eq!(p["bolt"], "20 mm");
+    }
+
+    #[test]
+    fn a_new_end_plates_first_end_of_another_section_moves_the_sides_not_edited() {
+        // A 40 tube first, then a 50 × 100 beam in its place; the user had typed the left side.
+        let (mut p, mut generated) = (json!({}), None);
+        fill_plate(&mut p, &json!({"section": [[[-20.0, -20.0], [20.0, 20.0]]]}), &mut generated);
+        set_field(&mut p, false, "x0", json!("-45 mm"));
+        set_field(&mut p, false, "thickness", json!("12 mm"));
+        fill_plate(&mut p, &json!({"section": [[[-25.0, -50.0], [25.0, 50.0]]]}), &mut generated);
+        let sides = ["x0", "x1", "y0", "y1"].map(|k| field(&p, false, k));
+        assert_eq!(sides, ["-45 mm", "45 mm", "-70 mm", "70 mm"].map(String::from));
+        assert_eq!(field(&p, false, "thickness"), "12 mm");
+        // An edited type's plate is its own: nothing generated, nothing moved.
+        let mut p = params();
+        let before = p.clone();
+        fill_plate(&mut p, &json!({"section": [[[-25.0, -50.0], [25.0, 50.0]]]}), &mut None);
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn an_edit_keeps_a_saved_end_not_found_until_the_user_leaves_it_out() {
+        let h = crate::scenario::Harness::new();
+        let (_, mut inputs) = start(&h.app, "frame.end_plate").unwrap();
+        inputs[0].items.push(Sel::Face { body: "Post".into(), index: 1, point: solidcraft_kernel::api::Vec3::new(0.0, 0.0, 300.0) });
+        let mut k = EndPlate { feature: Some(1), unresolved: vec![2], params: params(), ..EndPlate::default() };
+        // One end picked again: OK still refuses rather than dropping end 2.
+        assert_eq!(commands(&h.app, &k, &inputs, &Map::new()), Err(unresolved(&h.app, &k)));
+        k.leave_out_unresolved = true;
+        let cmds = commands(&h.app, &k, &inputs, &Map::new()).unwrap();
+        assert_eq!(cmds[0].1["faces"].as_array().map(Vec::len), Some(1));
     }
 
     /// Editing a type sends no mark, so a type whose mark a pasted copy also had can still be

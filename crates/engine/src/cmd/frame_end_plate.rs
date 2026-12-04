@@ -44,17 +44,28 @@ fn picked_normal(plane: &PlaneRef) -> Option<Vec3> {
     }
 }
 
+/// `v`, a direction in the frame of the component `component` the end pick `plane` was made in,
+/// in world coordinates: picks made in different components, and the frames of their ends,
+/// compare there (as it is without an anchor).
+fn world_dir(s: &Session, plane: &PlaneRef, component: u64, v: Vec3) -> Vec3 {
+    match super::sketch::face::anchor(plane).and_then(|a| a.author_frame(&s.doc, component).ok()) {
+        Some(frame) => solidcraft_doc::apply_vector(&frame, v),
+        None => v,
+    }
+}
+
 /// The ends the Endplate Connectors have, but `except`'s (the one being edited): an end is known
-/// by its member and which way its face looks along it.
+/// by its member and which way its face looks along it (in world coordinates, [`world_dir`]).
 fn taken_ends(s: &Session, except: Option<u64>) -> Vec<(String, end_cap::Member, Vec3)> {
     s.doc
         .features
         .iter()
         .filter(|f| Some(f.id) != except)
         .filter_map(|f| match &f.kind {
-            FeatureKind::FrameEndPlate { mark, ends, .. } => {
-                Some(ends.iter().filter_map(|e| Some((mark.clone(), e.member.clone(), picked_normal(&e.plane)?))))
-            }
+            FeatureKind::FrameEndPlate { mark, ends, .. } => Some(ends.iter().filter_map(|e| {
+                let n = world_dir(s, &e.plane, f.component, picked_normal(&e.plane)?);
+                Some((mark.clone(), e.member.clone(), n))
+            })),
             _ => None,
         })
         .flatten()
@@ -99,9 +110,10 @@ fn fitting(s: &Session, variant: &end_plate::Variant) -> Vec<InspectFit> {
             };
             let end = End { plane, member: member.clone(), number: 0 };
             let Ok(fr) = end_plate::end_frame(&s.doc, &vals, s.active_component, &st, &end) else { continue };
-            let out_axis = fr.plane.normal();
+            let out_axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
+            let normal = picked_normal(&end.plane).map(|n| world_dir(s, &end.plane, s.active_component, n)).unwrap_or(face.normal());
             let side = |n: Vec3| along(n, out_axis) > 0.0;
-            if taken.iter().any(|(_, m, n)| *m == member && side(*n) == side(face.normal())) || end_plate::misfit(variant, &fr.variant).is_some() {
+            if taken.iter().any(|(_, m, n)| *m == member && side(*n) == side(normal)) || end_plate::misfit(variant, &fr.variant).is_some() {
                 continue;
             }
             out.push(InspectFit { body: b.name.clone(), index, point: [point.x, point.y, point.z] });
@@ -142,9 +154,11 @@ fn fit(
     let member = end_cap::member(&s.doc, &st, &plane).map_err(|e| e.to_string())?;
     let end = End { plane, member, number: 0 };
     let fr = end_plate::end_frame(&s.doc, vals, s.active_component, &st, &end).map_err(|e| e.to_string())?;
-    let axis = fr.plane.normal();
+    // In world coordinates, as `taken` has them: the pick is in the active component's frame.
+    let axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
     let side = |n: Vec3| along(n, axis) > 0.0;
     let normal = picked_normal(&end.plane).ok_or("the picked face is not an end of the member")?;
+    let normal = world_dir(s, &end.plane, s.active_component, normal);
     let reason = if let Some((other, ..)) = taken.iter().find(|(_, m, n)| *m == end.member && side(*n) == side(normal)) {
         Some(format!("this end already has {other}"))
     } else if picked.iter().any(|(m, n)| *m == end.member && side(*n) == side(normal)) {

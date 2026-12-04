@@ -11246,6 +11246,59 @@ fn an_end_another_type_has_is_refused() {
     assert!(r["left_out"][0]["reason"].as_str().unwrap().contains("picked twice"), "{r}");
 }
 
+/// An end pick and the ends other types have compare in one frame: a type made in a component
+/// turned over (180° about X) and one made from the top level each take one end of the same member.
+#[test]
+fn end_plates_from_two_components_take_the_two_ends_of_a_turned_member() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Turned", "grounded": false}))["component"].as_u64().unwrap();
+    let o = s.doc.occurrence_of(c).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": o, "axis": [1, 0, 0], "angle": "180 deg", "capture": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Post path", "body_name": "Post", "profile": tube()}));
+    // The post's two ends, picked where the view shows them: the planar faces across its
+    // longest world extent, at a point inside each.
+    let st = s.model.state();
+    let path = s.doc.first_path(c);
+    let post = s.doc.world_body_name(&st, "Post", c, &path);
+    let b = st.body("Post").unwrap();
+    let frame = solidcraft_doc::EmbossFace::component_frame(&s.doc, c, &path).unwrap();
+    let frame = s.doc.model_body_offset(b).map_or(frame, |o| solidcraft_doc::mat_mul(&frame, o));
+    let (lo, hi) = (measured(&mut s, "Post").2, measured(&mut s, "Post").3);
+    let k = (0..3).max_by(|&i, &j| (hi[i] - lo[i]).total_cmp(&(hi[j] - lo[j]))).unwrap();
+    let ends: Vec<Value> = (0..b.body.face_count())
+        .filter(|&i| {
+            b.body.planar_face(i).is_some_and(|pl| {
+                let n = solidcraft_doc::apply_vector(&frame, pl.normal());
+                [n.x, n.y, n.z][k].abs() > 0.999
+            })
+        })
+        .map(|i| {
+            let p = solidcraft_doc::apply_point(&frame, solidcraft_doc::end_cap::face_inside_point(&b.body, i).unwrap());
+            json!({"face": [p.x, p.y, p.z], "body": post, "index": i})
+        })
+        .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    // The member runs across the turn: not along X, its frame and the world's differ.
+    assert_ne!(k, 0);
+    let (top, bottom) = (ends[0].clone(), ends[1].clone());
+    // EP-1 made in the turned component, its pick in that component's frame.
+    run(&mut s, "component.activate", json!({"component": c}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}));
+    let ep1 = s.doc.features.last().unwrap();
+    assert_eq!(ep1.component, c);
+    assert_eq!(r["left_out"], json!([]), "{r}");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [bottom], "direction": "outward"}));
+    assert_eq!(r["left_out"], json!([]), "{r}");
+    // The top is still EP-1's.
+    let e = s.execute("frame.end_plate", &json!({"faces": [top]})).unwrap_err().to_string();
+    assert!(e.contains("already has EP-1"), "{e}");
+}
+
 #[test]
 fn redefine_updates_every_plate_and_keeps_names() {
     let mut s = two_posts(tube());
