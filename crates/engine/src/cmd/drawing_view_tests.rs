@@ -4626,6 +4626,10 @@ fn bend_lines_are_long_dashes_with_one_and_two_dots_in_every_group() {
             width_mm: d,
             pattern: Some(Dashes { lengths_mm: bend_dashes_mm(up, group), phase_mm: 0.0 }),
         });
+        // Chain lines, so the page and the files colour them as centre lines (#18989).
+        for item in &items {
+            assert_eq!(solidcraft_io::paper::line_role(ObjectKind::View, item.into()), solidcraft_io::paper::LineRole::Centre, "{group:?}");
+        }
         let scene = Scene::new(Vec2::new(1189.0, 841.0), vec![Group { object: 1, kind: ObjectKind::View, items: items.to_vec() }]);
         scene.validate().unwrap_or_else(|e| panic!("{group:?}: {e}"));
     }

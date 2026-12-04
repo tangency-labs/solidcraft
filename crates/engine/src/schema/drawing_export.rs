@@ -42,6 +42,10 @@ pub struct ExportParams {
     /// PNG is rgb.
     #[serde(default)]
     pub paper: ExportPaper,
+    /// How the lines are coloured on white paper (each kind in its own colour when not given). A
+    /// blue paper, a grey or black and white PNG and a DXF are one ink either way.
+    #[serde(default)]
+    pub lines: ExportLines,
     /// PDF only: how its text is written (text when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExportText")]
@@ -57,6 +61,9 @@ pub struct PrintParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
+    /// How the lines are coloured (each kind in its own colour when not given).
+    #[serde(default)]
+    pub lines: ExportLines,
 }
 
 /// [`sheet_ref`], for a key that may be absent (`null` is refused).
@@ -170,6 +177,26 @@ impl From<ExportPaper> for Option<solidcraft_io::paper::PaperColour> {
             ExportPaper::White => None,
             ExportPaper::Blueprint => Some(solidcraft_io::paper::PaperColour::Blueprint),
             ExportPaper::PrussianBlue => Some(solidcraft_io::paper::PaperColour::PrussianBlue),
+        }
+    }
+}
+
+/// How a sheet file colours its lines on white paper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportLines {
+    /// Hidden lines, centre lines, dimension lines and annotation text each in their own colour.
+    #[default]
+    Kinds,
+    /// Every line in black.
+    Black,
+}
+
+impl From<ExportLines> for solidcraft_io::paper::Lines {
+    fn from(lines: ExportLines) -> Self {
+        match lines {
+            ExportLines::Kinds => Self::Kinds,
+            ExportLines::Black => Self::Black,
         }
     }
 }

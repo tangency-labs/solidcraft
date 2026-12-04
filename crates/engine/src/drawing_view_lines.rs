@@ -811,6 +811,10 @@ mod tests {
         ];
         assert_eq!(strokes, want);
         assert_eq!(paper_lines(&lines, 7, LineGroup::DEFAULT).1, [Some(1), Some(0), Some(0), Some(1), Some(0)], "each stroke's line, in paint order");
+        // What the page and the files colour each stroke as (#18989): the hidden pieces as hidden lines.
+        use solidcraft_io::paper::{LineRole, line_role};
+        let roles: Vec<LineRole> = group.items.iter().map(|item| line_role(group.kind, item.into())).collect();
+        assert_eq!(roles, [LineRole::Hidden, LineRole::Hidden, LineRole::Hidden, LineRole::Ink, LineRole::Ink]);
         let scene = solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]);
         assert!(scene.validate().is_ok());
     }

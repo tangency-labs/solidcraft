@@ -1,0 +1,53 @@
+{
+  "ar": {
+    "ui.drawing_export.lines": "ألوان الخطوط",
+    "ui.drawing_export.lines_black": "الكل أسود",
+    "ui.drawing_export.lines_kinds": "حسب نوع الخط",
+    "ui.sheet_page.colour.white_one_ink": "أبيض، حبر واحد"
+  },
+  "de": {
+    "ui.drawing_export.lines": "Linienfarben",
+    "ui.drawing_export.lines_black": "Alle schwarz",
+    "ui.drawing_export.lines_kinds": "Nach Linienart",
+    "ui.sheet_page.colour.white_one_ink": "Weiß, einfarbig"
+  },
+  "en": {
+    "ui.drawing_export.lines": "Line colors",
+    "ui.drawing_export.lines_black": "All black",
+    "ui.drawing_export.lines_kinds": "By kind of line",
+    "ui.sheet_page.colour.white_one_ink": "White, one ink"
+  },
+  "en-GB": {
+    "ui.drawing_export.lines": "Line colours"
+  },
+  "he": {
+    "ui.drawing_export.lines": "צבעי קווים",
+    "ui.drawing_export.lines_black": "הכול בשחור",
+    "ui.drawing_export.lines_kinds": "לפי סוג הקו",
+    "ui.sheet_page.colour.white_one_ink": "לבן, דיו אחד"
+  },
+  "ja": {
+    "ui.drawing_export.lines": "線の色",
+    "ui.drawing_export.lines_black": "すべて黒",
+    "ui.drawing_export.lines_kinds": "線の種類ごと",
+    "ui.sheet_page.colour.white_one_ink": "白、単色"
+  },
+  "ko": {
+    "ui.drawing_export.lines": "선 색상",
+    "ui.drawing_export.lines_black": "모두 검정",
+    "ui.drawing_export.lines_kinds": "선 종류별",
+    "ui.sheet_page.colour.white_one_ink": "흰색, 단색"
+  },
+  "vi": {
+    "ui.drawing_export.lines": "Màu đường nét",
+    "ui.drawing_export.lines_black": "Tất cả màu đen",
+    "ui.drawing_export.lines_kinds": "Theo loại đường",
+    "ui.sheet_page.colour.white_one_ink": "Trắng, một màu mực"
+  },
+  "zh": {
+    "ui.drawing_export.lines": "线条颜色",
+    "ui.drawing_export.lines_black": "全部黑色",
+    "ui.drawing_export.lines_kinds": "按线型",
+    "ui.sheet_page.colour.white_one_ink": "白色，单色"
+  }
+}
