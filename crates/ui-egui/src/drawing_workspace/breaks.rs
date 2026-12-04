@@ -207,7 +207,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut draft = app.drawing_workspace.breaks.take().unwrap_or_default();
     let before = (draft.angle_degrees, draft.axis);
-    let count = draft.bands(app).len();
+    let count = draft.saved(app).map_or(0, |saved| saved.bands.len());
     let (clear, finish) = super::inset(ui, |ui| {
         let angle = ui_kit::row(ui, tr!("ui.drawing_break.angle"), |ui| {
             ui_kit::slider(

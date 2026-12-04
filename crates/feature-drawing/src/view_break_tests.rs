@@ -16,6 +16,14 @@ fn near(a: Vec2, b: Vec2) {
 }
 
 #[test]
+fn axis_picker_recognizes_every_horizontal_or_vertical_spelling() {
+    assert!(same_shortening_axis([-2.0, 0.0], [1.0, 0.0]));
+    assert!(same_shortening_axis([0.0, 3.0], [0.0, 1.0]));
+    assert!(!same_shortening_axis([1.0, 1.0], [1.0, 0.0]));
+    assert!(!same_shortening_axis([0.0, 0.0], [1.0, 0.0]));
+}
+
+#[test]
 fn shortening_and_inverse_keep_the_original_frame_origin() {
     let (frame, map) = (frame(), map());
     let left = frame.paper_map().apply(Vec2::ZERO);

@@ -14,10 +14,10 @@ fn refused(reason: &'static str) -> Refused {
     Refused { operation: "view break", reason }
 }
 
-/// Whether two saved shortening vectors point the same way, regardless of their magnitude.
+/// The band order fixes the retained side. Reversing or scaling the axis gives the same break.
 pub fn same_shortening_axis(a: [f64; 2], b: [f64; 2]) -> bool {
     let (Some(a), Some(b)) = (Vec2::from(a).normalized(), Vec2::from(b).normalized()) else { return false };
-    (a.x - b.x).abs() <= 1e-12 && (a.y - b.y).abs() <= 1e-12
+    a.cross(b).abs() <= 1e-12
 }
 
 fn shift(frame: &ViewFrame) -> Vec2 {
