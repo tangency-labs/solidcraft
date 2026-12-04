@@ -1794,6 +1794,38 @@ mod tests {
         }
     }
 
+    /// #21131: a check of a body whose faces lack their trims reports a corner moved 1e-3
+    /// off its edges (`ValidateGeometry`, Brep test 61), as main does. Checking a face reads
+    /// its surface cache, whose trims grow the corner's tolerance over the gap they find; the
+    /// check builds those trims before its passes, so its pointer pass checks those faces on a
+    /// copy of its own, as it checks a face without trims, and the corner keeps its tolerance.
+    #[test]
+    fn a_check_of_faces_without_trims_reports_a_corner_off_its_edges() {
+        let (mut k, mut b) = checked_box(true);
+        assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
+        for f in b.face_list().to_vec() {
+            for l in crate::topology::face::p2::loops(&b, f, false, None).unwrap() {
+                let lu = b.loop_(l).unwrap().loopuse.unwrap();
+                for eu in crate::topology::loopuse::edgeuses(&b, lu, None, None).unwrap() {
+                    b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+                }
+            }
+        }
+        let v = b.vertex_list()[0];
+        let point = b.vertex(v).unwrap().point;
+        b.vertex_mut(v).unwrap().point = point + Vec3::new(1.0, 1.0, 1.0) * (1e-3 / 3f64.sqrt());
+        for level in [CheckLevel::Level2, CheckLevel::Level0] {
+            let c = check_brep(&mut k, &mut b, level).unwrap();
+            assert!(
+                c.lines().iter().any(|l| l.contains("Test #61")),
+                "{level:?}: {:?}",
+                c.lines()
+            );
+        }
+    }
+
     /// #18212: the two edges of face 9 of the `blend.feature_executive` case
     /// `single_face_fillet1019_6` (its base body) that start at the same vertex: e21, a
     /// line along -y, and e24, a cubic B-spline. e24 leaves the vertex with a hook (its
