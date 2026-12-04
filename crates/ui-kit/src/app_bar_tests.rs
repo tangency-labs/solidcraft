@@ -1230,6 +1230,7 @@ struct TabsRig {
     collapsed: std::cell::Cell<bool>,
     /// A double-click renames ([`TabStrip::double_click_renames`]); on unless a test turns it off.
     renames: std::cell::Cell<bool>,
+    assistant: [TabAssistantState; 3],
 }
 
 impl TabsRig {
@@ -1267,6 +1268,7 @@ impl TabsRig {
             focused: std::cell::Cell::new(false),
             collapsed: std::cell::Cell::new(false),
             renames: std::cell::Cell::new(true),
+            assistant: [TabAssistantState::None; 3],
         };
         rig.frame(Vec::new());
         rig
@@ -1286,7 +1288,7 @@ impl TabsRig {
             focused: true,
             ..Default::default()
         };
-        let tab = |name: &'static str| DocTab {
+        let tab = |name: &'static str, assistant: TabAssistantState| DocTab {
             name,
             list_name: name,
             dirty: false,
@@ -1296,6 +1298,7 @@ impl TabsRig {
             collapsed: false,
             agent: None,
             agent_tip: "",
+            assistant,
         };
         let mut views = VIEWS;
         for (view, compass) in views.iter_mut().zip(self.compass) {
@@ -1313,7 +1316,7 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, agent: self.agent, ..tab(self.name) };
+        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, agent: self.agent, ..tab(self.name, self.assistant[0]) };
         let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
         if self.layout_details
             && let Some(data) = &mut layout
@@ -1332,7 +1335,7 @@ impl TabsRig {
         }
         let (mut text, mut focused) = (self.text.borrow().clone(), self.focused.get());
         let mut strip = TabStrip {
-            tabs: if self.pop_out { vec![first] } else { vec![first, tab("Two"), tab("Three")] },
+            tabs: if self.pop_out { vec![first] } else { vec![first, tab("Two", self.assistant[1]), tab("Three", self.assistant[2])] },
             selected: 0,
             shown_selected: Some(0),
             pop_out: self.pop_out,
@@ -3578,4 +3581,78 @@ fn layout_menu_retains_window_details_and_unavailable_link_mode() {
     rig.frame(Vec::new());
     assert!(solidcraft_ui_registry::rect_of("layout.link.off").is_some(), "disabled choices remain inspectable");
     assert!(rig.press(rig.at("layout.link.off"), egui::PointerButton::Primary).is_empty(), "inspection cannot change a disabled mode");
+}
+
+fn assistant_bar_rects(output: &egui::FullOutput, color: egui::Color32) -> Vec<egui::epaint::RectShape> {
+    let mut found = Vec::new();
+    for clipped in &output.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(rect) = shape
+                && rect.fill == color
+                && (rect.rect.height() - 2.0).abs() < 0.05
+                && rect.corner_radius == egui::CornerRadius::same(1)
+            {
+                found.push(rect.clone());
+            }
+        });
+    }
+    found
+}
+
+#[test]
+fn tab_assistant_underline_renders_per_state_on_active_and_background_tabs() {
+    let t = Tokens::get();
+    for views in [None, Some(true), Some(false)] {
+        let mut rig = TabsRig::with(views);
+        rig.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let (_, empty) = rig.frame_output(Vec::new());
+        for color in [t.agent_ok, t.agent_busy, t.warning] {
+            assert!(assistant_bar_rects(&empty, color).is_empty(), "views={views:?}: none draws nothing");
+        }
+
+        rig.dirty = true;
+        rig.assistant = [TabAssistantState::Ready, TabAssistantState::Busy, TabAssistantState::Waiting];
+        let (_, output) = rig.frame_output(Vec::new());
+        let tab0 = solidcraft_ui_registry::rect_of("t:tab:0").expect("active tab");
+        let tab1 = solidcraft_ui_registry::rect_of("t:tab:1").expect("first background tab");
+        let tab2 = solidcraft_ui_registry::rect_of("t:tab:2").expect("second background tab");
+
+        let ready = assistant_bar_rects(&output, t.agent_ok);
+        assert_eq!(ready.len(), 1, "views={views:?}: ready bar on active tab");
+        assert!(tab0.contains_rect(ready[0].rect), "ready bar sits inside active tab");
+        assert!(ready[0].rect.width() >= 16.0);
+
+        let busy = assistant_bar_rects(&output, t.agent_busy);
+        assert_eq!(busy.len(), 1, "views={views:?}: deterministic busy bar on background tab");
+        assert!(tab1.contains_rect(busy[0].rect), "busy bar sits inside background tab");
+        assert!(busy[0].rect.width() >= 16.0);
+
+        let waiting = assistant_bar_rects(&output, t.warning);
+        assert_eq!(waiting.len(), 1, "views={views:?}: waiting bar on background tab is distinct from dirty dot");
+        assert!(tab2.contains_rect(waiting[0].rect), "waiting bar sits inside background tab");
+        assert!(waiting[0].rect.width() >= 16.0);
+
+        rig.assistant = [TabAssistantState::Waiting, TabAssistantState::None, TabAssistantState::None];
+        let (_, active_waiting) = rig.frame_output(Vec::new());
+        let active_wait_bars = assistant_bar_rects(&active_waiting, t.warning);
+        assert_eq!(active_wait_bars.len(), 1, "views={views:?}: active waiting bar coexists with dirty mark");
+        assert!(tab0.contains_rect(active_wait_bars[0].rect));
+    }
+
+    let mut rig = TabsRig::new();
+    rig.ctx.global_style_mut(|style| style.animation_time = 0.2);
+    rig.assistant = [TabAssistantState::None, TabAssistantState::Busy, TabAssistantState::None];
+    rig.time.set(0.0);
+    let (_, first) = rig.frame_output(Vec::new());
+    rig.time.set(0.5);
+    let (_, second) = rig.frame_output(Vec::new());
+    let tab1 = solidcraft_ui_registry::rect_of("t:tab:1").expect("background tab");
+    let track1 = assistant_bar_rects(&first, t.agent_busy.gamma_multiply(0.3));
+    let pulse1 = assistant_bar_rects(&first, t.agent_busy);
+    let pulse2 = assistant_bar_rects(&second, t.agent_busy);
+    assert_eq!((track1.len(), pulse1.len(), pulse2.len()), (1, 1, 1));
+    assert!(tab1.contains_rect(track1[0].rect));
+    assert!(track1[0].rect.contains_rect(pulse1[0].rect));
+    assert!(track1[0].rect.contains_rect(pulse2[0].rect));
+    assert_ne!(pulse1[0].rect.left(), pulse2[0].rect.left(), "animated busy segment sweeps over time");
 }
