@@ -1266,6 +1266,10 @@ pub struct SolveApp {
     pub ai_connect: ai_connect::State,
     /// The window's screenshots in flight: control requests' and the issue report's.
     shots: solidcraft_control_egui::screenshot::Shots,
+    /// Per-token `(authorized_document_id, caller_scope)` for confined `ui.screenshot` requests so
+    /// switching tabs or saving the active design outside the caller's folders before capture or
+    /// collection refuses the screenshot rather than capturing another design (#26031).
+    shot_guards: std::collections::HashMap<u64, (String, solidcraft_engine::io::vfs::PathScope)>,
     styled: bool,
     fitted: bool,
     /// A framing to settle once the viewport's layout is known: the camera to frame from, the
@@ -1586,6 +1590,7 @@ impl SolveApp {
             plugin_workspaces: Default::default(),
             agent: Default::default(),
             shots: solidcraft_control_egui::screenshot::Shots::new("no frame was presented (window hidden?); use ui.render"),
+            shot_guards: std::collections::HashMap::new(),
             styled: false,
             fitted: false,
             pending_fit: None,
@@ -2153,6 +2158,9 @@ impl SolveApp {
         }
         if id == "document.close" {
             return documents::close_clean(self, &params);
+        }
+        if id == "file.save_all" {
+            return save_job::run_save_all(self, &params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
             return Err(documents::per_tab_cycle_refusal(id));
@@ -2895,6 +2903,10 @@ impl SolveApp {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 dialogs_insert_design::open(app, &path, None);
+            } else if matches!(solidcraft_engine::plugin::importer_for(&app.session, &path, None), Ok(Some(_)))
+                && !solidcraft_engine::io::is_step_path(&path)
+            {
+                app.insert_design_async(&path, None, &[]);
             } else {
                 app.insert_path_async(&path);
             }
@@ -3140,6 +3152,10 @@ impl SolveApp {
         timeline::stop_playback(self);
         // A file is loading: the design waits for it.
         if self.file_load_holds() || self.file_picker.is_some() {
+            return;
+        }
+        if id == "file.save_all" {
+            toolbar::save_all(self);
             return;
         }
         if matches!(id, "drawing.sheet_sketch" | "drawing.sketch.create")
@@ -6121,13 +6137,44 @@ impl SolveApp {
                 }
                 let _ = reply.send(v);
             }
-            control::Outcome::Screenshot { path } => self.shots.request(ctx, path, reply, req.chat_turn, now_ms()),
+            control::Outcome::Screenshot { path } => {
+                let guard = control::confined_request_scope(&self.session, &req);
+                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms())
+                    && let Some(scope) = guard
+                {
+                    self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                }
+            }
             control::Outcome::Deferred => {}
         }
         ctx.request_repaint();
     }
 
+    /// Refuse any pending confined screenshot whose active design changed or moved outside its
+    /// caller's folders since the request was accepted (#26031).
+    pub(crate) fn refuse_out_of_scope_shots(&mut self) {
+        if self.shot_guards.is_empty() {
+            return;
+        }
+        let doc_id = &self.session.document_id;
+        let path = self.session.path.as_deref();
+        let guards = &mut self.shot_guards;
+        self.shots.refuse_matching(|token| {
+            let (authorized_id, scope) = guards.get(&token)?;
+            let changed = authorized_id != doc_id || path.is_some_and(|p| scope.check(p).is_err());
+            if changed {
+                guards.remove(&token);
+                Some(json!({"ok": false, "error": control::OUTSIDE_ACTIVE_DESIGN_ERR}))
+            } else {
+                None
+            }
+        });
+        let pending = &self.shots.pending;
+        self.shot_guards.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
+    }
+
     fn issue_screenshots(&mut self, ctx: &egui::Context) {
+        self.refuse_out_of_scope_shots();
         // A view that just moved is drawn with fewer AO samples and coarser instanced edges:
         // shoot the full-quality frame that follows (#7165), or after half a second a view that
         // keeps moving (an animation, a motion study) as it is, rather than never.
@@ -6136,6 +6183,7 @@ impl SolveApp {
     }
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
+        self.refuse_out_of_scope_shots();
         let report = issue_report::pending(self);
         let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
         for (token, image) in shots {
@@ -6324,11 +6372,9 @@ impl egui::Plugin for LogicPassInput {
     fn output_hook(&mut self, ctx: &egui::Context, _output: &mut egui::FullOutput) {
         let id = self.stack.pop().unwrap_or_else(|| ctx.viewport_id());
         self.fresh.remove(&id);
-        // Clear processed events and dropped files once the pass finishes, but leave `i.raw.events`
-        // intact so post-pass callers inspecting the raw frame input (e.g. pen/touch filters) see
-        // what the pass received; `fresh_input` already gates every logic-only pass consumer.
         ctx.input_mut_for(id, |i| {
             i.events.clear();
+            i.raw.events.clear();
             i.raw.dropped_files.clear();
         });
     }

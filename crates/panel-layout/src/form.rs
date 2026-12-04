@@ -292,6 +292,8 @@ pub struct GeometryPick<'a> {
 pub struct PickList<'a> {
     pub count: usize,
     pub label: &'a dyn Fn(usize) -> String,
+    /// The first `missing` rows are saved picks that no longer find their geometry: drawn as errors.
+    pub missing: usize,
 }
 #[derive(Default)]
 pub struct PickOutcome {
