@@ -326,7 +326,10 @@ execution before the application commits changes or publishes staged files. In t
 The counter message contains no model data or package paths.
 
 A finished `plugin.run` also reports them in its reply, beside `result` and `messages`:
-`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256}`.
+`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256,
+"memory_peak_bytes": 1114112, "memory_limit_bytes": 67108864, "running_ms": 12, "deadline_ms": 5000}`.
+`memory_peak_bytes` is the largest size the guest's memory reached. `running_ms` is the time the
+guest's own code ran, which is what the deadline limits; time inside host calls does not count.
 Each figure stands beside the budget the run had, so an author sees how much headroom a heavy
 input leaves before a run fails. The entry's own `result` is unchanged. A plugin that wants the
 figure during its run calls `get` of `craft:host/limits` (capability `host@0.1`) and reads `fuel-left`.

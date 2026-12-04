@@ -598,6 +598,7 @@ impl HostLimits {
 }
 
 /// What one finished run used of its budgets, each beside the limit the run had.
+/// Every budget of `runtime.limits` has its pair of figures here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct RunUsage {
     /// Fuel the guest's code used.
@@ -608,6 +609,15 @@ pub struct RunUsage {
     pub host_calls: u64,
     /// The run's host-call budget.
     pub host_calls_limit: u64,
+    /// The largest size the guest's memory reached, in bytes.
+    pub memory_peak_bytes: u64,
+    /// The run's memory budget (`runtime.limits.memory_mib`), in bytes.
+    pub memory_limit_bytes: u64,
+    /// The time the guest's own code ran, in whole milliseconds. Time inside host calls does
+    /// not count, as for the deadline.
+    pub running_ms: u64,
+    /// The run's deadline for that time, in milliseconds.
+    pub deadline_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

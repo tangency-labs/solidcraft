@@ -295,7 +295,7 @@ struct State<H> {
     created_dirs: Vec<(String, PathBuf)>,
     clock: bool,
     forms: bool,
-    limits: StoreLimits,
+    limits: MemoryLimits,
     execution_limits: Limits,
     failed: Option<HostError>,
     calls: u64,
@@ -1381,7 +1381,17 @@ fn execute<H: PluginHost + 'static>(
                 limits.fuel
             );
             let state = store.data_mut();
-            let usage = craft_plugin::RunUsage { fuel_consumed, fuel_limit: limits.fuel, host_calls: state.calls, host_calls_limit: state.max_calls };
+            let running = Duration::from_millis(deadline_ms).saturating_sub(state.deadline.remaining);
+            let usage = craft_plugin::RunUsage {
+                fuel_consumed,
+                fuel_limit: limits.fuel,
+                host_calls: state.calls,
+                host_calls_limit: state.max_calls,
+                memory_peak_bytes: u64::try_from(state.limits.peak_bytes).unwrap_or(u64::MAX),
+                memory_limit_bytes: u64::try_from(limits.memory_mib).unwrap_or(u64::MAX).saturating_mul(1024 * 1024),
+                running_ms: u64::try_from(running.as_millis()).unwrap_or(u64::MAX),
+                deadline_ms,
+            };
             state.host.run_usage(usage);
         }
         Ok(value)
@@ -1395,15 +1405,50 @@ fn execute<H: PluginHost + 'static>(
     )
 }
 
-fn store_limits(limits: &Limits, table_elements: usize) -> StoreLimits {
-    StoreLimitsBuilder::new()
+fn store_limits(limits: &Limits, table_elements: usize) -> MemoryLimits {
+    let inner = StoreLimitsBuilder::new()
         .memory_size(limits.memory_mib.saturating_mul(1024 * 1024))
         .instances(8)
         .memories(1)
         .tables(2)
         .table_elements(table_elements)
         .trap_on_grow_failure(true)
-        .build()
+        .build();
+    MemoryLimits { inner, peak_bytes: 0 }
+}
+
+/// The store's limits, which also remember the largest linear memory they allowed. A Wasm
+/// memory never shrinks, so that size is the run's peak.
+struct MemoryLimits {
+    inner: StoreLimits,
+    peak_bytes: usize,
+}
+impl wasmtime::ResourceLimiter for MemoryLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let allowed = self.inner.memory_growing(current, desired, maximum)?;
+        if allowed {
+            self.peak_bytes = self.peak_bytes.max(desired);
+        }
+        Ok(allowed)
+    }
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.memory_grow_failed(error)
+    }
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.table_grow_failed(error)
+    }
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
 }
 
 /// Fuel, memory and the deadline and cancellation checks every epoch tick.

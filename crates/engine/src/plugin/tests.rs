@@ -2117,7 +2117,7 @@ mod native {
     /// A finished run says what it used of its budgets, so an author sees the headroom before a
     /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
     #[test]
-    fn a_finished_run_reports_the_fuel_and_host_calls_it_used() {
+    fn a_finished_run_reports_what_it_used_of_each_budget() {
         let mut s = Session::default();
         let one = Fixture::new("call $box").run(&mut s).unwrap()["usage"].clone();
         let two = Fixture::new("call $box call $box").run(&mut s).unwrap()["usage"].clone();
@@ -2125,7 +2125,14 @@ mod native {
         for usage in [&one, &two] {
             assert_eq!((figure(usage, "fuel_limit"), figure(usage, "host_calls_limit")), (100_000, 256), "the manifest's budgets: {usage}");
             assert!(figure(usage, "fuel_consumed") > 0 && figure(usage, "fuel_consumed") < 100_000, "{usage}");
+            // The fixture's memory is one 64 KiB page, of the 1 MiB the manifest asks for.
+            assert_eq!((figure(usage, "memory_peak_bytes"), figure(usage, "memory_limit_bytes")), (65_536, 1_048_576), "{usage}");
+            assert!(figure(usage, "running_ms") < 5000 && figure(usage, "deadline_ms") == 5000, "{usage}");
         }
+        // A plugin whose memory starts at three pages reports three pages.
+        let fixture = Fixture::new("call $box");
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), component_with_memory_pages("call $box", 3)).unwrap();
+        assert_eq!(fixture.run(&mut s).unwrap()["usage"]["memory_peak_bytes"], 3 * 65_536);
         assert_eq!((figure(&one, "host_calls"), figure(&two, "host_calls")), (1, 2));
         assert!(figure(&two, "fuel_consumed") > figure(&one, "fuel_consumed"), "a second command costs fuel: {one} then {two}");
     }
