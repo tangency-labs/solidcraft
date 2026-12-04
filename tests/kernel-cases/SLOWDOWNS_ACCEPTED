@@ -1,0 +1,17 @@
+# Slowdowns accepted by the speed and quality gate (#26304; xtask/src/kernel_perf.rs).
+#
+# The kernel rig runs every case on a change's build and on its base's (main), and fails a case
+# the change makes dramatically slower or worse: over 2x and 0.25 s slower (the fastest of four
+# runs on each build), twice the calls into the kernel, a mesh that opens up or gets twice as
+# dense, twice the faces. When that is the price of something worth more (an exact result where
+# an approximate one was, a case that used to be refused), the change accepts it here, one line
+# per case:
+#
+#   <case, as tests/kernel-cases/ names it>  <why the slowdown is worth it, with the PR or issue>
+#
+# A line is a request: a maintainer decides. The PR checks fail a pull request that adds one until a
+# maintainer adds the `slowdown-accepted` label (scripts/pr-checks/pr-checks.js, checkSlowdown).
+#
+# A line counts only for the change that adds it (CI compares the list with the base's): once it
+# is in main, the base build has the slowdown too, and the line stays as the record of why the case
+# got slower. A line for a case the change does not make slower or worse fails the gate.

@@ -33,6 +33,15 @@ Over the control channel or MCP: `diagnostics.profile {"reset": true, "enabled":
 work, then `diagnostics.profile {"top": 30, "trace": "trace.json"}`. A STEP or IGES import's
 reply carries its own profile while recording.
 
+# Keeping main fast: the speed and quality gate (2026-12-04, #26304)
+
+Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, on its
+own build and on main's, on one machine. It fails on a case it makes more than 2× and 0.25 s slower
+(confirmed by alternating runs), on twice the calls into the kernel, and on an output that opens up
+or gets twice as dense. See `tests/kernel-cases/README.md` ("The speed and quality gate") for the
+rules, and run `cargo xtask perf` before pushing to see the same comparison. A regression found
+later (an issue under `kernel-perf`) gets a case, so the gate holds it from then on.
+
 # Design loading
 
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)

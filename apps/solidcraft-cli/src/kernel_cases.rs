@@ -60,6 +60,48 @@ fn scratch(area: &str, name: &str) -> Result<String, String> {
 /// Chord tolerance of the mesh a `watertight` case is checked on (mm).
 const MESH_TOL: f64 = 0.01;
 
+/// The meshes of a case's bodies, summed: how many triangles they have, their open and
+/// over-shared edges (as `open_edges` counts them) and how many bodies could not be meshed.
+#[derive(Default)]
+struct MeshTally {
+    triangles: u64,
+    open_edges: u64,
+    over_shared_edges: u64,
+    unmeshed: u64,
+}
+
+impl MeshTally {
+    fn to_json(&self) -> Value {
+        json!({
+            "triangles": self.triangles, "open_edges": self.open_edges,
+            "over_shared_edges": self.over_shared_edges, "unmeshed": self.unmeshed,
+        })
+    }
+}
+
+/// The work a case's commands did, as the profiler counted it: `spans`, how many times each span
+/// ran (`"<category> <name>"`), and `calls`, those counts summed per category (`solidcore` is
+/// every call into the kernel). Unlike a time, a count does not depend on the machine or how busy
+/// it is, so two builds' counts compare exactly. `self_ms`, each span's own time (less the spans
+/// inside it) in ms: where a slowdown's time went. `None` in a build without the profiler.
+fn work(spent: &solidcraft_engine::profile::Report) -> Option<Value> {
+    if !spent.compiled {
+        return None;
+    }
+    let mut spans = std::collections::BTreeMap::new();
+    let mut self_ms = std::collections::BTreeMap::new();
+    let mut calls: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for r in &spent.rows {
+        let name = format!("{} {}", r.category, r.name);
+        *self_ms.entry(name.clone()).or_insert(0.0f64) += r.self_time.as_secs_f64() * 1e3;
+        *spans.entry(name).or_insert(0u64) += r.count;
+        *calls.entry(r.category).or_insert(0) += r.count;
+    }
+    // A tenth of a millisecond is finer than any run repeats.
+    let self_ms: std::collections::BTreeMap<String, f64> = self_ms.into_iter().map(|(k, ms)| (k, (ms * 10.0).round() / 10.0)).collect();
+    Some(json!({"calls": calls, "spans": spans, "self_ms": self_ms}))
+}
+
 /// A mesh's edges used by one triangle only (open) and by more than two (over-shared). Vertices
 /// closer than `weld` (mm) are one vertex: a mesh repeats a vertex for each face, and faces
 /// meeting at an edge may place it a rounding error apart.
@@ -741,6 +783,11 @@ fn check_case_in(
     }
     let mut s = solidcraft_engine::Session::default();
     s.set_validation(validation);
+    // The commands' work as the profiler counts it (see `work`); recording costs one span per
+    // kernel call, well under the run's timing noise.
+    let recording = solidcraft_engine::profile::enabled();
+    solidcraft_engine::profile::set_enabled(true);
+    let mark = solidcraft_engine::profile::mark();
     let clock = std::time::Instant::now();
     if capture.is_some() {
         solidcraft_engine::kernel::smlib_trace::start();
@@ -756,6 +803,12 @@ fn check_case_in(
     }
     // The commands' own time, without process start or grading: the ladder's timing golden.
     out["seconds"] = json!(clock.elapsed().as_secs_f64());
+    // Grading is not the commands' work: recording stops here unless it was on before the case.
+    let spent = mark.report();
+    solidcraft_engine::profile::set_enabled(recording);
+    if let Some(w) = work(&spent) {
+        out["work"] = w;
+    }
     let answers = match (ran, may_refuse) {
         (Err(e), _) if crashed(&e.to_string()) => {
             out["status"] = json!("crash");
@@ -811,6 +864,7 @@ fn check_case_in(
     // body), else one per body.
     let want_shells = want["shells"].as_u64();
     let mut shells = 0u64;
+    let mut mesh_tally = MeshTally::default();
     // What the faces lie on and the edges only one face uses, over every body, as the records
     // hold them: for `surface_types`, `splines` and `boundary_edges`.
     let (mut kinds, mut spline_faces, mut boundary) = (std::collections::BTreeSet::new(), Vec::new(), 0u64);
@@ -842,10 +896,25 @@ fn check_case_in(
             "faces": m.merged.faces, "edges": m.merged.edges, "vertices": m.merged.vertices,
         }));
         shells += m.shells as u64;
+        // Every body's mesh, graded by `watertight` where the case asks and always counted in
+        // `mesh`: how dense the output is and whether it is closed, which a comparison of two
+        // builds reads (a mesh that turns 15 times denser or opens up is a regression, #25995).
+        let tol = want["tolerance"]["mesh_mm"].as_f64().unwrap_or(MESH_TOL);
+        let meshed = b.body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(tol)).map(|mesh| {
+            let (open, over) = open_edges(&mesh.positions, &mesh.triangles, want["tolerance"]["weld_mm"].as_f64().unwrap_or(1e-4));
+            (mesh.triangles.len(), open, over)
+        });
+        match &meshed {
+            Ok((triangles, open, over)) => {
+                mesh_tally.triangles += *triangles as u64;
+                mesh_tally.open_edges += *open as u64;
+                mesh_tally.over_shared_edges += *over as u64;
+            }
+            Err(_) => mesh_tally.unmeshed += 1,
+        }
         if want["watertight"].as_bool() == Some(true) {
-            let tol = want["tolerance"]["mesh_mm"].as_f64().unwrap_or(MESH_TOL);
-            let (open, over) = match b.body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(tol)) {
-                Ok(mesh) => open_edges(&mesh.positions, &mesh.triangles, want["tolerance"]["weld_mm"].as_f64().unwrap_or(1e-4)),
+            let (open, over) = match meshed {
+                Ok((_, open, over)) => (open, over),
                 Err(e) => {
                     c.push("watertight", json!(format!("{}: {e}", b.name)), json!("no open edges"), false);
                     continue;
@@ -916,6 +985,7 @@ fn check_case_in(
         "body_count": got.body_count, "faces": got.faces, "edges": edges, "vertices": vertices,
         "volume_mm3": got.volume, "area_mm2": got.area,
     });
+    out["mesh"] = mesh_tally.to_json();
     let has = |k: &str| want.get(k).is_some_and(|v| !v.is_null());
     let rel = want["tolerance"]["rel"].as_f64().unwrap_or(REL_TOL);
     let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).powi(2) + (b.1[1] - b.0[1]).powi(2) + (b.1[2] - b.0[2]).powi(2)).sqrt();
@@ -1084,6 +1154,63 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("recipe.json"), recipe.to_string()).unwrap();
         d.to_string_lossy().to_string()
+    }
+
+    /// The work is counted per span and per category from the profiler's rows, every row once,
+    /// and a build without the profiler reports none rather than zeros.
+    #[test]
+    fn work_counts_each_span_and_sums_them_per_category() {
+        use solidcraft_engine::profile::{Report, Row};
+        let row = |category, name, count| Row { category, name, count, self_time: std::time::Duration::from_micros(1234 * count), ..Row::default() };
+        let spent = Report {
+            compiled: true,
+            rows: vec![
+                row("solidcore", "smlib_boolean", 3),
+                row("kernel", "boolean", 3),
+                row("solidcore", "check", 2),
+                row("command", "solid.box", 1),
+            ],
+            ..Report::default()
+        };
+        let w = work(&spent).unwrap();
+        // Own time per span, to a tenth of a millisecond: 3 × 1.234 ms.
+        assert_eq!(w["self_ms"]["solidcore smlib_boolean"], 3.7);
+        assert_eq!(w["self_ms"]["command solid.box"], 1.2);
+        assert_eq!(w["calls"], json!({"command": 1, "kernel": 3, "solidcore": 5}));
+        assert_eq!(w["spans"]["solidcore smlib_boolean"], 3);
+        assert_eq!(w["spans"]["solidcore check"], 2);
+        assert_eq!(w["spans"].as_object().map(|o| o.len()), Some(4));
+        assert!(work(&Report::default()).is_none());
+    }
+
+    /// A case's mesh counts sum over its bodies; a body that can't be meshed is counted apart.
+    #[test]
+    fn the_mesh_tally_reports_every_count() {
+        let t = MeshTally { triangles: 120, open_edges: 2, over_shared_edges: 1, unmeshed: 1 };
+        assert_eq!(t.to_json(), json!({"triangles": 120, "open_edges": 2, "over_shared_edges": 1, "unmeshed": 1}));
+    }
+
+    /// A case run through the rig carries its work and its mesh: a closed box makes 12 triangles
+    /// (two per side) with no open edge, and its commands call into the kernel.
+    #[test]
+    fn a_case_reports_its_work_and_mesh() {
+        let root = std::env::temp_dir().join(format!("kc-work-{}", std::process::id()));
+        let dir = case_dir(
+            &root,
+            "box",
+            &json!({"commands": [{"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}}]}),
+        );
+        std::fs::write(format!("{dir}/expected.json"), json!({"source": "analytic", "volume_mm3": 1000.0, "faces": 6}).to_string()).unwrap();
+        let r = check_case(&dir, None, solidcraft_engine::kernel::Validation::default(), None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r["status"], "pass", "{r}");
+        assert_eq!(r["mesh"]["triangles"], 12, "{r}");
+        assert_eq!((&r["mesh"]["open_edges"], &r["mesh"]["over_shared_edges"], &r["mesh"]["unmeshed"]), (&json!(0), &json!(0), &json!(0)));
+        // Other tests run cases at the same time and switch the process-wide profiler too, so only
+        // the shape is checked here; the rig runs one case per process.
+        if solidcraft_engine::profile::COMPILED {
+            assert!(r["work"]["calls"].is_object() && r["work"]["spans"].is_object(), "{r}");
+        }
     }
 
     #[test]

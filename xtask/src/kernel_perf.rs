@@ -1,0 +1,1159 @@
+//! The speed and quality gate (#26304): the rig's cases run on two builds of `solidcraft-cli`,
+//! this change's and its base's (`main`), and the change fails on a case it made **dramatically**
+//! slower or worse. Without it, a change that made an operation 10 times slower merged green
+//! whenever its answer stayed right (#25995 and about 15 more in six weeks).
+//!
+//! - **Time, A/B on one machine.** Both builds run each case on the same runner. A case is over
+//!   [`SLOWDOWN_FACTOR`] times and [`SLOWDOWN_MIN_S`] seconds slower on its first run, then gets
+//!   [`CONFIRM_RUNS`] more runs on each build, alternating one at a time. It fails only when the
+//!   fastest run of each still differs that much. The fastest run is the one the machine
+//!   disturbed least, so a slowdown that survives it is the change's. From
+//!   [`WARN_FACTOR`] times slower it is a warning.
+//! - **Work, exact.** How many times each kernel span ran (`work` in the results: calls into
+//!   solidcore, kernel operations, features). A count does not depend on the machine, so it is
+//!   compared on every case, fast ones too: [`WORK_FACTOR`] times as many calls and
+//!   [`WORK_MIN`] more fail.
+//! - **Output, exact.** The bodies' meshes must not open up (open or over-shared edges where the
+//!   base had none), fail to mesh, or turn [`DENSER_FACTOR`] times denser
+//!   ([`DENSER_MIN_TRIANGLES`] more triangles). The faces must not multiply the same way
+//!   ([`FACES_FACTOR`], [`FACES_MIN`] more).
+//!
+//! A change that trades speed for something worth more says so in
+//! `tests/kernel-cases/SLOWDOWNS_ACCEPTED` (`<case> <why>`, one a line). A line only counts for
+//! the change that adds it: lines the base already has are the record of slowdowns accepted
+//! before.
+//!
+//! The thresholds are wide on purpose. Two runs of the same build on one machine differ by up to
+//! 1.45× on cases of 0.25 s or more, and by up to 1.18× on cases of 1 s or more (#26304, phase 0:
+//! the ladder twice, 170 cases). So a failure is a real regression, never noise. Smaller
+//! slowdowns add up over many changes; the nightly comparison with the best version catches
+//! those.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::kernel_cases::Options;
+use crate::root;
+
+/// A case fails when it takes more than this many times its base's time…
+pub(crate) const SLOWDOWN_FACTOR: f64 = 2.0;
+/// …and at least this many seconds more (a fast case's timer noise is not a slowdown).
+pub(crate) const SLOWDOWN_MIN_S: f64 = 0.25;
+/// From this many times slower (and [`SLOWDOWN_MIN_S`] more), a warning.
+const WARN_FACTOR: f64 = 1.3;
+/// More runs of each build, alternating, before a slowdown fails a case.
+const CONFIRM_RUNS: usize = 3;
+/// Calls into the kernel: this many times the base's…
+const WORK_FACTOR: f64 = 2.0;
+/// …and at least this many more calls.
+const WORK_MIN: u64 = 100;
+/// Triangles of the bodies' meshes: this many times the base's…
+const DENSER_FACTOR: f64 = 2.0;
+/// …and at least this many more.
+const DENSER_MIN_TRIANGLES: u64 = 5_000;
+/// Faces: this many times the base's…
+const FACES_FACTOR: f64 = 2.0;
+/// …and at least this many more.
+const FACES_MIN: u64 = 10;
+
+/// The list of slowdowns a change accepts, with their reasons.
+pub(crate) const ACCEPTED: &str = "tests/kernel-cases/SLOWDOWNS_ACCEPTED";
+
+/// How one case compares with its base.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Finding {
+    /// The case's path under `tests/kernel-cases/`.
+    pub case: String,
+    /// What fails the gate (a confirmed slowdown, more work, a worse output).
+    pub fails: Vec<String>,
+    /// What is worth a look but fails nothing (a smaller slowdown).
+    pub warns: Vec<String>,
+    /// What got better (twice as fast, or fewer triangles), for the summary.
+    pub better: Vec<String>,
+}
+
+fn f(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+fn u(v: &Value, pointer: &str) -> Option<u64> {
+    v.pointer(pointer).and_then(Value::as_u64)
+}
+
+/// `now` is `factor` times `then` and at least `min` more.
+fn grew(now: f64, then: f64, factor: f64, min: f64) -> bool {
+    now > then * factor && now - then >= min
+}
+
+/// A time, then the one it is compared with, and how many times it is.
+fn times(now: f64, then: f64) -> String {
+    let ratio = if then > 0.0 { format!("{:.1}×", now / then) } else { "new".into() };
+    format!("{now:.2} s vs {then:.2} s ({ratio})")
+}
+
+/// The time a case's runs say: the fastest of them. Noise only adds time, so the fastest run is
+/// the closest to what the build itself takes.
+pub(crate) fn fastest(runs: &[f64]) -> Option<f64> {
+    runs.iter().copied().filter(|s| s.is_finite()).reduce(f64::min)
+}
+
+/// The case ran to its end (passed or failed its checks), so it has a time and an output.
+fn ran(r: &Value) -> bool {
+    matches!(r["status"].as_str(), Some("pass" | "fail"))
+}
+
+/// Whether a case's first run (`pr`, `base`) asks for more runs before it can fail.
+pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
+    match (f(pr, "seconds"), f(base, "seconds")) {
+        (Some(now), Some(then)) => grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S),
+        _ => false,
+    }
+}
+
+/// Compare one case's result with its base's. `pr_runs` and `base_runs` are its times, the first
+/// run's and the confirming runs' (only the first when it needed no confirming).
+pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], base_runs: &[f64]) -> Finding {
+    let mut out = Finding { case: case.to_string(), ..Finding::default() };
+    // A case that does not run to its end on both builds has no time or output to compare: its
+    // status is the rig's gate's to grade (KNOWN_FAILING, the ladder's golden).
+    if !ran(pr) || !ran(base) {
+        return out;
+    }
+    if let (Some(now), Some(then)) = (fastest(pr_runs), fastest(base_runs)) {
+        let confirmed = pr_runs.len() > 1;
+        if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
+            let runs = if confirmed { format!(", fastest of {} runs each", pr_runs.len()) } else { String::new() };
+            out.fails.push(format!("slower: {}{runs}{}", times(now, then), time_went(pr, base)));
+        } else if grew(now, then, WARN_FACTOR, SLOWDOWN_MIN_S) {
+            out.warns.push(format!("slower: {}{}", times(now, then), time_went(pr, base)));
+        } else if grew(then, now, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
+            out.better.push(format!("faster: {}", times(now, then)));
+        }
+    }
+    // Calls into the kernel, exact.
+    if let (Some(now), Some(then)) = (u(pr, "/work/calls/solidcore"), u(base, "/work/calls/solidcore"))
+        && grew(now as f64, then as f64, WORK_FACTOR, WORK_MIN as f64)
+    {
+        out.fails.push(format!("more kernel calls: {now} vs {then}{}", busiest(pr, base)));
+    }
+    // The output: closed meshes stay closed, every body still meshes, no mesh much denser and no
+    // body cut into many more faces.
+    let (open_now, open_then) =
+        (u(pr, "/mesh/open_edges").zip(u(pr, "/mesh/over_shared_edges")), u(base, "/mesh/open_edges").zip(u(base, "/mesh/over_shared_edges")));
+    if let (Some((open, over)), Some((0, 0))) = (open_now, open_then)
+        && open + over > 0
+    {
+        out.fails.push(format!("mesh no longer closed: {open} open, {over} over-shared edges (base: none)"));
+    }
+    if let (Some(now), Some(0)) = (u(pr, "/mesh/unmeshed"), u(base, "/mesh/unmeshed"))
+        && now > 0
+    {
+        out.fails.push(format!("{now} body(ies) no longer mesh"));
+    }
+    if let (Some(now), Some(then)) = (u(pr, "/mesh/triangles"), u(base, "/mesh/triangles")) {
+        if grew(now as f64, then as f64, DENSER_FACTOR, DENSER_MIN_TRIANGLES as f64) {
+            out.fails.push(format!("mesh denser: {now} triangles vs {then}"));
+        } else if grew(then as f64, now as f64, DENSER_FACTOR, DENSER_MIN_TRIANGLES as f64) {
+            out.better.push(format!("mesh lighter: {now} triangles vs {then}"));
+        }
+    }
+    if let (Some(now), Some(then)) = (u(pr, "/measured/faces"), u(base, "/measured/faces"))
+        && grew(now as f64, then as f64, FACES_FACTOR, FACES_MIN as f64)
+    {
+        out.fails.push(format!("more faces: {now} vs {then}"));
+    }
+    out
+}
+
+/// The spans whose own time grew the most between the first runs, for a slowdown's message: where
+/// its time went (`work.self_ms`), the three that grew by a millisecond or more. A base that
+/// recorded no span times (a main from before them) has nothing to compare: then the three spans
+/// this build spent most on, never a comparison with a time that was not measured.
+fn time_went(pr: &Value, base: &Value) -> String {
+    let ms = |r: &Value| -> Option<BTreeMap<String, f64>> {
+        r["work"]["self_ms"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect())
+    };
+    let s = |ms: f64| if ms >= 1000.0 { format!("{:.1} s", ms / 1000.0) } else { format!("{ms:.0} ms") };
+    let Some(now) = ms(pr) else { return String::new() };
+    let Some(then) = ms(base) else {
+        let mut most: Vec<(&String, &f64)> = now.iter().filter(|(_, ms)| **ms >= 1.0).collect();
+        most.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(b.0)));
+        let top: Vec<String> = most.iter().take(3).map(|(k, ms)| format!("{k} {}", s(**ms))).collect();
+        return if top.is_empty() { String::new() } else { format!("; most of its time: {} (main recorded no span times)", top.join(", ")) };
+    };
+    let mut grown: Vec<(f64, &String, f64, f64)> = now
+        .iter()
+        .map(|(k, n)| {
+            let was = then.get(k).copied().unwrap_or(0.0);
+            (n - was, k, *n, was)
+        })
+        .filter(|(d, ..)| *d >= 1.0)
+        .collect();
+    grown.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    let top: Vec<String> = grown.iter().take(3).map(|(_, k, n, was)| format!("{k} {} vs {}", s(*n), s(*was))).collect();
+    if top.is_empty() { String::new() } else { format!("; the time went to {}", top.join(", ")) }
+}
+
+/// The kernel spans whose counts grew the most, for a failure's message: where the extra work is.
+fn busiest(pr: &Value, base: &Value) -> String {
+    let spans = |r: &Value| -> BTreeMap<String, u64> {
+        r["work"]["spans"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect()).unwrap_or_default()
+    };
+    let (now, then) = (spans(pr), spans(base));
+    let mut grown: Vec<(u64, &String, u64, u64)> = now
+        .iter()
+        .filter(|(k, _)| k.starts_with("solidcore "))
+        .map(|(k, n)| {
+            let was = then.get(k).copied().unwrap_or(0);
+            (n.saturating_sub(was), k, *n, was)
+        })
+        .filter(|(d, ..)| *d > 0)
+        .collect();
+    grown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    let top: Vec<String> = grown.iter().take(3).map(|(_, k, n, was)| format!("{} {n} vs {was}", k.trim_start_matches("solidcore "))).collect();
+    if top.is_empty() { String::new() } else { format!(" (most: {})", top.join(", ")) }
+}
+
+/// The accepted slowdowns, `case → why`, from the list's text: one a line, `<case> <why>`, `#`
+/// starts a comment; a line without a reason or a case listed twice is an error.
+pub(crate) fn accepted(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (case, why) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, w)| (c, w.trim()));
+        if why.is_empty() {
+            return Err(format!("{ACCEPTED} line {}: {case} gives no reason (`<case> <why the slowdown is worth it>`)", n + 1));
+        }
+        if out.insert(case.to_string(), why.to_string()).is_some() {
+            return Err(format!("{ACCEPTED} line {}: {case} is listed twice", n + 1));
+        }
+    }
+    Ok(out)
+}
+
+/// The acceptances that count for this change: the lines of `now` that `base` (the list as the
+/// base has it) does not have. A line the base has was a change before this one: the base build
+/// already has that slowdown, so it no longer shows here.
+pub(crate) fn new_acceptances(now: &str, base: &str) -> Result<BTreeMap<String, String>, String> {
+    let (now, base) = (accepted(now)?, accepted(base)?);
+    Ok(now.into_iter().filter(|(case, why)| base.get(case) != Some(why)).collect())
+}
+
+/// The acceptances for the cases this run compared (`ran`), and the cases accepted that do not
+/// exist at all (`exists` says whether one does). An acceptance of a case another shard runs is
+/// that shard's to grade.
+pub(crate) fn this_run(
+    accepted: BTreeMap<String, String>,
+    ran: &BTreeSet<String>,
+    exists: impl Fn(&str) -> bool,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let unknown = accepted.keys().filter(|c| !ran.contains(*c) && !exists(c)).cloned().collect();
+    (accepted.into_iter().filter(|(c, _)| ran.contains(c)).collect(), unknown)
+}
+
+/// The gate's verdict over every case, as text (a Markdown table for the job summary), and
+/// whether it passes. A failure on an accepted case is shown with its reason and fails nothing;
+/// an acceptance of a case that has no failure fails, so the list holds only what it needs.
+pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<String, String>, compared: usize) -> (String, bool) {
+    let mut md = String::new();
+    let mut pass = true;
+    let failing: BTreeSet<&str> = findings.iter().filter(|f| !f.fails.is_empty()).map(|f| f.case.as_str()).collect();
+    let rows: Vec<&Finding> = findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty())).collect();
+    let (mut fails, mut warns, mut better) = (0, 0, 0);
+    let mut table = String::from("| Case | Result | Against main |\n|---|---|---|\n");
+    for f in &rows {
+        let (result, what) = if !f.fails.is_empty() {
+            match accepted.get(&f.case) {
+                Some(why) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
+                None => {
+                    pass = false;
+                    fails += 1;
+                    ("**FAIL**", f.fails.join("; "))
+                }
+            }
+        } else if !f.warns.is_empty() {
+            warns += 1;
+            ("warning", f.warns.join("; "))
+        } else {
+            better += 1;
+            ("better", f.better.join("; "))
+        };
+        let _ = writeln!(table, "| {} | {result} | {} |", f.case, what.replace('|', "/"));
+    }
+    let unaccepted: Vec<&Finding> = findings.iter().filter(|f| !f.fails.is_empty() && !accepted.contains_key(&f.case)).collect();
+    let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str())).collect();
+    for c in &stale {
+        pass = false;
+        let _ = writeln!(table, "| {c} | **FAIL** | listed in {ACCEPTED} but not slower or worse: remove its line |");
+    }
+    let _ = writeln!(
+        md,
+        "### Speed and quality against main: {what}\n\n{compared} cases compared: {fails} dramatically slower or worse, {} accepted, {warns} warnings, {better} better.\n",
+        failing.len() - fails
+    );
+    if !rows.is_empty() || !stale.is_empty() {
+        md += &table;
+    }
+    if !unaccepted.is_empty() {
+        md += "\n**To see it on your machine**, with this branch checked out:\n\n```sh\n";
+        for f in &unaccepted {
+            let _ = writeln!(md, "{}", reproduce(&f.case));
+        }
+        md += "```\n";
+    }
+    if !pass {
+        let _ = write!(
+            md,
+            "\nA case fails when this change makes it more than {SLOWDOWN_FACTOR}× and {SLOWDOWN_MIN_S} s slower (the fastest of {} runs on each build, on one machine), \
+             makes {WORK_FACTOR}× and {WORK_MIN} more calls into the kernel, opens its mesh, or makes its mesh or its faces {DENSER_FACTOR}× as many. \
+             The message says where the time or the calls went. If the slowdown is worth its price, add `<case> <why>` to {ACCEPTED} \
+             and ask a maintainer: they decide, with the `slowdown-accepted` label (PR checks); \
+             see tests/kernel-cases/README.md, \"The speed and quality gate\".\n",
+            CONFIRM_RUNS + 1
+        );
+    }
+    (md, pass)
+}
+
+/// The gate over a run: `results` are this build's, in the order of `list`. Runs every case on
+/// the base build (`o.base_cli`), confirms each slowdown with more alternating runs, writes
+/// `perf.json` and the base's results to the run's folder, and appends the report to the GitHub
+/// job summary when there is one.
+pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<String, String> {
+    let Some(base_cli) = o.base_cli.clone() else { return Ok(String::new()) };
+    let cases_dir = root().join("tests/kernel-cases");
+    let rel = |c: &Path| c.strip_prefix(&cases_dir).unwrap_or(c).to_string_lossy().replace('\\', "/");
+    let base_opts = o.with_cli(&base_cli, o.out.join("base"));
+    // Only a case that ran to its end on this build has a time and an output to compare: one that
+    // crashed, hung or is not supported is the rig's own gate's, and running it again on the base
+    // would only spend its timeout twice.
+    let comparable: Vec<PathBuf> = list.iter().zip(results).filter(|(_, r)| ran(r)).map(|(c, _)| c.clone()).collect();
+    println!("speed and quality: running {} case(s) on the base build ({base_cli})", comparable.len());
+    let base_ran = crate::kernel_cases::run_all(&base_opts, &comparable);
+    crate::kernel_cases::save_results(&base_opts, &base_ran)?;
+    let mut base_of: BTreeMap<&PathBuf, &Value> = comparable.iter().zip(&base_ran).collect();
+    let none = Value::Null;
+    let base: Vec<&Value> = list.iter().map(|c| base_of.remove(c).unwrap_or(&none)).collect();
+    // One case at a time from here: the confirming runs must not share the machine.
+    let (pr_one, base_one) = (o.with_cli(o.cli.as_deref().unwrap_or_default(), o.out.join("confirm")), base_opts.with_jobs(1));
+    let mut findings = Vec::new();
+    let mut runs = Vec::new();
+    for ((case, pr), b) in list.iter().zip(results).zip(base) {
+        let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
+        if needs_confirming(pr, b) && o.cli.is_some() {
+            println!("speed and quality: {} looks slower, confirming", rel(case));
+            for _ in 0..CONFIRM_RUNS {
+                base_runs.extend(f(&crate::kernel_cases::run_case_once(&base_one, case), "seconds"));
+                pr_runs.extend(f(&crate::kernel_cases::run_case_once(&pr_one, case), "seconds"));
+            }
+        }
+        let finding = compare(&rel(case), pr, b, &pr_runs, &base_runs);
+        runs.push(json!({"case": rel(case), "pr_seconds": pr_runs, "base_seconds": base_runs, "pr_work": pr["work"]["calls"], "base_work": b["work"]["calls"],
+            "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better}));
+        findings.push(finding);
+    }
+    let accepted = new_acceptances(&read_accepted(&o.accepted)?, o.accepted_base.as_deref().unwrap_or_default())?;
+    let ran: BTreeSet<String> = list.iter().map(|c| rel(c)).collect();
+    let (accepted, unknown) = this_run(accepted, &ran, |c| cases_dir.join(c).join("recipe.json").is_file());
+    let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
+    let (mut md, mut pass) = verdict(&what, &findings, &accepted, list.len());
+    for c in unknown {
+        pass = false;
+        let _ = writeln!(md, "\n**FAIL**: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
+    }
+    crate::kernel_cases::save_json(&o.out, "perf.json", &runs)?;
+    // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
+    // name, without opening the log.
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        for line in annotations(&findings, &accepted) {
+            println!("{line}");
+        }
+    }
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
+            let _ = writeln!(file, "{md}");
+        }
+    }
+    if pass { Ok(md) } else { Err(md) }
+}
+
+/// `cargo xtask perf`: the gate before pushing, as CI runs it. Picks the rig areas this change
+/// reaches (the same plan as CI, from the files changed since the base, uncommitted ones too),
+/// builds this tree's CLI and the base's (in `target/perf-base`, a worktree kept for the next run
+/// so its build is incremental), and runs those areas and the ladder on both.
+///
+/// `--base REF` (default `upstream/main`, else `origin/main`): the base, from its merge-base with
+/// HEAD. `--cli BIN` / `--base-cli BIN`: builds already made, instead of building. `--area AREA`
+/// (repeatable), `--ladder` or `--all`: these instead of the plan's. `--jobs N`: cases at a time
+/// in the areas (the ladder runs one at a time). Output in `target/perf/<area>/`.
+pub fn run_local(rest: &[&str]) -> Result<(), String> {
+    let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
+    let base_ref = match arg("--base") {
+        Some(r) => r,
+        None => ["upstream/main", "origin/main"]
+            .into_iter()
+            .find(|r| git(&["rev-parse", "--verify", "-q", r]).is_ok())
+            .ok_or("no upstream/main or origin/main: give --base REF")?
+            .to_string(),
+    };
+    let merge_base = git(&["merge-base", "HEAD", &base_ref])?;
+    let merge_base = merge_base.trim();
+    let mut areas: Vec<String> =
+        rest.iter().enumerate().filter(|(_, a)| **a == "--area").filter_map(|(i, _)| rest.get(i + 1).map(|a| a.to_string())).collect();
+    if rest.contains(&"--ladder") {
+        areas.push("ladder".into());
+    }
+    if areas.is_empty() {
+        areas = plan(merge_base, rest.contains(&"--all"))?;
+    }
+    if areas.is_empty() {
+        println!("perf: nothing this change touches since {base_ref} ({}) runs a kernel case: nothing to compare", short(merge_base));
+        return Ok(());
+    }
+    println!("perf: comparing with {base_ref} at {}: {}", short(merge_base), areas.join(", "));
+    let cli = match arg("--cli") {
+        Some(c) => c,
+        None => {
+            build(&root(), None)?;
+            fresh_exe(&root().join("target/release"))
+        }
+    };
+    let perf_base = root().join("target/perf-base");
+    let base_cli = match arg("--base-cli") {
+        Some(c) => c,
+        None => {
+            let src = base_tree(&perf_base, merge_base)?;
+            let target = perf_base.join("target");
+            build(&src, Some(&target))?;
+            fresh_exe(&target.join("release"))
+        }
+    };
+    // The base's list of accepted slowdowns: its lines are history, not this change's.
+    let accepted_base = perf_base.join("SLOWDOWNS_ACCEPTED.base");
+    std::fs::create_dir_all(&perf_base).map_err(|e| format!("{}: {e}", perf_base.display()))?;
+    let text = git(&["show", &format!("{merge_base}:{ACCEPTED}")]).unwrap_or_default();
+    std::fs::write(&accepted_base, text).map_err(|e| format!("{}: {e}", accepted_base.display()))?;
+    let accepted_base = accepted_base.to_string_lossy().to_string();
+    let mut failed = Vec::new();
+    for area in &areas {
+        let out = root().join("target/perf").join(area).to_string_lossy().to_string();
+        let mut args: Vec<&str> = vec!["--cli", &cli, "--base-cli", &base_cli, "--accepted-base", &accepted_base, "--out", &out];
+        let jobs = arg("--jobs");
+        if let Some(j) = &jobs {
+            args.extend(["--jobs", j]);
+        }
+        let run = if area == "ladder" {
+            args.insert(0, "--ladder");
+            crate::kernel_ladder::run(&args)
+        } else {
+            args.extend(["--area", area]);
+            crate::kernel_cases::run(&args)
+        };
+        if let Err(e) = run {
+            eprintln!("{e}");
+            failed.push(area.clone());
+        }
+    }
+    if failed.is_empty() {
+        println!("perf: no case dramatically slower or worse than {base_ref} in {}", areas.join(", "));
+        Ok(())
+    } else {
+        Err(format!("perf: dramatically slower or worse than {base_ref} in {} (details above; results in target/perf/)", failed.join(", ")))
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..10).unwrap_or(sha)
+}
+
+/// `git args` in the repository: its output, or an error with its message.
+fn git(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git").current_dir(root()).args(args).output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// The rig areas the files changed since `merge_base` reach (committed or not), as CI's plan
+/// picks them (`scripts/ci/kernel_rig_plan.py`), or every area with `all`.
+fn plan(merge_base: &str, all: bool) -> Result<Vec<String>, String> {
+    let script = root().join("scripts/ci/kernel_rig_plan.py");
+    let mut args = vec!["-I".to_string(), script.to_string_lossy().to_string()];
+    let mut paths = String::new();
+    if all {
+        args.push("--all".into());
+    } else {
+        paths = git(&["diff", "--no-renames", "--name-only", "-z", merge_base])?;
+        paths += &git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        args.extend(["--paths".into(), "-".into()]);
+    }
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|p| std::process::Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+        .ok_or("perf: needs Python 3 (python3 or python) for the rig's plan")?;
+    let mut child = std::process::Command::new(python)
+        .current_dir(root())
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{python}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin.write_all(paths.as_bytes()).map_err(|e| format!("the rig's plan: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("the rig's plan: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("the rig's plan failed ({})", out.status));
+    }
+    shards(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The areas from the plan's `shards=[...]` line.
+fn shards(output: &str) -> Result<Vec<String>, String> {
+    let line = output.lines().find_map(|l| l.strip_prefix("shards=")).ok_or("the rig's plan printed no shards= line")?;
+    serde_json::from_str(line).map_err(|e| format!("the rig's plan: shards: {e}"))
+}
+
+/// The base's source, checked out at `rev` in `perf_base/src`: a worktree of this repository,
+/// kept between runs so that only what changed is rebuilt. Made again when it was removed (by
+/// `git clean`, say).
+fn base_tree(perf_base: &Path, rev: &str) -> Result<PathBuf, String> {
+    let src = perf_base.join("src");
+    let src_s = src.to_string_lossy().to_string();
+    if !src.join(".git").exists() {
+        // A worktree whose folder is gone is pruned first, so its path can be used again.
+        git(&["worktree", "prune"])?;
+        std::fs::create_dir_all(perf_base).map_err(|e| format!("{}: {e}", perf_base.display()))?;
+        git(&["worktree", "add", "--detach", &src_s, rev])?;
+    } else {
+        let out = std::process::Command::new("git")
+            .current_dir(&src)
+            .args(["checkout", "-q", "--detach", rev])
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("{src_s}: git checkout {rev}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+    }
+    Ok(src)
+}
+
+/// The CLI a build just made in `release` (a `target/release` folder). Cargo links the binary it
+/// built in `deps/` to `solidcraft-cli` beside it, and on Windows that link fails without an error
+/// while a process runs the old one (an MCP server, an app): `solidcraft-cli.exe` is then the old
+/// build. The newer of the two is the one just built, so the gate never compares a stale CLI.
+fn fresh_exe(release: &Path) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let linked = release.join(format!("solidcraft-cli{suffix}"));
+    let built = release.join("deps").join(format!("solidcraft_cli{suffix}"));
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let pick = match (modified(&linked), modified(&built)) {
+        (Some(l), Some(b)) if b > l => {
+            eprintln!("perf: {} is older than the build (a running process holds it?): using {}", linked.display(), built.display());
+            built
+        }
+        (None, Some(_)) => built,
+        _ => linked,
+    };
+    pick.to_string_lossy().to_string()
+}
+
+/// `cargo build --release -p solidcraft-cli` in `dir`, into `target` when given.
+fn build(dir: &Path, target: Option<&Path>) -> Result<(), String> {
+    println!("perf: building solidcraft-cli (release) in {}", dir.display());
+    let mut c = crate::cargo();
+    c.current_dir(dir).args(["build", "--release", "--locked", "-p", "solidcraft-cli"]);
+    if let Some(t) = target {
+        c.env("CARGO_TARGET_DIR", t);
+    }
+    let status = c.status().map_err(|e| format!("cargo: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("perf: building solidcraft-cli in {} failed ({status})", dir.display())) }
+}
+
+/// The commands that show a failing case on the author's machine: the gate on its area (or the
+/// ladder), then the case alone with the profiler, on this build and on main's.
+pub(crate) fn reproduce(case: &str) -> String {
+    let scope = match case.split('/').next() {
+        Some("ladder") | None => "--ladder".to_string(),
+        Some(area) => format!("--area {area}"),
+    };
+    format!(
+        "cargo xtask perf {scope}      # the gate, as CI ran it\n\
+         SOLIDCRAFT_PROFILE=1 target/release/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/release/ for main's)"
+    )
+}
+
+/// One GitHub error annotation per failing case not accepted: `::error title=…::message`. The
+/// message is one line, as the workflow command needs; `%`, CR and LF are escaped as GitHub reads them.
+pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, String>) -> Vec<String> {
+    let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    findings
+        .iter()
+        .filter(|f| !f.fails.is_empty() && !accepted.contains_key(&f.case))
+        .map(|f| {
+            // A property (the title) also escapes the colon and the comma that end it.
+            let title = escape(&format!("Speed and quality gate: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
+            format!("::error title={title}::{}", escape(&f.fails.join("; ")))
+        })
+        .collect()
+}
+
+/// The accepted list at `path` (empty when there is none).
+fn read_accepted(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case(seconds: f64, calls: u64, triangles: u64, faces: u64) -> Value {
+        json!({"status": "pass", "seconds": seconds, "work": {"calls": {"solidcore": calls}, "spans": {"solidcore smlib_boolean": calls}},
+               "mesh": {"triangles": triangles, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0}, "measured": {"faces": faces}})
+    }
+
+    fn cmp(pr: &Value, base: &Value) -> Finding {
+        // As the gate reads them: a result without a time has no run to compare.
+        let runs = |r: &Value| f(r, "seconds").into_iter().collect::<Vec<_>>();
+        compare("a/x", pr, base, &runs(pr), &runs(base))
+    }
+
+    /// A stand-in for `solidcraft-cli kernel-cases --json`: prints one result whose time is the
+    /// next number of `times` (the last one repeats) and whose other fields are `rest` (a JSON
+    /// object), counting its runs in a file beside it.
+    #[cfg(unix)]
+    fn fake_cli(dir: &Path, name: &str, times: &[f64], rest: &Value) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let list = times.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ");
+        let path = dir.join(name);
+        let mut result = json!({"status": "pass", "mesh": {"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0}});
+        for (k, v) in rest.as_object().into_iter().flatten() {
+            result[k] = v.clone();
+        }
+        // The result with its time left as SECONDS, quoted for sh's single quotes.
+        result["seconds"] = json!("SECONDS");
+        let text = format!("[{result}]").replace("\"SECONDS\"", "'\"$t\"'");
+        let script = r#"#!/bin/sh
+n=$(cat "$0.runs" 2>/dev/null || echo 0); echo $((n + 1)) > "$0.runs"
+set -- LIST; i=0; t=$1; for x in "$@"; do [ $i -le $n ] && t=$x; i=$((i + 1)); done
+echo 'RESULT'
+"#
+        .replace("LIST", &list)
+        .replace("RESULT", &text);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// The whole gate on two builds: a case three times slower on every run fails after its
+    /// confirming runs; one whose first run only was slow passes. Each build ran the case once,
+    /// then CONFIRM_RUNS more times.
+    #[cfg(unix)]
+    #[test]
+    fn the_gate_confirms_a_slowdown_on_both_builds_before_failing() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("case")).unwrap();
+        let list = vec![dir.join("case")];
+        let run = |pr: &[f64], base: &[f64], tag: &str| {
+            let (pr, base) = (fake_cli(&dir, &format!("pr-{tag}"), pr, &json!({})), fake_cli(&dir, &format!("base-{tag}"), base, &json!({})));
+            let o =
+                crate::kernel_cases::options(&["--cli", &pr, "--base-cli", &base, "--accepted-base", "/nonexistent", "--jobs", "1"], "x").unwrap();
+            let o = o.with_cli(&pr, dir.join(format!("out-{tag}")));
+            let results = crate::kernel_cases::run_all(&o, &list);
+            let verdict = gate(&o, &list, &results);
+            let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
+            (verdict, runs(&pr), runs(&base))
+        };
+        let (slow, pr_runs, base_runs) = run(&[3.0], &[1.0], "slow");
+        let slow = slow.unwrap_err();
+        assert!(slow.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each"), "{slow}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("4", "4"));
+        let (noise, ..) = run(&[3.0, 1.1, 1.0, 1.2], &[1.0], "noise");
+        assert!(noise.is_ok(), "{noise:?}");
+        // Close on the first run: no confirming runs at all.
+        let (same, pr_runs, _) = run(&[1.1], &[1.0], "same");
+        assert!(same.is_ok() && pr_runs == "1", "{same:?} {pr_runs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The gate end to end on the other verdicts: a worse output fails at once (no confirming runs:
+    /// it is exact), a line the change adds to the accepted list lets it through, a line the base
+    /// has already does not, and a case that crashed on this build is never run on the base.
+    #[cfg(unix)]
+    #[test]
+    fn the_gate_grades_outputs_acceptances_and_skips_what_did_not_run() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-verdicts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cases = root().join("tests/kernel-cases");
+        // Real case directories, so an acceptance names a case that exists.
+        let (a, b) = (cases.join("ladder/01-primitives/001-box"), cases.join("ladder/01-primitives/002-cylinder"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |tag: &str, pr: &Value, base: &Value, accepted: &str, accepted_base: &str| {
+            let pr_cli = fake_cli(&dir, &format!("pr-{tag}"), &[1.0], pr);
+            let base_cli = fake_cli(&dir, &format!("base-{tag}"), &[1.0], base);
+            let (now, then) = (dir.join(format!("acc-{tag}")), dir.join(format!("acc-base-{tag}")));
+            std::fs::write(&now, accepted).unwrap();
+            std::fs::write(&then, accepted_base).unwrap();
+            let args = ["--cli", pr_cli.as_str(), "--base-cli", base_cli.as_str(), "--accepted-base", then.to_str().unwrap(), "--jobs", "1"];
+            let mut o = crate::kernel_cases::options(&args, "x").unwrap();
+            o.out = dir.join(format!("out-{tag}"));
+            o.accepted = now;
+            let list = vec![a.clone(), b.clone()];
+            let results = crate::kernel_cases::run_all(&o, &list);
+            let verdict = gate(&o, &list, &results);
+            let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
+            (verdict, runs(&pr_cli), runs(&base_cli))
+        };
+        let open = json!({"mesh": {"triangles": 12, "open_edges": 4, "over_shared_edges": 0, "unmeshed": 0}});
+        let (v, pr_runs, base_runs) = run("open", &open, &json!({}), "", "");
+        let v = v.unwrap_err();
+        assert!(v.contains("| ladder/01-primitives/001-box | **FAIL** | mesh no longer closed: 4 open"), "{v}");
+        assert!(v.contains("| ladder/01-primitives/002-cylinder | **FAIL** |"), "{v}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("2", "2"), "an exact failure needs no confirming");
+        let both = "ladder/01-primitives/001-box the mesh is open on purpose\nladder/01-primitives/002-cylinder likewise\n";
+        let (v, ..) = run("accepted", &open, &json!({}), both, "");
+        let v = v.unwrap();
+        assert!(v.contains("2 accepted"), "{v}");
+        // The same lines in the base's list are history: they accept nothing new.
+        let (v, ..) = run("history", &open, &json!({}), both, both);
+        assert!(v.unwrap_err().contains("**FAIL**"));
+        // An acceptance the change does not need fails, so the list holds only what it needs.
+        let (v, ..) = run("needless", &json!({}), &json!({}), "ladder/01-primitives/001-box no reason left\n", "");
+        assert!(v.unwrap_err().contains("not slower or worse: remove its line"));
+        // An acceptance of no case at all fails too.
+        let (v, ..) = run("typo", &json!({}), &json!({}), "ladder/01-primitives/999-none why\n", "");
+        assert!(v.unwrap_err().contains("which is not a case under tests/kernel-cases/"));
+        // Crashed on this build: nothing to compare, and the base is not run for it.
+        let (v, pr_runs, base_runs) = run("crash", &json!({"status": "crash"}), &json!({}), "", "");
+        assert!(v.is_ok(), "{v:?}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("2", ""));
+        // Crashed on the base only: the rig's own gate grades this build; nothing to compare.
+        let (v, ..) = run("base-crash", &json!({}), &json!({"status": "crash"}), "", "");
+        assert!(v.is_ok(), "{v:?}");
+        // What goes to the pull request names cases by their path in the repository and nothing of
+        // the machine: no absolute path, no user's folder, no binary's location.
+        let (v, ..) = run("leak", &open, &json!({}), "", "");
+        let v = v.unwrap_err();
+        let home = std::env::var("HOME").unwrap_or_default();
+        for private in [dir.to_string_lossy().to_string(), root().to_string_lossy().to_string(), home] {
+            assert!(private.is_empty() || !v.contains(&private), "{private} in {v}");
+        }
+        let perf: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("out-open/perf.json")).unwrap()).unwrap();
+        assert_eq!(perf.as_array().map(Vec::len), Some(2));
+        assert_eq!(perf[0]["fails"][0], "mesh no longer closed: 4 open, 0 over-shared edges (base: none)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A small deterministic generator for the property tests (no dependency).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+        fn pick(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+        /// A time from 1 ms to about 100 s, spread over the scales.
+        fn seconds(&mut self) -> f64 {
+            10f64.powf(self.pick(5000) as f64 / 1000.0 - 3.0)
+        }
+        /// A result as either build might give it, with fields missing at random (an old base).
+        fn result(&mut self) -> Value {
+            let status = ["pass", "pass", "pass", "fail", "crash", "hang", "unsupported"][self.pick(7) as usize];
+            let mut r = json!({"status": status, "seconds": self.seconds()});
+            if self.pick(4) > 0 {
+                let calls = self.pick(100_000);
+                r["work"] = json!({"calls": {"solidcore": calls}, "spans": {"solidcore a": calls / 2, "solidcore b": calls - calls / 2}});
+            }
+            if self.pick(4) > 0 {
+                let (open, over) = if self.pick(5) == 0 { (self.pick(50), self.pick(50)) } else { (0, 0) };
+                r["mesh"] = json!({"triangles": self.pick(2_000_000), "open_edges": open, "over_shared_edges": over, "unmeshed": u64::from(self.pick(20) == 0)});
+            }
+            if self.pick(4) > 0 {
+                r["measured"] = json!({"faces": self.pick(2_000)});
+            }
+            r
+        }
+    }
+
+    /// Over thousands of random results: a build compared with itself never fails, warns or
+    /// improves; whatever one direction fails on, the other never fails on time and reports it
+    /// better; and a case only gets worse, never better, when this build gets slower still.
+    #[test]
+    fn properties_hold_over_random_results() {
+        let mut g = Lcg(26_304);
+        for _ in 0..20_000 {
+            let (a, b) = (g.result(), g.result());
+            let same = cmp(&a, &a);
+            assert!(same.fails.is_empty() && same.warns.is_empty() && same.better.is_empty(), "{a} vs itself: {same:?}");
+            let ab = cmp(&a, &b);
+            let ba = cmp(&b, &a);
+            if ab.fails.iter().any(|m| m.starts_with("slower")) {
+                assert!(ba.fails.iter().all(|m| !m.starts_with("slower")), "{a} {b}: {ba:?}");
+                assert!(ba.better.iter().any(|m| m.starts_with("faster")), "{a} {b}: {ba:?}");
+                let mut slower = a.clone();
+                slower["seconds"] = json!(a["seconds"].as_f64().unwrap_or(0.0) * 1.5);
+                assert!(cmp(&slower, &b).fails.iter().any(|m| m.starts_with("slower")), "{slower} {b}");
+            }
+            // A verdict over random findings never panics and fails exactly on an unaccepted failure.
+            let (_, pass) = verdict("r", &[ab], &BTreeMap::new(), 1);
+            assert_eq!(pass, cmp(&a, &b).fails.is_empty());
+        }
+    }
+
+    /// Each threshold holds exactly at its edges: at the factor is not past it, and the minimum
+    /// difference counts from its own value.
+    #[test]
+    fn every_threshold_holds_at_its_edges() {
+        let fails = |pr: Value, base: Value| !cmp(&pr, &base).fails.is_empty();
+        // Time: more than 2x, and 0.25 s or more.
+        assert!(!fails(case(2.0, 10, 100, 6), case(1.0, 10, 100, 6)));
+        assert!(fails(case(2.0001, 10, 100, 6), case(1.0, 10, 100, 6)));
+        assert!(fails(case(0.45, 10, 100, 6), case(0.2, 10, 100, 6)));
+        assert!(!fails(case(0.449, 10, 100, 6), case(0.2, 10, 100, 6)));
+        // Kernel calls: more than 2x, and 100 or more.
+        assert!(!fails(case(1.0, 200, 100, 6), case(1.0, 100, 100, 6)));
+        assert!(fails(case(1.0, 201, 100, 6), case(1.0, 100, 100, 6)));
+        assert!(fails(case(1.0, 150, 100, 6), case(1.0, 50, 100, 6)));
+        assert!(!fails(case(1.0, 149, 100, 6), case(1.0, 50, 100, 6)));
+        // Triangles: more than 2x, and 5,000 or more.
+        assert!(!fails(case(1.0, 10, 10_000, 6), case(1.0, 10, 5_000, 6)));
+        assert!(fails(case(1.0, 10, 10_001, 6), case(1.0, 10, 5_000, 6)));
+        assert!(fails(case(1.0, 10, 6_000, 6), case(1.0, 10, 1_000, 6)));
+        assert!(!fails(case(1.0, 10, 5_999, 6), case(1.0, 10, 1_000, 6)));
+        // Faces: more than 2x, and 10 or more.
+        assert!(fails(case(1.0, 10, 100, 16), case(1.0, 10, 100, 6)));
+        assert!(!fails(case(1.0, 10, 100, 15), case(1.0, 10, 100, 6)));
+        assert!(!fails(case(1.0, 10, 100, 12), case(1.0, 10, 100, 6)));
+        // Warning: from 1.3x, with 0.25 s more.
+        assert_eq!(cmp(&case(1.31, 10, 100, 6), &case(1.0, 10, 100, 6)).warns.len(), 1);
+        assert!(cmp(&case(1.3, 10, 100, 6), &case(1.0, 10, 100, 6)).warns.is_empty());
+        assert!(cmp(&case(0.39, 10, 100, 6), &case(0.15, 10, 100, 6)).warns.is_empty());
+    }
+
+    /// Main before this change has no `work` or `mesh` in its results: until it does, only times
+    /// and faces are compared, and nothing fails for a field the base lacks.
+    #[test]
+    fn an_old_base_without_counts_or_meshes_compares_what_it_has() {
+        let old = json!({"status": "pass", "seconds": 1.0, "measured": {"faces": 6}});
+        let mut open = case(1.0, 100_000, 900_000, 6);
+        open["mesh"]["open_edges"] = json!(7);
+        assert_eq!(cmp(&open, &old), Finding { case: "a/x".into(), ..Finding::default() });
+        assert_eq!(cmp(&case(3.0, 10, 100, 6), &old).fails.len(), 1);
+        assert_eq!(cmp(&case(1.0, 10, 100, 30), &old).fails, ["more faces: 30 vs 6"]);
+        // A result with no time at all compares no time.
+        let timeless = json!({"status": "pass"});
+        assert!(cmp(&timeless, &old).fails.is_empty() && cmp(&old, &timeless).fails.is_empty());
+    }
+
+    /// A case that fails its checks on both builds still ran: its time and output compare.
+    #[test]
+    fn a_case_failing_its_checks_on_both_is_still_compared() {
+        let mut base = case(1.0, 10, 100, 6);
+        base["status"] = json!("fail");
+        let mut pr = case(5.0, 10, 100, 6);
+        pr["status"] = json!("fail");
+        assert_eq!(cmp(&pr, &base).fails.len(), 1);
+    }
+
+    /// The message names the three spans that grew most, ties by name, and only kernel calls.
+    #[test]
+    fn the_busiest_spans_are_the_three_that_grew_most() {
+        let base = json!({"work": {"spans": {"solidcore a": 10, "solidcore b": 10, "solidcore c": 10, "solidcore d": 10}}});
+        let pr = json!({"work": {"spans": {"solidcore a": 50, "solidcore b": 90, "solidcore c": 50, "solidcore d": 11, "solidcore e": 5, "kernel x": 900}}});
+        assert_eq!(busiest(&pr, &base), " (most: b 90 vs 10, a 50 vs 10, c 50 vs 10)");
+        assert_eq!(busiest(&base, &base), "");
+        assert_eq!(busiest(&json!({}), &base), "");
+    }
+
+    /// The list reads comments, blank lines, tabs and Windows line ends.
+    #[test]
+    fn the_accepted_list_reads_any_layout() {
+        let list = "# c\r\n\r\n  ladder/a/b\tthe reason, with words\r\n# another\nareas/x  two  spaces\n";
+        let got = accepted(list).unwrap();
+        assert_eq!(got.get("ladder/a/b").map(String::as_str), Some("the reason, with words"));
+        assert_eq!(got.get("areas/x").map(String::as_str), Some("two  spaces"));
+        assert_eq!(got.len(), 2);
+        assert!(accepted("").unwrap().is_empty());
+        assert!(new_acceptances("a/x why\n", "a/x").is_err(), "a base list with a bad line is an error too");
+    }
+
+    /// The verdict's summary counts every kind once.
+    #[test]
+    fn the_verdict_counts_each_kind() {
+        let fail = |c: &str| Finding { case: c.into(), fails: vec!["slower".into()], ..Finding::default() };
+        let better = Finding { case: "a/b".into(), better: vec!["faster".into()], ..Finding::default() };
+        let warn = Finding { case: "a/w".into(), warns: vec!["slower".into()], ..Finding::default() };
+        let ok = BTreeMap::from([("a/ok".to_string(), "why".to_string())]);
+        let (md, pass) = verdict("x", &[fail("a/f"), fail("a/ok"), better, warn], &ok, 9);
+        assert!(!pass);
+        assert!(md.contains("9 cases compared: 1 dramatically slower or worse, 1 accepted, 1 warnings, 1 better."), "{md}");
+        assert!(md.contains("| a/b | better | faster |"), "{md}");
+    }
+
+    /// The CLI just built is the newer file: the linked one when its link worked, the one in
+    /// `deps/` when a running process kept the old link (Windows), whichever exists otherwise.
+    #[test]
+    fn the_fresh_cli_is_the_newer_of_the_two() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("deps")).unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let (linked, built) = (dir.join(format!("solidcraft-cli{suffix}")), dir.join("deps").join(format!("solidcraft_cli{suffix}")));
+        let at = |p: &Path, secs: u64| {
+            std::fs::write(p, b"x").unwrap();
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        // Nothing yet: the usual path, for cargo's error to name.
+        assert_eq!(fresh_exe(&dir), linked.to_string_lossy());
+        at(&built, 1_000);
+        assert_eq!(fresh_exe(&dir), built.to_string_lossy());
+        at(&linked, 2_000);
+        assert_eq!(fresh_exe(&dir), linked.to_string_lossy());
+        // The link kept an old build while the new one landed in deps/.
+        at(&built, 3_000);
+        assert_eq!(fresh_exe(&dir), built.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slowdown says where its time went: the three spans whose own time grew most, by a
+    /// millisecond or more, in seconds from one second.
+    #[test]
+    fn a_slowdown_says_where_its_time_went() {
+        let mut base = case(1.0, 10, 100, 6);
+        base["work"]["self_ms"] = json!({"solidcore smlib_loft": 800.0, "solidcore check": 100.0, "kernel mesh": 50.0, "doc evaluate": 5.0});
+        let mut pr = case(20.5, 10, 100, 6);
+        pr["work"]["self_ms"] = json!({"solidcore smlib_loft": 19_000.0, "solidcore check": 600.0, "kernel mesh": 50.5, "doc evaluate": 9.0, "solidcore new_step": 300.0});
+        let f = cmp(&pr, &base);
+        assert_eq!(
+            f.fails,
+            [
+                "slower: 20.50 s vs 1.00 s (20.5×); the time went to solidcore smlib_loft 19.0 s vs 800 ms, solidcore check 600 ms vs 100 ms, solidcore new_step 300 ms vs 0 ms"
+            ]
+        );
+        // A warning says it too.
+        pr["seconds"] = json!(1.5);
+        assert!(cmp(&pr, &base).warns[0].contains("the time went to solidcore smlib_loft"));
+        // A base without span times (a main from before them) is never compared as 0 ms: the
+        // message gives where this build spent most instead.
+        let old = json!({"status": "pass", "seconds": 1.0});
+        pr["seconds"] = json!(20.5);
+        assert_eq!(
+            cmp(&pr, &old).fails,
+            [
+                "slower: 20.50 s vs 1.00 s (20.5×); most of its time: solidcore smlib_loft 19.0 s, solidcore check 600 ms, solidcore new_step 300 ms (main recorded no span times)"
+            ]
+        );
+        // Nothing recorded on this build either: no line about it at all.
+        let bare = json!({"status": "pass", "seconds": 20.5});
+        assert_eq!(cmp(&bare, &old).fails, ["slower: 20.50 s vs 1.00 s (20.5×)"]);
+        // A span new on this build counts from 0 ms when the base did record its spans.
+        assert!(cmp(&pr, &base).fails[0].contains("solidcore new_step 300 ms vs 0 ms"));
+    }
+
+    /// A failing case comes with the commands that show it locally, for its area or the ladder.
+    #[test]
+    fn a_failure_says_how_to_see_it_locally() {
+        assert!(reproduce("ladder/04-spline-profiles/012-x").starts_with("cargo xtask perf --ladder "));
+        let area = reproduce("fillets/1894-corner");
+        assert!(area.starts_with("cargo xtask perf --area fillets "), "{area}");
+        assert!(area.contains("kernel-cases tests/kernel-cases/fillets/1894-corner"), "{area}");
+        let slow = Finding { case: "fillets/1894-corner".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
+        let (md, _) = verdict("fillets", std::slice::from_ref(&slow), &BTreeMap::new(), 1);
+        assert!(md.contains("**To see it on your machine**"), "{md}");
+        assert!(md.contains("cargo xtask perf --area fillets"), "{md}");
+        // An accepted failure needs no looking into.
+        let ok = BTreeMap::from([("fillets/1894-corner".to_string(), "why".to_string())]);
+        assert!(!verdict("fillets", std::slice::from_ref(&slow), &ok, 1).0.contains("To see it"));
+    }
+
+    /// Each failure not accepted is one GitHub annotation line, its text escaped as GitHub needs.
+    #[test]
+    fn each_failure_is_one_annotation() {
+        let slow = Finding { case: "a/x,y".into(), fails: vec!["slower: 3 s".into(), "100% more\ncalls".into()], ..Finding::default() };
+        let quiet = Finding { case: "a/z".into(), warns: vec!["slower".into()], ..Finding::default() };
+        let lines = annotations(&[slow, quiet], &BTreeMap::new());
+        assert_eq!(lines, ["::error title=Speed and quality gate%3A a/x%2Cy::slower: 3 s; 100%25 more%0Acalls"]);
+        assert!(!lines[0].contains('\n'));
+        let ok = BTreeMap::from([("a/x,y".to_string(), "why".to_string())]);
+        let slow = Finding { case: "a/x,y".into(), fails: vec!["slower".into()], ..Finding::default() };
+        assert!(annotations(&[slow], &ok).is_empty());
+    }
+
+    #[test]
+    fn the_plan_gives_its_shards() {
+        assert_eq!(shards("shards=[\"booleans\", \"ladder\"]\nbuild=true\n").unwrap(), ["booleans", "ladder"]);
+        assert!(shards("shards=[]\nbuild=false\n").unwrap().is_empty());
+        assert!(shards("build=true\n").is_err());
+    }
+
+    #[test]
+    fn the_same_build_finds_nothing() {
+        let b = case(3.0, 500, 20_000, 40);
+        assert_eq!(cmp(&b, &b), Finding { case: "a/x".into(), ..Finding::default() });
+        // Within the noise measured in phase 0 (up to 1.45× between two runs of one build).
+        let noisy = case(3.0 * 1.29, 500, 20_000, 40);
+        assert!(cmp(&noisy, &b).fails.is_empty() && cmp(&noisy, &b).warns.is_empty());
+    }
+
+    #[test]
+    fn a_slowdown_fails_only_past_both_thresholds() {
+        let base = case(1.0, 10, 100, 6);
+        assert_eq!(cmp(&case(2.5, 10, 100, 6), &base).fails.len(), 1);
+        // Over twice as slow, but less than SLOWDOWN_MIN_S more: a fast case's noise.
+        assert!(cmp(&case(0.2, 10, 100, 6), &case(0.05, 10, 100, 6)).fails.is_empty());
+        // At least 0.25 s more, but not twice: a warning from 1.3×, nothing below.
+        let warn = cmp(&case(1.5, 10, 100, 6), &base);
+        assert!(warn.fails.is_empty() && warn.warns.len() == 1, "{warn:?}");
+        assert!(cmp(&case(1.25, 10, 100, 6), &base).warns.is_empty());
+        // Exactly twice is not more than twice.
+        assert!(cmp(&case(2.0, 10, 100, 6), &base).fails.is_empty());
+    }
+
+    #[test]
+    fn confirming_runs_decide_with_the_fastest_of_each() {
+        let (pr, base) = (case(3.0, 10, 100, 6), case(1.0, 10, 100, 6));
+        assert!(needs_confirming(&pr, &base));
+        // The first run was disturbed: the fastest runs are close, so nothing fails.
+        let noise = compare("a/x", &pr, &base, &[3.0, 1.1, 1.2, 1.05], &[1.0, 1.0, 0.95, 1.1]);
+        assert!(noise.fails.is_empty() && noise.warns.is_empty(), "{noise:?}");
+        // Slower on every run: it fails, and says how it was measured.
+        let real = compare("a/x", &pr, &base, &[3.0, 2.9, 3.1, 3.0], &[1.0, 1.0, 0.95, 1.1]);
+        assert_eq!(real.fails, ["slower: 2.90 s vs 0.95 s (3.1×), fastest of 4 runs each"]);
+        assert!(!needs_confirming(&case(1.2, 10, 100, 6), &base));
+        assert_eq!(fastest(&[2.0, f64::NAN, 1.5]), Some(1.5));
+        assert_eq!(fastest(&[]), None);
+    }
+
+    #[test]
+    fn more_kernel_calls_fail_with_where_they_are() {
+        let base = case(0.01, 100, 100, 6);
+        let mut pr = case(0.01, 400, 100, 6);
+        pr["work"]["spans"] = json!({"solidcore smlib_boolean": 350, "solidcore check": 50, "kernel boolean": 3});
+        let f = cmp(&pr, &base);
+        assert_eq!(f.fails, ["more kernel calls: 400 vs 100 (most: smlib_boolean 350 vs 100, check 50 vs 0)"]);
+        // Twice as many but fewer than WORK_MIN more: a small case's change, not a blow-up.
+        assert!(cmp(&case(0.01, 30, 100, 6), &case(0.01, 10, 100, 6)).fails.is_empty());
+        // No counts (a build without the profiler): nothing to compare.
+        let mut bare = case(0.01, 400, 100, 6);
+        bare["work"] = Value::Null;
+        assert!(cmp(&bare, &base).fails.is_empty());
+    }
+
+    #[test]
+    fn a_worse_output_fails() {
+        let base = case(1.0, 10, 40_000, 46);
+        // #25995: 46 → 129 faces, 41.6k → 649k triangles, the mesh open.
+        let mut pr = case(1.0, 10, 649_000, 129);
+        pr["mesh"]["open_edges"] = json!(4);
+        pr["mesh"]["over_shared_edges"] = json!(26);
+        let f = cmp(&pr, &base);
+        assert_eq!(f.fails.len(), 3, "{f:?}");
+        assert!(f.fails.iter().any(|m| m.starts_with("mesh no longer closed: 4 open, 26 over-shared")), "{f:?}");
+        assert!(f.fails.iter().any(|m| m.starts_with("mesh denser: 649000")), "{f:?}");
+        assert!(f.fails.iter().any(|m| m == "more faces: 129 vs 46"), "{f:?}");
+        // A mesh that was open on the base too is not this change's.
+        let mut open_base = base.clone();
+        open_base["mesh"]["open_edges"] = json!(2);
+        let mut open_pr = base.clone();
+        open_pr["mesh"]["open_edges"] = json!(3);
+        assert!(cmp(&open_pr, &open_base).fails.is_empty());
+        let mut unmeshed = base.clone();
+        unmeshed["mesh"]["unmeshed"] = json!(1);
+        assert_eq!(cmp(&unmeshed, &base).fails, ["1 body(ies) no longer mesh"]);
+    }
+
+    #[test]
+    fn better_results_are_reported_not_failed() {
+        let f = cmp(&case(1.0, 10, 24_800, 8), &case(20.5, 10, 649_000, 129));
+        assert!(f.fails.is_empty());
+        assert_eq!(f.better.len(), 2, "{f:?}");
+    }
+
+    #[test]
+    fn a_case_that_did_not_run_on_both_is_left_to_the_rig() {
+        let base = case(1.0, 10, 100, 6);
+        for status in ["crash", "hang", "unsupported"] {
+            let mut pr = case(30.0, 9_000, 100_000, 600);
+            pr["status"] = json!(status);
+            assert_eq!(cmp(&pr, &base), Finding { case: "a/x".into(), ..Finding::default() });
+            assert_eq!(cmp(&base, &pr), Finding { case: "a/x".into(), ..Finding::default() });
+        }
+    }
+
+    #[test]
+    fn the_accepted_list_needs_a_reason_each_and_counts_only_new_lines() {
+        let list = "# header\nladder/06/018-x the thread is now exact, 2x slower\n";
+        assert_eq!(accepted(list).unwrap().get("ladder/06/018-x").map(String::as_str), Some("the thread is now exact, 2x slower"));
+        assert!(accepted("a/x\n").unwrap_err().contains("gives no reason"));
+        assert!(accepted("a/x one\na/x two\n").unwrap_err().contains("listed twice"));
+        // A line the base has is history; a new or changed line counts.
+        assert!(new_acceptances(list, list).unwrap().is_empty());
+        assert_eq!(new_acceptances(list, "").unwrap().len(), 1);
+        assert_eq!(new_acceptances("a/x newer reason\n", "a/x old reason\n").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_acceptance_counts_in_the_run_of_its_case_and_must_name_a_case() {
+        let accepted = BTreeMap::from([
+            ("a/x".to_string(), "why".to_string()),
+            ("b/y".to_string(), "why".to_string()),
+            ("c/typo".to_string(), "why".to_string()),
+        ]);
+        let ran = BTreeSet::from(["a/x".to_string()]);
+        let (here, unknown) = this_run(accepted, &ran, |c| c != "c/typo");
+        assert_eq!(here.keys().collect::<Vec<_>>(), ["a/x"]);
+        assert_eq!(unknown, ["c/typo"]);
+    }
+
+    #[test]
+    fn the_base_build_needs_the_bases_accepted_list() {
+        assert!(crate::kernel_cases::options(&["--cli", "a", "--base-cli", "b"], "x").unwrap_err().contains("--accepted-base"));
+        assert!(crate::kernel_cases::options(&["--base-cli", "b", "--accepted-base", "/none"], "x").unwrap_err().contains("--cli"));
+        let o = crate::kernel_cases::options(&["--cli", "a", "--base-cli", "b", "--accepted-base", "/none"], "x").unwrap();
+        assert_eq!((o.base_cli.as_deref(), o.accepted_base.as_deref()), (Some("b"), Some("")));
+    }
+
+    #[test]
+    fn the_verdict_fails_on_a_failure_not_accepted_and_on_a_needless_acceptance() {
+        let slow = Finding { case: "a/x".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
+        let warn = Finding { case: "a/y".into(), warns: vec!["slower: 1.40 s vs 1.00 s (1.4×)".into()], ..Finding::default() };
+        let quiet = Finding { case: "a/z".into(), ..Finding::default() };
+        let (md, pass) = verdict("a", &[slow, warn, quiet], &BTreeMap::new(), 3);
+        assert!(md.contains("### Speed and quality against main: a\n"), "{md}");
+        assert!(!pass);
+        assert!(md.contains("3 cases compared: 1 dramatically slower or worse, 0 accepted, 1 warnings, 0 better"), "{md}");
+        assert!(md.contains("| a/x | **FAIL** | slower: 3.00 s vs 1.00 s (3.0×) |"), "{md}");
+        assert!(md.contains("| a/y | warning |"), "{md}");
+        assert!(!md.contains("a/z"), "{md}");
+        assert!(md.contains(ACCEPTED), "the failure says how to accept it: {md}");
+        let ok = BTreeMap::from([("a/x".to_string(), "exact threads".to_string())]);
+        let slow = Finding { case: "a/x".into(), fails: vec!["slower".into()], ..Finding::default() };
+        let (md, pass) = verdict("a", std::slice::from_ref(&slow), &ok, 1);
+        assert!(pass, "{md}");
+        assert!(md.contains("| a/x | accepted | slower (accepted: exact threads) |"), "{md}");
+        let (md, pass) = verdict("a", &[Finding { case: "a/x".into(), ..Finding::default() }], &ok, 1);
+        assert!(!pass);
+        assert!(md.contains("not slower or worse: remove its line"), "{md}");
+        let (md, pass) = verdict("a", &[], &BTreeMap::new(), 0);
+        assert!(pass && !md.contains("| Case |"), "{md}");
+    }
+}

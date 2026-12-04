@@ -6,6 +6,9 @@
 //   4. test change: a PR that changes kernel source (solidcore/, crates/smlib/) and also changes or
 //      deletes existing lines of a test or golden expectation says why on a `Test change: <reason>`
 //      line. Added tests are fine; a fix that edits the test it is judged by needs a reason.
+//   5. slowdown: a PR that adds a case to tests/kernel-cases/SLOWDOWNS_ACCEPTED (the speed and quality
+//      gate lets that case be dramatically slower or worse than on main) needs the `slowdown-accepted`
+//      label, which only a maintainer can add: the author asks, a maintainer decides (#26304).
 // The parsing is pure and tested in scripts/pr-checks/pr-checks.test.js; the functions that talk to
 // GitHub take the github-script `github` client and `context`, so the tests can pass fakes.
 'use strict';
@@ -13,6 +16,8 @@
 const SKIP_LABEL = 'not-a-duplicate';
 const DEFAULT_LABEL = 'changes-default';
 const OWNER_APPROVED_LABEL = 'owner-approved';
+const SLOWDOWN_LABEL = 'slowdown-accepted';
+const SLOWDOWNS_FILE = 'tests/kernel-cases/SLOWDOWNS_ACCEPTED';
 // PRs opened before this predate the template line; they pass the defaults check with a notice.
 const DEFAULTS_ENFORCED_FROM = Date.parse('2026-10-25T00:00:00Z');
 // PRs opened before this predate the picture rule; they pass the picture check with a notice.
@@ -262,6 +267,57 @@ async function checkTestChange({ github, context, core }) {
   return { edited };
 }
 
+// The cases a PR adds to SLOWDOWNS_ACCEPTED, as `{ case, reason }`: an added line that is not blank or
+// a comment, for a case no removed line held (a reworded reason or a moved line is not a new
+// acceptance). `files` are REST pull-file objects. Without a patch (GitHub leaves it out of very large
+// diffs) any added line could be one, so it counts as one the maintainer must look at.
+function addedSlowdowns(files) {
+  const f = files.find((x) => x.filename === SLOWDOWNS_FILE);
+  if (!f || f.status === 'removed') return [];
+  if (typeof f.patch !== 'string') {
+    return f.additions > 0 || f.status === 'added' ? [{ case: `(${SLOWDOWNS_FILE}: diff too large to show)`, reason: '' }] : [];
+  }
+  const entry = (l) => {
+    const t = l.slice(1).trim();
+    if (!t || t.startsWith('#')) return null;
+    const m = t.match(/^(\S+)\s*(.*)$/);
+    return { case: m[1], reason: m[2].trim() };
+  };
+  const lines = f.patch.split('\n').filter((l) => !l.startsWith('+++') && !l.startsWith('---'));
+  const removed = new Set(lines.filter((l) => l.startsWith('-')).map(entry).filter(Boolean).map((e) => e.case));
+  const seen = new Set();
+  return lines
+    .filter((l) => l.startsWith('+'))
+    .map(entry)
+    .filter((e) => e && !removed.has(e.case) && !seen.has(e.case) && seen.add(e.case));
+}
+
+const SLOWDOWN_HELP =
+  `A maintainer decides whether main takes a dramatic slowdown or a worse output: they add the ` +
+  `\`${SLOWDOWN_LABEL}\` label when the reason is worth the price, and this check passes. If it is not ` +
+  'meant, find the cause instead: `cargo xtask perf` shows it on your machine, and the speed and quality ' +
+  'gate\'s message names where the time or the calls went (tests/kernel-cases/README.md, "The speed and quality gate").';
+
+async function checkSlowdown({ github, context, core }) {
+  const pull = context.payload.pull_request;
+  if (isBot(pull.user)) return { skipped: 'bot' };
+  const files = await github.paginate(github.rest.pulls.listFiles, {
+    ...context.repo, pull_number: pull.number, per_page: 100,
+  });
+  const added = addedSlowdowns(files);
+  if (!added.length) return { added };
+  const list = added.map((e) => `  ${e.case}${e.reason ? ` — ${e.reason}` : ''}`).join('\n');
+  if (hasLabel(pull, SLOWDOWN_LABEL)) {
+    core.info(`Slowdowns accepted by a maintainer (${SLOWDOWN_LABEL}):\n${list}`);
+    return { added, accepted: true };
+  }
+  core.setFailed(
+    `This PR accepts a dramatic slowdown or a worse output for ${added.length === 1 ? 'a case' : `${added.length} cases`} ` +
+      `(${SLOWDOWNS_FILE}):\n${list}\n${SLOWDOWN_HELP}`,
+  );
+  return { added, accepted: false };
+}
+
 async function checkDefaults({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (isBot(pull.user)) return { skipped: 'bot' };
@@ -309,4 +365,5 @@ module.exports = {
   findDuplicates, checkDuplicate, checkDefaults, syncDefaultLabel,
   PICTURE_ENFORCED_FROM, hasPicture, needsPicture, checkPicture,
   isTestFile, isKernelSource, testChangeReason, changedTestLines, testEdits, checkTestChange,
+  SLOWDOWN_LABEL, SLOWDOWNS_FILE, addedSlowdowns, checkSlowdown,
 };

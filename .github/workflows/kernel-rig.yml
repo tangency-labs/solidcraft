@@ -13,6 +13,12 @@
 #   request, so the list only shrinks).
 # - The ladder fails on any case whose status or counts differ from
 #   tests/kernel-cases/ladder/golden.json; a right change is re-recorded (`--record "why"`).
+# - On pull requests and merge groups, the speed and quality gate (#26304, xtask/src/kernel_perf.rs):
+#   the build job also builds the base's CLI (the main commit a pull request is merged onto, or the
+#   merge group's base), and every shard runs its cases on both builds. A case this change makes
+#   more than 2x and 0.25 s slower (confirmed by more alternating runs), or worse (twice the kernel
+#   calls, an open or twice as dense mesh, twice the faces), fails it, unless the change accepts it
+#   in tests/kernel-cases/SLOWDOWNS_ACCEPTED. The comparison is in each shard's job summary.
 #
 # Pull requests and merge groups run the rig inside CI: ci.yml calls this workflow (workflow_call)
 # for them, and its required `ci` check fails when the rig does. A called workflow sees the
@@ -44,6 +50,7 @@ on:
       - "apps/solidcraft-cli/src/kernel_cases.rs"
       - "xtask/src/kernel_cases.rs"
       - "xtask/src/kernel_ladder.rs"
+      - "xtask/src/kernel_perf.rs"
       - "scripts/ci/kernel_rig_plan.py"
       - "scripts/ci/test_kernel_rig_plan.py"
       - ".github/workflows/kernel-rig.yml"
@@ -220,6 +227,29 @@ jobs:
       - name: Build without the compiler cache if it could not be set up
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      # The speed and quality gate's base: the main commit the pull request is merged onto (HEAD~1
+      # of the merge), or a merge group's base. Built first, in this same checkout, so the warm
+      # build directory serves both builds: this one rebuilds what main changed since the disk's
+      # tree, and the next only what the change itself touches. A base that does not build leaves
+      # the gate out of this run (with a warning) rather than failing the change for it.
+      - name: Build the base's CLI (release), for the speed and quality gate
+        if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event.merge_group.base_sha }}
+        run: |
+          head=$(git rev-parse HEAD)
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git checkout -q --detach "$BASE_SHA"
+          if cargo build --release --locked -p solidcraft-cli; then
+            mkdir -p "$RUNNER_TEMP/bin/base"
+            cp target/release/solidcraft-cli "$RUNNER_TEMP/bin/base/"
+            # The base's accepted slowdowns: history, not this change's acceptances.
+            git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$RUNNER_TEMP/bin/base/SLOWDOWNS_ACCEPTED" 2>/dev/null \
+              || : > "$RUNNER_TEMP/bin/base/SLOWDOWNS_ACCEPTED"
+          else
+            echo "::warning::The base ($BASE_SHA) did not build: the speed and quality gate is left out of this run"
+          fi
+          git checkout -q --detach "$head"
       - name: Build the CLI (release) and the rig's runner
         run: |
           cargo build --release --locked -p solidcraft-cli
@@ -236,7 +266,10 @@ jobs:
       # A coverage-only run (the registry or the cases changed, no area selected) runs no shard.
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
-        run: tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target release/solidcraft-cli debug/xtask
+        run: |
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target release/solidcraft-cli debug/xtask
+          # The base's build for the speed and quality gate, when it was built: target/base/.
+          if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.plan.outputs.shards != '[]'
         with:
@@ -287,6 +320,11 @@ jobs:
         env:
           AREAS: ${{ matrix.group.areas }}
         run: |
+          # The speed and quality gate, when the build job built the base (target/base/).
+          perf=()
+          if [ -x target/base/solidcraft-cli ]; then
+            perf=(--base-cli target/base/solidcraft-cli --accepted-base target/base/SLOWDOWNS_ACCEPTED)
+          fi
           failed=
           for area in $AREAS; do
             echo "::group::$area"
@@ -295,7 +333,7 @@ jobs:
             else
               set -- --area "$area" --known-failing "tests/kernel-cases/$area/KNOWN_FAILING"
             fi
-            target/debug/xtask kernel-cases "$@" --cli target/release/solidcraft-cli --out "$RUNNER_TEMP/kernel-rig/$area" \
+            target/debug/xtask kernel-cases "$@" --cli target/release/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
               || failed="$failed $area"
             echo "::endgroup::"
           done
@@ -309,7 +347,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel-rig-results-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/kernel-rig/**/results.json
+          path: |
+            ${{ runner.temp }}/kernel-rig/**/results.json
+            ${{ runner.temp }}/kernel-rig/**/perf.json
           if-no-files-found: ignore
 
   # One check for the whole gate, for branch protection and the merge queue.

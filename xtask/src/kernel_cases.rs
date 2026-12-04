@@ -23,13 +23,14 @@ const DEFAULT_TIMEOUT_S: u64 = 180;
 /// How many cases ended in each status.
 type StatusCounts = BTreeMap<String, usize>;
 
+#[derive(Clone, Debug)]
 pub(crate) struct Options {
-    cli: Option<String>,
-    area: Option<String>,
+    pub(crate) cli: Option<String>,
+    pub(crate) area: Option<String>,
     timeout: Duration,
     pub(crate) jobs: usize,
     /// The run's output folder: `results.json` and the kernel's dumps (`dumps/`).
-    out: PathBuf,
+    pub(crate) out: PathBuf,
     /// `--known-failing FILE`: run as a regression gate against that baseline (see [`gate`]).
     known_failing: Option<PathBuf>,
     /// `--validation MODE`: when SMLib's full check runs on the cases' features (each_step,
@@ -38,6 +39,28 @@ pub(crate) struct Options {
     /// `--export DIR`: each case's corpus entry for solidcore's rig into DIR (`solidcraft-cli
     /// kernel-cases --export`), then DIR/manifest.json; no report is written.
     pub(crate) export: Option<PathBuf>,
+    /// `--base-cli PATH`: the base's build (`main`), which every case also runs on for the speed
+    /// and quality gate (`kernel_perf`).
+    pub(crate) base_cli: Option<String>,
+    /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
+    /// change's acceptances (required with `--base-cli`; a missing file has none).
+    pub(crate) accepted_base: Option<String>,
+    /// The run is the ladder's (`--ladder`), for the gate's report.
+    pub(crate) ladder: bool,
+    /// This tree's list of accepted slowdowns (`tests/kernel-cases/SLOWDOWNS_ACCEPTED`).
+    pub(crate) accepted: PathBuf,
+}
+
+impl Options {
+    /// The same run with another build, its output in `out`.
+    pub(crate) fn with_cli(&self, cli: &str, out: PathBuf) -> Options {
+        Options { cli: Some(cli.to_string()), out, ..self.clone() }
+    }
+
+    /// The same run, `jobs` cases at a time.
+    pub(crate) fn with_jobs(&self, jobs: usize) -> Options {
+        Options { jobs, ..self.clone() }
+    }
 }
 
 /// The run's options; `out` is its output folder unless `--out` gives one.
@@ -61,7 +84,33 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         let p = PathBuf::from(p);
         if p.is_absolute() { p } else { root().join(p) }
     });
-    Ok(Options { cli: arg("--cli"), area: arg("--area"), timeout: Duration::from_secs(secs), jobs, out, known_failing, validation, export })
+    let base_cli = arg("--base-cli");
+    if base_cli.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+        return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
+            .into());
+    }
+    let accepted_base = arg("--accepted-base")
+        .map(|p| match std::fs::read_to_string(&p) {
+            Ok(t) => Ok(t),
+            // A base without the list has accepted nothing yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("--accepted-base {p}: {e}")),
+        })
+        .transpose()?;
+    Ok(Options {
+        cli: arg("--cli"),
+        area: arg("--area"),
+        timeout: Duration::from_secs(secs),
+        jobs,
+        out,
+        known_failing,
+        validation,
+        export,
+        base_cli,
+        accepted_base,
+        ladder: rest.contains(&"--ladder"),
+        accepted: root().join(crate::kernel_perf::ACCEPTED),
+    })
 }
 
 /// Every case's full result as JSON, into the run's output folder.
@@ -70,7 +119,7 @@ pub(crate) fn save_results(o: &Options, results: &[Value]) -> Result<(), String>
 }
 
 /// `value` as pretty JSON into `dir/name`.
-fn save_json<T: serde::Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
+pub(crate) fn save_json<T: serde::Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(name);
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
@@ -102,6 +151,10 @@ fn cases(dir: &Path, only: Option<&str>) -> Result<Vec<PathBuf>, String> {
 
 /// One case, in its own process, killed after the timeout; `path` is the case's directory under
 /// `tests/kernel-cases/`.
+pub(crate) fn run_case_once(o: &Options, case: &Path) -> Value {
+    run_one(o, case)
+}
+
 fn run_one(o: &Options, case: &Path) -> Value {
     let mut r = run_case(o, case);
     let base = root().join("tests/kernel-cases");
@@ -435,6 +488,9 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         println!("{}", crate::kernel_corpus::manifest(d, &results, None)?);
         return Ok(());
     }
+    // The speed and quality gate against the base build, when one is given: it runs beside the
+    // known-failing gate, and the run fails when either does.
+    let perf = crate::kernel_perf::gate(&o, &list, &results);
     if let Some(file) = &o.known_failing {
         // A gate run grades the run against its baseline, and writes no report; its results.json
         // is still saved above.
@@ -442,11 +498,24 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         let base = file.parent().unwrap_or(&dir);
         let paths: Vec<String> = list.iter().map(|c| c.strip_prefix(base).unwrap_or(c).to_string_lossy().replace('\\', "/")).collect();
         let statuses: Vec<&str> = results.iter().map(|r| r["status"].as_str().unwrap_or("?")).collect();
-        println!("{}", gate(&text, &paths, &statuses).map_err(|e| format!("{}: {e}", file.display()))?);
-        return Ok(());
+        let known = gate(&text, &paths, &statuses).map_err(|e| format!("{}: {e}", file.display()));
+        return both(known, perf);
+    }
+    if o.base_cli.is_some() {
+        // A comparison only (`cargo xtask perf`): the report stays the last full run's.
+        return both(Ok(String::new()), perf);
     }
     println!("{}", write_report(&dir, &list, &results, Path::new("docs/kernel-cases.md"))?);
     Ok(())
+}
+
+/// Two gates' verdicts: both are printed, and the run fails when either fails.
+pub(crate) fn both(a: Result<String, String>, b: Result<String, String>) -> Result<(), String> {
+    for ok in [&a, &b].into_iter().flatten().filter(|m| !m.is_empty()) {
+        println!("{ok}");
+    }
+    let errors: Vec<String> = [a, b].into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n\n")) }
 }
 
 /// The cases a known-failing baseline lists, with their causes: one per line, `<case> <cause>`,

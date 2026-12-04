@@ -16,6 +16,7 @@ description: "Use when a SolidCraft change is slow, blocks the window, runs long
 - Report medians with the range, the machine, and the cases. The pattern to follow is `docs/perf.md`: what was slow, why, the result, and proof that nothing changed (same bodies, volumes, areas and triangle counts).
 - A speed-up never skips work on a mesh's box: decide with the exact bounds (`Body::exact_bounds`, grown by the record's tolerance as `apart` in `crates/kernel/src/ops.rs` does). A mesh is for display, export, previews and mesh bodies.
 - A speed-up of kernel code goes in `solidcore/` with its root cause, per `solidcore/AGENTS.md`; do not grow `crates/kernel`. Report a slow case with its file under the `kernel-perf` label (CONTRIBUTING.md, "Where help is wanted most").
+- Never make main slower without saying so. Before pushing a change to the kernel, `solidcore/`, evaluation or feature commands, run `cargo xtask perf`: the kernel rig's cases on your build and main's. CI fails a case made more than 2× and 0.25 s slower, with twice the kernel calls, or with an open or twice as dense mesh. A slowdown worth its price goes in `tests/kernel-cases/SLOWDOWNS_ACCEPTED` with its reason, and a maintainer decides with the `slowdown-accepted` label (`tests/kernel-cases/README.md`, "The speed and quality gate").
 - Pull requests run only the tests for what they touch; geometry-heavy tests run in the merge queue. Use `cargo xtask test` with the `ci` profile locally (`.agents/skills/solidcraft-tests/SKILL.md`).
 
 ## The browser build

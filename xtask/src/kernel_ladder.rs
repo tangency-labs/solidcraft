@@ -20,13 +20,11 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use crate::kernel_cases::{cell, options, read, run_all, save_results};
+use crate::kernel_cases::{both, cell, options, read, run_all, save_results};
+// A case is flagged slower than its golden time by the speed gate's thresholds: more than
+// SLOWDOWN_FACTOR times and SLOWDOWN_MIN_S seconds more.
+use crate::kernel_perf::{SLOWDOWN_FACTOR, SLOWDOWN_MIN_S};
 use crate::root;
-
-/// A case is flagged slower when it takes more than this many times its golden time…
-const SLOWDOWN_FACTOR: f64 = 2.0;
-/// …and at least this many seconds more (timer noise on fast cases is not a slowdown).
-const SLOWDOWN_MIN_S: f64 = 0.25;
 
 struct Tier {
     tier: String,
@@ -299,11 +297,16 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         println!("{}", crate::kernel_corpus::manifest(d, &all, Some(&read(&golden_path())))?);
         return Ok(());
     }
+    // The speed and quality gate against the base build, when one is given (`--base-cli`).
+    let perf = crate::kernel_perf::gate(&o, &list, &all);
     let results: BTreeMap<String, Value> = all.into_iter().map(|r| (rel_of(&r), r)).collect();
     let golden = read(&golden_path());
     if gate_run {
         // A gate run grades against the golden; the report stays the last full run's.
-        println!("{}", gate(&tiers, &results, &golden)?);
+        both(gate(&tiers, &results, &golden), perf)?;
+    } else if o.base_cli.is_some() {
+        // A comparison only (`cargo xtask perf`): the report stays the last full run's.
+        both(Ok(String::new()), perf)?;
     } else if let Some(reason) = &reason {
         record(reason, &manifest, &tiers, &results, &golden)?;
         let tiers = self::tiers(&read(&manifest_path()))?;
