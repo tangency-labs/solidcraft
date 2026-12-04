@@ -1640,15 +1640,11 @@ fn edge_end_edit_certified(
     Ok(true)
 }
 
-/// Not upstream (#21898): the part of an edge's geometry that [`carry_far_edge_ends`]'s edit
-/// from `old` to `new` adds: for a re-trim (`same_curve`), the span between the old and the
-/// new parameter of the moved end when the edge grows there, and nothing when it shrinks (its
-/// points are then all points it had); for an edited curve, the whole new interval (a line is
-/// redrawn end to end). `None` when nothing is added.
-fn added_span(old: &Extent1d, new: &Extent1d, same_curve: bool) -> Option<Extent1d> {
-    if !same_curve {
-        return Some(*new);
-    }
+/// Not upstream (#21898): the span a re-trim from `old` to `new` adds to its edge, between
+/// the old and the new parameter of the moved end when the edge grows there; `None` when it
+/// shrinks (its points are then all points it had). [`retrimmed_interval`] moves one end
+/// only, so at most one side grows.
+fn added_span(old: &Extent1d, new: &Extent1d) -> Option<Extent1d> {
     if new.min() < old.min() {
         Some(Extent1d::from_min_max(new.min(), old.min()))
     } else if new.max() > old.max() {
@@ -1659,26 +1655,25 @@ fn added_span(old: &Extent1d, new: &Extent1d, same_curve: bool) -> Option<Extent
 }
 
 /// Not upstream (#21898): whether `span` of `curve`, the part of edge `x` that
-/// [`carry_far_edge_ends`]'s edit at `v` adds ([`added_span`]), may reach geometry `x` does
-/// not bound. It is clear only when both are proven:
+/// [`carry_far_edge_ends`]'s edit at `v` adds (a re-trim's [`added_span`], or the whole
+/// interval of an edited wire curve), may reach geometry `x` does not bound. It is clear
+/// only when both are proven:
 /// - the tube of radius `x`'s tolerance round the span misses the ball of every vertex of
-///   `v`'s other edges that `x` does not bound ([`curve_clears`]: boxes, never samples).
-///   The neighbour edges themselves are not tested: two edges leave their shared vertex
-///   side by side, and their tubes overlap near it at any angle between them, which is why
-///   [`edge_tube_reaches`] skips the edges at an edge's ends too;
+///   `v`'s other edges that `x` does not bound ([`curve_clears`]: boxes, never samples);
 /// - for each face that uses `x`, the span lies within `x`'s tolerance of the face's surface
-///   over the surface's parameter box ([`curve_face_gap_bound_within`], the tolerance
-///   pass's edge/face gap), so it stays inside the surface's domain, where the trims
-///   rebuilt after the change can follow it.
+///   over the face's parameter domain ([`curve_face_gap_bound`], the bound the tolerance
+///   pass's edge/face gap takes).
 ///
-/// A bound that cannot be had counts as reaching. `floor` for the gap bound is a hundredth
-/// of the tolerance it is held to, as [`curve_face_gap_bound_within`] asks; a line adds the
-/// rounding of its analytic evaluation against its NURBS data ([`line_evaluation_slack`]).
+/// The other edges at `v` themselves are not tested, only their far vertices: they leave
+/// `v` with `x`, so their tubes and the span's meet near `v` at any angle between them,
+/// which is why [`edge_tube_reaches`] skips the edges at an edge's ends too. A bound that
+/// cannot be had counts as reaching, and so does an error, except one no fallback may
+/// swallow ([`SolidError::is_unported_or_cancelled`], passed on): the edge is then left as
+/// upstream leaves it.
 ///
 /// [`curve_clears`]: crate::topology::brep::validation::curve_clears
 /// [`edge_tube_reaches`]: crate::topology::brep::validation::edge_tube_reaches
-/// [`curve_face_gap_bound_within`]: crate::query::curve_surface_gap::curve_face_gap_bound_within
-/// [`line_evaluation_slack`]: crate::query::curve_surface_gap::line_evaluation_slack
+/// [`curve_face_gap_bound`]: crate::topology::edgeuse::p3::curve_face_gap_bound
 fn added_span_reaches(
     k: &Kernel,
     b: &Brep,
@@ -1686,8 +1681,21 @@ fn added_span_reaches(
     x: EdgeId,
     (curve, span): (&Curve, &Extent1d),
 ) -> Result<bool> {
-    use crate::blend::fillet_section::interval::Ivl;
-    use crate::query::curve_surface_gap::{curve_face_gap_bound_within, line_evaluation_slack};
+    match added_span_bounds(k, b, v, x, (curve, span)) {
+        Ok(reaches) => Ok(reaches),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
+/// [`added_span_reaches`]'s two proofs, with their errors.
+fn added_span_bounds(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    x: EdgeId,
+    (curve, span): (&Curve, &Extent1d),
+) -> Result<bool> {
     use crate::topology::edge;
     let edge_tol = b.edge(x)?.tolerance;
     let (s0, s1) = edge::start_end_vertices(b, x)?;
@@ -1714,36 +1722,16 @@ fn added_span_reaches(
             }
         }
     }
-    let faces = edge::faces(b, x, None)?;
-    if faces.is_empty() {
-        return Ok(false);
-    }
-    let Some(bs) = crate::heal::bad_gaps::curve_as_bspline(k, curve)? else {
-        return Ok(true);
-    };
-    let slack = match curve.kind() {
-        CurveKind::Line(l) => match line_evaluation_slack(l, false) {
-            Some(s) if s.is_finite() && s >= 0.0 => s,
-            _ => return Ok(true),
-        },
-        _ => 0.0,
-    };
-    let within = (Ivl::from(edge_tol) - Ivl::from(slack)).lo;
-    if !within.is_finite() || within <= 0.0 {
-        return Ok(true);
-    }
-    for f in faces {
-        let gap = curve_face_gap_bound_within(
+    for f in edge::faces(b, x, None)? {
+        let gap = crate::topology::edgeuse::p3::curve_face_gap_bound(
             k,
             b,
+            (curve, span),
             f,
-            bs.as_ref(),
-            [span.min(), span.max()],
-            0.01 * edge_tol,
-            [within, within],
+            edge_tol,
+            [edge_tol, edge_tol],
         )?;
-        let on = gap.is_some_and(|g| (Ivl::from(g) + Ivl::from(slack)).hi <= edge_tol);
-        if !on {
+        if !gap.is_some_and(|g| g <= edge_tol) {
             return Ok(true);
         }
     }
@@ -1789,8 +1777,9 @@ fn added_span_reaches(
 /// half `v`'s tolerance, and every other end of the edge that was within half its
 /// vertex's tolerance still within it. It is kept only when, besides, the geometry it adds
 /// to the edge is proven not to reach what the edge does not bound ([`added_span_reaches`]:
-/// the vertices of `v`'s other edges, and for a face's edge, the surface's domain), so the
-/// edit never trades the edge-end gap for an overlap or an edge off its face (#21898).
+/// the far vertices of `v`'s other edges, and for a face's edge, each face's surface over
+/// the face's domain), so the edit never runs the edge through such a vertex or off a face
+/// (#21898). The other edges at `v` themselves are not tested.
 /// When the chosen edit is not certified or cannot be made, and for a curve neither edit
 /// applies to, the edge is left as upstream leaves it.
 ///
@@ -1855,7 +1844,7 @@ pub(crate) fn carry_far_edge_ends(
             // 1. the point on the curve within the edge's traversal: the curve kept, its far
             // end re-trimmed to it
             if edge_end_edit_certified(k, b, ends, old, (&curve, &iv), far)?
-                && !added_span(&interval, &iv, true).map_or(Ok(false), |span| {
+                && !added_span(&interval, &iv).map_or(Ok(false), |span| {
                     added_span_reaches(k, b, v, x, (&curve, &span))
                 })?
             {
@@ -3606,54 +3595,75 @@ mod tests {
     }
 
     /// #21898 case 1: two wire line segments on the x-axis, `[0, 1]` and `[1, 2]`, share v1
-    /// at `x = 1`, and the merge moves v1 to `x = 3`. The first segment's re-trim to
-    /// `[0, 3]` would run through v2 at `x = 2`, which it does not bound: that edit is not
-    /// kept, and the segment is left as before the carry. The second segment's own edit,
-    /// the line from `x = 3` back to v2, reaches nothing it does not bound and is kept.
+    /// at `x = 1`, and the merge moves v1 to `x = 3`. The first segment's edit to end at
+    /// `x = 3` would run it through v2 at `x = 2`, which it does not bound: that edit is not
+    /// kept, and the segment is left as before the carry. The edit is the line redrawn to
+    /// `x = 3` when the line is bounded to the segment, and the re-trim to `[0, 3]` when the
+    /// line's domain runs on past it: both are tested. The second segment's own edit, the
+    /// line from `x = 3` back to v2, reaches nothing it does not bound and is kept.
     #[test]
     fn issue_21898_a_carried_wire_end_does_not_run_through_a_neighbours_vertex() {
-        let k = Kernel::default();
-        let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
-        let at = Point3::new(3.0, 0.0, 0.0);
-        b.vertex_mut(v[1]).unwrap().point = at;
-        let mut records = crate::topology::topology::NotifyRecords::new();
-        let mut attributes = AttributeStore::default();
-        let mut env = crate::topology::edge::NotifyEnv {
-            records: &mut records,
-            attributes: &mut attributes,
-            context: None,
-            key_of: &crate::topology::loopuse::notify_ref,
-        };
-        carry_far_edge_ends(&k, &mut b, v[1], &mut env).unwrap();
-        let end_points = |x: EdgeId| {
-            let rec = b.edge(x).unwrap();
-            let c = rec.curve.as_ref().unwrap();
-            [
-                c.evaluate_point(&k, rec.interval.min()).unwrap(),
-                c.evaluate_point(&k, rec.interval.max()).unwrap(),
-            ]
-        };
-        // the first segment still ends at x = 1: it does not reach v2 at x = 2
-        let [p0, p1] = end_points(e[0]);
-        assert_eq!(p0, Point3::ZERO);
-        assert!(p1.distance(Point3::X) < 1e-12, "{p1:?}");
-        // the second runs from the moved vertex back to v2
-        let [q0, q1] = end_points(e[1]);
-        let half = 0.5 * b.vertex(v[1]).unwrap().tolerance;
-        assert!(q0.distance(at) <= half, "{q0:?}");
-        assert!(q1.distance(Point3::new(2.0, 0.0, 0.0)) < 1e-12, "{q1:?}");
+        for wide in [false, true] {
+            let k = Kernel::default();
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            if wide {
+                // the same lines through the same points over [0, 1] of the domain [-5, 5]
+                for (i, x) in e.into_iter().enumerate() {
+                    let a = Point3::new(i as f64, 0.0, 0.0);
+                    let mut line = Line::from_points(a, a + Vec3::X, 3);
+                    line.set_analytic_domain(Extent1d::from_min_max(-5.0, 5.0));
+                    let rec = b.edge_mut(x).unwrap();
+                    rec.curve = Some(Curve::from(line));
+                    rec.interval = Extent1d::from_min_max(0.0, 1.0);
+                }
+            }
+            let at = Point3::new(3.0, 0.0, 0.0);
+            b.vertex_mut(v[1]).unwrap().point = at;
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = crate::topology::edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            carry_far_edge_ends(&k, &mut b, v[1], &mut env).unwrap();
+            let end_points = |x: EdgeId| {
+                let rec = b.edge(x).unwrap();
+                let c = rec.curve.as_ref().unwrap();
+                [
+                    c.evaluate_point(&k, rec.interval.min()).unwrap(),
+                    c.evaluate_point(&k, rec.interval.max()).unwrap(),
+                ]
+            };
+            // the first segment still ends at x = 1: it does not reach v2 at x = 2
+            let [p0, p1] = end_points(e[0]);
+            assert!(p0.distance(Point3::ZERO) < 1e-12, "wide {wide}: {p0:?}");
+            assert!(p1.distance(Point3::X) < 1e-12, "wide {wide}: {p1:?}");
+            // the second runs from the moved vertex back to v2
+            let [q0, q1] = end_points(e[1]);
+            let half = 0.5 * b.vertex(v[1]).unwrap().tolerance;
+            assert!(q0.distance(at) <= half, "wide {wide}: {q0:?}");
+            assert!(
+                q1.distance(Point3::new(2.0, 0.0, 0.0)) < 1e-12,
+                "wide {wide}: {q1:?}"
+            );
+        }
     }
 
-    /// #21898 case 2: a face-used edge's re-trim must stay on its faces' surfaces. The unit
-    /// box's planes carry the face's own `[0, 1]` square as their domain. Its corner at
-    /// `(1, 0, 0)` moved to `(1.5, 0, 0)` lies on the line of the edge from the origin, past
-    /// both planes' domains: the re-trim to it is not kept. The corner moved to
-    /// `(0.5, 0, 0)` shortens the same edge, inside its planes, and that re-trim is kept.
+    /// #21898 case 2: a face-used edge's re-trim must stay on its faces' surfaces over the
+    /// faces' domains. The edge of the unit box from the origin to the corner at `(1, 0, 0)`
+    /// takes a line whose domain runs on past the corner. Its two faces' domains are the
+    /// box's `[0, 1]` squares. The corner moved to `(1.5, 0, 0)` lies on that line past both
+    /// faces' domains: the re-trim to it is not kept. With both faces' domains grown to hold
+    /// `x = 1.5`, as a surface that runs on past its face, the same re-trim is kept. The
+    /// corner moved to `(0.5, 0, 0)` shortens the edge, and that re-trim is kept.
     #[test]
     fn issue_21898_a_face_edge_is_not_re_trimmed_off_its_faces_surfaces() {
-        for (to, carried) in [
-            (Point3::new(1.5, 0.0, 0.0), false),
-            (Point3::new(0.5, 0.0, 0.0), true),
+        for (to, grown, carried) in [
+            (Point3::new(1.5, 0.0, 0.0), false, false),
+            (Point3::new(1.5, 0.0, 0.0), true, true),
+            (Point3::new(0.5, 0.0, 0.0), false, true),
         ] {
             let mut k = Kernel::default();
             let mut b =
@@ -3676,10 +3686,8 @@ mod tests {
                         .any(|&t| c.evaluate_point(&k, t).unwrap().distance(Point3::ZERO) < 1e-12)
                 })
                 .unwrap();
-            assert_eq!(
-                crate::topology::edge::faces(&b, on_x, None).unwrap().len(),
-                2
-            );
+            let faces = crate::topology::edge::faces(&b, on_x, None).unwrap();
+            assert_eq!(faces.len(), 2);
             // the box's own line spans only the edge; the planes' intersection line runs on
             // past it, as a boolean's intersection edge does: the edge takes that line,
             // through the same two points over [0, 1] of its domain [-2, 3]
@@ -3694,6 +3702,12 @@ mod tests {
                 let rec = b.edge_mut(on_x).unwrap();
                 rec.curve = Some(Curve::from(line));
                 rec.interval = Extent1d::from_min_max(0.0, 1.0);
+            }
+            if grown {
+                for &f in &faces {
+                    let domain = crate::geom::extent2d::Extent2d::from_bounds(-3.0, -3.0, 4.0, 4.0);
+                    crate::topology::face::p2::set_uv_domain(&mut b, f, &domain).unwrap();
+                }
             }
             b.vertex_mut(corner).unwrap().point = to;
             let mut records = crate::topology::topology::NotifyRecords::new();
@@ -3711,11 +3725,14 @@ mod tests {
                 [rec.interval.min(), rec.interval.max()].map(|t| c.evaluate_point(&k, t).unwrap());
             let half = 0.5 * b.vertex(corner).unwrap().tolerance;
             let reached = ends.iter().any(|p| p.distance(to) <= half);
-            assert_eq!(reached, carried, "to {to:?}: {ends:?}");
-            // every point of the edge stays in the unit box, where its planes' domains are
-            for p in ends {
-                for c in [p.x, p.y, p.z] {
-                    assert!((-1e-12..=1.0 + 1e-12).contains(&c), "to {to:?}: {p:?}");
+            assert_eq!(reached, carried, "to {to:?}, grown {grown}: {ends:?}");
+            // without grown domains, every point of the edge stays in the unit box, where its
+            // faces' domains are
+            if !grown {
+                for p in ends {
+                    for c in [p.x, p.y, p.z] {
+                        assert!((-1e-12..=1.0 + 1e-12).contains(&c), "to {to:?}: {p:?}");
+                    }
                 }
             }
         }
