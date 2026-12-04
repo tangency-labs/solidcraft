@@ -13,3 +13,17 @@ A private trace-only diagnostic ran the production WGSL `smooth_interface` on th
 On both the RX 9070 XT and software Vulkan, and for both mesh-input orders, all 322 transmitted directions matched independent CPU Snell, and all 322 next hits matched exact-reference owner and face orientation: 33 reached the cradle and 289 exited the toroid. Four dispatch pairs produced 2,576 checked records. Worst unit-direction vector discrepancy was 1.192e−7 on Radeon and 1.201e−7 in software. Worst next-hit position discrepancy was 0.0001985182 mm on Radeon and 0.0002061160 mm in software against the independent represented CPU reference ray, whose inward origin offset differed from the production-function GPU replay.
 
 No work queue, conductor closure, Fresnel branch distribution, Beer attenuation, shade admission, pixel image, or complete scene render was validated. Production still refuses a general opaque hit inside a medium; that gate was not altered.
+
+## Beer attenuation on the refracted segment
+
+A further diagnostic used the production WGSL `homogeneous_attenuation`
+function on the ray distance returned by the replay, using controlled RGB
+extinction coefficients of 0.02, 0.12 and 0.37 per millimetre. An independent
+Float64 exponential used the exact-reference entry and next-hit points,
+including the full interior segment. All 322 next events and three-channel
+attenuations passed on both mesh orders and both Vulkan adapters (1,288
+checked segments total). Worst RGB vector error was 0.000003228 on Radeon and
+0.000003279 in software. These coefficients are test inputs, not measured
+properties of the Opus glass. This is still a diagnostic: the actual cradle
+BRDF, Fresnel sampling, image integration and general crossing admission are
+not qualified.
