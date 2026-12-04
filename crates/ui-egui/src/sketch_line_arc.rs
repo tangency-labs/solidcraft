@@ -42,6 +42,11 @@ pub struct LineChain {
 }
 
 impl LineChain {
+    /// The chain has drawn a segment since it started.
+    pub fn drawn(&self) -> bool {
+        self.curve.is_some()
+    }
+
     /// Curve `id`, drawn from `start`, now ends the chain, with the pointer still on its end.
     pub fn placed(&mut self, id: &str, start: (Vec2, Option<String>)) {
         let mut back = std::mem::take(&mut self.back);

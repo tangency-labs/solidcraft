@@ -243,6 +243,7 @@ pub fn cancel() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     CONSUMED_OUTSIDE_PRESS.set(false);
+    PAD_AT.set(None);
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
 }
@@ -672,7 +673,7 @@ pub fn model_double_click(app: &mut SolveApp, pos: Pos2) -> bool {
 /// Open a finished sketch's shown dimension in the inline editor (true: always).
 fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     let Some(param) = d.param else {
-        app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+        app.set_status(tr!("ui.dim_view.driven_no_value"), false);
         return true;
     };
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
@@ -788,7 +789,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
         None => match freed(app, &d.id) {
             Some((param, expr)) => (param, expr, Some(d.id.clone())),
             None => {
-                app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+                app.set_status(tr!("ui.dim_view.driven_no_value"), false);
                 return true;
             }
         },
@@ -1201,6 +1202,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         let e = edit.as_mut()?;
         let current = e.draft.as_ref()?.at;
+        let on_pad =
+            PAD_AT.get().is_some_and(|(at, rect)| at == e.opened && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p))));
         if let Some(live) = e.live.as_mut() {
             // The text follows the pointer once it leaves the pick.
             let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p));
@@ -1208,7 +1211,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 live.moved = true;
             }
             let hover = app.tool.as_ref().and_then(|t| t.hover.as_ref()).map(|h| h.0);
+            // Pad taps edit the value; hovering a pen outside it still places the text.
             if live.moved
+                && !on_pad
                 && let Some(at) = hover
                 && current != Some(at)
             {
@@ -1856,7 +1861,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
                     let create = create_variable_button(ui, e.create_variable.as_ref());
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
                     let on_popup = r.hovered() || pointer_pos.is_some_and(|p| ui.min_rect().expand(4.0).contains(p));
                     let in_viewport =
@@ -1866,9 +1872,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         && pointer_pos.is_some_and(|p| hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
                     let lost_or_outside_press =
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
-                    if r.lost_focus() && enter {
+                    if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
-                    } else if e.fresh > 0 || (lost_or_outside_press && press_on_reference) {
+                    } else if e.fresh > 0 || on_pad || (lost_or_outside_press && press_on_reference) {
                         if !r.has_focus() {
                             r.request_focus();
                         }
@@ -1880,7 +1886,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if r.lost_focus() {
                         done = Some(false);
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) || pad_key == Some(crate::ui_kit::PadKey::Cancel) {
                         done = Some(false);
                         // Esc cancels the whole dimension, picks included.
                         escaped = true;
@@ -1902,10 +1908,75 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     settle(app, e, done, escaped);
 }
 
+thread_local! {
+    /// The opening (`Edit::opened`) whose number pad gave way to the system keyboard.
+    static PAD_OFF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Where the number pad was drawn last while it shows, and for which opening of the box.
+    static PAD_AT: std::cell::Cell<Option<(u64, Rect)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A tap at `pos` is on the number pad: it types, so the Dimension tool doesn't take it.
+pub(crate) fn on_pad(pos: Pos2) -> bool {
+    pad_shown() && PAD_AT.get().is_some_and(|(_, r)| r.contains(pos))
+}
+
+/// The pad was drawn for the box open now (not one an earlier edit left behind).
+fn pad_shown() -> bool {
+    let opened = EDIT.with(|e| e.borrow().as_ref().map(|e| e.opened));
+    opened.is_some() && PAD_AT.get().map(|(at, _)| at) == opened
+}
+
+/// The number pad under the value while the box was last reached by a finger or a pen (#24022):
+/// its keys edit the value as typing does, and while it shows the frame asks for no system
+/// keyboard. The key tapped, and whether a press landed on the pad (the field keeps the keyboard).
+fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id) -> (Option<crate::ui_kit::PadKey>, bool) {
+    use crate::input_sources::Source;
+    let by_hand = matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
+    // A sheet's text is words, not a value.
+    if e.sheet.is_some() || !by_hand || PAD_OFF.get() == e.opened {
+        PAD_AT.set(None);
+        return (None, false);
+    }
+    ui.ctx().output_mut(|o| o.ime = None);
+    let (key, rect) = crate::ui_kit::number_pad(ui);
+    PAD_AT.set(Some((e.opened, rect)));
+    // From the press to its release: the field gives up the keyboard when the press lands.
+    let on_pad = ui.input(|i| {
+        (i.pointer.any_down() || i.pointer.any_released())
+            && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| rect.contains(*p))
+    });
+    if key == Some(crate::ui_kit::PadKey::Keyboard) {
+        PAD_OFF.set(e.opened);
+    }
+    let len = e.expr.chars().count();
+    let selection = e.selection.map_or((len, len), |r| (r.primary.index.0, r.secondary.index.0));
+    if let Some((expr, caret)) = key.and_then(|k| crate::ui_kit::apply_pad_key(&e.expr, selection, k)) {
+        e.expr = expr;
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+        e.selection = state.cursor.char_range();
+        state.store(ui.ctx(), id);
+        e.owned = true;
+        e.typed = true;
+        e.create_variable = None;
+        if let Some(live) = e.live.as_mut() {
+            live.typed = true;
+        }
+        if let Some(draft) = e.draft.as_mut() {
+            let expr = e.expr.clone();
+            reevaluate(app, draft, &expr);
+        }
+    }
+    (key, on_pad)
+}
+
 /// Apply or drop the edit as the box or the window answered (`done`: Some(true) applies, Some(false)
 /// drops it, and `escaped` the Dimension tool's picks with it), or keep it open.
 fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     e.fresh = e.fresh.saturating_sub(1);
+    if done.is_some() {
+        PAD_AT.set(None);
+    }
     match done {
         Some(true) => {
             // The first attempt submits exactly what was typed. Only the explicit
@@ -2357,6 +2428,60 @@ mod tests {
         let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
         let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
         assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("radius"));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    /// A dimension box reached by a finger shows the number pad: its keys type the value, the
+    /// frame asks for no system keyboard, and its Enter applies. With a mouse the box asks for
+    /// the keyboard as before (#24022).
+    #[test]
+    fn a_finger_types_a_dimension_on_the_number_pad_without_the_system_keyboard() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        assert!(editing(), "{:?}", h.app.status);
+        h.frames(2);
+        let key = |label: &str| {
+            let suffix = format!(":{label}");
+            solidcraft_ui_registry::handles("dialog:button:").into_iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, at)| [at.x, at.y])
+        };
+        assert!(key("8").is_none(), "no pad for a mouse");
+        assert!(h.output.ime.is_some(), "the box asks for the keyboard");
+        let mut finger = PointerFrame::default();
+        for phase in [Phase::Down, Phase::Up] {
+            finger.push(PointerEvent::new(Source::Touch, 1, phase, egui::pos2(4.0, 4.0), 0.0));
+        }
+        h.frame_with_input(vec![], finger);
+        h.frames(2);
+        assert!(editing() && h.output.ime.is_none(), "the pad keeps the system keyboard closed");
+        let text_at = || EDIT.with(|edit| edit.borrow().as_ref().and_then(|e| e.draft.as_ref()).and_then(|d| d.at));
+        let before = text_at();
+        for label in ["4", "2"] {
+            let at = key(label).unwrap_or_else(|| panic!("the pad's {label} key"));
+            h.step(&json!({"click": at})).unwrap();
+            assert_eq!(text_at(), before, "a finger tapping {label} types without moving the dimension text");
+        }
+        let at = h.at(&json!({"sketch":[25,25]})).unwrap();
+        let p = egui::pos2(at[0] as f32, at[1] as f32);
+        assert!(!PAD_AT.get().unwrap().1.contains(p), "the pen hovers outside the pad");
+        let mut pen = PointerFrame::default();
+        pen.push(PointerEvent::new(Source::Pen, 1, Phase::Move, p, 0.0));
+        h.frame_with_input(vec![egui::Event::PointerMoved(p)], pen);
+        h.frames(2);
+        assert!(pad_shown(), "pen hover keeps the pad open");
+        assert_ne!(text_at(), before, "pen hover outside the pad still places the dimension text");
+        let at = key("Enter").expect("the pad's Enter key");
+        h.step(&json!({"click":at})).unwrap();
+        assert!(!editing(), "{:?}", h.app.status);
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
+        assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         h.step(&json!({"key":"Escape"})).unwrap();
         cancel();
     }

@@ -781,7 +781,7 @@ pub(crate) fn offload_control(
     if request.refuse_cancelled_chat() {
         return None;
     }
-    let scope = match crate::control::request_scope(app, &request.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &request) {
         Ok(scope) => scope,
         Err(error) => {
             let _ = request.reply.send(serde_json::json!({"ok":false,"error":error}));
@@ -935,12 +935,19 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             if install.clicked() {
                 crate::plugin_install::start(app);
             }
-            let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
-            crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
-            if url.clicked() {
-                app.plugin_install.url = Some(String::new());
+            // The Mac App Store build installs plugins from a file only (issue #26091).
+            if crate::plugin_install::from_addresses() {
+                let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
+                crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
+                if url.clicked() {
+                    app.plugin_install.url = Some(String::new());
+                }
             }
         });
+        if !crate::plugin_install::from_addresses() {
+            let note = crate::ui_kit::text(ui, tr!("plugin_install.file_only"), crate::ui_kit::Text::Hint("plugins_file_only"));
+            crate::scenario::publish_rect("prefs:plugins:file_only", note.rect);
+        }
         ui.add_space(8.0);
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();
@@ -1982,6 +1989,59 @@ mod tests {
         assert!(!h.app.preferences.plugin_limits_expanded, "the controls can be folded again");
         assert!(h.app.prefs_window.plugin_limit_inputs.is_none(), "folding clears hidden draft edits");
         capture_page(&mut h.app, &dir, "plugins-get-started.png");
+    }
+
+    /// Every build but the Mac App Store one offers Install from URL… beside Install plugin…, and
+    /// no file-only note.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_sits_beside_install_plugin() {
+        assert!(crate::plugin_install::from_addresses());
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        let install = crate::scenario::rect_of("prefs:plugins:install").expect("Install plugin button");
+        let url = crate::scenario::rect_of("prefs:plugins:install_url").expect("Install from URL button");
+        assert!((install.top() - url.top()).abs() < 1.0 && install.right() <= url.left(), "{install:?} {url:?}");
+        assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_none());
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:install_url");
+        assert!(h.app.plugin_install.url.is_some(), "the URL form opens");
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install
+    /// plugin… stays, Install from URL… is left out for a short note, and a URL form opened any
+    /// other way closes without fetching anything (App Review guideline 2.5.2).
+    #[cfg(feature = "mas")]
+    #[test]
+    fn the_store_build_installs_plugins_from_a_file_only() {
+        crate::i18n::install();
+        assert!(!crate::plugin_install::from_addresses());
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:install").is_some(), "Install plugin… stays");
+        assert!(crate::scenario::rect_of("prefs:plugins:install_url").is_none(), "no Install from URL…");
+        assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_some(), "the note says why");
+        assert_eq!(tr!("plugin_install.file_only"), "Install plugins from a file in this version.");
+        h.app.plugin_install.url = Some("https://github.com/maker/gears".into());
+        for _ in 0..3 {
+            let mut output = crate::test_support::frame(
+                &ctx,
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))), ..Default::default() },
+                |ui| crate::ui_kit::scope(ui, |ui| crate::plugin_install::show(&mut h.app, ui.ctx())),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:url").is_none(), "no URL form");
+        assert!(h.app.plugin_install.url.is_none() && h.app.plugin_install.ask.is_none() && !busy(&h.app));
+        assert!(h.app.session.plugin_state.packages.is_empty());
+        capture_page(&mut h.app, &dir, "plugins-store-build.png");
     }
 
     #[test]
