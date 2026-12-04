@@ -6682,7 +6682,8 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
         let (fa, fb) = (far(a), far(b));
         fa.len() == 2 && fa == fb && !fa.contains(&a) && !fa.contains(&b) && [a, b, fa[0], fa[1]].iter().all(|&v| at(v).all(|(c, _)| c.construction))
     };
-    for con in &ss.sketch.constraints {
+    // A suppressed Midpoint is as if deleted (#26053): its point is a hole site then.
+    for con in ss.sketch.driving_constraints() {
         if let solidcraft_sketch::ConstraintKind::Midpoint { p, l } = &con.kind
             && construction_rectangle_centre(*l)
         {

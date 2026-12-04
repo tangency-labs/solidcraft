@@ -655,8 +655,7 @@ fn wrap_angle(a: f64) -> f64 {
 /// fact about the two sketches, not something the iteration works out.
 fn place_pierced_points(sk: &mut Sketch) {
     let places: Vec<(usize, Vec2)> = sk
-        .constraints
-        .iter()
+        .driving_constraints()
         .filter_map(|c| match &c.kind {
             ConstraintKind::Pierce { p, plane, world, .. } => crate::pierce::pierce_point_world(plane, world).map(|at| (*p, at)),
             _ => None,
@@ -2785,6 +2784,7 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
         .constraints
         .iter()
         .enumerate()
+        .filter(|(_, c)| c.drives())
         .filter_map(|(i, c)| {
             let new = c.kind.value()?;
             let was = *old.get(&c.id)?;
@@ -3966,7 +3966,7 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 lines_at.entry(b).or_default().push(l);
             }
         }
-        for c in &s.sk.constraints {
+        for c in s.sk.driving_constraints() {
             match c.kind {
                 ConstraintKind::PointOnCurve { p, c } if line(c).is_some() => lines_at.entry(p).or_default().push(c),
                 ConstraintKind::Coincident { p, q } => together.push((p, q)),
@@ -4217,8 +4217,7 @@ struct ArcSense {
 /// linked) with the lines tangent at their ends, read at `pos`.
 fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
     let swept: std::collections::BTreeSet<usize> = sk
-        .constraints
-        .iter()
+        .driving_constraints()
         .filter(|c| !c.driven)
         .filter_map(|c| match c.kind {
             ConstraintKind::ArcSweep { c, .. } => Some(c),

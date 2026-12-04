@@ -163,7 +163,8 @@ fn refuse_side(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
 /// Only a tangency or smoothness at the side's far end, which stays, is kept.
 fn refuse_curve_holds(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
     let far = ends(sk, c).map(|(a, b)| if a == q { b } else { a });
-    for k in &sk.constraints {
+    // A suppressed hold is as if deleted (#26053): it refuses nothing.
+    for k in sk.driving_constraints() {
         if !k.kind.indices().1.contains(&c) {
             continue;
         }

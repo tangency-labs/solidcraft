@@ -1382,3 +1382,65 @@ fn a_fillet_on_3d_lines_refuses_what_has_no_corner_to_round() {
         "not supported yet: chamfering 3D or linked sketch curves",
     );
 }
+
+/// A suppressed dimension on a corner does not make the corner stay (#26053): as with the
+/// dimension deleted, rounding it leaves no virtual sharp corner. A driving one does: the same
+/// sketch with the height dimension from the origin to the corner keeps one.
+#[test]
+fn a_fillet_keeps_no_virtual_corner_for_a_suppressed_dimension_on_it() {
+    for suppressed in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 100], [80, 100]], "ids": ["riser", "top"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "riser.end"], "type": "vertical", "value": 100}));
+        let id = sk(&s).constraints.iter().find(|c| c.kind.is_dimension()).map(|c| c.id.clone()).unwrap();
+        if suppressed {
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        }
+        let f = run(&mut s, "sketch.fillet", json!({"point": "riser.end", "radius": 20}));
+        let corners = f["virtual_corners"].as_array().map(Vec::len).unwrap_or_default();
+        assert_eq!(corners, if suppressed { 0 } else { 1 }, "suppressed {suppressed}: {f}");
+    }
+}
+
+/// A suppressed Equal on a line does not make a support line (#26053): rounding the end of the
+/// line leaves the sketch with its four lines, the arc and the other line, and no construction
+/// line. Driving, the Equal needs the original side, so one is kept as construction geometry.
+#[test]
+fn a_fillet_makes_no_support_line_for_a_suppressed_equal_on_the_line() {
+    for suppressed in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"closed": true, "points": [[-20, 0], [20, 0], [20, 20], [-20, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[50, 0], [70, 0]], "ids": ["other"], "connect": false}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "other"}));
+        if suppressed {
+            let id =
+                sk(&s).constraints.iter().find(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Equal { .. })).map(|c| c.id.clone()).unwrap();
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        }
+        run(&mut s, "sketch.fillet", json!({"point": "l1.start", "radius": 5}));
+        let k = sk(&s);
+        let support = k.curves.iter().filter(|c| c.construction).count();
+        assert_eq!(support, if suppressed { 0 } else { 1 }, "suppressed {suppressed}: {:?}", k.curves.iter().map(|c| &c.id).collect::<Vec<_>>());
+    }
+}
+
+/// A suppressed point held on a conic refuses nothing (#26053): the fillet that cuts the conic
+/// back is refused while the hold drives (see the refusals above) and made once it is suppressed,
+/// as with the hold deleted.
+#[test]
+fn a_fillet_of_a_conic_is_not_refused_for_a_suppressed_hold_on_it() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let c = curves(&run(&mut s, "sketch.conic", json!({"start": format!("{l}.end"), "apex": [20, 5], "end": [20, 10], "rho": 0.5})))[0].clone();
+    let pin = curves(&run(&mut s, "sketch.line", json!({"points": [[19, 4], [25, 0]], "connect": false})))[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{pin}.start"), "b": c}));
+    let k = {
+        let k = sk(&s);
+        let ci = k.curve_index(&c).unwrap();
+        k.constraints.iter().find(|x| matches!(x.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { c, .. } if c == ci)).unwrap().id.clone()
+    };
+    let params = json!({"point": format!("{l}.end"), "radius": 1});
+    assert!(s.execute("sketch.fillet", &params).is_err(), "driving, the hold refuses it");
+    run(&mut s, "sketch.suppress", json!({"constraints": [k], "suppressed": true}));
+    run(&mut s, "sketch.fillet", params);
+}

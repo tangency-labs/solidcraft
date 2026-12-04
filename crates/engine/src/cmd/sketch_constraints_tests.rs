@@ -4253,6 +4253,43 @@ fn a_driven_dimension_saved_suppressed_opens_driven_and_measured() {
     assert!((c.kind.value().unwrap() - 40.0).abs() < 1e-6, "{c:?}");
 }
 
+/// The same for every kind `sketch.suppress` refuses (#26053): a hand-edited file that marks an
+/// offset's distance, or the Parallel that keeps the offset beside its source, suppressed opens
+/// with them driving, as no command would leave them (a solve drops what an offset needs).
+#[test]
+fn offset_constraints_saved_suppressed_open_driving() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["src"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.offset", json!({"curves": ["src"], "distance": 10, "side": [20, 5]}));
+    let live = sketch(&s);
+    let refused: Vec<String> = live.constraints.iter().filter(|c| crate::cmd::suppress_refusal(&live, c).is_some()).map(|c| c.id.clone()).collect();
+    assert!(refused.len() >= 2, "the offset distance and the parallel: {:?}", live.constraints);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn mark(v: &mut Value, ids: &[String]) -> usize {
+        match v {
+            Value::Object(o) => {
+                let own = o.get("id").and_then(Value::as_str).is_some_and(|id| ids.iter().any(|x| x == id))
+                    && matches!(o.get("type").and_then(Value::as_str), Some("offset_distance" | "parallel"));
+                if own {
+                    o.insert("suppressed".into(), Value::Bool(true));
+                }
+                usize::from(own) + o.values_mut().map(|x| mark(x, ids)).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(|x| mark(x, ids)).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(mark(&mut saved, &refused), refused.len(), "every one of them is in the file");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    reopened.refresh();
+    let state = reopened.model.state();
+    let back = state.sketch(s.active_sketch.unwrap()).unwrap();
+    for id in &refused {
+        let c = back.sketch.constraints.iter().find(|c| c.id == *id).unwrap();
+        assert!(!c.suppressed, "{c:?}");
+    }
+}
+
 /// Unsuppressing a constraint that now conflicts is refused, naming the failing constraints, and
 /// the design is untouched.
 #[test]
@@ -4788,4 +4825,55 @@ fn equal_over_curves_brings_back_a_suppressed_equal() {
     run(&mut s, "sketch.constraint.equal", json!({"curves": ["l1", "l2"]}));
     assert!(!suppressed(&s, &equal), "{:?}", sketch(&s).constraints);
     assert!((side_length(&s, "l1") - side_length(&s, "l2")).abs() < 1e-6);
+}
+
+/// Midpoint replaces a PointOnCurve of the same point and line, which it subsumes. A suppressed
+/// PointOnCurve is as if deleted (#26053): nothing to replace, so it is kept (still suppressed)
+/// and can be restored.
+#[test]
+fn a_midpoint_keeps_a_suppressed_point_on_curve_it_does_not_replace() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [4, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1"}));
+    let on = suppress_first(&mut s, |k| matches!(k, ConstraintKind::PointOnCurve { .. }));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": "l1"}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| c.id == on && c.suppressed), "kept and still suppressed: {:?}", sk.constraints);
+    assert!(at(&s, "m").dist(Vec2::new(5.0, 0.0)) < 1e-6, "{:?}", at(&s, "m"));
+}
+
+/// The same, through a suppressed Coincident: it joins nothing (#26053), so the point `n` on the
+/// line is not "the same point" as `m`, and `n`'s PointOnCurve is not replaced by the Midpoint
+/// of `m`. (`n` is fixed so the Coincident stays a constraint instead of merging them.)
+#[test]
+fn a_suppressed_coincident_does_not_make_a_point_on_curve_redundant() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [2, 0], "id": "n"}));
+    run(&mut s, "sketch.point", json!({"point": [4, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "n"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "n", "b": "l1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "n"}));
+    let on = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })).map(|c| c.id.clone()).unwrap();
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": "l1"}));
+    assert!(sketch(&s).constraints.iter().any(|c| c.id == on), "n's PointOnCurve stays: {:?}", sketch(&s).constraints);
+}
+
+/// Making two points coincident again when a suppressed Coincident already joins them brings
+/// that one back (#26053): the suppressed twin is not "already there", so the command is not a
+/// no-op and the Coincident drives again.
+#[test]
+fn coincident_brings_back_a_suppressed_coincident_between_the_same_points() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [10, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    let id = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    assert!(suppressed(&s, &id));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    assert!(!suppressed(&s, &id), "{:?}", sketch(&s).constraints);
+    assert!(at(&s, "l2.start").dist(at(&s, "l1.end")) < 1e-6, "{:?} {:?}", at(&s, "l2.start"), at(&s, "l1.end"));
 }

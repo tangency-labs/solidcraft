@@ -3792,7 +3792,8 @@ fn same_coincident_cluster(sk: &Sketch, a: usize, b: usize) -> bool {
         *slot = true;
     }
     while let Some(cur) = queue.pop_front() {
-        for c in &sk.constraints {
+        // A suppressed Coincident joins nothing (#26053): it is as if deleted.
+        for c in sk.driving_constraints() {
             if let ConstraintKind::Coincident { p, q } = c.kind {
                 let next = if p == cur {
                     Some(q)
@@ -3853,7 +3854,7 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     // Two straight lines made coincident lie along one line: Collinear, as in other CAD tools (#18232).
     if let Some((a, b)) = two_lines(&sk, p, cmd)? {
         if let Some(c) =
-            sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Collinear { a: x, b: y } if (x, y) == (a, b) || (x, y) == (b, a)))
+            sk.driving_constraints().find(|c| matches!(c.kind, ConstraintKind::Collinear { a: x, b: y } if (x, y) == (a, b) || (x, y) == (b, a)))
         {
             let rep = solve(&mut sk.clone());
             let made = CoincidentMade::Existing { constraint: c.id.clone(), existing: true, sketch: report_json(&rep) };
@@ -3872,7 +3873,9 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             let made = CoincidentMade::Merged { point: sk.points[a].id.clone(), existing: true, sketch: report_json(&rep) };
             return reply(cmd, CoincidentResult { made, param_warnings: Vec::new() });
         }
-        if let Some(c) = sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p, q) == (a, b) || (p, q) == (b, a)))
+        // A suppressed twin is not there: the constraint added below brings it back (`add_c`).
+        if let Some(c) =
+            sk.driving_constraints().find(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p, q) == (a, b) || (p, q) == (b, a)))
         {
             let rep = solve(&mut sk.clone());
             let made = CoincidentMade::Existing { constraint: c.id.clone(), existing: true, sketch: report_json(&rep) };
@@ -4410,9 +4413,9 @@ fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "a line's own end can't be its midpoint: the line would shrink to a point"));
             }
             // Midpoint subsumes PointOnCurve on the same point (or coincident cluster) and line.
+            // A suppressed one is as if deleted: nothing to replace, and it stays kept.
             let redundant_pocs: Vec<String> = sk
-                .constraints
-                .iter()
+                .driving_constraints()
                 .filter(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p: cp, c: cl } if cl == l && same_coincident_cluster(sk, cp, q)))
                 .map(|c| c.id.clone())
                 .collect();
@@ -6009,8 +6012,7 @@ fn find_mirrored_curve(
     let sym_pair = |x: usize, y: usize| {
         x == y
             || sk
-                .constraints
-                .iter()
+                .driving_constraints()
                 .any(|c| matches!(c.kind, ConstraintKind::Symmetric { p, q, l: axis } if axis == l && ((p == x && q == y) || (p == y && q == x))))
     };
     let offset_curves: std::collections::HashSet<&str> =
@@ -6165,8 +6167,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
         let offset = explicit_offset.or_else(|| distance.and_then(|d| real_curve_detach_offset(sk, ci, pi, d))).unwrap_or(Vec2::ZERO);
         let users = sk.curves.iter().filter(|c| c.kind.uses(pi)).count();
         let coinc_ids: Vec<String> = sk
-            .constraints
-            .iter()
+            .driving_constraints()
             .filter(|c| {
                 matches!(c.kind, ConstraintKind::Coincident { p, q } if p == pi || q == pi)
                     && specific_constraint.as_ref().is_none_or(|cid| cid == &c.id)
@@ -6187,8 +6188,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
             let mut queue = std::collections::VecDeque::from([(ci, pi, new_idx, new_pos)]);
             while let Some((cur_ci, cur_pi, cur_new_idx, cur_new_pos)) = queue.pop_front() {
                 let sym_links: Vec<(String, usize, usize)> = sk
-                    .constraints
-                    .iter()
+                    .driving_constraints()
                     .filter_map(|c| match c.kind {
                         ConstraintKind::Symmetric { p, q, l } if p == cur_pi => Some((c.id.clone(), q, l)),
                         ConstraintKind::Symmetric { p, q, l } if q == cur_pi => Some((c.id.clone(), p, l)),

@@ -5704,3 +5704,77 @@ fn removing_a_curve_makes_no_tie_from_a_suppressed_constraint() {
     sk.remove_curves(&[gone]);
     assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { .. }) && c.drives()), "{:?}", sk.constraints);
 }
+
+/// A suppressed Pierce holds nothing (#26053): it is as if deleted, so its point is not placed
+/// where the other sketch's curve crosses the plane. The XZ line crosses XY at (5, 0), but the
+/// free point stays at (20, 20), where a sketch without the constraint leaves it.
+#[test]
+fn a_suppressed_pierce_does_not_place_its_point() {
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(20.0, 20.0), None).unwrap();
+    let world = vec![Vec3::new(5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 5.0)];
+    sk.add_constraint(ConstraintKind::Pierce { p, sketch: 7, curve: "l1".into(), plane: Plane::XY, world }, None).unwrap();
+    // Driving, the pierce places the point at the crossing (5, 0).
+    let mut driving = sk.clone();
+    assert!(solve(&mut driving).ok());
+    assert!(driving.points[p].pos.dist(v(5.0, 0.0)) < 1e-6, "{:?}", driving.points[p].pos);
+    sk.constraints[0].suppressed = true;
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    assert!(sk.points[p].pos.dist(v(20.0, 20.0)) < 1e-9, "{:?}", sk.points[p].pos);
+}
+
+/// A suppressed arc sweep does not stop the solve keeping a fillet the arc it was: the arc is not
+/// "swept" (#26053). The corner of `a_fillet_follows_its_corner_when_the_corner_mirrors` pinned
+/// below the horizontal line (the vertical line then ends at (40, -20), the corner at (40, 10)
+/// is mirrored): with the sweep suppressed the arc is still the quarter arc round (35, 5), 90
+/// degrees, as it is without the constraint, and not the arc round the other way.
+#[test]
+fn a_suppressed_arc_sweep_leaves_the_fillet_to_follow_its_mirrored_corner() {
+    let (mut sk, l1, arc, l2, _, far2) = filleted_corner();
+    sk.add_constraint(ConstraintKind::ArcSweep { c: arc, value: FRAC_PI_2 }, None).unwrap();
+    let last = sk.constraints.len() - 1;
+    sk.constraints[last].suppressed = true;
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert!((sweep_deg(&sk, arc) - 90.0).abs() < 1e-6, "sweep {}", sweep_deg(&sk, arc));
+    assert!(lines_leave_the_arc(&sk, arc, [l1, l2]));
+    assert!(sk.center(arc).unwrap().dist(v(35.0, 5.0)) < 1e-6, "{:?}", sk.center(arc));
+}
+
+/// A suppressed Tangent is not there (#26053): dragging a line next to a circle still offers the
+/// tangent snap. The circle (centre (0, 0), radius 5) and the line y = 8 dragged by (0, -3) to
+/// y = 5: the distance from the centre to the line is 5, the radius, so the gap is |5 - 5| = 0
+/// and the touch point is (0, 5).
+#[test]
+fn a_suppressed_tangent_does_not_hide_the_tangent_drag_snap() {
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+    let line = sk.add_line(v(-10.0, 8.0), v(10.0, 8.0), None, None, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: line, b: circle }, None).unwrap();
+    let (line_id, circle_id) = (sk.curves[line].id.clone(), sk.curves[circle].id.clone());
+    let snap = |sk: &Sketch| find_tangent_drag(sk, &line_id, v(0.0, 5.0), v(0.0, -3.0), &[], 0.5, 1.0);
+    assert!(snap(&sk).is_none(), "a driving tangent is already there");
+    sk.constraints[0].suppressed = true;
+    let hit = snap(&sk).expect("a suppressed tangent offers the snap");
+    assert_eq!(hit.target, circle_id);
+    assert!(hit.at.dist(v(0.0, 5.0)) < 1e-9 && hit.gap.abs() < 1e-9, "{hit:?}");
+}
+
+/// A constraint that holds a spline end (#10783) holds it only while it drives (#26053): with a
+/// Coincident on the start suppressed, the start can be removed and the spline extended.
+#[test]
+fn a_suppressed_constraint_does_not_keep_a_spline_end() {
+    let mut sk = Sketch::new();
+    let (pts, s) = wave_spline(&mut sk, false);
+    let tied = sk.add_point(sk.point(pts[0]).unwrap(), None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: pts[0], q: tied }, None).unwrap();
+    assert!(sk.remove_spline_point(s, pts[0]).is_err(), "driving, it holds the start");
+    assert!(sk.clone().extend_spline(s, v(-10.0, 0.0), true).is_err(), "and the start cannot be extended past");
+    sk.constraints[0].suppressed = true;
+    assert!(sk.clone().extend_spline(s, v(-10.0, 0.0), true).is_ok(), "suppressed, the start is free to extend");
+    assert_eq!(sk.remove_spline_point(s, pts[0]), Ok(true), "and to remove");
+}

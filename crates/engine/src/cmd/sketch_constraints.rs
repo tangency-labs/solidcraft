@@ -770,46 +770,13 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
     reply("sketch.glyphs", result)
 }
 
-/// Why `sketch.suppress` refuses a constraint (#26053), for a panel to show before the click.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SuppressRefusal {
-    /// A group holds it.
-    Held,
-    /// A driven dimension constrains nothing.
-    Driven,
-    /// It belongs to a pattern.
-    Pattern,
-    /// It belongs to an offset.
-    Offset,
-    /// It keeps an offset parallel to its source.
-    FollowsOffset,
-}
+pub use solidcraft_sketch::SuppressRefusal;
 
 /// Why constraint `c` of `sk` cannot be suppressed, if it cannot: the one check behind
-/// `sketch.suppress` and the Sketch Palette's Constraints section.
+/// `sketch.suppress` and the Sketch Palette's Constraints section (and the one a design file is
+/// cleaned by when it opens, see [`Sketch::suppress_refusal`]).
 pub fn suppress_refusal(sk: &Sketch, c: &solidcraft_sketch::Constraint) -> Option<SuppressRefusal> {
-    use ConstraintKind::*;
-    if sk.is_held(&c.id) {
-        return Some(SuppressRefusal::Held);
-    }
-    if c.driven {
-        return Some(SuppressRefusal::Driven);
-    }
-    match c.kind {
-        PatternPoint { .. } | PatternRadius { .. } => Some(SuppressRefusal::Pattern),
-        OffsetDistance { .. } => Some(SuppressRefusal::Offset),
-        Parallel { a, b } => {
-            let (x, y) = (sk.curves.get(a)?, sk.curves.get(b)?);
-            sk.offsets
-                .iter()
-                .any(|o| {
-                    (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
-                        || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
-                })
-                .then_some(SuppressRefusal::FollowsOffset)
-        }
-        _ => None,
-    }
+    sk.suppress_refusal(c)
 }
 
 /// Why constraint `c` of `sk` cannot be suppressed, if it cannot, as the command's error.
@@ -914,7 +881,7 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         now = given.unwrap_or(!found.iter().all(|x| *x));
         for id in &ids {
             let Some(ci) = sk.constraints.iter().position(|c| c.id == *id) else { continue };
-            let c = sk.constraints[ci].clone();
+            let Some(c) = sk.constraints.get(ci).cloned() else { continue };
             if now {
                 cannot_suppress(sk, &c, cmd)?;
                 if let Some(slot) = sk.constraints.get_mut(ci) {

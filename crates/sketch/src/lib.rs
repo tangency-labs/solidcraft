@@ -163,6 +163,7 @@ pub use model::SketchBatch;
 pub use model::SketchError;
 pub use model::SketchFrame;
 pub use model::SketchView;
+pub use model::SuppressRefusal;
 pub use model::TwoCircles;
 pub use nurbs::Nurbs;
 pub use offset::OffsetChain;

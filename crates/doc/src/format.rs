@@ -1068,11 +1068,16 @@ fn finish_decode(
         {
             sketch.close_open_groups_as_saved();
         }
-        // A driven dimension constrains nothing, so no command suppresses one; a file that marks
-        // one suppressed too opens with it driven only, measured again (#26053).
+        // No command suppresses a driven dimension, a held, pattern or offset constraint (the
+        // solver would drop what a pattern or an offset needs); a file that marks one suppressed
+        // opens with it driving, as the command would leave it (#26053).
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
-            for c in sketch.constraints.iter_mut().filter(|c| c.driven && c.suppressed) {
-                c.suppressed = false;
+            let refused: Vec<usize> =
+                sketch.constraints.iter().enumerate().filter(|(_, c)| c.suppressed && sketch.suppress_refusal(c).is_some()).map(|(i, _)| i).collect();
+            for i in refused {
+                if let Some(c) = sketch.constraints.get_mut(i) {
+                    c.suppressed = false;
+                }
             }
         }
     }

@@ -815,3 +815,43 @@ fn replace_spline_remaps_guide_owners_with_and_without_keep_ids() {
         }
     }
 }
+
+/// A suppressed dimension is kept by copy and paste (#26053): the copy is suppressed too, so it
+/// drives nothing until restored, and the original stays suppressed.
+#[test]
+fn copy_paste_keeps_a_dimension_suppressed() {
+    let (mut s, rect, _circle) = drawing();
+    let sid = s.active_sketch.unwrap();
+    let dim = sketch(&s, sid).constraints.iter().find(|c| c.kind.is_dimension()).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [dim], "suppressed": true}));
+    let count = |s: &Session| sketch(s, sid).constraints.iter().filter(|c| c.suppressed).count();
+    assert_eq!(count(&s), 1);
+    run(&mut s, "sketch.copy", json!({"entities": rect}));
+    let out = run(&mut s, "sketch.paste", json!({"at": [100, 50]}));
+    let sk = sketch(&s, sid);
+    let pasted: Vec<_> = sk.constraints.iter().filter(|c| strs(&out["constraints"]).contains(&c.id) && c.kind.is_dimension()).collect();
+    assert_eq!(pasted.len(), 2, "both rectangle dimensions came along: {pasted:?}");
+    assert_eq!(pasted.iter().filter(|c| c.suppressed).count(), 1, "the one that was suppressed: {pasted:?}");
+    assert_eq!(count(&s), 2, "the original and its copy");
+}
+
+/// A suppressed Equal that ties a copied curve to one left behind is re-attached suppressed
+/// (#26053), so the copy is not held to the other circle until it is restored.
+#[test]
+fn copy_paste_keeps_an_external_equal_suppressed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    let c1 = strs(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 6}))["curves"])[0].clone();
+    let c2 = strs(&run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "diameter": 8}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.equal", json!({"a": c1, "b": c2}));
+    let sid = s.active_sketch.unwrap();
+    let equal = sketch(&s, sid).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Equal { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [equal], "suppressed": true}));
+    run(&mut s, "sketch.copy", json!({"entities": [c2]}));
+    let out = run(&mut s, "sketch.paste", json!({"at": [60, 0]}));
+    let sk = sketch(&s, sid);
+    let made: Vec<_> =
+        sk.constraints.iter().filter(|c| strs(&out["constraints"]).contains(&c.id) && matches!(c.kind, ConstraintKind::Equal { .. })).collect();
+    assert_eq!(made.len(), 1, "the Equal to the circle left behind comes along: {out}");
+    assert!(made[0].suppressed, "{made:?}");
+}

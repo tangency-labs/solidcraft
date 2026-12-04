@@ -838,6 +838,21 @@ pub struct Constraint {
     pub text: Option<Vec2>,
 }
 
+/// Why a constraint cannot be suppressed (#26053), for a panel to show before the click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuppressRefusal {
+    /// A group holds it.
+    Held,
+    /// A driven dimension constrains nothing.
+    Driven,
+    /// It belongs to a pattern.
+    Pattern,
+    /// It belongs to an offset.
+    Offset,
+    /// It keeps an offset parallel to its source.
+    FollowsOffset,
+}
+
 impl Constraint {
     /// Does it take part in solving: it is not suppressed. (A driven dimension takes part in a
     /// solve as a measurement, not a constraint; that is `driven`, a separate question.)
@@ -1862,6 +1877,34 @@ impl Sketch {
     /// (listing, deleting, remapping, restoring it) reads `constraints`.
     pub fn driving_constraints(&self) -> impl Iterator<Item = &Constraint> {
         self.constraints.iter().filter(|c| c.drives())
+    }
+
+    /// Why constraint `c` cannot be suppressed, if it cannot (#26053): the one check behind
+    /// `sketch.suppress`, the constraint list, and the cleaning of a design file that says
+    /// otherwise.
+    pub fn suppress_refusal(&self, c: &Constraint) -> Option<SuppressRefusal> {
+        use ConstraintKind::*;
+        if self.is_held(&c.id) {
+            return Some(SuppressRefusal::Held);
+        }
+        if c.driven {
+            return Some(SuppressRefusal::Driven);
+        }
+        match c.kind {
+            PatternPoint { .. } | PatternRadius { .. } => Some(SuppressRefusal::Pattern),
+            OffsetDistance { .. } => Some(SuppressRefusal::Offset),
+            Parallel { a, b } => {
+                let (x, y) = (self.curves.get(a)?, self.curves.get(b)?);
+                self.offsets
+                    .iter()
+                    .any(|o| {
+                        (o.sources.iter().any(|(s, _)| *s == x.id) && o.owns_output(&y.id))
+                            || (o.sources.iter().any(|(s, _)| *s == y.id) && o.owns_output(&x.id))
+                    })
+                    .then_some(SuppressRefusal::FollowsOffset)
+            }
+            _ => None,
+        }
     }
 
     /// Does something already fix a size of the sketch: a driving length dimension, a fix,
