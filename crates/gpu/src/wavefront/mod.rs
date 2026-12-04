@@ -1442,6 +1442,46 @@ fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_r
     camera_window(request, o, studio, sun, sun_rgb, glass, [request.width, request.height, 0, 0])
 }
 
+/// A rectangle lies in its support plane. If the entire retained glass AABB
+/// is provably on one side, their overlapping axis-aligned bounds cannot
+/// indicate contact. Refuse nearly touching cases, invalid bases and points.
+fn rectangle_plane_separates_box(
+    position: V3, half_u: V3, half_v: V3, lo: V3, hi: V3,
+) -> bool {
+    let v = |[x,y,z]: V3| Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+    let (p,u,w)=(v(position),v(half_u),v(half_v));
+    let Some(n)=u.cross(w).normalized() else { return false; };
+    let (lo,hi)=(v(lo),v(hi));
+    let center=(lo+hi)*0.5;
+    let extent=(hi-lo)*0.5;
+    // The projected radius is the support function of an axis-aligned box.
+    let radius=extent.x*n.x.abs()+extent.y*n.y.abs()+extent.z*n.z.abs();
+    let distance=(center-p).dot(n).abs();
+    let scale=[p,lo,hi,u,w].into_iter().flat_map(|x| [x.x.abs(),x.y.abs(),x.z.abs()])
+        .fold(1.0_f64,f64::max);
+    // Geometry and light data are represented in f32 on the GPU. Keep a
+    // conservative margin for constructing a point from center and bases.
+    let clearance=(64.*f64::from(f32::EPSILON)*scale).max(0.001);
+    distance - radius > clearance
+}
+
+#[cfg(test)]
+mod rectangle_clearance_tests {
+    use super::*;
+    #[test]
+    fn rotated_rectangle_plane_separates_overlapping_aabbs() {
+        let q = |lo,hi| rectangle_plane_separates_box(
+            [0.;3],[5.,5.,0.],[0.,0.,4.],lo,hi);
+        assert!(q([3.,-4.,-1.],[4.,-3.,1.]));
+        assert!(q([-4.,3.,-1.],[-3.,4.,1.]));
+        assert!(!q([0.,0.,-1.],[1.,1.,1.]));
+        assert!(!q([0.,-0.01,-1.],[1.,0.00001,1.]));
+        assert!(!q([0.,-0.001,-1.],[1.,-0.0001,1.]));
+        assert!(!rectangle_plane_separates_box(
+            [0.;3],[1.,1.,1.],[2.,2.,2.],[3.;3],[4.;3]));
+    }
+}
+
 fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4]) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
@@ -1452,9 +1492,15 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
                 Light::Rectangle{position,half_u,half_v,..}=>(position,std::array::from_fn::<_,3,_>(|k|half_u[k].abs()+half_v[k].abs())),
                 Light::Punctual{position,..}=>(position,[0.0;3]),
             };
-            if !(0..3).any(|k| position[k]+extent[k]<g.lo[k] || position[k]-extent[k]>g.hi[k]) {
-                return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
+            if (0..3).any(|k| position[k]+extent[k]<g.lo[k] || position[k]-extent[k]>g.hi[k]) {
+                continue;
             }
+            if let Light::Rectangle {position,half_u,half_v,..} = *light
+                && rectangle_plane_separates_box(position,half_u,half_v,g.lo,g.hi)
+            {
+                continue;
+            }
+            return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
         }
     }
     let c = &request.camera;

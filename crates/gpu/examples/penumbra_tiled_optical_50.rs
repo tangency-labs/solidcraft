@@ -254,6 +254,29 @@ fn main() -> R<()> {
         }
         render(&host, out, name, id, scene, &angled, longer)?;
     }
+    let area_options = |center: [f64; 3]| -> R<JobOptions> {
+        let mut v = serde_json::to_value(o)?;
+        v["lighting"] = json!({"environment":[0.10,0.10,0.10],"area_lights":[{
+            "center":center,"u":[12.,12.,0.],"v":[0.,0.,10.],"radiance":[3.,3.,3.]
+        }]});
+        Ok(serde_json::from_value(v)?)
+    };
+    render(
+        &host,
+        out,
+        "rectangle-plane-clear",
+        13,
+        scene(1, true, false, false, false, false)?,
+        &r,
+        area_options([-53., -38., 0.])?,
+    )?;
+    refuse(
+        &host,
+        scene(1, true, false, false, false, false)?,
+        &r,
+        area_options([-63., -28., 0.])?,
+        "finite emitter bounds disjoint",
+    )?;
     let mut far = angled.clone();
     far.camera.distance *= 16.;
     for (id, name, scale, changed, reverse, request) in [

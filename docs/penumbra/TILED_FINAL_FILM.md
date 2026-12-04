@@ -131,3 +131,14 @@ cargo run --release -p solidcraft-gpu --example penumbra_tiled_optical_50 -- /pa
 # Repeat on a software-Vulkan adapter into /path/to/outputs/software.
 python3 tools/penumbra/checks/check_distributed_optical.py /path/to/outputs
 ```
+
+### Finite rectangle bounds
+
+A rotated rectangle may overlap an optical body's axis-aligned bounding
+box while its plane is strictly separated from that entire box. Tiled
+admission now accepts that provable case, using a conservative represented
+coordinate margin; a rectangle that touches or straddles the box remains
+refused. Punctual validation and material transport are unchanged. The
+rotated separated case produced native PNG and EXR on Radeon and software
+Vulkan, and the crossing control refused. This fixes two conservative
+chicane-light overlaps without moving glass or changing the authored rig.
