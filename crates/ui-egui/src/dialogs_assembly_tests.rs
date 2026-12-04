@@ -3788,6 +3788,50 @@ fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Assembly(Asm::Constrain(_))));
 }
 
+/// A joint between two parts inside a flexible subassembly has both sides on the subassembly's
+/// occurrence: Drive Joints lists it and drives it, as `joint.drive` does (#26333).
+#[test]
+fn drive_lists_a_joint_inside_a_flexible_subassembly() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-drive-flexible-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (base, arm, hinge) = (dir.join("base.sc"), dir.join("arm.sc"), dir.join("hinge.sc"));
+    for (path, size) in [(&base, [40, 20, 5]), (&arm, [30, 4, 4])] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, 0]})).unwrap();
+        s.execute("file.save", &json!({"path": path})).unwrap();
+    }
+    let mut s = Session::default();
+    s.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
+    s.execute("component.insert_design", &json!({"path": arm, "translate": [0, 8, 5], "structure": true})).unwrap();
+    let at = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});
+    s.execute("joint.create", &json!({"type": "revolute", "name": "Hinge", "limits": [[-90, 90]], "a": at("base"), "b": at("arm")})).unwrap();
+    s.execute("file.save", &json!({"path": hinge})).unwrap();
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": hinge, "structure": true})).unwrap();
+    h.app.run("component.link_mode", json!({"component": "hinge", "flexible": true})).unwrap();
+    let joint = h.app.session.doc.assembly.joints.first().cloned().unwrap();
+    assert_eq!((joint.name.as_str(), joint.a.occurrence), ("Hinge", joint.b.occurrence), "both sides on the subassembly");
+    assert_ne!(joint.a.part(), joint.b.part());
+
+    assert_eq!(drivable(&h.app.session), [0]);
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    preset(&h.app.session, &mut k, &json!({"joint": "Hinge", "values": [45]})).unwrap();
+    h.app.start("joint.drive");
+    h.frames(4);
+    let d = h.app.dialog.clone().unwrap();
+    match &d.kind {
+        Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(*joint, 0),
+        k => panic!("{k:?}"),
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert!(commands.iter().any(|(id, _)| id == "joint.drive"), "{commands:?}");
+    let text = harness_text(&h);
+    assert!(!text.iter().any(|t| t.contains("fully constrained")), "{text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
 /// can be driven; when a suppressed joint is picked, it says it is suppressed.
 #[test]
