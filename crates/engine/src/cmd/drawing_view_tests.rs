@@ -4542,6 +4542,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
     let why = "a flat pattern view draws its body's flat, not the model's edges: nothing on it points at the model";
     let edge = json!({"point": [50, 60, 2], "path": []});
     let plain = run(&mut s, "drawing.note.add", json!({"anchor": {"view": on_flat}, "at": [0, -50], "content": "FLAT"}));
+    // With no leader it points at nothing in the model: laid out where the sheet draws it.
+    assert!(plain.get("layout").is_some() && plain.get("layout_why").is_none(), "{plain}");
     let plain = ids::decode(plain["note"].as_str().unwrap()).unwrap();
     let asks = [
         ("drawing.dimension.add", json!({"view": on_flat, "kind": {"length": {"edge": edge}}})),
@@ -4601,6 +4603,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
     assert_eq!((note(plain).drawn, note(plain).why.as_deref()), (true, None));
     let [balloon] = built.balloons.as_slice() else { panic!("one balloon: {:?}", built.balloons) };
     assert_eq!((balloon.view, balloon.drawn, balloon.why.as_deref()), (flat, false, Some(crate::drawing_scene::NO_PLACE)));
+    let read = run(&mut s, "drawing.note.inspect", json!({"note": ids::encode(noted)}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NO_PLACE)), "{read}");
 }
 
 /// A bend up is ISO 128's long dash and dot (type 04), a bend down its long dash and two dots (type

@@ -991,17 +991,15 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
 /// Tokens: control_height, space_8, font_label, text and icon-button tokens.
 /// Picked-item row with a remove action. Tokens: `control_height, space_8, font_label, text; icon-button tokens`.
 pub fn list_row(ui: &mut Ui, key: &str, text: &str) -> Response {
-    list_row_colored(ui, key, text, Tokens::get().form_ink)
+    list_row_inked(ui, key, text, Tokens::get().form_ink)
 }
 
-/// [`list_row`] with an explicit label colour (e.g. `Tokens::get().error` or `warning` for
-/// missing or empty dialog inputs).
-///
-/// Plain labels stay on one line, eliding with a full-text hover tooltip when narrow. Feature-body
-/// and status rows (`Name · Feature (...)` or `Name · missing...`) that overflow the text column
-/// break onto an indented continuation line linked to the first line with a subtle branch
-/// connector so the feature name and body count/status stay readable without hovering.
-pub fn list_row_colored(ui: &mut Ui, key: &str, text: &str, color: egui::Color32) -> Response {
+/// [`list_row`] with its text in `ink`: `form_error` for a saved pick that no longer finds its
+/// geometry (#26245). Plain labels stay on one line, eliding with a full-text hover tooltip when
+/// narrow; overflowing feature-body and status rows (`Name · Feature (...)` or `Name · missing...`)
+/// break onto an indented continuation line linked with a subtle branch connector.
+/// Tokens: `control_height, space_8, font_label; icon-button tokens`.
+pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, color: egui::Color32) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
     let width = dimension(ui.available_width());

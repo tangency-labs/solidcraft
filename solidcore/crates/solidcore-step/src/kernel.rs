@@ -201,6 +201,10 @@ impl SurfaceEval {
     pub(crate) fn iso_within(&self, uv: [f64; 2], d: usize, range: (f64, f64), centre: Vec3, reach: f64) -> Result<bool, String> {
         self.0.iso_within(uv, d, range, c::vec3(centre), reach).map_err(|e| e.to_string())
     }
+    /// Like [`Self::iso_within`], distinguishing a proved excursion from an open decision.
+    pub(crate) fn iso_reach(&self, uv: [f64; 2], d: usize, range: (f64, f64), centre: Vec3, reach: f64) -> Result<Option<bool>, k::EvalError> {
+        self.0.iso_reach(uv, d, range, c::vec3(centre), reach)
+    }
     /// A certified bound on how far the surface moves when a point of the strip `along` x `across`
     /// moves along `d` by at most `o` within it ([`k::SurfaceEval::strip_shift_bound`]), rounded up;
     /// refused for a surface that is not a spline and where no bound is decided.
