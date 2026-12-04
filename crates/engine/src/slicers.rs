@@ -966,8 +966,12 @@ impl Slicer {
         use std::process::{Command, Stdio};
         let program = self.command.first().ok_or_else(|| std::io::Error::other("no program to start"))?;
         let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        // A launcher that hands the file to an open slicer exits at once: reap it so it never lingers as a zombie.
-        std::thread::spawn(move || child.wait());
+        // A launcher that hands the file to an open slicer exits at once: reap it so it never lingers as a
+        // zombie. Only when the system gives a thread: the slicer is started either way, and an unreaped
+        // launcher costs less than an app that crashed on a busy machine.
+        let _ = std::thread::Builder::new().name("slicer reaper".into()).spawn(move || {
+            let _ = child.wait();
+        });
         Ok(())
     }
 
