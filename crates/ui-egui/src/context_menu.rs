@@ -2476,12 +2476,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // #8131: a point that curves share, or that a coincident constraint holds, alone, detaches
     // here too, not only from the badge that shows beside it while one of its curves is
     // selected. Each click detaches one curve, the last drawn, and moves its end 10 px along it
-    // so the gap shows.
+    // so the gap shows. An offset's output is passed over, as `sketch.detach_point` refuses it.
     if let ([], [point]) = (curves.as_slice(), points.as_slice())
         && let Some(pi) = ss.sketch.resolve_point(point)
         && let Some(curve) = ss.sketch.curves.iter().enumerate().rev().find_map(|(ci, c)| {
             (!ss.sketch.is_linked_curve(ci)
                 && ss.sketch.group_refusal(&c.id).is_none()
+                && !ss.sketch.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &c.id))
+                && !ss.sketch.freeform_offsets.iter().any(|o| o.output == c.id)
                 && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
             .then(|| c.id.clone())
         })
@@ -5117,6 +5119,40 @@ mod tests {
         let gap = moved.dist(corner);
         assert!(gap > 0.1 && gap < 10.0, "its end moved a few pixels along it: {gap} mm");
         assert!((moved.x - 25.0).abs() < 1e-6 && moved.y > 5.0, "along the line, toward its other end: {moved:?}");
+    }
+
+    /// #8131: `sketch.detach_point` refuses an offset's output, so the corner two offset lines
+    /// share offers no Detach Sketch Point, while the corner of the lines they follow still does.
+    #[test]
+    fn offset_corner_context_menu_offers_no_detach() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let offset = h.app.run("sketch.offset", json!({"curves":lines,"distance":3,"chain":true})).unwrap();
+        let outputs: Vec<String> = offset["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let ids = |line: &str| sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+        let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
+        let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
+        let corner = sk.point(corner).unwrap();
+        assert!(corner.dist(solidcore_record::Vec2::new(25.0, 5.0)) > 2.0, "the offset corner is apart: {corner:?}");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[corner.x,corner.y,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "an offset corner");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("the lines' own corner still offers it");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(lines[1].as_str()));
     }
 
     #[test]
