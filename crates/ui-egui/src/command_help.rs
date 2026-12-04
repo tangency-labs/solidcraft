@@ -71,6 +71,7 @@ pub const DOCUMENTED: &[&str] = &[
     "drawing.print",
     "drawing.sketch.create",
     "drawing.table.edit",
+    "drawing.view.break",
     "drawing.view.detail",
     "edit.checkpoint",
     "edit.restore_checkpoint",
