@@ -159,7 +159,7 @@ impl Picks<'_> {
 }
 
 pub(crate) fn picks_range(host: &mut impl ToolBody, dialog: &mut Dialog, session: &Session, range: Range<usize>, layout: PickLayout) {
-    // Target Bodies stays last, and a window other than Extrude draws it under its Operation
+    // Target Bodies stays last, and a window with an Operation draws it under that row
     // ([`target_bodies_row`]), never among its own picks.
     let own = if super::targets::row_apart(&dialog.kind) { super::targets::own_inputs_end(&dialog.inputs) } else { dialog.inputs.len() };
     let end = range.end.min(own);
@@ -167,9 +167,8 @@ pub(crate) fn picks_range(host: &mut impl ToolBody, dialog: &mut Dialog, session
     host.picks(Picks { dialog, session, range: start..end, layout });
 }
 
-/// The Target Bodies row of a window other than Extrude, drawn under its Operation: after the
-/// window's own rows, or among them where rows follow Operation (Loft, Sweep). Extrude shows it
-/// among its picks.
+/// The Target Bodies row of a window, drawn under its Operation: after the window's own rows,
+/// or among them where rows follow Operation (Extrude, Loft, Sweep).
 pub(crate) fn target_bodies_row(host: &mut impl ToolBody, dialog: &mut Dialog, session: &Session) {
     if !super::targets::row_apart(&dialog.kind) {
         return;
