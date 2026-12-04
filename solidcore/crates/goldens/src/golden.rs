@@ -14,7 +14,8 @@
 //!   status is `error` (the operation failed, with its normalised code), `deferred` (the port
 //!   reached unported code), `rejected` (the fixture was refused before the operation ran,
 //!   with its exact reason, an empty string included) or none of them (the case built).
-//!   `input_hash` is a fingerprint of the case's inputs.
+//!   `input_hash` is a fingerprint of the case's inputs, with the repository root taken off
+//!   their file paths so it is the same on every machine.
 //! * `values`: a float array of at most [`FULL`] entries is stored in full, each entry
 //!   rounded to [`DIGITS`] significant digits. A longer one is stored as its length and
 //!   measures, `{"n": n, "m": [sum, abs, moment, log, min, max]}`: `sum` = Σ x, `abs` = Σ |x|,
@@ -491,6 +492,33 @@ impl GoldenResult {
     }
 }
 
+/// The `input_hash` of a case: a fingerprint of its inputs, with the repository root taken
+/// off every path in them. `$upstream_file` and `$repo_file` inputs expand to absolute
+/// paths, so without that the hash would differ on every machine and checkout.
+fn input_hash(root: &Path, inputs: &Value) -> String {
+    fn strip_root(root: &str, v: &Value) -> Value {
+        match v {
+            Value::String(s) => match s.strip_prefix(root) {
+                Some(rest) if !root.is_empty() => Value::String(format!("$root{rest}")),
+                _ => v.clone(),
+            },
+            Value::Array(a) => Value::Array(a.iter().map(|x| strip_root(root, x)).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, x)| (k.clone(), strip_root(root, x)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let root = root.to_string_lossy();
+    let inputs = strip_root(&root, inputs);
+    format!(
+        "{:016x}",
+        crate::rng::fnv1a64(&crate::json::to_canonical_string(&inputs))
+    )
+}
+
 /// Runs the Rust side of every case of `unit` (in reverse order with `reverse`, so a result
 /// that depends on what ran before shows as a change) and compares each output with `golden`,
 /// except the cases listed in `known`.
@@ -514,10 +542,7 @@ pub fn check_unit(
                 if let Some(fields) = line.as_object_mut() {
                     fields.insert(
                         "input_hash".to_string(),
-                        json!(format!(
-                            "{:016x}",
-                            crate::rng::fnv1a64(&crate::json::to_canonical_string(&case.inputs))
-                        )),
+                        json!(input_hash(&ctx.root, &case.inputs)),
                     );
                 }
                 line
@@ -604,6 +629,19 @@ mod tests {
         o.ints.insert("n".into(), vec![values.len() as i64]);
         o.topology = Some(Topology::new().count("faces", 2));
         o
+    }
+
+    #[test]
+    fn input_hash_is_the_same_in_every_checkout() {
+        let inputs = |root: &str| json!({"op": "x", "sur": {"sms": format!("{root}/upstream/TestFiles/pt_TestFiles/Surface.sms")}, "n": [1, 2]});
+        let a = input_hash(Path::new("/home/a/solidcore"), &inputs("/home/a/solidcore"));
+        let b = input_hash(
+            Path::new("/runner/work/solidcore"),
+            &inputs("/runner/work/solidcore"),
+        );
+        assert_eq!(a, b);
+        let other = json!({"op": "x", "sur": {"sms": "/home/a/solidcore/upstream/TestFiles/pt_TestFiles/Other.sms"}, "n": [1, 2]});
+        assert_ne!(a, input_hash(Path::new("/home/a/solidcore"), &other));
     }
 
     #[test]
