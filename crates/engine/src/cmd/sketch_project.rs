@@ -805,7 +805,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let bodies_only = !pierces
         && sk.wires.is_empty()
         && sk.wire_constraints.is_empty()
-        && sk.links.iter().all(|l| (l.placement.is_some() && l.sketch_placements.is_none()) || link_source_bodies_only(&l.source));
+        && sk.links.iter().all(|l| (l.placement.is_some() && l.sketch_placements.is_empty()) || link_source_bodies_only(&l.source));
     let Ok(st) = state_for_sketch_scoped(s, &doc, id, &raw, &named, bodies_only) else {
         return vec!["lost face attachment; reattach explicitly".into()];
     };
