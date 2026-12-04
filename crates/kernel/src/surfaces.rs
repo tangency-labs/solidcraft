@@ -1012,6 +1012,13 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Res
 /// ([`crate::offset_backend::thicken`]).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
+    // SMLib's thicken grows a sheet into a solid with side walls along its open edges, so a sheet
+    // with none (closed all round, like a ring swept round a path) is refused by name (#2693).
+    if !body.record().edges.iter().any(|e| e.uses.len() == 1) {
+        return Err(invalid(
+            "not supported yet: thickening a closed sheet (it has no open edge): for a hollow solid, build the shape as a solid and use Shell, or leave one side of the sheet open",
+        ));
+    }
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
     if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.kernel_record()) {
@@ -3439,6 +3446,37 @@ mod tests {
         // turned to one side, it thickens: both walls turned, into the corner's inside
         let both = reverse_faces(&s, &[]).unwrap();
         assert!(rel(measure(&thicken(&both, 2.0, false).unwrap()).unwrap().volume, 1920.0) < 1e-9);
+    }
+
+    /// A square ring (x 8..12, z -2..2 on XZ) revolved a full turn about Z is a sheet closed all
+    /// round, with no open edge for SMLib's thicken to grow side walls along: Thicken refuses it
+    /// by name (#2693; it said only "SMLib thicken: invalid argument"). The same ring with its
+    /// outer side left open thickens; so does a band (x = 10, z 0..10, a full turn), outward or in,
+    /// by 2: π·(12² − 10²)·10 = 440π or π·(10² − 8²)·10 = 360π.
+    #[test]
+    fn thickening_a_closed_sheet_is_refused_by_name() {
+        use std::f64::consts::{PI, TAU};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let ring =
+            vec![line((8.0, -2.0), (12.0, -2.0)), line((12.0, -2.0), (12.0, 2.0)), line((12.0, 2.0), (8.0, 2.0)), line((8.0, 2.0), (8.0, -2.0))];
+        let revolved = |chain: &[Seg2]| revolve_sheet(&Plane::XZ, &[chain.to_vec()], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, TAU).unwrap();
+        let closed = revolved(&ring);
+        assert!(!closed.record().edges.iter().any(|e| e.uses.len() == 1), "the full-turn ring has no open edge");
+        for symmetric in [false, true] {
+            let e = thicken(&closed, 1.0, symmetric).unwrap_err().to_string();
+            assert_eq!(
+                e,
+                "invalid input: not supported yet: thickening a closed sheet (it has no open edge): for a hollow solid, build the shape as a solid and use Shell, or leave one side of the sheet open",
+                "symmetric {symmetric}"
+            );
+        }
+        // the outer side left open: three sides of the ring
+        let open = revolved(&[ring[2], ring[3], ring[0]]);
+        let solid = thicken(&open, 1.0, false).unwrap();
+        assert!(!solid.is_surface() && measure(&solid).unwrap().volume > 0.0);
+        let band = revolved(&[line((10.0, 0.0), (10.0, 10.0))]);
+        let v = measure(&thicken(&band, 2.0, false).unwrap()).unwrap().volume;
+        assert!(rel(v, 440.0 * PI) < 1e-9 || rel(v, 360.0 * PI) < 1e-9, "{v}");
     }
 
     /// A wall (the line y = 0 from x = 0 to 10, swept 10 up z) offset by 2 moves to y = ±2 along
