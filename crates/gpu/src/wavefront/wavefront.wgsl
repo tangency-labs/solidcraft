@@ -16,6 +16,7 @@ struct Camera {
     aging: array<vec4<f32>,40>,
 
 };
+const HDR_ENABLED: bool = false;
 const AGING_ENABLED: bool = false;
 struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
@@ -25,6 +26,7 @@ struct Triangle {
     glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
+struct HdrDraw { direction: vec3<f32>, radiance: vec3<f32>, pdf: f32 };
 struct Ray {
     o: vec4<f32>, d: vec4<f32>, weight: vec4<f32>, value: vec4<f32>,
     hit: vec4<f32>, shadow: vec4<f32>,
@@ -905,7 +907,13 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.state.y==MISS {
         if ray.medium.w>0.0 {ray.state.w|=4u;rays[i]=ray;return;}
         if ray.value.w>0.0 || camera.environment.w==0.0 {
-            ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.environment.xyz,ray.value.w);
+            if HDR_ENABLED {
+                // Lambert already saw the entire HDR source through NEE; a
+                // continuation may still see geometry, but not count escape twice.
+                if ray.weight.w>0.0 {ray.value=vec4(ray.value.xyz+ray.weight.xyz*evaluate_hdr(ray.d.xyz),ray.value.w);}
+            } else {
+                ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.environment.xyz,ray.value.w);
+            }
         }
         rays[i]=ray;return;
     }
@@ -1087,7 +1095,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let to_scene=ray.hit.xyz+ng*(4.0*EPS);
     ray.o=vec4(to_scene,ray.o.w);
     let count=u32(camera.back.w);
-    if count>0u {
+    let hdr_diffuse=HDR_ENABLED && ggx==0.0;
+    let analytic=count>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
+    var hdri_rng=hash32(ray.state.x ^ 0x48445249u);
+    let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
+    let inv_source=select(1.0,2.0,hdr_diffuse && analytic);
+    if sample_map {
+        let pick=sample_hdr(&hdri_rng);
+        let c=max(0.0,dot(n,pick.direction));
+        if c>0.0 && pick.pdf>0.0 && (!use_normals || dot(ng,pick.direction)>0.0) {
+            ray.shadow_segment=vec4(pick.direction,FAR);
+            ray.shadow=vec4(ray.weight.xyz*pick.radiance*(inv_source*c/(PI*pick.pdf)),0);
+            ray.state.z=1u;
+        }
+    } else if count>0u {
         // Independent PCG stream; transport dimensions and the legacy branch are unchanged.
         var direct_rng=hash32(ray.state.x ^ 0x4c494748u);
         let draw=random(&direct_rng);
@@ -1188,6 +1209,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.state.z=1u;
         }
     }
+    if hdr_diffuse && !sample_map && ray.state.z==1u {ray.shadow=vec4(ray.shadow.xyz*inv_source,0);}
     var rng=ray.state.x;
     var sample_conductor=select(ggx>0.0,metallic==1.0,aged);
     if mixed_metal {
@@ -1241,6 +1263,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if mixed_metal {ray.weight=vec4(incoming_weight*albedo,1);}
         ray.d=vec4(cosine_direction(n,&rng),0);
     }
+    if hdr_diffuse {ray.weight.w=0.0;}
     ray.state.x=rng;
     if (!use_normals || dot(ng,ray.d.xyz)>0.0) && any(ray.weight.xyz>vec3<f32>(0)) {
         let q=atomicAdd(&outgoing.size,1u);

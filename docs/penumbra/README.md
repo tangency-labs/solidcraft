@@ -17,6 +17,7 @@ Explore the [editable five-finish material library workflow](MATERIAL_LIBRARY.md
 See the [full original Opus IV qualification gates](OPUS_FULL_QUALIFICATION.md) for what still prevents the untouched master from rendering.
 The [tiled final film](TILED_FINAL_FILM.md) is a separate native path for UHD EXR and true supersampling.
 The [ordered aging path](ORDERED_AGING.md) carries the existing seven layer types into Penumbra.
+The [HDRI workflow](HDRI.md) documents native studio lighting, rotation and the source previews.
 
 ### Preview gallery
 

@@ -3,6 +3,7 @@ mod caustic_receiver;
 mod closed_mesh;
 mod core;
 mod film;
+mod hdr_environment;
 pub use film::{FilmPlan, render_linear_scanlines};
 mod preview_capture;
 mod prism;
@@ -585,6 +586,9 @@ struct Executor {
     brush: Vec<BrushedAppearance>,
 }
 
+fn glass_has_straight_shadow(scene: &ProductScene)->bool {
+    scene.meshes.iter().any(|b| b.transmission.is_some_and(|t|t.shadow_transmission()) || b.faces.iter().any(|f| f.transmission.is_some_and(|t|t.shadow_transmission())))
+}
 fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
     o.validate()?;
     if request.width == 0
@@ -602,7 +606,6 @@ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
     }
     if request.integrator != Integrator::Raster
         || request.raytrace.is_some()
-        || request.environment.is_some()
         || request.studio_weights.is_some()
         || o.texture_filtering
         || o.caustics.is_some()
@@ -995,6 +998,11 @@ fn lower_scene_profile(
     Ok(triangles)
 }
 
+fn image_lighting_options(mut o:JobOptions, r:&ImageRequest)->JobOptions {
+    if r.environment.is_some() && o.lighting.is_none() { o.lighting=Some(Default::default()); }
+    o
+}
+
 fn benchmark_lighting(o:JobOptions, origin:Vec3, gpu:&Device) -> Result<(Studio,V3,V3)> {
     let Some(panels)=gpu.benchmark_panels.as_deref() else {return lighting(o,origin);};
     let Some(studio)=o.lighting else {return Err(invalid("panel benchmark needs explicit empty light settings"));};
@@ -1171,8 +1179,11 @@ impl ImageExecutor for Executor {
                     mode,
                     operation: RenderOperation::Image,
                     formats: vec![RenderFormat::Png],
-                    features: if !self.supports_glass_models() { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
-                        vec![RenderFeature::Progressive, RenderFeature::Pbr, RenderFeature::Refraction]
+                    features: {
+                        let mut features=vec![RenderFeature::Progressive, RenderFeature::Pbr];
+                        if self.supports_glass_models() { features.push(RenderFeature::Refraction); }
+                        if self.caustic.is_none() && self.gpu.supports_hdr_storage(false) { features.push(RenderFeature::Hdri); }
+                        features
                     },
                 })
                 .collect(),
@@ -1290,7 +1301,13 @@ impl ImageExecutor for Executor {
             }
             textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.workload.atlas())?
         } else {0};
-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes;
+        let hdr_bytes = if let Some(environment)=request.environment.as_deref() {
+            if self.caustic.is_some() || glass_has_straight_shadow(scene) {
+                return Err(invalid("Penumbra HDRI does not admit fixture caustics or compatibility straight shadows"));
+            }
+            hdr_environment::admit(&self.gpu,environment,request.textures.is_some())?
+        } else {0};
+        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes;
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_bytes + pixel_scratch_bytes + preparation_bytes + encoded_limit + exr;
@@ -1315,18 +1332,19 @@ impl ImageExecutor for Executor {
         cancel.check()?;
         let limits = self.admit(scene, request, o)?;
         if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, scene, cancel)?; }
-        let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let _ = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, cancel, self.workload.recover_opaque_triangle())?;
         let _ = camera(request, o, &studio, d, rgb, &glass)?;
+        if let Some(hdr)=request.environment.as_deref() { let _=hdr_environment::pack(hdr,cancel)?; }
         cancel.check()
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, o: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         let limits = self.admit(&scene, &request, o)?;
         if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, &scene, &cancel)?; }
-        let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
@@ -1334,12 +1352,13 @@ impl ImageExecutor for Executor {
         for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
         let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
+        let hdr=request.environment.as_deref().map(|source| hdr_environment::pack(source,&cancel)).transpose()?;
         drop(scene);
         cancel.check()?;
         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
         let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active()).map_err(device_error)?;
+        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active(),hdr).map_err(device_error)?;
         cancel.check()?;
         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
     }

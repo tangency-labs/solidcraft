@@ -94,7 +94,7 @@ pub fn render_linear_scanlines(
     if let Some(maps) = request.textures.as_deref() {
         textured::certify_dielectric_metallic(maps, scene, cancel)?;
     }
-    let (studio, sun, rgb) = benchmark_lighting(options, request.camera.target, &gpu)?;
+    let (studio, sun, rgb) = benchmark_lighting(image_lighting_options(options, request), request.camera.target, &gpu)?;
     let mut glass = optical_volumes(scene, &tile_request, options, executor.workload)?;
     let geometry = lower_scene_profile(
         scene,
@@ -143,6 +143,7 @@ pub fn render_linear_scanlines(
         textures,
         None,
         options.aging.active(),
+        request.environment.as_deref().map(|source|hdr_environment::pack(source,cancel)).transpose()?,
     )
     .map_err(device_error)?;
     let [width, height] = plan.output;

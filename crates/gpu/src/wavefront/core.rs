@@ -16,7 +16,7 @@ fn aging_program() -> Result<&'static str> {
         .map(|(shared, _)| shared).ok_or_else(|| "missing legacy aging mask boundary".into())
 }
 
-const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"));
+const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
 pub(super) const NODE_BYTES: u64 = 32;
@@ -396,7 +396,7 @@ impl Device {
         Self::open_with_storage_buffers(6)
     }
     pub(super) fn open_normal() -> Result<Self> {
-        Self::open_device(7,6)
+        Self::open_device(8,6)
     }
     pub(super) fn open_importance_lights() -> Result<Self> {
         let mut engine=Self::open_normal()?;
@@ -441,6 +441,9 @@ impl Device {
             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
         });
         Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+    }
+    pub(super) fn supports_hdr_storage(&self, textures: bool) -> bool {
+        self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
     }
     pub(super) fn supports_texture_storage(&self) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage>=7
@@ -585,6 +588,7 @@ impl Run {
         texture_data:Option<Vec<u8>>,
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
+        hdr_data: Option<Vec<u8>>,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
@@ -645,6 +649,17 @@ impl Run {
             let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
             std::borrow::Cow::Owned(s.replace(old,new))
         }else{source};
+        let source = if hdr_data.is_some() {
+            if caustic_data.is_some() || !gpu.supports_hdr_storage(texture_data.is_some()) {
+                return Err("unsupported Penumbra HDRI binding combination".into());
+            }
+            let stub = include_str!("hdr_stub.wgsl");
+            let switch = "const HDR_ENABLED: bool = false;";
+            if !source.contains(stub) || !source.contains(switch) { return Err("missing HDRI shader markers".into()); }
+            let binding=8+u32::from(texture_data.is_some());
+            let hdr=include_str!("hdr_environment.wgsl").replace("HDR_BINDING",&binding.to_string());
+            std::borrow::Cow::Owned(source.replace(stub,&hdr).replace(switch,"const HDR_ENABLED: bool = true;"))
+        } else {source};
         let source = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) { return Err("missing aging support switch".into()); }
@@ -678,7 +693,8 @@ impl Run {
         let lights = init("studio lights", &light_data, B::UNIFORM);
         let auxiliary = caustic_data.as_ref().map(|data| init("fixture caustic irradiance", data, B::STORAGE))
             .or_else(||texture_data.as_ref().map(|data|init("immutable planar textures",data,B::STORAGE)));
-        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some())))
+        let hdr = hdr_data.as_ref().map(|data|init("immutable HDRI table",data,B::STORAGE));
+        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -686,7 +702,7 @@ impl Run {
                     ty: if binding == 0 || binding == 7 {
                         wgpu::BufferBindingType::Uniform
                     } else {
-                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || binding == 8 }
+                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || binding >= 8 }
                     },
                     has_dynamic_offset: false,
                     min_binding_size: None,
@@ -700,6 +716,7 @@ impl Run {
         let group = |a: &wgpu::Buffer, b: &wgpu::Buffer| {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
             all.extend(auxiliary.iter());
+            all.extend(hdr.iter());
             let entries: Vec<_> =
                 all.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
