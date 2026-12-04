@@ -547,17 +547,43 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
-blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
-face" is decided face by face against the new surfaces. A new surface is bounded to the extent
-of the face it was offset from, and a face the move grew reaches past it. An analytic one is
+blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
+face that is itself a clean round (a fillet of circular section and constant radius between two
+faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
+moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
+from its section's centre (a round on a convex edge) and `r + d` where they point at it (a fillet in
+a concave one), so it stays tangent to the two faces and its axis moves (`picked_rounds`). The face
+moves the way it is dragged: moving it out never takes material off. Moved onto its offset surface
+instead it would keep its axis and reach neither face moved in, and pass through both moved out. The
+rounds that meet it at its ends come off and go back with it at their own sizes, as a mitred group
+does (`with_rounds_at_their_ends`). Every other named face moves as a face, a blend that is no clean
+round too (of constant chord, a variable radius, a section of higher continuity or no circle, rails
+in pieces, too small to put back, or one `IdentifyFillet` cannot read).
+
+![Left: a section across a convex edge with the sharp corner C. A round of radius r about its axis is tangent to the top and the side; the round of radius r − d, for a move d out of the body, about an axis nearer C along the bisector is tangent to both too; the offset by d about the old axis, dashed, crosses the top and the side. The middles M and M' of the two rounds lie on the bisector, M' nearer C, moved out of the body. Right: one end of the round seen from above. The edge where the picked round meets the round beside it, a mitre before, is redrawn after the radius changes, the top's edge moves out towards the side, and between the heights where the two rounds leave their sides the side under the picked round meets the round beside it.](offset-and-shell/round-radius.svg)
+
+*Figure 5. Look at the axis: the round of radius r − d is tangent to the top and the side only
+because its axis moves along the bisector; and at the end, the edge both rounds share changes,
+which is why the round beside it comes off and goes back too.*
+
+On a right-angled edge the round of radius `ρ` has its axis `ρ√2` from the sharp corner along the
+bisector and its middle `(√2 − 1) ρ` from it, so the new radius moves the axis by `d√2` and the
+middle by `(√2 − 1) d`. For `d > 0` the middle of a convex round (`ρ = r − d`) moves towards the
+corner and that of a concave one (`ρ = r + d`) away from it: out of the material both times, with
+the direction of the move, as the offset surface would move it, by `(√2 − 1) d` where the offset
+surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
+moves `(1 / sin(α/2) − 1) d`.
+
+"Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
+extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
 measured by its implicit equation at nine points of the face, and any other kind but an implicit
 offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
-proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same
-distance (the definition it keeps), and over the box its domain shares with the offset's base
-the net must be within the tolerance of `S + d n` at every parameter, by the certificate the
-sheet's stored bound is proved with (§3.1). The net stands on the base's exact extension, which
-keeps the base's parameters, so its part over the base's own domain is a net of the new surface
-itself; past that domain the new surface does not exist and nothing is compared.
+proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same distance
+(the definition it keeps), and over the box its domain shares with the offset's base the net must be
+within the tolerance of `S + d n` at every parameter, by the certificate the sheet's stored bound is
+proved with (§3.1). The net stands on the base's exact extension, which keeps the base's parameters,
+so its part over the base's own domain is a net of the new surface itself; past that domain the new
+surface does not exist and nothing is compared.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
 vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
 edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the

@@ -3115,6 +3115,265 @@ fn half_a_cylinders_side_moves_in_under_a_step() {
     moved_to(&b, &[[50.0, 0.0, 75.0]], -4.0, v, [5, 7, 4]);
 }
 
+/// A block 100 x 60 x 40 whose four top edges are rounded 28: the rounds' axes lie at
+/// z = 12, the top is left 44 x 4, and two rounds meet along a quarter ellipse from a corner
+/// of the top to a corner of the sides at z = 12.
+fn block_with_four_top_rounds() -> Body {
+    let b = make_box([-50.0, -30.0, 0.0], [100.0, 60.0, 40.0]).unwrap();
+    let edges = [
+        edge_at(&b, [-50.0, 0.0, 40.0]),
+        edge_at(&b, [0.0, -30.0, 40.0]),
+        edge_at(&b, [50.0, 0.0, 40.0]),
+        edge_at(&b, [0.0, 30.0, 40.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[28.0; 4], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`block_with_four_top_rounds`] with the round along y = -30 of radius `r`
+/// in place of 28, tangent to the top and to the side: at height z the body is the
+/// rectangle |x| <= X, -Ym <= y <= Yp, with X = 50 and Yp = 30 up to z = 12 and
+/// 22 + s, 2 + s above it (s = sqrt(28² - (z - 12)²), the three rounds of 28), and Ym = 30
+/// up to z = 40 - r and 30 - r + sqrt(r² - (z - 40 + r)²) above it (the round of `r`). The
+/// integral of 2 X (Yp + Ym) over the three stretches of z the two heights 12 and 40 - r cut.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn four_rounds_volume(r: f64) -> f64 {
+    let section = |z: f64| {
+        let s = (784.0 - (z - 12.0) * (z - 12.0)).max(0.0).sqrt();
+        let (x, yp) = if z <= 12.0 {
+            (50.0, 30.0)
+        } else {
+            (22.0 + s, 2.0 + s)
+        };
+        let ym = if z <= 40.0 - r {
+            30.0
+        } else {
+            30.0 - r + (r * r - (z - 40.0 + r) * (z - 40.0 + r)).max(0.0).sqrt()
+        };
+        2.0 * x * (yp + ym)
+    };
+    let (low, high) = (12.0_f64.min(40.0 - r), 12.0_f64.max(40.0 - r));
+    integral(0.0, low, section) + integral(low, high, section) + integral(high, 40.0, section)
+}
+
+/// Offset Face on a round changes its radius and keeps it tangent (solidcraft#23043), the
+/// face moving the way it is dragged: a round on a convex edge goes back at r - d. The round
+/// along y = -30 of [`block_with_four_top_rounds`], radius 28, moved by -2 (into the body)
+/// becomes the round of radius 30 between the same top and side, and by +2 (out of it) the
+/// round of radius 26; its axis moves with the radius, and its middle (sqrt 2 - 1) d along
+/// its outward normal, with the move. Volumes: [`four_rounds_volume`].
+///
+/// The body keeps its 10 faces. With radius 26 the round leaves the side at z = 14, above
+/// the rounds beside it (z = 12), so on each end the side y = -30 meets the round beside
+/// it along a short arc from z = 12 to z = 14: 2 edges and 2 vertices more than the 20 and
+/// 12. With radius 30 it leaves the side at z = 10, below them, and it is the side x = +-50
+/// that meets the moved round along a short arc: 2 and 2 more again.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_picked_round_changes_its_radius_with_the_move_and_stays_tangent() {
+    all_fixes();
+    let on_round = 28.0 * det::sin(PI / 4.0);
+    let at = [0.0, -2.0 - on_round, 12.0 + on_round];
+    let b = block_with_four_top_rounds();
+    assert!(rel(volume(&b), four_rounds_volume(28.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [10, 20, 12]);
+    moved_to(&b, &[at], -2.0, four_rounds_volume(30.0), [10, 22, 14]);
+    let b = block_with_four_top_rounds();
+    moved_to(&b, &[at], 2.0, four_rounds_volume(26.0), [10, 22, 14]);
+}
+
+/// [`a_picked_round_changes_its_radius_with_the_move_and_stays_tangent`] on the body read back
+/// from its record, as an application holds it (its straight edges lines by definition, its
+/// tolerance the record's): the same two bodies.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_picked_round_on_a_body_read_from_its_record_changes_its_radius_the_same() {
+    all_fixes();
+    let on_round = 28.0 * det::sin(PI / 4.0);
+    let at = [0.0, -2.0 - on_round, 12.0 + on_round];
+    let (record, _) = block_with_four_top_rounds().to_record().unwrap();
+    for (d, r) in [(-2.0, 30.0), (2.0, 26.0)] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        moved_to(&b, &[at], d, four_rounds_volume(r), [10, 22, 14]);
+    }
+}
+
+/// An L-shaped prism along x, 100 long: the block 100 x 60 x 40 less the corner y > 30,
+/// z > 20, its concave edge (y = 30, z = 20) filleted 10. The fillet's axis is the line
+/// y = 40, z = 30; it ends square on the two L-shaped ends. Counts: the prism's 8 faces,
+/// 18 edges and 12 vertices, with the fillet face for the concave edge, its two rails and
+/// an arc on each end in place of that edge, and each end's corner vertex two: 9, 21, 14.
+fn l_prism_with_a_concave_fillet() -> Body {
+    let block = make_box([0.0; 3], [100.0, 60.0, 40.0]).unwrap();
+    let corner = make_box([-1.0, 30.0, 20.0], [102.0, 31.0, 21.0]).unwrap();
+    let b = crate::boolean::boolean(block, corner, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edge = edge_at(&b, [50.0, 30.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[10.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`l_prism_with_a_concave_fillet`] with length `length` and the fillet of
+/// radius `r`: the L's section, 60 x 40 less 30 x 20, plus the fillet's, the r x r square in
+/// the corner less its quarter disc.
+fn l_prism_volume(length: f64, r: f64) -> f64 {
+    length * (60.0 * 40.0 - 30.0 * 20.0 + (1.0 - PI / 4.0) * r * r)
+}
+
+/// A point in the middle of the fillet of [`l_prism_with_a_concave_fillet`], 10 from its
+/// axis towards the concave edge.
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn on_the_concave_fillet() -> [f64; 3] {
+    let s = 10.0 * det::sin(PI / 4.0);
+    [50.0, 40.0 - s, 30.0 - s]
+}
+
+/// A picked fillet in a concave edge changes its radius with the move too, `r + d`: its
+/// outward normals point at its axis, and its middle moves (sqrt 2 - 1) d along them.
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by +2 (out of the body) becomes the fillet
+/// of radius 12 between the same two faces, by -2 the fillet of radius 8; the body keeps its
+/// 9 faces, 21 edges and 14 vertices. Volumes: [`l_prism_volume`].
+#[test]
+fn a_picked_concave_fillet_changes_its_radius_with_the_move_and_stays_tangent() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+    for (d, r) in [(2.0, 12.0), (-2.0, 8.0)] {
+        let b = l_prism_with_a_concave_fillet();
+        moved_to(
+            &b,
+            &[on_the_concave_fillet()],
+            d,
+            l_prism_volume(100.0, r),
+            [9, 21, 14],
+        );
+    }
+}
+
+/// A pick of a round and a plane: the plane moves and the round changes its radius. The
+/// fillet of [`l_prism_with_a_concave_fillet`] and the end x = 100 it ends on, by +2: the
+/// prism is 102 long and the fillet, which runs on along the moved end, has radius 12. The
+/// same 9 faces, 21 edges and 14 vertices.
+#[test]
+fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let end = [100.0, 10.0, 10.0];
+    moved_to(
+        &b,
+        &[on_the_concave_fillet(), end],
+        2.0,
+        l_prism_volume(102.0, 12.0),
+        [9, 21, 14],
+    );
+}
+
+/// A picked round whose new radius would be zero is refused as an offset that collapses,
+/// naming the face, the distance and the radius it reaches: the fillet of
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by -10 (into the body) has the radius
+/// 10 + (-10) = 0, and the body is left as it was.
+#[test]
+fn a_picked_fillet_moved_by_its_radius_is_refused() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let o = order(&b);
+    let f = through(&b, &o, on_the_concave_fillet());
+    match offset_faces(&b, &o, &[f], -10.0) {
+        Err(Error::OffsetRefused {
+            face: Some(named),
+            why: crate::OffsetRefusal::Collapses { distance, radius },
+        }) => {
+            assert_eq!(named, f);
+            assert_eq!(distance, -10.0);
+            assert!((radius - 10.0).abs() < 1e-9, "{radius}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+}
+
+/// [`l_prism_with_a_concave_fillet`] with its top edge at y = 0 (between the top z = 40 and
+/// the side y = 0) rounded 4, and a pad 20 x 9, 5 high (x 40 to 60, y 1 to 10, z 40 to 45)
+/// standing on the top across the round's contact line y = 4, its underside overhanging the
+/// round from y = 1 to 4. Counts: the L-prism's 9, 21, 14 with the round (a face, two rails
+/// and an arc on each end for the edge, each end's corner vertex two: 10, 24, 16); the pad
+/// adds its top, its four walls and its underside, 6 faces, and 10 vertices (4 on its top, 2
+/// at the underside's outer corners, 2 where its walls x = 40, 60 meet the top at y = 10 and
+/// 2 where they cut the contact line), so 16 faces, 26 vertices and, by Euler's formula for
+/// faces that are discs, 26 + 16 - 2 = 40 edges.
+fn l_prism_with_a_pad_on_its_top_round() -> Body {
+    let b = l_prism_with_a_concave_fillet();
+    let edge = edge_at(&b, [50.0, 0.0, 40.0]);
+    blend(&b, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).unwrap();
+    let pad = make_box([40.0, 1.0, 40.0], [20.0, 9.0, 5.0]).unwrap();
+    crate::boolean::boolean(b, pad, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A pick of a round beside a moved face that a pad stands on: the pad comes off before the
+/// top's round follows the top and goes back on after, as without a picked round, and the
+/// picked fillet changes its radius. [`l_prism_with_a_pad_on_its_top_round`], its top and
+/// its fillet (radius 10) by +2: the top at z = 42 with the round of 4 along y = 0, the pad
+/// standing on z = 42 with its top where it was, 3 high, and the fillet of radius 12. Its
+/// section is 60 x 42 less 30 x 22, plus the fillet's (1 - pi/4) 12², less the round's
+/// (1 - pi/4) 4², along 100; the pad adds 20 x 9 x 3. The same 16 faces, 40 edges and 26
+/// vertices.
+#[test]
+fn a_picked_fillet_moves_with_a_top_a_pad_stands_on_over_its_round() {
+    all_fixes();
+    let top = [20.0, 20.0, 40.0];
+    let before =
+        100.0 * (60.0 * 40.0 - 30.0 * 20.0 + (1.0 - PI / 4.0) * (100.0 - 16.0)) + 20.0 * 9.0 * 5.0;
+    let b = l_prism_with_a_pad_on_its_top_round();
+    assert!(rel(volume(&b), before) < 1e-9, "{} vs {before}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [16, 40, 26]);
+    let after =
+        100.0 * (60.0 * 42.0 - 30.0 * 22.0 + (1.0 - PI / 4.0) * (144.0 - 16.0)) + 20.0 * 9.0 * 3.0;
+    moved_to(
+        &b,
+        &[top, on_the_concave_fillet()],
+        2.0,
+        after,
+        [16, 40, 26],
+    );
+}
+
+/// A picked blend that is no clean round moves as a face, as it did before rounds were
+/// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
+/// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's
+/// contact line on it in two pieces on two faces, so the fillet cannot be taken off and put
+/// back. Picked alone and moved +2, its face goes onto its offset surface, the cylinder of
+/// radius 8 about the same axis y = 40, z = 30, 2 short of the wall y = 30 and of the step,
+/// and walls on the planes z = 30 (y 30 to 32) and y = 40 (z 20 to 22) close the gaps. In
+/// the square y 30 to 40, z 20 to 30 the body then lacks the quarter disc of radius 8 about
+/// the axis, where it lacked the one of 10: the section is the L's 1 800 plus 100 - 16 pi,
+/// along 100. Counts: the split prism has 10 faces, 24 edges (the split's edge on the step
+/// and the two edges it cuts in two) and 16 vertices; the wall's gap is closed by one face,
+/// with an edge to the moved fillet and one on each end (2 vertices), and the step's by one
+/// face for each piece of the contact line, each with an edge to the moved fillet and one on
+/// its end of the prism, and an edge between the two at x = 50 (3 vertices): 13, 32, 21.
+#[test]
+fn a_picked_blend_that_cannot_be_put_back_moves_as_a_face() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let plane = ([50.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let b = split_by_plane(&b, [50.0, 50.0, 20.0], plane);
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [10, 24, 16]);
+    let section = 60.0 * 40.0 - 30.0 * 20.0 + 100.0 - 16.0 * PI;
+    moved_to(
+        &b,
+        &[on_the_concave_fillet()],
+        2.0,
+        100.0 * section,
+        [13, 32, 21],
+    );
+}
+
 /// A cylinder's side split along its rulings (a round stored as two halves, the half at
 /// x > 0 in two by the seam) moved out 4 whole: one cylinder r 54, V = 2916 pi 100, with
 /// the split's 5 faces, 9 edges (three arcs on each cap, three rulings), 6 vertices.
