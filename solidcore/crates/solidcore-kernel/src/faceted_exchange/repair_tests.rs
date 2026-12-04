@@ -306,6 +306,67 @@ fn a_cavity_stays_a_cavity_when_its_hole_is_filled() {
 }
 
 #[test]
+fn a_closed_cavity_stays_a_cavity() {
+    // Every edge has two facets, so the cavity is a closed shell of its own, looking into it.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    assert!((volume(&points, &triangles) - 936.0).abs() < 1e-9);
+    assert_solid(&repaired(&points, &triangles), 1000.0 - 64.0, 1e-9);
+}
+
+#[test]
+fn a_bore_given_as_a_second_shell_stays_a_bore() {
+    // A tube as an outer prism and an inner one looking in, their caps in the same planes and
+    // their cap fans sharing the two centre corners: two shells that touch at a point.
+    let (mut points, mut triangles) = cylinder(64, 5.0, 10.0);
+    let (inner, inner_triangles) = cylinder(64, 3.0, 10.0);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    let given = volume(&points, &triangles);
+    assert!(given > 0.0);
+    assert_solid(&repaired(&points, &triangles), given, 1e-6);
+}
+
+#[test]
+fn an_inside_out_outer_shell_is_turned_and_a_nested_shell_keeps_its_way() {
+    // The outer box given inside out, its cavity rightly looking in: the box is turned, the
+    // cavity kept.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    for t in &mut triangles {
+        t.swap(1, 2);
+    }
+    let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    assert_solid(&repaired(&points, &triangles), 1000.0 - 64.0, 1e-9);
+    // A box given looking out inside another is material over material, as it is without the
+    // repair.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(inner_triangles.iter().map(|t| t.map(|i| i + base)));
+    assert_solid(&repaired(&points, &triangles), 1000.0 + 64.0, 1e-9);
+}
+
+#[test]
 fn two_holes_that_touch_at_a_corner_are_filled_as_two() {
     // The top of a box in four squares round its centre: two opposite squares are gone, so two
     // holes of four edges meet at the centre and nowhere else.
