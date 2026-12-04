@@ -13,7 +13,8 @@ import zipfile
 import numpy as np
 
 
-def mine(design, inventory, shot, out, world_pairs=False):
+def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False):
+    world_pairs = world_pairs or other_candidates
     inputs = (design, inventory, shot)
     def digest(p):
         with p.open("rb") as f:
@@ -38,8 +39,7 @@ def mine(design, inventory, shot, out, world_pairs=False):
         receipts = []
         world_bounds = []
         camera = np.array(authored["setup"]["camera"]["target"], dtype=np.float64)
-        for i, binding in enumerate(bindings):
-            target = binding["target"]
+        def source(target):
             # Exact stable identity; never infer by similar shape or duplicate title.
             candidates = [r for r in rows if r.get("stable_target") == target]
             assert len(candidates) == 1
@@ -49,6 +49,7 @@ def mine(design, inventory, shot, out, world_pairs=False):
                 assert occurrences[target["occurrence_path"][-1]]["component"] == target["component"]
             mesh, = [m for m in feature["meshes"] if m["name"] == target["definition"]]
             blob = mesh["mesh_blob"]
+            assert blob.startswith("blobs/") and blob.endswith(".mesh")
             info = archive.getinfo(blob)
             assert info.file_size < 32 << 20
             body = archive.read(blob)
@@ -62,6 +63,38 @@ def mine(design, inventory, shot, out, world_pairs=False):
             ix = np.frombuffer(body,dtype="<u4",count=m,offset=start+n*8).reshape(-1,3)
             assert np.max(ix) < len(p) and np.isfinite(p).all()
             assert len(ix)==r["triangles"] and len(ix)<=100_000
+            return p, ix, r
+
+        def world_capture(p, ix, r, target, base):
+            # The archive stores column-major transforms. A row vector
+            # therefore applies child first, then its ancestor matrix.
+            column_major = np.eye(4)
+            parent = 0
+            for oid in target["occurrence_path"]:
+                occ = occurrences[oid]
+                assert occ["parent"] == parent
+                transform = np.array(occ["transform"],dtype=np.float64)
+                assert transform.shape==(4,4) and np.isfinite(transform).all()
+                assert np.array_equal(transform[:,3],[0,0,0,1])
+                basis=transform[:3,:3]
+                assert np.allclose(basis@basis.T,np.eye(3),atol=1e-9,rtol=0) and np.linalg.det(basis)>0
+                column_major = transform @ column_major
+                parent = occ["component"]
+            world = p @ column_major[:3,:3] + column_major[3,:3]
+            actual = np.stack((world[np.unique(ix)].min(axis=0),world[np.unique(ix)].max(axis=0)))
+            native = np.array([r["bounds"]["min"],r["bounds"]["max"]],dtype=np.float64)
+            # Refuse stale or incorrectly interpreted placements. There
+            # is no body-name/AABB-only correspondence fallback.
+            assert np.allclose(actual,native,rtol=0,atol=1e-8), base
+            for suffix,magic,bits in [("world32","PENCERT1","<f4"),("world64","PENWIT01","<f8")]:
+                with (out / f"{base}.{suffix}").open("xb") as f:
+                    f.write(magic.encode())
+                    f.write((world[ix]-camera).astype(bits).tobytes())
+            return native,float(np.max(np.abs(actual-native)))
+
+        for i, binding in enumerate(bindings):
+            target = binding["target"]
+            p, ix, r = source(target)
             # This is deliberately a body-local retained-F32 pre-audit.
             # It does NOT use solved occurrence transforms or the shot camera.
             used=p[np.unique(ix)]
@@ -76,32 +109,36 @@ def mine(design, inventory, shot, out, world_pairs=False):
                     f.write(b"PENWIT01")
                     f.write(p[ix].astype("<f8").tobytes())
             if world_pairs:
-                # The archive stores column-major transforms. A row vector
-                # therefore applies child first, then its ancestor matrix.
-                column_major = np.eye(4)
-                parent = 0
-                for oid in target["occurrence_path"]:
-                    occ = occurrences[oid]
-                    assert occ["parent"] == parent
-                    transform = np.array(occ["transform"],dtype=np.float64)
-                    assert transform.shape==(4,4) and np.isfinite(transform).all()
-                    assert np.array_equal(transform[:,3],[0,0,0,1])
-                    basis=transform[:3,:3]
-                    assert np.allclose(basis@basis.T,np.eye(3),atol=1e-9,rtol=0) and np.linalg.det(basis)>0
-                    column_major = transform @ column_major
-                    parent = occ["component"]
-                world = p @ column_major[:3,:3] + column_major[3,:3]
-                actual = np.stack((world[np.unique(ix)].min(axis=0),world[np.unique(ix)].max(axis=0)))
-                native = np.array([r["bounds"]["min"],r["bounds"]["max"]],dtype=np.float64)
-                # Refuse stale or incorrectly interpreted placements. There
-                # is no body-name/AABB-only correspondence fallback.
-                assert np.allclose(actual,native,rtol=0,atol=1e-8), label
-                world_bounds.append((native,float(np.max(np.abs(actual-native)))))
-                for suffix,magic,bits in [("world32","PENCERT1","<f4"),("world64","PENWIT01","<f8")]:
-                    with (out / f"shell-{i:02}.{suffix}").open("xb") as f:
-                        f.write(magic.encode())
-                        f.write((world[ix]-camera).astype(bits).tobytes())
+                world_bounds.append(world_capture(p,ix,r,target,f"shell-{i:02}"))
             receipts.append({"local_id":label,"stable_target":target,"triangles":len(ix)})
+        if other_candidates:
+            optical = {key(b["target"]) for b in bindings}
+            other = []
+            for r in rows:
+                if key(r.get("stable_target")) in optical:
+                    continue
+                bounds = np.array([r["bounds"]["min"],r["bounds"]["max"]],dtype=np.float64)
+                hits = [i for i,(a,_) in enumerate(world_bounds)
+                        if not ((a[0]-bounds[1]>0.001).any() or (bounds[0]-a[1]>0.001).any())]
+                if hits:
+                    other.append((r,hits))
+            assert len(other)<=1024 and sum(len(hits) for _,hits in other)<=4096
+            assert sum(r["triangles"] for r,_ in other)<=2_000_000
+            other_pairs=[]
+            max_error=0.
+            for i,(r,hits) in enumerate(other):
+                target=r.get("stable_target")
+                assert isinstance(target,dict)
+                p,ix,verified=source(target)
+                assert verified is r
+                base=f"other-{i:03}"
+                _,error=world_capture(p,ix,r,target,base)
+                max_error=max(max_error,error)
+                for hit in hits:
+                    other_pairs.append([f"shell-{hit:02}",base])
+            (out/"private-other-pairs.json").write_text(json.dumps(other_pairs)+"\n")
+            print(json.dumps({"other_pairs":len(other_pairs),"other_placements_verified":len(other),
+                              "other_triangles":sum(r["triangles"] for r,_ in other),"max_other_aabb_error_mm":max_error}))
     if world_pairs:
         pairs = []
         for i,(a,_) in enumerate(world_bounds):
@@ -121,5 +158,6 @@ if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
     for n in ("design","inventory","shot","new_output_directory"):p.add_argument(n,type=Path)
     p.add_argument("--world-pairs",action="store_true")
+    p.add_argument("--other-candidates",action="store_true")
     a=p.parse_args()
-    mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs)
+    mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs,a.other_candidates)

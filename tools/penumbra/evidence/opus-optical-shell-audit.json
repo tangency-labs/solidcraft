@@ -87,5 +87,17 @@
         }
       ]
     ]
+  },
+  "optical_opaque_world_diagnostics": {
+    "other_pairs": 134,
+    "other_placements_verified": 91,
+    "other_triangles": 191980,
+    "max_other_aabb_error_mm": 0.0,
+    "scope": "surface contacts only; no opaque closure or containment certification",
+    "tested": 134,
+    "contact_confirmed_both": 3,
+    "no_surface_contact_both": 131,
+    "contact_F64_only": 0,
+    "contact_F32_only": 0
   }
 }

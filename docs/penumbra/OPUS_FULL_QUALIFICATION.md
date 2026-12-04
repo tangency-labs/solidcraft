@@ -51,9 +51,21 @@ direction and found no containment; the largest winding residual was
 1.28e-16. The synthetic check also confirmed the expected inside and outside
 winding on an analytical tetrahedron.
 
-The optical–opaque candidate set, general nested-media support,
-compatibility shadows, optical slot/budget growth and full render acceptance
-remain separate. No runtime scene admission was relaxed.
+### Optical boundaries against authored non-optical geometry
+
+The same solved-placement workflow checked all 134 remaining conservative
+optical–non-optical pairs. It matched and verified the stored mesh artifacts
+and world AABBs of all 91 candidate non-optical bodies (191,980 triangles).
+Of the 134 pairs, **131 had no surface contact; three did**, with exactly
+the same classifications in Float64 and retained Float32. This is a
+surface-contact audit only. An opaque component wholly inside a transparent
+shell would not create a crossing; those relationships must be checked
+separately before loosening runtime admission. No pair in the audit was
+rendered or suppressed.
+
+General nested-media support, compatibility shadows, optical slot/budget
+growth and full render acceptance remain separate. No runtime scene
+admission was relaxed.
 
 [Aggregate audit evidence](../../tools/penumbra/evidence/opus-optical-shell-audit.json)
 
@@ -65,6 +77,8 @@ cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- NEW_PRIVAT
 # Read private-pairs.json, then run one candidate in both precisions:
 cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --pair-f32 PRIVATE_A.world32 PRIVATE_B.world32
 cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --pair-f64 PRIVATE_A.world64 PRIVATE_B.world64
+# To stage all remaining pairs, append --other-candidates to preparation.
+python tools/penumbra/run_opus_optical_pair_audit.py AUDIT_EXECUTABLE PRIVATE_DIRECTORY PRIVATE_PAIR_RECEIPT.json
 # Optional exact source witness: --witness PRIVATE_SHELL.tri64
 ```
 
