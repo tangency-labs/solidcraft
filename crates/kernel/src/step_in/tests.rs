@@ -3829,6 +3829,29 @@ fn a_block_with_a_4400_point_spline_lid_imports_whole_facing_out() {
     assert!(rel(m.volume, want) < 1e-5, "volume {} vs {want}", m.volume);
 }
 
+/// A block under a B-spline top split by a cubic B-spline edge of 5,000 control points lying on
+/// it ([`Synthetic::split_top_block`]). SMLib gives the edge's trim on the top as cubic Bézier
+/// pieces, 3 · 4,997 + 1 = 14,992 points: the export dropped a trim past 4,096 points (the
+/// record's old cap, raised to `MAX_SPLINE_CONTROLS` by #25446) and left it to the kernel, which
+/// builds only straight (u, v) trims on a spline surface, so both top faces were left out ("no
+/// exact p-curve of a B-spline on a spline surface") and the body came in open. Its volume does not
+/// depend on the split: 50 · ∫₀¹⁰⁰ (10 + 0.003 x²) dx = 50 · (1,000 + 1,000) = 100,000 mm³. The
+/// 1,368-point edge (a trim of exactly 4,096 points) imported closed before, and still does.
+#[test]
+fn a_spline_top_split_by_an_edge_with_a_trim_past_4096_points_imports_closed() {
+    for poles in [1_368, 5_000] {
+        let mut w = Synthetic::default();
+        let block = w.split_top_block(poles);
+        let imp = step_import(&w.file(&[block])).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{poles}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|m| m.contains("left out") || m.contains("as surfaces")), "{poles}: {:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed && !body.body.is_surface(), "{poles}: {:?}", imp.warnings);
+        let m = measure(&body.body).unwrap();
+        assert!(rel(m.volume, 100_000.0) < 1e-9, "{poles}: volume {} vs 100000", m.volume);
+    }
+}
+
 /// Times importing a block whose top is one B-spline surface of 4,400 x 2 control points (cubic
 /// along its length, a gentle wave; [`Synthetic::spline_lid_block`]), and prints its faces,
 /// volume and warnings. `SPLINE_LID_POLES` and `SPLINE_LID_DEGREE` change the net. Run by hand:
@@ -9706,6 +9729,75 @@ impl Synthetic {
         let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
         let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
         self.add(format_args!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"))
+    }
+
+    /// A block 100 x 50 mm from the origin under the top z = 10 + 0.003 x², written as one
+    /// B-spline surface (degree 2 along x, 1 across, 3 x 2 control points) split into two faces by
+    /// one edge from (0, y₀) to (100, y₁) across it: a clamped uniform cubic B-spline of `poles`
+    /// control points with x(t) = t and z(t) = 10 + 0.003 t² exactly (control x the Greville
+    /// abscissae, control z the blossom of t²), so it lies on the top, and y(t) the spline on
+    /// 25 + 10 sin(2π · 2 x / 100) at those abscissae, so its trim on the top is curved. The
+    /// bottom and the four walls are planes; the top's edges at y = 0 and 50 quadratic Béziers.
+    fn split_top_block(&mut self, poles: usize) -> u64 {
+        let (l, w, h, c) = (100.0_f64, 50.0_f64, 10.0_f64, 0.003_f64);
+        let top = |x: f64| h + c * x * x;
+        let spans = poles - 3;
+        let knot = |i: usize| l * (i.saturating_sub(3).min(spans)) as f64 / spans as f64;
+        let wavy: Vec<[f64; 3]> = (0..poles)
+            .map(|i| {
+                let (a, b, k) = (knot(i + 1), knot(i + 2), knot(i + 3));
+                let (x, x2) = ((a + b + k) / 3.0, (a * b + a * k + b * k) / 3.0);
+                [x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).sin(), h + c * x2]
+            })
+            .collect();
+        let (p, q) = ([0.0, wavy[0][1], top(0.0)], [l, wavy[poles - 1][1], top(l)]);
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, w, 0.0],
+            [0.0, w, 0.0],
+            [0.0, 0.0, top(0.0)],
+            [l, 0.0, top(l)],
+            [l, w, top(l)],
+            [0.0, w, top(0.0)],
+            p,
+            q,
+        ];
+        let v: Vec<(u64, [f64; 3])> = pts.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let [a0, b0, c0, d0, a, b, cc, d, p, q] = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]];
+        let (a0b0, b0c0, c0d0, d0a0) = (self.line_edge(a0, b0), self.line_edge(b0, c0), self.line_edge(c0, d0), self.line_edge(d0, a0));
+        let (a0a, b0b, c0c, d0d) = (self.line_edge(a0, a), self.line_edge(b0, b), self.line_edge(c0, cc), self.line_edge(d0, d));
+        let (bq, qc, dp, pa) = (self.line_edge(b, q), self.line_edge(q, cc), self.line_edge(d, p), self.line_edge(p, a));
+        let parabola = |s: &mut Self, (va, pa): (u64, [f64; 3]), (vb, _): (u64, [f64; 3])| {
+            let y = pa[1];
+            let curve = s.spline_of_degree(&[[0.0, y, h], [l / 2.0, y, h], [l, y, top(l)]], 2);
+            s.add(format_args!("EDGE_CURVE('',#{va},#{vb},#{curve},.T.)"))
+        };
+        let (ab, dc) = (parabola(self, a, b), parabola(self, d, cc));
+        let wavy_curve = self.spline_of_degree(&wavy, 3);
+        let pq = self.add(format_args!("EDGE_CURVE('',#{},#{},#{wavy_curve},.T.)", p.0, q.0));
+        let net = [[0.0, 0.0, h], [0.0, w, h], [l / 2.0, 0.0, h], [l / 2.0, w, h], [l, 0.0, top(l)], [l, w, top(l)]].map(|p| self.point(p));
+        let lid = self.add(format_args!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#{},#{}),(#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            net[0], net[1], net[2], net[3], net[4], net[5]
+        ));
+        let mut faces = vec![
+            self.face(&[(bq, true), (pq, false), (pa, true), (ab, true)], lid),
+            self.face(&[(dp, true), (pq, true), (qc, true), (dc, false)], lid),
+        ];
+        let floor = self.plane(a0.1, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d0a0, false), (c0d0, false), (b0c0, false), (a0b0, false)], floor));
+        let front = self.plane(a0.1, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(a0b0, true), (b0b, true), (ab, false), (a0a, false)], front));
+        let back = self.plane(d0.1, [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d0d, true), (dc, true), (c0c, false), (c0d0, true)], back));
+        let left = self.plane(a0.1, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+        faces.push(self.face(&[(a0a, true), (pa, false), (dp, false), (d0d, false), (d0a0, true)], left));
+        let right = self.plane(b0.1, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(b0c0, true), (c0c, true), (qc, false), (bq, false), (b0b, false)], right));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
+        self.add(format_args!("MANIFOLD_SOLID_BREP('split top',#{shell})"))
     }
 
     /// The file: every item in one shape representation, in millimetres.
