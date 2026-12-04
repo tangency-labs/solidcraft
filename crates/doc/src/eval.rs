@@ -13158,6 +13158,13 @@ fn blend_raw(
     }
     // The blended body, and the lineage of what the last blend started from.
     let (nb, from) = match &f.kind {
+        FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, flip }, fit, corner, setbacks, .. } => {
+            if !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() {
+                return Err(DocError::Invalid("a two-distance fillet takes exact fit and no corner setbacks".into()));
+            }
+            let d2 = val(vals, distance2, Kind::Length)?;
+            (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
+        }
         // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
         // own corner patch is only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
