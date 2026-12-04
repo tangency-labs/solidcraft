@@ -88,6 +88,8 @@ pub(crate) struct ViewScenes {
     ss_view: (u64, f64),
     slot: SceneSlot,
     key: u64,
+    key_base: u64,
+    published: std::sync::Mutex<Option<PublishedBlocks>>,
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
@@ -109,6 +111,9 @@ pub(crate) struct ViewScenes {
     moving_key: u64,
     body_tris: std::sync::Mutex<std::collections::HashMap<String, crate::gpu::BlockTris>>,
     body_lines: std::sync::Mutex<std::collections::HashMap<String, (u64, std::ops::Range<u32>)>>,
+    edge_placements:
+        std::sync::Mutex<std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)>>,
+    instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
 }
@@ -146,6 +151,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.ss_view, &mut vp.ss_view);
         std::mem::swap(&mut self.slot, &mut vp.slot);
         std::mem::swap(&mut self.key, &mut vp.key);
+        std::mem::swap(&mut self.key_base, &mut vp.key_base);
+        std::mem::swap(&mut self.published, &mut vp.published);
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
@@ -167,6 +174,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.moving_key, &mut vp.moving_key);
         std::mem::swap(&mut self.body_tris, &mut vp.body_tris);
         std::mem::swap(&mut self.body_lines, &mut vp.body_lines);
+        std::mem::swap(&mut self.edge_placements, &mut vp.edge_placements);
+        std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
     }
@@ -1196,9 +1205,13 @@ fn in_view(proj: &Proj, b: &solidcraft_engine::geom::Aabb3) -> bool {
 }
 
 fn scene_key(app: &SolveApp) -> u64 {
+    scene_key_with_lod(scene_key_base(app), lod_generation(app))
+}
+
+fn scene_key_with_lod(base: u64, lod: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    scene_key_base(app).hash(&mut h);
-    lod_generation(app).hash(&mut h);
+    base.hash(&mut h);
+    lod.hash(&mut h);
     h.finish()
 }
 
@@ -1206,23 +1219,31 @@ fn scene_key(app: &SolveApp) -> u64 {
 /// it was. A scene published for no other change than the refinement's generation patches the
 /// blocks whose bodies' edges changed ([`patch_edge_steps`]) instead of building itself again.
 fn scene_key_base(app: &SolveApp) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
-    (std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize).hash(&mut h);
+    let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
+    let world = std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize;
+    scene_key_for(app, doc, world, base_scene_key(app))
+}
+
+fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
-    (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
-    base_scene_key(app).hash(&mut h);
-    // Not the levels of detail: those made since are filled into the scene built
-    // ([`publish_levels`]), each rebuild of a large scene costing a frame.
+    world.hash(&mut h);
+    view.hash(&mut h);
     h.finish()
 }
 
 /// Everything the model scene shows but the world, the session's revision and the display
 /// refinement (a drag drawn as a layer keeps the refinement it began with).
 fn base_scene_key(app: &SolveApp) -> u64 {
+    base_scene_key_with_names(app, None)
+}
+
+fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collections::BTreeMap<&str, &str>>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
@@ -1238,9 +1259,21 @@ fn base_scene_key(app: &SolveApp) -> u64 {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
     app.cam.up.hash(&mut h);
-    app.session.visibility.hidden_bodies.hash(&mut h);
     // What an Isolate hid may be drawn see-through or as edges.
-    (app.preferences.isolate_others, app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies)).hash(&mut h);
+    let hidden = &app.session.visibility.hidden_bodies;
+    let isolated = app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies);
+    if let Some(previous) = previous_names {
+        let name_before = |name: &str| previous.get(name).copied();
+        hidden.iter().map(|name| name_before(name).unwrap_or(name)).collect::<Vec<_>>().hash(&mut h);
+        (
+            app.preferences.isolate_others,
+            isolated.map(|names| names.iter().map(|name| name_before(name).unwrap_or(name)).collect::<std::collections::BTreeSet<_>>()),
+        )
+            .hash(&mut h);
+    } else {
+        hidden.hash(&mut h);
+        (app.preferences.isolate_others, isolated).hash(&mut h);
+    }
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
@@ -3071,6 +3104,103 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
     app.viewport.lods_seen = lods;
     app.viewport.scenes_built += 1;
     app.viewport.lod_patch = None;
+}
+
+/// A name-only edit can keep the published scene when the view, placement and drawing inputs
+/// agree. Rekey the names used by highlighting, edge refinement and rigid motion.
+fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
+    let change = app.session.body_name_change()?;
+    let from = app.viewport.scene_world.as_ref()?;
+    if std::sync::Arc::ptr_eq(&from.doc, &app.session.doc)
+        || !drag_layer::free_for_preview(app)
+        || app.session.active_sketch.is_some()
+        || app.dialog.is_some()
+        || !app.preview.effective_replaced().is_empty()
+        || crate::dialogs_motion::preview_doc(app).is_some()
+    {
+        return None;
+    }
+    let world = crate::open_meshing::shown_world(app);
+    let (before, before_world) = change.previous_scene_inputs(&world)?;
+    if !std::sync::Arc::ptr_eq(&before, &from.doc) || before_world.as_ptr() != std::sync::Arc::as_ptr(&from.world) {
+        return None;
+    }
+    let names = &change.placed_names;
+    let previous_names = names.iter().map(|(old, new)| (new.as_str(), old.as_str())).collect();
+    let base_before = scene_key_for(
+        app,
+        std::sync::Arc::as_ptr(&before) as usize,
+        before_world.as_ptr() as usize,
+        base_scene_key_with_names(app, Some(&previous_names)),
+    );
+    let lod = lod_generation(app);
+    let after = &app.session.doc;
+    // A group can still hold the name of a body that has gone. Taking that name can make the
+    // renamed body enter or leave a hidden group without changing the list of hidden folders.
+    let hidden_group_can_change = !app.session.visibility.hidden_folders.is_empty()
+        && [(&before.browser_groups, &change.new), (&after.browser_groups, &change.old)]
+            .into_iter()
+            .any(|(groups, name)| groups.iter().any(|g| g.component == change.component && g.folder == "bodies" && g.has_item(name)));
+    if app.viewport.key_base != base_before
+        || app.viewport.key != scene_key_with_lod(base_before, lod)
+        || hidden_group_can_change
+        || before.appearances.bodies.get(&change.old) != after.appearances.bodies.get(&change.new)
+        || before.resolved_body_material(&change.old) != after.resolved_body_material(&change.new)
+        || before.appearances.faces.iter().chain(&after.appearances.faces).any(|face| face.body == change.old || face.body == change.new)
+        || names.iter().any(|(old, new)| {
+            old.starts_with('\0') || new.starts_with('\0') || before.edgeless_bodies.contains(old) != after.edgeless_bodies.contains(new)
+        })
+    {
+        return None;
+    }
+    {
+        let mut published = app.viewport.published.try_lock().ok()?;
+        let published = published.as_mut()?;
+        let mut blocks = app.viewport.blocks.try_lock().ok()?;
+        let mut tris = app.viewport.body_tris.try_lock().ok()?;
+        let mut lines = app.viewport.body_lines.try_lock().ok()?;
+        let mut edges = app.viewport.edge_placements.try_lock().ok()?;
+        let mut palette = app.viewport.palette.try_lock().ok()?;
+        let mut instances = app.viewport.instanced_at.try_lock().ok()?;
+        let mut last = app.viewport.last_scene.try_lock().ok()?;
+        let mut slot = app.viewport.slot.try_lock().ok()?;
+        let scene = last.as_mut()?;
+        for (old, new) in names {
+            rename_key(&mut tris, old, new);
+            rename_key(&mut lines, old, new);
+            rename_key(&mut edges, old, new);
+            palette.rename_body(old, new);
+        }
+        for draw in published.blocks.iter_mut().flatten() {
+            if let Some(new) = names.get(&draw.name) {
+                draw.name.clone_from(new);
+            }
+        }
+        for range in blocks.values_mut().flat_map(|block| &mut block.ranges) {
+            if let Some(new) = names.get(&range.name) {
+                range.name.clone_from(new);
+            }
+        }
+        if names.keys().any(|old| scene.instance_rows.contains_key(old)) {
+            let rows = std::sync::Arc::make_mut(&mut scene.instance_rows);
+            for (old, new) in names {
+                rename_key(rows, old, new);
+            }
+            *instances = scene.instance_rows.clone();
+            *slot = Some(scene.clone());
+        }
+    }
+    app.viewport.key_base = scene_key_base(app);
+    app.viewport.key = scene_key_with_lod(app.viewport.key_base, lod);
+    app.viewport.hl_key = 0;
+    drag_layer::whole_scene_built(app);
+    Some(())
+}
+
+fn rename_key<T>(map: &mut std::collections::HashMap<String, T>, old: &str, new: &str) {
+    if let Some(value) = map.remove(old) {
+        map.insert(new.to_owned(), value);
+    }
 }
 
 /// Publish a scene whose blocks only the display refinement changed: the bodies whose edge step
@@ -7579,7 +7709,7 @@ fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4],
 }
 
 /// Each vertex (position, normal) of the triangles of `m` whose face `takes` accepts.
-fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut([f32; 3], [f32; 3])) {
+pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut([f32; 3], [f32; 3])) {
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         if !takes(*f) {
             continue;
@@ -10086,6 +10216,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::frame_watch::step(app, "viewport before the model");
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
+        let _ = follow_body_rename(app);
         update_refinement(app, ui.ctx(), &proj);
     }
     // Levels of detail being made: keep frames coming to draw them when they are.
@@ -11338,6 +11469,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         && computing_since.is_none()
         && !agent_computing
         && crate::space_mouse_offer::offerable(app).is_none()
+        && !crate::pen_offer::offerable(app)
         && !crate::wheel_hint::pending(app)
         && !crate::stand_up::note_pending(app)
         && crate::safe_graphics::line(app).is_none()
@@ -11444,6 +11576,34 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
                 if toast.closed { Some(crate::space_mouse_offer::Action::Close) } else { toast.clicked.and_then(|i| offer.actions.get(i).copied()) };
             if let Some(action) = action {
                 crate::space_mouse_offer::act(app, ui.ctx(), &offer, action);
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+    // The first-pen offer of Pencil mode: drawn like the 3D mouse offer above.
+    if crate::pen_offer::due(app, ui.ctx()) {
+        use crate::pen_offer::Action;
+        let label = solidcraft_ui_text::tr_by_id(Action::TurnOn.label()).to_string();
+        let extras = ToastExtras {
+            close: Some("toast:pen_offer:close"),
+            countdown: Some((crate::pen_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
+            ..Default::default()
+        };
+        if let Some(toast) =
+            paint_toast_ext(ui, free, tr!("ui.pen_offer").to_string(), ToastLead::Dot(false), &[(label.as_str(), ToastKind::Primary)], extras)
+        {
+            let r = toast.rect;
+            crate::scenario::publish_rect("toast:pen_offer", r);
+            for (index, button) in toast.buttons.iter().enumerate() {
+                crate::scenario::publish_rect(&format!("toast:pen_offer:button:{index}"), *button);
+            }
+            obstacles.push(r);
+            free.max.y = r.top() - t.space_8;
+            shown.push(r);
+            crate::pen_offer::keep(app, ui.ctx(), r);
+            let action = if toast.closed { Some(Action::Close) } else { toast.clicked.map(|_| Action::TurnOn) };
+            if let Some(action) = action {
+                crate::pen_offer::act(app, ui.ctx(), action);
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }

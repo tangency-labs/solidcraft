@@ -145,7 +145,7 @@ pub enum SupportRecord {
 pub enum RadiusRecord {
     /// A ball of constant offsets from the two supports.
     Constant {
-        /// The offsets from S1 and S2.
+        /// The offsets from S1 and S2. A chamfer signs them towards the inside of its reference wedge.
         offsets: [f64; 2],
     },
     /// A ball whose radius is the x of a curve over the leader's parameter.
