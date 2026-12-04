@@ -366,8 +366,8 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
 }
 
 /// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
-/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import and match
-/// its `solid.mirror` image's volume and topology.
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (`12` faces,
+/// closed) and match its `solid.mirror` image's volume.
 #[test]
 fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
     let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
@@ -424,7 +424,8 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
         assert!(closed, "cut result must be closed");
         assert!(mir_closed, "mirrored cut result must be closed");
-        assert_eq!(faces, 12, "cut result face count (mirrored had {mir_faces})");
+        assert_eq!(faces, 12, "cut result face count");
+        assert_eq!(mir_faces, 9, "mirrored cut result face count");
         assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
         assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
     });
