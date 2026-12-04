@@ -369,10 +369,20 @@ struct Cuts {
     /// The chamfers on the face against the plate and where the hole leaves the member.
     top: f64,
     bottom: f64,
-    /// Per kind: its holes not shared with an existing one, and the depth the tool cuts to, mm
-    /// from the face (none: it cuts nothing).
-    tools: Vec<(Vec<HoleAt>, Option<f64>)>,
+    tools: Vec<Tool>,
     ends: Vec<EndCut>,
+}
+
+/// One hole tool of a kind: holes that leave the member at one depth, or that stop at one wall
+/// thickness without leaving it (over structure behind, on a radius).
+struct Tool {
+    kind: usize,
+    holes: Vec<HoleAt>,
+    /// How deep it cuts, mm from the face.
+    depth: f64,
+    /// Whether the holes leave the member there: the tool reaches past it and takes the bottom
+    /// chamfer. Otherwise it stops at `depth`, inside the structure behind.
+    exit: bool,
 }
 
 /// One end's cut: its kind, its name, its mating body, its frame and how far along its outward
@@ -424,7 +434,7 @@ fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
     // Group the ends whose scans match; most ends first.
     let mut groups: Vec<(usize, Vec<u32>)> = Vec::new();
     for (i, r) in reads.iter().enumerate() {
-        match groups.iter_mut().find(|(k, _)| reads.get(*k).is_some_and(|g| same(g, r))) {
+        match groups.iter_mut().find(|(k, _)| reads.get(*k).is_some_and(|g| same(g, r, &ask))) {
             Some((_, ends)) => ends.push(r.number),
             None => groups.push((i, vec![r.number])),
         }
@@ -460,13 +470,25 @@ fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
         } else {
             kind.holes.iter().enumerate().filter(|(_, h)| h.state != HoleState::Shared).map(|(i, _)| i).collect()
         };
-        // Through the wall, or as deep as any point of a hole leaves the member (a tube's far wall).
-        // ponytail: one depth per kind, so on a tapered flange the bottom chamfer sits at the
-        // deepest hole's exit, and a hole over structure behind reaches OVERSHOOT into it; a
-        // tool per hole depth if that shows.
-        let exits = cut.iter().filter_map(|&i| ask.holes.get(i)).flat_map(|range| r.scan.exits.get(range.clone()).unwrap_or_default());
-        let depth = exits.fold(r.scan.thickness, |d, &e| d.max(e));
-        cuts.tools.push((cut.iter().filter_map(|&i| at.get(i).copied()).collect(), (depth > r.tol && !cut.is_empty()).then_some(depth)));
+        // Each hole as deep as any of its points leaves the member (a tube: the far wall's
+        // outside); a hole that leaves it nowhere (over structure behind, on a radius) only
+        // through the wall. Holes of one depth share a tool.
+        // ponytail: a tool per distinct depth, so a tapered flange's holes can take one each; a
+        // depth tolerance coarser than the zone's if that costs.
+        let mut tools: Vec<Tool> = Vec::new();
+        for &i in &cut {
+            let (Some(range), Some(h)) = (ask.holes.get(i), at.get(i)) else { continue };
+            let out = r.scan.exits.get(range.clone()).unwrap_or_default().iter().copied().fold(0.0, f64::max);
+            let (depth, exit) = if out > r.tol { (out, true) } else { (r.scan.thickness, false) };
+            if depth <= r.tol {
+                continue;
+            }
+            match tools.iter_mut().find(|t| t.exit == exit && (t.depth - depth).abs() <= 2.0 * r.tol) {
+                Some(t) => t.holes.push(*h),
+                None => tools.push(Tool { kind: kinds.len(), holes: vec![*h], depth, exit }),
+            }
+        }
+        cuts.tools.extend(tools);
         for &number in &kind.ends {
             let (Some(read), Some((_, fr))) = (reads.iter().find(|r| r.number == number), ends.iter().find(|(n, _)| *n == number)) else {
                 continue;
@@ -501,18 +523,20 @@ fn report(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
     (MatingReport { kinds, lines, sources }, Some(cuts))
 }
 
-/// Cuts each kind's holes into the mating bodies of its ends, in `st`: the tool built once per
-/// kind and hand, placed per end, and the tools on one body cut in one subtraction. A line per
-/// kind whose tool won't build and per body the cut fails on, naming their ends.
+/// Cuts each kind's holes into the mating bodies of its ends, in `st`: each of its tools built
+/// once per hand, placed per end, and the tools on one body cut in one subtraction. A line per
+/// tool that won't build and per body the cut fails on, naming their ends.
 fn cut(st: &mut ModelState, c: &Cuts) -> Vec<String> {
     let mut lines = Vec::new();
     let names = |ends: &[&EndCut]| ends.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ");
     let mut placed: BTreeMap<&str, (Vec<Traced>, Vec<&EndCut>)> = BTreeMap::new();
-    for (k, (holes, depth)) in c.tools.iter().enumerate() {
-        let ends: Vec<&EndCut> = c.ends.iter().filter(|e| e.kind == k).collect();
-        let Some(depth) = depth.filter(|_| !ends.is_empty()) else { continue };
+    for t in &c.tools {
+        let ends: Vec<&EndCut> = c.ends.iter().filter(|e| e.kind == t.kind).collect();
+        if ends.is_empty() {
+            continue;
+        }
         let hands = [1, -1].map(|h| ends.iter().any(|e| e.frame.hand == h));
-        let solids = match hole_tool_nums(c, holes, depth).and_then(|p| both_hands(&p, holes, hands, hole_tool)) {
+        let solids = match hole_tool_nums(c, t).and_then(|p| both_hands(&p, &t.holes, hands, hole_tool)) {
             Ok(s) => s,
             Err(e) => {
                 lines.push(format!("{}: couldn't cut the mating holes: {e}", names(&ends)));
@@ -557,14 +581,17 @@ fn cut_body(st: &mut ModelState, body: &str, tools: &[Traced]) -> crate::Result<
     Ok(())
 }
 
-/// The plate whose holes make the hole tool ([`hole_tool`]): its holes' bounds grown past their
-/// chamfers, and `depth` plus 2 × [`OVERSHOOT`] at each side thick. Its z runs into the member,
-/// the face at z = 2 × OVERSHOOT and the hole's exit as far short of z = t; so the plate's hole
-/// chamfer at z = 0 (`plate_solid`'s bottom) is the mating top chamfer and the one at z = t the
-/// mating bottom chamfer, each grown by 2 × OVERSHOOT to be its size at the member's face.
-fn hole_tool_nums(c: &Cuts, holes: &[HoleAt], depth: f64) -> crate::Result<PlateNums> {
+/// The plate whose holes make tool `t` ([`hole_tool`]): its holes' bounds grown past their
+/// chamfers. Its z runs into the member, the face at z = 2 × [`OVERSHOOT`], so the plate's hole
+/// chamfer at z = 0 (`plate_solid`'s bottom) is the mating top chamfer, grown by 2 × OVERSHOOT to
+/// be its size at the face. Where the holes leave the member, z = t lies 2 × OVERSHOOT past it
+/// with the mating bottom chamfer, grown the same way; where they don't, z = t lies OVERSHOOT
+/// past `depth`, so the tool stops at `depth`, and there is no bottom chamfer.
+fn hole_tool_nums(c: &Cuts, t: &Tool) -> crate::Result<PlateNums> {
+    let (holes, depth) = (&t.holes, t.depth);
     let reach = 2.0 * OVERSHOOT;
     let grow = |d: f64| if d > 0.0 { d + reach } else { d };
+    let (far, bottom) = if t.exit { (reach, grow(c.bottom)) } else { (OVERSHOOT, 0.0) };
     let margin = c.hole / 2.0 + c.slot / 2.0 + c.top.max(c.bottom) + 2.0 * reach + 1.0;
     let (lo, hi) = holes
         .iter()
@@ -580,21 +607,21 @@ fn hole_tool_nums(c: &Cuts, holes: &[HoleAt], depth: f64) -> crate::Result<Plate
         x1: hi[0] + margin,
         y0: lo[1] - margin,
         y1: hi[1] + margin,
-        t: depth + 2.0 * reach,
+        t: reach + depth + far,
         hole: c.hole,
         slot: c.slot,
         limit: 0.0,
-        ch: [0.0, 0.0, 0.0, grow(c.bottom), grow(c.top)],
+        ch: [0.0, 0.0, 0.0, bottom, grow(c.top)],
     })
 }
 
 /// The mating holes of `holes` as one solid in plate coordinates: a slab inside the plate of `p`
-/// ([`hole_tool_nums`]), [`OVERSHOOT`] short of its faces, less that plate with its chamfered
-/// holes ([`plate_solid`], as the end plate's own): the holes and their chamfer cones, reaching
-/// [`OVERSHOOT`] past the member's faces. No face of the slab lies in one of the plate's.
+/// ([`hole_tool_nums`]), [`OVERSHOOT`] short of its faces and outline, less that plate with its
+/// chamfered holes ([`plate_solid`], as the end plate's own): the holes and their chamfer cones,
+/// reaching OVERSHOOT in front of the member's face. No face of the slab lies in one of the plate's.
 fn hole_tool(p: &PlateNums, holes: &[HoleAt]) -> crate::Result<kernel::Body> {
     let plate = plate_solid(p, holes)?;
-    let (lo, hi) = (Vec2::new(p.x0 + 0.5, p.y0 + 0.5), Vec2::new(p.x1 - 0.5, p.y1 - 0.5));
+    let (lo, hi) = (Vec2::new(p.x0 + OVERSHOOT, p.y0 + OVERSHOOT), Vec2::new(p.x1 - OVERSHOOT, p.y1 - OVERSHOOT));
     let slab = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
     let mut slabs = kernel::extrude(&Plane::XY, std::slice::from_ref(&slab), OVERSHOOT, p.t - OVERSHOOT)?;
     let slab = slabs.pop().filter(|_| slabs.is_empty()).ok_or_else(|| DocError::Invalid("the hole tool is not one solid".into()))?;
@@ -695,9 +722,10 @@ fn label(doc: &Document, vals: &BTreeMap<String, Value>, b: &ModelBody, thicknes
 }
 
 /// Whether two ends' scans match relative to the plate: wall, tube, taper, gap and the plate
-/// bolted to within the zone tolerance, every hole and grid point's verdict and depth (one hole
-/// tool fits both), and the verdicts along the plate's lines.
-fn same(a: &Read, b: &Read) -> bool {
+/// bolted to within the zone tolerance, every hole and grid point's verdict, how deep each hole
+/// point leaves the member (one set of hole tools fits both), and the verdicts along the plate's
+/// lines.
+fn same(a: &Read, b: &Read, ask: &Asked) -> bool {
     let tol = 2.0 * a.tol.max(b.tol);
     let (s, t) = (&a.scan, &b.scan);
     (s.thickness - t.thickness).abs() <= tol
@@ -707,8 +735,10 @@ fn same(a: &Read, b: &Read) -> bool {
         && a.face.plate_body == b.face.plate_body
         && (!a.face.plate_body || a.face.body == b.face.body)
         && s.points == t.points
-        && s.exits.len() == t.exits.len()
-        && s.exits.iter().zip(&t.exits).all(|(a, b)| (a - b).abs() <= tol)
+        && ask.holes.iter().all(|range| {
+            let (x, y) = (s.exits.get(range.clone()), t.exits.get(range.clone()));
+            x.zip(y).is_some_and(|(x, y)| x.iter().zip(y).all(|(a, b)| (a - b).abs() <= tol))
+        })
         && run_verdicts(s) == run_verdicts(t)
 }
 

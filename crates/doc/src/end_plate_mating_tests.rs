@@ -333,9 +333,82 @@ fn chamfers_cut_on_the_entry_face_and_the_far_side() {
     let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
     let fid =
         add_type(&mut doc, &st, "EP-1", vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), four_holes(), mating_of("22", "2", "1"), Direction::Inward);
-    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let after = state_of(&doc, fid);
+    let lost = before - volume_of(&after, "C");
     let want = 4.0 * (std::f64::consts::PI * 11.0 * 11.0 * 12.0 + ring(2.0) + ring(1.0));
     assert!(near(lost, want), "{lost} vs {want}");
+    // Each where it belongs: the first mm of the flange (x 500 to 501, the face) loses the wider
+    // top chamfer's cone, the last (511 to 512, where the holes leave) the bottom one's. Through
+    // a millimetre from the chamfer's wide end, 13 - s (top) or 12 - s (bottom), less the Ø22:
+    // ∫ π((w − s)² − 121) ds.
+    let slab_lost = |x0: f64| {
+        let slab = solidcraft_kernel::box_solid(Vec3::new(x0, -200.0, -150.0), Vec3::new(x0 + 1.0, 200.0, 150.0)).unwrap();
+        let cut = |st: &ModelState| {
+            let b = solidcraft_kernel::boolean(&st.body("C").unwrap().body, &slab, BoolOp::Intersect).unwrap().unwrap();
+            crate::end_plate::tests::volume(&b)
+        };
+        cut(&st) - cut(&after)
+    };
+    let cone = |w: f64| std::f64::consts::PI * ((w.powi(3) - (w - 1.0).powi(3)) / 3.0 - 121.0);
+    let (face, back) = (slab_lost(500.0), slab_lost(511.0));
+    let hole = std::f64::consts::PI * 121.0;
+    assert!(near(face, 4.0 * (hole + cone(13.0))), "entry face: {face} vs {}", 4.0 * (hole + cone(13.0)));
+    assert!(near(back, 4.0 * (hole + cone(12.0))), "far side: {back} vs {}", 4.0 * (hole + cone(12.0)));
+}
+
+#[test]
+fn a_hole_over_a_tubes_diaphragm_stops_at_the_wall() {
+    // An RHS 200 × 200 × 10 column with a diaphragm 30 thick across its inside under hole 1
+    // (plate y 15 to 45): holes 2 and 3 go through both walls, hole 1 only through the near one,
+    // the diaphragm and the far wall left whole.
+    let rhs = json!({"kind": "rect_tube", "width": "200", "height": "200", "wall": "10"});
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], rhs, "C", turned());
+    add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "B", turned());
+    let st = evaluated(&doc);
+    let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end_at(&doc, &st, "B", Vec3::X, 500.0, 1)).unwrap();
+    let y = if along(Vec3::ZERO, Vec3::Y, fr.plane.y) > 0.0 { 15 } else { -45 };
+    let diaphragm = json!({"type": "box", "corner": [510, y, -90], "length": "180", "width": "30", "height": "180"});
+    let sid = doc.add_feature(serde_json::from_value(diaphragm).unwrap(), None).unwrap();
+    let made = evaluated(&doc).bodies.iter().find(|b| b.feature == sid).unwrap().name.clone();
+    let join = json!({"type": "combine", "target": "C", "tools": [made], "operation": "join"});
+    doc.add_feature(serde_json::from_value(join).unwrap(), None).unwrap();
+    let st = evaluated(&doc);
+    let before = volume_of(&st, "C");
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let holes = vec![hole(50.0, 30.0), hole(50.0, -30.0), hole(-50.0, -30.0)];
+    let fid = add_type(&mut doc, &st, "EP-1", vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), holes, mating_of("22", "0", "0"), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(kinds[0].tube, "{:?}", kinds[0]);
+    assert_eq!(kinds[0].holes.iter().map(|h| h.state).collect::<Vec<_>>(), vec![HoleState::Behind, HoleState::Clear, HoleState::Clear]);
+    assert_eq!(lines, vec!["EP-1.1: hole 1 sits on structure behind".to_string()]);
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = std::f64::consts::PI * 121.0 * 10.0 * (2.0 * 2.0 + 1.0);
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn another_connectors_face_plate_is_bolted_to_not_cut() {
+    // EP-1 (outward) on A's end at 500 with a face plate: end plate 500 to 510, face plate 510 to
+    // 522. B starts at 532 and EP-2's outward plate (522 to 532) meets the face plate.
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "A", json!({}));
+    add_member(&mut doc, [[532.0, 0.0], [1000.0, 0.0]], tube(), "B", json!({}));
+    let st = evaluated(&doc);
+    let end = end_at(&doc, &st, "A", Vec3::X, 500.0, 1);
+    let face = crate::end_plate::FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+    let kind = connector(&doc, &st, vec![end], rect(-40.0, 40.0, -40.0, 40.0, 10.0), corners(), Some(face), Direction::Outward);
+    let first = doc.add_feature(kind, None).unwrap();
+    let st = evaluated(&doc);
+    let fp = volume_of(&st, "EP-1.1 FP");
+    let end = end_at(&doc, &st, "B", Vec3::X, 532.0, 1);
+    let second = add_type(&mut doc, &st, "EP-2", vec![end], rect(-40.0, 40.0, -40.0, 40.0, 10.0), corners(), mating(), Direction::Outward);
+    let (kinds, lines) = kinds_of(&doc, second);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(kinds[0].plate_to_plate.as_deref(), Some("EP-1.1 FP"));
+    assert!(kinds[0].holes.iter().all(|h| h.state == HoleState::Shared), "{:?}", kinds[0].holes);
+    assert!((volume_of(&state_of(&doc, second), "EP-1.1 FP") - fp).abs() < 1e-6);
+    assert!(state_of(&doc, first).body("EP-1.1 FP").is_some());
 }
 
 #[test]
@@ -496,10 +569,10 @@ fn a_left_handed_end_reads_and_cuts_an_asymmetric_pattern_where_it_lies() {
     assert_eq!(kinds[0].ends, vec![1, 2]);
     assert_eq!(kinds[0].holes.iter().map(|h| h.state).collect::<Vec<_>>(), vec![HoleState::Behind, HoleState::Clear]);
     assert_eq!(lines, vec!["EP-1.1, EP-1.2: hole 1 sits on structure behind".to_string()]);
-    // Each column loses both Ø18 holes through its flange, the one over the stiffener reaching
-    // the tool's overshoot into it.
+    // Each column loses both Ø18 holes through its flange; the one over the stiffener stops at
+    // the flange, the stiffener left whole.
     let st = state_of(&doc, fid);
-    let want = std::f64::consts::PI * 81.0 * (2.0 * 12.0 + OVERSHOOT);
+    let want = std::f64::consts::PI * 81.0 * 2.0 * 12.0;
     for (name, was) in ["C1", "C2"].iter().zip(before) {
         let lost = was - volume_of(&st, name);
         assert!(near(lost, want), "{name}: {lost} vs {want}");
