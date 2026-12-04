@@ -31,6 +31,7 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+mod gap;
 pub(crate) mod window;
 
 /// A dimension as drawn this frame (screen space), for hit testing.
@@ -1037,32 +1038,30 @@ fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_js
     app.run("parameters.change", json!({"name": param, "expression": expression})).map_err(|err| shown_error("parameters.change", &err))
 }
 
-/// The dimension whose text a drag moves: one drag for sketch and drawing dimensions alike, each
-/// moved by its own command, one undo step for the whole drag.
+/// What a drag moves: one drag for a sketch's dimension text and for anything on a drawing's sheet,
+/// one undo step for the whole drag.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Dragged {
     /// A sketch dimension, by its constraint id: `sketch.dimension_text`.
     Sketch(String),
-    /// A drawing dimension, by its id: `drawing.dimension.edit` with `text_to_mm`, on paper.
+    /// Anything placed on a drawing's sheet, by its id: a view, a dimension's text, a note, a balloon,
+    /// a GD&T frame or datum feature, a table, a revision tag, an image. Each moves its own place by
+    /// the pointer's way, all by one `drawing.object.move`.
     Drawing(u64),
-    /// A drawing's note, by its id: `drawing.note.edit` with `at`, on paper from its sheet's corner
-    /// or its view's centre, as the note keeps it.
-    Note(u64),
-    /// A drawing view, by its id: `drawing.view.move` with `to_mm`, its centre on the sheet.
-    View(u64),
-    /// A drawing's balloon, by its id: `drawing.balloon.edit` with `at`, as the balloon keeps it.
-    Balloon(u64),
-    /// A drawing's table, by its id: `drawing.table.edit` with `place: {at}`, its top left.
-    Table(u64),
+    /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
+    Label(u64),
 }
 
-/// A drag in progress: everything it moves, each from where it was, by how far the pointer has
-/// gone since `press`. One item, or a whole selection, as a sketch drags its selected geometry.
+/// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
+/// sheet's things move by the way alone), by how far the pointer has gone since `press`, of which
+/// `moved` is how far the sheet's things have gone so far. One item, or a whole selection, as a
+/// sketch drags its selected geometry.
 #[derive(Clone, Debug)]
 struct Drag {
     items: Vec<(Dragged, Vec2)>,
     depth: usize,
     press: Vec2,
+    moved: Vec2,
 }
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1090,7 +1089,7 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press }));
+    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
 }
 
 /// Is a dimension text being dragged?
@@ -1103,24 +1102,36 @@ pub(crate) fn dragged() -> Option<Dragged> {
     DRAG.with(|g| g.borrow().as_ref().and_then(|d| d.items.first().map(|(item, _)| item.clone())))
 }
 
-/// Move the dragged text so it follows the pointer (at `to`, sketch coordinates); one undo
-/// step for the whole drag.
+/// Move what is dragged so it follows the pointer (at `to`, sketch coordinates, or paper for a
+/// drawing's sheet); one undo step for the whole drag.
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
     let encode = solidcraft_engine::doc::ids::encode;
+    let (mut objects, mut labels) = (Vec::new(), Vec::new());
     for (item, from) in &drag.items {
-        let at = *from + by;
-        let (command, params) = match item {
-            Dragged::Sketch(id) => ("sketch.dimension_text", json!({"dimension": id, "at": [at.x, at.y]})),
-            Dragged::Drawing(id) => ("drawing.dimension.edit", json!({"dimension": encode(*id), "set": {"text_to_mm": [at.x, at.y]}})),
-            Dragged::Note(id) => ("drawing.note.edit", json!({"note": encode(*id), "set": {"at": [at.x, at.y]}})),
-            Dragged::View(id) => ("drawing.view.move", json!({"view": encode(*id), "to_mm": [at.x, at.y]})),
-            Dragged::Balloon(id) => ("drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"at": [at.x, at.y]}})),
-            Dragged::Table(id) => ("drawing.table.edit", json!({"table": encode(*id), "set": {"place": {"at": [at.x, at.y]}}})),
-        };
-        // One that can't go there stays where it is; the rest still move.
-        let _ = app.session.execute(command, &params);
+        match item {
+            Dragged::Sketch(id) => {
+                let at = *from + by;
+                // One that can't go there stays where it is; the rest still move.
+                let _ = app.session.execute("sketch.dimension_text", &json!({"dimension": id, "at": [at.x, at.y]}));
+            }
+            Dragged::Drawing(id) => objects.push(encode(*id)),
+            Dragged::Label(view) => labels.push(encode(*view)),
+        }
+    }
+    // The sheet's things all move by one command, by the way the pointer has gone since the last step:
+    // each moves its own place, and what can't go stays where it is.
+    let step = by - drag.moved;
+    if (!objects.is_empty() || !labels.is_empty())
+        && (step.x != 0.0 || step.y != 0.0)
+        && app.session.execute("drawing.object.move", &json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]})).is_ok()
+    {
+        DRAG.with(|g| {
+            if let Some(going) = g.borrow_mut().as_mut() {
+                going.moved = by;
+            }
+        });
     }
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
     app.session.undo.truncate(drag.depth + 1);
@@ -1271,6 +1282,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
     }
     let tk = Tokens::get();
+    let curves = gap::Curves::new(curve_lines(app, ss, typed.is_some(), proj));
     let is_sel = |id: &str| app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { id: x } if x == id));
     let hover =
         ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)).and_then(hit);
@@ -1364,10 +1376,13 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             for w in pts.windows(2) {
                 segs.push([w[0], w[1]]);
             }
-            if let Some(rim) = rim {
-                crate::icons::markers::rounded_rim_line(painter, &pts, 3.0, rim);
+            // The lines stop short of the sketch's curves, so no edge looks broken (#25124).
+            for run in curves.clear_runs(&pts) {
+                if let Some(rim) = rim {
+                    crate::icons::markers::rounded_rim_line(painter, &run, 3.0, rim);
+                }
+                painter.add(Shape::line(run, stroke));
             }
-            painter.add(Shape::line(pts, stroke));
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
@@ -1422,6 +1437,33 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     DRAWN.with(|d| *d.borrow_mut() = drawn);
     window::paint(app, painter, proj);
     edit_box(app, ui.ctx());
+}
+
+/// The open sketch's curves on screen, as the viewport draws them: from the display cache, or
+/// sampled from `ss` while a typed value redraws the sketch.
+fn curve_lines(app: &SolveApp, ss: &solidcraft_engine::doc::SolvedSketch, typed: bool, proj: &Proj) -> Vec<Vec<Pos2>> {
+    let Some(sid) = app.session.active_sketch else { return Vec::new() };
+    let ppp = app.viewport.pixels_per_point();
+    let mut budget = solidcraft_engine::render::SamplingBudget::new(4096, 65_536);
+    let mut lines = Vec::new();
+    for index in 0..ss.sketch.curves.len() {
+        let sampled = if typed {
+            Arc::new(crate::sketch_display::curve_with_budget(&ss.sketch, index, &ss.plane, proj, ppp, &mut budget))
+        } else {
+            crate::sketch_display::curve_sample(app, sid, index, &ss.plane, proj)
+        };
+        for part in &sampled.parts {
+            let mut run = Vec::new();
+            for p in part {
+                match proj.to_screen(*p) {
+                    Some(q) => run.push(q),
+                    None => lines.push(std::mem::take(&mut run)),
+                }
+            }
+            lines.push(run);
+        }
+    }
+    lines
 }
 
 /// Millimetres per pixel at the sketch point `at`, along whichever of the sketch's x and y
@@ -1947,6 +1989,7 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
     });
     if key == Some(crate::ui_kit::PadKey::Keyboard) {
         PAD_OFF.set(e.opened);
+        crate::touch_keyboard::allow(ui.ctx(), id);
     }
     let len = e.expr.chars().count();
     let selection = e.selection.map_or((len, len), |r| (r.primary.index.0, r.secondary.index.0));
