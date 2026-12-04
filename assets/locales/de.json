@@ -2904,7 +2904,7 @@
   "forms.soft.radius": "Einflussradius",
   "forms.soft.sharp": "Scharf",
   "forms.soft.smooth": "Glatt",
-  "forms.soft.trim_wall": "Weiche Auswahl ist für Formen mit abgeleiteten Schnittwänden nicht verfügbar. Deaktivieren Sie sie zum Bearbeiten der Form.",
+  "forms.soft.trim_wall": "Die weiche Auswahl erreicht den Rand der Schnittwand. Wählen Sie weiter entfernte Punkte, verkleinern Sie den Radius oder schalten Sie die weiche Auswahl aus.",
   "forms.translation_snap.enabled": "Verschiebungen einrasten",
   "forms.translation_snap.help": "Bewegung in Vielfachen des Schritts ab dem Startpunkt entlang der aktiven Achse oder Ebene. Wirkt vor der weichen Auswahl und beim Extrudieren mit Umschalt. Strg/Cmd setzt das Einrasten aus; Alt ebenfalls, wenn die vorhandene Manipulator-Einstellung dies erlaubt. Drehung, Skalierung und numerische Transformationen behalten ihre Einstellungen.",
   "forms.translation_snap.increment": "Rasterschritt",

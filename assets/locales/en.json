@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "Influence radius",
   "forms.soft.sharp": "Sharp",
   "forms.soft.smooth": "Smooth",
-  "forms.soft.trim_wall": "Soft selection is not available for Forms with derived trim walls. Turn it off to edit the Form.",
+  "forms.soft.trim_wall": "The soft selection reaches the trim wall rim. Select points farther from the rim, reduce the radius or turn off soft selection.",
   "forms.translation_snap.enabled": "Snap translations",
   "forms.translation_snap.help": "Move in multiples of the increment from where the drag began, along the active axis or plane. Applies before soft selection and to Shift extrusion. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference. Rotation, scale and numeric transforms keep their own settings.",
   "forms.translation_snap.increment": "Snap increment",

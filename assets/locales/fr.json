@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "Rayon d’influence",
   "forms.soft.sharp": "Abrupte",
   "forms.soft.smooth": "Lisse",
-  "forms.soft.trim_wall": "La sélection adoucie est indisponible sur les formes munies de parois de découpe dérivées. Désactivez-la pour modifier la forme.",
+  "forms.soft.trim_wall": "La sélection adoucie atteint le bord de la paroi de découpe. Sélectionnez des points plus éloignés du bord, réduisez le rayon ou désactivez la sélection adoucie.",
   "forms.translation_snap.enabled": "Accrocher les translations",
   "forms.translation_snap.help": "Déplace par multiples de l’incrément à partir du début du glissement, le long de l’axe ou du plan actif. S’applique avant la sélection douce et à l’extrusion avec Maj. Ctrl/Cmd désactive l’accrochage ; Alt le désactive aussi si l’option existante du manipulateur est activée. La rotation, l’échelle et les transformations numériques gardent leurs propres réglages.",
   "forms.translation_snap.increment": "Incrément d’accrochage",

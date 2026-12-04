@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "Radio de influencia",
   "forms.soft.sharp": "Nítido",
   "forms.soft.smooth": "Suave",
-  "forms.soft.trim_wall": "La selección suave no está disponible para Forms con muros de corte derivados. Désactívalo para editar el Form.",
+  "forms.soft.trim_wall": "La selección suave alcanza el borde del muro de corte. Selecciona puntos más alejados del borde, reduce el radio o desactiva la selección suave.",
   "forms.translation_snap.enabled": "Activar captura de desplazamientos",
   "forms.translation_snap.help": "Mueve en múltiplos del incremento desde donde comenzó el arrastre, a lo largo del eje o plano activo. Se aplica antes de la selección suave y a la extrusión con Shift. Ctrl/Cmd omite la captura; Alt también la omite cuando está habilitado en la preferencia del manipulador existente. La rotación, escala y transformaciones numéricas mantienen sus propios ajustes.",
   "forms.translation_snap.increment": "Incremento de captura",
