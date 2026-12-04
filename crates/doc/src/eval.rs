@@ -5377,6 +5377,7 @@ impl ModelState {
             && self.kept_separate == before.kept_separate
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
+            && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
