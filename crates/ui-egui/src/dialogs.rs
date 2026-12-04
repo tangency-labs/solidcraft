@@ -2291,6 +2291,11 @@ impl Dialog {
         self.inputs.get(self.active)
     }
 
+    /// Solid Extrude can use multiple coplanar body faces together as profiles.
+    pub(crate) fn coplanar_face_profiles(&self, input: usize) -> Option<&SelInput> {
+        if input == 0 && matches!(self.kind, Kind::Extrude { thin: false, .. }) { self.inputs.first() } else { None }
+    }
+
     fn pattern_skip_command(&self) -> Option<&'static str> {
         match self.kind {
             Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } if !self.pattern_uses_components() => {
@@ -2590,15 +2595,31 @@ impl Dialog {
         })
     }
 
-    /// Whether a click that would take `face` into the active input takes a profile behind it
-    /// instead: an input taking profiles takes the closed region of a shown sketch under the
-    /// pointer even where a body's face hides it, as where a sketch on a plane runs through a
-    /// part. Before, only a click right beside the sketch's lines reached it there. A face that
-    /// is Extrude's automatic To Object stays the target; Select Other still offers the face.
-    pub(crate) fn profile_behind(&self, s: &Session, face: &Hit, picked: &Sel) -> bool {
-        self.active_input().is_some_and(|i| i.accept & selection::PROFILES != 0)
-            && matches!((face, picked), (Hit::Face { .. }, Sel::Face { .. }))
-            && self.extrude_target(s, face).is_none()
+    /// A shown region behind a face is still a profile pick. With automatic To Object
+    /// armed, keep collecting new regions on the selected plane before taking a target.
+    pub(crate) fn profile_behind(&self, s: &Session, face: &Hit, profile: &Sel) -> bool {
+        let Some(input) = self.active_input().filter(|i| i.accept & selection::PROFILES != 0) else { return false };
+        if self.extrude_target(s, face).is_none() {
+            return true;
+        }
+        if input.items.iter().any(|item| selection::same_item(item, profile)) {
+            return false;
+        }
+        // Extrude's region indices belong to one sketch. Picking a different sketch would replace them.
+        if let Sel::Profile { sketch, .. } = profile
+            && let Some(existing) = input.items.iter().find_map(|p| match p {
+                Sel::Profile { sketch, .. } => Some(sketch),
+                _ => None,
+            })
+        {
+            return existing == sketch;
+        }
+        input
+            .items
+            .first()
+            .and_then(|p| profile_plane(s, p))
+            .zip(profile_plane(s, profile))
+            .is_some_and(|(a, b)| solidcraft_kernel::planar::same_plane(&a, &b))
     }
 
     /// With automatic To Object enabled and profiles picked, a face or vertex off their plane,
@@ -7232,7 +7253,7 @@ pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static 
 
 /// The plane an extrude's picked profiles lie in: the first pick's sketch plane (a profile's or a
 /// thin extrude's curve's), or its planar face.
-fn profile_plane(s: &Session, first: &Sel) -> Option<solidcore_record::Plane> {
+pub(crate) fn profile_plane(s: &Session, first: &Sel) -> Option<solidcore_record::Plane> {
     let st = crate::open_meshing::session_world(s);
     match first {
         Sel::Profile { sketch, .. } => st.sketch(*sketch).map(|ss| ss.plane),
