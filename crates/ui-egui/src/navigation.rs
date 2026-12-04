@@ -782,6 +782,30 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
+/// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
+/// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
+/// requested camera, free orbit and spin set aside, then give the design camera back. `cam`
+/// takes what the navigation did.
+pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Camera, navigate: impl FnOnce(&mut SolveApp)) {
+    let design = std::mem::replace(&mut app.cam, *cam);
+    let perspective = std::mem::replace(&mut app.ui.perspective, false);
+    let up = app.ui.up_axis;
+    let animation = app.cam_anim.take();
+    let pending = app.pending_fit.take();
+    let request = app.session.camera.take();
+    let free = app.viewport.orbit_free.take();
+    let spin = std::mem::replace(&mut app.viewport.spin, false);
+    navigate(app);
+    *cam = std::mem::replace(&mut app.cam, design);
+    app.ui.perspective = perspective;
+    app.ui.up_axis = up;
+    app.cam_anim = animation;
+    app.pending_fit = pending;
+    app.session.camera = request;
+    app.viewport.orbit_free = free;
+    app.viewport.spin = spin;
+}
+
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
 /// their focused editors, including on release after the pointer has crossed a field.
 fn consume_middle_paste(app: &SolveApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {
@@ -926,9 +950,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none()
-        // A finger held still selects from then on (`select_other::track_hold`), not orbits.
-        && !crate::select_other::holding(app);
+        && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
@@ -947,7 +969,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }))
         });
     }
-    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now };
+    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
@@ -2135,14 +2157,15 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
-/// What the platform's input says about this frame's touches beyond egui's events
-/// (`pencil::filter` reads it from `input_sources`).
+/// The contacts a view can navigate with, and whether a hold owns one pointer's motion.
 #[derive(Clone, Copy, Default)]
 struct TouchSources<'a> {
     /// Touches to leave out: palms.
     ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
     /// Touches left out until now that join the gesture this frame, where each is now.
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
+    /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
+    holding: bool,
 }
 
 impl TouchNavigation {
@@ -2274,6 +2297,7 @@ impl TouchNavigation {
                 self.multiple = true;
                 self.mode = Some(NavMode::Pan);
             } else if !self.multiple
+                && !sources.holding
                 && let Some(origin) = self.origin
             {
                 let distance =
@@ -5378,7 +5402,7 @@ mod tests {
         let mut time = 0.0;
         let mut touch = super::TouchNavigation::default();
         let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
-        let sources = super::TouchSources { ignore: &palm, promote: &[] };
+        let sources = super::TouchSources { ignore: &palm, promote: &[], ..Default::default() };
         touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, sources);
         for step in 1..6 {
             let x = 300.0 + 20.0 * step as f32;
@@ -5404,7 +5428,7 @@ mod tests {
             vec![finger(1, Start, 300.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &palm, promote: &[] },
+            super::TouchSources { ignore: &palm, promote: &[], ..Default::default() },
         );
         let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
         touch_motion_frame_with(
@@ -5413,7 +5437,7 @@ mod tests {
             vec![finger(2, Start, 400.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &[], promote: &promote },
+            super::TouchSources { ignore: &[], promote: &promote, ..Default::default() },
         );
         assert_eq!(touch.contacts.len(), 2);
         let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);

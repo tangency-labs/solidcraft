@@ -3,6 +3,8 @@
 //! With the preference on:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
+//! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
+//!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
 //! - a finger that goes down in the open view never clicks there: the press the browser makes
@@ -396,10 +398,21 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
     raw.events = kept;
 }
 
+/// A pen tap at `p`, while the Line tool's chain has drawn a segment, ends the chain when nothing
+/// snaps under the pen: no sketch point, crossing, midpoint or model vertex. The grid and
+/// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
+/// point still draws to it, so an outline can close.
+pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    app.preferences.pencil_mode
+        && is_pen_release(app.pen_release, p)
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
+        && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
+}
+
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on
 /// it (the view turns to face it as New Sketch does); on a curved face, select it and zoom to it
 /// (Zoom to Selection). Only with nothing else under way: no tool, window or open sketch. Returns
-/// whether a sketch started.
+/// whether the finger action was handled.
 pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     if app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() {
         return false;
@@ -416,7 +429,7 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
         && crate::dialogs::planar_face(&app.session, body, *index).is_none()
     {
         app.animate_view("fit");
-        return false;
+        return true;
     }
     match crate::dialogs::start_sketch(app, &face) {
         Ok(()) => true,

@@ -237,7 +237,14 @@ fn bytes(scene: &Scene) -> String {
 
 /// `record`'s title block text with no cells, in the built-in font: its labels only.
 fn labels(record: &Sheet) -> Set {
-    block_text(record, &Lettering { units: String::new(), language: String::new(), font: String::new() }, &[], true).unwrap().0
+    block_text(
+        record,
+        &Lettering { units: String::new(), length_format: Default::default(), language: String::new(), font: String::new() },
+        &[],
+        true,
+    )
+    .unwrap()
+    .0
 }
 
 /// `group` without its text: a title block's lines and symbol, as its layout draws them.
@@ -1212,6 +1219,27 @@ fn a_dimensions_text_waits_for_its_font_off_the_windows_thread() {
     drop(hold);
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
     assert!(!s.drawing_scenes.dimensions[&added].drawn.pending);
+}
+
+/// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
+/// sheet's dimensions again, as a change of units does, instead of keeping the numbers drawn before.
+/// 100 mm is 3.94 in as a decimal and 3 15/16 in as sixteenths.
+#[test]
+fn changing_the_length_format_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    let added = run(&mut s, "drawing.dimension.add", p)["dimension"].as_str().and_then(ids::decode).unwrap();
+    let text = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": ids::encode(added)}))["text"].as_str().map(str::to_owned);
+    let decimal = settled(&mut s, sheet);
+    assert_eq!(text(&mut s).as_deref(), Some("3.94"));
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    let fractional = settled(&mut s, sheet);
+    assert_eq!(text(&mut s).as_deref(), Some("3 15/16"));
+    assert_ne!(bytes(&fractional.scene), bytes(&decimal.scene), "the sheet was drawn again");
+    assert_eq!(bytes(&fractional.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&decimal.scene), "and back");
 }
 
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
