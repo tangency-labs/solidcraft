@@ -14,6 +14,8 @@ macro_rules! appearance_preferences {
             background_image: String = String::new(), PAGE_APPEARANCE;
             /// Colour vision mode (#778): `off`, `protan`, `deutan` or `tritan`.
             color_vision: solidcraft_theme::ColorVision = solidcraft_theme::ColorVision::Off, PAGE_APPEARANCE;
+            /// Keep the horizontal History scrollbar at its thin width when hovered.
+            history_fixed_scrollbar: bool = false, PAGE_APPEARANCE;
             /// The application bar's logo in the theme's accent instead of the theme's logo colours.
             logo_accent: bool = false, PAGE_APPEARANCE;
             /// `dark`, `light` or `system` (follow the operating system), or a theme file's id: a

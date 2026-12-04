@@ -1478,6 +1478,11 @@ fn bar(app: &SolveApp, floating: bool) -> history_bar::Bar<'static> {
 /// The shared host already supplies the title and declared playback controls.
 pub(crate) fn panel_inline(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::sync_reveals(app);
+    if app.preferences.history_fixed_scrollbar && ui.spacing().scroll.floating {
+        let scroll = &mut ui.spacing_mut().scroll;
+        // egui uses the expanded width for hit testing even before the bar expands.
+        scroll.bar_width = scroll.floating_width;
+    }
     timeline_strip(app, ui, true, ui.max_rect().left());
 }
 
