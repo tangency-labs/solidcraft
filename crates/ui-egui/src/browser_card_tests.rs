@@ -2681,3 +2681,15 @@ fn activating_a_component_folds_the_others_when_the_preference_is_on() {
     h.frames(3);
     assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
 }
+
+/// Collapse All and Expand All are rows of the Browser panel's ⋯ menu too (#26235).
+#[test]
+fn the_browser_menu_folds_and_opens_the_whole_tree() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", serde_json::json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    h.frames(3);
+    crate::browser::menu_action(&mut h.app, "collapse-all").unwrap();
+    assert!(!crate::browser::is_open(&h.app, "c0/bodies", true), "folded");
+    crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
+    assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "opened");
+}

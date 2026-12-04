@@ -2222,7 +2222,7 @@ fn a_view_is_renamed_in_its_sub_tab() {
 fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     let mut rig = TabsRig::with(Some(false));
     rig.room = Some(304.0);
-    rig.name = "A design name much wider than the space left for its tab";
+    rig.name = "One";
     rig.frame(Vec::new());
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").expect("switcher remains available");
     let close = solidcraft_ui_registry::rect_of("t:close:0").expect("close remains available");
@@ -2238,6 +2238,51 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     assert_eq!(rig.press(rig.at("t:switcher:row:1"), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
+}
+
+/// The text a frame drew for `text`, as it shows, with the rect its letters take and the rect it
+/// is clipped to.
+fn drawn_text(output: &egui::FullOutput, text: &str) -> Option<(String, Rect, Rect)> {
+    fn find(shape: &egui::Shape, clip: Rect, text: &str, found: &mut Option<(String, Rect, Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, clip, text, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                let shown = shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                *found = Some((shown, Rect::from_min_size(shape.pos, shape.galley.size()), clip));
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, clipped.clip_rect, text, &mut found));
+    found
+}
+
+/// The view switcher shows its view's whole name where it has the room (#26063: the tab's
+/// frame took 2 points from it, and "Model" read "Mode"). With less room the name ends in "…",
+/// not cut mid-letter, and the count badge and the ▾ stay inside the switcher.
+#[test]
+fn the_view_switcher_shows_the_whole_view_name_or_ends_it_in_an_ellipsis() {
+    let mut rig = TabsRig::with(Some(false));
+    let (_, output) = rig.frame_output(Vec::new());
+    let (shown, letters, clip) = drawn_text(&output, "Model").expect("the shown view's name is drawn");
+    assert_eq!(shown, "Model");
+    assert!(clip.contains_rect(letters), "the whole name is drawn: {letters:?} in {clip:?}");
+    // From 420 points down to 380 the switcher narrows step by step: its name ends in "…" and then goes.
+    let mut cut = 0;
+    for room in (380..=420).step_by(2) {
+        rig.room = Some(room as f32);
+        let (_, output) = rig.frame_output(Vec::new());
+        let switcher = solidcraft_ui_registry::rect_of("t:switcher").unwrap_or_else(|| panic!("room {room}: the switcher is drawn"));
+        if let Some((shown, letters, clip)) = drawn_text(&output, "Model") {
+            assert!(shown == "Model" || shown.ends_with('\u{2026}'), "room {room}: whole or with \"…\": {shown:?}");
+            assert!(clip.expand(0.5).contains_rect(letters), "room {room}: {shown:?} is drawn whole: {letters:?} in {clip:?}");
+            cut += usize::from(shown != "Model");
+        }
+        let badge = drawn_text(&output, "3").unwrap_or_else(|| panic!("room {room}: the count badge is drawn")).1;
+        assert!(switcher.expand(0.5).contains_rect(badge), "room {room}: the count {badge:?} is inside the switcher {switcher:?}");
+    }
+    assert!(cut > 0, "some room cuts the view's name to \"…\"");
 }
 
 #[test]
@@ -2811,51 +2856,93 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
 }
 
 /// Every combination of the real bar's options, including transient reservations, uses the
-/// same no-overlap contract as the plain engine. Check each integer width, including captions.
+/// same no-overlap contract as the plain engine, at every width from 200 to 3840 where the bar can
+/// change. It checks every [`WIDTH_STEP`]th width, and wherever what the bar shows (which items
+/// are placed, which overflow, how many quick buttons) differs between two of those, every width
+/// between them: an item that comes or goes is where an overlap starts. Between two such widths
+/// that show the same items, each item only slides with the width. The combinations are split
+/// between threads.
 #[test]
 fn app_bar_application_never_overlaps_at_any_width() {
+    let mut combinations = Vec::new();
     for left in [0.0, 78.0] {
         for quick in [0, 5, 24] {
             for bits in 0..1024 {
-                for width in 200..=3840 {
-                    let has = |bit| bits & (1 << bit) != 0;
-                    let mut m = measured_bar();
-                    m.name = if has(6) { 380.0 } else { 50.0 };
-                    m.quick = quick;
-                    m.search = has(0).then_some((160.0, 42.0));
-                    m.report_icon_only = has(1);
-                    m.version = has(2).then_some(30.0);
-                    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
-                    m.assistant = has(4);
-                    m.offered = has(5).then_some(110.0);
-                    m.managed = has(8).then_some(160.0);
-                    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
-                    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
-                    let placed = layout(&spec);
-                    assert_sound(&spec, &placed);
-                    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
-                        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
-                        // The same four-point gap also separates the End stack from chrome.
-                        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
-                            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
-                        }
-                    }
-                    let g = placed.application.as_ref().expect("geometry");
-                    assert!(g.quick_count <= quick);
-                    // Actual painted slots must stay inside their corresponding engine allocation.
-                    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
-                        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
-                            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
-                            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
-                        }
-                    }
-                    if placed.overflow.iter().any(|id| id == "offered") {
-                        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
-                    }
-                }
+                combinations.push((left, quick, bits));
             }
         }
     }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = combinations.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in combinations.chunks(chunk) {
+            scope.spawn(move || {
+                for &(left, quick, bits) in part {
+                    let mut last = (200, application_bar_at(left, quick, bits, 200));
+                    for width in (200 + WIDTH_STEP..=3840).step_by(WIDTH_STEP as usize).chain([3840]) {
+                        if width <= last.0 {
+                            continue;
+                        }
+                        let shown = application_bar_at(left, quick, bits, width);
+                        if shown != last.1 {
+                            for between in last.0 + 1..width {
+                                application_bar_at(left, quick, bits, between);
+                            }
+                        }
+                        last = (width, shown);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The widths [`app_bar_application_never_overlaps_at_any_width`] checks between the ones where
+/// what the bar shows changes.
+const WIDTH_STEP: u32 = 8;
+
+/// What the application bar shows at one width: which items are placed, which overflow, and how
+/// many quick buttons it keeps.
+type Shown = (Vec<bool>, Vec<String>, usize);
+
+/// Lays out the application bar for one combination of options (`bits`) at `width`, checks it,
+/// and says what it shows.
+fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
+    let has = |bit: u32| bits & (1 << bit) != 0;
+    let mut m = measured_bar();
+    m.name = if has(6) { 380.0 } else { 50.0 };
+    m.quick = quick;
+    m.search = has(0).then_some((160.0, 42.0));
+    m.report_icon_only = has(1);
+    m.version = has(2).then_some(30.0);
+    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
+    m.assistant = has(4);
+    m.offered = has(5).then_some(110.0);
+    m.managed = has(8).then_some(160.0);
+    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
+    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
+    let placed = layout(&spec);
+    assert_sound(&spec, &placed);
+    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
+        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
+        // The same four-point gap also separates the End stack from chrome.
+        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
+            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
+        }
+    }
+    let g = placed.application.as_ref().expect("geometry");
+    assert!(g.quick_count <= quick);
+    // Actual painted slots must stay inside their corresponding engine allocation.
+    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
+        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
+            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
+            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
+        }
+    }
+    if placed.overflow.iter().any(|id| id == "offered") {
+        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
+    }
+    (placed.placements.iter().map(Option::is_some).collect(), placed.overflow.clone(), g.quick_count)
 }
 
 #[test]

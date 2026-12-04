@@ -65,6 +65,14 @@
 //!   in under a boss near the rim) comes off and goes back on the same way
 //!   (`reached_features`, `round_reaches`); taking it off or putting it back failing, the
 //!   move goes as without it (the body rolled back), so it never refuses a move that builds.
+//! - **Holes through a moved plane** (not in the fork, #24675): where a move with a plain hole
+//!   opening on a moved plane or its round refuses (a cone's top raised until its narrowing
+//!   wall passes through the hole, so the hole's rim and the top's outer rim cross), the move
+//!   is made again from the body as it was: the blends taken off, the hole filled (its mouth
+//!   capped with the plane), the faces moved and the blends put back, and the hole drilled
+//!   again from its floor up past the plane's new place (`holes`). A plain hole is one
+//!   cylinder wall about an axis along the plane's normal and one flat floor. That failing
+//!   too, the first refusal stands.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -159,6 +167,8 @@ use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
+
+mod holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -1175,6 +1185,7 @@ fn passed_features(
     b: &Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
+    excluded: &[FaceId],
     tol: f64,
 ) -> Result<Vec<Vec<FaceId>>> {
     use crate::offset::offset_executive::reach;
@@ -1186,7 +1197,7 @@ fn passed_features(
         };
         let mut beyond = Vec::new();
         for &f in &all {
-            if faces.contains(&f) || found.iter().any(|c| c.contains(&f)) {
+            if faces.contains(&f) || excluded.contains(&f) || found.iter().any(|c| c.contains(&f)) {
                 continue;
             }
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
@@ -2129,21 +2140,40 @@ impl OffsetFacesExecutive {
         }
         let tol = b.tolerance();
         // (not in the fork, #18252) a feature the move passes whole (a notch through a drafted
-        // side's rim, past which the side leans in): off first, for good
-        let passed = passed_features(k, b, faces, &surfaces, tol)?;
-        if let Some(feature) = passed.first() {
-            let tried = b.with_rollback(
-                |b| self.move_onto_past(k, b, faces, &surfaces, feature),
-                Result::is_ok,
-            );
-            match tried {
-                Ok(()) => return Ok(()),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // not taken off, or the move without it failed: the move as before
-                Err(_) => {
-                    self.refusal = OffsetFacesRefusal::None;
-                    self.reason.clear();
-                    self.followed = 0;
+        // side's rim, past which the side leans in): off first, for good. Tangent blends that
+        // follow the moved faces (such as concave root rounds, which lie on the outward side of
+        // an inward-leaning draft face) are never passed features (#26102). If `collect` fails
+        // with an ordinary error, skip the passed-feature pass rather than risking removal of a
+        // tangent blend, letting the main `collect` call below handle the error.
+        let followed_blends = match self.collect(k, b, faces, tol) {
+            Ok(blends) => Some(
+                blends
+                    .into_iter()
+                    .filter_map(|rb| rb.blend)
+                    .collect::<Vec<_>>(),
+            ),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        if let Some(excluded) = followed_blends {
+            let passed = passed_features(k, b, faces, &surfaces, &excluded, tol)?;
+            if let Some(feature) = passed.first() {
+                let tried = b.with_rollback(
+                    |b| self.move_onto_past(k, b, faces, &surfaces, feature),
+                    Result::is_ok,
+                );
+                match tried {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // not taken off, or the move without it failed: the move as before
+                    Err(_) => {
+                        self.refusal = OffsetFacesRefusal::None;
+                        self.reason.clear();
+                        self.followed = 0;
+                    }
                 }
             }
         }
@@ -2354,6 +2384,36 @@ impl OffsetFacesExecutive {
         let features = self.standing_features(k, b, faces, tol, StandsOn::Moved)?;
         if !features.is_empty() {
             return self.move_without_features(k, b, &features, Move::By { distance, tol }, tol);
+        }
+
+        // (not in the fork, #24675) with a plain hole opening on a moved plane, a move that
+        // refuses is made again from the body as it was, the holes filled first and drilled
+        // again after (`holes`); that failing too, the first refusal stands
+        if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
+            let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
+            let blends = self.collect(k, b, faces, tol)?;
+            let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e) => e,
+            };
+            let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+            crate::topology::brep::p10::remove_all_topology(k, b)?;
+            b.refresh_cached_topology();
+            crate::boolean::merge::p3::combine_brep(k, b, &kept, None, None, true)?;
+            b.refresh_cached_topology();
+            self.refusal = OffsetFacesRefusal::None;
+            self.reason.clear();
+            return match self.move_without_holes(k, b, distance, tol) {
+                Ok(()) => Ok(()),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => {
+                    self.refusal = refusal;
+                    self.reason = reason;
+                    self.followed = followed;
+                    Err(first)
+                }
+            };
         }
 
         // 1. The blends that follow.

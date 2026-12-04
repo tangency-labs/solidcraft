@@ -965,6 +965,51 @@ fn offset_takes_two_separate_rectangles_and_a_circle_into_one_offset() {
     assert_eq!(chains, [(4, true), (4, true), (1, true)], "each shape is one closed chain");
 }
 
+/// Exercise the real viewport picker on closed curved boundaries, both before opening
+/// Offset and while its Curves input is active. Slot caps must be curves, just like circles.
+#[test]
+fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
+    for slot in [false, true] {
+        for preselect in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.look_at_anim = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            let (command, params, at, count) = if slot {
+                ("sketch.slot.center_to_center", json!({"p0": [-40, 0], "p1": [-20, 0], "width": 10}), [-45, 0], 4)
+            } else {
+                ("sketch.circle.center", json!({"center": [-30, 0], "radius": 5}), [-35, 0], 1)
+            };
+            h.app.run(command, params).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.camera", json!({"target": [-40, 0, 0], "distance": 150}));
+            h.settle();
+            if preselect {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+                assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }]));
+            }
+            h.step(&json!({"start": "sketch.offset"})).unwrap();
+            if !preselect {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+            }
+            if let Kind::SketchModify(Mod::Offset { distance, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+                *distance = "1 mm".into();
+            }
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs[0].items.len(), 1, "slot={slot}, preselect={preselect}");
+            assert!(apply_commands(&h.app, d).is_ok(), "a curved pick enables Offset");
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(h.app.dialog.is_none(), "slot={slot}, preselect={preselect}: {:?}", h.app.status);
+            let state = h.app.session.model.state();
+            let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sk.offsets.len(), 1);
+            assert_eq!(sk.offsets[0].sources.len(), count, "Chain includes the whole closed boundary");
+            assert!(sk.offsets[0].closed);
+        }
+    }
+}
+
 /// A circle closes a shape of its own with no corner, so it keeps nothing out of the Offset.
 #[test]
 fn offset_takes_other_curves_after_a_circle_or_with_chain_off() {
