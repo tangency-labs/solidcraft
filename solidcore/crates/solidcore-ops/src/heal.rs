@@ -146,6 +146,30 @@ fn refusal_text(r: &Refusal) -> String {
             "the edge's curve, a piece of no length cut out, has no certified bound to its face"
                 .into()
         }
+        Refusal::TrimFailed { cut } => {
+            if *cut {
+                "remaking a trim after cutting a piece of no length out of the edge's curve failed"
+                    .into()
+            } else {
+                "remaking a trim after the edit failed".into()
+            }
+        }
+        Refusal::TrimWouldGrow { cut } => {
+            if *cut {
+                "cutting a piece of no length out of the edge's curve would grow a tolerance"
+                    .into()
+            } else {
+                "remaking a trim after the edit would grow a tolerance".into()
+            }
+        }
+        Refusal::CheckRegressed { cut } => {
+            if *cut {
+                "cutting a piece of no length out of the edge's curve would fail an additional check"
+                    .into()
+            } else {
+                "the edit would fail an additional check".into()
+            }
+        }
     }
 }
 
@@ -207,12 +231,13 @@ pub fn heal_tolerance_defects(
         why_not: None,
     };
     let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, copies, tolerances) = {
+        let (mut a, mut expect_copy, copies, tolerances) = {
             let g = body.lock();
             if order.faces.iter().any(|&f| g.face(f).is_err()) {
                 return Ok(Err(Error::Argument));
             }
             let (a, map) = brep_copy_mapped(k, &g)?;
+            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
                 _ => None,
@@ -231,9 +256,9 @@ pub fn heal_tolerance_defects(
                     tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
                 }
             }
-            (a, copies, tolerances)
+            (a, expect_copy, copies, tolerances)
         };
-        let expect = Expect::of(k, &mut a)?;
+        let expect = Expect::of(k, &mut expect_copy)?;
         let healed = match edit_brep(k, &mut a, |k, b, scope| {
             heal_short_edges_and_slivers(k, b, scope.env)
         }) {
@@ -572,4 +597,50 @@ pub fn repair_bad_gaps(
         }),
         report,
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::heal_tolerance_defects;
+    use crate::{Body, Order};
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::{Kernel, Point3, Vec3};
+
+    #[test]
+    fn missing_trim_on_unrelated_edge_does_not_reject_heal_as_grown_tolerance() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e0 = b.edge_list()[0];
+        let eu0 = b.edge(e0).unwrap().edgeuses[0];
+        eu1::delete_uv_trim_curve(&mut b, eu0).unwrap();
+        let shift = Axis2Placement::new(
+            Point3::new(2.0e-5, 2.0e-5, 2.0e-5),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        b.edge_mut(e0)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .transform(&k, &shift, None)
+            .unwrap();
+        b.edge_mut(e0).unwrap().tolerance = 1e-6;
+        let order = Order {
+            faces: b.face_list().to_vec(),
+            edges: b.edge_list().to_vec(),
+            vertices: b.vertex_list().to_vec(),
+            split_edges: 0,
+        };
+        let body = Body::new(b);
+        let (healed, report) = heal_tolerance_defects(&body, &order).unwrap();
+        assert!(healed.is_none());
+        assert_eq!(
+            report.why_not.as_deref(),
+            Some("nothing the heal takes could be proved")
+        );
+    }
 }
