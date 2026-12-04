@@ -268,7 +268,7 @@ jobs:
           runs=$(gh api "$api?head_sha=$BASE_SHA&event=push&branch=main&status=success&per_page=5" --jq "$pick" &&
                  gh api "$api?event=push&branch=main&status=success&created=<=$when&per_page=20" --jq "$pick" &&
                  gh api "$api?event=push&branch=main&status=success&per_page=20" --jq "$pick") || warn "main's rig runs could not be listed."
-          found= older=
+          found='' older=''
           while read -r id sha; do
             [ -n "$id" ] || continue
             if [ "$sha" != "$BASE_SHA" ]; then
@@ -297,7 +297,7 @@ jobs:
             mkdir -p "$out/results/$area" && cp "$f" "$out/results/$area/results.json"
           done
           rm -rf "$out/download"
-          ls "$out/results" | grep -q . || warn "main's run $id kept no results."
+          compgen -G "$out/results/*" > /dev/null || warn "main's run $id kept no results."
           # The base's accepted slowdowns: history, not this change's acceptances.
           git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
           if [ -f "$out/OLDER" ]; then
