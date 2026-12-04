@@ -5091,7 +5091,7 @@ fn two_distance_fillet_reopens_and_rebuilds() {
     let round = reopened.doc.find_feature("Round").unwrap();
     assert!(matches!(&round.kind, solidcraft_doc::FeatureKind::Fillet {
         style: solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: true }, ..
-    } if distance2.to_string() == "side"));
+    } if distance2.as_str() == "side"));
     let expected = |d: f64| 21.0 * 13.0 * 9.0 - 13.0 * 5.0 * d * (1.0 - PI / 4.0);
     assert!((volume(&mut reopened) - expected(2.0)).abs() < 1e-3);
     run(&mut reopened, "parameters.change", json!({"name":"side","expression":"3 mm"}));
