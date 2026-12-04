@@ -83,6 +83,46 @@ pub fn rigor() -> Rigor {
     RIGOR.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// A failure of this thread's work is run again certified ([`CertifiedRetry`]).
+    static RETRY_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a failure of this thread's work is run again certified: the evaluation runs a
+/// feature that fails with "Certify geometry" off once more with the proofs, and reports that
+/// run's result. A refusal of the fast run is never shown, so the work that only words a refusal
+/// (a shell's search for a thinner wall that builds) is left to the certified run, whose refusal
+/// is the one reported. Dropped, the thread's own setting is back, also on a panic.
+#[must_use = "the scope ends when the value is dropped"]
+pub struct CertifiedRetry(bool);
+
+impl CertifiedRetry {
+    /// A failure of this thread's work from now on is run again certified when `retried`.
+    pub fn follows(retried: bool) -> Self {
+        Self(RETRY_FOLLOWS.with(|c| c.replace(retried)))
+    }
+}
+
+impl Drop for CertifiedRetry {
+    fn drop(&mut self) {
+        RETRY_FOLLOWS.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with its failures run again certified ([`CertifiedRetry`]).
+pub fn with_certified_retry<R>(f: impl FnOnce() -> R) -> R {
+    let _retried = CertifiedRetry::follows(true);
+    f()
+}
+
+/// Whether a refusal of this thread's work now is dropped for a certified run of the same work
+/// ([`CertifiedRetry`]): fast work inside it. Certified work is never run again, so its
+/// refusals are always worded in full.
+#[must_use]
+pub(crate) fn certified_retry_follows() -> bool {
+    rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
+}
+
 /// Sets this thread's rigor, and tells the kernels the router reaches, giving the one before.
 fn set(rigor: Rigor) -> Rigor {
     crate::backend::Solidcore.set_thread_rigor(rigor);
