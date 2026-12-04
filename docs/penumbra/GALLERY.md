@@ -38,6 +38,7 @@ The cards are made from archived actual renderer outputs or explicitly labeled e
 | ![Finite emitter extent](gallery/caustic-emitter-extent.jpg) | Two physical rectangular lamp sizes give different receiver patterns. |
 | ![Caustic occluder controls](gallery/caustic-occluder.jpg) | One optical rig with an open path, an opaque stop before the glass, or an opaque stop after the glass. |
 | ![Independent RGB light panels](gallery/two-panel-color.jpg) | Neutral and independent colored light panels with channel/placement controls. RGB, not spectral tracing. |
+| ![Original Opus point and spot lights on a test receiver](gallery/opus-punctual-receiver.jpg) | Native Lambert test receiver for the complete authored eleven-light rig, with separate punctual and area controls. Not the full assembly. |
 | ![Amber absorption through glass](gallery/amber-caustic-absorption.jpg) | Native receiver showing the attenuation change through tinted glass at fixed refractive index. |
 | ![Wavelength-controlled receiver](gallery/spectral-receiver.jpg) | Three native receiver passes fed certified wavelength-specific flux. |
 | ![Five Opus motion poses](gallery/opus-motion-pilot.jpg) | Real Radeon source frames for a camera/light/rotor pilot, not the final 4K sequence. |

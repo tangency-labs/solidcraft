@@ -17,6 +17,7 @@ pub(super) const NODE_BYTES: u64 = 32;
 #[derive(Clone, Copy)]
 pub(super) enum Light {
     Rectangle { position: V3, half_u: V3, half_v: V3, radiance: V3 },
+    Punctual { position: V3, strength: V3, reference_sq: f32, minimum_sq: f32, axis: V3, cone: Option<[f32;2]> },
 }
 pub(super) struct Studio {
     pub(super) environment: V3,
@@ -322,6 +323,23 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
             return Err("studio exceeds 16 lights or has invalid environment radiance".into());
         }
         for light in &studio.lights {
+            if let Light::Punctual { position, strength, reference_sq, minimum_sq, axis, cone } = *light {
+                if !bounded(position) || !nonnegative(strength)
+                    || !reference_sq.is_finite() || !minimum_sq.is_finite()
+                    || minimum_sq <= 0.0 || reference_sq < minimum_sq || !bounded(axis)
+                    || cone.is_some_and(|[out,inner]| !out.is_finite() || !inner.is_finite() || inner <= out)
+                {
+                    return Err("invalid or unrepresentable punctual emitter".into());
+                }
+                // Fourth component zero marks a point; it cannot be hit by
+                // camera/BSDF continuations or enter area-light MIS.
+                vec4(&mut data, position, 0.0);
+                vec4(&mut data, strength, 0.0);
+                vec4(&mut data, axis, minimum_sq);
+                let [out,inner]=cone.unwrap_or([0.0,1.0]);
+                vec4(&mut data, [reference_sq,out,inner], f32::from(u8::from(cone.is_some())));
+                continue;
+            }
             let (pos, rgb, u, v, area) = match *light {
                 Light::Rectangle { position, half_u, half_v, radiance } => {
                     let n = cross(half_u, half_v);
@@ -335,6 +353,7 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
                     }
                     (position, radiance, half_u, half_v, area)
                 }
+                Light::Punctual { .. } => unreachable!("already packed punctual emitter"),
             };
             if !bounded(pos) || !nonnegative(rgb) {
                 return Err("invalid light position, intensity or radiance".into());

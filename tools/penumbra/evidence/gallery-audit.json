@@ -1,5 +1,5 @@
 {
-  "cards": 25,
+  "cards": 26,
   "items": [
     {
       "file": "first-wavefront-prototypes.jpg",
@@ -176,6 +176,14 @@
         339
       ],
       "sha256": "0809bf07196cfbb99a0af2a6deb8fad601c7d956ac13239d97845b81ec69fc2a"
+    },
+    {
+      "file": "opus-punctual-receiver.jpg",
+      "dimensions": [
+        855,
+        590
+      ],
+      "sha256": "b09a9d5fa9c9955e336070a24bedd4c9362d51c1f553b51d0b3e1321f26229db"
     },
     {
       "file": "amber-caustic-absorption.jpg",

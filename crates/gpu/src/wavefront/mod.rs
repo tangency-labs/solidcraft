@@ -1012,15 +1012,15 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
         return Ok((Studio { environment: [0.08; 3], lights: Vec::new(), glossy_direct_mis: false }, [0.0, 0.6, 0.8], [1.4; 3]));
     };
     if s.sun.is_some()
-        || !s.punctual_lights.is_empty()
         || s.directional_lights.iter().count() > 1
-        || (s.directional_lights.iter().next().is_some() && s.area_lights.iter().next().is_some())
+        || (s.directional_lights.iter().next().is_some()
+            && (s.area_lights.iter().next().is_some() || !s.punctual_lights.is_empty()))
     {
         return Err(invalid(
-            "experimental Render v2 host accepts rectangular lights or one hard directional light; no mixed, sun-disk or punctual studio yet",
+            "Penumbra supports mixed rectangle/point/spot light rigs or one separate hard directional light; no sun disk",
         ));
     }
-    let lights = s
+    let mut lights = s
         .area_lights
         .iter()
         .map(|l| {
@@ -1032,6 +1032,26 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    for l in s.punctual_lights.iter() {
+        l.validate_gpu()?;
+        let p=Vec3::new(l.position_mm[0],l.position_mm[1],l.position_mm[2]);
+        let ratio=l.reference_distance_mm/l.minimum_distance_mm;
+        let strength=l.color.map(|color|color*l.intensity);
+        if strength.into_iter().any(|c|c*ratio*ratio>1.0e12) {
+            return Err(invalid("Penumbra punctual light exceeds the bounded incident radiance"));
+        }
+        let (axis,cone)=if let Some(c)=l.cone{
+            let [x,y,z]=c.emitted_axis;
+            let unit=Vec3::new(x,y,z).normalized().ok_or_else(||invalid("invalid spot emitted axis"))?;
+            (vec(unit),Some([c.outer_half_angle_radians.cos() as f32,c.inner_half_angle_radians.cos() as f32]))
+        }else{([0.;3],None)};
+        lights.push(Light::Punctual{
+            position:bounded(p-origin)?,strength:strength.map(|c|c as f32),
+            reference_sq:l.reference_distance_mm.powi(2) as f32,minimum_sq:l.minimum_distance_mm.powi(2) as f32,
+            axis,cone,
+        });
+    }
+    if lights.len()>core::LIGHT_CAP {return Err(invalid("Penumbra supports at most 16 finite emitters"));}
     let (direction, rgb) = if let Some(l) = s.directional_lights.iter().next() {
         let d = Vec3::new(l.direction[0], l.direction[1], l.direction[2]).normalized().ok_or_else(|| invalid("invalid directional light"))?;
         (vec(d), l.color.map(|c| (c * l.intensity) as f32))
@@ -1046,12 +1066,12 @@ fn camera(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_r
     }
     for g in glass {
         for light in &studio.lights {
-            let &Light::Rectangle { position, half_u, half_v, .. } = light;
-            if !(0..3).any(|k| {
-                let half_extent = half_u[k].abs() + half_v[k].abs();
-                position[k] + half_extent < g.lo[k] || g.hi[k] < position[k] - half_extent
-            }) {
-                return Err(invalid("Penumbra requires rectangular light bounds disjoint from the glass volume"));
+            let (position,extent)=match *light{
+                Light::Rectangle{position,half_u,half_v,..}=>(position,std::array::from_fn::<_,3,_>(|k|half_u[k].abs()+half_v[k].abs())),
+                Light::Punctual{position,..}=>(position,[0.0;3]),
+            };
+            if !(0..3).any(|k| position[k]+extent[k]<g.lo[k] || position[k]-extent[k]>g.hi[k]) {
+                return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
             }
         }
     }

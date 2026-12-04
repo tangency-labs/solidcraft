@@ -68,7 +68,8 @@ fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32
         let area=max(0.0,e.position.w);
         let peak=max(e.rgb.x,max(e.rgb.y,e.rgb.z));
         let geometry=max(1e-12,dot(displacement,displacement)+0.25*area);
-        let w=peak*area/geometry;
+        // A point has radiant intensity rather than emitting area.
+        let w=select(peak*e.v.x/max(e.u.w,geometry),peak*area/geometry,area>0.0);
         proxy[i]=w;
         total+=w;
         if w>dominant_weight {dominant=i;dominant_weight=w;}
@@ -85,7 +86,7 @@ fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32
         // Can still miss narrow apertures; never zero the original support.
         for (var k=0u;k<5u;k++){
             var target_pos=p.position.xyz;
-            if k>0u {
+            if k>0u && p.position.w>0.0 {
                 let corner=k-1u;
                 let u=select(-0.88,0.88,(corner&1u)!=0u);
                 let v=select(-0.88,0.88,(corner&2u)!=0u);
@@ -670,6 +671,7 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.d.w>0.0 && ray.medium.w==0.0 {
         for (var k=0u;k<u32(camera.back.w);k++) {
             let light=studio.lights[k];
+            if light.position.w<=0.0 {continue;}
             let rect=hit_analytic_rect(ray.o.xyz,ray.d.xyz,light);
             let d=dot(rect.xyz-ray.o.xyz,ray.d.xyz);
             if rect.w>0.0 && d<ray.hit.w {
@@ -1074,6 +1076,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let area=light.position.w;
         let ab=vec2<f32>(random(&direct_rng),random(&direct_rng))*2.0-1.0;
         var destination=vec4(light.position.xyz+light.u.xyz*ab.x+light.v.xyz*ab.y,1.0);
+        if area<=0.0 {destination=vec4(light.position.xyz,1.0);}
         var proposal_weight=0.0;
         var proposal_frame=ggx_frame;
         var glossy_weight=0.0;
@@ -1106,6 +1109,11 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             if area>0.0 {
                 let light_normal=normalize(cross(light.u.xyz,light.v.xyz));
                 geometry*=area*max(0.0,dot(light_normal,-omega));
+            } else {
+                // Inverse square at the authored reference distance. Near
+                // samples and outside-spot samples contribute exactly zero.
+                let cone=select(1.0,smoothstep(light.v.y,light.v.z,dot(light.u.xyz,-omega)),light.v.w>0.0);
+                geometry=select(0.0,geometry*light.v.x*cone,r2>=light.u.w);
             }
             if cs>0.0 && geometry>0.0 && (!use_normals || dot(ng,omega)>0.0) {
                 if proposal_weight>0.0 {
