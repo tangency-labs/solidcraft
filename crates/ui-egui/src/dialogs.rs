@@ -2237,7 +2237,7 @@ impl Dialog {
             Kind::PatternRect { .. } if pattern_list => return None,
             Kind::PatternRect { .. } if pattern_reference => return None,
             Kind::PatternRect { extent, .. } if pattern_extent => ("ui.pattern_extent", ValueKind::Length, extent),
-            Kind::PatternRect { spacing, .. } => ("Spacing", ValueKind::Length, spacing),
+            Kind::PatternRect { spacing, .. } => ("ui.pattern_pitch", ValueKind::Length, spacing),
             Kind::PatternCirc { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::Section { offset, .. } => ("Distance", ValueKind::Length, offset),
             Kind::OffsetPlane { .. } if through_point => return None,
