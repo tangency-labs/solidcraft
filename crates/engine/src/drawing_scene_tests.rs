@@ -8522,7 +8522,14 @@ fn a_section_draws_its_cutting_line_arrows_and_letters_on_the_parent() {
     let scene = built(&s, sheet);
     let mark = |view: u64| -> Vec<Item> {
         let patterned = |g: &&Group| g.items.iter().any(|i| matches!(i, Item::Stroke { pattern: Some(_), .. }));
-        scene.scene.groups.iter().filter(|g| g.object == view && g.kind == ObjectKind::ViewLabel).filter(patterned).flat_map(|g| g.items.clone()).collect()
+        scene
+            .scene
+            .groups
+            .iter()
+            .filter(|g| g.object == view && g.kind == ObjectKind::ViewLabel)
+            .filter(patterned)
+            .flat_map(|g| g.items.clone())
+            .collect()
     };
     let wide = LineKind::Visible.width_mm(LineGroup::DEFAULT);
     let tips = |items: &[Item]| -> Vec<Vec<Vec2>> {
