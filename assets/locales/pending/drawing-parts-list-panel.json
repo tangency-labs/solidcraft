@@ -10,7 +10,7 @@
     "ui.drawing_parts_list.renumber": "Neu nummerieren ist in einer Zeichnung noch nicht möglich."
   },
   "en": {
-    "ui.drawing_parts_list.number": "Type a number of millimetres.",
+    "ui.drawing_parts_list.number": "Type a number of millimeters.",
     "ui.drawing_parts_list.place": "Click the sheet to place the parts list. Near a corner of the border, it snaps to that corner.",
     "ui.drawing_parts_list.renumber": "Renumbering from a drawing isn't available yet."
   },

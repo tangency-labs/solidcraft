@@ -3139,27 +3139,49 @@ fn parts_list_panel_applies_its_fields_in_one_step() {
     assert_eq!(table_of(&h, id), before, "the panel shows the list as the undo left it");
 }
 
-/// The panel's Press-in hardware box goes in with Apply, as one undo step, like its other fields: a
-/// new list has the hardware rows, and unticking the box takes them out.
+/// An undo that takes the list away forgets the fields typed for it: a redo brings the list back
+/// as saved, and Apply then changes nothing.
 #[test]
-fn parts_list_panel_applies_its_press_in_hardware_box() {
+fn parts_list_panel_forgets_its_fields_when_an_undo_takes_the_list_away() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    let before = table_of(&h, id);
+    retype(&mut h, "drawing:parts_list:row_height", "12");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(id).is_none(), "the undo takes the list away");
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id), before, "the redone list keeps its saved row height");
+}
+
+/// The panel's Press-in hardware box changes the list at once, as its own undo step, as it did
+/// before the panel had fields: a new list has the hardware rows, and unticking the box takes
+/// them out. Cancel doesn't bring them back, and a typed field waiting for Apply is kept.
+#[test]
+fn parts_list_panel_press_in_hardware_box_changes_the_list_at_once() {
     use solidcraft_engine::doc::drawing::table::Kind;
 
     let hardware = |h: &Harness, id| matches!(table_of(h, id).kind, Kind::PartsList(list) if list.hardware);
     let mut h = assembly_sheet();
     let id = list_with_panel(&mut h);
     assert!(hardware(&h, id), "a new list has the hardware rows");
-    h.step(&json!({"click": {"handle": "drawing:parts_list:press_in_hardware"}})).unwrap();
-    h.frames(2);
-    assert!(hardware(&h, id), "nothing changes before Apply");
+    retype(&mut h, "drawing:parts_list:row_height", "9");
     let steps = h.app.session.undo.len();
-    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:press_in_hardware"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
-    assert!(!hardware(&h, id), "Apply takes the rows out");
-    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(!hardware(&h, id), "the tick takes the rows out");
+    h.step(&json!({"widget": "Apply"})).unwrap();
     h.frames(3);
-    assert_eq!(h.app.session.undo.len(), steps + 1, "nothing new, no step");
+    assert_eq!(table_of(&h, id).table.row_height_mm, 9.0, "the typed row height waited for Apply");
+    h.step(&json!({"click": {"handle": "drawing:parts_list:press_in_hardware"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert!(hardware(&h, id), "Cancel keeps the tick");
 }
 
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
