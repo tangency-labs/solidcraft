@@ -8,6 +8,7 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod drawing_corpus;
 mod drawing_remeasure;
 mod drawing_standards;
 mod external_corpus;
@@ -131,6 +132,11 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
+  drawing-corpus (--manifest FILE | --count N [--seed S]) [--out DIR] [--json-out FILE] [--md-out FILE] [--standards asme,iso] [--timeout SECS] [--jobs N] [--only NAME] [--limit N] [--cli PATH] [--sufficiency-cmd CMD] [--keep-exports] [--no-fail]
+                  run the headless drawing pipeline (ASME B 3rd-angle and ISO A3 1st-angle,
+                  front/top/right + iso, auto dimensions, PDF/SVG export) and checkers
+                  (drawing-standards, drawing-remeasure, drawing-sufficiency hook) over a public
+                  synthetic STEP manifest; defaults to tools/synthetic-step/drawing-l0.toml
   drawing-remeasure (--bundle FILE | --design FILE) [--sheet NAME] [--cli PATH] [--json] [--json-out FILE] [--no-fail]
                   independently re-measure every dimension on a drawing sheet against SolidCraft's exact
                   kernel geometry (model.faces and model.edges) and fail if the paper value differs
@@ -258,6 +264,7 @@ fn main() -> ExitCode {
             cmd_action_matrix(rest.contains(&"--bless"), arg("--results"), arg("--from"))
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
+        Some("drawing-corpus") => drawing_corpus::run(&root(), &rest),
         Some("drawing-remeasure") => drawing_remeasure::run(&root(), &rest),
         Some("drawing-standards") => drawing_standards::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
