@@ -1040,6 +1040,50 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## Mirror: a body of planes and splines is its record reflected (2026-12-03)
+
+Mirroring a body made a new body in SMLib: the body's SMLib form, `SmBrep::Transform` on a copy
+of it, then that copy's export read back as the mirror image. A reflection goes through
+`SmBrep::Transform`'s decomposition and mirror steps, and the mirror step makes the trim curves
+of every face again (`solidcore-kernel`'s `topology::brep::mirror`). A user's IGES surface body
+of about 3,000 spline faces took 30 minutes to mirror (`solid.mirror`, 1,797.7 s through
+`solidcraft-cli run`), and moving it took 0.02 s.
+
+A mirror keeps lengths and angles, so a record of planes, splines, lines and conics is reflected
+as it is moved: every point and control point is reflected and every parameter, pcurve and
+tolerance stays (`solidcraft_kernel::placement::reflected`). What a reflection changes is the
+side: each surface's natural normal comes out against the image of its old one, so each shell
+uses each face from its other side, and each edge's radial cycle runs the other way round it.
+The canonical walk takes a face used from its other side backwards, so the edges and vertices
+are numbered again; faces keep their order, and the history maps each edge to its source's. A
+body with other surfaces (cylinders, cones, spheres, tori, revolutions, blends, sweeps) or a
+mirror that also scales still goes through SMLib.
+
+`benchmark_mirror_large_sheet` (`crates/kernel/src/placement_tests.rs`) imports an open sheet of
+n × n bilinear spline patches from IGES and mirrors it both ways, alternating, three runs each in
+one process (Windows 11, 6 cores, `profiling` build, other builds running), medians and ranges:
+
+| Faces | SMLib's mirror | Record reflected |
+|---:|---:|---:|
+| 100 | 272 ms (226–956 ms) | 1.5 ms (1.2–1.6 ms) |
+| 400 | 1,360 ms (1,260–2,912 ms) | 7.5 ms (7.4–8.1 ms) |
+| 900 | 4,348 ms (4,152–4,558 ms) | 17 ms (17–70 ms) |
+| 1,600 | 4,196 ms (4,108–5,050 ms) | 57 ms (36–79 ms) |
+
+At 400 faces `SmBrep::Transform` was 2,528 ms of the 2,912 ms profiled; reading its export back
+took 185 ms more. A rotation of the same sheets takes 0.3–9 ms. On the same machine the user's
+body took 1,709 s through SMLib, 1,707 s of it in `SmBrep::Transform`; its record is reflected in
+0.05–0.29 s (two runs), with the same counts, area and box, and the whole `solid.mirror` command
+takes 0.73 s.
+
+The image is the one SMLib made: `a_mirrored_sheet_is_its_record_reflected` checks, for a sheet
+of patches and a box, the same face, edge and vertex counts, area, volume and box as SMLib's
+mirror, every face at the image of its source's points and facing the image of the side it
+faced, the history, a valid SMLib check of the record read back, and the source again when
+mirrored twice. On the user's body, `inspect.compare` of the body and its mirror image gives the
+same counts and area as before, and the same deviations (largest, mean, area past the tolerance)
+to 1e-12 mm.
+
 
 ## Prism pairs, body measurements and the evaluation cache budget (2026-10-13)
 
@@ -1345,7 +1389,8 @@ features whose inputs and targets stay strictly inside their own component: boxe
 (without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
 embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
 extrudes (without To/From Object or picked placements), revolves (without To Object or external
-axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+axes), sweeps and lofts over own sketches/bodies, pipes (along an own sketch or an own body's edges),
+coils (numeric or own-sketch axis; own section sketch), construction planes on local planes, fillets, chamfers, shells, drafts (on local
 neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
 the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
 component patterns, picked placements, external axes or foreign sources), moves (without model
@@ -1361,6 +1406,10 @@ The borrowed-document `evaluate` invalidates the retained proof. A saved model e
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
 fingerprints can change while the geometry state stays identical.
+
+`placement_local_feature` matches every feature kind by name, with no catch-all: a new kind does not
+compile until it is given a rule or listed as not classified. Kinds not classified yet are listed
+together, so adding one means checking all of its inputs and moving it to its own arm with a test.
 
 Every non-placement document field and every feature field is compared explicitly. Immutable
 import arrays/text are accepted by retained Arc identity; replacing an allocation conservatively
@@ -1525,3 +1574,57 @@ Nothing changed in what is drawn: the sheet exported as SVG from both builds has
 
 Painting was measured too and left alone: with the views drawn, a frame of the sheet page took
 about 3 ms at any zoom.
+
+## A view drawn again: nothing prepared or projected twice for one model (2026-12-03, #25781)
+
+On the same design, changing the base view's scale still took 3.5 s after the change above: the
+view and the two projected from it were drawn from nothing. Two things were thrown away that a view
+drawn again can use:
+
+1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
+   the meshes, which are most of the bytes (and without the bodies themselves past 200,000 faces;
+   what `hlr` can't draw stays known either way).
+2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
+   what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
+   stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over
+   all scenes), and a view asking for a scene again takes it.
+
+Neither helped until a third thing was fixed: on an assembly, any change to the design gives the
+model a new state, a scale change too, and everything kept was kept for the old one. What is kept
+is now carried to the new state body by body: a body the new state holds unchanged (the same
+display cell under the same name) stays prepared, and a scene stays when every body in it does.
+So a model change prepares only the bodies it changed.
+
+Changing the base view's scale between 1:4 and 1:5, three views redrawn each time, builds run in
+turn (Apple M2 Max, `profiling` builds, display on, load average 17 to 45, 6 runs each):
+
+| | main | views share (above) | this change |
+|---|---:|---:|---:|
+| scale changed, three views redrawn | 8.9 s (8.2 to 10.6) | 3.5 s (3.5 to 3.6) | 0.68 s (0.65 to 0.83) |
+
+A fresh sheet takes what it took (3.7 s in these runs for both). What a scale change still does is
+mesh the bodies drawn from their mesh at the new chord and project them.
+
+The sheets exported as SVG at 1:4, 1:2 and 1:5 after the changes have the same paths from both
+builds.
+
+## A command that reads a drawn sheet draws nothing again (2026-12-03, #25781)
+
+`drawing.export`, `drawing.print`, `drawing.scene` and `drawing.scene.hit` read a sheet by building
+it: every view was drawn again, although the window had just drawn the same views from the same
+model and kept them. On the design above, each export of the sheet the window showed took 5 s. The
+build now takes a view from the provider cache when the cache holds it as it draws now (the same
+model state, or one that shows the same, and the same view settings), and draws only the others.
+A view's job draws as the build does, so the lines are the same.
+
+The sheet with four views, drawn in the window, then read by command (Apple M2 Max, `profiling`
+builds, 2 rounds of each build in turn):
+
+| | Before | After |
+|---|---:|---:|
+| `drawing.export` to SVG (6 runs) | 5.0 s (5.0 to 5.4) | 0.05 s (0.03 to 0.06) |
+| `drawing.export` to PDF (2 runs) | 5.0 s | 0.05 s |
+| `drawing.scene` (2 runs) | 5.0 s (4.9 to 5.1) | 0.05 s |
+
+The SVG has the same paths from both builds (object ids left out, as each run makes new ones). A
+sheet no window has drawn is built as before.

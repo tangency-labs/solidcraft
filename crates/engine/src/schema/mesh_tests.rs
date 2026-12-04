@@ -12,7 +12,7 @@ use crate::tests::mesh_convert::imported_box;
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<MeshConvertParams>(), &["body", "name", "participants", "tolerance"]);
+    assert_keys(input_schema_for::<MeshConvertParams>(), &["body", "name", "participants", "repair", "tolerance"]);
     assert_keys(input_schema_for::<MeshSectionStackParams>(), &["body", "extrude", "from", "max_sections", "name", "plane", "spacing", "to"]);
 }
 

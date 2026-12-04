@@ -608,6 +608,28 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
     volume_sign_work(Work::new(k, b)?)
 }
 
+/// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
+/// together, so that its work is bounded whatever the body: [`VolumeSign::Undecided`] (stopped
+/// at [`EnclosureStop::Budget`]) when refinement spends what the starting cells leave. A body
+/// of fewer starting cells than `cells` is decided as [`volume_sign`] decides it, up to the
+/// smaller of the two budgets.
+///
+/// # Errors
+///
+/// Those of [`volume_sign`]; [`SolidError::Unsupported`] ("an enclosure past the cells it may
+/// evaluate") once the body's starting cells pass `cells`, before the rest are evaluated.
+pub fn volume_sign_within_cells(k: &Kernel, b: &mut Brep, cells: usize) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    volume_sign_work(Work::over_within(
+        k,
+        b,
+        Quantity::Moment { x: 0, y: 0, z: 0 },
+        None,
+        cells,
+    )?)
+}
+
 /// [`volume_sign`] within `budget` refinement cells.
 #[cfg(test)]
 fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeSign> {
@@ -1011,6 +1033,9 @@ pub struct Work<'a> {
     fixed: Ivl,
     /// The refinement cells past which it is no longer refined ([`CELL_BUDGET`]).
     budget: usize,
+    /// The most cells, starting cells and refinement together, it may evaluate
+    /// ([`volume_sign_within_cells`]; `usize::MAX`: no bound beyond [`Work::budget`]).
+    cap: usize,
     counts: EnclosureCounts,
 }
 
@@ -1341,6 +1366,18 @@ impl<'a> Work<'a> {
         quantity: Quantity,
         only: Option<&[FaceId]>,
     ) -> Result<Self> {
+        Self::over_within(k, b, quantity, only, usize::MAX)
+    }
+
+    /// [`Work::over`] evaluating at most `cap` cells: refused ([`SolidError::Unsupported`])
+    /// once its starting cells pass `cap`, and its refinement budget cut to the cells left.
+    fn over_within(
+        k: &'a Kernel,
+        b: &mut Brep,
+        quantity: Quantity,
+        only: Option<&[FaceId]>,
+        cap: usize,
+    ) -> Result<Self> {
         let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
         let mid = bbox.mid();
         let z0 = mid.z;
@@ -1380,6 +1417,7 @@ impl<'a> Work<'a> {
             heap: BinaryHeap::new(),
             fixed: IZ,
             budget: CELL_BUDGET,
+            cap,
             counts: EnclosureCounts::default(),
         };
         let mut sides: BTreeMap<EdgeId, Vec<(usize, NurbsCurve, bool)>> = BTreeMap::new();
@@ -1397,7 +1435,7 @@ impl<'a> Work<'a> {
         }
         if w.weight.is_area() {
             // an area is the faces' alone: no strips or caps close a surface
-            w.budget = default_refinement_budget(w.counts.cells);
+            w.budget = w.refinement_budget();
             return Ok(w);
         }
         // each edge's face sides in pairs of opposite sense along it, a strip for each pair
@@ -1425,8 +1463,14 @@ impl<'a> Work<'a> {
         let phi = w.weight.phi(reach).mag();
         let cap = Ivl::from(phi) * Ivl::from(l) * Ivl::from(l) / Ivl::from(4.0);
         w.fixed = w.fixed + Ivl::new(-cap.hi, cap.hi);
-        w.budget = default_refinement_budget(w.counts.cells);
+        w.budget = w.refinement_budget();
         Ok(w)
+    }
+
+    /// The refinement budget for the starting cells evaluated ([`default_refinement_budget`]),
+    /// cut to the cells [`Work::cap`] leaves.
+    fn refinement_budget(&self) -> usize {
+        default_refinement_budget(self.counts.cells).min(self.cap.saturating_sub(self.counts.cells))
     }
 
     fn add_face(
@@ -1814,6 +1858,12 @@ impl<'a> Work<'a> {
 
     /// Evaluates an item and puts it on the work list.
     fn push(&mut self, mut it: Item) -> Result<()> {
+        if self.counts.cells >= self.cap {
+            return Err(SolidError::Unsupported {
+                operation: OP,
+                reason: "an enclosure past the cells it may evaluate",
+            });
+        }
         self.counts.cells += 1;
         if self.counts.cells % 64 == 0 {
             self.k.check_cancelled(OP)?;
@@ -3310,6 +3360,46 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        Ok(())
+    }
+
+    /// `volume_sign_within_cells` bounds all the cells evaluated: fewer than the starting cells
+    /// refuses before the rest are evaluated; the starting cells and a few more leave the
+    /// quarter shell (which needs some 150 refinement cells) undecided at the budget; ample
+    /// cells decide it as `volume_sign` does, on the same cells.
+    #[test]
+    fn a_cell_cap_bounds_the_starting_cells_and_the_refinement() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylindrical_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            1e4,
+            1e4 + 1e-3,
+            0.0,
+            90.0,
+        )?;
+        let start = Work::new(&k, &mut b)?.counts.cells;
+        assert!(start > 1);
+        let refused = volume_sign_within_cells(&k, &mut b, start - 1);
+        assert!(
+            matches!(refused, Err(SolidError::Unsupported { reason, .. }) if reason.contains("past the cells")),
+            "{refused:?}"
+        );
+        match volume_sign_within_cells(&k, &mut b, start + 16)? {
+            VolumeSign::Undecided(e) => {
+                assert_eq!(e.stop, EnclosureStop::Budget);
+                assert!(e.counts.cells <= start + 16, "{e:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let (VolumeSign::Positive(full), VolumeSign::Positive(capped)) = (
+            volume_sign(&k, &mut b)?,
+            volume_sign_within_cells(&k, &mut b, start + 4096)?,
+        ) else {
+            panic!("the quarter shell is not decided positive with and without the cap");
+        };
+        assert_eq!(full, capped);
         Ok(())
     }
 
