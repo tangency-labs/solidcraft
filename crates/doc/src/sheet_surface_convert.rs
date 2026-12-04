@@ -33,7 +33,10 @@
 //! the plane of the rip that parts their other panels. A bend that a rip cuts beside ends where
 //! its metal reaches the rip's plane, and a panel that runs on past a bend's end gets the rule's
 //! bend relief there. A wall standing on part of another panel's edge bends only where it
-//! stands.
+//! stands. Two walls standing round an opening that meet at a corner of it (a collar's walls)
+//! are cut on the corner's diagonal, as their flat needs (see `cut_opening_corners`): the panel
+//! is slit along the corner's bisector, each bend ends at the slit's side, and each wall's end is
+//! cut along that side's line; a note says what that takes off.
 //!
 //! Everything is read from the body's B-rep record, exactly: each face's surface and loops, each
 //! edge's curve. Recognizing, a shell's or a plate's other side is, of the faces level with each
@@ -2698,6 +2701,17 @@ fn read_surfaces(
     }
 
     let mut model = Sheet { thickness: t, k_factor: rule.k_factor, panels, joints, corners: Vec::new(), cuts: Vec::new() };
+    // The corners of an opening that two walls meet at, cut on their diagonals (see
+    // `cut_opening_corners`); the joints' lists follow the rips it takes out.
+    let (gone, opening_corners, given_up) = cut_opening_corners(&mut model, &mut panel_origins, rule.gap, tol)?;
+    if !gone.is_empty() {
+        let kept = |j: usize| gone.binary_search(&j).is_err();
+        let moved = |j: usize| j - gone.partition_point(|&g| g < j);
+        edges = edges.into_iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, e)| e).collect();
+        rip_origins = rip_origins.into_iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, o)| o).collect();
+        modelled_radii = modelled_radii.into_iter().filter(|(j, _)| kept(*j)).map(|(j, r)| (moved(j), r)).collect();
+        uncovered = uncovered.into_iter().filter(|(j, ..)| kept(*j)).map(|(j, r, s0, s1)| (moved(j), r, s0, s1)).collect();
+    }
     // Each corner where two bends standing on one panel meet, closed as a flanged sheet's is (see
     // `close_corners_on`): both bends run to the corner, the panels beyond them meet on the line
     // their surfaces share there, and a rip of the rule's gap parts them; settled, the corner
@@ -2742,6 +2756,17 @@ fn read_surfaces(
     }
     let reliefs = Reliefs::of(rule);
     let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
+    // Where walls round an opening were cut on its corners' diagonals, say so.
+    if let Some((panel, corner)) = opening_corners.first() {
+        let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
+        let n = opening_corners.len();
+        let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        notes.push(format!(
+            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {:.3} mm³ less",
+            at(p),
+            given_up * t
+        ));
+    }
     // Where the rule's tooling changes the body, say so.
     if let Some(own) = own.filter(|own| (own - t).abs() > tol) {
         notes.insert(0, format!("the body is {own:.3} mm thick: the sheet is the rule's {t:.3} mm"));
@@ -2915,6 +2940,154 @@ fn ring_tol(dev: &Development) -> f64 {
         .reduce(|a, b| a.union(&b))
         .map_or(0.0, |b| b.size().len());
     (size * 1e-6).max(1e-6)
+}
+
+/// The corners of an opening that two walls of `model` meet at, cut on their diagonals (#11903):
+/// two bends standing on one panel whose lines on it end at one corner of it that its material
+/// does not fill (a corner of a hole, or one the outline turns in at), as a collar's walls stand
+/// round its opening, closed where they meet or not. Laid flat in the opening beside their edges,
+/// the two walls would both take the square at that corner. The panel is slit along the corner's
+/// bisector, past where the bends' tangent lines on it cross, the rule's `gap` wide and as much
+/// wider as the walls lie further out laid flat than unfolded about their sharps (the kernel's
+/// [`solidcraft_feature_sheet_metal::flat::inside_corner_slit`]); each bend ends where the slit's
+/// side facing its wall crosses it, and the wall is cut back along that side's line carried on
+/// across the bend ([`solidcraft_feature_sheet_metal::flat::slit_side_across`]). Settled, each
+/// bend's zone ends along its panels' outlines there (see `settle`): the walls part as they rise,
+/// the corner opening into a V, as #11903's flat with its slits drawn folds up. A rip that closed
+/// the corner between the walls goes.
+///
+/// The rips gone, in order; each corner cut, with its panel; and the area the walls gave up.
+fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], gap: f64, tol: f64) -> Result<(Vec<usize>, Vec<(usize, Vec2)>, f64)> {
+    let t = model.thickness;
+    let k = model.k_factor;
+    // Each bend's lines on its two panels: (joint, the panel, its anchor there, the side its
+    // material lies on, the other panel, its anchor, its side, the bend).
+    let mut bends = Vec::new();
+    for (j, joint) in model.joints.iter().enumerate() {
+        let JointKind::Bend(bend) = &joint.kind else { continue };
+        bends.push((j, joint.a.panel, joint.a, 1.0, joint.b.panel, joint.b, -1.0, bend.clone()));
+        bends.push((j, joint.b.panel, joint.b, -1.0, joint.a.panel, joint.a, 1.0, bend.clone()));
+    }
+    // How far along its anchors, as the body has them, each bend cut at a corner now runs.
+    let mut spans: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    let (mut gone, mut cut, mut given_up) = (Vec::new(), Vec::<(usize, Vec2)>::new(), 0.0);
+    for (x, first) in bends.iter().enumerate() {
+        for second in bends.iter().skip(x + 1) {
+            let (j1, p, on1, side1, w1, an1, wside1, bend1) = first;
+            let (j2, q, on2, side2, w2, an2, wside2, bend2) = second;
+            if j1 == j2 || p != q || w1 == w2 || w1 == p || w2 == p {
+                continue;
+            }
+            // The ends of the two lines that are one point: the corner, and each line's far end.
+            let ends = |an: &Anchor, len: f64| [(an.origin, an.origin + an.dir * len, false), (an.origin + an.dir * len, an.origin, true)];
+            let shared = ends(on1, bend1.length).into_iter().find_map(|(c1, far1, end1)| {
+                ends(on2, bend2.length).into_iter().find(|(c2, ..)| c1.dist(*c2) <= tol * 100.0).map(|(_, far2, end2)| (c1, far1, end1, far2, end2))
+            });
+            let Some((corner, far1, end1, far2, end2)) = shared else { continue };
+            if cut.iter().any(|(panel, at)| panel == p && at.dist(corner) <= tol * 100.0) {
+                continue;
+            }
+            let Some(region) = model.panels.get(*p).map(|panel| panel.region.clone()) else { continue };
+            let spread = [bend1, bend2].iter().map(|b| b.allowance(t, k) - 2.0 * b.setback(t)).fold(0.0, f64::max);
+            let depth = bend1.setback(t).max(bend2.setback(t)) + t;
+            let Some(slit) =
+                solidcraft_feature_sheet_metal::flat::inside_corner_slit(&region.outer, &region.holes, corner, far1, far2, gap, spread, depth)
+            else {
+                continue;
+            };
+            // The slit, cut from the panel.
+            let cutter = Region2 { outer: Loop2::polygon(&slit).ccw(), holes: Vec::new() };
+            let origins = panel_origins.get(*p).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
+            let left = crate::sheet_surface::planar_boolean(
+                &[region],
+                std::slice::from_ref(&cutter),
+                solidcraft_kernel::BoolOp::Cut,
+                &[origins],
+                &[RegionOrigins::unknown(&cutter)],
+                &mut FlatWork::new(),
+            )?;
+            let ([kept], [kept_origins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
+                return err(
+                    "the slit that parts two walls at a corner of an opening would cut the sheet apart: the corner lies too near another edge",
+                );
+            };
+            if let Some(panel) = model.panels.get_mut(*p) {
+                panel.region = kept.clone();
+            }
+            if let Some(o) = panel_origins.get_mut(*p) {
+                *o = kept_origins.clone();
+            }
+            // Each wall cut back along the slit's side facing it, carried on across its bend: what
+            // lies on the corner's side of that line goes.
+            for (j, on, side, w, an, wside, bend, at_end) in
+                [(j1, on1, side1, w1, an1, wside1, bend1, end1), (j2, on2, side2, w2, an2, wside2, bend2, end2)]
+            {
+                let Some((along, slant)) = solidcraft_feature_sheet_metal::flat::slit_side_across(&slit, on.origin, on.dir, *side, at_end) else {
+                    return err("not supported yet: a wall at a corner of an opening whose bend meets the slit there nowhere");
+                };
+                if !(along > tol && along < bend.length - tol) {
+                    return err("not supported yet: a wall at a corner of an opening too short for the slit there");
+                }
+                let Some(wall) = model.panels.get(*w).map(|panel| panel.region.clone()) else { continue };
+                let Some(beyond) =
+                    solidcraft_feature_sheet_metal::flat::wall_beyond_slit(&wall.outer, an.origin, an.dir, *wside, along, slant, at_end)
+                else {
+                    continue;
+                };
+                let corner_side = Region2 { outer: Loop2::polygon(&beyond).ccw(), holes: Vec::new() };
+                let worigins = panel_origins.get(*w).cloned().unwrap_or_else(|| RegionOrigins::unknown(&wall));
+                let left = crate::sheet_surface::planar_boolean(
+                    std::slice::from_ref(&wall),
+                    std::slice::from_ref(&corner_side),
+                    solidcraft_kernel::BoolOp::Cut,
+                    &[worigins],
+                    &[RegionOrigins::unknown(&corner_side)],
+                    &mut FlatWork::new(),
+                )?;
+                let ([trimmed], [torigins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
+                    return err("not supported yet: a wall at a corner of an opening that cutting it on the corner's diagonal leaves in pieces");
+                };
+                given_up += (wall.area().abs() - trimmed.area().abs()).max(0.0);
+                if let Some(panel) = model.panels.get_mut(*w) {
+                    panel.region = trimmed.clone();
+                }
+                if let Some(o) = panel_origins.get_mut(*w) {
+                    *o = torigins.clone();
+                }
+                let span = spans.entry(*j).or_insert((0.0, bend.length));
+                if at_end {
+                    span.1 = span.1.min(along);
+                } else {
+                    span.0 = span.0.max(along);
+                }
+            }
+            // The rip that closed the corner between them, if one did.
+            for (r, joint) in model.joints.iter().enumerate() {
+                let pair = (joint.a.panel, joint.b.panel);
+                if matches!(joint.kind, JointKind::Rip(_)) && (pair == (*w1, *w2) || pair == (*w2, *w1)) && !gone.contains(&r) {
+                    gone.push(r);
+                }
+            }
+            cut.push((*p, corner));
+        }
+    }
+    // Each bend cut at a corner runs between the slits' sides at its ends.
+    for (j, (from, to)) in spans {
+        if !(to - from > tol) {
+            return err("not supported yet: a wall between two corners of an opening too short for the slits at them");
+        }
+        let Some(Joint { a, b, kind: JointKind::Bend(bend), .. }) = model.joints.get_mut(j) else { continue };
+        let length = bend.length;
+        crate::sheet_surface_features::to_corner(a, b, bend, to, length);
+        crate::sheet_surface_features::to_corner(a, b, bend, from, 0.0);
+    }
+    gone.sort_unstable();
+    for &r in gone.iter().rev() {
+        if r < model.joints.len() {
+            model.joints.remove(r);
+        }
+    }
+    Ok((gone, cut, given_up))
 }
 
 /// Settles where each bend of `sheet` ends and what is cut there, from where `places` put its
