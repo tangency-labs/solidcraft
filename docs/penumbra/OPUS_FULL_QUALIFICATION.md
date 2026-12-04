@@ -148,6 +148,456 @@ Run `penumbra_authoring_scale_glass SOURCE.tri SOURCE_OPTICS.json NEW_OUT`
 using the private single-body output of the hash-verified preparer and its
 exact saved optical record; no source payloads are redistributed.
 
+### Native retained-coordinate separation witness
+
+The hidden optical-array host can now accept a certified polished mesh next
+to opaque geometry or another certified mesh even when their body bounds
+overlap. This is a separate, bounded fixture, not admission for the full Opus
+scene. It rechecks the final camera-relative Float32 triangle positions
+before accepting the job and again before dispatch. A Morton contact index
+enumerates conservative candidates; exact contact, unresolved separation, or
+insufficient clearance are refusals. The clearance floor is 0.001 mm and
+rises with Float32 coordinate magnitude. For bodies with verified surface
+clearance, exact parity must place every connected subject component outside
+the dielectric. Mesh/mesh optics are checked in both directions. Analytic
+optical bodies retain the original bounds check.
+
+On the Radeon RX 9070 XT and software Vulkan, the synthetic diagonally
+separated glass/opaque and glass/glass fixtures completed at 280 × 218 and
+24 samples with PNG and linear EXR unchanged by reversing capture order.
+Intersecting, too-close, enclosed opaque and nested optical bodies were
+refused. All 36 prior native image exports (18 per backend) remained
+byte-identical to their archived counterparts. The normal application path,
+source assets and shadow restrictions are unchanged. Stage this check for
+the original Opus retained capture next; the earlier 129 noncontact pairs
+were an archive audit, not a certificate for this new clearance policy.
+
+![Radeon output from the synthetic diagonal optical separation test](gallery/optical-clearance-native.png)
+
+[Native retained-coordinate evidence](../../tools/penumbra/evidence/optical-clearance-native.json).
+Run `cargo run -p solidcraft-gpu --example penumbra_optical_slots -- NEW_OUTPUT_DIRECTORY`.
+
+### Full retained-coordinate archive audit
+
+The original 511 bodies (729,874 triangles) were reconstructed from their
+hash-verified mesh blobs and saved occurrence transforms. All 511 world bounds
+matched the native inventory. Every triangle was narrowed only after subtracting
+the saved shot target. The resulting capture is an archive reconstruction, not
+a fresh application render or a substitute for application preflight.
+
+The exact same clearance policy as the experimental host found 136 candidate
+pairs. It certified 129 glass/opaque pairs and both glass/glass pairs, with
+no added clearance refusals. Three glass/opaque pairs returned actual triangle
+contact; two more were excluded because their closed shell self-intersects.
+Of the 30 placed glass shells, 29 passed topology/contact certification.
+The pair checks used 5,996,117 total query steps across the attempted pairs
+(each pair used a fresh budget in this audit), below the comparison budget of
+8,000,000. That is not a full native job or memory-admission receipt.
+
+A separate limit remains: 18 authored glass bodies have camera-relative
+coordinates outside the closed-mesh render envelope of ±256 mm. This limit is
+not lifted here. Material/light transport, contact and the source mesh defect
+still must be addressed. The original source, application and default are
+unchanged. Sixteen CPU module tests passed; the 26 native fixture exports per
+Vulkan backend were byte-identical to their prior same-backend references.
+
+[Aggregate evidence](../../tools/penumbra/evidence/opus-retained-clearance-audit.json).
+Reproduce privately (stdout includes synthetic labels associated with private
+geometry; do not redistribute the staged mesh payloads):
+
+```sh
+python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json NEW_PRIVATE_DIRECTORY --full-retained
+cargo run -p solidcraft-gpu --example penumbra_retained_clearance_audit -- NEW_PRIVATE_DIRECTORY
+```
+
+### Native orthographic optical placement
+
+A hidden single-shell host now admits retained points within ±512 mm, including
+the original Opus orthographic camera, without changing the existing hosts.
+The host checks that the entire packed origin rectangle lies on the eye side
+of the retained shell, with a conservative Float32 margin. Shell topology,
+contact, and plane identifiers are still exact. The fallback uses independent
+dyadic scales for the three coordinate axes and explicit integer bounds;
+this preserves coplanarity without coordinate snapping.
+
+On both Radeon and Vulkan software, 29 isolated original bodies prepared,
+including all 17 valid bodies beyond the former ±256 mm limit. The two
+dense shells that did not fit the previous common lattice now fit exactly.
+The one crossed source shell remains refused. Two original shells were
+actually rendered at the saved camera and placement (5,880 and 89,600
+triangles), each alone with diagnostic lighting. The 89,600-triangle arm had
+previously only rendered in a recentered witness. The new outputs have
+pixel-identical alpha across backends; the largest absolute linear RGB
+difference is below 0.0001. Fifty-two archived controls remained bit exact.
+These figures do not qualify the combined full scene or its true lighting.
+
+![Native isolated Opus shells seen from the original orthographic camera](gallery/opus-optical-placement-native.png)
+
+[Aggregate native evidence](../../tools/penumbra/evidence/opus-optical-placement-native.json).
+Use the private `--full-retained` outputs documented above, then:
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_optical_placement -- PRIVATE_RETAINED SAVED_SHOT.json NEW_OUT
+```
+
+### Native combined optical subset
+
+The new combined placement fixture admits up to 32 independently certified
+closed optical meshes, with a 208,000-triangle combined scene budget and
+bounded preparation memory. It applies the retained-coordinate separation,
+orthographic origin and exact plane checks together. The original host and
+single-body profile remain unchanged. Actual contact and nested bodies still
+refuse. This fixture is not registered in the application.
+
+All 29 valid original Opus glass bodies (192,148 triangles) rendered together
+at their saved placement and with the original orthographic camera, at
+384 × 216 and 24 samples. Their original IOR, extinction and shadow intent
+were retained. This is an optics-only diagnostic with directional test
+lighting. It omits the opaque assembly entirely and explicitly excludes
+one original self-intersecting optical mesh; the unmodified 30-shell array
+was tested and refused. An added coincident shell and the unsupported
+punctual-light shadow setup also failed admission. No geometry was repaired.
+
+On both Radeon and Vulkan software, reversing capture order produced identical
+PNG and linear EXR files on the same backend. Cross-backend coverage matched
+exactly over 3,229 covered pixels; the maximum linear RGB difference was
+below 0.003, with whole-frame linear RGB RMSE below 0.000008. All 60 previous
+optical control exports were byte-identical to their archived counterparts.
+This is not an end-to-end rendering of the full Opus scene.
+
+![Actual combined 29-shell Radeon render, diagnostic optics-only crop](gallery/opus-combined-optics-native.png)
+
+[Combined optical evidence](../../tools/penumbra/evidence/opus-combined-optics-native.json).
+Run the previous example with the same private inputs and append `--combined`.
+
+### Exact contact types at the three blocked interfaces
+
+The three confirmed glass/opaque cases require two different policies.
+Enumerating all exact candidate contacts (rather than stopping at the first)
+found two body pairs with genuine transverse surface intersections: 68 and
+38 strict triangle-pair witnesses. The third pair has a positive-area
+coincident face on an exact common support plane, with the two bodies on
+opposite sides of that plane and no interior interpenetration. It has 174
+coplanar positive-area witnesses and 233 other boundary contacts; the latter
+do not by themselves prove either an interior crossing or a common area.
+Both source Float64 and camera-relative retained Float32 agreed on every
+aggregate count, with both body orders checked and source hashes unchanged.
+
+For a transverse cut, the reference selects the first opaque boundary an
+interior light path reaches, attenuating only the distance traveled in glass.
+For a certified bonded face, the analytic reference selects one glass-to-opaque
+interface, with no fictitious air gap; it refuses an uncertified tie, a
+sub-clearance event, or a third near-coincident event. The bonded input is an
+explicit oracle condition, not a reconstructed GPU hit certificate. Neither
+reference implements a BRDF or grants production admission. The synthetic
+2 mm control gives the same three Beer–Lambert weights in each valid case.
+The renderer still refuses these real source contacts. No original data were
+repaired or edited.
+
+[Aggregate contact evidence](../../tools/penumbra/evidence/opus-optical-contact-classes.json).
+Use the same private mesh pair staging as above:
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --classify-contact-f32 GLASS.world32 OPAQUE.world32
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --classify-contact-f64 GLASS.world64 OPAQUE.world64
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --opaque-contact-reference
+```
+
+### Native ideal-absorber contact control
+
+A hidden fixture now evaluates exactly one ideal black aligned closed solid
+inside a closed glass box, or on one exact inset shared face. It certifies the
+retained boxes, their orientation and their enclosure or opposed support
+before dispatch. The first marked opaque interface terminates with zero
+outgoing light, with the incident glass attenuation accounted for. A certified
+bonded exit is evaluated at the same packed analytic plane, so it does not
+create a lens-to-air event. Other opaque hits inside a medium still fail;
+crossing solids, small uncertified gaps, nonblack materials, and finite-light
+variants are deliberately not admitted.
+
+The actual Radeon and software Vulkan results at 256 × 184 and 48 spp retain
+exact per-backend coverage relative to the glass-only reference. No RGB
+channel increased from adding a passive black absorber, and affected-pixel
+masks match across backends. Maximum difference in the absorption delta was
+below 0.0000004 per channel. Both capture orders and the no-absorber control
+matched exactly; 60 previous optical exports, including the combined 29
+original glass bodies, retained their previous bytes. The paired boxes are
+synthetic. This does not resolve the original/material contacts, implement
+the opaque BRDF in glass, or render all of Opus.
+
+![Native ideal absorber comparison, not an Opus render](gallery/optical-contact-absorber-native.png)
+
+[Aggregate native evidence](../../tools/penumbra/evidence/optical-contact-absorber-native.json).
+Run `cargo run -p solidcraft-gpu --example penumbra_absorbing_contact -- NEW_OUTPUT_DIRECTORY`.
+
+### Native reflecting and conducting contact controls
+
+Two hidden controls extend the certified aligned boxes with specular
+reflection: prescribed RGB power reflectance, and a synthetic conductor
+with explicit absolute complex index in three channels. At an opaque hit
+inside glass, the reflected path stays in the incident medium, absorbing
+on both the incident and return legs. A certified bonded hit is a direct
+glass-to-opaque event. The conductor uses the index relative to the glass
+on internal hits and relative to air on external hits, based on the
+[Fresnel equations for conductors](https://pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission#TheFresnelEquationsforConductors).
+This is not a reconstruction of Opus metals from their existing colors.
+
+Radeon and software Vulkan each completed 19 images, with nine energy
+reference cases per backend. The independent solver uses complex amplitudes
+and an analytic return-path sum. Fixed reflectance matched within 0.0000006;
+complex-index oblique center samples matched within 0.000005. At glass IOR
+1.48 the sampled frame means matched the analytic multi-return reference
+within 0.000065. Enclosed and bonded contacts preserved coverage, and
+reverse capture order was byte identical on each backend. Sixty-eight
+archived controls were byte identical, including the 29 original glass
+bodies rendered together without opaque contacts. General intersections,
+rough materials and finite-source lighting remain unqualified.
+
+![Native ideal and conductor reflections, synthetic contact controls](gallery/optical-contact-reflection-native.png)
+
+[Contact reflection evidence](../../tools/penumbra/evidence/optical-contact-reflection-native.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_reflecting_contact -- NEW_OUTPUT_DIRECTORY
+python tools/penumbra/checks/check_contact_reflectance.py NEW_OUTPUT_DIRECTORY
+```
+
+### Parallel authored contact and light checks
+
+The bonded phase plate/carrier pair is checked independently of its
+material. The rotated, closed carrier footprint and the glass support
+are certified against the actual retained triangle sets. An independent
+exact-rational check found the same 100 positive-area glass triangles in
+source Float64 and retained Float32, with 100 strict interior witnesses
+in each precision. A contact query must lie strictly inside both the original certified glass primitive and
+the carrier footprint; a common body AABB is not sufficient. This is a
+geometry certificate, not full renderer admission.
+
+The three opaque participants carry explicit authored rough-metal PBR.
+The common-face metal has roughness 0.32; the two intersecting participants
+have roughness 0.48 and 0.53. There are no catalog surface, clearcoat or
+per-face overrides on those participants. Their material identities are
+matched by SHA-verified F32 contact geometry and stable archive targets,
+not by body title. RGB values and private target identifiers are not
+published. Saved metal base color is not enough to reconstruct a complex
+optical index: two passive mathematical families matching the same air
+normal reflectance can differ by up to 0.126 in glass at normal incidence
+for the shared-face metal, and by up to 0.358 at 60° in one RGB channel.
+These are bounds from a concrete counterexample, not proposed materials
+or predictions of the physical part. Penumbra does not silently replace
+the authored rough-metal intent with the synthetic ideal conductor.
+
+The independent transverse-contact oracle derives ordered intersections
+from exact rational closed-box geometry before applying passive specular
+reflection and Beer attenuation on both glass legs. On a 3,721-ray holdout,
+all 961 intersecting and 2,760 bypass rays matched their independent
+axial reference. Coincident or ambiguous contacts still refuse. The
+oracle uses index-matched glass; it is not a GPU or Snell-bending path.
+
+The saved rig contains four rectangles, five points and two spots. All 30
+original glasses request transmissive shadows, but none of the 330
+packed emitter/glass bounds comparisons overlaps. Existing admission is
+blocked by the directional-only compatibility rule, not emitter bounding
+boxes. The independent single-pass slab model handles Snell, Fresnel,
+Beer, endpoint Jacobian and spot direction. Two rectangle integration
+methods agreed within 4.61e-12. Neither the sampled finite-light model nor
+the contact oracles are integrated into the original Opus renderer.
+
+[Aggregate receipts](../../tools/penumbra/evidence/opus-parallel-optics-validation.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_bonded_support -- GLASS.world32 CARRIER.world32
+python tools/penumbra/checks/check_interpenetrating_contact.py --receipt
+python tools/penumbra/checks/check_opus_finite_transmission.py --self-test --authored-shot SAVED_SHOT.json --private-retained PRIVATE_RETAINED
+python tools/penumbra/checks/audit_contact_materials.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json PRIVATE_RETAINED PRIVATE_CONTACT_RECEIPT.json PRIVATE_CONTACT_CLASSES.json
+```
+
+### Native finite lighting through a certified slab
+
+A hidden native lane evaluates the first transmitted path from finite
+rectangle, point and spot sources through one aligned, bounded glass slab
+onto a certified pure matte receiver. The fixture proves all source and
+receiver endpoints stay laterally inside the convex slab support, disallows
+unproven blockers and material/shadow modes, and certifies the camera's
+receiver-facing envelope. Rectangle samples use projected solid angle;
+point and spot intensity use the endpoint Jacobian without a duplicate
+receiver cosine. A mixed rig uses uniform finite light selection and the
+inverse selection probability. Spot falloff uses the actual exterior
+emission direction. Shared Snell geometry uses the two per-polarization
+Fresnel transmissions and Beer along the refracted glass segment.
+
+Each Vulkan backend completed ten renders and six quantitative checks
+against the independent analytic and quadrature oracle. Point, spot,
+rectangle and their combined synthetic rig matched the predicted mean
+linear intensity; the mixed-rig absolute channel error stayed below
+0.00008. The off-cone control returned exactly zero. The 136 previous
+optical control exports were byte-identical across their respective same-
+backend references; the 32 single-source exports from the pre-mix
+prototype were also byte-identical with mixed-rig support enabled.
+
+This is the single-transmitted path in a strict planar diagnostic, not a
+general connector for arbitrary curved or multiple glass shells. It omits
+internal reflection series, caustic MIS and opaque crossings. The original
+Opus rig is **not** admitted by this lane, and SolidCraft's saved-job
+registration and complete original scene are unchanged. A separate
+read-only check of the untouched `OPUS Master` with the **installed release**
+refused the experimental executor override because the saved job already
+defines its method. No installed renderer or file was changed, and the
+check did not launch an image.
+
+![Actual native point, spot, area and mixed finite illumination test](gallery/finite-slab-native.png)
+
+[Native finite lighting evidence](../../tools/penumbra/evidence/finite-slab-native.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_finite_slab -- NEW_OUTPUT_DIRECTORY
+python tools/penumbra/checks/check_finite_slab_native.py NEW_OUTPUT_DIRECTORY
+```
+
+### Native transverse interpenetration control
+
+The experimental contact fixture now renders a genuine intersection between
+two exact aligned closed boxes. It certifies one inset transverse cut,
+refuses multiple-axis, shallow, enclosed or merely bonded inputs in this
+lane, and leaves the normal host unchanged. Analytic closed-volume entry
+and exit events decide which boundary is reached first. When packed float
+distances are close, the renderer compares compensated face parameters;
+if the ordering is still uncertified, the diagnostic refuses. It does
+not apply the bonded-face tie rule to a transverse crossing.
+
+The three typed controls absorb, reflect fixed energy, or evaluate explicit
+synthetic complex index. Reflection inside glass remains in the incident
+dielectric and applies Beer attenuation along both legs. From the opposite
+side a ray can meet the conductor first, through air with no glass absorption.
+Both backends completed 16 native frames with identical reversed-capture
+exports. In the narrow views, front, reverse and oblique rays agreed with the
+independent rational/complex-angle reference within 0.000008 in linear RGB
+for matched-index glass. The additional IOR 1.48 front case matched the
+analytic internal-return series within 0.000082 in channel mean. Of 176
+archived exports, 168 were byte identical; eight Radeon conductor EXRs
+changed at most 2.4e-7 in linear RGB with unchanged alpha. Their PNGs and
+all other archived outputs remained identical.
+
+These are constrained synthetic boxes, not the original curved Opus
+contacts. No inferred material, extra opaque body, mixed finite rig, or
+rough conductor is admitted by this control.
+
+![Actual native optical crossing test](gallery/optical-contact-crossing-native.png)
+
+[Independent references and native evidence](../../tools/penumbra/evidence/optical-contact-crossing-native.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_crossing_contact -- NEW_OUTPUT_DIRECTORY
+python tools/penumbra/checks/check_crossing_contact_native.py NEW_OUTPUT_DIRECTORY
+```
+
+### Native closest-hit checks at the real shared face
+
+The new trace-only diagnostic uses the same native Wavefront packed
+triangles, BVH and intersection function as the image executor. It uses
+the original retained 6,728-triangle plate and 12-triangle carrier, with
+no inferred opacity, material, shading or produced image. Each test ray
+origin is checked independently by robust winding. All 100 strict
+original patch rays hit the certified original glass primitive in the
+glass-only native trial; 32 native control rays confirmed other original
+faces do not own the patch.
+
+With both bodies present, the unresolved ordinary closest-hit result is
+not a valid material decision: of the 100 patch rays, Radeon returned the
+carrier first for 39 and Vulkan software for 38. Both picked the same
+exact packed support point as the glass-only reference; the original
+primitive plus exact carrier-footprint certificate reconciles all 100
+geometric events, under both capture orders. This is diagnostic only;
+ordinary image transport does not yet invoke that reconstruction.
+The authored rough-metal material still needs an independently specified
+in-glass optical closure. No material was substituted, no original file
+was changed, and all 104 previous crossing and finite-light control
+exports reproduced byte-for-byte.
+
+[Actual retained native event evidence](../../tools/penumbra/evidence/opus-real-bond-native-hits.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_bonded_support -- --gpu GLASS.world32 CARRIER.world32
+cargo run -p solidcraft-gpu --example penumbra_bonded_support -- --gpu --synthetic
+```
+
+### On-device strict shared-support event arbitration
+
+The Wavefront diagnostic now emits a packed glass-side primitive identity
+for the strict shared support directly on the device. It no longer relies
+on host repair of the ordinary closest-hit tie. An unfiltered closest hit
+and two occurrence-filtered queries must see the same exact support plane
+in their packed triangles. Both different triangle predicates can round
+the scalar travel distance differently even for mathematically coincident
+hits, so the exact normal-incidence support is used instead of an epsilon
+or equal Float32 distances. The point must be strictly inside both the
+retained convex footprint and the eligible glass triangle; projected edge
+rounding envelopes are not accepted.
+
+On each of the RX 9070 XT and software Vulkan, all 100 exact retained Opus
+patch rays gave the same glass-side identity for both capture orders.
+Each order also rejected 32 nonpatch, 16 oblique and 16 closer opaque
+blocker witnesses. Missing-carrier controls did not emit bonded events
+and the synthetic witness matched. All 104 baseline crossing- and
+finite-light PNG/EXR files were unchanged. The shared-support recognition
+is a normal-incidence diagnostic, not shaded or production admission:
+arbitrary directions, in-glass transport at the rough conductor and
+full-scene rendering remain open. No original file or material changed.
+
+[On-device geometric arbitration evidence](../../tools/penumbra/evidence/opus-real-bond-gpu-arbitration.json).
+
+### Oblique retained Opus bond and native rough-contact control
+
+The retained Opus patch diagnostic now admits bounded oblique rays. It
+tests edges with a homogeneous ray-plane intercept, refusing the
+roundoff envelope rather than projecting the rounded closest-hit
+position or assuming the direction is normal. Both native backends
+returned every one of the 100 certified primitive identities at three
+additional inclinations (about 20°, 33° and 41°), in both capture orders.
+The independent winding, negative and nearer-blocker controls remained
+in place. This geometry receipt does not shade the retained Opus bodies.
+
+A separate native ImageHost fixture adds a single-scatter GGX conductor
+at a certified exact inset bond between aligned boxes. It samples
+visible normals, preserves the incident medium on reflection, applies
+Beer extinction on both legs, and evaluates complex-index Fresnel at the
+microfacet angle. The synthetic channels use absolute n = (0.20, 0.82,
+1.35), k = (3.1, 2.4, 1.9), and GGX alpha = 0.36. Its independent
+hemisphere/complex-amplitude integral matched the normal and oblique
+matched-index image means within 0.000316 linear RGB on both backends.
+A real dielectric IOR 1.48 control exhibited the expected attenuation
+without coverage changes. The standard job still refuses the synthetic
+contact, and the 104 previous crossing and finite-light exports remained
+byte-identical. No authored optical constants were inferred. This
+bounded fixture does not yet combine the rough closure with the actual
+Opus bond or enable any production preflight.
+
+[Quantitative evidence](../../tools/penumbra/evidence/opus-bond-oblique-and-rough-control.json).
+
+![Native synthetic controls: absorber, polished conductor, rough conductor](gallery/optical-contact-rough-conductor-native.png)
+
+### Explicit rough-conductor material descriptor
+
+The isolated rough bonded ImageHost job now requires an explicit,
+validated RoughBondConductor descriptor. Three absolute complex index
+samples and GGX alpha are supplied independently and reach the GPU
+without reconstructing material properties from air RGB F0. Nonfinite,
+zero and out-of-qualified-range parameters are refused before GPU use.
+The material still applies only to the fixture's certified exact inset
+bond; the normal renderer, original Opus and application admission
+are unchanged.
+
+At a fixed oblique view, changing only alpha from 0.36 to 0.72 lowered
+all three channel returns, while changing only the complex index
+changed the hue. The four new native renders across both backends
+matched the independently integrated hemisphere within 0.000237 linear
+RGB. All 140 previous PNG/EXR files and both backends' original
+oblique-bond diagnostic outputs were unchanged.
+
+[Numeric evidence](../../tools/penumbra/evidence/rough-bond-explicit-material-native.json).
+
+![Independent native effects from GGX alpha and complex index in a synthetic bond](gallery/optical-contact-explicit-conductors.png)
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

@@ -171,8 +171,8 @@ fn plane_key(points: [[i128; 3]; 3]) -> Option<[i128; 4]> {
     let [a, b, c] = points;
     let u: [i128; 3] = std::array::from_fn(|i| b[i] - a[i]);
     let v: [i128; 3] = std::array::from_fn(|i| c[i] - a[i]);
-    // With at most 40 coordinate magnitude bits: edge < 2^41,
-    // component of cross < 2^83, constant < 3*2^123. All fit i128.
+    // The calling lattice has proved the signed i128 bounds for the
+    // cross components, homogeneous constant and their absolute values.
     let mut n = [
         u[1] * v[2] - u[2] * v[1],
         u[2] * v[0] - u[0] * v[2],
@@ -204,6 +204,50 @@ fn lattice_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Option<V
             else { return Ok(None) };
         let Some(key) = plane_key([a,b,c]) else { return Ok(None) };
         let next = planes.len() + 1;
+        ids.push(*planes.entry(key).or_insert(next) as f32);
+    }
+    Ok(Some(ids))
+}
+
+/// An exact axis-wise dyadic lattice preserves coplanarity and first-seen
+/// plane IDs. Unlike equal scaling, one very fine axis does not consume all
+/// three coordinate budgets. No floating-point coordinate is rounded.
+fn axis_lattice_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Option<Vec<f32>>> {
+    let mut lo = [i32::MAX; 3];
+    let mut hi = [i32::MIN; 3];
+    for points in input {
+        cancel.check()?;
+        for p in points {
+            for axis in 0..3 {
+                let Some((m, e)) = dyadic(p[axis]) else { return Ok(None); };
+                if m != 0 {
+                    let bits = (i128::BITS - m.abs().leading_zeros()) as i32;
+                    lo[axis] = lo[axis].min(e);
+                    hi[axis] = hi[axis].max(e + bits);
+                }
+            }
+        }
+    }
+    let bits = std::array::from_fn::<_, 3, _>(|i| if hi[i]==i32::MIN { 0 } else { hi[i]-lo[i] });
+    // For magnitudes < 2^bits[k], an edge is < 2^(bits[k]+1),
+    // each cross component < 2^(bits[i]+bits[j]+3), and the homogeneous
+    // constant < 2^(sum(bits)+5). Keep all intermediates below 2^126.
+    if bits.into_iter().any(|b| b>62) || bits.into_iter().sum::<i32>()>121 { return Ok(None); }
+    let point = |p: V3| -> Option<[i128; 3]> {
+        let mut out = [0; 3];
+        for i in 0..3 {
+            let (m,e) = dyadic(p[i])?;
+            if m!=0 { out[i]=m << u32::try_from(e-lo[i]).ok()?; }
+        }
+        Some(out)
+    };
+    let mut planes = BTreeMap::new();
+    let mut ids = Vec::with_capacity(input.len());
+    for &[a,b,c] in input {
+        cancel.check()?;
+        let (Some(a),Some(b),Some(c)) = (point(a),point(b),point(c)) else { return Ok(None); };
+        let Some(key) = plane_key([a,b,c]) else { return Ok(None); };
+        let next = planes.len()+1;
         ids.push(*planes.entry(key).or_insert(next) as f32);
     }
     Ok(Some(ids))
@@ -292,10 +336,34 @@ pub fn audit_optical_shell(
     Ok(OpticalShellAudit { triangles: input.len(), positive_volume_mm3, exact_plane_count, used_robust_plane_fallback,
         contact_index_bytes: contact.index_bytes, query_steps: contact.query_steps, exact_pair_tests: contact.exact_pairs })
 }
+/// Bounded placement fixture. Keeps real GPU coordinates and the original
+/// topology, contact, eye and plane requirements.
+pub(super) fn certify_extended_placement(
+    input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken,
+) -> Result<Vec<f32>> {
+    if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
+        return Err(invalid("placed mesh requires 13..100000 retained triangles"));
+    }
+    certify_topology_in_extent(input, eye, lo, hi, true, 512.0, cancel)?;
+    if input.len() <= MAX_FACES {
+        return plane_ids(input, cancel);
+    }
+    if let Some(ids) = lattice_plane_ids(input, cancel)? {
+        return Ok(ids);
+    }
+    axis_lattice_plane_ids(input, cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
+        "Penumbra placed mesh requires bounded exact interface-plane keys"))
+}
+
 fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, cancel: &CancelToken) -> Result<(f64, ContactResult)> {
+    certify_topology_in_extent(input, eye, lo, hi, audit, 256.0, cancel)
+}
+
+fn certify_topology_in_extent(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool,
+    extent: f32, cancel: &CancelToken) -> Result<(f64, ContactResult)> {
     cancel.check()?;
     if !eye.into_iter().chain(lo).chain(hi).all(f32::is_finite)
-        || (0..3).any(|k| lo[k] < -256.0 || hi[k] > 256.0 || hi[k] - lo[k] < 0.25)
+        || (0..3).any(|k| lo[k] < -extent || hi[k] > extent || hi[k] - lo[k] < 0.25)
         || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01)
     {
         return Err(invalid("camera outside bounds and a bounded camera-relative shell are required"));
@@ -399,6 +467,22 @@ mod tests {
     fn rejects(tris:&[[V3;3]], detail:&str) {
         let msg=check(tris).unwrap_err().to_string();
         assert!(msg.contains(detail),"{msg}");
+    }
+    #[test]
+    fn axis_lattice_handles_large_model_and_tiny_coordinates_exactly() {
+        let c=CancelToken::default();
+        let tiny=2.0_f32.powi(-36);
+        let a=[[448.,400.,tiny],[449.,400.,tiny],[448.,401.,tiny]];
+        let b=[[449.,401.,tiny],[448.,401.,tiny],[449.,400.,tiny]];
+        let d=[[448.,400.,tiny],[449.,400.,tiny],[448.,401.,2.0*tiny]];
+        let e=[[480.,440.,128.],[480.,441.,128.],[480.,440.,129.]];
+        let t=[a,b,d,e];
+        assert!(lattice_plane_ids(&t,&c).unwrap().is_none());
+        assert_eq!(axis_lattice_plane_ids(&t,&c).unwrap().unwrap(),[1.,1.,2.,3.]);
+        assert_eq!(axis_lattice_plane_ids(&t,&c).unwrap().unwrap(),robust_plane_ids(&t,&c).unwrap());
+        let mut beyond=t;
+        beyond[0][0][2]=f32::from_bits(1);
+        assert!(axis_lattice_plane_ids(&beyond,&c).unwrap().is_none());
     }
     #[test]
     fn exact_closed_positive_shell() {

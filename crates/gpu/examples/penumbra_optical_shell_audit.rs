@@ -188,7 +188,12 @@ fn containment_witness(subject: &[[Vec3; 3]], boundary: &[[Vec3; 3]]) -> (&'stat
     }
     (result.unwrap_or("uncertain"), max_residual)
 }
-fn pair(paths: [&Path; 2], packed: bool) -> Result<(), Box<dyn Error>> {
+#[path = "penumbra_contact_geometry/contact_geometry.rs"]
+mod contact_geometry;
+#[path = "penumbra_contact_geometry/contact_reference.rs"]
+mod contact_reference;
+
+fn pair(paths: [&Path; 2], packed: bool, classify_all: bool) -> Result<(), Box<dyn Error>> {
     fn world(p: &Path, packed: bool) -> Result<Vec<[Vec3; 3]>, Box<dyn Error>> {
         if packed {
             return Ok(load(p)?
@@ -221,6 +226,13 @@ fn pair(paths: [&Path; 2], packed: bool) -> Result<(), Box<dyn Error>> {
     if a.is_empty() || b.is_empty() {
         return Err("empty world pair".into());
     }
+    if classify_all && a.iter().chain(&b).flatten().flat_map(|p| [p.x,p.y,p.z])
+        .any(|v| !v.is_finite() || v.abs()>1e12 || (v!=0. && v.abs()<2.0_f64.powi(-128))) {
+        return Err("inter-body classification input outside exact predicate domain".into());
+    }
+    if classify_all && a.iter().chain(&b).any(|&t| !contact_geometry::nondegenerate(t)) {
+        return Err("inter-body classification requires nondegenerate retained primitives".into());
+    }
     let cancel = CancelToken::default();
     let mut index = ContactIndex::new(b.len())?;
     let mut ready = false;
@@ -236,6 +248,7 @@ fn pair(paths: [&Path; 2], packed: bool) -> Result<(), Box<dyn Error>> {
     let mut visits = 0usize;
     let mut tested = 0usize;
     let mut contact = None;
+    let mut subclasses = [0usize;4];
     'all: for (i, &t) in a.iter().enumerate() {
         let mut query = index.query(t)?;
         loop {
@@ -250,7 +263,18 @@ fn pair(paths: [&Path; 2], packed: bool) -> Result<(), Box<dyn Error>> {
                 continue;
             };
             tested += 1;
-            if forbidden_contact(t, b[j], false) {
+            if classify_all {
+                use contact_geometry::Contact;
+                let kind = match contact_geometry::classify(t, b[j]) {
+                    Contact::None => continue,
+                    Contact::Transverse => 0,
+                    Contact::CoplanarArea => 1,
+                    Contact::CoplanarBoundary => 2,
+                    Contact::BoundaryOrUnresolved => 3,
+                };
+                subclasses[kind] += 1;
+                contact.get_or_insert([i,j]);
+            } else if forbidden_contact(t, b[j], false) {
                 contact = Some([i, j]);
                 break 'all;
             }
@@ -265,6 +289,24 @@ fn pair(paths: [&Path; 2], packed: bool) -> Result<(), Box<dyn Error>> {
         tested,
         contact
     );
+    if classify_all {
+        println!("contact_classes\t{}\t{}\t{}\t{}",subclasses[0],subclasses[1],subclasses[2],subclasses[3]);
+        let bounds = |mesh: &[[Vec3; 3]]| {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for v in mesh.iter().flatten() {
+                for (i,c) in [v.x,v.y,v.z].into_iter().enumerate() {
+                    lo[i]=lo[i].min(c);
+                    hi[i]=hi[i].max(c);
+                }
+            }
+            (lo,hi)
+        };
+        let (alo,ahi)=bounds(&a);
+        let (blo,bhi)=bounds(&b);
+        let same_support=(0..3).filter(|&i| ahi[i]==blo[i] || bhi[i]==alo[i]).count();
+        println!("support_plane_matches\t{same_support}");
+    }
     if contact.is_none() {
         let (ab, res_ab) = containment_witness(&a, &b);
         let (ba, res_ba) = containment_witness(&b, &a);
@@ -278,13 +320,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         && [
             std::ffi::OsStr::new("--pair-f32"),
             std::ffi::OsStr::new("--pair-f64"),
+            std::ffi::OsStr::new("--classify-contact-f32"),
+            std::ffi::OsStr::new("--classify-contact-f64"),
         ]
         .contains(&args[0].as_os_str())
     {
         return pair(
             [Path::new(&args[1]), Path::new(&args[2])],
-            args[0] == "--pair-f32",
+            args[0] == "--pair-f32" || args[0] == "--classify-contact-f32",
+            args[0] == "--classify-contact-f32" || args[0] == "--classify-contact-f64",
         );
+    }
+    if args.len() == 1 && args[0] == "--opaque-contact-reference" {
+        let v = contact_reference::reference_control();
+        println!("opaque_contact_reference\t{}\t{}\t{}",v[0],v[1],v[2]);
+        let v = contact_reference::bonded_reference_control();
+        println!("bonded_contact_reference\t{}\t{}\t{}",v[0],v[1],v[2]);
+        return Ok(());
     }
     if args.len() == 2 && args[0] == "--witness" {
         return witness64(Path::new(&args[1]));

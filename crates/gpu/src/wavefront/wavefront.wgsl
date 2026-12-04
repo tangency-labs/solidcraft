@@ -208,6 +208,92 @@ fn triangle_hit(t: Triangle,o: vec3<f32>,d: vec3<f32>,end: f32) -> f32 {
     return select(end,dist,dist>EPS && dist<end);
 }
 struct Hit { distance: f32, index:u32, error:u32 };
+const IDEAL_ABSORBER: u32 = 0xfffffffdu;
+const IDEAL_REFLECTOR_BASE: u32 = 0xfffffff0u;
+fn inside_ideal_contact_entry(slot:u32,o:vec3<f32>,d:vec3<f32>,stop:Hit)->Hit {
+    let exit=stop.distance;
+    let lo=camera.optical[slot].planes[0];
+    let hi=camera.optical[slot].planes[1].xyz;
+    let miss=Hit(exit,MISS,0u);
+    if camera.optical[slot].hi.w!=0.0 || lo.w<1.0 {return miss;}
+    var near=-FAR;
+    var far=FAR;
+    var entry_face=0u;
+    for (var k=0u;k<3u;k++) {
+        if abs(d[k])<1.0e-12 {
+            if o[k]<=lo[k] || o[k]>=hi[k] {return miss;}
+        } else {
+            let a=(lo[k]-o[k])/d[k];
+            let b=(hi[k]-o[k])/d[k];
+            let entry=min(a,b);
+            if entry>near {
+                near=entry;
+                entry_face=2u*k+u32(d[k]<0.0);
+            }
+            far=min(far,max(a,b));
+        }
+    }
+    // A certified bonded backing shares identical packed plane coordinates,
+    // so the repeated slab arithmetic gives the same distance at the tie.
+    let crossing=camera.optical[slot].planes[4].w>0.0;
+    if crossing && near>=0.0 && near<far && exit<FAR {
+        // Different surfaces have no certified coincident-face priority.
+        // Do not guess the ordering when their hit distances are unresolved.
+        let margin=32.0*1.1920929e-7*max(1.0,max(abs(near),abs(exit)));
+        if abs(near-exit)<=margin {
+            // Compare packed rational face parameters before we assign the
+            // material entry. Use compensated differences and the opposite
+            // denominator; no division and no arbitrary bump at the seam.
+            if stop.index<GLASS_SIDE_BASE || stop.index>=IDEAL_REFLECTOR_BASE {
+                return Hit(exit,MISS,16u);
+            }
+            let af=entry_face;
+            let gf=(stop.index-GLASS_SIDE_BASE)%6u;
+            let ax=af/2u;
+            let gx=gf/2u;
+            let ap=select(lo[ax],hi[ax],(af&1u)!=0u);
+            let gp=select(camera.optical[slot].lo[gx],camera.optical[slot].hi[gx],(gf&1u)!=0u);
+            let an=shell_dp_sum(ap,-o[ax])*sign(d[ax]);
+            let gn=shell_dp_sum(gp,-o[gx])*sign(d[gx]);
+            let left=shell_dp_mul(an,vec2(abs(d[gx]),0.0));
+            let right=shell_dp_mul(gn,vec2(abs(d[ax]),0.0));
+            let delta=shell_dp_sub(left,right);
+            let ordering=delta.x+delta.y;
+            let residual=1.0e-12*max(1.0,max(abs(left.x),abs(right.x)));
+            if abs(ordering)<=residual {return Hit(exit,MISS,16u);}
+            if ordering<0.0 {return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);}
+            return miss;
+        }
+    }
+    if near>=0.0 && near<far && near<=exit {
+        return Hit(near,select(IDEAL_ABSORBER,IDEAL_REFLECTOR_BASE+entry_face,lo.w>=2.0),0u);
+    }
+    return miss;
+}
+// Unpolarized conductor power reflectance using the relative complex
+// index. Use the normal component sqrt(m*m - sin_i^2), algebraically
+// equivalent to complex Snell + the two Fresnel amplitude equations.
+fn contact_fresnel(cos_i:f32,eta:f32,k:f32)->f32 {
+    let c=clamp(cos_i,0.0,1.0);
+    let z=vec2(eta*eta-k*k,2.0*eta*k);
+    let x=z.x-(1.0-c*c);
+    let r=length(vec2(x,z.y));
+    let large=sqrt(0.5*(r+abs(x)));
+    let small=0.5*z.y/large;
+    let gamma=select(vec2(small,large),vec2(large,small),x>=0.0);
+    let v=vec2(c,0.0)-gamma;
+    let w=vec2(c,0.0)+gamma;
+    let u=z*c-gamma;
+    let t=z*c+gamma;
+    return clamp(0.5*(dot(v,v)/dot(w,w)+dot(u,u)/dot(t,t)),0.0,1.0);
+}
+fn contact_reflectance(cos_i:f32,incident_ior:f32)->vec3<f32> {
+    let a=camera.optical[0].planes[2].xyz;
+    if camera.optical[0].planes[0].w==2.0 {return a;}
+    let n=a/incident_ior;
+    let k=camera.optical[0].planes[3].xyz/incident_ior;
+    return vec3(contact_fresnel(cos_i,n.x,k.x),contact_fresnel(cos_i,n.y,k.y),contact_fresnel(cos_i,n.z,k.z));
+}
 // Convex slab clipping for an explicit, certified five-plane prism.
 fn prism_boundary(o:vec3<f32>,d:vec3<f32>,end:f32,inside:bool,slot:u32)->Hit {
     let miss=Hit(end,MISS,0u);
@@ -303,16 +389,22 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
     return end;
 }
 fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>) -> Hit {
+    return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);
+}
+fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {
     var result=Hit(end,MISS,0u);
     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
-        if camera.optical[slot].hi.w<0.0 {continue;}
+        if camera.optical[slot].hi.w<0.0 || (only!=0.0 && camera.optical[slot].lo.w!=only) {continue;}
         // With disjoint supports, an interior ray must first exit its own volume.
         if medium>0.0 && camera.optical[slot].lo.w!=medium {continue;}
         let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
-        if hit.index!=MISS {
-            result=hit;
-            if any {return result;}
+        if hit.index!=MISS {result=hit;}
+        if (medium>0.0 && hit.index!=MISS) || (camera.optical[slot].planes[4].w>0.0 && camera.optical[slot].hi.w==0.0) {
+            let contact=inside_ideal_contact_entry(slot,o,d,result);
+            if contact.error!=0u {return Hit(result.distance,result.index,contact.error);}
+            if contact.index!=MISS {result=contact;}
         }
+        if any && result.index!=MISS {return result;}
     }
     let mesh_scene=camera.optical_meta.z>0u;
     var previous_plane=0.0;
@@ -336,6 +428,7 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
             for(var i=0u;i<node.count;i++) {
                 let index=node.start+i;
                 let t=triangles[index];
+                if only!=0.0 && t.a.w!=only {continue;}
                 let shell=camera.optical_meta.x>0u && t.glass.w>0.0;
                 var dist=result.distance;
                 var take=false;
@@ -366,7 +459,7 @@ fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, 
                     // can put its origin behind the source despite EPS.
                     // Exclude only the previous triangle, never its body
                     // or adjacent surfaces; primary visibility passes MISS.
-                    if index==excluded {continue;}
+                    if index==excluded || (t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0)) {continue;}
                     dist=triangle_hit(t,o,d,result.distance);
                     take=dist<result.distance;
                 }
@@ -509,6 +602,23 @@ fn ggx_half_normal(f:SurfaceFrame,v:vec3<f32>,uv:vec2<f32>)->vec3<f32> {
     let m=vec3<f32>(vh.xy*f.a,max(0.0,vh.z));
     if dot(m,m)<1e-20 {return f.n;}
     return normalize(f.t*m.x+f.b*m.y+f.n*m.z);
+}
+
+// Synthetic explicit-index single-scatter GGX conductor. The visible-normal
+// proposal cancels D*G1(v)/(4*n.v) in f*cos/pdf, leaving F*G1(l).
+// An outgoing direction below the macroscopic support is a zero-weight
+// sample; resampling it without renormalizing would bias the estimator.
+struct RoughContactDraw { direction:vec3<f32>, weight:vec3<f32> };
+fn rough_contact(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,rng:ptr<function,u32>)->RoughContactDraw {
+    let a=camera.optical[0].planes[2].w;
+    let f=make_ggx_frame(n,a,vec4(0.0),vec3(0.0));
+    let h=ggx_half_normal(f,v,vec2(random(rng),random(rng)));
+    let vh=dot(v,h);
+    let direction=reflect(-v,h);
+    let nl=dot(n,direction);
+    if vh<=0.0 || nl<=0.0 {return RoughContactDraw(vec3(0.0),vec3(0.0));}
+    let g1=2.0*nl/(nl+smith_root(nl,a));
+    return RoughContactDraw(direction,g1*contact_reflectance(vh,incident_ior));
 }
 
 // Compatibility opaque dielectric (not glass): Schlick GGX and a
@@ -894,6 +1004,62 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     return result;
 }
 
+// Single transmitted Snell path between the strictly parallel receiver
+// and finite source planes. Bounds prove that all segment endpoints and
+// interfaces are in the slab's supported transverse footprint.
+fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
+    let n=u32(camera.back.w);
+    var index=0u;
+    if n>1u { index=min(u32(random(rng)*f32(n)),n-1u); }
+    let light=studio.lights[index];
+    let rect=light.position.w>0.0;
+    var e=light.position.xyz;
+    if rect {
+        let sample_pos=vec2(random(rng),random(rng))*2.0-1.0;
+        e+=sample_pos.x*light.u.xyz+sample_pos.y*light.v.xyz;
+    }
+    let glass=camera.optical[0];
+    let thickness=glass.hi.z-glass.lo.z;
+    let eta=glass.attenuation_ior.w;
+    let span=e.z-p.z;
+    let air=span-thickness;
+    let lateral=e.xy-p.xy;
+    let rho=length(lateral);
+    var lo=0.0;
+    var hi=0.99999994;
+    if rho>0.0 {
+        for (var j=0u;j<28u;j++) {
+            let mid=(lo+hi)*0.5;
+            let sg=mid/eta;
+            let dx=air*mid/sqrt((1.0-mid)*(1.0+mid))
+                +thickness*sg/sqrt((1.0-sg)*(1.0+sg));
+            if dx<rho {lo=mid;} else {hi=mid;}
+        }
+    }
+    let s=select(0.0,(lo+hi)*0.5,rho>0.0);
+    let c=sqrt((1.0-s)*(1.0+s));
+    let sg=s/eta;
+    let cg=sqrt((1.0-sg)*(1.0+sg));
+    let derivative=air/(c*c*c)+thickness/(eta*cg*cg*cg);
+    var area_to_solid=1.0/(derivative*derivative);
+    if rho>1.0e-4 {area_to_solid=s/(rho*c*derivative);}
+    let rs=(c-eta*cg)/(c+eta*cg);
+    let rp=(eta*c-cg)/(eta*c+cg);
+    let ts=1.0-rs*rs;
+    let tp=1.0-rp*rp;
+    let surface_pass=(ts*ts+tp*tp)*0.5;
+    var sample_weight=area_to_solid*c*light.position.w;
+    if !rect {
+        var cone=1.0;
+        if light.v.w>0.0 {
+            let travel=-vec3(lateral*(s/max(rho,1e-12)),c);
+            cone=smoothstep(light.v.y,light.v.z,dot(light.u.xyz,travel));
+        }
+        sample_weight=area_to_solid*light.v.x*cone;
+    }
+    return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
+}
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -915,6 +1081,53 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.environment.xyz,ray.value.w);
             }
         }
+        rays[i]=ray;return;
+    }
+    if ray.state.y==IDEAL_ABSORBER {
+        if ray.medium.w==0.0 {
+            if camera.optical[0].planes[4].w==0.0 {ray.state.w|=16u;}
+            if ray.value.w==0.0 {ray.o.w=camera.optical[0].planes[4].x;ray.value.w=1.0;}
+        } else if ray.value.w==0.0 {ray.state.w|=16u;}
+        // This typed BRDF returns no reflected or emitted energy. Only the
+        // certified first opaque event terminates; other interior hits
+        // still fail closed below. No fictitious glass-to-air bounce.
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w),ray.weight.w);
+        rays[i]=ray;return;
+    }
+    if ray.state.y>=IDEAL_REFLECTOR_BASE && ray.state.y<IDEAL_REFLECTOR_BASE+6u {
+        let inside=ray.medium.w>0.0;
+        if (inside && ray.value.w==0.0) || (!inside && camera.optical[0].planes[4].w==0.0) || camera.optical[0].planes[0].w<2.0 {
+            ray.state.w|=16u;rays[i]=ray;return;
+        }
+        if ray.value.w==0.0 {ray.o.w=camera.optical[0].planes[4].x;ray.value.w=1.0;}
+        let face=ray.state.y-IDEAL_REFLECTOR_BASE;
+        let axis=face/2u;
+        let high=(face&1u)!=0u;
+        var origin=ray.hit.xyz;
+        origin[axis]=select(camera.optical[0].planes[0][axis],camera.optical[0].planes[1][axis],high);
+        var reflected=ray.d.xyz;
+        reflected[axis]=-reflected[axis];
+        let incident_ior=select(1.0,camera.optical[0].attenuation_ior.w,inside);
+        var returned=vec3(0.0);
+        if camera.optical[0].planes[0].w==4.0 {
+            var n=vec3(0.0);
+            n[axis]=select(-1.0,1.0,high);
+            var rng=ray.state.x;
+            let draw=rough_contact(n,-ray.d.xyz,incident_ior,&rng);
+            ray.state.x=rng;
+            if all(draw.weight==vec3(0.0)) {rays[i]=ray;return;}
+            reflected=draw.direction;
+            returned=draw.weight;
+        } else {
+            returned=contact_reflectance(abs(reflected[axis]),incident_ior);
+        }
+        ray.o=vec4(origin,ray.o.w);
+        ray.d=vec4(reflected,1.0);
+        // Keep the incident dielectric. Beer accounts for this leg and
+        // subsequent tracing integrates the separate reflected leg.
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w)*returned,ray.weight.w);
+        let q=atomicAdd(&outgoing.size,1u);
+        if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
     }
     let analytic_hit=ray.state.y>=GLASS_SIDE_BASE;
@@ -1033,6 +1246,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}
     let t=triangles[ray.state.y];
+    if (camera.optical_meta.y&4u)!=0u {
+        // This fixture only evaluates the first transmitted direct path.
+        // No opaque bounce or multiply-reflected slab path is counted.
+        var direct_rng=hash32(ray.state.x ^ 0x534c4142u);
+        let e=finite_slab_irradiance(ray.hit.xyz,&direct_rng);
+        ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(e/PI),ray.value.w);
+        rays[i]=ray;return;
+    }
     if t.color.w>0.0 {
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*t.color.w,ray.value.w);
         rays[i]=ray;return;
@@ -1040,6 +1261,33 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let unflipped=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
     let back=dot(unflipped,ray.d.xyz)>0.0;
     let ng=select(unflipped,-unflipped,back);
+    if t.color.w <= -2.0 {
+        if camera.optical[0].planes[0].w<2.0 {ray.state.w|=16u;rays[i]=ray;return;}
+        let abs_n=abs(ng);
+        let xy=select(0u,1u,abs_n.y>abs_n.x);
+        let axis=select(xy,2u,abs_n.z>abs_n[xy]);
+        var origin=ray.hit.xyz;
+        origin[axis]=t.a[axis];
+        var reflected=ray.d.xyz;
+        reflected[axis]=-reflected[axis];
+        var returned=vec3(0.0);
+        if camera.optical[0].planes[0].w==4.0 {
+            var rng=ray.state.x;
+            let draw=rough_contact(ng,-ray.d.xyz,1.0,&rng);
+            ray.state.x=rng;
+            if all(draw.weight==vec3(0.0)) {rays[i]=ray;return;}
+            reflected=draw.direction;
+            returned=draw.weight;
+        } else {
+            returned=contact_reflectance(abs(reflected[axis]),1.0);
+        }
+        ray.o=vec4(origin,ray.o.w);
+        ray.d=vec4(reflected,1.0);
+        ray.weight=vec4(ray.weight.xyz*returned,ray.weight.w);
+        let q=atomicAdd(&outgoing.size,1u);
+        if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        rays[i]=ray;return;
+    }
     var n=ng;
     var use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
     if use_normals {

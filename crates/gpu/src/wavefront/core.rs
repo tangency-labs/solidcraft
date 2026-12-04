@@ -382,6 +382,13 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(super) struct BondDiagnosticHit {
+    pub(super) occurrence:u32,
+    pub(super) ordinal:usize,
+    pub(super) point:V3,
+    pub(super) bond_ordinal:Option<usize>,
+}
+
 pub(super) struct Device {
     importance_lights: bool,
     occlusion_hint: bool,
@@ -452,6 +459,72 @@ impl Device {
         let limits = self.device.limits();
         limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64)
     }
+    // Diagnostic-only dispatch through the same packed geometry, BVH and trace
+    // function as the image executor. Does not dispatch shade or make a film.
+    pub(super) fn capture_bond_diagnostic(&self,camera:&[u8],geometry:Vec<Triangle>,rays:&[(V3,V3)],support:[f32;12]) -> Result<Vec<BondDiagnosticHit>> {
+        self.ensure_available()?;
+        use wgpu::BufferUsages as B;
+        if rays.is_empty() || rays.len()>8192 {return Err("invalid bonded diagnostic ray count".into());}
+        let (geometry,nodes)=pack(geometry)?;
+        let mut input=Vec::new();
+        input.try_reserve_exact(rays.len()*32)?;
+        for &(o,d) in rays {vec4(&mut input,o,0.);vec4(&mut input,d,0.);}
+        let bytes=rays.len() as u64*32;
+        let device=&self.device;
+        let guard=device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label:Some("Penumbra native bonded hit receipt"),
+            source:wgpu::ShaderSource::Wgsl([SHADER,"\n",aging_program()?,include_str!("aging_wavefront.wgsl"),
+                "\n",include_str!("bond_probe.wgsl")].concat().into()),
+        });
+        let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label:Some("Penumbra native bonded hit receipt"),layout:None,module:&shader,
+            entry_point:Some("bond_probe"),compilation_options:Default::default(),cache:None,
+        });
+        let init=|label,contents,usage|device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some(label),contents,usage});
+        let empty=|label,usage|device.create_buffer(&wgpu::BufferDescriptor {label:Some(label),size:bytes,usage,mapped_at_creation:false});
+        let c=init("camera",camera,B::UNIFORM);
+        let g=init("geometry",&geometry,B::STORAGE);
+        let n=init("nodes",&nodes,B::STORAGE);
+        let query=init("rays",&input,B::STORAGE);
+        let mut support_bytes=Vec::with_capacity(48);
+        words(&mut support_bytes,support);
+        let witness=init("bond footprint",&support_bytes,B::UNIFORM);
+        let out=empty("receipt",B::STORAGE|B::COPY_SRC);
+        let read=empty("readback",B::MAP_READ|B::COPY_DST);
+        let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),
+            entries:&[(0,&c),(1,&g),(2,&n),(8,&query),(9,&out),(10,&witness)].map(|(binding,b)|wgpu::BindGroupEntry{binding,resource:b.as_entire_binding()})});
+        let mut enc=device.create_command_encoder(&Default::default());
+        {
+            let mut compute=enc.begin_compute_pass(&Default::default());
+            compute.set_pipeline(&pipeline);
+            compute.set_bind_group(0,&bind,&[]);
+            compute.dispatch_workgroups((rays.len() as u32).div_ceil(64),1,1);
+        }
+        enc.copy_buffer_to_buffer(&out,0,&read,0,bytes);
+        if let Some(e)=pollster::block_on(guard.pop()) {return Err(e.into());}
+        let index=self.queue.submit([enc.finish()]);
+        let slice=read.slice(..);
+        let (send,recv)=std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read,move |r|{let _=send.send(r);});
+        device.poll(wgpu::PollType::Wait{submission_index:Some(index),timeout:Some(Duration::from_secs(30))})?;
+        recv.recv_timeout(Duration::from_secs(5))??;
+        let mapped=slice.get_mapped_range()?;
+        let mut result=Vec::new();
+        result.try_reserve_exact(rays.len())?;
+        for p in mapped.as_chunks::<32>().0 {
+            let word=|i:usize| u32::from_le_bytes(p[i*4..(i+1)*4].try_into().unwrap());
+            let point=[0,1,2].map(|i| f32::from_bits(word(i)));
+            let ordinal=word(5);
+            if word(6)!=0 || ordinal==0 || point.into_iter().any(|v|!v.is_finite()) {
+                return Err("unqualified native traversal in bonded hit receipt".into());
+            }
+            result.push(BondDiagnosticHit{occurrence:word(4),ordinal:(ordinal-1) as usize,point,
+                bond_ordinal:word(7).checked_sub(1).map(|i|i as usize)});
+        }
+        Ok(result)
+    }
+
     /// Capture the independent, center-sampled guides. It does not allocate
     /// or use beauty, RNG, queues or film resources.
     pub(super) fn capture_guide(
