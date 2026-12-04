@@ -565,6 +565,24 @@ fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_imports_closed() {
     assert!(rel(m.area, 696.0 * PI) < 1e-6, "area {} vs {}", m.area, 696.0 * PI);
 }
 
+/// Both lands share one cylindrical STEP face with four interleaved full-circle bounds. All
+/// four use FACE_BOUND, so the reader has no outer-bound hint. The waist and the two lands give
+/// volume π·(8²·6 + 5²·3) = 459π. The three walls, two end disks and two shoulders give area 332π.
+#[test]
+fn a_multi_band_cylinder_face_without_an_outer_bound_imports_closed() {
+    use std::f64::consts::PI;
+
+    let imp = step_import(include_str!("../../../../tests/step-regressions/grooved_shaft_without_outer_bound.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|warning| warning.contains("left out")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.shells), (7, 1));
+    assert!(rel(m.volume, 459.0 * PI) < 1e-6, "volume {}", m.volume);
+    assert!(rel(m.area, 332.0 * PI) < 1e-6, "area {}", m.area);
+}
+
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
 /// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
 /// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its

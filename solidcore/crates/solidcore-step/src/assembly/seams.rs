@@ -642,7 +642,7 @@ impl Assembly<'_> {
         }
 
         let mut is_winding = vec![false; face.loops.len()];
-        let mut wloops = Vec::with_capacity(up.len() + down.len());
+        let mut wloops = Vec::new();
         let (up_side, down_side): (i8, i8) = if d == 0 { (1, -1) } else { (-1, 1) };
         for (list, side) in [(up, up_side), (down, down_side)] {
             for &li in list {
@@ -677,23 +677,16 @@ impl Assembly<'_> {
             if !(last.hi < first.lo + per) {
                 return Err(refuse());
             }
-            for k in 0..n {
-                let (Some(a), Some(b)) = (wloops.get(k), wloops.get((k + 1) % n)) else {
-                    return Err(refuse());
-                };
+            // Each positive-side rim starts a band whose other rim is its next neighbour.
+            // The final rim's neighbour is the first rim lifted by one period.
+            for (a, b) in wloops.iter().zip(wloops.iter().cycle().skip(1)) {
                 if a.side != -b.side {
                     return Err(refuse());
                 }
-            }
-            let start = usize::from(first.side != 1);
-            for offset in (0..n).step_by(2) {
-                let i = (start + offset) % n;
-                let j = (start + offset + 1) % n;
-                let (Some(a), Some(b)) = (wloops.get(i), wloops.get(j)) else {
-                    return Err(refuse());
-                };
-                let band_hi = if j <= i { b.hi + per } else { b.hi };
-                pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.lo, hi: band_hi, other: Vec::new() });
+                if a.side == 1 {
+                    let band_hi = if b.lo < a.lo { b.hi + per } else { b.hi };
+                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.lo, hi: band_hi, other: Vec::new() });
+                }
             }
         } else {
             for w in wloops.windows(2) {
@@ -772,9 +765,9 @@ impl Assembly<'_> {
         }
 
         let (origin, surface, forward, orig_loops) = (face.origin, face.surface.clone(), face.forward, face.loops.clone());
-        let mut built: Vec<super::FaceB> = Vec::with_capacity(pieces.len());
+        let mut built: Vec<super::FaceB> = Vec::new();
         for piece in pieces {
-            let mut loops = Vec::with_capacity(piece.winding.len() + piece.other.len());
+            let mut loops = Vec::new();
             for &li in piece.winding.iter().chain(&piece.other) {
                 loops.push(orig_loops.get(li).cloned().ok_or("loop reference")?);
             }
@@ -787,7 +780,7 @@ impl Assembly<'_> {
         if let Some(slot) = self.faces.get_mut(fi) {
             *slot = first_face;
         }
-        let mut new_faces: Vec<u32> = Vec::with_capacity(iter.len());
+        let mut new_faces: Vec<u32> = Vec::new();
         for extra in iter {
             let nf = index(self.faces.len())?;
             self.faces.push(extra);
@@ -798,7 +791,7 @@ impl Assembly<'_> {
             if !shell.iter().any(|&(f, _)| f == target) {
                 continue;
             }
-            let mut out = Vec::with_capacity(shell.len() + new_faces.len());
+            let mut out = Vec::new();
             for &(f, fwd) in shell.iter() {
                 out.push((f, fwd));
                 if f == target {
