@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.dim_view.driven_no_value": "A driven dimension measures the sketch; it has no value to edit"
+  },
+  "ar": {
+    "ui.dim_view.driven_no_value": "البعد المُقاد يقيس الرسم؛ لا توجد قيمة يمكن تحريرها"
+  },
+  "he": {
+    "ui.dim_view.driven_no_value": "מימד מונחה מודד את הסקיצה; אין לו ערך לעריכה"
+  },
+  "ja": {
+    "ui.dim_view.driven_no_value": "従動寸法はスケッチを測定します。編集できる値はありません"
+  },
+  "vi": {
+    "ui.dim_view.driven_no_value": "Kích thước được dẫn đo bản phác thảo; không có giá trị để chỉnh sửa"
+  },
+  "zh": {
+    "ui.dim_view.driven_no_value": "被驱动（参考）尺寸仅用于测量草图，没有可编辑的数值"
+  },
+  "de": {
+    "ui.dim_view.driven_no_value": "Ein gesteuertes Maß misst die Skizze; es hat keinen bearbeitbaren Wert"
+  },
+  "ko": {
+    "ui.dim_view.driven_no_value": "구동 치수는 스케치를 측정합니다. 편집할 값이 없습니다"
+  }
+}
