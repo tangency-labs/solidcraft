@@ -353,7 +353,7 @@ impl ImageExecutor for TiledExecutor {
             options.metal_energy_compensation,
             &mut glass,
             cancel,
-            false,
+            self.base.workload.recover_opaque_triangle(),
         )?;
         if self.base.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;

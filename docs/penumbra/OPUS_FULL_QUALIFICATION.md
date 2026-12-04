@@ -706,6 +706,26 @@ render was started, and no part was modified or omitted.
 
 ![Native synthetic optical capacity and body 50 tint and shadow](gallery/tiled-fifty-optical-bodies.png)
 
+### Narrow opaque triangle capture in the tiled final host
+
+An original Opus opaque triangle had three distinct packed vertices and
+nonzero double-precision area. The original edge rebase canceled both
+products in Float32, returning zero area. Either cyclic vertex reordering
+preserved winding and recovered the oriented cross product within 2.42%
+of the source reference. The tiled path now uses that already bounded
+opaque-only correction during both preparation and execution. Identical
+positions, corner identity, face identity and attributes are retained;
+a genuinely collapsed packed triangle still refuses.
+
+The synthetic native PNG and EXR matched a separately pre-rotated
+reference byte-for-byte on the RX 9070 XT and on software Vulkan. All
+32 previous 50-glass PNG/EXRs were also unchanged. The original saved
+Opus Master clears the prior opaque triangle on both backends and now stops at an
+optical mesh self-intersection or non-topological contact. No original
+image was rendered and the archived design remains unchanged.
+
+[Native opaque precision evidence and exact Opus preflight outcome](../../tools/penumbra/evidence/opus-tiled-opaque-cyclic-precision.json).
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

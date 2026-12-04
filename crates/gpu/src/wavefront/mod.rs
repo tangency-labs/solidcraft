@@ -570,7 +570,7 @@ impl Workload {
     }
 
     fn recover_opaque_triangle(self) -> bool {
-        matches!(self, Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
+        matches!(self, Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality | Self::TiledFinal)
     }
 
     fn mixed_authored(self) -> bool {
