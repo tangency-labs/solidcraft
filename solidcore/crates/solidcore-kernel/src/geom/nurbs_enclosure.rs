@@ -78,13 +78,13 @@ impl Clone for MiddleMemo {
 const MIDDLE_MEMO_CAP: usize = 1 << 11;
 
 /// Exact zero interval check.
-#[inline(always)]
+#[inline]
 fn is_iz(x: Ivl) -> bool {
     x.lo == 0.0 && x.hi == 0.0
 }
 
 /// Adds `b` to `a`, avoiding `1e-300` widening when either operand is exact zero.
-#[inline(always)]
+#[inline]
 fn add_nz(a: Ivl, b: Ivl) -> Ivl {
     if is_iz(b) {
         a
@@ -153,6 +153,7 @@ pub(crate) fn middle_derivatives_into(
 
     let (nu, nv, tmp): (&mut [Ivl], &mut [Ivl], &mut [[Ivl; 4]]) =
         if la <= MAX_STACK_DEG && lb <= MAX_STACK_DEG {
+            #[allow(clippy::indexing_slicing)]
             (
                 &mut nu_stack[..nu_cols * nu_cols],
                 &mut nv_stack[..nv_cols * nv_cols],

@@ -67,6 +67,17 @@
 //! (on top of the starting cells) and [`MAX_DEPTH`] bisections of one cell, no recursion (a work
 //! list ordered by width, then by insertion), the kernel's cancel token polled every 64 cells.
 
+// Bounded fixed-size stack-array polynomial evaluators in the hot volume_sign path.
+#![allow(
+    clippy::indexing_slicing,
+    clippy::needless_range_loop,
+    clippy::manual_memcpy,
+    clippy::type_complexity,
+    clippy::items_after_statements,
+    clippy::if_not_else,
+    clippy::single_match_else
+)]
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
@@ -720,13 +731,13 @@ const BINOM: [[f64; XORD + 1]; XORD + 1] = [
 ];
 
 /// The point interval 0 (an exact zero coefficient, skipped by the products).
-#[inline(always)]
+#[inline]
 fn is_zero(a: Ivl) -> bool {
     a.lo == 0.0 && a.hi == 0.0
 }
 
 /// Adds `b` to `a`, avoiding `1e-300` widening when either operand is exact zero.
-#[inline(always)]
+#[inline]
 fn add_nz(a: Ivl, b: Ivl) -> Ivl {
     if is_zero(b) {
         a
@@ -738,7 +749,7 @@ fn add_nz(a: Ivl, b: Ivl) -> Ivl {
 }
 
 /// Subtracts `b` from `a`, avoiding `1e-300` widening when either operand is exact zero.
-#[inline(always)]
+#[inline]
 fn sub_nz(a: Ivl, b: Ivl) -> Ivl {
     if is_zero(b) {
         a
@@ -751,7 +762,7 @@ fn sub_nz(a: Ivl, b: Ivl) -> Ivl {
 
 /// Multiplies `a` and `b`, returning exact zero when either operand is exact zero and the
 /// other is finite.
-#[inline(always)]
+#[inline]
 fn mul_nz(a: Ivl, b: Ivl) -> Ivl {
     if (is_zero(a) && b.is_finite()) || (is_zero(b) && a.is_finite()) {
         IZ
@@ -761,7 +772,7 @@ fn mul_nz(a: Ivl, b: Ivl) -> Ivl {
 }
 
 /// Multiplies `a` by an exact scalar `s`, returning `a` unwidened when `s == 1.0`.
-#[inline(always)]
+#[inline]
 fn scale_exact_f64(a: Ivl, s: f64) -> Ivl {
     if s == 1.0 {
         a
@@ -772,7 +783,7 @@ fn scale_exact_f64(a: Ivl, s: f64) -> Ivl {
 
 /// Multiplies `a` by `inv_pos` (an enclosure of `1 / w` for strictly positive finite `w`),
 /// returning exact zero when `a` is exact zero and `inv_pos` is finite.
-#[inline(always)]
+#[inline]
 fn div_by_inv_pos(a: Ivl, inv_pos: Ivl) -> Ivl {
     if is_zero(a) && inv_pos.is_finite() {
         IZ
@@ -783,7 +794,7 @@ fn div_by_inv_pos(a: Ivl, inv_pos: Ivl) -> Ivl {
 
 /// Adds back the per-cell and per-span origin shifts `delta_o` and `o_span` to a shifted
 /// `P[0][0]` coordinate, skipping exact zero shifts without widening.
-#[inline(always)]
+#[inline]
 fn add_origin_shift(v: Ivl, delta_o: f64, o_span: f64) -> Ivl {
     let v = if delta_o != 0.0 {
         add_nz(v, Ivl::from(delta_o))
@@ -822,7 +833,7 @@ const INV_FACTORIAL: [Ivl; 16] = {
 };
 
 /// `1 / n!` enclosed, from a compile-time constant table for `n < 16`.
-#[inline(always)]
+#[inline]
 fn inverse_factorial(n: usize) -> Ivl {
     if let Some(&v) = INV_FACTORIAL.get(n) {
         return v;
@@ -852,7 +863,7 @@ impl Bs {
         s
     }
 
-    #[inline(always)]
+    #[inline]
     fn at(&self, i: usize, j: usize) -> Ivl {
         if i + j > XORD {
             return IZ;
@@ -860,7 +871,7 @@ impl Bs {
         self.c.get(ix(i, j)).copied().unwrap_or(IZ)
     }
 
-    #[inline(always)]
+    #[inline]
     fn set(&mut self, i: usize, j: usize, v: Ivl) {
         if i + j > XORD {
             return;
@@ -991,7 +1002,7 @@ impl SmallPartials {
         out
     }
 
-    #[inline(always)]
+    #[inline]
     fn at(&self, a: usize, b: usize) -> V3<Ivl> {
         let d = a + b;
         if d > self.order || d > XORD {
@@ -1000,7 +1011,7 @@ impl SmallPartials {
         self.p.get(ix(a, b)).copied().unwrap_or(VZ)
     }
 
-    #[inline(always)]
+    #[inline]
     fn set(&mut self, a: usize, b: usize, v: V3<Ivl>) {
         if a + b <= XORD {
             if let Some(slot) = self.p.get_mut(ix(a, b)) {
@@ -2627,7 +2638,7 @@ fn curve_eval_f64(cn: &NurbsCurve, sp: usize, t: f64) -> Option<(f64, f64)> {
         return None;
     }
     let (k0, k1) = (knot(&cn.u, sp as isize), knot(&cn.u, sp as isize + 1));
-    if !(k0 < k1) {
+    if k0.partial_cmp(&k1) != Some(core::cmp::Ordering::Less) {
         return None;
     }
     if p == 1 {
@@ -2665,7 +2676,7 @@ fn curve_derivs_span_lk1(
 ) -> Result<([V3<Ivl>; 2], V3<Ivl>)> {
     let p = cn.p;
     let (k0, k1) = (knot(&cn.u, sp as isize), knot(&cn.u, sp as isize + 1));
-    if p > 3 || !(k0 < k1) {
+    if p > 3 || k0.partial_cmp(&k1) != Some(core::cmp::Ordering::Less) {
         let (b, m) = curve_derivs_span_pair(cn, sp, t0, t1, 1, need_mid.then_some(0))?;
         return Ok(([b[0], b[1]], m[0]));
     }
@@ -2798,7 +2809,7 @@ fn curve_derivs_span_pair(
     let mut out_box = [VZ; XORD + 1];
     let mut out_mid = [VZ; XORD + 1];
     let (k0, k1) = (knot(&cn.u, sp as isize), knot(&cn.u, sp as isize + 1));
-    if p > MAX_STACK_DEG || ld_box > XORD || !(k0 < k1) {
+    if p > MAX_STACK_DEG || ld_box > XORD || k0.partial_cmp(&k1) != Some(core::cmp::Ordering::Less) {
         let b = curve_derivs_over(cn, Ivl::new(t0, t1), ld_box, Some(sp))?;
         for (dst, &src) in out_box.iter_mut().zip(&b) {
             *dst = src;
@@ -4202,7 +4213,7 @@ impl<'a> Work<'a> {
             let hi_idx = fg.lines_u.partition_point(|&k| k < hi);
             fg.lines_u
                 .get(lo_idx..hi_idx)
-                .map_or_else(Vec::new, |s| s.to_vec())
+                .map_or_else(Vec::new, <[f64]>::to_vec)
         };
         if ue < us {
             stops.reverse();
@@ -5667,7 +5678,8 @@ impl<'a> Work<'a> {
                     if let Some(n) = self.items.last_mut() {
                         // a cut halves the cell, so the full order pays for its halves only where it
                         // narrowed this cell at least as much
-                        let paid = !(width(n.enc) > 0.5 * width(it.enc));
+                        let paid = width(n.enc).partial_cmp(&(0.5 * width(it.enc)))
+                            != Some(core::cmp::Ordering::Greater);
                         n.child_order = if paid { ORDER } else { FIRST_ORDER };
                     }
                 }
@@ -5976,8 +5988,10 @@ fn crossings(
                 out.push(tr);
             }
         }
-        t0 = t1;
-        f0 = f1;
+        if f1 != 0.0 || f0 == 0.0 {
+            t0 = t1;
+            f0 = f1;
+        }
     }
     Ok(())
 }

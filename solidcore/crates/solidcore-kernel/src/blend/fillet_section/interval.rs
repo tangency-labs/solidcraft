@@ -37,14 +37,14 @@ pub fn cmax(a: f64, b: f64) -> f64 {
 
 /// `sm_Dn`: moved down by twice the rounding error of an operation that gave `x`
 /// (`|x| 2^-53`, or `2^-1075` below the normal range).
-#[inline(always)]
+#[inline]
 #[must_use]
 pub fn round_down(x: f64) -> f64 {
     x - widening(x)
 }
 
 /// `sm_Up`: moved up by twice the rounding error of an operation that gave `x`.
-#[inline(always)]
+#[inline]
 #[must_use]
 pub fn round_up(x: f64) -> f64 {
     x + widening(x)
@@ -69,7 +69,7 @@ const WIDEN_TINY: f64 = 9.0e-293;
 /// to even), then the sum with 1e-300 rounded to 1e-300's grid (ties to an even
 /// significand). Every other `x` (0, a normal product, infinities, NaN) takes the
 /// expression itself.
-#[inline(always)]
+#[inline]
 fn widening(x: f64) -> f64 {
     let a = x.abs();
     if a > 0.0 && a < WIDEN_TINY {
@@ -98,7 +98,7 @@ fn significand_exponent(x: f64) -> (u64, u64) {
 /// certificate meets one wherever an end about 1e-300 from 0 meets a number under about
 /// 2e-8): there it is the product of the significands in integers, rounded once to the
 /// subnormal grid `2^-1074` (ties to even). Every other product is the floating one.
-#[inline(always)]
+#[inline]
 fn product(a: f64, b: f64) -> f64 {
     let (ba, bb) = (a.to_bits(), b.to_bits());
     let (ea, eb) = ((ba >> 52) & 0x7ff, (bb >> 52) & 0x7ff);
@@ -207,7 +207,7 @@ impl Ivl {
 
     /// `sm_Checked`: `[a, b]` rounded outward, or the whole line if either is NaN.
     #[must_use]
-    #[inline(always)]
+    #[inline]
     pub fn checked(a: f64, b: f64) -> Self {
         if a.is_nan() || b.is_nan() {
             Self::whole()
@@ -219,7 +219,7 @@ impl Ivl {
     /// `self * Ivl::from(s)`, returning exact `[0.0, 0.0]` when `s == 0.0` and `self` is
     /// finite (avoids `1e-300` widening on exact zero factors).
     #[must_use]
-    #[inline(always)]
+    #[inline]
     pub fn mul_f64(self, s: f64) -> Self {
         if s == 0.0 && self.lo.is_finite() && self.hi.is_finite() {
             return Self::new(0.0, 0.0);
@@ -402,7 +402,7 @@ impl Ivl {
 
 impl Add for Ivl {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn add(self, b: Self) -> Self {
         Self::checked(self.lo + b.lo, self.hi + b.hi)
     }
@@ -410,7 +410,7 @@ impl Add for Ivl {
 
 impl Sub for Ivl {
     type Output = Self;
-    #[inline(always)]
+    #[inline]
     fn sub(self, b: Self) -> Self {
         Self::checked(self.lo - b.hi, self.hi - b.lo)
     }
