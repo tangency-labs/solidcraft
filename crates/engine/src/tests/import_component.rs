@@ -4,9 +4,10 @@
 //! unlocked; a mesh file one component. Undo takes the whole import away, and designs whose
 //! imports sit loose in a component open and rebuild as they did.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
 use super::run;
@@ -1610,7 +1611,9 @@ fn split_to_files_refuses_case_clash_on_disk_without_overwrite() {
         .to_string();
     assert!(err.contains("letter case") || err.contains("collides") || err.contains("already exists"), "{err}");
     assert_eq!(std::fs::read(out.join("PIN.sc")).unwrap(), b"stale");
-    assert!(!out.join("Pin.sc").exists());
+    // By listed name: on a case-insensitive disk (Windows, macOS) `Pin.sc` also opens `PIN.sc`.
+    let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, [std::ffi::OsString::from("PIN.sc")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

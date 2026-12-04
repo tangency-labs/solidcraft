@@ -76,6 +76,44 @@ fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     assert!(extent.from.is_none());
 }
 
+/// The Offset field keeps the keyboard while a value is typed into it key by key, with the
+/// preview rebuilding between the keys (#24287): its keys never reach the shortcuts.
+#[test]
+fn typing_an_extrude_offset_key_by_key_keeps_the_field_focused() {
+    // The profile starts on the 10 mm block, so the automatic operation changes (Join while the
+    // offset keeps it in the block, New past it) as the value is typed.
+    let mut h = make(json!({}));
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames(8);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    h.step(&json!({"widget":"Offset"})).unwrap();
+    h.frames_after_preview(4);
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.label == "Target Bodies")),
+        "the profile starts in the block: Join or Cut"
+    );
+    let offset_id = h.ctx.memory(|m| m.focused()).expect("the Offset editor has focus");
+    let mut typed = String::new();
+    for c in "12.5 mm".chars() {
+        typed.push(c);
+        h.step(&json!({"text": c.to_string()})).unwrap();
+        h.frames_after_preview(4);
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { start, .. }, .. }) = h.app.dialog.as_ref() else {
+            panic!("the Extrude dialog closed after {typed:?}");
+        };
+        assert_eq!(start, &typed, "every key goes into the Offset field");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(offset_id), "the Offset field keeps its ID and the keyboard after {typed:?}");
+    }
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.label != "Target Bodies")), "past the block the operation is New");
+}
+
 #[test]
 fn undoing_the_edited_feature_closes_its_editor_and_preserves_redo() {
     let mut h = make(json!({}));
@@ -167,6 +205,121 @@ fn deleting_the_edited_feature_closes_its_editor_and_undo_restores_the_design() 
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(std::sync::Arc::ptr_eq(&original, &h.app.session.doc), "Undo restores the document before the temporary editor rollback");
     assert_eq!(crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z, 10.0);
+}
+
+/// Invert on the Extrude Profiles row selects every drawn profile when none was selected,
+/// swaps a partial selection with its complement, and clears a complete selection (#18704).
+/// It changes only dialog picks until OK is pressed.
+#[test]
+fn extrude_profiles_invert_selection_uses_one_sketch_and_preserves_the_design() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Cuts"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let original = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    h.app.start("solid.extrude");
+    h.frames(7);
+    let count =
+        |h: &Harness| h.app.dialog.as_ref().expect("Extrude dialog").inputs[0].items.iter().filter(|x| matches!(x, Sel::Profile { .. })).count();
+    assert_eq!(count(&h), 0, "two disjoint profiles are not selected automatically");
+    let invert = crate::scenario::rect_of("dialog:invert_profiles").expect("Invert appears next to Profiles");
+    let card = crate::scenario::rect_of("dialog:card").expect("Extrude dialog exists");
+    assert!(card.contains_rect(invert), "Invert must remain inside the dialog: {invert:?}, {card:?}");
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(count(&h), 2, "empty selection inverts to all drawn profiles");
+    let picks = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    assert!(matches!(&picks[..], [Sel::Profile { sketch: a, .. }, Sel::Profile { sketch: b, .. }] if a == b));
+    let field = crate::scenario::rect_of("dialog:field:Profiles").expect("Profiles field");
+    let invert = crate::scenario::rect_of("dialog:invert_profiles").expect("Invert action");
+    assert!(!field.intersects(invert), "Invert and Profiles must have separate hit areas");
+    let center = field.center();
+    h.step(&json!({"click":[center.x,center.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::scenario::count_of("dialog:selection:Profiles:active"), Some(1.0));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picks, "clicking the picker must not clear or invert its selection");
+    assert!(h.app.dialog.as_ref().unwrap().listed.is_none(), "clicking the picker must not open the picked-items list");
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(count(&h), 0, "inverting all clears the selection");
+
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![picks[0].clone()];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(count(&h), 1, "a partial selection inverts to its complement");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![picks[1].clone()]);
+    assert_eq!(h.app.session.undo.len(), undo, "no command runs before OK");
+    assert_eq!(h.app.session.doc.to_json(), original.to_json(), "inversion changes no design geometry");
+}
+
+/// Clearing a complete profile selection must not jump to the newest sketch on the next
+/// inversion. A later explicit pick of another sketch replaces the retained context (#18704).
+#[test]
+fn profile_invert_retains_the_resolved_sketch_after_clearing_all() {
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    for (name, x) in [("First", 0), ("Later", 30)] {
+        h.app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[x,0],"p1":[x+10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let first = h.app.session.doc.find_feature("First").unwrap().id;
+    let later = h.app.session.doc.find_feature("Later").unwrap().id;
+    assert!(h.app.session.active_sketch.is_none());
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.app.start("solid.extrude");
+    h.frames(7);
+    assert!(crate::scenario::handle_at("dialog:invert_profiles").is_some());
+
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: first, index: 0 }];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.iter().any(|x| matches!(x, Sel::Profile { .. })));
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().inputs[0].items,
+        vec![Sel::Profile { sketch: first, index: 0 }],
+        "the next inversion reselects the original sketch, not the later one"
+    );
+
+    // Picking and deselecting B leaves no profile in the input. The next inversion must
+    // still use B, not the previously inverted A.
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Profile { sketch: later, index: 0 });
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: later, index: 0 }]);
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Profile { sketch: later, index: 0 });
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "the second pick deselects B");
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().inputs[0].items,
+        vec![Sel::Profile { sketch: later, index: 0 }],
+        "an explicit pick followed by deselection retains the new sketch for inversion"
+    );
+
+    // Browser and History use pick_sketch, not pick. Clearing the field after
+    // selecting B must still leave B as the next Invert target.
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: first, index: 0 }];
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    assert!(h.app.dialog.as_mut().unwrap().pick_sketch(&h.app.session, later));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: later, index: 0 }]);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:clear:Profiles"}})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
+    assert_eq!(
+        h.app.dialog.as_ref().unwrap().inputs[0].items,
+        vec![Sel::Profile { sketch: later, index: 0 }],
+        "Browser sketch selection remains the inversion context after clearing the field"
+    );
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
 }
 
 #[test]
@@ -1609,6 +1762,7 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
             }
         }
         h.frames(2);
+        // The profile is on no body's face: the box is All, hidden Left or not.
         assert_eq!(target_bodies(&h), Some(vec![]), "Cut shows Target Bodies");
         if picked {
             let d = h.app.dialog.as_mut().unwrap();
@@ -1619,11 +1773,12 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
         let undo = h.app.session.undo.len();
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-        let left_volume = if picked || hidden_left { 8000.0 } else { 7400.0 };
+        // All cuts a hidden body too: Left is left alone only when Right alone is picked.
+        let left_volume = if picked { 8000.0 } else { 7400.0 };
         assert!((volume(&h, "Left") - left_volume).abs() < 1e-6);
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
         let FeatureKind::Extrude { targets, extent, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
-        assert_eq!(targets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), if picked || hidden_left { vec!["Right"] } else { vec![] });
+        assert_eq!(targets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), if picked { vec!["Right"] } else { vec![] });
         assert_eq!(extent.to.as_ref().map(|p| p.0), (!through_all).then_some(solidcore_record::Vec3::new(35.0, 10.0, 0.0)));
         assert_eq!(extent.through_all, through_all);
         assert_eq!(h.app.session.undo.len(), undo + 1);
@@ -1637,7 +1792,7 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
 }
 
 #[test]
-fn editing_extrude_cut_restores_targets_and_clearing_them_keeps_the_original_scope() {
+fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
     for participants in [vec![], vec!["Left"]] {
         let (mut h, _) = overlapping_boxes_and_a_cut_profile();
         h.app
@@ -1663,9 +1818,10 @@ fn editing_extrude_cut_restores_targets_and_clearing_them_keeps_the_original_sco
         let feature = h.app.session.doc.find_feature("Depth").unwrap();
         let FeatureKind::Extrude { targets, .. } = &feature.kind else { panic!("extrude") };
         assert!(targets.is_empty(), "clearing the input must remove the stored targets");
-        assert_eq!(feature.participants, participants);
+        // All: Target Bodies alone say which bodies take part, so stored participants go too.
+        assert!(feature.participants.is_empty(), "{:?}", feature.participants);
         assert!((volume(&h, "Left") - 7400.0).abs() < 1e-6);
-        assert!((volume(&h, "Right") - if participants.is_empty() { 7400.0 } else { 8000.0 }).abs() < 1e-6);
+        assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
         h.app.run("edit.undo", json!({})).unwrap();
         assert!((volume(&h, "Left") - 8000.0).abs() < 1e-6);
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
@@ -1684,7 +1840,7 @@ fn extrude_target_picks_survive_join_cut_switches_but_not_new_body() {
             )
             .unwrap();
         open(&mut h);
-        for (op, tip) in [(2, "ui.extrude_cut_targets_tip"), (1, "ui.extrude_join_targets_tip"), (2, "ui.extrude_cut_targets_tip")] {
+        for (op, tip) in [(2, "dialog.targets_cut_tip"), (1, "dialog.targets_join_tip"), (2, "dialog.targets_cut_tip")] {
             let d = h.app.dialog.as_mut().unwrap();
             let crate::dialogs::Kind::Extrude { operation, .. } = &mut d.kind else { panic!("extrude") };
             *operation = op;
@@ -1713,8 +1869,8 @@ fn extrude_target_picks_survive_join_cut_switches_but_not_new_body() {
     }
 }
 
-/// Extrude's Join shows Target Bodies, and joins the bodies picked there; with none picked it
-/// joins the body its sketch is on, as before. Editing the extrude shows the stored bodies, and
+/// Extrude's Join shows Target Bodies, and joins the bodies picked there; the box starts with the
+/// body its sketch is on, which it joins when nothing more is picked. Editing the extrude shows the stored bodies, and
 /// another operation hides the input (#17657).
 #[test]
 fn extrude_join_joins_the_target_bodies_picked_in_the_dialog() {
@@ -1734,12 +1890,13 @@ fn extrude_join_joins_the_target_bodies_picked_in_the_dialog() {
             *distance = "3 mm".into();
         }
         h.frames(2);
-        assert_eq!(target_bodies(&h), Some(vec![]), "Join shows an empty Target Bodies");
+        assert_eq!(target_bodies(&h), Some(vec!["Left".to_string()]), "Join shows the body its sketch is on");
         assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the profiles stay the active input");
         if !picked.is_empty() {
             let d = h.app.dialog.as_mut().unwrap();
             d.active = d.inputs.iter().position(|i| i.label == "Target Bodies").unwrap();
-            for name in &picked {
+            // Left is in the box already: a pick of it would take it out.
+            for name in picked.iter().filter(|n| **n != "Left") {
                 d.pick(&h.app.session, solidcraft_engine::Sel::Body { name: (*name).into() });
             }
             h.frames(2);
@@ -1788,7 +1945,7 @@ fn a_target_body_pick_stops_the_automatic_operation_at_once() {
     d.pick(&h.app.session, solidcraft_engine::Sel::Body { name: "Right".into() });
     assert!(matches!(d.kind, crate::dialogs::Kind::Extrude { auto_op: false, operation: 1, .. }), "{:?}", d.kind);
     h.frames(4);
-    assert_eq!(target_bodies(&h), Some(vec!["Right".to_string()]), "the pick stays");
+    assert_eq!(target_bodies(&h), Some(vec!["Left".to_string(), "Right".to_string()]), "the pick stays, after the body the sketch is on");
 }
 
 /// Switching To Object off keeps From Object the active input when Target Bodies follows it
@@ -2131,4 +2288,137 @@ fn undo_on_another_key_takes_back_a_handle_drag() {
     key(&mut h, "U");
     assert_eq!(taper(&h).as_deref(), Some("0 deg"));
     assert_eq!(h.app.session.undo.len(), depth);
+}
+
+/// #16088: other feature edit dialogs can rename their feature without
+/// passing a UI-only field to its geometry command.
+#[test]
+fn editing_a_revolve_can_rename_it_with_the_edit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[2,0],"p1":[4,3]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.revolve", json!({"sketch":"Base","axis":"Y","angle":"360 deg","name":"Turned"})).unwrap();
+    let id = feature_id(&h, "Turned");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:Name").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.extra.get("feature_edit_name"), Some(&json!("Turned")));
+    d.extra.insert("feature_edit_name".into(), json!("Base"));
+    assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("another feature"));
+    h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!("  Collar "));
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds.last().unwrap().0, "timeline.rename");
+    assert_eq!(cmds.last().unwrap().1["name"], "Collar");
+    assert!(cmds[0].1["params"].get("feature_edit_name").is_none());
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(h.app.session.doc.find_feature("Collar").is_some());
+    assert!(h.app.session.doc.find_feature("Turned").is_none());
+}
+
+/// #18668: a feature can be named in its window as it is made, not only by Extrude.
+#[test]
+fn other_feature_windows_take_a_name_as_the_feature_is_made() {
+    let top = json!({"faces": [[20, 15, 20]]});
+    let edge = json!({"edges": [[20, 0, 20]]});
+    let body = json!({"bodies": ["Body1"]});
+    for (command, pick) in
+        [("solid.fillet", &edge), ("solid.chamfer", &edge), ("solid.shell", &top), ("solid.offset_face", &top), ("solid.mirror", &body)]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("select.set", pick.clone()).unwrap();
+        // Fillet and chamfer pick an edge of the box: the one along the front of its top.
+        if command == "solid.fillet" || command == "solid.chamfer" {
+            h.frames(2);
+            let sel = crate::dialogs::edge_sel_on(&h.app.session, Some("Body1"), [20.0, 0.0, 20.0].into());
+            h.app.session.selection = vec![sel.expect("an edge there")];
+        }
+        // The face tools take the top of the box.
+        if matches!(command, "solid.shell" | "solid.offset_face") {
+            h.frames(2);
+            let sel = crate::dialogs::face_sel(&h.app.session, [20.0, 15.0, 20.0].into());
+            h.app.session.selection = vec![sel.expect("the top face")];
+        }
+        h.app.start(command);
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        if command == "solid.mirror" {
+            d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+        }
+        d.extra.insert("feature_edit_name".into(), json!("  Mine "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(
+            h.app.dialog.is_none(),
+            "{command}: {:?}",
+            h.app.dialog.as_ref().map(|d| (
+                d.error.clone(),
+                d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>(),
+                crate::dialogs::apply_commands(&h.app, d),
+                h.app.preview.error.clone()
+            ))
+        );
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
+    }
+}
+
+/// #18668: a name another feature has is refused as the feature is made, and nothing is made.
+#[test]
+fn a_taken_name_is_refused_for_a_new_shell() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    // Names that differ only in case are the same name.
+    let taken = h.app.session.doc.features[0].name.to_lowercase();
+    h.app.start("solid.shell");
+    h.frames(4);
+    let d = h.app.dialog.as_mut().expect("the shell window");
+    d.extra.insert("feature_edit_name".into(), json!(taken));
+    let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(said.starts_with("another feature is called"), "{said}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+}
+
+/// #18668: a fillet on two bodies makes two features; the first takes the name, and Apply does not
+/// keep it for the next one.
+#[test]
+fn a_named_fillet_on_two_bodies_is_made_and_apply_clears_the_name() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "at": [100, 0, 0], "operation": "new"})).unwrap();
+    h.frames(2);
+    h.app.session.selection = [("Body1", 20.0), ("Body2", 120.0)]
+        .map(|(body, x)| crate::dialogs::edge_sel_on(&h.app.session, Some(body), [x, 0.0, 20.0].into()).expect("an edge there"))
+        .to_vec();
+    h.app.start("solid.fillet");
+    h.frames(8);
+    h.app.dialog.as_mut().expect("the fillet window").extra.insert("feature_edit_name".into(), json!("Soft"));
+    h.frames(2);
+    h.step(&json!({"widget":"Apply"})).unwrap();
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("Apply keeps the window");
+    assert_eq!(d.error, None);
+    assert_eq!(d.extra.get("feature_edit_name").and_then(|v| v.as_str()).unwrap_or_default(), "");
+    let names: Vec<&str> = h.app.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.iter().filter(|n| **n == "Soft").count(), 1, "{names:?}");
+}
+
+/// #18668: editing, a name another feature has in a different case is refused too.
+#[test]
+fn editing_refuses_a_name_that_differs_from_another_only_in_case() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+    let taken = h.app.session.doc.features[0].name.to_lowercase();
+    let id = h.app.session.doc.features[1].id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    h.app.dialog.as_mut().expect("the box window").extra.insert("feature_edit_name".into(), json!(taken));
+    let said = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(said.starts_with("another feature is called"), "{said}");
 }

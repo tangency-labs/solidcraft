@@ -330,8 +330,13 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
+        let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
         app.run("sketch.dimension", params)?;
-        app.set_status(tr!("sketch.dimension_added_driven"), false);
+        if on_text {
+            app.set_status(tr!("sketch.dimension_added_driven_text"), false);
+        } else {
+            app.set_status(tr!("sketch.dimension_added_driven"), false);
+        }
         return Ok(());
     }
     EDIT.with(|edit| {
@@ -461,6 +466,18 @@ fn reevaluate(app: &SolveApp, draft: &mut DimensionDraft, expr: &str) {
         }
         Err(error) => draft.error = Some(error),
     }
+}
+
+/// Whether `entity` is a point or a curve of a text in sketch `sketch`. A text's letters are
+/// fixed: the text is placed by its start point in Edit Text, so a dimension on them can only
+/// measure them (#22117).
+fn is_text_entity(app: &SolveApp, sketch: u64, entity: &str) -> bool {
+    let Ok(sk) = app.session.doc.sketch(sketch) else { return false };
+    let link = match sk.curve_index(entity) {
+        Some(c) => sk.curves.get(c).and_then(|c| c.link.as_deref()),
+        None => sk.resolve_point(entity).and_then(|q| sk.points.get(q)).and_then(|p| p.link.as_deref()),
+    };
+    link.and_then(|l| sk.link(l)).is_some_and(|l| l.kind == solidcraft_engine::sketch::LinkKind::Text)
 }
 
 /// The entities a dimension measures, as the command takes them: a sketch entity by its id, a
@@ -593,6 +610,15 @@ thread_local! {
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
+    static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The tooltip of the sketch dimension under the pointer this frame: its parameter's name and
+/// expression (#25276).
+#[cfg(test)]
+pub(crate) fn hover_tip() -> Option<String> {
+    HOVER_TIP.with(|t| t.borrow().clone())
 }
 
 /// Where the value of the dimension being placed or typed was drawn this frame.
@@ -646,7 +672,7 @@ pub fn model_double_click(app: &mut SolveApp, pos: Pos2) -> bool {
 /// Open a finished sketch's shown dimension in the inline editor (true: always).
 fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     let Some(param) = d.param else {
-        app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+        app.set_status(tr!("ui.dim_view.driven_no_value"), false);
         return true;
     };
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
@@ -744,6 +770,16 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     let Some(d) = id.and_then(|id| DRAWN.with(|d| d.borrow().iter().find(|x| x.id == id).cloned())) else {
         return false;
     };
+    // A dimension a closed group holds changes only with Edit Group Contents.
+    let holder = app
+        .session
+        .active_sketch
+        .and_then(|s| app.session.doc.sketch(s).ok())
+        .and_then(|sk| sk.groups.iter().find(|b| b.held.contains(&d.id)).map(crate::sketch_group_tree::label));
+    if let Some(name) = holder {
+        app.set_status(solidcraft_ui_text::format("ui.group_held_dimension", &[("name", &name)]), false);
+        return true;
+    }
     let (param, expr, driven) = match d.param {
         Some(param) => {
             let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
@@ -752,7 +788,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
         None => match freed(app, &d.id) {
             Some((param, expr)) => (param, expr, Some(d.id.clone())),
             None => {
-                app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+                app.set_status(tr!("ui.dim_view.driven_no_value"), false);
                 return true;
             }
         },
@@ -1136,9 +1172,27 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     if driven { format!("({text})") } else { text }
 }
 
+/// Remove only the current design unit from a displayed length dimension. The editor
+/// retains its units; angle labels keep their degree symbol. Driven labels end in a
+/// closing parenthesis, so the unit is removed from just before that mark (#16315).
+pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: bool) -> String {
+    if !hide_design_unit {
+        return label;
+    }
+    let unit = format!(" {design_unit}");
+    if let Some(number) = label.strip_suffix(&unit) {
+        return number.to_string();
+    }
+    if let Some(number) = label.strip_suffix(')').and_then(|text| text.strip_suffix(&unit)) {
+        return format!("{number})");
+    }
+    label
+}
+
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
+    HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
@@ -1232,8 +1286,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     // Text boxes already drawn this frame, in draw order: a later dimension that would land
     // on one of them steps clear of it (#44).
     let mut placed: Vec<Rect> = Vec::new();
+    let held = crate::sketch_group_canvas::held_set(&ss.sketch);
+    let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
     for (source, c, is_draft) in constraints {
-        if ss.sketch.view.hide_dimensions && !is_draft {
+        if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
             continue;
         }
         let sk = &source.sketch;
@@ -1257,11 +1313,18 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
             tk.accent
+        } else if !is_draft && held.contains(c.id.as_str()) {
+            // A group holds it: kept, not solved, until the group is ungrouped.
+            crate::prefs::dimension_colour(&app.preferences, c.driven).gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
             crate::prefs::dimension_colour(&app.preferences, c.driven)
         };
         let galley = painter.layout_no_wrap(
-            frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+            canvas_label(
+                frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+                &app.session.doc.units,
+                app.ui.dimension_hide_design_unit,
+            ),
             font.clone(),
             col,
         );
@@ -1335,6 +1398,21 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
             drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
         }
+    }
+    // #25276: the hovered dimension names its parameter and expression, so it can be reused
+    // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
+    let tip = hover.as_deref().and_then(|id| {
+        let (rect, param) = drawn.iter().find(|d| d.id == id).and_then(|d| Some((d.text, d.param.as_deref()?)))?;
+        let expr = app.session.doc.param(param)?.expr.as_str();
+        Some((rect, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)))
+    });
+    HOVER_TIP.with(|t| *t.borrow_mut() = tip.as_ref().map(|(_, text)| text.clone()));
+    if let (Some((rect, text)), Some(at)) = (tip, ui.input(|i| i.pointer.hover_pos())) {
+        let g = painter.layout(text, FontId::proportional(tk.font_small), tk.text, crate::sketch_tools::glyph_label_wrap_width(proj.rect));
+        let chip = crate::sketch_tools::glyph_label_rect(at, rect, g.size() + vec2(6.0, 6.0), proj.rect);
+        crate::scenario::publish_rect("sketch:dimension_tip", chip);
+        painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
+        painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + vec2(3.0, 3.0), g, tk.text);
     }
     DRAWN.with(|d| *d.borrow_mut() = drawn);
     window::paint(app, painter, proj);
@@ -1868,7 +1946,14 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                         (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
                         (None, None) => tr!("sketch.dimension_applied").to_string(),
                     };
-                    app.set_status(status, false);
+                    // A tool that stays on asks for its next picks again, as the other sketch tools
+                    // do once they finish; the confirmation alone read as the tool having ended,
+                    // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
+                    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                        app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
+                    } else {
+                        app.set_status(status, false);
+                    }
                 }
             }
         }
@@ -2689,6 +2774,22 @@ mod tests {
         // #18231: the label follows the Angle decimals preference.
         assert_eq!(label(&angle, Some("45 deg"), false, "in", 2, 3), "45.000°");
         assert_eq!(label(&angle, Some("45 deg"), false, "in", 2, 0), "45°");
+    }
+
+    /// Display labels can omit just the design's length unit. Inputs and the existing
+    /// unmodified label helper still retain their unit; angular dimensions keep degrees.
+    #[test]
+    fn canvas_labels_hide_only_the_design_length_unit_when_requested() {
+        let length = ConstraintKind::Length { l: 0, value: 25.4 };
+        let text = label(&length, Some("25.4 mm"), false, "mm", 2, 1);
+        assert_eq!(canvas_label(text.clone(), "mm", false), "25.40 mm");
+        assert_eq!(canvas_label(text, "mm", true), "25.40");
+        assert_eq!(canvas_label(label(&length, None, true, "in", 2, 1), "in", true), "(1.000)");
+        let radius = ConstraintKind::Radius { c: 0, value: 5.0 };
+        assert_eq!(canvas_label(label(&radius, Some("width / 2"), true, "mm", 2, 1), "mm", true), "(fx: R5.00)");
+        let angle = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_4, flip: false };
+        assert_eq!(canvas_label(label(&angle, None, false, "mm", 2, 1), "mm", true), "45.0°");
+        assert_eq!(canvas_label("1.00 mm".into(), "in", true), "1.00 mm", "different units stay explicit");
     }
 
     #[test]

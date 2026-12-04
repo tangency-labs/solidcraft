@@ -111,7 +111,7 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
 - **The agent switcher** under the title picks the agent for this conversation; switching stops
   the one running. When an ACP agent reports **configuration options** (including OpenCode V2),
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
-  supported select options, wrapping when space is tight. Hover a selector for its full label and
+  supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
@@ -402,13 +402,14 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
 - **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, OpenClaw `http://localhost:18789/v1`, OpenAI, Mistral AI
+  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
+  `http://localhost:18789/v1`, OpenAI, Mistral AI
   `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
   Mammouth AI `https://api.mammouth.ai/v1`,
   OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
   Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, OpenRouter
+  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, OpenRouter
   `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
@@ -537,6 +538,13 @@ load servers you configured for them:
 - **One undo per message:** everything the agent changes while answering one message becomes
   a single undo step, named after your message. The conversation shows *N changes, one undo
   step* with **Undo these changes** while nothing else has happened since.
+- **Review a hole before cutting:** ask the Assistant to propose a simple hole on an existing
+  body and show it before applying. The review card lets you adjust the position, diameter and
+  depth in millimetres. Leave depth empty for a through hole. The viewport shows the proposed
+  cut without changing the design. **Apply** uses the values shown in the preview, and **Cancel**
+  dismisses the proposal. Changes to the design or a switch to another tab invalidate the review.
+  The Assistant requests this with a standalone `execute` call for `assistant.review_hole`, with
+  `{target, position: [x,y,z], diameter, depth?}`. It returns the ordinary Hole result after Apply.
 - **Show in model:** when a message adds or edits features, its changes card counts them.
   In a Model view, choose **Show in model** to highlight the features whose edits still match
   the Assistant's changes. **Hide highlight** clears the highlight. Closing Assistant,
@@ -616,6 +624,20 @@ agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for
 **Deny**, in every mode and after **Always allow**: running a plugin's code needs your go each
 time. So does opening a file with an importer plugin (`file.import`, or `doc.open` of a file an
 installed importer opens), alone or in a batch. The plugin opens none of its own dialogs.
+
+Two of the agent's own modes change what SolidCraft's tools may do:
+
+- **Plan mode.** While the agent plans (Claude Code's or OpenCode's **Plan**, in the panel's
+  header), nothing in the design changes. A modelling command, a file action or a Hole review is
+  refused, whatever the setting above and even after **Always allow**, and the chat says why; so
+  is a change that was waiting for **Allow** when the agent started planning. The agent can still
+  read the design, measure it and take pictures of it. Only an answer to the plan's question
+  while its message is in progress approves it.
+- **Yes, manually approve edits.** When you approve a plan with this answer, every change to the
+  design waits for **Allow** or **Deny**, as with **Ask every time**; a command you allowed with
+  **Always allow** still runs. That lasts until the agent's mode changes again (you pick another
+  mode, or it plans again) or **New chat**. Approved with another yes (auto-accept edits, auto
+  mode), changes follow the setting above.
 
 These settings cover SolidCraft's tools. A coding agent's own tools (its shell, its file edits)
 follow the agent's own mode, which you pick in the panel's header. When an agent asks before

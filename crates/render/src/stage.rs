@@ -6,9 +6,9 @@ use crate::{
     job::{CancelToken, ErrorCode, JobError, Result},
 };
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::OpaqueSurface;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 

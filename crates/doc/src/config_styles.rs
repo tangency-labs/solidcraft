@@ -3,10 +3,10 @@ use super::Column;
 use crate::{DocError, Document, FeatureKind, ModelState, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
-pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<solidcore_record::Plane>>) -> bool {
+pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<solidcraft_kernel::api::record::Plane>>) -> bool {
     let mut planes = planes.into_iter();
     let Some(Some(first)) = planes.next() else { return false };
     first.origin.is_finite() && first.x.is_finite() && first.y.is_finite() && planes.all(|plane| plane == Some(first))
@@ -89,36 +89,42 @@ pub fn validate_face_target_json(target: &Value) -> Result<()> {
 
 /// Budget malformed style nodes before decoding their typed representation.
 pub fn validate_styles_json(value: &Value) -> Result<()> {
-    if let Some(columns) = value.get("configs").and_then(|v| v.get("columns")).and_then(Value::as_array) {
-        if columns.len() > super::MAX_COLUMNS {
-            return Err(DocError::Invalid("too many configuration columns".into()));
-        }
-        for column in columns {
-            if let Some(target) = column.get("face_appearance") {
-                validate_face_target_json(target)?;
-            }
-            if let Some(id) = column.get("component_appearance")
-                && id.as_u64().is_none_or(|id| id == 0)
-            {
-                return Err(DocError::Invalid("configuration component ID must be nonzero".into()));
-            }
-        }
+    if let Some(columns) = value.get("configs").and_then(|v| v.get("columns")) {
+        // The list rules (at most `MAX_COLUMNS`) are the design validator's: one function.
+        crate::format::validate_columns_list(&columns.to_string())?;
     }
     if let Some(faces) = value.get("appearances").and_then(|value| value.get("faces")).and_then(Value::as_array) {
         for face in faces {
-            if let Some(certificate) = face.get("certificate") {
-                super::validate_certificate_json(certificate)?;
-                if !certificate.is_null()
-                    && (face.get("strict_name").and_then(Value::as_bool) != Some(true)
-                        || face.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128)
-                        || face.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES)
-                        || face.get("point").and_then(Value::as_array).is_none_or(|point| {
-                            point.len() != 3 || point.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9))
-                        }))
-                {
-                    return Err(DocError::Invalid("invalid certified face appearance".into()));
-                }
-            }
+            validate_face_appearance_value(face)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_column_value(column: &Value) -> Result<()> {
+    if let Some(target) = column.get("face_appearance") {
+        validate_face_target_json(target)?;
+    }
+    if let Some(id) = column.get("component_appearance")
+        && id.as_u64().is_none_or(|id| id == 0)
+    {
+        return Err(DocError::Invalid("configuration component ID must be nonzero".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_face_appearance_value(face: &Value) -> Result<()> {
+    if let Some(certificate) = face.get("certificate") {
+        super::validate_certificate_json(certificate)?;
+        if !certificate.is_null()
+            && (face.get("strict_name").and_then(Value::as_bool) != Some(true)
+                || face.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128)
+                || face.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES)
+                || face.get("point").and_then(Value::as_array).is_none_or(|point| {
+                    point.len() != 3 || point.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9))
+                }))
+        {
+            return Err(DocError::Invalid("invalid certified face appearance".into()));
         }
     }
     Ok(())
@@ -188,6 +194,7 @@ impl Document {
         let valid = match &feature.kind {
             FeatureKind::Box { .. } => ["+x", "-x", "+y", "-y", "+z", "-z"].contains(&role),
             FeatureKind::Cylinder { .. } => ["top", "bottom", "side"].contains(&role),
+            FeatureKind::Sphere { .. } => role == "side",
             // Curved side lineage currently uses centroid/nearest-curve heuristics;
             // certify caps only until the naming layer supplies proven curve provenance.
             FeatureKind::Extrude { extent, .. } => {

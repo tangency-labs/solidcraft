@@ -65,8 +65,13 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
+  Walls round an opening that meet at its corners (a collar modelled as a solid) convert, and so
+  does `sheet.recognize`, with each corner cut on its diagonal: the walls' ends give up a triangle
+  each, and a note says how much. Two walls standing apart at a corner are refused.
 - `sheet.perforate`: `diameter`, `pitch`, `margin?`, `pattern?` (`staggered`|`square`), `body?`,
-  `sketch?`+`profiles?`; holes go in the flat pattern, the DXF and the volume, not the B-rep.
+  `sketch?`+`profiles?`, `cut?`; holes go in the flat pattern, the DXF and the volume, and with
+  `cut: "model"` (margin at least 0.01) into the B-rep too, each hole on a flat panel clear of every
+  bend (a bend made later keeps the holes it runs through out of the B-rep).
 
 ### `sheet.hardware`
 - `sheet.hardware {"kind":"nut","thread":"M3","position":[x,y,z]}` (or `sketch`+`points?`, `single?`): the
@@ -253,13 +258,32 @@ unless the same call gives `unfold_method` or `unfold_value`.
 
 ## Corners and relief
 
-- Bends of one feature that meet at a corner of the base are closed toward each other, with the
-  rule's `gap` between them, and the corner relief the rule (or the feature's
-  `corner_relief_shape`/`corner_relief`) gives.
+- Bends that meet at a corner of the base are closed toward each other (mitred), whether one
+  feature or separate features made them, with the rule's `gap` between them, and the corner
+  relief the rule (or the feature's `corner_relief_shape`/`corner_relief`) gives; between two
+  features, the relief of the later one that sets either parameter (a later feature that sets
+  neither keeps the earlier one's).
 - Two bends of one split edge never close toward each other at a junction.
-- Bends of separate features do not close toward each other.
+- `start_setback`/`end_setback` keep a flange off a corner: it stops that far short of the corner,
+  and the flange already there keeps its end.
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
+- A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
+  the edge by the rule's `relief_width` at each corner of the hole: its bend reliefs lie there,
+  inside the hole, so the hole keeps its sides as drawn, and under the bend they notch the plate
+  to `relief_depth` past where the bend starts. A hem on a hole's edge is narrowed alike. An edge
+  no longer than two relief widths is refused (`… gives up the bend relief's width, X mm, at each
+  corner of the hole: this edge, Y mm long, leaves it no width`). Its flat must lie clear in the
+  hole, or the build is refused, saying why:
+  - `a flange on a hole's edge runs X mm past the hole's edge when laid flat: …` (shorten it by
+    more than X, or make the hole longer);
+  - `a flange on a hole's edge ends on the hole's edge when laid flat, …`;
+  - `a flange on a hole's edge has no bend relief: …` (the rule's `relief_width` is 0, so the
+    tongue keeps the edge's whole width and lies along the hole's sides);
+  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`, and the same for `a
+    flange on a flange in a hole`: with no relief width nothing parts them from the hole's sides;
+  - `two flanges at a corner of a hole run into each other when laid flat: …`;
+  - `two flanges on opposite edges of a hole run X mm into each other when laid flat: …`.
 
 ## Flat pattern and exports
 

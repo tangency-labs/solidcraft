@@ -1,6 +1,7 @@
 use super::*;
 use crate::cmd::{Part, command_specs, find_command};
 use crate::tests::Folder;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::{Units, Updates, template};
 use solidcraft_doc::ids::IdSource;
 use solidcraft_geom::cell::Projection;
@@ -895,6 +896,36 @@ fn deleting_a_drawing_is_a_step_of_the_model() {
     assert!(refused(&mut s, "drawing.open", the(1)).contains("has no drawing"));
 }
 
+/// A drawing is opened or deleted by its name as well as its id, as a sheet is named: a name only
+/// one drawing has opens it, one two drawings share is refused naming both ids (the drawing open
+/// stays open), and a name no drawing has is refused. An id is tried first.
+#[test]
+fn a_drawing_is_opened_and_deleted_by_its_name() {
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "A"}));
+    let a = open_one(&s);
+    run(&mut s, "drawing.create", json!({"name": "B"}));
+    let b = open_one(&s);
+    run(&mut s, "drawing.create", json!({"name": "B"}));
+    let other = open_one(&s);
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!(run(&mut s, "drawing.open", json!({"drawing": "A"}))["id"], json!(ids::encode(a.id)));
+    assert_eq!(s.open_drawing, Some(a.id));
+    let e = refused(&mut s, "drawing.open", json!({"drawing": "B"}));
+    assert!(e.contains(&ids::encode(b.id)) && e.contains(&ids::encode(other.id)), "{e}");
+    assert!(refused(&mut s, "drawing.open", json!({"drawing": "Nope"})).contains("has no drawing"));
+    assert_eq!(s.open_drawing, Some(a.id));
+    assert!(refused(&mut s, "drawing.delete", json!({"drawing": "B"})).contains("give one's id"));
+    assert_eq!(run(&mut s, "drawing.delete", json!({"drawing": "A"})), json!({"deleted": ids::encode(a.id)}));
+    assert_eq!((names(&s), s.open_drawing), (vec!["B", "B"], None));
+    // A drawing named as another's id is found by that id.
+    run(&mut s, "drawing.open", the(b.id));
+    run(&mut s, "drawing.set", json!({"name": ids::encode(other.id)}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(other.id)}));
+    assert_eq!(s.open_drawing, Some(other.id));
+}
+
 /// A refused change leaves the drawing as it was, with no step, and a refused opening leaves the
 /// drawing open as it was.
 #[test]
@@ -1167,6 +1198,7 @@ fn inspect_lists_each_sheets_views_in_order() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
     let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
@@ -1308,6 +1340,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     for _ in 1..MAX_VIEW_DEPTH {
         let id = d.allocate_id(&mut source).unwrap();
@@ -1322,6 +1355,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })]);
         made.push(id);
     }
@@ -1342,6 +1376,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     let more: Vec<Arc<View>> = (d.views.len()..MAX_VIEWS).map(|_| Arc::new(base(d.allocate_id(&mut source).unwrap()))).collect();
     let mut many = d.clone();
@@ -2154,6 +2189,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         curve: record.sketch.curves[0].id.clone(),
         x: None,
         y: "x".into(),
+        z: None,
         start: "0".into(),
         end: "1".into(),
         variable_unit: solidcraft_sketch::VariableUnit::Number,

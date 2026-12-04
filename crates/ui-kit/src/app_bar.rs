@@ -795,10 +795,24 @@ pub fn chip_width(ctx: &egui::Context, label: Option<&str>) -> f32 {
 /// the bar's ink at the left and `label` in the semibold label font beside it, ending `trailing`
 /// points before the right edge (room for a pill's ×). With no label the icon is centred.
 pub fn paint_chip(ui: &egui::Ui, rect: Rect, fill: egui::Color32, icon: &str, label: Option<&str>, lift: f32, trailing: f32) {
+    paint_chip_with_ink(ui, rect, fill, Tokens::get().app_bar_text, icon, label, lift, trailing);
+}
+
+/// Paint a chip with the same foreground for its icon and label. Accent-filled offers use
+/// `on_accent`; chips on the application-bar surface use `app_bar_text`.
+pub fn paint_chip_with_ink(
+    ui: &egui::Ui,
+    rect: Rect,
+    fill: egui::Color32,
+    ink: egui::Color32,
+    icon: &str,
+    label: Option<&str>,
+    lift: f32,
+    trailing: f32,
+) {
     use crate::app_bar_layout::application::{CONTENT_PADDING, GAP};
     let t = Tokens::get();
-    let ink = t.app_bar_text;
-    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(ink, 0.08 * lift));
+    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(t.app_bar_text, 0.08 * lift));
     let icon_x = if label.is_some() || trailing > 0.0 { rect.left() + CONTENT_PADDING + PILL_ICON_SIZE / 2.0 } else { rect.center().x };
     let glyph = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(PILL_ICON_SIZE, PILL_ICON_SIZE));
     crate::icons::paint_ink(ui.painter(), glyph, icon, ink);
@@ -1408,6 +1422,60 @@ pub struct DocTab<'a> {
     /// Its sub-tabs are folded: selected, with views shown as sub-tabs, it stays a plain tab with
     /// its name, how many views it has, the +, a chevron that shows them again, and ×.
     pub collapsed: bool,
+    /// What the design's Assistant is doing, as a dot before its name. `None`: no dot.
+    pub agent: Option<TabAgentStatus>,
+    /// The tooltip line that says it ("Assistant: Working…"); empty for none.
+    pub agent_tip: &'a str,
+}
+
+/// What a design's Assistant shows on its tab: a dot before the name, coloured by the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAgentStatus {
+    /// A turn runs: the busy colour, pulsing while animation is on.
+    Working,
+    /// This many requests wait for Allow or Deny.
+    Waiting(usize),
+    /// A turn ended and nobody has looked.
+    Done,
+    NeedsAuth,
+    Error,
+}
+
+/// What a tab's Assistant dot takes before the name: the dot and its gap.
+const AGENT_SLOT: f32 = 12.0;
+const AGENT_DOT_RADIUS: f32 = 3.0;
+
+/// What comes before an expanded tab's name: the unsaved dot and the Assistant's, each with its gap.
+fn lead_width(tab: &DocTab) -> f32 {
+    (if tab.dirty { 14.0 } else { 0.0 }) + if tab.agent.is_some() { AGENT_SLOT } else { 0.0 }
+}
+
+fn agent_ink(t: &Tokens, status: TabAgentStatus) -> egui::Color32 {
+    match status {
+        TabAgentStatus::Working => t.agent_busy,
+        TabAgentStatus::Waiting(_) | TabAgentStatus::NeedsAuth => t.warning,
+        TabAgentStatus::Done => t.agent_ok,
+        TabAgentStatus::Error => t.error,
+    }
+}
+
+/// The Assistant's dot centred at `c`. A working one pulses gently while animation is on.
+fn paint_agent_dot(ui: &egui::Ui, c: Pos2, status: TabAgentStatus) {
+    let t = Tokens::get();
+    let mut ink = agent_ink(&t, status);
+    if status == TabAgentStatus::Working && ui.ctx().global_style().animation_time > 0.0 {
+        let time = ui.input(|i| i.time) as f32;
+        ink = ink.gamma_multiply(0.65 + 0.35 * (0.5 + 0.5 * (time * 3.0).sin()));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    ui.painter().circle_filled(c, AGENT_DOT_RADIUS, ink);
+}
+
+/// The dot as a menu row's icon.
+fn agent_icon(status: TabAgentStatus) -> crate::ItemIcon {
+    crate::ItemIcon::paint_named("agent_status", move |painter, rect, opacity| {
+        painter.circle_filled(rect.center(), AGENT_DOT_RADIUS, agent_ink(&Tokens::get(), status).gamma_multiply(opacity));
+    })
 }
 
 /// What a view's sub-tab says about its source.
@@ -2019,7 +2087,7 @@ fn clear_view_width(ui: &egui::Ui, view: &ViewTab, label: f32, stage: CollapseSt
 fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed: Option<(usize, &str)>, room: f32) -> Geom {
     let t = Tokens::get();
     let n = tab.views.len();
-    let dot = if tab.dirty { 14.0 } else { 0.0 };
+    let dot = lead_width(tab);
     let shield = if tab.security.is_some() { 18.0 } else { 0.0 };
     let mut name_w = text_width(ui, name, crate::type_face::semibold(t.font_button)) + shield;
     let (full_name, least_name) = (name_w, least_name_width(ui, name, crate::type_face::semibold(t.font_button)) + shield);
@@ -2040,7 +2108,8 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
     let kind = if view_typed.is_some() && kind == SelectedLayout::Plain { SelectedLayout::Switcher } else { kind };
     let shown = tab.views.get(active).map_or("", |v| v.name);
     let switch_w = 8.0 + 15.0 + 6.0 + text_width(ui, shown, view_font(true)).min(VIEW_LABEL_MAX) + 6.0 + badge_width(ui, n) + 6.0 + 13.0 + 4.0;
-    let switcher = 13.0 + dot + name_w + 8.0 + SLASH + 8.0 + switch_w + 8.0 + 22.0 + 4.0;
+    // The 2 points the tab's painted frame is narrower than its allocation (see below).
+    let switcher = 2.0 + 13.0 + dot + name_w + 8.0 + SLASH + 8.0 + switch_w + 8.0 + 22.0 + 4.0;
     let incoming = ui.ctx().data(|data| {
         let lifted_here = data.get_temp::<ViewDrag>(strip.id.with("view_drag")).is_some_and(|drag| !drag.cancelled);
         if lifted_here { 0.0 } else { data.get_temp::<(usize, f32)>(strip.id.with("view_drag_slot")).map_or(0.0, |(_, width)| width + VIEW_GAP) }
@@ -3057,6 +3126,8 @@ fn draw_switcher(ui: &mut egui::Ui, strip: &TabStrip, tab: &DocTab, pr: Rect, g:
             let galley = painter.layout_no_wrap(view.name.to_string(), view_font(true), t.app_bar_text);
             let label_x = btn.left() + 29.0;
             let label_w = galley.size().x.min(VIEW_LABEL_MAX).min((btn.width() - 29.0 - badge_width(ui, tab.views.len()) - 29.0).max(0.0));
+            // A name too long for its room ends in "…"; the badge and ▾ keep their place after the room.
+            let galley = if galley.size().x > label_w + 0.5 { elided_name(ui, view.name, view_font(true), t.app_bar_text, label_w) } else { galley };
             let label_y = cy - galley.size().y / 2.0;
             painter.with_clip_rect(Rect::from_min_size(pos2(label_x, btn.top()), vec2(label_w, VIEW_HEIGHT)).intersect(btn)).galley(
                 pos2(label_x, label_y),
@@ -3339,7 +3410,8 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             let font = crate::type_face::semibold(t.font_button);
             let mark = if tab.dirty { text_width(ui, " •", font.clone()) } else { 0.0 };
             let least = (least_name_width(ui, &shown_name, font) + mark).min(name);
-            ((name + 40.0 + badge + plus + chevron + count).max(72.0), name, least)
+            let agent = if tab.agent.is_some() { AGENT_SLOT } else { 0.0 };
+            ((name + 40.0 + badge + plus + chevron + count + agent).max(72.0), name, least)
         })
         .collect();
     let natural: Vec<f32> = sized.iter().map(|(width, _, _)| *width).collect();
@@ -3491,13 +3563,17 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         let plus = if small_plus(strip, i) { SMALL_PLUS } else { 0.0 };
         let count = if tab.views.len() > 1 && plain { 7.0 + badge_width(ui, tab.views.len()) } else { 0.0 };
         let chevron = if folded(strip, i) { CHEVRON } else { 0.0 };
+        // The Assistant's dot comes first in a plain tab; an expanded tab's `dot` already holds its slot.
+        let agent = if plain && tab.agent.is_some() { AGENT_SLOT } else { 0.0 };
         let (text_x, text_w) = if plain {
-            (tr.left() + 10.0, (tr.width() - 30.0 - badge - plus - chevron - count).max(10.0))
+            (tr.left() + 10.0 + agent, (tr.width() - 30.0 - badge - plus - chevron - count - agent).max(10.0))
         } else {
             (tr.left() + 13.0 + dot, name_w - badge)
         };
         let cut = text_size.x > text_w;
         let tip = tab_tip(tab.name, tab.place, cut);
+        let tip = if tab.agent_tip.is_empty() { tip } else { format!("{tip}\n{}", tab.agent_tip) };
+        let renaming = active && strip.rename.is_some();
         // A name too long for its room ends in "…", and the unsaved mark after it stays.
         let (g, marked) = if cut {
             let marked = ui.painter().layout_no_wrap(mark.to_string(), font.clone(), ink);
@@ -3522,8 +3598,13 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
                 }
             }
         }
+        if let Some(status) = tab.agent.filter(|_| !renaming) {
+            let x = if plain { tr.left() + 10.0 } else { tr.left() + 13.0 };
+            paint_agent_dot(ui, pos2(x + AGENT_DOT_RADIUS, tr.center().y), status);
+        }
         if dot > 0.0 && tab.dirty {
-            ui.painter().circle_filled(pos2(tr.left() + 13.0 + 3.5, tr.center().y), 3.5, t.warning);
+            let after_agent = if plain || tab.agent.is_none() { 0.0 } else { AGENT_SLOT };
+            ui.painter().circle_filled(pos2(tr.left() + 13.0 + after_agent + 3.5, tr.center().y), 3.5, t.warning);
         }
         let shield_x = if plain { tr.right() - 31.0 - plus - chevron } else { text_x + text_w + 11.0 };
         if let Some(badge) = tab.security {
@@ -3635,9 +3716,13 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
                 .iter()
                 .enumerate()
                 .map(|(index, tab)| {
-                    crate::Item::action(&index.to_string(), &format!("{}{}", tab.list_name, if tab.dirty { " •" } else { "" }), "")
+                    let mut item = crate::Item::action(&index.to_string(), &format!("{}{}", tab.list_name, if tab.dirty { " •" } else { "" }), "")
                         .checked(index == strip.selected)
-                        .alias(&format!("{}{index}", h.more_row))
+                        .alias(&format!("{}{index}", h.more_row));
+                    if let Some(status) = tab.agent {
+                        item.icon = agent_icon(status);
+                    }
+                    item
                 })
                 .collect();
             let output = crate::Menu::popup(ui.ctx(), id.with("area"), crate::MenuAnchor::Rect(mr), &items, mresp.clicked());
@@ -3825,12 +3910,32 @@ pub struct Switcher<'a> {
     pub handle_target: &'a str,
 }
 
+/// What the switcher was asked for in a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwitcherClick {
+    /// Clicked: the app opens its workspace menu from `ws`.
+    pub picked: bool,
+    /// Right-clicked, or Shift+F10 or the Menu key while it has the focus: the app opens the
+    /// workspace's options menu here.
+    pub options: Option<Pos2>,
+}
+
 /// Draws the switcher in `ws`; returns whether it was clicked (the app opens its workspace menu
-/// from `ws`).
-pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> bool {
+/// from `ws`) or asked for its options.
+pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> SwitcherClick {
     let t = Tokens::get();
     let painter = ui.painter().clone();
     let wresp = ui.interact(ws, ui.scope_id().with("workspace_switcher"), Sense::click());
+    let options = if wresp.secondary_clicked() {
+        Some(wresp.interact_pointer_pos().unwrap_or(ws.left_bottom()))
+    } else if wresp.has_focus()
+        && ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu))
+    {
+        Some(ws.left_bottom())
+    } else {
+        None
+    };
     if wresp.hovered() || data.open {
         painter.rect_filled(ws, if data.floating { t.radius_lg } else { 0 }, t.hover);
     }
@@ -3882,10 +3987,10 @@ pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> bool {
         let arrow = pos2(ws.center().x - 6.0 + label_width / 2.0 + 7.0, ws.top() + if labels { 89.5 } else { 70.5 });
         crate::ribbon::dropdown_arrow(&painter, arrow, t.text_dim);
     }
-    let clicked = wresp.backing_on_hover_text(data.tip).clicked();
+    let picked = wresp.backing_on_hover_text(data.tip).clicked();
     solidcraft_ui_registry::publish_rect(data.handle_rect, ws);
     solidcraft_ui_registry::publish_target(data.handle_target, ws);
-    clicked
+    SwitcherClick { picked, options }
 }
 
 #[cfg(test)]

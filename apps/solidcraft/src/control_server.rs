@@ -63,7 +63,7 @@ impl Protocol for SolidCraft {
             effect: control_pending::effect(method, p),
             command,
             steps,
-            long: method == "engine.batch",
+            long: method == "engine.batch" || method == "assistant.wait",
         }
     }
 
@@ -84,17 +84,35 @@ impl Protocol for SolidCraft {
     }
 
     fn stop_on_disconnect(&self, method: &str) -> bool {
-        method == "control.joint_drive"
+        method == "control.joint_drive" || method == "assistant.wait"
     }
 
-    /// A plugin package job holds `plugin.install` and `plugin.remove` for every connection.
+    fn is_read_only(&self, method: &str, params: &Value) -> bool {
+        match method {
+            "document.revision" | "document.selection" | "mcp.options" => true,
+            "engine.execute" | "command" => {
+                params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
+                    matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")
+                })
+            }
+            "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+            _ => false,
+        }
+    }
+
+    /// Plugin package jobs and active/waiting/queued file-load operations (`file_load`) that may
+    /// affect callers waiting on the desktop app.
     fn background(&self) -> Vec<Value> {
-        solidcraft_ui_egui::plugin_install::running_jobs()
+        let mut jobs = solidcraft_ui_egui::plugin_install::running_jobs();
+        jobs.extend(solidcraft_ui_egui::file_load_running_summary());
+        jobs
     }
 
-    /// Advertise parameter checks, installed plugin tools and interactive desktop joint drive.
+    /// Advertise the app's version, parameter checks, installed plugin tools and interactive
+    /// desktop joint drive.
     fn capabilities(&self) -> Value {
         json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "param_check": solidcraft_engine::schema::ParamCheck::ALL.map(|l| l.name()),
             "plugin_tools": true,
             "joint_drive": true,
@@ -338,6 +356,8 @@ mod tests {
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
         // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
         assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
+        // The app's version (#25220), so a client can check it before it changes anything.
+        assert_eq!(r["result"]["version"], env!("CARGO_PKG_VERSION"), "{r}");
 
         let mut export = open();
         let path = "/private/part.step";
@@ -400,5 +420,16 @@ mod tests {
         assert!(save.contains("will still write the file") && !save.contains("apply"), "{save}");
         let render = says("ui.render", json!({"path": "/tmp/a.png"}));
         assert!(render.contains("will still write the file"), "{render}");
+    }
+
+    #[test]
+    fn solidcraft_protocol_marks_read_only_inspection_queries() {
+        assert!(SolidCraft.is_read_only("engine.execute", &json!({"command": "document.list"})));
+        assert!(SolidCraft.is_read_only("engine.execute", &json!({"command": "document.revision"})));
+        assert!(SolidCraft.is_read_only("document.selection", &json!({})));
+        assert!(!SolidCraft.is_read_only("document.inspect", &json!({})));
+        assert!(SolidCraft.is_read_only("ui.documents", &json!({})));
+        assert!(!SolidCraft.is_read_only("ui.documents", &json!({"action": "close"})));
+        assert!(!SolidCraft.is_read_only("engine.execute", &json!({"command": "doc.open"})));
     }
 }

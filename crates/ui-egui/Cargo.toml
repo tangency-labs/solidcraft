@@ -1,9 +1,13 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-ui-egui"
 description = "SolidCraft user interface (egui + wgpu): the swappable front end"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The integration tests are listed below ([[test]]): most share one binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -13,8 +17,20 @@ default = ["usage-stats"]
 # Anonymous usage statistics (docs/privacy.md, src/usage_stats.rs). Without it none of the
 # counting, the notice, the network code or the endpoint is compiled in.
 usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
+# The Mac App Store build (issue #26091): the store updates the app, so the updater is left out
+# (`update::STORE_BUILD`), and plugins install from a file only: no Workshop, URL or GitHub
+# update installs (App Review guideline 2.5.2). Never a default feature; every other build is
+# unchanged.
+mas = ["solidcraft-engine/mas"]
 
 [dependencies]
+# Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
+# does nothing in any other build.
+solidcraft-bookmarks = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
@@ -80,11 +96,14 @@ nix = { workspace = true }
 winreg = "0.56"
 
 [dev-dependencies]
+craft-plugin-wasm = { workspace = true }
+solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile"] }
+# test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through
@@ -114,3 +133,23 @@ serde_json = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 # Deflates the tables of the message catalogs the app embeds (build.rs).
 flate2 = { workspace = true }
+
+# Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
+# a module: every test binary links this crate and everything below it, which took minutes and about
+# a gigabyte of disk a binary. `scenarios`, `icon_audit` and `broken_view_preview` stay on their
+# own: .config/nextest.toml and the docs name them (`binary(icon_audit)`, `--test scenarios`).
+[[test]]
+name = "scenarios"
+path = "tests/scenarios.rs"
+
+[[test]]
+name = "icon_audit"
+path = "tests/icon_audit.rs"
+
+[[test]]
+name = "broken_view_preview"
+path = "tests/broken_view_preview.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

@@ -402,6 +402,60 @@ fn empty_forms_draw_checking_and_worker_failure_status() {
     }
 }
 
+/// #23388: an entry's dialog leaves out the plugin's name, version and description, which say what
+/// the plugin does rather than this form; an entry whose schema has a description shows that.
+#[test]
+fn entry_dialogs_show_the_entrys_purpose_not_the_plugins_about_line() {
+    let mut h = crate::scenario::Harness::new();
+    let mut setup = entry("job-setup", "edit", json!([]));
+    setup.input_schema = json!({"type":"object","description":"Set the stock size and the zero point.","properties":{}});
+    let mut toolpath = entry("toolpath", "edit", json!([]));
+    toolpath.input_schema = json!({"type":"object","properties":{}});
+    let mut carve = listed("carve", vec![setup, toolpath]);
+    carve.description = "Cut your designs on a CNC router.".into();
+    h.app.plugin_menu.listed = vec![carve];
+    h.app.plugin_menu.loaded = true;
+    for (index, purpose) in [(0, Some("Set the stock size and the zero point.")), (1, None)] {
+        h.app.plugin_menu.dialogs.clear();
+        open_entry(&mut h.app, 0, index);
+        let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, &mut dialog, None, &mut None, &mut None);
+        });
+        let texts: Vec<String> = crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect();
+        assert!(!texts.iter().any(|t| t.contains("0.1.0") || t.contains("CNC router") || t.contains("carve plugin")), "{texts:?}");
+        assert_eq!(purpose.is_some_and(|p| texts.iter().any(|t| t == p)), purpose.is_some(), "{texts:?}");
+    }
+}
+
+/// #25298: an entry whose schema says `"x-solidcraft-preview": false` saves something outside the
+/// design, so its dialog has no Preview box and the viewport never previews it.
+#[test]
+fn an_entry_can_leave_the_preview_box_out_of_its_dialog() {
+    let mut h = crate::scenario::Harness::new();
+    let schema = json!({"type":"object","properties":{"diameter":{"type":"number","title":"Diameter","default":6}}});
+    let mut previewed = entry("make", "edit", json!([]));
+    previewed.input_schema = schema.clone();
+    let mut edit_tool = entry("edit-tool", "edit", json!([]));
+    edit_tool.input_schema = schema;
+    edit_tool.input_schema["x-solidcraft-preview"] = json!(false);
+    h.app.plugin_menu.listed = vec![listed("carve", vec![previewed, edit_tool])];
+    h.app.plugin_menu.loaded = true;
+    for (index, has_box) in [(0, true), (1, false)] {
+        h.app.plugin_menu.dialogs.clear();
+        open_entry(&mut h.app, 0, index);
+        assert_eq!(preview_commands(&h.app).is_some(), has_box, "entry {index}");
+        let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+        assert_eq!(dialog.preview, has_box, "entry {index}");
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, &mut dialog, None, &mut None, &mut None);
+        });
+        let texts: Vec<String> = crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect();
+        assert!(texts.iter().any(|t| t == "Diameter"), "{texts:?}");
+        assert_eq!(texts.iter().any(|t| t == "Preview"), has_box, "entry {index}: {texts:?}");
+    }
+}
+
 #[test]
 fn invalid_prefilled_values_and_conditional_choices_are_not_replaced_on_draw() {
     let mut h = crate::scenario::Harness::new();
@@ -513,6 +567,76 @@ fn edit_form_renders_prefilled_values_and_missing_pick_error() {
         image.save(dir.join(format!("{stage}.png"))).unwrap();
         assert_eq!(h.app.session.doc, before);
     }
+}
+
+#[test]
+fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
+
+    struct GearEditor;
+    impl ToolBody for GearEditor {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                match (field.id, field.element) {
+                    ("plugin_field_module", Element::Numeric(Numeric::Number(_, value, bounds, _, unit))) => {
+                        assert_eq!(field.help, Some("Tooth size"));
+                        assert_eq!(field.target, Some("plugin_dialog:field:module"));
+                        assert_eq!(bounds, 0.0..=50.0);
+                        assert_eq!(unit.trim(), "mm");
+                        *value = 4.5;
+                    }
+                    ("plugin_field_pressure_angle", Element::Choice { selected, options, .. }) => {
+                        assert_eq!(options, ["20", "25"]);
+                        *selected = 1;
+                    }
+                    ("plugin_field_teeth", Element::Numeric(Numeric::Integer(..))) => {
+                        assert!(!field.enabled, "the schema disables this field until Hub is enabled");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("gears", vec![entry("spur", "edit", json!([]))]);
+    let mut schema = gear_schema();
+    let hub_enabled = json!({"field":"hub", "eq":true});
+    schema["properties"]["teeth"]["x-solidcraft-enabled-when"] = hub_enabled.clone();
+    schema["properties"]["pressure_angle"] = json!({"type":"string","default":"20","oneOf":[
+        {"const":"14.5","x-solidcraft-when":hub_enabled},{"const":"20"},{"const":"25"}
+    ]});
+    let mut fields = form(&schema).unwrap();
+    let mut expected = params(&fields).unwrap();
+    expected["module"] = json!(4.5);
+    expected["pressure_angle"] = json!("25");
+    for (field, input) in &mut fields {
+        let (browse, edited) = form_fields::describe_field(&app, &mut GearEditor, &plugin, field, input, Vec::new());
+        assert!(!browse);
+        assert_eq!(edited, matches!(field.key.as_str(), "module" | "pressure_angle"));
+    }
+    assert_eq!(params(&fields).unwrap(), expected, "the submitted index maps back to the schema value and unrelated inputs retain their defaults");
+}
+
+#[test]
+fn identically_titled_plugin_options_edit_independent_drafts() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut command = entry("configure", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "outer":{"type":"boolean","title":"Enabled","default":false},
+        "inner":{"type":"boolean","title":"Enabled","default":false}
+    }});
+    h.app.plugin_menu.listed = vec![listed("fixture", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:outer"}})).unwrap();
+    let payload = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    assert_eq!(payload(&h), json!({"inner":false,"outer":true}));
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:inner"}})).unwrap();
+    assert_eq!(payload(&h), json!({"inner":true,"outer":true}));
 }
 
 #[test]
@@ -997,6 +1121,11 @@ fn swatch_dialog_dropdown_and_filtered_grid_render_and_send_const_values() {
             let image = ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
             assert_eq!(image.dimensions(), (1280, 720));
             image.save(output_dir.join(name)).unwrap();
+            if name == "grid-filtered.png"
+                && let Some(path) = std::env::var_os("SOLIDCRAFT_PLUGIN_DIALOG_EVIDENCE")
+            {
+                image.save(path).unwrap();
+            }
         }
     };
     let pointer = |pos, pressed| {
@@ -1111,9 +1240,10 @@ fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_ar
     let mut frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
         tick += 1;
         solidcraft_ui_registry::clear_handles();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(tick as f64 / 60.0), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(tick as f64 / 60.0), events, ..Default::default() }, |ui| {
             ui_kit::scope(ui, |_ui| show(app, &ctx));
-        });
+        })
+        .drop_without_applying_deltas();
     };
     for _ in 0..6 {
         frame(&mut h.app, vec![]);
@@ -1431,6 +1561,26 @@ fn exporter_dialog_keeps_hook_values_and_waits_for_its_session_before_showing_co
     let (message, _, error) = h.app.status.as_ref().unwrap();
     assert!(!*error);
     assert!(message.contains("bracket.smp") && message.contains("export note"));
+}
+
+/// An exporter says where it wrote. A file named like an English engine sentence keeps its name in
+/// German, and the plugin's own note after it is still translated on its own.
+#[cfg(unix)]
+#[test]
+fn german_exporter_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut h = hook_dialog_harness();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let path = format!("/work/{sentence}smp");
+    h.app.plugin_menu.dialogs.last_mut().unwrap().writes = Some(vec!["smp".into()]);
+    deliver_form_reply(&mut h.app, json!({"ok":true,"result":{"path": path, "warnings":[sentence]}}));
+    poll(&mut h.app);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(status, format!("{} · {stitch}", tr!("plugin_export.done", path = &path)));
 }
 
 #[test]
@@ -2164,6 +2314,9 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
+        screen_shader: None,
+        screen_frames: false,
     }
 }
 
@@ -2178,6 +2331,35 @@ fn grouped_gears() -> Listed {
     );
     plugin.ribbon_groups = serde_json::from_value(json!([{"label":"Gears","entries":["bevel","spur"]}])).unwrap();
     plugin
+}
+
+#[test]
+fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
+    let mut plugin = grouped_gears();
+    plugin.description = "Package description".into();
+    plugin.entries[0].input_schema = json!({"type":"object","title":"  Engrenage droit  ","description":"  Entry-specific help  "});
+    plugin.entries[1].slots = entry("bevel", "read", json!([{"kind":"ribbon","name":"Bevel Tool"}])).slots;
+    assert_eq!(command_title(&plugin, &plugin.entries[0]), "Engrenage droit");
+    assert_eq!(command_title(&plugin, &plugin.entries[1]), "Bevel Tool");
+    assert_eq!(command_title(&plugin, &plugin.entries[2]), "inspect");
+    assert_eq!(command_description(&plugin, "spur"), Some("Entry-specific help"));
+    assert_eq!(command_description(&plugin, "bevel"), None, "the package description stays in Preferences › Plugins");
+    // A standalone button without a ribbon slot keeps its menu label and hover name.
+    plugin.entries[2].slots = entry("inspect", "read", json!([{"kind":"menu","name":"Inspect Tool"}])).slots;
+    plugin.entries[2].input_schema = json!({"type":"object","title":"Inspection"});
+    assert_eq!(command_title(&plugin, &plugin.entries[2]), "Inspection");
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![plugin];
+    let buttons = ribbon_buttons(&app);
+    let standalone = buttons.iter().find(|b| b.id == "plugin_entry:gears:inspect").unwrap();
+    assert_eq!(standalone.label, "Inspect Tool");
+    assert_eq!(standalone.name, format!("{}: Inspect Tool", app.plugin_menu.listed[0].name));
+    let menu = ribbon_group_rows(&app, "plugin_group:gears:0");
+    let items: Vec<_> = menu.iter().filter(|i| !i.is_sep() && i.children.is_empty()).map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(items, [("entry:0:1", "Bevel Tool"), ("entry:0:0", "Engrenage droit")]);
+    open_entry(&mut app, 0, 0);
+    assert_eq!(app.plugin_menu.dialog().unwrap().label, "Engrenage droit");
+    assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
 }
 
 #[test]
@@ -2197,6 +2379,39 @@ fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     assert!(ribbon_group_rows(&app, &buttons[0].id).is_empty());
     choose_ribbon(&mut app, "plugin_entry:gears:spur");
     assert!(app.plugin_menu.dialogs.is_empty(), "disabling applies to grouped entries too");
+}
+
+#[test]
+fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungrouped_entries_flat() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![grouped_gears()];
+    let menu = rows(&app);
+    assert_eq!(menu.len(), 4);
+    let plugin_rows = &menu[3].children;
+    assert_eq!(menu[3].label, "gears plugin");
+    assert_eq!(menu[3].id, "plugin:0");
+    assert_eq!(plugin_rows.len(), 2, "one nested group, one flat entry");
+    let group_rows = &plugin_rows[0].children;
+    assert_eq!(plugin_rows[0].label, "Gears");
+    assert_eq!(plugin_rows[0].id, "plugin:0:group:0");
+    let items: Vec<_> = group_rows.iter().map(|i| (i.id.as_str(), i.label.as_str())).collect();
+    assert_eq!(items, [("entry:0:1", "Bevel Gear…"), ("entry:0:0", "Spur Gear…")], "the group's own order");
+    assert_eq!(plugin_rows[1].id, "entry:0:2");
+    assert_eq!(plugin_rows[1].label, "inspect…");
+    assert!(plugin_rows[1].children.is_empty(), "ungrouped entry stays flat");
+    assert!(app.plugin_menu.dialogs.is_empty(), "listing the menu runs and opens nothing");
+}
+
+#[test]
+fn plugins_menu_without_ribbon_groups_is_unchanged() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups.clear();
+    app.plugin_menu.listed = vec![plugin];
+    let menu = rows(&app);
+    let plugin_rows = &menu[3].children;
+    let labels: Vec<_> = plugin_rows.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Spur Gear…", "Bevel Gear…", "inspect…"]);
 }
 
 #[test]
@@ -2408,7 +2623,7 @@ fn the_menu_lists_install_then_entries_with_a_submenu_for_several() {
     let sub = &menu_node.children;
     assert_eq!(label, "tools plugin");
     let labels: Vec<&str> = sub.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["measure…", "tidy…"]);
+    assert_eq!(labels, ["measure…", "x…"], "a ribbon slot name titles its menu row too");
 }
 
 #[test]
@@ -2488,7 +2703,7 @@ fn each_plugin_command_has_its_own_menu_row_and_ribbon_button_and_a_disabled_plu
     // The ribbon button opens that one command's dialog, titled by it alone.
     assert!(choose_ribbon(&mut app, "plugin_entry:tools:tidy"));
     let dialog = app.plugin_menu.dialogs.pop().expect("its dialog");
-    assert_eq!((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.label.as_str()), ("tools", "tidy", "tidy"));
+    assert_eq!((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.label.as_str()), ("tools", "tidy", "Tidy up"));
     assert!(!choose_ribbon(&mut app, "sketch.line"), "a command's id is not a plugin's");
 
     // The ribbon group's label opens the same menu below it (a narrow ribbon trims buttons).
@@ -3771,6 +3986,36 @@ mod native {
         h.app.plugin_menu.dialogs[0].preview = false;
         previewed(&mut h);
         assert!(preview_error(&h.app, &h.app.plugin_menu.dialogs[0]).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A number field keeps the keyboard while the preview error line above the fields comes
+    /// and goes: typing "8" on the way to "80" made the preview fail, the line appeared, every
+    /// field got a new id and the "0" went nowhere.
+    #[test]
+    fn a_number_field_keeps_the_keyboard_when_the_preview_error_appears() {
+        let root = view_package("preview-error-focus");
+        let mut h = crate::scenario::Harness::new();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        let fit = h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == "fit").expect("fit");
+        open_entry(&mut h.app, 0, fit);
+        previewed(&mut h);
+        h.step(&json!({"click":{"handle":"plugin_dialog:field:length"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"8"})).unwrap();
+        previewed(&mut h);
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field has the keyboard");
+        // The run for "8" failed: its error shows above the fields.
+        h.app.preview.error = Some("too short".into());
+        h.frames(2);
+        assert!(preview_error(&h.app, &h.app.plugin_menu.dialogs[0]).is_some());
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field keeps the keyboard when the error appears");
+        h.step(&json!({"text":"0"})).unwrap();
+        h.frames(2);
+        let length = h.app.plugin_menu.dialogs[0].fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "length").unwrap().1.clone();
+        assert_eq!(length, Input::Number(80.0), "the next key goes into the field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field keeps the keyboard when the error goes away");
         let _ = std::fs::remove_dir_all(root);
     }
 

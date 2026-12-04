@@ -1,8 +1,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::FRAC_PI_2;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -30,6 +31,23 @@ fn coderabbit_review_saved_x(s: &Session, side: &str) -> Option<solidcraft_doc::
     match if side == "a" { &j.a.snap } else { &j.b.snap } {
         Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } => x.clone(),
         _ => None,
+    }
+}
+
+#[test]
+fn joint_edit_refuses_nested_set_without_changing_the_joint() {
+    for mode in crate::schema::ParamCheck::ALL {
+        let (mut s, p) = coderabbit_review_plane_joint();
+        run(&mut s, "joint.create", p);
+        s.param_check = mode;
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        let error = s.execute("joint.edit", &json!({"joint":"ReviewJoint", "set":{"offset":25}})).unwrap_err();
+        assert!(error.to_string().contains("`set`"), "{error}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo.len(), undo);
+        run(&mut s, "joint.edit", json!({"joint":"ReviewJoint", "offset":25}));
+        assert_ne!(s.doc, before);
     }
 }
 
@@ -166,10 +184,13 @@ fn secondary_construction_axis_follows_edits_undo_and_uncached_reopen() {
         let j = &s.doc.assembly.joints[0];
         assert!(matches!(j.a.snap, joints::Snap::Plane { x: Some(XRef::Reference { .. }), .. }));
         let m = joints::resolve_origin(&s.doc, &s.model.state(), &j.a).unwrap();
-        assert_eq!(apply_vector(&m, Vec3::X), expected);
+        // The axis is solidcore's unit of b - a, taken over its largest component so no finite
+        // length overflows: (-0.6, 0.8) comes back 1 ulp off -0.6. Equal to rounding.
+        let along = |v: Vec3| assert!(solidcraft_geom::Vec3Geom::len(v - expected) <= 4.0 * f64::EPSILON, "{v:?} is not {expected:?}");
+        along(apply_vector(&m, Vec3::X));
         assert_eq!(apply_vector(&m, Vec3::Z), Vec3::Z);
         assert_eq!(apply_point(&m, Vec3::ZERO), Vec3::ZERO);
-        assert_eq!(apply_vector(&joints::occurrence_world(&s.doc, occurrence), Vec3::X), expected);
+        along(apply_vector(&joints::occurrence_world(&s.doc, occurrence), Vec3::X));
     };
     check(&s, Vec3::X);
     let joint = s.doc.assembly.joints[0].id;
@@ -1216,6 +1237,31 @@ fn moving_a_side_places_the_part_as_create_would() {
     assert!(differ.is_empty(), "moved sides place B differently from create: {differ:?}");
 }
 
+/// A joint given a new side keeps the angle it was given (#22215): a literal 90 degrees, like
+/// the offset, stays 90 when side b moves to another part's plane, and the new part is turned by
+/// it. A joint created with no angle still takes the least turn on a new side (above).
+#[test]
+fn moving_a_side_keeps_a_given_angle() {
+    for angle in [json!(90), json!("90 deg")] {
+        let mut s = Session::default();
+        for name in ["A", "B", "C"] {
+            run(&mut s, "component.create", json!({"name": name, "parent": 0}));
+        }
+        let (a, b, c) = (occ(&s, "A"), occ(&s, "B"), occ(&s, "C"));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "name": "J1", "a": {"occurrence": a, "plane": "XY"}, "b": {"occurrence": b, "plane": "XY"}, "offset": 5, "angle": angle}),
+        );
+        run(&mut s, "joint.edit", json!({"joint": "J1", "b": {"occurrence": c, "plane": "XY"}}));
+        let j = run(&mut s, "joint.inspect", json!({"joint": "J1"}));
+        let j = &j["joints"][0];
+        assert_eq!((j["angle"].as_f64(), j["offset"].as_f64()), (Some(90.0), Some(5.0)), "{angle}: {j}");
+        // C's x lies along the world's y: it was turned the given quarter turn.
+        assert!(near(place(&s, "C", Vec3::X), Vec3::new(0.0, 1.0, 5.0)), "{angle}: {:?}", place(&s, "C", Vec3::X));
+    }
+}
+
 /// A side that makes no joint is refused, and the joint is left as it was: a side on the other
 /// side's component, a side that is not a joint origin, an unknown occurrence.
 #[test]
@@ -1447,6 +1493,19 @@ fn interference_box_sweep_matches_every_pair_check() {
     assert_eq!((pairs.len(), skipped), (10, every.len() - 10));
 }
 
+/// A pair `keep` rejects counts neither against the limit nor in what was left out.
+#[test]
+fn overlapping_pairs_where_applies_the_limit_after_keep() {
+    use solidcraft_geom::Aabb3;
+    let cube = |x: f64| Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 1.0, 1.0, 1.0) };
+    // Two pairs of overlapping boxes: (0, 1) and (2, 3).
+    let boxes = [cube(0.0), cube(0.5), cube(10.0), cube(10.5)];
+    assert_eq!(super::overlapping_pairs(&boxes, 1), (vec![(0, 1)], 1));
+    let (pairs, skipped) = super::overlapping_pairs_where(&boxes, 1, |i, _| i != 0);
+    assert_eq!((pairs, skipped), (vec![(2, 3)], 0));
+    assert_eq!(super::overlapping_pairs_where(&boxes, 1, |_, _| true), super::overlapping_pairs(&boxes, 1));
+}
+
 /// A small block in a new component: a part of a linkage, where only its joints matter.
 pub(super) fn part(s: &mut Session, name: &str, corner: [f64; 3]) {
     run(s, "component.activate", json!({"component": "root"}));
@@ -1665,7 +1724,7 @@ fn a_second_planar_joint_turns_its_part_a_half_turn_to_meet() {
             assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{label}: {r}");
             assert!(place(&s, "Red", Vec3::ZERO).dist(expected) < 1e-6, "{label}: {:?}", place(&s, "Red", Vec3::ZERO));
             assert_eq!(dof_of(&mut s, "Red"), 1, "{label}");
-            let axes = solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(&s, "Red"));
+            let axes = solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(&s, "Red"), &[]);
             assert!(axes.len() == 1 && !axes.iter().any(|a| a.angular), "{label}: {axes:?}");
         }
     }
@@ -4680,7 +4739,22 @@ fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
         "joint.create",
         json!({"type": "rigid", "name": "Seat", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 10]}}),
     );
-    assert_eq!(r["conflicts"], json!([{"joint": r["joint"], "name": "Seat", "why": why}]), "{r}");
+    let c = r["conflicts"].as_array().cloned().unwrap_or_default();
+    assert_eq!(c.len(), 1, "{r}");
+    assert_eq!((&c[0]["joint"], &c[0]["name"], &c[0]["why"]), (&r["joint"], &json!("Seat"), &json!(why)), "{r}");
+    // The conflict says which parts are held and where the joint's origins are.
+    assert_eq!(c[0]["kind"], "both_parts_held", "{r}");
+    let held: Vec<&str> = c[0]["occurrences"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
+    assert_eq!(held, ["A:1", "B:1"], "{r}");
+    assert_eq!(c[0]["message"], format!("joint Seat joins held parts A:1 and B:1: {why}"), "{r}");
+    let refs: Vec<&str> = c[0]["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| o["references"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!refs.is_empty() && refs.iter().all(|n| n.contains(" (F") && n.ends_with(')')), "{r}");
     assert_eq!(r["warnings"], json!([format!("Seat: {why}; unground one to let the joint place it")]), "{r}");
     assert!(near(corner(&s), before), "neither part moves");
     let solved = run(&mut s, "joint.solve", json!({}));
@@ -6405,4 +6479,354 @@ fn joint_values_given_as_expressions_are_bounded_like_numbers() {
     assert!(s.execute("joint.drive", &json!({"joint": joint, "value": "1e12 mm"})).is_err());
     assert!(s.execute("joint.edit", &json!({"joint": joint, "offset": "1e12 mm"})).is_err());
     solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+}
+
+/// A loop of three parts held by three rigid joints that don't agree: the conflict names the
+/// joints and the occurrences of the loop (joint.solve, joint.list, joint.inspect), and a loop
+/// that agrees reports none.
+#[test]
+fn an_over_constrained_loop_of_three_parts_names_its_joints_and_occurrences() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "A", "b": "B", "name": "AB"}));
+    let consistent = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "B", "b": "C", "name": "BC"}));
+    assert_eq!(consistent["conflicts"], json!([]), "{consistent}");
+    assert_eq!(run(&mut s, "joint.solve", json!({}))["conflicts"], json!([]));
+    // C closes the loop A-B-C again where it is not.
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": "A", "point": [0, 0, 0]}, "b": {"occurrence": "C", "point": [40, 0, 0]}, "name": "CA"}),
+    );
+    let names = |c: &Value, key: &str| -> Vec<String> {
+        let mut v: Vec<String> = c[key].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
+        v.sort();
+        v
+    };
+    let check = |r: &Value| {
+        let c = r["conflicts"].as_array().cloned().unwrap_or_default();
+        assert_eq!(c.len(), 1, "{r}");
+        // The reply keeps its keys and its text; the loop comes with it.
+        // Whichever joint of the loop the solver closes it with.
+        assert!(["AB", "BC", "CA"].iter().any(|n| c[0]["name"] == *n) && c[0]["why"].as_str().is_some_and(|w| w.contains("off by")), "{r}");
+        assert_eq!(c[0]["joints"].as_array().and_then(|j| j.last()).map(|j| &j["name"]), Some(&c[0]["name"]), "the closing joint comes last: {r}");
+        assert_eq!(c[0]["kind"], "over_constrained_loop", "{r}");
+        assert_eq!(names(&c[0], "occurrences"), ["A:1", "B:1", "C:1"], "{r}");
+        assert_eq!(names(&c[0], "joints"), ["AB", "BC", "CA"], "{r}");
+        assert!(c[0]["joints"].as_array().is_some_and(|j| j.iter().all(|j| j["id"].is_u64())), "{r}");
+        // The loop is named in the message, in whatever order the solver walked it.
+        let message = c[0]["message"].as_str().unwrap_or_default();
+        assert!(["AB", "BC", "CA", "A:1", "B:1", "C:1"].iter().all(|n| message.contains(n)) && message.contains("off by"), "{r}");
+    };
+    check(&r);
+    check(&run(&mut s, "joint.solve", json!({})));
+    check(&run(&mut s, "joint.list", json!({})));
+    let closing = r["conflicts"][0]["joint"].clone();
+    let inspected = run(&mut s, "joint.inspect", json!({"joint": closing}));
+    let joint = &inspected["joints"][0];
+    assert!(joint["conflicts"].as_array().is_some_and(|c| c.len() == 1), "{inspected}");
+    assert_eq!(joint["conflict_details"][0]["kind"], "over_constrained_loop", "{inspected}");
+    assert_eq!(names(&joint["conflict_details"][0], "occurrences"), ["A:1", "B:1", "C:1"], "{inspected}");
+    // Only the joint that closes the loop carries the detail.
+    let all = run(&mut s, "joint.inspect", json!({}));
+    let with: Vec<&Value> = all["joints"].as_array().into_iter().flatten().filter(|j| j.get("conflict_details").is_some()).collect();
+    assert!(with.len() == 1 && with[0]["id"] == closing, "{all}");
+    // Suppressing a joint of the loop clears the conflict, and the detail with it.
+    let r = run(&mut s, "joint.edit", json!({"joint": "CA", "suppressed": true}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert!(run(&mut s, "joint.inspect", json!({}))["joints"].as_array().is_some_and(|j| j.iter().all(|j| j.get("conflict_details").is_none())));
+}
+
+fn world_of(s: &Session, component: &str) -> solidcraft_doc::Mat {
+    solidcraft_doc::joints::occurrence_world(&s.doc, occ(s, component))
+}
+
+fn same_world(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) -> bool {
+    let (dt, da) = solidcraft_doc::joints::transform_mismatch(a, b);
+    dt <= 1e-6 && da <= 1e-8
+}
+
+#[test]
+fn joint_edit_keep_in_place_rigid_preserves_poses_while_default_moves() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let before_a = world_of(&s, "A");
+    let before_b = world_of(&s, "B");
+    let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+    assert!(near(b_top, Vec3::new(5.0, 5.0, 20.0)), "{b_top:?}");
+
+    // Default (`keep_in_place: false` / omitted): legacy behavior moves B so B's top lands at A's top.
+    for extra in [json!({}), json!({"keep_in_place": false})] {
+        let mut legacy = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut req = json!({"joint": "Stack", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}});
+        if let Some(v) = extra.get("keep_in_place") {
+            req["keep_in_place"] = v.clone();
+        }
+        run(&mut legacy, "joint.edit", req);
+        assert!(near(place(&legacy, "B", Vec3::new(25.0, 5.0, 10.0)), Vec3::new(5.0, 5.0, 10.0)));
+    }
+
+    // With `keep_in_place: true`: B stays at [5, 5, 20] and flip/offset update cleanly.
+    let r =
+        run(&mut s, "joint.edit", json!({"joint": "Stack", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert!(same_world(&world_of(&s, "A"), &before_a));
+    assert!(same_world(&world_of(&s, "B"), &before_b));
+    let j = &s.doc.assembly.joints[0];
+    assert!(j.flip, "both faces now point +Z so flip must become true");
+    assert!((j.offset - 10.0).abs() < 1e-6, "offset={}", j.offset);
+    assert!(j.offset_xy[0].abs() < 1e-6 && j.offset_xy[1].abs() < 1e-6, "offset_xy={:?}", j.offset_xy);
+
+    // Re-pointing side `a` to a laterally offset parallel origin also preserves poses via offset_xy.
+    run(
+        &mut s,
+        "joint.edit",
+        json!({
+            "joint": "Stack",
+            "a": {"occurrence": "A", "point": [12, 8, 4], "z": [0, 0, 1], "x": [1, 0, 0]},
+            "keep_in_place": true
+        }),
+    );
+    assert!(same_world(&world_of(&s, "A"), &before_a));
+    assert!(same_world(&world_of(&s, "B"), &before_b));
+    run(&mut s, "joint.solve", json!({}));
+    assert!(same_world(&world_of(&s, "B"), &before_b));
+}
+
+#[test]
+fn joint_edit_keep_in_place_revolute_slider_cylindrical_preserve_poses_and_drive() {
+    // Revolute driven to 35 deg, then re-pointed along its axis.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "revolute", "name": "Hinge", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 35}));
+        let before_a = world_of(&s, "A");
+        let before_b = world_of(&s, "B");
+        let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+        let r = run(
+            &mut s,
+            "joint.edit",
+            json!({"joint": "Hinge", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+        );
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert!(same_world(&world_of(&s, "A"), &before_a));
+        assert!(same_world(&world_of(&s, "B"), &before_b));
+        let j = &s.doc.assembly.joints[0];
+        assert!((j.values[0] - 35f64.to_radians()).abs() < 1e-6, "values={:?}", j.values);
+        assert!((j.offset - 10.0).abs() < 1e-6, "offset={}", j.offset);
+        assert!(j.flip);
+    }
+
+    // Slider with limits driven to 4 mm, then re-pointed along its axis.
+    {
+        let mut s = two_cubes();
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "slider", "name": "Rail", "limits": [[-20, 20]], "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}),
+        );
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 4}));
+        let before_b = world_of(&s, "B");
+        let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+        let r =
+            run(&mut s, "joint.edit", json!({"joint": "Rail", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}));
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert!(same_world(&world_of(&s, "B"), &before_b));
+        let j = &s.doc.assembly.joints[0];
+        assert!((j.values[0] - 4.0).abs() < 1e-6, "values={:?}", j.values);
+        assert_eq!(j.limits, vec![Some((-20.0, 20.0))]);
+        assert!((j.offset - 10.0).abs() < 1e-6, "offset={}", j.offset);
+    }
+
+    // Cylindrical driven to [25 deg, 6 mm], then re-pointed along its axis.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "cylindrical", "name": "Piston", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        run(&mut s, "joint.drive", json!({"joint": "Piston", "values": [25, 6]}));
+        let before_b = world_of(&s, "B");
+        let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+        let r = run(
+            &mut s,
+            "joint.edit",
+            json!({"joint": "Piston", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+        );
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert!(same_world(&world_of(&s, "B"), &before_b));
+        let j = &s.doc.assembly.joints[0];
+        assert!((j.values[0] - 25f64.to_radians()).abs() < 1e-6 && (j.values[1] - 6.0).abs() < 1e-6, "values={:?}", j.values);
+        assert!((j.offset - 10.0).abs() < 1e-6, "offset={}", j.offset);
+    }
+}
+
+#[test]
+fn joint_edit_keep_in_place_planar_and_constraint_preserve_poses() {
+    // Plain planar joint driven off-center and rotated.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "planar", "name": "Slide", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        run(&mut s, "joint.drive", json!({"joint": "Slide", "values": [3, -2, 20]}));
+        let before_a = world_of(&s, "A");
+        let before_b = world_of(&s, "B");
+        let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+        let r = run(
+            &mut s,
+            "joint.edit",
+            json!({"joint": "Slide", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+        );
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert!(same_world(&world_of(&s, "A"), &before_a));
+        assert!(same_world(&world_of(&s, "B"), &before_b));
+    }
+
+    // Constrained Mate (Planar with constraint = Some(Mate)): keeps offset_xy = [0, 0] and preserves pose.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "assembly.constraint.create", json!({"type": "mate", "name": "Mate1", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        let before_b = world_of(&s, "B");
+        let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+        run(&mut s, "joint.edit", json!({"joint": "Mate1", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}));
+        assert!(same_world(&world_of(&s, "B"), &before_b));
+        assert_eq!(s.doc.assembly.joints[0].offset_xy, [0.0, 0.0]);
+    }
+}
+
+#[test]
+fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressions_atomically() {
+    // 1. Perpendicular axis on Revolute refuses without mutating s.doc.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "revolute", "name": "Hinge", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        let before_doc = s.doc.clone();
+        let before_undo = s.undo.len();
+        let side_face = place(&s, "B", Vec3::new(30.0, 5.0, 5.0));
+        let err = s
+            .execute(
+                "joint.edit",
+                &json!({"joint": "Hinge", "b": {"occurrence": "B", "face": [side_face.x, side_face.y, side_face.z]}, "keep_in_place": true}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("parallel") && err.contains("keep_in_place"), "{err}");
+        assert_eq!(s.doc, before_doc);
+        assert_eq!(s.undo.len(), before_undo);
+    }
+
+    // 2. Ball centers that cannot match (p.z != 0 and B's Z perpendicular to A's Z) refuse atomically.
+    {
+        let mut s = two_cubes();
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "ball", "name": "Ball",
+                "a": {"occurrence": "A", "point": [5, 5, 10], "z": [0, 0, 1]},
+                "b": {"occurrence": "B", "point": [25, 5, 0], "z": [0, 0, 1]}
+            }),
+        );
+        let before_doc = s.doc.clone();
+        let b_off = place(&s, "B", Vec3::new(25.0, 5.0, 5.0));
+        let err = s
+            .execute(
+                "joint.edit",
+                &json!({
+                    "joint": "Ball",
+                    "b": {"occurrence": "B", "point": [b_off.x, b_off.y, b_off.z], "z": [1, 0, 0]},
+                    "keep_in_place": true
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ball") || err.contains("keep_in_place"), "{err}");
+        assert_eq!(s.doc, before_doc);
+    }
+
+    // 3. Explicit conflicting placement overrides refuse atomically.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        let before_doc = s.doc.clone();
+        for key in ["offset", "offset_x", "offset_y", "angle", "flip", "translate_world"] {
+            let mut p = json!({"joint": "Stack", "keep_in_place": true});
+            p[key] = match key {
+                "flip" => json!(true),
+                "translate_world" => json!([1, 0, 0]),
+                _ => json!(5),
+            };
+            let err = s.execute("joint.edit", &p).unwrap_err().to_string();
+            assert!(err.contains("keep_in_place") && err.contains(key), "{key}: {err}");
+            assert_eq!(s.doc, before_doc);
+        }
+    }
+
+    // 4. Expression-driven offset/angle refuses atomically.
+    {
+        let mut s = two_cubes();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+        run(&mut s, "joint.create", json!({"type": "slider", "name": "Rail", "offset": "gap", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        let before_doc = s.doc.clone();
+        let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+        let err = s
+            .execute("joint.edit", &json!({"joint": "Rail", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expression") && err.contains("keep_in_place"), "{err}");
+        assert_eq!(s.doc, before_doc);
+    }
+
+    // 5. Constrained joint requiring lateral offset (e.g., Insert moved laterally) refuses atomically.
+    {
+        let mut s = two_cubes();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({"type": "point_on_axis", "name": "POA", "a": {"occurrence": "A", "axis": "Z"}, "b": {"occurrence": "B", "point": [20, 0, 0]}}),
+        );
+        let before_doc = s.doc.clone();
+        let b_off = place(&s, "B", Vec3::new(25.0, 0.0, 0.0));
+        let err = s
+            .execute("joint.edit", &json!({"joint": "POA", "b": {"occurrence": "B", "point": [b_off.x, b_off.y, b_off.z]}, "keep_in_place": true}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("axis") || err.contains("lateral"), "{err}");
+        assert_eq!(s.doc, before_doc);
+    }
+
+    // 6. Retained secondary alignment works when coaxial (offset_xy == [0, 0]) and refuses when lateral offset would be needed.
+    {
+        let mut s = two_cubes();
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "rigid", "name": "Aligned",
+                "a": {"occurrence": "A", "plane": "XY"},
+                "b": {"occurrence": "B", "plane": "XY"},
+                "a_alignment": {"reference": {"type": "origin_axis", "axis": "Y"}}
+            }),
+        );
+        let before_b = world_of(&s, "B");
+        run(&mut s, "joint.edit", json!({"joint": "Aligned", "a": {"occurrence": "A", "plane": "XY"}, "keep_in_place": true}));
+        assert!(same_world(&world_of(&s, "B"), &before_b));
+        assert!(coderabbit_review_saved_x(&s, "a").is_some(), "retained alignment must remain");
+
+        let before_doc = s.doc.clone();
+        let b_shifted = place(&s, "B", Vec3::new(25.0, 5.0, 0.0));
+        let err = s
+            .execute(
+                "joint.edit",
+                &json!({
+                    "joint": "Aligned",
+                    "b": {"occurrence": "B", "point": [b_shifted.x, b_shifted.y, b_shifted.z], "z": [0, 0, 1]},
+                    "keep_in_place": true
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lateral"), "{err}");
+        assert_eq!(s.doc, before_doc);
+    }
 }

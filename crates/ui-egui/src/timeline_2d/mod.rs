@@ -107,6 +107,34 @@ mod tests {
         assert_eq!(state.focused_joint(), None);
     }
 
+    /// Group Features asks for the new group's name, as in the 1D timeline.
+    #[test]
+    fn grouping_from_the_2d_timeline_asks_for_the_name() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"name": "Base", "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.box", json!({"name": "Lid", "length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "timeline_2d:Base"}})).unwrap();
+        // Past the double-click time: a double click opens the feature to edit.
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "ctrl": true})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": tr!("ui.timeline_2d_group_selection", count = "2")})).unwrap();
+        h.frames(2);
+        let group = h.app.session.doc.timeline_groups.first().expect("a group is made").id;
+        let rename = h.app.menu.rename.as_ref().expect("the name box opens");
+        assert!(matches!(rename.what, crate::context_menu::RenameWhat::TimelineGroup(g) if g == group));
+        h.step(&json!({"text": "Mounting"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.timeline_groups[0].name, "Mounting");
+    }
+
     /// A chip click selects the feature in the session, so Delete and the 3D view act on it, and a
     /// selection made elsewhere shows in the 2D Timeline.
     #[test]
@@ -458,6 +486,107 @@ mod tests {
         h.frame();
         assert!(crate::scenario::handle_at("timeline_2d:Step 255").is_some());
         assert!(checked() - start < 256, "jumping to the last columns must not analyze the intervening steps");
+    }
+
+    /// A mouse wheel reports lines: one step pans the track by a line's points, not by one point.
+    #[test]
+    fn a_shift_wheel_step_pans_the_long_timeline_by_a_line() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..64 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let before = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(chip.x, chip.y))], shift);
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: shift,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with_modifiers(vec![wheel], shift);
+        let line = h.ctx.options(|o| o.input_options.line_scroll_speed);
+        let after = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        assert!(line > 1.0 && (after - before - line).abs() < 1e-3, "{before} -> {after}, a line is {line}");
+    }
+
+    #[test]
+    fn wheel_scrolling_stops_at_both_vertical_edges_without_bouncing() {
+        let mut state = state::Timeline2DState::default();
+        for (max, start, delta, expected) in [(200.0, 10.0, 40.0, 0.0), (200.0, 190.0, -40.0, 200.0), (0.0, 0.0, 40.0, 0.0)] {
+            state.scroll_y = start;
+            state.overscroll_y = 5.0;
+            for _ in 0..4 {
+                state.scroll_wheel_y(delta, max, true);
+                assert_eq!(state.scroll_y, expected);
+                assert_eq!(state.overscroll_y, 0.0);
+            }
+        }
+        state.scroll_y = 0.0;
+        state.scroll_wheel_y(-40.0, 200.0, true);
+        assert_eq!(state.scroll_y, 40.0, "wheel can move away from the edge");
+        state.scroll_wheel_y(80.0, 200.0, false);
+        assert_eq!(state.scroll_y, 0.0);
+        assert_eq!(state.overscroll_y, -14.0, "continuous trackpad overscroll remains available");
+        state.scroll_wheel_y(40.0, 200.0, true);
+        assert_eq!(state.overscroll_y, 0.0, "wheel clears leftover elastic displacement");
+    }
+
+    #[test]
+    fn only_identified_continuous_point_gestures_keep_elastic_edges() {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+
+        for source in [Source::Wheel, Source::Unknown, Source::Trackpad, Source::Momentum] {
+            for unit in [Unit::Line, Unit::Page, Unit::Point] {
+                let discrete = state::discrete_wheel(unit, source);
+                let elastic = unit == Unit::Point && matches!(source, Source::Trackpad | Source::Momentum);
+                assert_eq!(discrete, !elastic);
+                for max in [0.0, 200.0] {
+                    for (start, delta) in [(0.0, 40.0), (max, -40.0)] {
+                        let mut timeline = state::Timeline2DState { scroll_y: start, ..Default::default() };
+                        timeline.scroll_wheel_y(delta, max, discrete);
+                        assert_eq!(timeline.scroll_y, start);
+                        assert_eq!(timeline.overscroll_y, if elastic { -delta * 0.35 } else { 0.0 });
+                    }
+                }
+                let mut timeline = state::Timeline2DState::default();
+                timeline.scroll_wheel_y(-40.0, 200.0, discrete);
+                assert_eq!(timeline.scroll_y, 40.0, "pixel-sized movement is unchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_mouse_wheel_does_not_move_a_timeline_that_fits() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name":"First","length":5,"width":5,"height":5})).unwrap();
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let modifiers = egui::Modifiers::NONE;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(chip)], modifiers);
+        for (source, unit, delta) in [
+            (egui::MouseWheelSource::Wheel, egui::MouseWheelUnit::Line, 1.0),
+            (egui::MouseWheelSource::Unknown, egui::MouseWheelUnit::Point, -40.0),
+            (egui::MouseWheelSource::Unknown, egui::MouseWheelUnit::Point, 40.0),
+        ] {
+            let wheel = egui::Event::MouseWheel { source, unit, delta: egui::vec2(0.0, delta), modifiers, phase: egui::TouchPhase::Move };
+            h.frame_with_modifiers(vec![wheel], modifiers);
+            let state = state::Timeline2DState::load_scoped(&h.ctx, uid);
+            assert_eq!(state.scroll_y, 0.0);
+            assert_eq!(state.overscroll_y, 0.0);
+        }
     }
 
     #[test]

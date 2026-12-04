@@ -438,9 +438,16 @@ the menu; choosing an entry opens its usual input dialog. Opening the menu runs 
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
 ribbon keep their own button as well as their place in the group menu.
 
-`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon
-behaviour. It affects only the Model tab's Plugins buttons: the full Plugins menu, declared
-File/Help items, other ribbon-tab slots and programmatic command ids remain available as before.
+The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
+in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
+the group's order, for example **Gears > Spur Gear…, Bevel Gear…, Worm Gear…**. Groups come first, in
+declaration order, and entries in no group stay listed flat after them. There is no separate
+setting: `ribbon_groups` is the one way to declare groups.
+
+`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon and
+menu behaviour. It affects only the Model tab's Plugins buttons and the grouping inside each
+plugin's Plugins submenu: every entry stays in the Plugins menu, and declared File/Help items,
+other ribbon-tab slots and programmatic command ids remain available as before.
 Several groups are allowed and appear in declaration order, followed by individual entries.
 Each group has:
 
@@ -487,7 +494,7 @@ capability:
 ```
 
 The fact names are `name` (filename, no folders, at most 255 UTF-8 bytes), `extension`
-(lowercase, no dot, at most 32 bytes), `size` (bytes, at most the import limit of 1 GiB), and
+(lowercase, no dot, at most 32 bytes), `size` (bytes; an import has no size limit), and
 `format` (the host-matched namespaced importer entry, such as `reader.convert`, at most 161
 bytes). File conditions accept `eq`, `in`, `all`, `any` and `not`, with the existing depth and
 node budgets. They work on visibility, enabled state, choices and conditional defaults,
@@ -859,8 +866,8 @@ root, such as `"parts/bracket.bin"`, never the absolute path from the options. N
 These grants do not widen `source`, `files`, host commands, other entries or another invocation.
 Absolute paths, parent traversal, hidden descendants, symbolic links and Windows device paths are
 refused. The approved root itself may have hidden ancestors. There are at most 32 annotated fields;
-reads share the import's 1 GiB total byte and 4,096-file budgets with `source`, as well as its
-cancellation, call and runtime limits. Command entries use the same folder byte/file limits and
+reads share the import's 4,096-file budget with `source`, as well as its cancellation and runtime
+limits; like `source`, they have no byte limit. Command entries use the same folder file limit and
 retain their command call limits.
 
 The annotation is supported only on top-level string properties with `"format": "directory"`.
@@ -1130,7 +1137,7 @@ relative path to an `.svg` file inside the package:
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
   masks and clip paths. Every colour is one of the icon palette's role colours
-  (`crates/look/icons/design/palette.toml`, the `source` values) or `currentColor`, so the image
+  (`crates/color/inputs/palette.toml`, the `source` values) or `currentColor`, so the image
   follows the light and dark themes, the accent and the colour-vision setting as the app's icons do.
   Text, raster images, `<use>`, links, scripts, styles and any other element or colour are refused.
 - The path uses forward slashes and plain names (letters, digits, `.`, `_`, `-`), ends in `.svg`
@@ -1221,6 +1228,12 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
 - The most recently opened dialog on the design is previewed (the one picking in the viewport,
   when one is). While a native tool is open, its own preview is the one shown. Read entries, long jobs and
   importers are not previewed.
+- An entry whose result is not in the design, such as one that saves a setting to a file in a
+  folder it has a write grant for, can leave the box out. It sets `"x-solidcraft-preview": false`
+  on its root `input_schema`, beside `x-solidcraft-field-order`. Its dialog then has no
+  **Preview** box and runs nothing until Run, as a job's dialog does. `false` is the only valid
+  value. Scripts are unaffected: `plugin.run`'s `preview: true` still runs a preview when a script
+  asks for one.
 
 ## Long jobs
 
@@ -1248,8 +1261,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   history as they were. A run whose design changed while it computed is not kept either.
   Cancelling does not undo files the run already wrote, such as an export.
 - A job's dialog has no **Preview** box: a preview would run the whole job on every change.
-- An importer already runs this way (its deadline is up to ten minutes), so only a command is
-  declared a job.
+- An importer already runs this way (with no time limit at all: see Importers), so only a command
+  is declared a job.
 
 ## Versions
 
@@ -1339,8 +1352,11 @@ Declare required `host@0.1` when importing this interface. Its read-only `get()`
 `execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
 `fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
 The values reflect the effective manifest budgets after host ceilings and installation approval,
-including smaller hook budgets and the fixed deadline for long jobs. Host calls do not consume
-guest execution time. The query uses one host call and does not raise any limit.
+including smaller hook budgets and the fixed deadline for long jobs. An import the user started
+has no fuel or time limit, so it reads `fuel` and `deadline-ms` as the largest `u64` (and
+`fuel-left` as nearly that) and `memory-bytes` as 4 GiB: an importer that checks a file's size against its budget
+should read it here rather than assume its manifest's. Host calls do not consume guest execution
+time. The query uses one host call and does not raise any limit.
 
 This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
 unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
@@ -1437,6 +1453,11 @@ with an empty set; `show-panel` requests visibility in the current workspace. Ca
 `show-panel(true)` again reopens a panel the user closed. Closing a panel keeps the other
 workspaces' placements and does not cancel a command already running.
 
+A panel with nothing to show until one of the plugin's commands runs can declare
+`"initially_visible": false`. It then stays out of the dock until the plugin calls
+`show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
+keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
 A panel can keep its layout in a separate JSON file in the package:
@@ -1455,7 +1476,10 @@ The host remembers placement by plugin id, panel id and dock zones. Code and dat
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
-Lists and tables scroll virtually.
+Lists and tables scroll virtually. A list or table leaves room for the controls laid out after it
+in its group or vertical split and scrolls in the height that is left, so a button below a long
+table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
+controls after it can still hide them.
 
 ### Panels from the UI kit's own controls (preview)
 
@@ -1482,6 +1506,102 @@ naming a control or prop the app doesn't have draws the "needs a newer SolidCraf
 Rust plugins can build the tree with the generated `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
+
+## Live screens on a face
+
+A plugin with the `screen@0.1` capability draws pictures frame by frame, and SolidCraft shows them
+on a face of the model: a game on the screen of a modelled arcade cabinet, a gauge on a panel. The
+component targets the WIT world `screen-plugin`. It exports `screen-provider` (`start` once, then
+`tick` with what the user did since the last tick, returning a frame) and imports only `log` and
+`source`. It runs no app commands and reads no files except the one the user picks for it.
+
+```json
+{
+  "id": "arcade",
+  "name": "Arcade",
+  "version": "0.1.0",
+  "capabilities": ["screen@0.1"],
+  "runtime": {
+    "module": "arcade.wasm",
+    "entries": [],
+    "commands": [],
+    "screen": {"title": "Play Arcade", "width": 320, "height": 200, "aspect": [4, 3], "rate_hz": 35,
+               "file": {"label": "Level file", "extensions": ["lvl"]}},
+    "limits": {"fuel": 4000000000, "memory_mib": 256, "deadline_ms": 30000}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `title` | The menu text, in the plugin's words: Plugins › *name* › *title* on Face. |
+| `width`, `height` | The largest frame, 1 to 1024 pixels a side. A frame is RGBA, 4 bytes a pixel, rows top to bottom, passed as bytes. |
+| `aspect` | The shape it is shown at, when its pixels are not square. Default: the frame's shape. |
+| `rate_hz` | Ticks a second, 1 to 60. |
+| `file` | Optional: a file the user may pick (*title* on Face with *label*…). The plugin reads it with `source.read("", offset, len)`; without one, `start` gets none and the plugin uses its own data. |
+
+- **Where it shows.** Select one face and choose *title* on Face (the plugin's button in the Model
+  tab's Plugins group, or the Plugins menu). The face is kept with the design by
+  its persistent name (`plugin.screen`, an undoable edit), so it is found again after edits and when
+  the design opens; `plugin.screens` lists each screen and whether its face is still there. The
+  picture is upright (its top towards +Z, or +Y on a face that looks up or down), in its own shape on
+  the face's bounds, and shows in the 3D view and the Render workspace. On a curved face the picture
+  is laid out square to the face's normal at its middle and carried onto the face, so it follows
+  the curve (a slightly curved tube screen, a drum).
+- **Keys.** While the screen runs it has the keys: every key goes to it (named like the web's
+  `KeyboardEvent.code`), so app shortcuts wait. Escape, or a click in the view, gives them back and
+  pauses it; *title* on Face goes on. Stop *title* stops it and forgets its face.
+- **Agents.** `plugin.screen` marks the face, and `plugin.screen_run` with `play`, `pause` or
+  `stop` does what the menu does, so an agent can start a screen without a click.
+- **Never in the way.** The plugin runs on a worker thread of its own, never on the window's; the
+  view shows the last frame it finished. It is paused while its face isn't drawn (another
+  workspace, the window minimised) and while it doesn't have the keys.
+- **Budgets.** Each `start` and `tick` gets the manifest's fuel. `start` has the manifest's
+  deadline; a tick has at most 250 ms. Memory is the manifest's for the whole run. A screen that
+  traps or runs out stops, and the status bar says why. Its component may be up to 64 MiB, so it
+  can carry its own data.
+
+### A screen's shader
+
+A screen can put its frames through one of the plugin's shaders before they are shown: a CRT
+tube's scanlines, a gauge's glow, a colour grade. Add a shader with `"kind": "screen"` (needs
+`shaders@0.2`, see [plugin-shaders.md](plugin-shaders.md#screens)) and name it in the screen:
+
+```json
+"capabilities": ["screen@0.1", "shaders@0.2"],
+"shaders": [{"id": "crt", "name": "CRT", "kind": "screen", "source": "crt.wgsl", "animated": true,
+             "settings": [{"id": "scanlines", "name": "Scanlines", "min": 0, "max": 1, "default": 0.45}]}],
+"runtime": { ..., "screen": {"title": "Play Arcade", "width": 320, "height": 200, "rate_hz": 35,
+                             "shader": "crt", "scale": 3} }
+```
+
+`scale` (1 to 8, default 1) makes the shader's picture that many times the frame's size, at most
+1024 pixels a side, so the effect can be finer than the frame's pixels: a 320 x 200 frame at 3 is a
+960 x 600 picture. The shader draws each new frame on the graphics card, and once a step at the
+screen's rate while it is animated. Its settings are sliders on the plugin's card in Preferences ›
+Plugins. A shader the graphics card refuses leaves the frames as they are, and the status bar says
+why.
+
+A screen can also be drawn by its shader alone, with no runtime and no frames: an animated
+pattern, a clock face, a test card. Declare `screen` at the top of the manifest instead of in a
+runtime; `width` and `height` are then the shader's picture, and `rate_hz` how often it is drawn:
+
+```json
+{
+  "id": "plasma",
+  "name": "Plasma",
+  "version": "1.0.0",
+  "capabilities": ["screen@0.1", "shaders@0.2"],
+  "shaders": [{"id": "plasma", "name": "Plasma", "kind": "screen", "source": "plasma.wgsl", "animated": true}],
+  "screen": {"title": "Plasma", "width": 320, "height": 240, "rate_hz": 30, "shader": "plasma"}
+}
+```
+
+Such a screen takes no keys and runs no plugin code; it is the example in
+[docs/plugin-examples/plasma](plugin-examples/plasma).
+
+A ray-traced render in the Render workspace (CPU or GPU ray tracing) shows each running screen's
+picture as it is when the render starts, as the colour of a thin sheet on its face.
 
 ## Commands and permissions
 
@@ -1665,10 +1785,11 @@ values always take precedence. Automated imports therefore do not depend on earl
   the `input_folder` permission. The install review shows it and Install approves it, stored with
   the plugin's other grants for that exact package; a plugin copied in by hand, or one whose grant
   is for another package, reads only the file itself. Hidden names, links and paths
-  outside the folder are refused; an import reads at most 1 GiB and writes a design of at most 256 MiB.
+  outside the folder are refused. An import reads and writes without a byte limit: a design as large
+  as the file the user chose needs.
 - **Checking the result** (capability `evaluate@0.2`, beside `formats@0.2`). A converter that
   rebuilds a design's history can check it the way it would with the app's command line: it stages
-  a design file it made with `evaluate.stage` (1 MiB per call, 256 MiB in all), and `evaluate.run`
+  a design file it made with `evaluate.stage` (1 MiB per call, no limit in all), and `evaluate.run`
   opens that design in a private session, apart from every open design and every file, and runs one
   of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces` or `timeline.roll_to` on
   it, returning the command's JSON reply (or `{"error": "..."}` when the command fails). Staging
@@ -1681,9 +1802,11 @@ values always take precedence. Automated imports therefore do not depend on earl
 - **Failures.** A failure fails that one import, named with the plugin and the file ("Sample
   could not open bracket.smp: ...", or "Sample does not support bracket.smp: ..." for
   `unsupported`), and the next one gets a fresh instance. The compiled component stays in memory, so the next file opens
-  without compiling again. Return `unsupported(reason)` for a
-  deliberate refusal meant for the user: File › Open and drag-and-drop open show the plugin's name
-  and its reason as plain text in a dialog with OK. Traps and other failures use the status line.
+  without compiling again. A refusal is a failure meant for the user: return
+  `unsupported(reason)`, or report `invalid_input` for the file as importers built against the first
+  plugin API did. File › Open and drag-and-drop open show the plugin's name and its reason as plain
+  text in a dialog with OK, for a refusal, a trap or any other importer failure, and the status line
+  says it too.
   Rust engine callers receive a typed `Unsupported` error with the plugin's reason. Answered
   background opens also include `plugin_error: {"kind":"unsupported","plugin":"Sample","reason":"..."}`
   alongside `ok: false` and the readable `error` text. Scripts and MCP do not open a dialog;
@@ -1702,10 +1825,15 @@ values always take precedence. Automated imports therefore do not depend on earl
   compiles it again on one background thread; later files use its faster code, and it is what goes
   into the cache, so the next session loads it at once. Nothing waits for it. Fuel, memory, the
   deadline and Cancel hold the same under both compilers.
-- **Limits.** An importer's component may be up to 64 MiB, its guest compute deadline up to
-  10 minutes under default host policy (or more with a raised `max_deadline_ms`), and its
-  `stack_kib` up to 64 MiB (a command may ask for at most 1 MiB). Its fuel and memory must fit the user's default limits in Preferences › Plugins
-  unless the user approved more for this exact package at install. Build it for `wasm32-unknown-unknown` and wrap it with
+- **Limits.** Opening a file the user chose is never stopped by an arbitrary limit. The import
+  runs with no fuel, time or host-call limit (Cancel on its progress card stops it) and with all
+  the memory a 32-bit plugin can address, 4 GiB, whatever `runtime.limits` asks for; a design that
+  needs more than that fails with an error that says so. It reads the file, and writes the design,
+  without a byte limit. `runtime.limits` still applies to the importer's dialog hook and must fit
+  the user's limits in Preferences › Plugins unless the user approved more for this exact package
+  at install, with a deadline of up to 10 minutes under default host policy (or more with a raised
+  `max_deadline_ms`). The component may be up to 64 MiB and `stack_kib` up to 64 MiB (a command
+  may ask for at most 1 MiB). Build it for `wasm32-unknown-unknown` and wrap it with
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters

@@ -111,6 +111,12 @@ pub struct Plugin {
     pub updates: Option<String>,
     /// Its colour themes (`themes@0.1`): key `plugin:id/theme`, name and theme file.
     pub themes: Vec<(String, String, String)>,
+    /// Its live screen (`screen@0.1`): the frames it draws on a face of the model.
+    pub screen: Option<solidcraft_engine::plugin::screen::ScreenSpec>,
+    /// The shader that draws its screen's picture, if one does: key (`plugin/shader`) and name.
+    pub screen_shader: Option<(String, String)>,
+    /// Its screen draws frames (`runtime.screen`); without them its shader draws it alone.
+    pub screen_frames: bool,
 }
 
 /// A folder under the plugins directory that is not a plugin.
@@ -188,6 +194,9 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
+        screen_shader: None,
+        screen_frames: false,
     })
 }
 
@@ -244,6 +253,13 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     };
     let (shaders, tints) = (of(solidcraft_engine::plugin::shader::ShaderKind::Background), of(solidcraft_engine::plugin::shader::ShaderKind::Tint));
     let panels = of(solidcraft_engine::plugin::shader::ShaderKind::Panel);
+    let screen_shader = parsed
+        .screen
+        .as_ref()
+        .or(parsed.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref()))
+        .and_then(|screen| screen.shader.as_ref())
+        .and_then(|id| parsed.shaders.iter().find(|s| s.id == *id))
+        .map(|shader| (format!("{}/{}", parsed.id, shader.id), shader.name.clone()));
     let shader_settings =
         parsed.shaders.iter().filter(|s| !s.settings.is_empty()).map(|s| (format!("{}/{}", parsed.id, s.id), s.settings.clone())).collect();
     let pictures = parsed
@@ -272,11 +288,18 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     plugin.tints = tints;
     plugin.panels = panels;
     plugin.shader_settings = shader_settings;
+    plugin.screen_shader = screen_shader;
     plugin.pictures = pictures;
     plugin.updates = parsed.updates.map(|updates| updates.github);
     plugin.themes = themes;
     let executable = parsed.runtime.is_some();
+    // A screen drawn by a shader alone, or (below) one with frames.
+    plugin.screen = parsed.screen.clone();
     if let Some(runtime) = parsed.runtime {
+        if runtime.screen.is_some() {
+            plugin.screen = runtime.screen.clone();
+            plugin.screen_frames = true;
+        }
         plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
@@ -758,7 +781,7 @@ pub(crate) fn offload_control(
     if request.refuse_cancelled_chat() {
         return None;
     }
-    let scope = match crate::control::request_scope(app, &request.params) {
+    let scope = match crate::control::request_scope_for_control(&app.session, &request) {
         Ok(scope) => scope,
         Err(error) => {
             let _ = request.reply.send(serde_json::json!({"ok":false,"error":error}));
@@ -912,12 +935,19 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             if install.clicked() {
                 crate::plugin_install::start(app);
             }
-            let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
-            crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
-            if url.clicked() {
-                app.plugin_install.url = Some(String::new());
+            // The Mac App Store build installs plugins from a file only (issue #26091).
+            if crate::plugin_install::from_addresses() {
+                let url = crate::ui_kit::icon_label_button(ui, tr!("plugin_install.url_menu"), "import", !busy(app), false);
+                crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
+                if url.clicked() {
+                    app.plugin_install.url = Some(String::new());
+                }
             }
         });
+        if !crate::plugin_install::from_addresses() {
+            let note = crate::ui_kit::text(ui, tr!("plugin_install.file_only"), crate::ui_kit::Text::Hint("plugins_file_only"));
+            crate::scenario::publish_rect("prefs:plugins:file_only", note.rect);
+        }
         ui.add_space(8.0);
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();
@@ -1125,7 +1155,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
 /// while its plugin is on.
 #[cfg(not(target_arch = "wasm32"))]
 fn plugin_settings(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, on: bool) {
-    if plugin.shaders.is_empty() && plugin.tints.is_empty() && plugin.panels.is_empty() {
+    if plugin.shaders.is_empty() && plugin.tints.is_empty() && plugin.panels.is_empty() && plugin.screen_shader.is_none() {
         return;
     }
     let label = tr!(app, "prefs.background_shader").to_owned();
@@ -1161,6 +1191,13 @@ fn plugin_settings(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, on: b
                 if active {
                     shader_sliders(app, ui, plugin, key);
                 }
+            }
+            // A screen's shader is always on while its screen runs: its sliders only.
+            if let Some((key, name)) = &plugin.screen_shader
+                && plugin.shader_settings.contains_key(key)
+            {
+                ui.label(format!("{}: {name}", tr!(app, "prefs.screen_shader")));
+                shader_sliders(app, ui, plugin, key);
             }
             for (key, name) in &plugin.panels {
                 let active = on && app.preferences.panel_shader == *key;
@@ -1954,6 +1991,59 @@ mod tests {
         capture_page(&mut h.app, &dir, "plugins-get-started.png");
     }
 
+    /// Every build but the Mac App Store one offers Install from URL… beside Install plugin…, and
+    /// no file-only note.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_sits_beside_install_plugin() {
+        assert!(crate::plugin_install::from_addresses());
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        let install = crate::scenario::rect_of("prefs:plugins:install").expect("Install plugin button");
+        let url = crate::scenario::rect_of("prefs:plugins:install_url").expect("Install from URL button");
+        assert!((install.top() - url.top()).abs() < 1.0 && install.right() <= url.left(), "{install:?} {url:?}");
+        assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_none());
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:install_url");
+        assert!(h.app.plugin_install.url.is_some(), "the URL form opens");
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install
+    /// plugin… stays, Install from URL… is left out for a short note, and a URL form opened any
+    /// other way closes without fetching anything (App Review guideline 2.5.2).
+    #[cfg(feature = "mas")]
+    #[test]
+    fn the_store_build_installs_plugins_from_a_file_only() {
+        crate::i18n::install();
+        assert!(!crate::plugin_install::from_addresses());
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("no-plugins");
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:install").is_some(), "Install plugin… stays");
+        assert!(crate::scenario::rect_of("prefs:plugins:install_url").is_none(), "no Install from URL…");
+        assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_some(), "the note says why");
+        assert_eq!(tr!("plugin_install.file_only"), "Install plugins from a file in this version.");
+        h.app.plugin_install.url = Some("https://github.com/maker/gears".into());
+        for _ in 0..3 {
+            let mut output = crate::test_support::frame(
+                &ctx,
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))), ..Default::default() },
+                |ui| crate::ui_kit::scope(ui, |ui| crate::plugin_install::show(&mut h.app, ui.ctx())),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:url").is_none(), "no URL form");
+        assert!(h.app.plugin_install.url.is_none() && h.app.plugin_install.ask.is_none() && !busy(&h.app));
+        assert!(h.app.session.plugin_state.packages.is_empty());
+        capture_page(&mut h.app, &dir, "plugins-store-build.png");
+    }
+
     #[test]
     fn plugin_card_actions_share_a_row_at_normal_width_and_stay_inside_narrow_cards() {
         let previous = solidcraft_theme::is_dark();
@@ -2106,8 +2196,8 @@ mod tests {
     fn legacy_shader_plugins_show_no_picture_rows() {
         let mut h = crate::scenario::Harness::new();
         let dir = h.dir.join("public-plugins");
-        write(&dir, "dusk", include_str!("../../../docs/plugin-examples/dusk/plugin.json"));
-        write(&dir, "panorama", include_str!("../../../docs/plugin-examples/panorama/plugin.json"));
+        write(&dir, "dusk", solidcraft_engine::PLUGIN_DUSK_MANIFEST);
+        write(&dir, "panorama", solidcraft_engine::PLUGIN_PANORAMA_MANIFEST);
         crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
         let ctx = crate::fonts::test_context();
         for _ in 0..3 {
@@ -2538,6 +2628,9 @@ mod tests {
             pictures: Vec::new(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             id: "ftc-frc-parts".into(),
             name: "FTC and FRC parts".into(),
             version: "0.1.0".into(),

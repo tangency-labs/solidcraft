@@ -2,9 +2,10 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;

@@ -10,7 +10,9 @@
 //!
 //! - a model opens as File › Open opens a design (read-only, so Save asks where to keep it,
 //!   never into the download folder), with the usual newer-format warning;
-//! - a plugin goes to Install plugin…'s review, which asks for its permissions as for any `.zip`;
+//! - a plugin goes to Install plugin…'s review, which asks for its permissions as for any `.zip`
+//!   (not in the Mac App Store build, which installs plugins from a file only and refuses a plugin
+//!   link before looking it up: [`crate::plugin_install::from_addresses`]);
 //! - a parts library unpacks into the data folder (`library`) and the Parts Library panel shows it.
 //!
 //! Lookups and downloads run on worker threads; the window never waits on the network.
@@ -92,6 +94,10 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
         return;
     };
     if !available(app) {
+        return;
+    }
+    if link.kind == Kind::Plugin && !crate::plugin_install::from_addresses() {
+        file_only(app);
         return;
     }
     if app.workshop.job.is_some() || app.workshop.ask.is_some() {
@@ -244,7 +250,9 @@ pub(crate) fn download_dir() -> Result<PathBuf, Refusal> {
         hasher.write_u32(std::process::id());
         hasher.write_u32(attempt);
         let dir = base.join(std::format!("solidcraft-workshop-{:016x}", hasher.finish()));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&dir) {
@@ -366,6 +374,13 @@ pub(crate) fn refusal_text(refusal: &Refusal) -> String {
     }
 }
 
+/// A plugin link in a build that installs plugins from a file only: said, nothing looked up.
+fn file_only(app: &mut SolveApp) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    log::warn!("workshop plugin link refused: this build installs plugins from a file only");
+    app.set_status(tr!("plugin_install.file_only").to_string(), true);
+}
+
 fn refuse(app: &mut SolveApp, refusal: &Refusal) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let text = refusal_text(refusal);
@@ -381,6 +396,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             Err(TryRecvError::Empty) => app.workshop.job = Some(Job::Lookup(done)),
             Err(TryRecvError::Disconnected) => refuse(app, &Refusal::Unreachable("the lookup stopped".into())),
             Ok(Err(refusal)) => refuse(app, &refusal),
+            Ok(Ok(item)) if item.kind == Kind::Plugin && !crate::plugin_install::from_addresses() => file_only(app),
             Ok(Ok(item)) => {
                 app.set_status(String::new(), false);
                 app.workshop.ask = Some(item);
@@ -408,6 +424,10 @@ fn downloaded(app: &mut SolveApp, item: &Resolved, path: &Path, checked: Option<
     app.set_status(String::new(), false);
     match item.kind {
         Kind::Model => app.open_chosen_file_read_only(&shown),
+        Kind::Plugin if !crate::plugin_install::from_addresses() => {
+            let _ = std::fs::remove_file(path);
+            file_only(app);
+        }
         Kind::Plugin => crate::plugin_install::review(app, shown),
         Kind::Part => {
             crate::parts_library::set_folder(app, &shown);

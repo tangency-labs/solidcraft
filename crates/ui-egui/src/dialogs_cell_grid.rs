@@ -1,25 +1,24 @@
 //! Cell Grid (`solid.cell_grid`): the sketch's profiles to fill, the bodies to cut, the cell and
 //! the grid. The command checks the values. A row for an option the command gains later is one
 //! field here, one row in [`rows`] and one key in [`commands`] and [`for_feature`].
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::Field;
 use crate::{
     SolveApp,
-    dialogs::{Kind, check, shown_expr},
+    dialogs::{Kind, shown_expr},
     selection::{BODIES, PROFILES, SelInput, SelectionExt as _},
-    ui_kit::{choice_row, expr_row, row},
 };
 use serde_json::{Map, Value, json};
-use solidcore_record::{
-    Vec3,
-    cell_grid::{CellShape, Clip, DotGrid},
-};
+use solidcore_record::Vec3;
 use solidcraft_engine::{
     Sel,
     doc::{CellGridMode, Direction, FeatureKind, ProfileSel, expr::Kind as ValueKind},
     geom::Vec3Geom as _,
 };
+use solidcraft_feature_cell_grid::data::{CellShape, Clip, DotGrid};
 
 /// The command's keywords, in the order of the choice rows.
-const SHAPES: [&str; 6] = ["hexagon", "square", "triangle", "circle", "polygon", "sketch"];
+const SHAPES: [&str; 7] = ["hexagon", "square", "triangle", "circle", "polygon", "sketch", "voronoi"];
 /// The index of the sketched cell in [`SHAPES`].
 const SKETCH_SHAPE: usize = 5;
 const DOT_GRIDS: [&str; 2] = ["hexagonal", "square"];
@@ -65,6 +64,12 @@ pub struct CellGrid {
     pub sides: String,
     /// An index into [`DOT_GRIDS`]: where circle and polygon cells sit.
     pub dot_grid: usize,
+    /// A whole number picking the pattern of Voronoi cells.
+    pub seed: String,
+    /// How far Voronoi cell centres move, 0 to 1.
+    pub irregularity: String,
+    /// Rounds each corner of a Voronoi cell.
+    pub corner_radius: String,
     pub size: String,
     pub web: String,
     pub through_all: bool,
@@ -98,6 +103,9 @@ impl Default for CellGrid {
             shape: 0,
             sides: "8".into(),
             dot_grid: 0,
+            seed: "0".into(),
+            irregularity: "0.7".into(),
+            corner_radius: "0 mm".into(),
             size: "6 mm".into(),
             web: "1.5 mm".into(),
             through_all: false,
@@ -126,6 +134,10 @@ impl CellGrid {
     /// Circle and polygon cells sit on a dot grid; the other shapes tile the plane.
     fn on_dots(&self) -> bool {
         matches!(SHAPES.get(self.shape), Some(&"circle" | &"polygon"))
+    }
+
+    fn is_voronoi(&self) -> bool {
+        SHAPES.get(self.shape) == Some(&"voronoi")
     }
 
     /// The cell is a sketch of its own: no size, no snapped edges.
@@ -180,103 +192,139 @@ pub fn shown_picks(c: &CellGrid) -> std::ops::Range<usize> {
     0..if c.sketched() { CELL_INPUT + 1 } else { CELL_INPUT }
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput]) -> bool {
-    // A sketched cell has no snapped cells; the choice moves to whole cells (see `settled`).
-    *c = c.settled();
-    choice_row(ui, tr!(app, "ui.cell_grid.mode"), "cell_grid_mode", &mut c.mode, &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")]);
-    choice_row(
-        ui,
-        tr!(app, "Shape"),
-        "cell_grid_shape",
-        &mut c.shape,
-        &[
-            tr!(app, "ui.cell_grid.hexagon"),
-            tr!(app, "ui.perforate_square"),
-            tr!(app, "ui.cell_grid.triangle"),
-            tr!(app, "ui.circle"),
-            tr!(app, "ui.polygon"),
-            tr!(app, "ui.cell_grid.sketch"),
-        ],
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut CellGrid, _: &[SelInput]) -> bool {
+    render(
+        host,
+        [Field::choice(
+            "cell_grid_mode",
+            tr!(app, "ui.cell_grid.mode"),
+            &mut c.mode,
+            &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")],
+        )],
+    );
+    render(
+        host,
+        [Field::choice(
+            "cell_grid_shape",
+            tr!(app, "Shape"),
+            &mut c.shape,
+            &[
+                tr!(app, "ui.cell_grid.hexagon"),
+                tr!(app, "ui.perforate_square"),
+                tr!(app, "ui.cell_grid.triangle"),
+                tr!(app, "ui.circle"),
+                tr!(app, "ui.polygon"),
+                tr!(app, "ui.cell_grid.sketch"),
+                tr!(app, "ui.cell_grid.voronoi"),
+            ],
+        )],
     );
     let mut enter = false;
     if SHAPES.get(c.shape) == Some(&"polygon") {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.sides"), &mut c.sides);
+        enter |= render(host, [Field::expr("c_sides", tr!(app, "ui.cell_grid.sides"), &mut c.sides, "")]);
     }
     if c.on_dots() {
-        choice_row(
-            ui,
-            tr!(app, "ui.cell_grid.dot_grid"),
-            "cell_grid_dot_grid",
-            &mut c.dot_grid,
-            &[tr!(app, "ui.cell_grid.hexagonal"), tr!(app, "ui.perforate_square")],
+        render(
+            host,
+            [Field::choice(
+                "cell_grid_dot_grid",
+                tr!(app, "ui.cell_grid.dot_grid"),
+                &mut c.dot_grid,
+                &[tr!(app, "ui.cell_grid.hexagonal"), tr!(app, "ui.perforate_square")],
+            )],
         );
     }
+    if c.is_voronoi() {
+        enter |= render(host, [Field::expr("c_seed", tr!(app, "ui.cell_grid.seed"), &mut c.seed, "")]);
+        enter |= render(host, [Field::expr("c_irregularity", tr!(app, "ui.cell_grid.irregularity"), &mut c.irregularity, "")]);
+        enter |= render(host, [Field::expr("c_corner_radius", tr!(app, "ui.cell_grid.corner_radius"), &mut c.corner_radius, "")]);
+    }
     if c.sketched() {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.stagger"), &mut c.stagger);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle);
-        row(ui, tr!(app, "ui.cell_grid.flip"), |ui| check(ui, &mut c.flip));
+        enter |= render(host, [Field::expr("c_pitch_x", tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x, "")]);
+        enter |= render(host, [Field::expr("c_pitch_y", tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y, "")]);
+        enter |= render(host, [Field::expr("c_stagger", tr!(app, "ui.cell_grid.stagger"), &mut c.stagger, "")]);
+        enter |= render(host, [Field::expr("c_cell_angle", tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle, "")]);
+        render(host, [Field::toggle("c_flip", tr!(app, "ui.cell_grid.flip"), &mut c.flip)]);
     } else {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.size"), &mut c.size);
+        enter |= render(host, [Field::expr("c_size", tr!(app, "ui.cell_grid.size"), &mut c.size, "")]);
     }
-    enter |= expr_row(ui, tr!(app, "ui.cell_grid.web"), &mut c.web);
-    if c.raised() {
-        c.through_all = false;
-    } else {
-        row(ui, tr!(app, "ui.cell_grid.through_all"), |ui| check(ui, &mut c.through_all));
+    enter |= render(host, [Field::expr("c_web", tr!(app, "ui.cell_grid.web"), &mut c.web, "")]);
+    if !c.raised() {
+        render(host, [Field::toggle("c_through_all", tr!(app, "ui.cell_grid.through_all"), &mut c.through_all)]);
     }
-    if !c.through_all {
-        enter |= expr_row(ui, tr!(app, "ui.depth"), &mut c.depth);
+    if c.raised() || !c.through_all {
+        enter |= render(host, [Field::expr("c_depth", tr!(app, "ui.depth"), &mut c.depth, "")]);
     }
-    choice_row(
-        ui,
-        tr!(app, "ui.direction"),
-        "cell_grid_direction",
-        &mut c.direction,
-        &[tr!(app, "ui.cell_grid.positive"), tr!(app, "ui.cell_grid.negative"), tr!(app, "ui.symmetric")],
+    render(
+        host,
+        [Field::choice(
+            "cell_grid_direction",
+            tr!(app, "ui.direction"),
+            &mut c.direction,
+            &[tr!(app, "ui.cell_grid.positive"), tr!(app, "ui.cell_grid.negative"), tr!(app, "ui.symmetric")],
+        )],
     );
     if c.sketched() {
         // Snap is not offered: whole is 0 and free is 2 in [`CLIPS`], same, whole and free 0, 1
         // and 3 in [`KEEPOUT_CLIPS`].
-        let mut clip = usize::from(c.clip == 2);
-        choice_row(ui, tr!(app, "ui.cell_grid.clip"), "cell_grid_clip", &mut clip, &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")]);
-        c.clip = if clip == 1 { 2 } else { 0 };
-        let mut keepout = match c.keepout_clip {
+        let previous_clip = usize::from(c.clip == 2);
+        let mut clip = previous_clip;
+        render(
+            host,
+            [Field::choice(
+                "cell_grid_clip",
+                tr!(app, "ui.cell_grid.clip"),
+                &mut clip,
+                &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
+            )],
+        );
+        if clip != previous_clip {
+            c.clip = if clip == 1 { 2 } else { 0 };
+        }
+        let previous_keepout = match c.settled().keepout_clip {
             3 => 2,
             n => n.min(1),
         };
-        choice_row(
-            ui,
-            tr!(app, "ui.cell_grid.keepout_clip"),
-            "cell_grid_keepout_clip",
-            &mut keepout,
-            &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
+        let mut keepout = previous_keepout;
+        render(
+            host,
+            [Field::choice(
+                "cell_grid_keepout_clip",
+                tr!(app, "ui.cell_grid.keepout_clip"),
+                &mut keepout,
+                &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
+            )],
         );
-        c.keepout_clip = if keepout == 2 { 3 } else { keepout };
+        if keepout != previous_keepout {
+            c.keepout_clip = if keepout == 2 { 3 } else { keepout };
+        }
     } else {
-        choice_row(
-            ui,
-            tr!(app, "ui.cell_grid.clip"),
-            "cell_grid_clip",
-            &mut c.clip,
-            &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+        render(
+            host,
+            [Field::choice(
+                "cell_grid_clip",
+                tr!(app, "ui.cell_grid.clip"),
+                &mut c.clip,
+                &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+            )],
         );
-        choice_row(
-            ui,
-            tr!(app, "ui.cell_grid.keepout_clip"),
-            "cell_grid_keepout_clip",
-            &mut c.keepout_clip,
-            &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+        render(
+            host,
+            [Field::choice(
+                "cell_grid_keepout_clip",
+                tr!(app, "ui.cell_grid.keepout_clip"),
+                &mut c.keepout_clip,
+                &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+            )],
         );
     }
     if c.takes_snap_inset() {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset);
+        enter |= render(host, [Field::expr("c_snap_inset", tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset, "")]);
     }
-    if c.takes_margin() {
-        enter |= expr_row(ui, tr!(app, "Margin"), &mut c.margin);
+    if c.settled().takes_margin() {
+        enter |= render(host, [Field::expr("c_margin", tr!(app, "Margin"), &mut c.margin, "")]);
     }
-    enter |= expr_row(ui, tr!(app, "ui.angle"), &mut c.angle);
+    enter |= render(host, [Field::expr("c_angle", tr!(app, "ui.angle"), &mut c.angle, "")]);
     enter
 }
 
@@ -321,6 +369,13 @@ pub fn commands(app: &SolveApp, c: &CellGrid, inputs: &[SelInput], extra: &Map<S
         }
         if SHAPES.get(c.shape) == Some(&"polygon") {
             args.insert("sides".into(), json!(c.sides));
+        }
+        if c.is_voronoi() {
+            for (key, value) in [("seed", &c.seed), ("irregularity", &c.irregularity), ("corner_radius", &c.corner_radius)] {
+                if !value.trim().is_empty() {
+                    args.insert(key.into(), json!(value));
+                }
+            }
         }
         if c.on_dots() {
             args.insert("dot_grid".into(), json!(DOT_GRIDS.get(c.dot_grid).copied().unwrap_or("hexagonal")));
@@ -380,6 +435,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         shape,
         sides,
         dot_grid,
+        seed,
+        irregularity,
+        corner_radius,
         size,
         web,
         angle,
@@ -419,9 +477,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             CellShape::Triangle => 2,
             CellShape::Circle => 3,
             CellShape::Polygon => 4,
+            CellShape::Voronoi => 6,
         },
         sides: sides.as_ref().map_or(defaults.sides, |e| shown_expr(e, ValueKind::Unitless)),
         dot_grid: usize::from(*dot_grid == DotGrid::Square),
+        seed: seed.as_ref().map_or(defaults.seed, |e| shown_expr(e, ValueKind::Unitless)),
+        irregularity: irregularity.as_ref().map_or(defaults.irregularity, |e| shown_expr(e, ValueKind::Unitless)),
+        corner_radius: corner_radius.as_ref().map_or(defaults.corner_radius, length),
         size: size.as_ref().map_or(defaults.size.clone(), length),
         web: length(web),
         through_all: *through_all,

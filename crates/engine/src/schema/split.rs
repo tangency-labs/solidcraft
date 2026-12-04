@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
+use super::types::{Direction3, FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
 /// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
@@ -109,7 +109,7 @@ pub struct SplitFaceParams {
     /// planar curve along the sketch's normal, a 3D curve along the mean normal of the faces at
     /// it. A direction lying along the face all the way along a 3D curve is refused.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// The plane to split along. Read when neither `tool` nor `sketch` is given; then it is
     /// required.
     #[serde(default)]

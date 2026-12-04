@@ -86,6 +86,10 @@ impl EditInPlace {
     pub fn refreshing(&self) -> bool {
         self.refresh.is_some()
     }
+
+    pub(crate) fn refreshing_assembly_path(&self) -> Option<&str> {
+        self.refresh.as_ref().map(|r| r.assembly.as_str())
+    }
 }
 
 /// A linked component the window edits in place when it is double-clicked: in a saved design
@@ -204,7 +208,11 @@ fn snapshot(session: &Session, component: u64, placement: &[u64]) -> Option<(usi
     let world = crate::open_meshing::session_world(session);
     let (mut bodies, mut meshes, mut bounds) = (0, Vec::<ContextMesh>::new(), Aabb3::default());
     let mut by_mesh: HashMap<usize, (Arc<solidcraft_engine::geom::Mesh>, Aabb3, Option<usize>)> = HashMap::new();
-    for b in world.bodies.iter().filter(|b| b.component != component && session.body_visible(&b.name)) {
+    // The part's own bodies are not around it: a linked assembly's are also those of the
+    // components its link keeps for the assembly's own.
+    let kept = session.doc.links.get(&component).and_then(|link| link.tree.as_ref());
+    let own = |c: u64| c == component || kept.is_some_and(|tree| tree.components.values().any(|k| *k == c));
+    for b in world.bodies.iter().filter(|b| !own(b.component) && session.body_visible(&b.name)) {
         let (mesh, placed) = b.mesh_in_place();
         let m = mat_mul(&frame, &placed);
         bodies += 1;
@@ -297,6 +305,7 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
     if !ask && app.agent_chat.following_document && app.preferences.agent_shared_session {
         let mut request = crate::file_load::Request::new(&part, crate::file_load::Kind::Open);
         request.chat_turn = app.agent_chat.active_turn();
+        request.app_only = app.docs.app_only_caller;
         if let Err(e) = crate::file_load::begin_request(app, request) {
             app.edit_in_place.pending = None;
             return Err(e);
@@ -375,12 +384,26 @@ pub(crate) fn attach(app: &mut SolveApp) {
     app.fit_view();
 }
 
+/// Whether `session` is currently refreshing its links for a part edited in place.
+pub(crate) fn is_refreshing_assembly(app: &SolveApp, session: &Session) -> bool {
+    let Some(r) = app.edit_in_place.refresh.as_ref() else { return false };
+    session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &r.assembly))
+}
+
 /// The name of the design shown, while it reads its links for a part edited in place (it is
 /// not saved until the read is done).
 pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
-    let r = app.edit_in_place.refresh.as_ref()?;
-    app.session.path.as_deref().filter(|p| crate::documents::same_path(p, &r.assembly))?;
-    Some(app.session.doc.name.clone())
+    is_refreshing_assembly(app, &app.session).then(|| app.session.doc.name.clone())
+}
+
+/// A refresh of the assembly at `assembly` that never finishes, for tests of what waits for it.
+/// Only one test asks for it, and that test is `#[cfg(unix)]`, so on Windows nothing calls this
+/// and clippy denies the build.
+#[cfg(all(test, unix))]
+pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
+    let (tx, done) = std::sync::mpsc::channel();
+    std::mem::forget(tx);
+    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), stamps: Vec::new(), done });
 }
 
 /// Update Links pressed while a part is edited in place: the assembly's tab reads its links again
@@ -397,7 +420,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     let Some(assembly) = app.edit_in_place.active.as_ref().map(|c| c.assembly.clone()) else { return };
     let Some(session) = crate::documents::session_at(app, &assembly) else {
         let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
-        app.set_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
+        app.set_localized_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
         return;
     };
     let mut scratch = session.scratch();
@@ -419,7 +442,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     run();
     app.edit_in_place.refresh = Some(Refresh { assembly, base, stamps, done });
     let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
-    app.set_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
+    app.set_localized_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
 }
 
 /// Take up a finished refresh: the assembly's tab adopts it when it is still the assembly the
@@ -582,7 +605,11 @@ pub(crate) fn tick(app: &mut SolveApp) {
     if app.edit_in_place.pending.is_some() && !app.file_load.busy() && app.network_prompt.is_none() && app.lock_prompts.is_empty() {
         app.edit_in_place.pending = None;
     }
-    let waiting = app.saving.is_some() || app.file_picker.is_some() || app.disk_prompt || app.tree.capture_prompt.is_some();
+    let waiting = app.saving.is_some()
+        || app.file_picker.is_some()
+        || app.disk_prompt
+        || app.tree.capture_prompt.is_some()
+        || app.edit_in_place.finish_after_save.as_deref().is_some_and(|part| crate::save_job::host_path_pending(app, part));
     if !waiting && let Some(part) = app.edit_in_place.finish_after_save.take() {
         let shown = app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &part));
         if shown && !app.session.is_dirty() {

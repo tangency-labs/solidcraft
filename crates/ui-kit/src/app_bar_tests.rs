@@ -131,6 +131,32 @@ fn app_bar_layout_background_is_quiet_but_assistant_and_focus_keep_full_ink() {
     );
 }
 
+/// The count on the Assistant button is a pill of the busy colour, and a finished turn nobody has
+/// seen is a smaller dot of the finished colour; the button keeps its square slot for both.
+#[test]
+fn the_assistant_button_marks_working_counts_and_unread_finishes() {
+    let t = Tokens::get();
+    let ctx = crate::test_support::context();
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(ITEM_HEIGHT, ITEM_HEIGHT));
+    let render = |state| {
+        crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, egui::Id::unique("assistant_marks"), Sense::hover());
+            paint_control(ui, rect, Control::Assistant { state, open: false }, &response, 1.0);
+        })
+    };
+    let count = render(crate::AssistantEntryState::BusyCount(2));
+    assert!(
+        count.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.agent_busy)),
+        "a pill on the busy colour carries the count"
+    );
+    let unread = render(crate::AssistantEntryState::UnreadDone);
+    assert!(unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 3.0 && c.fill == t.agent_ok)));
+    assert!(!unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == t.agent_ok)));
+    let size = |state| control_size(&ctx, Control::Assistant { state, open: false });
+    assert_eq!(size(crate::AssistantEntryState::BusyCount(12)), size(crate::AssistantEntryState::Quiet));
+    assert_eq!(size(crate::AssistantEntryState::UnreadDone), size(crate::AssistantEntryState::Quiet));
+}
+
 #[test]
 fn app_bar_focus_ring_uses_the_background_geometry_and_theme_accent() {
     let ctx = crate::test_support::context();
@@ -940,6 +966,9 @@ fn home_follows_a_long_app_name() {
 /// Five widths exercise fitting, compression and overflow; variants include none, each bit,
 /// all bits and desktop defaults (28). Pairs cover search with/without pills, report/version,
 /// quick/captions and long-name/quick; crowded mixes (188, 254, 255) cover space pressure.
+/// Re-captured for #22642: the closed field's shortcut cap pads at `space_10` like every other
+/// cap, so the field is `space_10 - space_4` = 6 pt wider; it is fixed right, so its left edge
+/// and everything left of it move 6 pt left (its cap's centre 3 pt, half the padding growth).
 #[test]
 fn app_bar_old_show_golden() {
     let recapture = std::env::var_os("SOLIDCRAFT_RECAPTURE_APP_BAR").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -1184,6 +1213,8 @@ struct TabsRig {
     name: &'static str,
     /// The first design has unsaved changes.
     dirty: bool,
+    /// The first design's Assistant status dot.
+    agent: Option<TabAgentStatus>,
     detached: bool,
     clear: bool,
     layout: Option<(usize, usize)>,
@@ -1224,6 +1255,7 @@ impl TabsRig {
             single_view: false,
             name: "One",
             dirty: false,
+            agent: None,
             detached: false,
             clear: false,
             layout: None,
@@ -1254,8 +1286,17 @@ impl TabsRig {
             focused: true,
             ..Default::default()
         };
-        let tab =
-            |name: &'static str| DocTab { name, list_name: name, dirty: false, place: "Not saved yet", security: None, views: &[], collapsed: false };
+        let tab = |name: &'static str| DocTab {
+            name,
+            list_name: name,
+            dirty: false,
+            place: "Not saved yet",
+            security: None,
+            views: &[],
+            collapsed: false,
+            agent: None,
+            agent_tip: "",
+        };
         let mut views = VIEWS;
         for (view, compass) in views.iter_mut().zip(self.compass) {
             view.compass = compass;
@@ -1272,7 +1313,7 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, ..tab(self.name) };
+        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, agent: self.agent, ..tab(self.name) };
         let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
         if self.layout_details
             && let Some(data) = &mut layout
@@ -1545,12 +1586,33 @@ fn the_workspace_switcher_returns_its_click() {
         let input = egui::RawInput { time: Some(i as f64 * 0.1), events, focused: true, ..Default::default() };
         crate::test_support::raw_frame(&ctx, input, |ui| clicked.push(switcher(ui, &data, ws)));
     }
-    assert_eq!(clicked, [false, false, true]);
+    assert_eq!(clicked.iter().map(|c| c.picked).collect::<Vec<_>>(), [false, false, true]);
+    assert!(clicked.iter().all(|c| c.options.is_none()), "a left click never asks for the options");
     assert_eq!(solidcraft_ui_registry::rect_of("t:ws"), Some(ws));
+    // A right click asks for the workspace's options where it was, and picks nothing.
+    let at = ws.center() + vec2(5.0, 9.0);
+    let mut right = Vec::new();
+    for (i, events) in [
+        vec![egui::Event::PointerMoved(at)],
+        vec![press_with(at, true, egui::PointerButton::Secondary)],
+        vec![press_with(at, false, egui::PointerButton::Secondary)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = egui::RawInput { time: Some(1.0 + i as f64 * 0.1), events, focused: true, ..Default::default() };
+        crate::test_support::raw_frame(&ctx, input, |ui| right.push(switcher(ui, &data, ws)));
+    }
+    assert!(right.iter().all(|c| !c.picked), "a right click does not open the workspace menu");
+    assert_eq!(right.last().and_then(|c| c.options), Some(at));
 }
 
 fn press(pos: Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    press_with(pos, pressed, egui::PointerButton::Primary)
+}
+
+fn press_with(pos: Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
 }
 
 /// A design with several views is a pill where the app asks for sub-tabs and the bar has room for
@@ -1818,6 +1880,91 @@ fn shown_text(output: &egui::FullOutput, text: &str) -> Option<String> {
     let mut found = None;
     output.shapes.iter().for_each(|clipped| find(&clipped.shape, text, &mut found));
     found
+}
+
+/// The left edge of the text a frame drew that starts with `prefix`.
+fn text_left(output: &egui::FullOutput, prefix: &str) -> Option<f32> {
+    fn find(shape: &egui::Shape, prefix: &str, found: &mut Option<f32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, prefix, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text.starts_with(prefix) => *found = Some(shape.pos.x),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, prefix, &mut found));
+    found
+}
+
+/// The centre of the filled circle of this `radius` and `fill` a frame drew.
+fn circle_at(output: &egui::FullOutput, radius: f32, fill: egui::Color32) -> Option<Pos2> {
+    fn find(shape: &egui::Shape, radius: f32, fill: egui::Color32, found: &mut Option<Pos2>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, radius, fill, found)),
+            egui::Shape::Circle(circle) if circle.radius == radius && circle.fill == fill => *found = Some(circle.center),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, radius, fill, &mut found));
+    found
+}
+
+#[test]
+fn the_agent_slot_is_only_taken_with_a_status() {
+    let tab = DocTab { name: "A", ..Default::default() };
+    assert_eq!(lead_width(&tab), 0.0);
+    assert_eq!(lead_width(&DocTab { dirty: true, ..tab }), 14.0);
+    assert_eq!(lead_width(&DocTab { agent: Some(TabAgentStatus::Working), ..tab }), AGENT_SLOT);
+    assert_eq!(lead_width(&DocTab { dirty: true, agent: Some(TabAgentStatus::Done), ..tab }), 14.0 + AGENT_SLOT);
+}
+
+/// The Assistant's dot comes before the name in each tab layout, with or without the unsaved dot:
+/// the name, the tab's hit rect and everything after it move by exactly the dot's slot, and the
+/// dot sits between the tab's edge and the name.
+#[test]
+fn an_agent_dot_takes_its_slot_before_the_name_in_every_tab_layout() {
+    let t = Tokens::get();
+    for (views, layout) in [(None, "plain"), (Some(true), "pill"), (Some(false), "switcher")] {
+        for dirty in [false, true] {
+            let case = format!("{layout}, dirty {dirty}");
+            let mut rig = TabsRig::with(views);
+            rig.name = "Bracket";
+            rig.dirty = dirty;
+            rig.frame(Vec::new());
+            let (_, bare) = rig.frame_output(Vec::new());
+            let handles = ["t:tab:0", "t:view:0", "t:switcher", "t:close:0"];
+            let before: Vec<_> = handles.map(solidcraft_ui_registry::rect_of).to_vec();
+            let name_before = text_left(&bare, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!(circle_at(&bare, AGENT_DOT_RADIUS, t.agent_ok).is_none(), "{case}: no dot without a status");
+            rig.agent = Some(TabAgentStatus::Done);
+            rig.frame(Vec::new());
+            let (_, lit) = rig.frame_output(Vec::new());
+            let name_after = text_left(&lit, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!((name_after - name_before - AGENT_SLOT).abs() < 0.01, "{case}: the name moves by the dot's slot: {name_before} -> {name_after}");
+            let hit = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the tab is drawn"));
+            let hit_before = before[0].unwrap_or_else(|| panic!("{case}: the tab was drawn"));
+            assert!((hit.left() - hit_before.left()).abs() < 0.01, "{case}: the tab starts where it did");
+            assert!(
+                (hit.width() - hit_before.width() - AGENT_SLOT).abs() < 0.01,
+                "{case}: the hit rect grows by the slot: {hit_before:?} -> {hit:?}"
+            );
+            for (name, was) in handles.iter().zip(&before).skip(1) {
+                if let (Some(was), Some(now)) = (was, solidcraft_ui_registry::rect_of(name)) {
+                    assert!((now.left() - was.left() - AGENT_SLOT).abs() < 0.01, "{case}: {name} moves by the slot: {was:?} -> {now:?}");
+                }
+            }
+            let dot = circle_at(&lit, AGENT_DOT_RADIUS, t.agent_ok).unwrap_or_else(|| panic!("{case}: the dot is drawn"));
+            let first = if layout == "plain" { 10.0 } else { 13.0 };
+            assert!((dot.x - hit.left() - first - AGENT_DOT_RADIUS).abs() < 0.01, "{case}: the dot starts the tab: {dot:?} in {hit:?}");
+            assert!((dot.y - hit.center().y).abs() < 0.5, "{case}: the dot is centred on the tab: {dot:?} in {hit:?}");
+            assert!(dot.x + AGENT_DOT_RADIUS < name_after, "{case}: the dot is before the name");
+            if dirty && layout != "plain" {
+                let unsaved = circle_at(&lit, 3.5, t.warning).unwrap_or_else(|| panic!("{case}: the unsaved dot is drawn"));
+                assert!(unsaved.x - 3.5 >= dot.x + AGENT_DOT_RADIUS && unsaved.x + 3.5 <= name_after, "{case}: both dots fit before the name");
+            }
+        }
+    }
 }
 
 /// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
@@ -2198,7 +2345,7 @@ fn a_view_is_renamed_in_its_sub_tab() {
 fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     let mut rig = TabsRig::with(Some(false));
     rig.room = Some(304.0);
-    rig.name = "A design name much wider than the space left for its tab";
+    rig.name = "One";
     rig.frame(Vec::new());
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").expect("switcher remains available");
     let close = solidcraft_ui_registry::rect_of("t:close:0").expect("close remains available");
@@ -2214,6 +2361,51 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     assert_eq!(rig.press(rig.at("t:switcher:row:1"), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
+}
+
+/// The text a frame drew for `text`, as it shows, with the rect its letters take and the rect it
+/// is clipped to.
+fn drawn_text(output: &egui::FullOutput, text: &str) -> Option<(String, Rect, Rect)> {
+    fn find(shape: &egui::Shape, clip: Rect, text: &str, found: &mut Option<(String, Rect, Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, clip, text, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                let shown = shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                *found = Some((shown, Rect::from_min_size(shape.pos, shape.galley.size()), clip));
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, clipped.clip_rect, text, &mut found));
+    found
+}
+
+/// The view switcher shows its view's whole name where it has the room (#26063: the tab's
+/// frame took 2 points from it, and "Model" read "Mode"). With less room the name ends in "…",
+/// not cut mid-letter, and the count badge and the ▾ stay inside the switcher.
+#[test]
+fn the_view_switcher_shows_the_whole_view_name_or_ends_it_in_an_ellipsis() {
+    let mut rig = TabsRig::with(Some(false));
+    let (_, output) = rig.frame_output(Vec::new());
+    let (shown, letters, clip) = drawn_text(&output, "Model").expect("the shown view's name is drawn");
+    assert_eq!(shown, "Model");
+    assert!(clip.contains_rect(letters), "the whole name is drawn: {letters:?} in {clip:?}");
+    // From 420 points down to 380 the switcher narrows step by step: its name ends in "…" and then goes.
+    let mut cut = 0;
+    for room in (380..=420).step_by(2) {
+        rig.room = Some(room as f32);
+        let (_, output) = rig.frame_output(Vec::new());
+        let switcher = solidcraft_ui_registry::rect_of("t:switcher").unwrap_or_else(|| panic!("room {room}: the switcher is drawn"));
+        if let Some((shown, letters, clip)) = drawn_text(&output, "Model") {
+            assert!(shown == "Model" || shown.ends_with('\u{2026}'), "room {room}: whole or with \"…\": {shown:?}");
+            assert!(clip.expand(0.5).contains_rect(letters), "room {room}: {shown:?} is drawn whole: {letters:?} in {clip:?}");
+            cut += usize::from(shown != "Model");
+        }
+        let badge = drawn_text(&output, "3").unwrap_or_else(|| panic!("room {room}: the count badge is drawn")).1;
+        assert!(switcher.expand(0.5).contains_rect(badge), "room {room}: the count {badge:?} is inside the switcher {switcher:?}");
+    }
+    assert!(cut > 0, "some room cuts the view's name to \"…\"");
 }
 
 #[test]
@@ -2787,51 +2979,93 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
 }
 
 /// Every combination of the real bar's options, including transient reservations, uses the
-/// same no-overlap contract as the plain engine. Check each integer width, including captions.
+/// same no-overlap contract as the plain engine, at every width from 200 to 3840 where the bar can
+/// change. It checks every [`WIDTH_STEP`]th width, and wherever what the bar shows (which items
+/// are placed, which overflow, how many quick buttons) differs between two of those, every width
+/// between them: an item that comes or goes is where an overlap starts. Between two such widths
+/// that show the same items, each item only slides with the width. The combinations are split
+/// between threads.
 #[test]
 fn app_bar_application_never_overlaps_at_any_width() {
+    let mut combinations = Vec::new();
     for left in [0.0, 78.0] {
         for quick in [0, 5, 24] {
             for bits in 0..1024 {
-                for width in 200..=3840 {
-                    let has = |bit| bits & (1 << bit) != 0;
-                    let mut m = measured_bar();
-                    m.name = if has(6) { 380.0 } else { 50.0 };
-                    m.quick = quick;
-                    m.search = has(0).then_some((160.0, 42.0));
-                    m.report_icon_only = has(1);
-                    m.version = has(2).then_some(30.0);
-                    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
-                    m.assistant = has(4);
-                    m.offered = has(5).then_some(110.0);
-                    m.managed = has(8).then_some(160.0);
-                    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
-                    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
-                    let placed = layout(&spec);
-                    assert_sound(&spec, &placed);
-                    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
-                        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
-                        // The same four-point gap also separates the End stack from chrome.
-                        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
-                            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
-                        }
-                    }
-                    let g = placed.application.as_ref().expect("geometry");
-                    assert!(g.quick_count <= quick);
-                    // Actual painted slots must stay inside their corresponding engine allocation.
-                    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
-                        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
-                            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
-                            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
-                        }
-                    }
-                    if placed.overflow.iter().any(|id| id == "offered") {
-                        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
-                    }
-                }
+                combinations.push((left, quick, bits));
             }
         }
     }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = combinations.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in combinations.chunks(chunk) {
+            scope.spawn(move || {
+                for &(left, quick, bits) in part {
+                    let mut last = (200, application_bar_at(left, quick, bits, 200));
+                    for width in (200 + WIDTH_STEP..=3840).step_by(WIDTH_STEP as usize).chain([3840]) {
+                        if width <= last.0 {
+                            continue;
+                        }
+                        let shown = application_bar_at(left, quick, bits, width);
+                        if shown != last.1 {
+                            for between in last.0 + 1..width {
+                                application_bar_at(left, quick, bits, between);
+                            }
+                        }
+                        last = (width, shown);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The widths [`app_bar_application_never_overlaps_at_any_width`] checks between the ones where
+/// what the bar shows changes.
+const WIDTH_STEP: u32 = 8;
+
+/// What the application bar shows at one width: which items are placed, which overflow, and how
+/// many quick buttons it keeps.
+type Shown = (Vec<bool>, Vec<String>, usize);
+
+/// Lays out the application bar for one combination of options (`bits`) at `width`, checks it,
+/// and says what it shows.
+fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
+    let has = |bit: u32| bits & (1 << bit) != 0;
+    let mut m = measured_bar();
+    m.name = if has(6) { 380.0 } else { 50.0 };
+    m.quick = quick;
+    m.search = has(0).then_some((160.0, 42.0));
+    m.report_icon_only = has(1);
+    m.version = has(2).then_some(30.0);
+    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
+    m.assistant = has(4);
+    m.offered = has(5).then_some(110.0);
+    m.managed = has(8).then_some(160.0);
+    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
+    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
+    let placed = layout(&spec);
+    assert_sound(&spec, &placed);
+    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
+        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
+        // The same four-point gap also separates the End stack from chrome.
+        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
+            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
+        }
+    }
+    let g = placed.application.as_ref().expect("geometry");
+    assert!(g.quick_count <= quick);
+    // Actual painted slots must stay inside their corresponding engine allocation.
+    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
+        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
+            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
+            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
+        }
+    }
+    if placed.overflow.iter().any(|id| id == "offered") {
+        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
+    }
+    (placed.placements.iter().map(Option::is_some).collect(), placed.overflow.clone(), g.quick_count)
 }
 
 #[test]
@@ -3095,7 +3329,7 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 358844, 4000, 384844, 30000, 2, 371844, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 195281, 9000, 196281, 25000, 0, 0, 0, 4, 388844, 7000, 498000, 27000, 2, 443422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 328844, 4000, 354844, 30000, 2, 341844, 17000, 0, 0, 0, 4, 328844, 7000, 328844, 27000, 1, 0, 2, 200281, 328844, 0, 0, 0, 4, 65000, 4000, 101281, 30000], // 640 / 128
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 472000, 4000, 498000, 30000, 2, 485000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 442000, 4000, 468000, 30000, 2, 455000, 17000, 0, 0, 2, 203281, 30000, 4, 412000, 7000, 412000, 27000, 1, 0, 2, 280281, 412000, 0, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 255
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 496844, 4000, 522844, 30000, 2, 509844, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 526844, 7000, 636000, 27000, 2, 581422, 17000, 0, 0, 0, 0, 4, 384844, 7000, 410844, 27000, 2, 397844, 17000, 4, 410844, 10000, 424844, 24000, 2, 417844, 17000, 4, 466844, 4000, 492844, 30000, 2, 479844, 17000, 0, 0, 0, 4, 354844, 7000, 354844, 27000, 1, 0, 2, 190281, 354844, 0, 4, 436844, 4000, 462844, 30000, 0, 4, 60000, 4000, 96281, 30000], // 640 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 586000, 4000, 612000, 30000, 2, 599000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 369000, 4000, 552000, 30000, 2, 460500, 17000, 4, 616000, 7000, 636000, 27000, 2, 626000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 556000, 4000, 582000, 30000, 2, 569000, 17000, 0, 0, 0, 4, 369000, 7000, 369000, 27000, 1, 0, 2, 229594, 369000, 4, 369000, 4000, 552000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 640 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 586000, 4000, 612000, 30000, 2, 599000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 363000, 4000, 552000, 30000, 2, 457500, 17000, 4, 616000, 7000, 636000, 27000, 2, 626000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 556000, 4000, 582000, 30000, 2, 569000, 17000, 0, 0, 0, 4, 363000, 7000, 363000, 27000, 1, 0, 2, 229594, 363000, 4, 363000, 4000, 552000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 640 / 3
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 496844, 4000, 522844, 30000, 2, 509844, 17000, 0, 0, 0, 0, 0, 0, 4, 436844, 4000, 462844, 30000, 2, 449844, 17000, 4, 526844, 7000, 636000, 27000, 2, 581422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 466844, 4000, 492844, 30000, 2, 479844, 17000, 0, 0, 0, 4, 406844, 7000, 406844, 27000, 1, 0, 2, 190281, 406844, 4, 436844, 4000, 462844, 30000, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 537594, 4000, 563594, 30000, 2, 550594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 567594, 7000, 587594, 27000, 2, 577594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 507594, 4000, 533594, 30000, 2, 520594, 17000, 4, 591594, 4000, 636000, 30000, 2, 613797, 17000, 0, 4, 507594, 7000, 507594, 27000, 1, 0, 2, 229594, 507594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 640 / 6
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 496844, 4000, 522844, 30000, 2, 509844, 17000, 0, 0, 0, 0, 0, 0, 4, 436844, 4000, 462844, 30000, 2, 449844, 17000, 4, 526844, 7000, 636000, 27000, 2, 581422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 466844, 4000, 492844, 30000, 2, 479844, 17000, 0, 0, 0, 4, 406844, 7000, 406844, 27000, 1, 0, 2, 190281, 406844, 4, 436844, 4000, 462844, 30000, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 9
@@ -3109,7 +3343,7 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 472000, 4000, 498000, 30000, 2, 485000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 442000, 4000, 468000, 30000, 2, 455000, 17000, 0, 0, 2, 203281, 30000, 4, 412000, 7000, 412000, 27000, 1, 0, 2, 280281, 412000, 0, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 188
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 472000, 4000, 498000, 30000, 2, 485000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 442000, 4000, 468000, 30000, 2, 455000, 17000, 0, 0, 2, 203281, 30000, 4, 412000, 7000, 412000, 27000, 1, 0, 2, 280281, 412000, 0, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 254
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 229594, 826844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 0
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 639844, 7000, 639844, 27000, 1, 0, 2, 229594, 639844, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 1
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 633844, 7000, 633844, 27000, 1, 0, 2, 229594, 633844, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 1
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 946000, 4000, 972000, 30000, 2, 959000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 976000, 7000, 996000, 27000, 2, 986000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 916000, 4000, 942000, 30000, 2, 929000, 17000, 0, 0, 0, 4, 916000, 7000, 916000, 27000, 1, 0, 2, 229594, 916000, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 2
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 778438, 7000, 778438, 27000, 1, 0, 2, 229594, 778438, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 4
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 634531, 7000, 704250, 27000, 2, 669391, 17000, 4, 704250, 10000, 718250, 24000, 2, 711250, 17000, 4, 730250, 7000, 800844, 27000, 2, 765547, 17000, 4, 800844, 10000, 814844, 24000, 2, 807844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 634531, 7000, 634531, 27000, 1, 0, 2, 229594, 634531, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 8
@@ -3117,23 +3351,23 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 237594, 30000, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 379594, 826844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 32
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 418031, 826844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 64
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 0, 4, 688844, 7000, 688844, 27000, 1, 0, 2, 229594, 688844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 128
-    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 808000, 4000, 834000, 30000, 2, 821000, 17000, 0, 0, 0, 0, 0, 0, 4, 591000, 4000, 774000, 30000, 2, 682500, 17000, 4, 838000, 7000, 858000, 27000, 2, 848000, 17000, 0, 0, 0, 0, 4, 509000, 7000, 535000, 27000, 2, 522000, 17000, 4, 535000, 10000, 549000, 24000, 2, 542000, 17000, 4, 778000, 4000, 804000, 30000, 2, 791000, 17000, 0, 0, 2, 203281, 30000, 4, 479000, 7000, 479000, 27000, 1, 0, 2, 340281, 479000, 4, 591000, 4000, 774000, 30000, 4, 561000, 4000, 587000, 30000, 0, 4, 60000, 4000, 96281, 30000], // 1000 / 255
+    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 808000, 4000, 834000, 30000, 2, 821000, 17000, 0, 0, 0, 0, 0, 0, 4, 585000, 4000, 774000, 30000, 2, 679500, 17000, 4, 838000, 7000, 858000, 27000, 2, 848000, 17000, 0, 0, 0, 0, 4, 503000, 7000, 529000, 27000, 2, 516000, 17000, 4, 529000, 10000, 543000, 24000, 2, 536000, 17000, 4, 778000, 4000, 804000, 30000, 2, 791000, 17000, 0, 0, 2, 203281, 30000, 4, 473000, 7000, 473000, 27000, 1, 0, 2, 340281, 473000, 4, 585000, 4000, 774000, 30000, 4, 555000, 4000, 581000, 30000, 0, 4, 60000, 4000, 96281, 30000], // 1000 / 255
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 4, 556125, 7000, 625844, 27000, 2, 590984, 17000, 4, 625844, 10000, 639844, 24000, 2, 632844, 17000, 4, 651844, 7000, 722438, 27000, 2, 687141, 17000, 4, 722438, 10000, 736438, 24000, 2, 729438, 17000, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 556125, 7000, 556125, 27000, 1, 0, 2, 229594, 556125, 0, 4, 748438, 4000, 774438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 946000, 4000, 972000, 30000, 2, 959000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 729000, 4000, 912000, 30000, 2, 820500, 17000, 4, 976000, 7000, 996000, 27000, 2, 986000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 916000, 4000, 942000, 30000, 2, 929000, 17000, 0, 0, 0, 4, 729000, 7000, 729000, 27000, 1, 0, 2, 229594, 729000, 4, 729000, 4000, 912000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 3
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 591438, 4000, 774438, 30000, 2, 682938, 17000, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 591438, 7000, 591438, 27000, 1, 0, 2, 229594, 591438, 4, 591438, 4000, 774438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 5
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 946000, 4000, 972000, 30000, 2, 959000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 723000, 4000, 912000, 30000, 2, 817500, 17000, 4, 976000, 7000, 996000, 27000, 2, 986000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 916000, 4000, 942000, 30000, 2, 929000, 17000, 0, 0, 0, 4, 723000, 7000, 723000, 27000, 1, 0, 2, 229594, 723000, 4, 723000, 4000, 912000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 585438, 4000, 774438, 30000, 2, 679938, 17000, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 585438, 7000, 585438, 27000, 1, 0, 2, 229594, 585438, 4, 585438, 4000, 774438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 897594, 4000, 923594, 30000, 2, 910594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 927594, 7000, 947594, 27000, 2, 937594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 867594, 4000, 893594, 30000, 2, 880594, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 867594, 7000, 867594, 27000, 1, 0, 2, 229594, 867594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 6
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 447531, 7000, 517250, 27000, 2, 482391, 17000, 4, 517250, 10000, 531250, 24000, 2, 524250, 17000, 4, 543250, 7000, 613844, 27000, 2, 578547, 17000, 4, 613844, 10000, 627844, 24000, 2, 620844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 447531, 7000, 447531, 27000, 1, 0, 2, 229594, 447531, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 9
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 609844, 7000, 609844, 27000, 1, 0, 2, 229594, 609844, 4, 639844, 4000, 822844, 30000, 4, 609844, 4000, 635844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 17
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 441531, 7000, 511250, 27000, 2, 476391, 17000, 4, 511250, 10000, 525250, 24000, 2, 518250, 17000, 4, 537250, 7000, 607844, 27000, 2, 572547, 17000, 4, 607844, 10000, 621844, 24000, 2, 614844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 441531, 7000, 441531, 27000, 1, 0, 2, 229594, 441531, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 9
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 603844, 7000, 603844, 27000, 1, 0, 2, 229594, 603844, 4, 633844, 4000, 822844, 30000, 4, 603844, 4000, 629844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 17
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 604531, 7000, 674250, 27000, 2, 639391, 17000, 4, 674250, 10000, 688250, 24000, 2, 681250, 17000, 4, 700250, 7000, 770844, 27000, 2, 735547, 17000, 4, 770844, 10000, 784844, 24000, 2, 777844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 604531, 7000, 604531, 27000, 1, 0, 2, 229594, 604531, 0, 4, 796844, 4000, 822844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 24
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 237594, 30000, 4, 639844, 7000, 639844, 27000, 1, 0, 2, 379594, 639844, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 33
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 639844, 7000, 639844, 27000, 1, 0, 2, 418031, 639844, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 65
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 237594, 30000, 4, 633844, 7000, 633844, 27000, 1, 0, 2, 379594, 633844, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 33
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 633844, 7000, 633844, 27000, 1, 0, 2, 418031, 633844, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 65
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 426031, 30000, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 568031, 826844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 96
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 501844, 4000, 684844, 30000, 2, 593344, 17000, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 0, 4, 501844, 7000, 501844, 27000, 1, 0, 2, 229594, 501844, 4, 501844, 4000, 684844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 129
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 495844, 4000, 684844, 30000, 2, 590344, 17000, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 0, 4, 495844, 7000, 495844, 27000, 1, 0, 2, 229594, 495844, 4, 495844, 4000, 684844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 129
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 2, 237594, 30000, 4, 688844, 7000, 688844, 27000, 1, 0, 2, 379594, 688844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 160
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 4, 510250, 7000, 536250, 27000, 2, 523250, 17000, 4, 536250, 10000, 550250, 24000, 2, 543250, 17000, 4, 562250, 7000, 632844, 27000, 2, 597547, 17000, 4, 632844, 10000, 646844, 24000, 2, 639844, 17000, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 2, 203281, 30000, 4, 480250, 7000, 480250, 27000, 1, 0, 2, 340281, 480250, 0, 4, 658844, 4000, 684844, 30000, 0, 4, 60000, 4000, 96281, 30000], // 1000 / 188
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 759594, 4000, 785594, 30000, 2, 772594, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 345281, 9000, 346281, 25000, 0, 0, 0, 4, 789594, 7000, 809594, 27000, 2, 799594, 17000, 4, 507281, 7000, 577000, 27000, 2, 542141, 17000, 4, 577000, 10000, 591000, 24000, 2, 584000, 17000, 4, 603000, 7000, 673594, 27000, 2, 638297, 17000, 4, 673594, 10000, 687594, 24000, 2, 680594, 17000, 4, 729594, 4000, 755594, 30000, 2, 742594, 17000, 4, 813594, 4000, 858000, 30000, 2, 835797, 17000, 2, 208281, 30000, 4, 507281, 7000, 507281, 27000, 1, 0, 2, 350281, 507281, 0, 4, 699594, 4000, 725594, 30000, 0, 4, 65000, 4000, 101281, 30000], // 1000 / 254
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 229594, 1106844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 0
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 919844, 7000, 919844, 27000, 1, 0, 2, 229594, 919844, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 1
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 913844, 7000, 913844, 27000, 1, 0, 2, 229594, 913844, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 1
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1226000, 4000, 1252000, 30000, 2, 1239000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1256000, 7000, 1276000, 27000, 2, 1266000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1196000, 4000, 1222000, 30000, 2, 1209000, 17000, 0, 0, 0, 4, 1196000, 7000, 1196000, 27000, 1, 0, 2, 229594, 1196000, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 2
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 1058438, 7000, 1058438, 27000, 1, 0, 2, 229594, 1058438, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 4
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 914531, 7000, 984250, 27000, 2, 949391, 17000, 4, 984250, 10000, 998250, 24000, 2, 991250, 17000, 4, 1010250, 7000, 1080844, 27000, 2, 1045547, 17000, 4, 1080844, 10000, 1094844, 24000, 2, 1087844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 914531, 7000, 914531, 27000, 1, 0, 2, 229594, 914531, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 8
@@ -3141,23 +3375,23 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 237594, 30000, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 379594, 1106844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 32
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 418031, 1106844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 64
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 0, 4, 968844, 7000, 968844, 27000, 1, 0, 2, 229594, 968844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 128
-    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 1039594, 4000, 1065594, 30000, 2, 1052594, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 345281, 9000, 346281, 25000, 0, 4, 822594, 4000, 1005594, 30000, 2, 914094, 17000, 4, 1069594, 7000, 1089594, 27000, 2, 1079594, 17000, 4, 600281, 7000, 670000, 27000, 2, 635141, 17000, 4, 670000, 10000, 684000, 24000, 2, 677000, 17000, 4, 696000, 7000, 766594, 27000, 2, 731297, 17000, 4, 766594, 10000, 780594, 24000, 2, 773594, 17000, 4, 1009594, 4000, 1035594, 30000, 2, 1022594, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 208281, 30000, 4, 600281, 7000, 600281, 27000, 1, 0, 2, 350281, 600281, 4, 822594, 4000, 1005594, 30000, 4, 792594, 4000, 818594, 30000, 0, 4, 65000, 4000, 101281, 30000], // 1280 / 255
+    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 1039594, 4000, 1065594, 30000, 2, 1052594, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 345281, 9000, 346281, 25000, 0, 4, 816594, 4000, 1005594, 30000, 2, 911094, 17000, 4, 1069594, 7000, 1089594, 27000, 2, 1079594, 17000, 4, 594281, 7000, 664000, 27000, 2, 629141, 17000, 4, 664000, 10000, 678000, 24000, 2, 671000, 17000, 4, 690000, 7000, 760594, 27000, 2, 725297, 17000, 4, 760594, 10000, 774594, 24000, 2, 767594, 17000, 4, 1009594, 4000, 1035594, 30000, 2, 1022594, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 208281, 30000, 4, 594281, 7000, 594281, 27000, 1, 0, 2, 350281, 594281, 4, 816594, 4000, 1005594, 30000, 4, 786594, 4000, 812594, 30000, 0, 4, 65000, 4000, 101281, 30000], // 1280 / 255
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 4, 836125, 7000, 905844, 27000, 2, 870984, 17000, 4, 905844, 10000, 919844, 24000, 2, 912844, 17000, 4, 931844, 7000, 1002438, 27000, 2, 967141, 17000, 4, 1002438, 10000, 1016438, 24000, 2, 1009438, 17000, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 836125, 7000, 836125, 27000, 1, 0, 2, 229594, 836125, 0, 4, 1028438, 4000, 1054438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1226000, 4000, 1252000, 30000, 2, 1239000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1009000, 4000, 1192000, 30000, 2, 1100500, 17000, 4, 1256000, 7000, 1276000, 27000, 2, 1266000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1196000, 4000, 1222000, 30000, 2, 1209000, 17000, 0, 0, 0, 4, 1009000, 7000, 1009000, 27000, 1, 0, 2, 229594, 1009000, 4, 1009000, 4000, 1192000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 3
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 871438, 4000, 1054438, 30000, 2, 962938, 17000, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 871438, 7000, 871438, 27000, 1, 0, 2, 229594, 871438, 4, 871438, 4000, 1054438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 5
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1226000, 4000, 1252000, 30000, 2, 1239000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1003000, 4000, 1192000, 30000, 2, 1097500, 17000, 4, 1256000, 7000, 1276000, 27000, 2, 1266000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1196000, 4000, 1222000, 30000, 2, 1209000, 17000, 0, 0, 0, 4, 1003000, 7000, 1003000, 27000, 1, 0, 2, 229594, 1003000, 4, 1003000, 4000, 1192000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 865438, 4000, 1054438, 30000, 2, 959938, 17000, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 865438, 7000, 865438, 27000, 1, 0, 2, 229594, 865438, 4, 865438, 4000, 1054438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1177594, 4000, 1203594, 30000, 2, 1190594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1207594, 7000, 1227594, 27000, 2, 1217594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1147594, 4000, 1173594, 30000, 2, 1160594, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 1147594, 7000, 1147594, 27000, 1, 0, 2, 229594, 1147594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 6
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 727531, 7000, 797250, 27000, 2, 762391, 17000, 4, 797250, 10000, 811250, 24000, 2, 804250, 17000, 4, 823250, 7000, 893844, 27000, 2, 858547, 17000, 4, 893844, 10000, 907844, 24000, 2, 900844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 727531, 7000, 727531, 27000, 1, 0, 2, 229594, 727531, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 9
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 889844, 7000, 889844, 27000, 1, 0, 2, 229594, 889844, 4, 919844, 4000, 1102844, 30000, 4, 889844, 4000, 915844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 17
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 721531, 7000, 791250, 27000, 2, 756391, 17000, 4, 791250, 10000, 805250, 24000, 2, 798250, 17000, 4, 817250, 7000, 887844, 27000, 2, 852547, 17000, 4, 887844, 10000, 901844, 24000, 2, 894844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 721531, 7000, 721531, 27000, 1, 0, 2, 229594, 721531, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 9
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 883844, 7000, 883844, 27000, 1, 0, 2, 229594, 883844, 4, 913844, 4000, 1102844, 30000, 4, 883844, 4000, 909844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 17
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 884531, 7000, 954250, 27000, 2, 919391, 17000, 4, 954250, 10000, 968250, 24000, 2, 961250, 17000, 4, 980250, 7000, 1050844, 27000, 2, 1015547, 17000, 4, 1050844, 10000, 1064844, 24000, 2, 1057844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 884531, 7000, 884531, 27000, 1, 0, 2, 229594, 884531, 0, 4, 1076844, 4000, 1102844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 24
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 237594, 30000, 4, 919844, 7000, 919844, 27000, 1, 0, 2, 379594, 919844, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 33
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 919844, 7000, 919844, 27000, 1, 0, 2, 418031, 919844, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 65
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 237594, 30000, 4, 913844, 7000, 913844, 27000, 1, 0, 2, 379594, 913844, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 33
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 913844, 7000, 913844, 27000, 1, 0, 2, 418031, 913844, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 65
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 426031, 30000, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 568031, 1106844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 96
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 781844, 4000, 964844, 30000, 2, 873344, 17000, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 0, 4, 781844, 7000, 781844, 27000, 1, 0, 2, 229594, 781844, 4, 781844, 4000, 964844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 129
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 775844, 4000, 964844, 30000, 2, 870344, 17000, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 0, 4, 775844, 7000, 775844, 27000, 1, 0, 2, 229594, 775844, 4, 775844, 4000, 964844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 129
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 2, 237594, 30000, 4, 968844, 7000, 968844, 27000, 1, 0, 2, 379594, 968844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 160
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 950438, 4000, 976438, 30000, 2, 963438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 980438, 7000, 1089594, 27000, 2, 1035016, 17000, 4, 698125, 7000, 767844, 27000, 2, 732984, 17000, 4, 767844, 10000, 781844, 24000, 2, 774844, 17000, 4, 793844, 7000, 864438, 27000, 2, 829141, 17000, 4, 864438, 10000, 878438, 24000, 2, 871438, 17000, 4, 920438, 4000, 946438, 30000, 2, 933438, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 237594, 30000, 4, 698125, 7000, 698125, 27000, 1, 0, 2, 379594, 698125, 0, 4, 890438, 4000, 916438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 188
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1039594, 4000, 1065594, 30000, 2, 1052594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1069594, 7000, 1089594, 27000, 2, 1079594, 17000, 4, 787281, 7000, 857000, 27000, 2, 822141, 17000, 4, 857000, 10000, 871000, 24000, 2, 864000, 17000, 4, 883000, 7000, 953594, 27000, 2, 918297, 17000, 4, 953594, 10000, 967594, 24000, 2, 960594, 17000, 4, 1009594, 4000, 1035594, 30000, 2, 1022594, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 426031, 30000, 4, 787281, 7000, 787281, 27000, 1, 0, 2, 568031, 787281, 0, 4, 979594, 4000, 1005594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 254
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 229594, 1746844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 0
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1559844, 7000, 1559844, 27000, 1, 0, 2, 229594, 1559844, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 1
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1553844, 7000, 1553844, 27000, 1, 0, 2, 229594, 1553844, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 1
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1866000, 4000, 1892000, 30000, 2, 1879000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1896000, 7000, 1916000, 27000, 2, 1906000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1836000, 4000, 1862000, 30000, 2, 1849000, 17000, 0, 0, 0, 4, 1836000, 7000, 1836000, 27000, 1, 0, 2, 229594, 1836000, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 2
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1698438, 7000, 1698438, 27000, 1, 0, 2, 229594, 1698438, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 4
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1554531, 7000, 1624250, 27000, 2, 1589391, 17000, 4, 1624250, 10000, 1638250, 24000, 2, 1631250, 17000, 4, 1650250, 7000, 1720844, 27000, 2, 1685547, 17000, 4, 1720844, 10000, 1734844, 24000, 2, 1727844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1554531, 7000, 1554531, 27000, 1, 0, 2, 229594, 1554531, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 8
@@ -3165,18 +3399,18 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 237594, 30000, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 379594, 1746844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 32
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 418031, 1746844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 64
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 0, 4, 1608844, 7000, 1608844, 27000, 1, 0, 2, 229594, 1608844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 128
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1679594, 4000, 1705594, 30000, 2, 1692594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 4, 1462594, 4000, 1645594, 30000, 2, 1554094, 17000, 4, 1709594, 7000, 1729594, 27000, 2, 1719594, 17000, 4, 1240281, 7000, 1310000, 27000, 2, 1275141, 17000, 4, 1310000, 10000, 1324000, 24000, 2, 1317000, 17000, 4, 1336000, 7000, 1406594, 27000, 2, 1371297, 17000, 4, 1406594, 10000, 1420594, 24000, 2, 1413594, 17000, 4, 1649594, 4000, 1675594, 30000, 2, 1662594, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 426031, 30000, 4, 1240281, 7000, 1240281, 27000, 1, 0, 2, 568031, 1240281, 4, 1462594, 4000, 1645594, 30000, 4, 1432594, 4000, 1458594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 255
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1679594, 4000, 1705594, 30000, 2, 1692594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 4, 1456594, 4000, 1645594, 30000, 2, 1551094, 17000, 4, 1709594, 7000, 1729594, 27000, 2, 1719594, 17000, 4, 1234281, 7000, 1304000, 27000, 2, 1269141, 17000, 4, 1304000, 10000, 1318000, 24000, 2, 1311000, 17000, 4, 1330000, 7000, 1400594, 27000, 2, 1365297, 17000, 4, 1400594, 10000, 1414594, 24000, 2, 1407594, 17000, 4, 1649594, 4000, 1675594, 30000, 2, 1662594, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 426031, 30000, 4, 1234281, 7000, 1234281, 27000, 1, 0, 2, 568031, 1234281, 4, 1456594, 4000, 1645594, 30000, 4, 1426594, 4000, 1452594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 255
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 4, 1476125, 7000, 1545844, 27000, 2, 1510984, 17000, 4, 1545844, 10000, 1559844, 24000, 2, 1552844, 17000, 4, 1571844, 7000, 1642438, 27000, 2, 1607141, 17000, 4, 1642438, 10000, 1656438, 24000, 2, 1649438, 17000, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1476125, 7000, 1476125, 27000, 1, 0, 2, 229594, 1476125, 0, 4, 1668438, 4000, 1694438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1866000, 4000, 1892000, 30000, 2, 1879000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1649000, 4000, 1832000, 30000, 2, 1740500, 17000, 4, 1896000, 7000, 1916000, 27000, 2, 1906000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1836000, 4000, 1862000, 30000, 2, 1849000, 17000, 0, 0, 0, 4, 1649000, 7000, 1649000, 27000, 1, 0, 2, 229594, 1649000, 4, 1649000, 4000, 1832000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 3
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1511438, 4000, 1694438, 30000, 2, 1602938, 17000, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1511438, 7000, 1511438, 27000, 1, 0, 2, 229594, 1511438, 4, 1511438, 4000, 1694438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 5
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1866000, 4000, 1892000, 30000, 2, 1879000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1643000, 4000, 1832000, 30000, 2, 1737500, 17000, 4, 1896000, 7000, 1916000, 27000, 2, 1906000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1836000, 4000, 1862000, 30000, 2, 1849000, 17000, 0, 0, 0, 4, 1643000, 7000, 1643000, 27000, 1, 0, 2, 229594, 1643000, 4, 1643000, 4000, 1832000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1505438, 4000, 1694438, 30000, 2, 1599938, 17000, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1505438, 7000, 1505438, 27000, 1, 0, 2, 229594, 1505438, 4, 1505438, 4000, 1694438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1817594, 4000, 1843594, 30000, 2, 1830594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1847594, 7000, 1867594, 27000, 2, 1857594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1787594, 4000, 1813594, 30000, 2, 1800594, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1787594, 7000, 1787594, 27000, 1, 0, 2, 229594, 1787594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 6
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1367531, 7000, 1437250, 27000, 2, 1402391, 17000, 4, 1437250, 10000, 1451250, 24000, 2, 1444250, 17000, 4, 1463250, 7000, 1533844, 27000, 2, 1498547, 17000, 4, 1533844, 10000, 1547844, 24000, 2, 1540844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1367531, 7000, 1367531, 27000, 1, 0, 2, 229594, 1367531, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 9
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1529844, 7000, 1529844, 27000, 1, 0, 2, 229594, 1529844, 4, 1559844, 4000, 1742844, 30000, 4, 1529844, 4000, 1555844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 17
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1361531, 7000, 1431250, 27000, 2, 1396391, 17000, 4, 1431250, 10000, 1445250, 24000, 2, 1438250, 17000, 4, 1457250, 7000, 1527844, 27000, 2, 1492547, 17000, 4, 1527844, 10000, 1541844, 24000, 2, 1534844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1361531, 7000, 1361531, 27000, 1, 0, 2, 229594, 1361531, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 9
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1523844, 7000, 1523844, 27000, 1, 0, 2, 229594, 1523844, 4, 1553844, 4000, 1742844, 30000, 4, 1523844, 4000, 1549844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 17
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1524531, 7000, 1594250, 27000, 2, 1559391, 17000, 4, 1594250, 10000, 1608250, 24000, 2, 1601250, 17000, 4, 1620250, 7000, 1690844, 27000, 2, 1655547, 17000, 4, 1690844, 10000, 1704844, 24000, 2, 1697844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1524531, 7000, 1524531, 27000, 1, 0, 2, 229594, 1524531, 0, 4, 1716844, 4000, 1742844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 24
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 237594, 30000, 4, 1559844, 7000, 1559844, 27000, 1, 0, 2, 379594, 1559844, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 33
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1559844, 7000, 1559844, 27000, 1, 0, 2, 418031, 1559844, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 65
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 237594, 30000, 4, 1553844, 7000, 1553844, 27000, 1, 0, 2, 379594, 1553844, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 33
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1553844, 7000, 1553844, 27000, 1, 0, 2, 418031, 1553844, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 65
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 426031, 30000, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 568031, 1746844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 96
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1421844, 4000, 1604844, 30000, 2, 1513344, 17000, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 0, 4, 1421844, 7000, 1421844, 27000, 1, 0, 2, 229594, 1421844, 4, 1421844, 4000, 1604844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 129
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1415844, 4000, 1604844, 30000, 2, 1510344, 17000, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 0, 4, 1415844, 7000, 1415844, 27000, 1, 0, 2, 229594, 1415844, 4, 1415844, 4000, 1604844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 129
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 2, 237594, 30000, 4, 1608844, 7000, 1608844, 27000, 1, 0, 2, 379594, 1608844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 160
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1590438, 4000, 1616438, 30000, 2, 1603438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1620438, 7000, 1729594, 27000, 2, 1675016, 17000, 4, 1338125, 7000, 1407844, 27000, 2, 1372984, 17000, 4, 1407844, 10000, 1421844, 24000, 2, 1414844, 17000, 4, 1433844, 7000, 1504438, 27000, 2, 1469141, 17000, 4, 1504438, 10000, 1518438, 24000, 2, 1511438, 17000, 4, 1560438, 4000, 1586438, 30000, 2, 1573438, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 237594, 30000, 4, 1338125, 7000, 1338125, 27000, 1, 0, 2, 379594, 1338125, 0, 4, 1530438, 4000, 1556438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 188
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1679594, 4000, 1705594, 30000, 2, 1692594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1709594, 7000, 1729594, 27000, 2, 1719594, 17000, 4, 1427281, 7000, 1497000, 27000, 2, 1462141, 17000, 4, 1497000, 10000, 1511000, 24000, 2, 1504000, 17000, 4, 1523000, 7000, 1593594, 27000, 2, 1558297, 17000, 4, 1593594, 10000, 1607594, 24000, 2, 1600594, 17000, 4, 1649594, 4000, 1675594, 30000, 2, 1662594, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 426031, 30000, 4, 1427281, 7000, 1427281, 27000, 1, 0, 2, 568031, 1427281, 0, 4, 1619594, 4000, 1645594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 254

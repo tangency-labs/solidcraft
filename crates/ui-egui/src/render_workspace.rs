@@ -3726,9 +3726,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // and selection are separately limited to the actual image camera below.
     let input_rect = if app.preferences.render_legacy_image_defaults { rect } else { viewport };
     let response = ui.interact(input_rect, ui.scope_id().with("render_preview"), Sense::click_and_drag());
-    let geometry_current = live::picking_current(app);
     if !environment::ring_input(app, ui, rect, &response) {
+        let camera_before_input = app.cam;
         let input = crate::navigation::handle(app, ui, input_rect, &response, crate::navigation::NavCaps::RENDER);
+        if app.cam != camera_before_input || app.viewport.trackpad_gesture || (input.mode.is_some() && ui.input(|i| i.pointer.any_down())) {
+            live::hold_navigation(app);
+        }
+        let geometry_current = live::picking_current(app);
         let image_inside = input.inside && input.hover.is_some_and(|point| rect.contains(point));
         // The wheel, the trackpad and the pinch move the view under a pointer that stays
         // where it is: the face under it keeps its highlight while the view moves (#2130).
@@ -3842,7 +3846,9 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         }
         let ppp = ui.ctx().pixels_per_point();
         let setup = &app.render_workspace.view.draft;
+        let framing_preview = image.is_none() && live::waiting_for_picture(app);
         if !feedback
+            && !framing_preview
             && ((app.render_workspace.view.method == ImageMethod::Raster && setup.exposure_ev != 0.0)
                 || setup.environment_rotation != 0.0
                 || setup.environment_intensity != 1.0)
@@ -3901,6 +3907,8 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             }
             app.viewport.hl_key = highlight_key;
         }
+        // Live plugin screens show in the Render preview as in the 3D view.
+        let screens = crate::plugin_screens::gpu_images(app);
         let slot = app.render_workspace.slot.clone();
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
@@ -3925,7 +3933,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             cap: [0.0; 4],
-            images: Vec::new(),
+            images: screens,
             clouds: Vec::new(),
             analysis: [0.0; 8],
             analysis_colors: [0.0; 36],

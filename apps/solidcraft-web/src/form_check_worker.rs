@@ -26,20 +26,40 @@ fn now() -> Result<f64, String> {
     web_sys::window().and_then(|w| w.performance()).map(|p| p.now()).filter(|t| t.is_finite()).ok_or("browser worker clock unavailable".into())
 }
 
+/// `href` names one of the app's own files next to the page: `solidcraft-web[-<hash>]<suffix>`.
+/// (`compute-worker.js` checks again that it is on the page's origin and folder.)
+fn app_file(href: &str, suffix: &str) -> bool {
+    let name = href.strip_prefix("./").unwrap_or(href);
+    let hash = name.strip_prefix("solidcraft-web").and_then(|rest| rest.strip_suffix(suffix));
+    hash.is_some_and(|h| h.is_empty() || h.strip_prefix('-').is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
 impl Port {
+    /// Start the compute worker: `compute-worker.js` runs this page's own wasm-bindgen script and
+    /// compiled wasm (`compute_worker.rs`), so the app is downloaded and compiled once.
     fn open(ctx: &egui::Context) -> Result<Self, String> {
-        let path = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.query_selector("meta[name='solidcraft-compute-worker']").ok().flatten())
-            .and_then(|element| element.get_attribute("content"))
-            .ok_or("Form CAD worker bundle unavailable")?;
-        let digest = path.strip_prefix("./workers/").and_then(|p| p.strip_suffix("/solidcraft-compute-worker_loader.js"));
-        if !digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
-            return Err("invalid Form CAD worker bundle identity".into());
-        }
+        let document = web_sys::window().and_then(|w| w.document()).ok_or("Form CAD worker: no page")?;
+        // Trunk's preload links name the files this page runs.
+        let link = |selector: &str| document.query_selector(selector).ok().flatten().and_then(|element| element.get_attribute("href"));
+        let glue = link("link[rel='modulepreload'][href*='solidcraft-web']").filter(|href| app_file(href, ".js"));
+        let wasm = link("link[rel='preload'][href$='_bg.wasm']").filter(|href| app_file(href, "_bg.wasm"));
+        let (Some(glue), Some(wasm)) = (glue, wasm) else { return Err("Form CAD worker: the app's files aren't named on this page".into()) };
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
-        let worker = Worker::new_with_options(&path, &options).map_err(|e| format!("could not start Form CAD worker: {e:?}"))?;
+        let worker = Worker::new_with_options("compute-worker.js", &options).map_err(|e| format!("could not start Form CAD worker: {e:?}"))?;
+        let start = js_sys::Object::new();
+        let set = |key: &str, value: &wasm_bindgen::JsValue| js_sys::Reflect::set(&start, &key.into(), value).is_ok();
+        if !(set("glue", &glue.as_str().into()) && set("wasm", &wasm.as_str().into())) {
+            worker.terminate();
+            return Err("Form CAD worker: could not describe the app's files".into());
+        }
+        // The compiled module where the browser can send one (no second compile); else the
+        // worker instantiates the wasm from its URL.
+        let sent = set("module", &wasm_bindgen::module()) && worker.post_message(&start).is_ok();
+        if !sent && !(js_sys::Reflect::delete_property(&start, &"module".into()).is_ok() && worker.post_message(&start).is_ok()) {
+            worker.terminate();
+            return Err("Form CAD worker: could not send it the app".into());
+        }
         let inbox: Inbox = Rc::default();
         let messages = inbox.clone();
         let repaint = ctx.clone();

@@ -14,10 +14,6 @@ workspace = true
 name = "solidcraft-web"
 path = "src/main.rs"
 
-[[bin]]
-name = "solidcraft-compute-worker"
-path = "src/compute_worker.rs"
-
 [lib]
 path = "src/compute_protocol.rs"
 
@@ -42,6 +38,7 @@ solidcraft-look = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 egui = { workspace = true }
 log = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 url = "2"

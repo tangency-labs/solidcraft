@@ -1,7 +1,8 @@
 use solidcraft_geom::MeshGeom;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::*;
 #[cfg(test)]
@@ -18,6 +19,10 @@ mod weld_tests {
             assert_eq!(settings.root_gap, Some(0.));
             assert!(settings.add_fillet);
         }
+        for root in solidcraft_doc::weld::ROOTS {
+            s.execute("weld.create", &json!({"weld_type":"butt", "root":root})).unwrap();
+            assert_eq!(s.doc.welds.last().unwrap().settings.root, *root);
+        }
         s.execute("weld.create", &json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap();
         assert_eq!(s.doc.welds.last().unwrap().settings.size["z2"], 6.);
         for mode in ["pitch", "count", "points"] {
@@ -33,6 +38,7 @@ mod weld_tests {
             json!({"weld_type":"butt","penetration":"partial"}),
             json!({"weld_type":"butt","size":{"h":1,"s":2}}),
             json!({"weld_type":"butt","root":"unknown"}),
+            json!({"weld_type":"butt","root":"as_welded","picks":{"backing":[{"point":[0,0,0]}]}}),
             json!({"weld_type":"butt","root_gap":-1}),
             json!({"weld_type":"butt","root_gap":"1/0"}),
             json!({"weld_type":"fillet","symbol_standard":"jis"}),
@@ -56,7 +62,10 @@ mod weld_tests {
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
-        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size, Some(solidcraft_geom::weld::Size::Throat(6.35)));
+        assert_eq!(
+            s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
+            Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
+        );
         assert!(s.doc.features.is_empty());
         assert!(s.model.state().bodies.is_empty());
         assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
@@ -1385,6 +1394,10 @@ fn script_runs_commands() {
     assert!(s.run_script(&json!([{"command": "Nope"}])).is_err());
 }
 
+/// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
+/// with a contract alongside its own keys.
+const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];
+
 pub(crate) fn hostile_values() -> Vec<Value> {
     vec![
         Value::Null,
@@ -1450,8 +1463,11 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
     assert!(std::sync::Arc::ptr_eq(&original.doc, &before) && original.active_sketch.is_some(), "the copied session is untouched");
 }
 
-/// Every command, every parameter name it documents, every hostile value: no panic escapes and
-/// no command panics internally.
+/// Every command, every parameter name it takes, every hostile value: no panic escapes and no
+/// command panics internally. A command with a contract gets the keys its contract allows and a
+/// few it doesn't ([`UNKNOWN_KEYS`]); one without gets every key in the list below. A key a
+/// contract doesn't allow reaches the handler as any unknown key does, so trying each of the
+/// others' keys on it (about 170, nearly all unknown to it) checked the same thing 170 times.
 #[test]
 fn hostile_params_never_panic() {
     // `file.slicers` gets every hostile value like every command, but lists made-up slicers (none)
@@ -1461,6 +1477,7 @@ fn hostile_params_never_panic() {
     let _turn = mesh_convert::CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = mesh_convert::MadeUp;
     *crate::slicers::TEST_DETECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    // The keys of a command without a contract: its parameter text doesn't say exactly which it reads.
     let keys = [
         "a",
         "add",
@@ -1502,6 +1519,7 @@ fn hostile_params_never_panic() {
         "direction",
         "distance",
         "distance2",
+        "distance3",
         "dot_grid",
         "drills",
         "drills_text",
@@ -1526,6 +1544,7 @@ fn hostile_params_never_panic() {
         "friction",
         "from",
         "gap",
+        "group",
         "head",
         "head_gap",
         "height",
@@ -1587,6 +1606,7 @@ fn hostile_params_never_panic() {
         "reference_style",
         "references",
         "refs",
+        "remove",
         "reverse",
         "rho",
         "scale",
@@ -1629,6 +1649,7 @@ fn hostile_params_never_panic() {
         "v",
         "value",
         "velocity",
+        "vertices",
         "view",
         "visual_style",
         "web",
@@ -1636,14 +1657,23 @@ fn hostile_params_never_panic() {
         "with",
     ];
     // Commands are independent; worker threads take them one at a time (their costs vary a lot).
-    let ids: Vec<&str> = command_specs()
+    let commands: Vec<(&str, Vec<String>)> = command_specs()
         .iter()
-        .map(|spec| spec.id)
-        .filter(|id| {
-            !matches!(*id, "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg")
+        .filter(|spec| {
+            !matches!(
+                spec.id,
+                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+            )
         }) // file system side effects are covered by their own tests
+        .map(|spec| {
+            let keys: Vec<String> = match spec.contract {
+                Some(contract) => contract.allowed_keys().iter().cloned().chain(UNKNOWN_KEYS.iter().map(|k| k.to_string())).collect(),
+                None => keys.iter().map(|k| k.to_string()).collect(),
+            };
+            (spec.id, keys)
+        })
         .collect();
-    assert!(ids.contains(&"inspect.classify_points"), "exact point inspection must receive every hostile value");
+    assert!(commands.iter().any(|(id, _)| *id == "inspect.classify_points"), "exact point inspection must receive every hostile value");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let internal: Vec<String> = std::thread::scope(|scope| {
@@ -1651,7 +1681,8 @@ fn hostile_params_never_panic() {
             .map(|_| {
                 scope.spawn(|| {
                     let mut internal = Vec::new();
-                    while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let id = *id;
                         // A model with a sketch, a body and an active sketch, so most commands get far.
                         // Built once per command and copied for each call: SMLib serialises every
                         // call behind one lock, so building the box for each of the ~3000 calls
@@ -1667,13 +1698,15 @@ fn hostile_params_never_panic() {
                         let _ = start.execute("sketch.create", &json!({"plane": "XY"}));
                         let _ = start.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [5, 5]}));
                         for v in hostile_values() {
-                            for k in keys {
+                            for k in own_keys {
+                                let k = k.as_str();
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
                                         || matches!(
                                             id,
                                             "file.export_3mf"
+                                                | "file.package"
                                                 | "file.export_mjcf"
                                                 | "file.export_obj"
                                                 | "file.export_sdf"
@@ -1683,17 +1716,18 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf_options"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
                                 if let Err(EngineError::Internal(id, msg)) = s.execute(id, &p) {
                                     internal.push(format!("{id} {p}: {msg}"));
                                 }
-                                // Whole-value hostility too.
-                                if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
-                                    internal.push(format!("{id} {v}: {msg}"));
-                                }
+                            }
+                            // Whole-value hostility too, once per value: it names no key.
+                            let mut s = copy_with_history(&start);
+                            if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
+                                internal.push(format!("{id} {v}: {msg}"));
                             }
                         }
                     }
@@ -1780,7 +1814,7 @@ fn only_own_ids_name_commands() {
     for old in ["Extrude", "SketchCreate", "FusionFilletEdgesCommand"] {
         assert!(find_command(old).is_none(), "{old}");
         let mut s = Session::default();
-        let err = s.execute(old, &serde_json::json!({})).unwrap_err();
+        let err = s.execute(old, &solidcraft_derive::json!({})).unwrap_err();
         assert!(matches!(err, crate::EngineError::UnknownCommand(_)), "{old}: {err}");
     }
 }
@@ -1790,7 +1824,7 @@ fn only_own_ids_name_commands() {
 #[test]
 fn unknown_commands_suggest_the_closest_ids() {
     let mut s = Session::default();
-    let mut msg = |id: &str| s.execute(id, &serde_json::json!({})).unwrap_err().to_string();
+    let mut msg = |id: &str| s.execute(id, &solidcraft_derive::json!({})).unwrap_err().to_string();
     assert_eq!(msg("file.open"), "unknown command `file.open` (did you mean `doc.open`, `panel.open` or `drawing.open`?)");
     assert!(msg("solid.extrud").starts_with("unknown command `solid.extrud` (did you mean `solid.extrude`"), "{}", msg("solid.extrud"));
     assert!(msg("tab.window.clsoe").starts_with("unknown command `tab.window.clsoe` (did you mean `tab.window.close`"));
@@ -2103,16 +2137,21 @@ fn step_open_then_model_on_it() {
     run(&mut s, "solid.hole", json!({"position": at(28.0, 15.0, 20.0), "diameter": 6}));
     want -= PI * 9.0 * 20.0;
     assert!(rel(volume(&mut s), want) < 5e-4, "{} vs {want}", volume(&mut s));
-    // Modified imported faces no longer have an immutable construction certificate; the top
-    // attaches by its exact history name instead.
+    // The top face is modified by the fillet and hole but keeps its imported identity
+    // (FaceSource::Imported carried through booleans, #25067), so the sketch attaches by its
+    // imported certificate.
     let top = run(&mut s, "sketch.create", json!({"plane": {"face": at(10.0, 15.0, 20.0)}}))["sketch"].as_u64().unwrap();
-    assert!(matches!(
-        s.placed_document().sketch_face_attachment(top, &s.model),
-        doc::FaceAttachmentStatus::Healthy {
-            target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Lineage), .. },
-            ..
-        }
-    ));
+    let attachment = s.placed_document().sketch_face_attachment(top, &s.model);
+    assert!(
+        matches!(
+            attachment,
+            doc::FaceAttachmentStatus::Healthy {
+                target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Imported { .. }), .. },
+                ..
+            }
+        ),
+        "expected Imported certificate on modified imported top face, got {attachment:?}"
+    );
     let c = [x0 + 10.0, y0 + 15.0];
     // Sketch coordinates on the face are relative to the model origin projected onto it.
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [c[0] - 4.0, c[1] - 4.0], "p1": [c[0] + 4.0, c[1] + 4.0]}));
@@ -3394,6 +3433,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         origin: solidcore_record::Vec3::ZERO,
         normal,
         hidden: false,
+        slice: None,
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),
@@ -3700,6 +3740,21 @@ fn threemf_export_open_insert() {
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     assert_eq!(s.model.state().bodies.len(), 3);
     assert!(rel(volume(&mut s), 2.0 * want) < 2e-3);
+    // A STEP of solids beside a mesh, hidden or not, writes the solids and names the mesh it
+    // left out (#24825); in a design with components too, where it is a STEP assembly.
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    run(&mut s, "browser.visibility", json!({"items": [mesh.clone()], "visible": false}));
+    for assembly in [false, true] {
+        if assembly {
+            run(&mut s, "component.create", json!({"name": "Pin"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+        }
+        let out = dir.join(format!("mix-{assembly}.step"));
+        let r = run(&mut s, "file.export", json!({"path": out.to_string_lossy()}));
+        assert_eq!(r["skipped"], json!([mesh.clone()]), "{r}");
+        let imp = solidcraft_kernel::step_import(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), if assembly { 3 } else { 2 }, "{r}");
+    }
     assert!(s.execute("file.insert_mesh", &json!({"path": dir.join("x.step").to_string_lossy()})).is_err());
     // An STL's unit scales it to millimetres as it is read: inches are 25.4 mm each. 3MF states its own.
     let mut inch = Session::default();
@@ -4908,6 +4963,30 @@ fn split_body_pieces_are_shown_where_the_body_was() {
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
 }
 
+#[test]
+fn split_body_twice_and_join_keep_a_legacy_body_offset() {
+    let mut s = Session::default();
+    let (component, _) = block_in_component(&mut s);
+    let mut offset = crate::doc::IDENTITY;
+    offset[3][0] = 30.0;
+    s.doc_mut().body_offsets.insert("Block".into(), offset);
+    s.refresh();
+
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.split_body", json!({"body": "Block (1)", "plane": {"origin": [32, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.combine", json!({"target": "Block (1)", "tools": ["Block (1) (1)"], "operation": "join"}));
+
+    assert_eq!(body_components(&s), [("Block".to_string(), component), ("Block (1)".to_string(), component)]);
+    let world = s.world_state().unwrap();
+    for (name, xmin, xmax, volume) in [("Block", 34.0, 40.0, 600.0), ("Block (1)", 30.0, 34.0, 400.0)] {
+        let body = world.body(name).unwrap();
+        let bounds = body.mesh().bounds();
+        assert!((bounds.min.x - xmin).abs() < 1e-6 && (bounds.max.x - xmax).abs() < 1e-6, "{name}: {bounds:?}");
+        let measured = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "{name}: {measured}");
+    }
+}
+
 /// Split Body of a body of two separate pieces joined into one (#6738): a plane through both
 /// pieces splits it, and each half keeps the half of both pieces. The reporter's flow: one
 /// sketch with two squares 20 mm across and 30 mm apart, both extruded 10 mm as New Body, then
@@ -5018,6 +5097,25 @@ fn chord_and_variable_fillets() {
         )
         .is_err()
     );
+}
+
+/// Both distance expressions and the side swap survive a design round trip.
+#[test]
+fn two_distance_fillet_reopens_and_rebuilds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":21,"width":13,"height":9,"body_name":"Block"}));
+    run(&mut s, "parameters.add", json!({"name":"side","expression":"2 mm"}));
+    let params = json!({"type":"two_distance","edges":[[21,6.5,9]],"distance":"5 mm","distance2":"side","flip":true,"name":"Round"});
+    run(&mut s, "solid.fillet", params);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let round = reopened.doc.find_feature("Round").unwrap();
+    assert!(matches!(&round.kind, solidcraft_doc::FeatureKind::Fillet {
+        style: solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: true }, ..
+    } if distance2.as_str() == "side"));
+    let expected = |d: f64| 21.0 * 13.0 * 9.0 - 13.0 * 5.0 * d * (1.0 - PI / 4.0);
+    assert!((volume(&mut reopened) - expected(2.0)).abs() < 1e-3);
+    run(&mut reopened, "parameters.change", json!({"name":"side","expression":"3 mm"}));
+    assert!((volume(&mut reopened) - expected(3.0)).abs() < 1e-3);
 }
 
 /// Components export as a STEP assembly: products, occurrences, placements.
@@ -5324,7 +5422,8 @@ fn fillet_follows_its_edge_after_an_upstream_resize() {
 }
 
 mod naming {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     use solidcraft_geom::MeshGeom;
 
     use super::run;
@@ -6323,6 +6422,132 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// Extrude From a cylinder's side (#24031): the start follows the surface, z(y) = 18 - sqrt(49 - y²),
+/// and so does the end, 5 higher. Each end has area 3 * 14 * asin(2/7); translation by 5 leaves
+/// volume 3 * 4 * 5 and mean z = mean(z(y)) + 2.5.
+#[test]
+fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,-2], "p1": [6,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6, "{lo}");
+    assert!((hi - (23.0 - 45.0_f64.sqrt())).abs() < 1e-6, "{hi}");
+    assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+    let angle = (2.0_f64 / 7.0).asin();
+    let expected_area = 42.0 * angle;
+    let faces = run(&mut s, "model.faces", json!({"body": "Probe"}));
+    let curved = faces["faces"].as_array().unwrap().iter().filter(|f| f["area"].as_f64().is_some_and(|a| (a - expected_area).abs() < 1e-5)).count();
+    assert_eq!(curved, 2, "{faces}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Probe"]}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["face_types"]["plane"], json!(4), "{body}");
+    let c = &body["center_of_mass"];
+    let expected_z = 20.5 - (2.0 * 45.0_f64.sqrt() + 49.0 * angle) / 4.0;
+    for (axis, expected) in [4.5, 0.0, expected_z].iter().enumerate() {
+        assert!((c[axis].as_f64().unwrap() - expected).abs() < 1e-5, "{body}");
+    }
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "taper": 3, "operation": "new", "body_name": "Tapered"}),
+    );
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane parallel to the sketch") && warning.contains("tapered"), "{warning}");
+    let (lo, hi, _) = z_span_and_volume(&mut s, "Tapered");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6, "{lo} {hi}");
+}
+
+/// A profile that doesn't land wholly on the cylinder's side keeps the level start at z = 18 - 7 = 11,
+/// as 0.52.0 builds it: one wider than the cylinder (3 by 16, volume 240) and one hanging past the
+/// cylinder's end at x = 0 (9 by 4, volume 180), each swept by 5.
+#[test]
+fn extrude_from_a_cylinder_with_an_overhanging_profile_keeps_the_level_start() {
+    for (p0, p1, expected) in [([3, -8], [6, 8], 240.0), ([-3, -2], [6, 2], 180.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+        let result = s.model.results.last().unwrap();
+        assert!(result.error.is_none(), "{p0:?} {p1:?}: {:?}", result.error);
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("From Object starts on a plane parallel to the sketch"), "{warning}");
+        assert!(warning.contains("does not lie fully on the curved face"), "{warning}");
+        let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+        assert!((lo - 11.0).abs() < 1e-6, "{p0:?} {p1:?}: {lo}");
+        assert!((hi - 16.0).abs() < 1e-6, "{p0:?} {p1:?}: {hi}");
+        assert!((volume - expected).abs() < 1e-5, "{p0:?} {p1:?}: {volume}");
+    }
+}
+
+/// Until picked-side sphere sections are supported, the upper pick retains its level
+/// start at z=7 with an explicit warning. The 3 by 4 profile swept by 5 has volume 60.
+#[test]
+fn extrude_from_a_sphere_warns_and_keeps_the_picked_level() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 7, "center": [0,0,0], "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1.5,-2], "p1": [1.5,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [0,0,7], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane parallel to the sketch") && warning.contains("picked-side"), "{warning}");
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!(lo > 6.0 && (lo - 7.0).abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "{lo} {hi}");
+    assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+}
+
+/// A sketch touching a sphere can start an extrusion at either crossing of the centre line.
+/// The picked pole sets the start, including when that pole is on the sketch plane (#25881).
+#[test]
+fn extrude_from_a_sphere_touching_the_sketch_starts_on_the_picked_side() {
+    for sketch_z in [20.0, -20.0] {
+        for pick_z in [sketch_z, -sketch_z] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0,0,0], "body_name": "Ball"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": sketch_z, "name": "Disc"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0,0], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Disc", "from": [0,0,pick_z], "distance": 5, "operation": "new", "body_name": "Post"}));
+            let (lo, hi, _) = z_span_and_volume(&mut s, "Post");
+            assert!((lo - pick_z).abs() < 1e-6 && (hi - (pick_z + 5.0)).abs() < 1e-6, "sketch {sketch_z}, pick {pick_z}: {lo} to {hi}");
+        }
+    }
+}
+
+/// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
+/// volume 3 * 4 * 5 = 60 and a flat far end at z = 16.
+#[test]
+fn extrude_from_a_cylinder_keeps_its_saved_level_start() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,-2], "p1": [6,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let feature = s.doc.features.last().unwrap().name.to_string();
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent": {"from_curved_level": true}}}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6 && (volume - 60.0).abs() < 1e-5, "{lo} {hi} {volume}");
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent": {"distance": "6"}}}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 17.0).abs() < 1e-6 && (volume - 72.0).abs() < 1e-5, "{lo} {hi} {volume}");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": feature, "command": "solid.extrude", "params": {
+            "sketch": "Profile", "from": [5,0,11], "distance": 6, "operation": "new", "body_name": "Probe"
+        }}),
+    );
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 17.0).abs() < 1e-6 && (volume - 72.0).abs() < 1e-5, "{lo} {hi} {volume}");
+}
+
 /// A wedge 40 long and 20 deep whose top slopes from z 30 at x 0 to z 10 at x 40: z = 30 - x / 2.
 fn slanted_wedge(s: &mut Session) {
     run(s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
@@ -7051,6 +7276,111 @@ fn a_deleted_sketch_point_drops_only_its_own_hole() {
     assert!(rel(volume(&mut s), 12000.0) < 1e-9, "{}", volume(&mut s));
 }
 
+/// #24862: a coincident constraint merges two sketch points into one, and the merged-away point's
+/// id (`c1.center`) still names the merged point through its curve, as the sketch commands read
+/// it. A Hole at that id is drilled there, whether the Hole names it after the merge or the merge
+/// comes later in the sketch, and both ids of the point drill one hole. A Ø3 through hole at
+/// (10, 0) in a Ø60 disc 5 thick: π·30²·5 − π·1.5²·5. The disc keeps four faces: top, bottom, rim
+/// and bore. A Single hole 3 deep there, from the disc's bottom face: π·30²·5 − π·1.5²·3, five
+/// faces with the hole's floor.
+#[test]
+fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
+    let want = PI * 900.0 * 5.0 - PI * 2.25 * 5.0;
+    let plate = |s: &mut Session| {
+        run(s, "sketch.create", json!({"name": "Plate", "plane": "XY"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Plate", "profiles": [{"point": [0, 0]}], "distance": 5, "name": "Extrude1"}));
+        run(s, "sketch.create", json!({"name": "Holes", "plane": "XY"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true, "connect": false}));
+        run(s, "sketch.circle.center", json!({"center": [10, 0], "radius": 2, "construction": true, "connect": false}));
+    };
+    let merge = |s: &mut Session| {
+        let r = run(s, "sketch.constraint.coincident", json!({"a": "c1.center", "b": "l1.end"}));
+        assert_eq!(r["point"], "l1.end", "the two points are one, under the line's end's id: {r}");
+    };
+    let hole = json!({"sketch": "Holes", "points": ["c1.center"], "diameter": 3, "type": "simple", "name": "Hole1"});
+    let drilled = |s: &mut Session, ids: &[&str]| {
+        let h = s.model.results.iter().find(|r| r.name == "Hole1").cloned().unwrap();
+        assert_eq!((h.error, h.warning), (None, None));
+        assert!(rel(volume(s), want) < 1e-9, "{} vs {want}", volume(s));
+        let st = s.model.state();
+        let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
+        assert_eq!(body.body.face_count(), 4);
+        let at = |x: f64| body.body.classify_point([x, 0.0, 2.5].into()).expect("classify a point in the disc");
+        assert_eq!(at(10.0), solidcraft_kernel::PointClass::Outside, "the hole is at the merged point");
+        assert_eq!(at(0.0), solidcraft_kernel::PointClass::Inside, "and nowhere else");
+        let f = s.doc.find_feature("Hole1").unwrap();
+        assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { points: Some(sp), .. } if sp.ids == ids), "{:?}", f.kind);
+    };
+
+    // The issue's script: merged, dimensioned through `c1.center`, then the Hole at `c1.center`.
+    let mut s = Session::default();
+    plate(&mut s);
+    merge(&mut s);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "l1.start"], "value": "10", "if_redundant": "driven", "type": "distance"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", hole.clone());
+    drilled(&mut s, &["c1.center"]);
+    // Both ids of the merged point: one hole, not two at one place.
+    run(&mut s, "edit.undo", json!({}));
+    let mut both = hole.clone();
+    both["points"] = json!(["c1.center", "l1.end"]);
+    run(&mut s, "solid.hole", both);
+    drilled(&mut s, &["c1.center", "l1.end"]);
+    // A Single hole at `c1.center`, 3 deep from the disc's bottom face (z = 0) up.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Holes", "points": ["c1.center"], "single": true, "diameter": 3, "depth": 3, "name": "Single"}));
+    let single = PI * 900.0 * 5.0 - PI * 2.25 * 3.0;
+    assert!(rel(volume(&mut s), single) < 1e-9, "{} vs {single}", volume(&mut s));
+    let st = s.model.state();
+    let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
+    assert_eq!(body.body.face_count(), 5);
+    let at = |z: f64| body.body.classify_point([10.0, 0.0, z].into()).expect("classify a point in the disc");
+    assert_eq!((at(1.5), at(4.0)), (solidcraft_kernel::PointClass::Outside, solidcraft_kernel::PointClass::Inside));
+
+    // The Hole first, at the circle's own centre point; the merge comes later, in the sketch.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", hole);
+    drilled(&mut s, &["c1.center"]);
+    run(&mut s, "sketch.edit", json!({"sketch": "Holes"}));
+    merge(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    drilled(&mut s, &["c1.center"]);
+}
+
+/// #24862: a Hole at `c1.center` and `l1.end`, two points, and a chamfer on the bore at `l1.end`.
+/// The sketch later merges `c1.center` into `l1.end`, so the Hole drills one hole there. Before
+/// #24862 that hole was the one at `l1.end` (the id the sketch keeps for the point), and its faces
+/// were named after it; they still are, so the chamfer still finds its edge, and no face is named
+/// after `c1.center`.
+#[test]
+fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Plate", "plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "profiles": [{"point": [0, 0]}], "distance": 5, "name": "Extrude1"}));
+    run(&mut s, "sketch.create", json!({"name": "Holes", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true, "connect": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-10, 0], "radius": 2, "construction": true, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Holes", "points": ["c1.center", "l1.end"], "diameter": 3, "type": "simple", "name": "Hole1"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[11.5, 0, 5]], "distance": 0.5, "name": "Bevel"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Holes"}));
+    let r = run(&mut s, "sketch.constraint.coincident", json!({"a": "c1.center", "b": "l1.end"}));
+    assert_eq!(r["point"], "l1.end", "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let bevel = s.model.results.iter().find(|r| r.name == "Bevel").cloned().unwrap();
+    assert_eq!((bevel.error, bevel.warning), (None, None), "the chamfer still finds the bore's edge");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert!(names.iter().any(|n| n.contains(":point:l1.end:")), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
+}
+
 /// Combine keeps its tools on request and can put its result in a new component.
 #[test]
 fn combine_keep_tools_and_new_component() {
@@ -7208,6 +7538,122 @@ fn combine_placement_round_trips_as_saved() {
     assert!(rel(vol(&s), before) < 1e-9, "{} vs {before}", vol(&s));
     let now = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
     assert_eq!(now["placement"], saved["placement"]);
+}
+
+/// A placement reference on a face must be on the body it is given for: the target's on the
+/// target, the tool's on the tool. One picked on a third body is refused, naming it, rather than
+/// placing the tool against that body (#23542).
+#[test]
+fn combine_placement_refuses_a_reference_on_another_body() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"}));
+    let refused = |s: &mut Session, placement: Value| {
+        let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "placement": placement});
+        s.execute("solid.combine", &p).expect_err(&p.to_string()).to_string()
+    };
+    let e = refused(&mut s, json!([{"type": "flush", "target": {"face": [302, 2, 5]}, "tool": {"face": [200, 200, 30]}}]));
+    assert!(e.contains("`target` is on the body `Other`") && e.contains("`Plate`"), "{e}");
+    // The tool's reference on the target.
+    let e = refused(&mut s, json!([{"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [80, 50, 0]}}]));
+    assert!(e.contains("`tool` is on the body `Plate`") && e.contains("`Pin`"), "{e}");
+    // Saved references are checked the same way (a Redefine sends them back).
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    run(&mut s, "solid.combine", p);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap()["placement"].clone();
+    run(&mut s, "edit.undo", json!({}));
+    let mut swapped = saved.clone();
+    swapped[1]["target"] = saved[1]["tool"].clone();
+    swapped[1]["tool"] = saved[1]["target"].clone();
+    let e = refused(&mut s, swapped);
+    assert!(e.contains("placement 2") && e.contains("is on the body"), "{e}");
+}
+
+/// A placement's numbers are read as the Combine's other lengths are: a bare gap in an inch
+/// design is inches, saved as "1 in"; an angle stays in degrees (#23542).
+#[test]
+fn combine_placement_numbers_take_the_design_unit() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let mut placement = pin_into_pilot();
+    placement[1]["offset"] = json!(1);
+    placement[1]["angle"] = json!(15);
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "join", "keep_tools": true, "placement": placement});
+    run(&mut s, "solid.combine", p);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["placement"][1]["offset"], "1 in", "{saved}");
+    assert_eq!(saved["placement"][1]["angle"], "15 deg", "{saved}");
+    let gap = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), "1 in", solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((gap - 25.4).abs() < 1e-9, "{gap}");
+}
+
+/// A between-faces pick can name the point it centres in its own `snap`: it is a pick, read as
+/// joint.create reads it, not a saved reference (#23542). A 10 mm key centred both ways on the
+/// plate and flush with its bottom cuts a 10 × 10 × 10 pocket out of the 60000 mm³ plate.
+#[test]
+fn combine_placement_takes_a_between_faces_pick_with_a_snap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [200, 200, 0], "length": 10, "width": 10, "height": 30, "body_name": "Key"}));
+    let placement = json!([
+        {"type": "center", "target": {"faces": [[0, 30, 5], [100, 30, 5]], "snap": {"face": [50, 30, 10]}},
+         "tool": {"faces": [[200, 205, 15], [210, 205, 15]], "snap": {"face": [205, 205, 30]}}},
+        {"type": "center", "target": {"faces": [[50, 0, 5], [50, 60, 5]], "snap": {"face": [50, 30, 10]}},
+         "tool": {"faces": [[205, 200, 15], [205, 210, 15]], "snap": {"face": [205, 205, 30]}}},
+        {"type": "flush", "target": {"face": [50, 30, 0]}, "tool": {"face": [205, 205, 0]}}
+    ]);
+    let p = json!({"target": "Plate", "tools": ["Key"], "operation": "cut", "keep_tools": true, "placement": placement});
+    let reply = run(&mut s, "solid.combine", p);
+    let plate = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!(rel(plate, 59000.0) < 1e-9, "{plate}: {reply}");
+}
+
+/// A renamed parameter reaches a placement reference on an offset plane, and the Combine still
+/// builds: before, the reference kept the old name and the Combine failed (#23542).
+#[test]
+fn combine_placement_follows_a_renamed_parameter_in_its_references() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "parameters.add", json!({"name": "zoff", "expression": "-10 mm"}));
+    let plane = json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "zoff"});
+    let placement = json!([
+        {"type": "concentric", "target": {"circle": [32, 20, 5]}, "tool": {"circle": [205, 200, 15]}},
+        {"type": "mate", "target": {"plane": plane}, "tool": {"face": [200, 200, 0]}}
+    ]);
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": placement});
+    run(&mut s, "solid.combine", p);
+    let vol = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let want = 60000.0 - PI * 25.0 * 10.0;
+    assert!(rel(vol(&s), want) < 1e-6, "{} vs {want}", vol(&s));
+    run(&mut s, "parameters.rename", json!({"name": "zoff", "new_name": "pin_drop"}));
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["placement"][1]["target"]["snap"]["plane"]["distance"], "pin_drop", "{saved}");
+    let id = s.doc.features.last().unwrap().id;
+    assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+    assert!(rel(vol(&s), want) < 1e-6, "{} vs {want}", vol(&s));
+}
+
+/// The placement's freedom and preview read the parameters as the Combine does: a gap naming a
+/// driven dimension of a sketch moved after the Combine is refused there as it is by the feature,
+/// rather than read from the dimension's stored value (#23542).
+#[test]
+fn combine_placement_refuses_a_driven_dimension_from_later_in_the_timeline() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Gauge"}));
+    run(&mut s, "sketch.line", json!({"points": [[300, 0], [301, 0]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "driven": true, "name": "gauge"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut placement = pin_into_pilot();
+    placement[1]["offset"] = json!("gauge");
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": placement});
+    let id = run(&mut s, "solid.combine", p)["feature"].as_u64().unwrap();
+    assert!(matches!(s.model.combine_placement(&s.doc, id), Some(Ok(_))));
+    let last = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": "Gauge", "position": last, "allow_errors": true}));
+    let feature = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(feature.contains("forward reference"), "{feature}");
+    match s.model.combine_placement(&s.doc, id) {
+        Some(Err(e)) => assert!(e.to_string().contains("forward reference"), "{e}"),
+        other => panic!("{:?}", other.map(|r| r.map(|p| p.dof))),
+    }
 }
 
 /// A 40 × 40 × 20 block, a 10 mm square pin from z 5 to 35 standing in it (its pocket is 15
@@ -8181,6 +8627,74 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// BUG-32: one extrude with two separate profiles joined to a body gives both caps one name;
+/// painting the cap of one profile must leave the other cap alone.
+#[test]
+fn painting_one_cap_of_a_multi_profile_extrude_leaves_the_other_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    let top = {
+        let world = s.world_state().unwrap();
+        let face = world.body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+        json!({"body": "Base", "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
+    };
+    run(&mut s, "sketch.create", json!({"plane": top}));
+    for (p0, p1) in [([10, 10], [30, 30]), ([60, 10], [80, 30])] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 15]], "color": "#ffff00"}));
+    let st = s.world_state().unwrap();
+    let body = &st.bodies[0];
+    // Both caps share one face name; only the picked one is painted.
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(painted.len(), 1, "the other cap was painted too: {painted:?}");
+}
+
+/// A painted face that a later cut parts into pieces that share no edge keeps its colour on
+/// every piece: paint the top of a box, then cut a slot right across it.
+#[test]
+fn a_slot_cut_across_a_painted_top_leaves_both_halves_painted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 10]], "color": "#ffff00"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -1, 5], "length": 10, "width": 42, "height": 10, "operation": "cut", "body_name": "Slot", "targets": ["Base"]}),
+    );
+    let st = s.world_state().unwrap();
+    let body = st.body("Base").unwrap();
+    let tops: Vec<usize> = body.body.faces(0.01).unwrap().into_iter().filter(|f| (f.centroid.z - 10.0).abs() < 1e-6).map(|f| f.index).collect();
+    assert_eq!(tops.len(), 2, "the slot parts the top in two");
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    for top in tops {
+        assert!(painted.contains(&top), "half {top} of the top lost its colour: painted {painted:?}");
+    }
+}
+
+/// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, overlap their neighbours and together cover
+/// [0, 11]². The centre cell [5, 6]² is bounded only by edges of the four squares beside the middle
+/// one, none of which holds it, but the middle square [3, 8]² holds it, so it is no gap (#24857).
+/// The extrude with `profiles` left out is the box [0, 11]² x 1: 121, with 6 faces.
+#[test]
+fn default_extrude_profiles_keep_a_cell_another_crossing_loop_holds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for x in [0, 3, 6] {
+        for y in [0, 3, 6] {
+            run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 5, y], [x + 5, y + 5], [x, y + 5]], "closed": true}));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "body_name": "E"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let actual = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(actual, 121.0) < 1e-9, "{actual} vs 121");
+    assert_eq!(m["total"]["faces"].as_u64(), Some(6), "{m}");
+}
+
 /// The face of `body` whose normal points along +x, as a plane pick.
 fn side_face_pick(s: &Session, body: &str) -> Value {
     let world = s.world_state().unwrap();
@@ -8332,6 +8846,59 @@ fn a_picked_region_whose_outline_folds_back_for_micrometres_extrudes() {
         let body = state.bodies.iter().find(|b| b.name == "Coast").expect("the extruded body");
         let v = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
         assert!(rel(v, area * 10.0) < 1e-3, "{profiles}: {v} vs {}", area * 10.0);
+    }
+}
+
+/// A ring (circles of radius 124 and 120) with 40 teeth by a circular pattern, each tooth a 6 x 30
+/// rectangle from radius 90 to 120 whose outer side touches the inner circle at its middle
+/// (tangency-labs/solidcore#3448). The outer side's ends lie just outside the circle, so two
+/// slivers lie between each tooth and the ring, and the ring and a tooth touch only at points: at
+/// the tooth's outer corners and where its side touches the circle. Picked together, every tooth
+/// gives the same two bodies, the ring and the tooth. Before, the corner where the side touches
+/// the circle was passed as the rounding of the tangents fell: for 24 of the 40 teeth the merged
+/// outline joined the ring and the tooth at the touching points, and 12 of those failed to
+/// extrude (SMLib status 1001 or 1005) while the others built one body.
+///
+/// A sliver is the strip between the line at 120 and the circle over a half side of 3:
+/// s = 3 * 120 - (1.5 * sqrt(120² - 9) + 120²/2 * asin(3/120)). The ring is the annulus less
+/// the 80 slivers, a tooth its rectangle less its two.
+#[test]
+fn every_pattern_tooth_touching_a_ring_at_points_extrudes_beside_it() {
+    let mut s = Session::default();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 124}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 120}));
+    run(&mut s, "sketch.rectangle.three_point", json!({"p0": [-3, 90], "p1": [3, 90], "p2": [3, 120]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["l1", "l2", "l3", "l4"], "center": [0, 0], "count": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+    let ring_area = PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
+    let tooth_area = 180.0 - 2.0 * sliver;
+    let state = s.model.state();
+    let ss = state.sketch(id).unwrap();
+    let with_area = |a: f64| (0..ss.profiles.len()).filter(|&i| rel(ss.profiles[i].area, a) < 1e-9).collect::<Vec<_>>();
+    let ring = with_area(ring_area);
+    let teeth = with_area(tooth_area);
+    assert_eq!((ring.len(), teeth.len(), with_area(sliver).len()), (1, 40, 80), "{:?}", ss.profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+    // The ring's walls: the outer cylinder, and per tooth its two sides and outer side and the
+    // arc to the next tooth; with the caps 163 faces, 322 vertices, 483 edges. A tooth is a
+    // four-sided prism (its two arcs on one circle are one wall).
+    let ring_body = (163, 483, 322, 6.0 * ring_area);
+    let tooth_body = (6, 12, 8, 6.0 * tooth_area);
+    for &k in &teeth {
+        let mut s2 = Session::new((*s.doc).clone());
+        let p = json!({"sketch": id, "distance": 6, "operation": "new", "profiles": [ring[0], k], "exact_regions": true});
+        let reply = s2.execute("solid.extrude", &p);
+        assert!(reply.is_ok(), "profile {k}: {reply:?}");
+        let state = s2.model.state();
+        let mut got: Vec<(usize, usize, usize, f64)> =
+            state.bodies.iter().map(|b| (b.body.face_count(), b.body.edge_count(), b.body.vertex_count(), b.body.volume_at(1e-8).unwrap())).collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got.len(), 2, "profile {k}: {got:?}");
+        for (g, want) in got.iter().zip([tooth_body, ring_body]) {
+            assert_eq!((g.0, g.1, g.2), (want.0, want.1, want.2), "profile {k}: {got:?}");
+            assert!(rel(g.3, want.3) < 1e-9, "profile {k}: {} mm³ against {} mm³", g.3, want.3);
+        }
     }
 }
 
@@ -10200,25 +10767,36 @@ fn a_command_check_that_panics_refuses_the_command() {
 
 /// #4153, #11901: the other ISO 261 metric sizes (M33, M39, M45, M3.5…) are known by name with
 /// their ISO 262 coarse pitch, as the first-choice ones are, and a thread named so is cut with
-/// it. The size chosen automatically for a face is still one of the first-choice sizes, as
-/// before they were added: a 33 mm shaft is sized M30 on main and here.
+/// it. They are sizes of the thread service's ISO metric coarse series, which holds ISO 261's coarse
+/// sizes of every choice, and the size chosen automatically for a face is the series' size that
+/// fits it: a 33 mm shaft is sized M33, a 7 mm one M7 and a 39 mm hole M39, where the first-choice
+/// sizes alone made them M30, M6 and another size than M39.
 #[test]
 fn second_choice_metric_threads_are_known_by_name() {
-    use solidcraft_doc::thread_forms::ThreadForm;
+    use solidcraft_doc::thread_forms::ThreadItem;
+    use solidcraft_kernel::threads::{FitRule, ThreadSide};
     for (name, dia, pitch) in [("M3.5", 3.5, 0.6), ("M7", 7.0, 1.0), ("M33", 33.0, 3.5), ("M39", 39.0, 4.0), ("M45", 45.0, 4.5), ("M64", 64.0, 6.0)] {
-        assert_eq!(solidcraft_doc::parse_metric_thread(name), Some((dia, pitch)), "{name}");
-        assert_eq!(ThreadForm::Metric.format(dia, pitch, pitch), name);
+        let thread = solidcraft_doc::read_thread(name).unwrap();
+        assert_eq!((thread.major_diameter, thread.pitch), (dia, pitch), "{name}");
+        assert_eq!((thread.series, thread.designation.as_str()), (ThreadItem::IsoMetricCoarse, name));
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"diameter": dia, "height": 4.0 * dia, "body_name": "Shaft"}));
         let named = run(&mut s, "solid.thread", json!({"face": [dia / 2.0, 0.0, 2.0 * dia], "designation": name}));
         assert!((named["thread"]["pitch"].as_f64().unwrap() - pitch).abs() < 1e-9, "{named}");
     }
     // The smallest second-choice size, by name only (no shaft that thin is cut here).
-    assert_eq!(solidcraft_doc::parse_metric_thread("M1.1"), Some((1.1, 0.25)));
-    assert_eq!(ThreadForm::Metric.format(1.1, 0.25, 0.25), "M1.1");
-    assert_eq!(ThreadForm::Metric.fit(33.0, false), Some((30.0, 3.5)));
-    assert_eq!(ThreadForm::Metric.fit(7.0, false), Some((6.0, 1.0)));
-    assert_ne!(ThreadForm::Metric.fit(39.0, true).map(|(d, _)| d), Some(39.0), "a 39 mm hole is not sized M39 automatically");
+    let m1_1 = solidcraft_doc::read_thread("M1.1").unwrap();
+    assert_eq!((m1_1.major_diameter, m1_1.pitch), (1.1, 0.25));
+    assert_eq!(m1_1.designation, "M1.1");
+    let fits = |diameter: f64, side: ThreadSide| solidcraft_kernel::threads::fit(ThreadItem::IsoMetricCoarse, diameter, side, FitRule::Nominal);
+    assert_eq!(fits(33.0, ThreadSide::External).as_deref(), Some("M33"));
+    assert_eq!(fits(7.0, ThreadSide::External).as_deref(), Some("M7"));
+    assert_eq!(fits(39.0, ThreadSide::Internal).as_deref(), Some("M39"), "a 39 mm hole is sized M39 automatically");
+    // The Thread command sizes a face from the same sizes.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 33, "height": 40, "body_name": "Shaft"}));
+    let sized = run(&mut s, "solid.thread", json!({"face": [16.5, 0.0, 20.0]}));
+    assert_eq!(sized["thread"]["designation"], "M33", "{sized}");
 }
 
 /// The ISO 273 table a dialog lists: every size `clearance` takes, M1.6 to M64, each with its

@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{JointKind, RigidGroup};
 use solidcraft_doc::kernel::{StepImport, StepNode};
 use solidcraft_doc::{FeatureKind, IDENTITY, Mat};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::{EngineError, Result, Session};
 
@@ -112,7 +112,14 @@ pub(crate) enum Tree<'a> {
 /// bodies are meshes (a KiCad board's substrate next to its copper).
 pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str, step: String, feature_name: &str) -> Result<u64> {
     let imp = solidcraft_kernel::step_import_shared(&step).map_err(|e| EngineError::Other(format!("import: {e}")))?;
-    let kind = FeatureKind::Import { file: file.to_string(), step: step.into(), components: imp.tree.clone(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import {
+        file: file.to_string(),
+        step: step.into(),
+        components: imp.tree.clone(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -159,13 +166,15 @@ impl Plan {
         Some(Plan { slots, places, bodies, skip: Vec::new() })
     }
 
-    fn of(imp: &StepImport) -> Plan {
+    /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
+    /// keeps is the import's own component only when the file had no other root.
+    fn of(imp: &StepImport, selected: bool) -> Plan {
         let mut plan = Plan::default();
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component.)
         let roots: Vec<&StepNode> = imp.tree.iter().filter(|n| has_bodies(n, 0)).collect();
         let nodes: Vec<&StepNode> = match roots.as_slice() {
-            [root] => root.children.iter().collect(),
+            [root] if !selected || imp.report.single_root => root.children.iter().collect(),
             roots => roots.to_vec(),
         };
         let mut seen: HashMap<u64, usize> = HashMap::new();
@@ -400,7 +409,8 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         return false;
     }
     let old_skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
-    let mut new_skip: std::collections::HashSet<u64> = Plan::of(imp).skip.into_iter().collect();
+    let mut new_skip: std::collections::HashSet<u64> =
+        Plan::of(imp, matches!(f.kind, FeatureKind::Import { body_index: Some(_), .. })).skip.into_iter().collect();
     // A flat import (`flatten`) built the later instances a nested one skips: a body only `imp`
     // has is then built too.
     let flat = new_skip.iter().any(|k| matched.by_new.get(*k as usize).copied().flatten().is_some_and(|old| !old_skip.contains(&(old as u64))));
@@ -470,7 +480,8 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
         .iter()
         .enumerate()
         .filter_map(|(i, f)| match &f.kind {
-            FeatureKind::Import { step, components, records, .. }
+            // A selected import keeps the tree and slots of its own read: it is not realigned with a whole one.
+            FeatureKind::Import { step, components, records, body_index: None, .. }
                 if !f.suppressed && !components.is_empty() && (!step.is_empty() || records.is_some()) =>
             {
                 Some(i)
@@ -648,7 +659,7 @@ pub(crate) fn add_into_component(
 ) -> Result<(u64, Placed)> {
     let (plan, imp, prepared) = match tree {
         Tree::Flat(prepared) => (Plan::default(), None, prepared),
-        Tree::Step(imp) => (Plan::of(imp), Some(imp), None),
+        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
         // The Import feature builds every body where the file places it, in the import's frame:
         // with nothing to move and nothing skipped, that is the flat import.
         Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
@@ -977,15 +988,16 @@ fn add_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Result
 
 impl Session {
     /// The component whose contents hold occurrence `occ` where it is: a rigid group holds the
-    /// contents of a component it sits in, or a rigid joint ties it to a placement of the
-    /// component it sits in (an imported assembly's part, in a design saved before rigid groups).
-    /// `None` when it is free to move on its own.
+    /// contents of a component it sits in, a rigid joint ties it to a placement of the component
+    /// it sits in (an imported assembly's part, in a design saved before rigid groups), or it is
+    /// a part of a linked assembly, which sits where that assembly's design has it. `None` when
+    /// it is free to move on its own.
     pub fn held_by_rigid_group(&self, occ: u64) -> Option<u64> {
         let parent = self.doc.occurrences.iter().find(|o| o.id == occ)?.parent;
         if parent == 0 {
             return None;
         }
-        if self.doc.rigid_group_holding(occ).is_some() {
+        if self.doc.rigid_group_holding(occ).is_some() || self.doc.link_keeping_occurrence(occ).is_some() {
             return Some(parent);
         }
         let of_parent = |o: u64| self.doc.occurrences.iter().any(|x| x.id == o && x.component == parent);
@@ -1015,11 +1027,21 @@ impl Session {
                 .find(|o| o.id == occ)
                 .is_some_and(|o| o.component == component || self.doc.component_within(o.parent, component))
         };
+        // A rigid joint a flexible occurrence of a linked subassembly has from its design is
+        // that design's, not what holds an imported assembly together.
+        let linked: std::collections::BTreeSet<u64> = self
+            .doc
+            .links
+            .values()
+            .filter_map(|link| link.tree.as_ref())
+            .flat_map(|tree| tree.flexible.values())
+            .flat_map(|joints| joints.values().copied())
+            .collect();
         self.doc
             .assembly
             .joints
             .iter()
-            .filter(|j| j.kind == JointKind::Rigid && inside(j.a.occurrence) && inside(j.b.occurrence))
+            .filter(|j| j.kind == JointKind::Rigid && !linked.contains(&j.id) && inside(j.a.occurrence) && inside(j.b.occurrence))
             .map(|j| j.id)
             .collect()
     }
@@ -1033,5 +1055,5 @@ impl Session {
 
 /// Repeated STEP assembly placements omitted by the Import feature.
 pub(crate) fn step_skip(import: &StepImport) -> Vec<u64> {
-    Plan::of(import).skip
+    Plan::of(import, false).skip
 }

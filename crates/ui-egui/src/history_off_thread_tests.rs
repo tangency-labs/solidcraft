@@ -553,10 +553,11 @@ fn switching_from_a_sketch_to_a_feature_defers_a_new_command_until_restoration()
     assert_eq!(marker(&h), None);
     assert_eq!(h.app.dialog.as_ref().unwrap().editing, None);
     let undo = h.app.session.undo.len();
-    // Wait for the box's preview, as a person does: the window's height changes while it
-    // computes, and a click aimed at OK a frame earlier can miss it.
+    // Wait for the box's preview and its automatic operation, as a person does: the window's
+    // height changes while the preview computes, and again when the operation turns to Join
+    // (Target Bodies come with it), and a click aimed at OK a frame earlier can miss it.
     for _ in 0..3000 {
-        if !h.app.preview.busy && h.app.applying.is_none() {
+        if !h.app.preview.busy && h.app.applying.is_none() && !h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending) {
             break;
         }
         h.frames(1);
@@ -1205,6 +1206,7 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let untimed = |mut v: serde_json::Value| {
         if let Some(o) = v.as_object_mut() {
             o.remove("ms");
+            o.remove("elapsed_ms");
         }
         v
     };
@@ -1368,6 +1370,9 @@ fn delete_on_the_selection_checks_off_the_window_thread() {
 fn a_confirmed_delete_runs_with_what_its_check_kept() {
     let mut h = Harness::new();
     h.app.home.open = false;
+    // Include a structural deletion: sketch-only deletes defer later failures to Finish Sketch.
+    let spare = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
     let sk = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     let side = h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true})).unwrap()["curves"][0]
         .as_str()
@@ -1378,10 +1383,10 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     for i in 0..3 {
         h.app.run("solid.cylinder", json!({"base": [12 + 6 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"})).unwrap();
     }
-    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 2})).unwrap();
     h.app.run("sketch.edit", json!({"sketch": sk})).unwrap();
     h.app.apply_off_thread = Some(Duration::ZERO);
-    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}]}));
+    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}, {"type": "feature", "id": spare}]}));
     assert!(h.app.computing_since().is_some(), "checking");
     until_settled(&mut h);
     let pending = h.app.menu.confirm.clone().expect("what the delete breaks after the marker is confirmed first");
@@ -1392,6 +1397,7 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     assert!(crate::delete::confirm(&mut h.app, true));
     let curves = |h: &Harness| h.app.session.model.state().sketch(sk).map(|s| s.sketch.curves.len()).unwrap_or(0);
     assert_eq!(curves(&h), 3, "deleted");
+    assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
     assert_eq!(kept.len(), built, "the delete built nothing the check had not kept");
 }
 
@@ -1922,6 +1928,55 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     h.app.preferences.plugin_grants.remove("sample");
     crate::plugin_events::drain(&mut h.app).unwrap();
     assert!(h.app.session.plugin_state.listener_failures.is_empty(), "revoked listeners cannot publish failures already in flight");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
+/// these tests the harness stops that clock, and the stopped clock goes with the call to the
+/// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its
+/// panel data however busy the machine is.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
+    let mut h = Harness::new();
+    let root = plugin_package_for_worker_test("busy-machine");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("plugin_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version).replace(
+        "i32.const 0\n    )\n    (data",
+        "i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store i32.const 0\n    )\n    (data",
+    );
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+            "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+                "listeners":[{"entry":"refresh","on":["design.changed"]}],"limits":{"fuel":1000000,"memory_mib":16,"deadline_ms":1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+    h.app.session.plugin_state.grants.insert(
+        "sample".into(),
+        solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+    );
+    h.app.preferences.plugin_grants.clone_from(&h.app.session.plugin_state.grants);
+    h.app.now = 1.0;
+    crate::plugin_events::observe(&mut h.app);
+    h.app.now = 1.11;
+    let mut worker_clock_stopped = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
+        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
+        None
+    });
+    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
+    h.app.now = 1.22;
+    crate::plugin_events::tick(&mut h.app, &h.ctx);
+    crate::plugin_events::drain(&mut h.app).unwrap();
+    assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+    assert_eq!(h.app.session.plugin_state.listener_data.get("sample.refresh"), Some(&json!({"design":h.app.session.design_token()})));
     let _ = std::fs::remove_dir_all(root);
 }
 

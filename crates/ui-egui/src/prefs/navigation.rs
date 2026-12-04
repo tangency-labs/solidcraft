@@ -101,7 +101,11 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             let width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.mouse_mapping")) + t.space_16 + t.space_4;
             ui_kit::settings_form(ui, width, |ui| {
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.mouse_mapping"), &help, |ui| {
-                    ui_kit::settings_control_width(ui, t.space_24 * 9.0 + t.space_4, |ui| {
+                    let width = NAV_PRESETS
+                        .iter()
+                        .map(|preset| ui_kit::ContentWidth::dropdown(ui, &[preset.translated_label()]))
+                        .fold(t.space_24 * 9.0 + t.space_4, f32::max);
+                    ui_kit::settings_control_width(ui, width, |ui| {
                         let response = ui_kit::dropdown_menu(ui, "pref_nav", nav_preset(&app.preferences.nav).translated_label(), |ui| {
                             for preset in NAV_PRESETS {
                                 if ui_kit::list_picker(ui, preset.id, preset.translated_label(), app.preferences.nav == preset.id)
@@ -119,14 +123,12 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 });
             });
         });
-        let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
-        crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
         if app.preferences.nav == "maya" {
             let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
             crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);
         }
         if nav_preset(&app.preferences.nav).bindings.iter().any(|b| b.button == NavButton::Right && b.mode == NavMode::Orbit) {
-            let response = setting::right_drag_orbits(app, ui).backing_on_hover_text(tr!("nav.right_drag_orbits.help"));
+            let response = setting::right_drag_orbits(app, ui).backing_on_hover_text(tr!("nav.right_drag_orbits.disabled_help"));
             crate::scenario::publish_target("prefs:right_drag_orbits", response.rect);
         }
         let keeps = setting::nav_drag_keeps_mode(app, ui).backing_on_hover_text(tr!("nav.drag_keeps_mode.help"));

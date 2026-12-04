@@ -76,6 +76,42 @@ fn active_key(ctx: &Context) -> Id {
     Id::unique(("shared_menu_keyboard", ctx.viewport_id()))
 }
 
+/// Another presentation of a shared menu (the large-icon grid, [`Menu::grid_popup`]) keeps the
+/// same bookkeeping as the rows: open or not, where it is painted, its hot entry, the layer that
+/// opened it and the layer it draws on. Hosts then treat it as any other shared menu
+/// ([`Menu::is_open`], [`Menu::contains_pointer`], [`Menu::row_is_hot`], nested context menus).
+pub(super) fn record_presentation(ctx: &Context, id: Id, open: bool, rect: Option<Rect>, layer: Option<egui::LayerId>, active_row: Option<Id>) {
+    let key = state_id(ctx, id);
+    let viewport = ctx.viewport_id();
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let registry = Id::unique(("shared_menus", viewport));
+    let hot_registry = Id::unique(("shared_menu_hot_rows", viewport));
+    let source = ctx
+        .data(|data| data.get_temp::<(egui::LayerId, u64)>(key.with("source_layer")))
+        .filter(|(_, seen)| seen.saturating_add(1) >= frame)
+        .map(|(layer, _)| layer);
+    ctx.data_mut(|data| {
+        let mut state = data.get_temp::<PopupState>(key).unwrap_or_default();
+        state.frame = frame;
+        state.open = open;
+        state.source_layer = source;
+        state.visible_rects = rect.into_iter().collect();
+        data.insert_temp(key, state);
+        if let Some(layer) = layer {
+            data.insert_temp(layer.id.with(("shared_menu_owner", viewport)), (id, layer, frame));
+        }
+        let hot = data.get_temp_mut_or_default::<Vec<(Id, u64)>>(hot_registry);
+        hot.retain(|(_, seen)| *seen == pass);
+        if open && let Some(row) = active_row {
+            hot.push((row, pass));
+        }
+        let entries = data.get_temp_mut_or_default::<Vec<(Id, u64, bool)>>(registry);
+        entries.retain(|(menu, seen, _)| *menu != id && seen.saturating_add(1) >= frame);
+        entries.push((id, frame, open));
+    });
+}
+
 fn adapter_id(ctx: &Context, id: Id) -> Id {
     id.with(("shared_menu_adapter", ctx.viewport_id()))
 }
@@ -320,7 +356,18 @@ fn draw_level(
             let speed = if number.speed.is_finite() && number.speed > 0.0 { number.speed } else { 1.0 };
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
-                    ui.put(rect, egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix))
+                    ui.put(rect, |ui: &mut egui::Ui| {
+                        let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
+                        // egui's own reading: spaces ignored, the Unicode minus taken.
+                        crate::add_plain_number(ui, drag, |text| {
+                            text.chars()
+                                .filter(|c| !c.is_whitespace())
+                                .map(|c| if c == '\u{2212}' { '-' } else { c })
+                                .collect::<String>()
+                                .parse()
+                                .ok()
+                        })
+                    })
                 })
                 .inner;
             seen.auxiliary.push(response.id);

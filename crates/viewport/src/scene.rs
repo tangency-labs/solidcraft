@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_tess::Mesh;
 
 use crate::SceneAnalysis;
 use crate::hatch::{HATCH_COLOURS, Hatch};
+use crate::surface::OpaqueSurface;
 use crate::vec::Vec3Ops;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,8 +25,13 @@ impl Rgb {
 pub struct SceneMesh {
     pub mesh: Arc<Mesh>,
     pub color: Rgb,
-    /// Faces in colours of their own: (B-rep face index, colour).
-    pub face_colors: Vec<(u32, Rgb)>,
+    /// Faces in colours of their own: (B-rep face index, colour, the finish the face is drawn
+    /// with, if its look has one). A face without a look of its own takes the body's colour and
+    /// finish.
+    pub face_colors: Vec<(u32, Rgb, Option<OpaqueSurface>)>,
+    /// The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
+    /// shades the body with it, as the modelling viewport does.
+    pub finish: Option<OpaqueSurface>,
     /// How opaque the body is (an appearance's opacity): 1 is solid, below [`SEE_THROUGH`] it is
     /// drawn see-through, so what lies inside it shows, as the viewport draws glass. A body
     /// without an appearance of its own is solid.
@@ -41,12 +47,25 @@ pub struct SceneMesh {
     /// A value at each of the mesh's positions, in order (a measured curvature, say), that
     /// [`crate::AnalysisMode::Values`] colours the body by; `None` for a body without.
     pub values: Option<Arc<Vec<f32>>>,
+    /// Motion-table slot (`0` when unmoved; `1..` for GPU rigid transforms in a sequence).
+    pub motion_slot: u32,
 }
 
 impl SceneMesh {
     /// A solid body in `color`, with no face of its own look.
     pub fn solid(mesh: Arc<Mesh>, color: Rgb) -> SceneMesh {
-        SceneMesh { mesh, color, face_colors: Vec::new(), opacity: 1.0, shown: 1.0, closed: true, hatch: Hatch(0), values: None }
+        SceneMesh {
+            mesh,
+            color,
+            face_colors: Vec::new(),
+            finish: None,
+            opacity: 1.0,
+            shown: 1.0,
+            closed: true,
+            hatch: Hatch(0),
+            values: None,
+            motion_slot: 0,
+        }
     }
 
     /// An open sheet in `color` (not [`SceneMesh::closed`]).
@@ -91,6 +110,8 @@ pub struct SceneLine {
     pub width: f64,
     /// Draw over everything (sketch geometry being edited).
     pub on_top: bool,
+    /// Motion-table slot (`0` when unmoved; `1..` for GPU rigid transforms in a sequence).
+    pub motion_slot: u32,
 }
 
 #[derive(Default)]
