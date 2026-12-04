@@ -12,7 +12,7 @@ use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
 pub const MAX_FEATURES: usize = 10_000;
-pub const MAX_PARAMS: usize = 10_000;
+pub const MAX_PARAMS: usize = 100_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
 pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// Largest feature id a replayed feature may keep (`Document::insert_feature`): exact in JSON
