@@ -251,65 +251,59 @@ fn round_slot_front_edge(b: &Body, r: f64) -> Result<Blended> {
 /// tangency-labs/solidcraft#3462: the round's top End sits on the strip of flat top, whose
 /// edge on the front face is 0.4505 long and ends where the strip runs on smoothly into the
 /// concave round rising over it. Past a radius of 0.4505 the front rail passes that end and
-/// stops on the edge's line continued, inside the front face, short of the round's arc, and
-/// the global merge left the front face uncut (status 1001, `trim_leaks`). An end across the
-/// strip and the round is not built yet, so with the app's fixes the round is refused as too
-/// large, naming the side edge's length less the fit margin (a thousand edge tolerances, 0.01),
-/// which builds; the body is left as it was. Without fixes the End takes no global merge and
-/// 0.5 and 1 build as before. 0.45 builds either way, and with the riser's foot left square (no
-/// rising face) 0.5 and 1 build, each to the convex round's volume.
+/// stops on the edge's line continued, inside the front face, short of the round's arc; the
+/// global merge used to leave the front face uncut (status 1001, `trim_leaks`), so the round
+/// was refused by size. The End now ends that rail on the edge between the front face and the
+/// rising round (#23834), so 0.5 and 1 build with or without the app's fixes, to the same body.
+///
+/// Removed volume, closed form: the round's section (1 - pi/4) r^2 along the edge's height 8,
+/// plus the sliver of the foot's round of 2 (centre x = -10, z = 10) above the top z = 8 that
+/// the round's cylinder (axis x = -10.4505 + r, y = 48 - r) cuts off where it overlaps it,
+/// for x from -10 to -10.4505 + r: the round's depth into the front face at x,
+/// d(x) = r - sqrt(r^2 - (r - (x + 10.4505))^2), times the foot round's height there,
+/// h(x) = 2 - sqrt(4 - (x + 10)^2). Both factors are smooth on that span (d and h vanish to
+/// second order at its ends), so a midpoint sum is exact to far below the 1e-9 asked.
+/// 0.45 stays short of the rising round (no sliver), and with the riser's foot left square
+/// (no rising face) 0.5 and 1 build to the convex round's volume alone.
 #[test]
-fn a_round_whose_end_rail_stops_short_of_its_face_is_refused_by_size() {
+fn a_round_whose_end_rail_stops_short_of_its_face_cuts_the_rising_round() {
     let removed = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 8.0;
+    let sliver = |r: f64| {
+        let (x0, lo) = (-10.4505_f64, -10.0_f64);
+        let hi = x0 + r;
+        if hi <= lo {
+            return 0.0;
+        }
+        let n = 200_000;
+        let step = (hi - lo) / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let x = lo + (f64::from(i) + 0.5) * step;
+                let t = r - (x - x0);
+                let d = r - (r * r - t * t).max(0.0).sqrt();
+                let h = 2.0 - (4.0 - (x + 10.0).powi(2)).max(0.0).sqrt();
+                d * h * step
+            })
+            .sum::<f64>()
+    };
     for rig in [false, true] {
         if rig {
             session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
         } else {
             session::set_thread_fixes([]).unwrap();
         }
-        let b = slot_beside_a_rounded_riser(false);
-        let before = b.volume(1e-12).unwrap();
-        round_slot_front_edge(&b, 0.45).unwrap();
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "rig {rig}");
-        let v = b.volume(1e-12).unwrap();
-        assert!(rel(v, before - removed(0.45)) < 1e-9, "rig {rig}: {v}");
-        for r in [0.5, 1.0] {
-            let b = slot_beside_a_rounded_riser(true);
-            let before = b.volume(1e-12).unwrap();
-            round_slot_front_edge(&b, r).unwrap();
-            assert!(
-                b.check(CheckLevel::All).unwrap().is_valid(),
-                "rig {rig} r {r}"
-            );
-            let v = b.volume(1e-12).unwrap();
-            assert!(rel(v, before - removed(r)) < 1e-9, "rig {rig} r {r}: {v}");
-            let b = slot_beside_a_rounded_riser(false);
-            let before = b.volume(1e-12).unwrap();
-            if !rig {
+        for (square_foot, rs) in [(false, &[0.45, 0.5, 1.0][..]), (true, &[0.5, 1.0][..])] {
+            for &r in rs {
+                let b = slot_beside_a_rounded_riser(square_foot);
+                let before = b.volume(1e-12).unwrap();
                 round_slot_front_edge(&b, r).unwrap();
-                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-                assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
-                assert!(b.volume(1e-12).unwrap() < before, "r {r}");
-                continue;
+                let at = format!("rig {rig} square foot {square_foot} r {r}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+                let cut = removed(r) + if square_foot { 0.0 } else { sliver(r) };
+                let v = b.volume(1e-12).unwrap();
+                assert!(rel(v, before - cut) < 1e-9, "{at}: {v}");
             }
-            let size = match round_slot_front_edge(&b, r) {
-                Err(Error::TooLarge {
-                    size,
-                    kind: FitKind::Radius,
-                    why: Some(RoomReason::RailLeavesFace),
-                    ..
-                }) => size,
-                other => panic!("r {r}: not the sized refusal: {other:?}"),
-            };
-            assert!(size > 0.4395 && size < 0.4505, "r {r}: {size}");
-            assert_eq!(
-                b.volume(1e-12).unwrap().to_bits(),
-                before.to_bits(),
-                "r {r}"
-            );
-            round_slot_front_edge(&b, size).unwrap();
-            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-            assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
         }
     }
 }
