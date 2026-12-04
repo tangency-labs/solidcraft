@@ -2,7 +2,7 @@
   "en": {
     "diagnostic.profile_cut_by_curve": "the profile of {sketch} bounded by {curves} is cut by another curve now; using the {count} pieces inside it (islands inside it stay holes)",
     "diagnostic.profile_shared_curves": "no profile of {sketch} is bounded by exactly {curves} any more ({changes}); using the profile that shares {shared} of its {total} curves",
-    "diagnostic.profile_hairline": "no profile of {sketch} is bounded by exactly {curves} any more ({gone}, a hairline piece the profile search now leaves out); using the profile with the rest of its curves",
+    "diagnostic.profile_hairline": "no profile of {sketch} is bounded by exactly {curves} any more ({gone} no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves",
     "diagnostic.profile_sided_cut": "the profile of {sketch} that lies {sides} is cut by another curve now; using the {count} pieces inside it (islands inside it stay holes)",
     "diagnostic.profile_sided_shared": "no profile of {sketch} lies {sides} any more; using the profile that lies the same way on {shared} of those {total} curves",
     "diagnostic.profile_fallback_gone": "{curves} no longer on it",

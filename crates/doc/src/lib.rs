@@ -564,10 +564,8 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
         let tail = &text[at + CUT.len()..];
         let (count, tail) = tail.split_once(PIECES)?;
         let count = profile_fallback_number(count)?;
-        let after = tail
-            .strip_prefix("islands inside it stay holes")
-            .and_then(|after| after.strip_prefix(')'))?;
-        let (kind, sketch, curves, sides) = if let Some((sketch, curves)) = between.split_once(" bounded by ") {
+        let after = tail.strip_prefix("islands inside it stay holes").and_then(|after| after.strip_prefix(')'))?;
+        let (kind, sketch, curves, sides) = if let Some((sketch, curves)) = between.rsplit_once(" bounded by ") {
             if !curves.starts_with('`') {
                 return None;
             }
@@ -590,12 +588,17 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
         let head = &text[..at];
         let start = head.rfind(NO_PROFILE)?;
         let (before, between) = head.split_at(start);
-        let (sketch, curves) = between[NO_PROFILE.len()..].split_once(" is bounded by exactly ")?;
+        let (sketch, curves) = between[NO_PROFILE.len()..].rsplit_once(" is bounded by exactly ")?;
         if sketch.is_empty() || !curves.starts_with('`') {
             return None;
         }
         let tail = &text[at + MORE.len()..];
-        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE) {
+        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
+            && !gone.contains(SHARED)
+            && !gone.contains(NO_PROFILE)
+            && !gone.contains(CUT)
+            && !gone.contains(SIDED_MORE)
+        {
             (ProfileFallbackKind::Hairline, "", gone, 0, 0, after)
         } else {
             let (changes, tail) = tail.split_once(SHARED)?;
