@@ -187,7 +187,7 @@ pub fn start_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
 /// `vkEnumeratePhysicalDevices`), and a thread that names an object at that moment
 /// (`vkSetDebugUtilsObjectNameEXT`, at every labelled `create_*`) walks the loader's list of every
 /// instance's drivers and reads the ones being freed. Tests list adapters while other tests
-/// draw, so about one run in eight of `solidcraft-ui-egui`'s GPU tests ended with SIGSEGV. An
+/// draw, so about one run in eight of the app's GPU tests in a debug build ended with SIGSEGV. An
 /// empty list is not kept, so a start that found nothing is tried again. Without the names no
 /// thread walks that list, and every call lists anew, as a release build always has.
 #[cfg(not(target_arch = "wasm32"))]
