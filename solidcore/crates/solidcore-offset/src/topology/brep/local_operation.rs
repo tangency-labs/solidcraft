@@ -759,6 +759,7 @@ fn local_operation_on(
         }
     }
     clear_torus_tube_seams(k, b, &all_faces, &moving)?;
+    clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?;
     clear_sphere_poles(k, b, &all_faces, &moving, (faces, &given))?;
     // (not upstream) a sphere placed again can have a face split at its new seam: the list
     // is read again, so every face of the body has a surface below
@@ -1466,6 +1467,364 @@ fn clear_torus_tube_seams(
         })();
         b.set_editing_enabled(editing);
         replaced?;
+    }
+    Ok(())
+}
+
+/// (not upstream, solidcraft#26100) Turns the periodic seam of a closed cone or cylinder face
+/// clear of features before the local operation runs, keeping any coaxial replacement cone in
+/// `given` aligned to the same seam azimuth:
+///
+/// - **Open band (no seam edge):** an open arc of a closed periodic cone or cylinder (a boss
+///   merged into a curved pocket wall, or a curved corner wall) has its unused chart seam in
+///   the cut-away complement arc. When drafting or offsetting grows the face's angular span,
+///   the moved boundary can cross that unused seam, splitting the surface-surface intersection
+///   curve and causing `mate_edges` to pick the opposite branch (`LoopGapUncertified`).
+///   Re-placing the cone about its axis puts the seam in the middle of the unused complement
+///   arc, with equal angular clearance on both sides.
+/// - **Closed band (with a seam edge):** a full-turn cone or cylinder with a rim feature or
+///   inner loop (e.g. a pocket wall notched by a boss whose seam ends on or near the notch)
+///   uses [`crate::offset::shell_seams::placement`] and [`crate::offset::shell_seams::turn_on_copy`]
+///   to move the seam into the middle of the widest angular gap left by its features.
+///
+/// Turning a cone about its own axis moves no point of the body, preserves orientation and any
+/// `DraftDefinition`, and leaves `b` untouched if a turn does not apply.
+fn clear_cone_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    all_faces: &[FaceId],
+    moving: &[FaceId],
+    faces: &[FaceId],
+    given: &mut [Option<Surface>],
+) -> Result<()> {
+    use crate::geom::vector2d::Point2;
+    use crate::math::{EFF_ZERO_DEG, PI};
+    use crate::offset::shell_seams::{placement, turn_on_copy, Placement};
+    use crate::topology::brep::seam_turn::{angle_about, turned_by};
+    use crate::topology::edge;
+    use crate::topology::face::p1 as face1;
+
+    const TURN: f64 = 2.0 * PI;
+    const MIN_GAP_RAD: f64 = PI / 180.0;
+    const CLEAR_EPS_RAD: f64 = 0.001 * TURN;
+
+    let make_uv = |ang: f64, lin: f64, swapped: bool| {
+        if swapped {
+            Point2::new(lin, ang)
+        } else {
+            Point2::new(ang, lin)
+        }
+    };
+    let angle_at = |k: &Kernel,
+                    position: &Axis2Placement,
+                    surf: &Surface,
+                    ang: f64,
+                    lin_ivl: crate::geom::extent1d::Extent1d,
+                    swapped: bool|
+     -> Result<Option<f64>> {
+        for lin in [lin_ivl.mid(), lin_ivl.min(), lin_ivl.max()] {
+            let p = surf.evaluate_point(k, make_uv(ang, lin, swapped))?;
+            if let Some(a) = angle_about(position, p) {
+                return Ok(Some(a));
+            }
+        }
+        Ok(None)
+    };
+    let align_replacement = |k: &Kernel,
+                             position: &Axis2Placement,
+                             new_surf: &Surface,
+                             target: f64|
+     -> Result<Option<Option<Surface>>> {
+        let SurfaceKind::Cone(new_cone) = new_surf.kind() else {
+            return Ok(None);
+        };
+        let new_swap = new_cone.rev().swap_uv();
+        let new_dom = new_surf.natural_uv_domain_with_nurb(k)?;
+        let (new_ang, new_lin) = if new_swap {
+            (new_dom.v_interval(), new_dom.u_interval())
+        } else {
+            (new_dom.u_interval(), new_dom.v_interval())
+        };
+        let Some(new_seam) = angle_at(k, position, new_surf, new_ang.min(), new_lin, new_swap)?
+        else {
+            return Ok(None);
+        };
+        let by_new = (target - new_seam).rem_euclid(TURN);
+        if by_new.min(TURN - by_new) <= CLEAR_EPS_RAD {
+            return Ok(Some(None));
+        }
+        let draft_def = new_surf
+            .procedural_blend()
+            .and_then(|bl| bl.draft().cloned());
+        let mut plain = new_surf.clone();
+        plain.clear_definition();
+        let mut turned_new = turned_by(k, &plain, position, by_new)?;
+        if let Some(def) = draft_def {
+            if def.recertify(k, &turned_new).is_ok() {
+                turned_new.set_draft_definition(def);
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Some(turned_new)))
+    };
+
+    for &face in all_faces {
+        let is_moving = moving.contains(&face);
+        if !is_moving {
+            let mut touches_moving = false;
+            for e in face4::edges(b, face, None, false, None)? {
+                if edge::faces(b, e, None)?
+                    .iter()
+                    .any(|&n| n != face && moving.contains(&n))
+                {
+                    touches_moving = true;
+                    break;
+                }
+            }
+            if !touches_moving {
+                continue;
+            }
+        }
+        let Some(own_surface) = face_ops::surface(b, face)?.cloned() else {
+            continue;
+        };
+        if !is_moving && own_surface.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Cone(own_cone) = own_surface.kind() else {
+            continue;
+        };
+        let own_rev = own_cone.rev();
+        if (own_rev.anal_uv_domain.u_interval().length() - 360.0).abs() > EFF_ZERO_DEG {
+            continue;
+        }
+        let position = *own_rev.position();
+        let swap_uv = own_rev.swap_uv();
+
+        // If the face itself is moving, only turn it when its replacement is also a closed
+        // periodic cone about the same axis (and carries at most a DraftDefinition).
+        let given_index = if is_moving {
+            let Some(idx) = faces.iter().position(|&f| f == face) else {
+                continue;
+            };
+            let Some(new_surf) = given.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if new_surf.procedural_definition().is_some()
+                && new_surf
+                    .procedural_blend()
+                    .and_then(|bl| bl.draft())
+                    .is_none()
+            {
+                continue;
+            }
+            let SurfaceKind::Cone(new_cone) = new_surf.kind() else {
+                continue;
+            };
+            let new_rev = new_cone.rev();
+            if (new_rev.anal_uv_domain.u_interval().length() - 360.0).abs() > EFF_ZERO_DEG {
+                continue;
+            }
+            let new_pos = *new_rev.position();
+            let axis_tol = b.tolerance().max(1e-7);
+            if position.z_axis().cross(new_pos.z_axis()).length() > 1e-9
+                || (new_pos.origin() - position.origin())
+                    .cross(position.z_axis())
+                    .length()
+                    > axis_tol
+            {
+                continue;
+            }
+            Some(idx)
+        } else {
+            None
+        };
+
+        let mut has_seam = false;
+        for e in face4::edges(b, face, None, false, None)? {
+            if edge::faces(b, e, None)?.as_slice() == [face] && edge::is_seam(k, b, e)? {
+                has_seam = true;
+                break;
+            }
+        }
+
+        if has_seam {
+            let placed = match placement(k, b, face) {
+                Ok(Placement::Turn(placed)) => *placed,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(Placement::Leave(_)) | Err(_) => continue,
+            };
+            let SurfaceKind::Cone(placed_cone) = placed.kind() else {
+                continue;
+            };
+            let placed_swap = placed_cone.rev().swap_uv();
+            let placed_dom = placed.natural_uv_domain_with_nurb(k)?;
+            let (placed_ang, placed_lin) = if placed_swap {
+                (placed_dom.v_interval(), placed_dom.u_interval())
+            } else {
+                (placed_dom.u_interval(), placed_dom.v_interval())
+            };
+            let Some(target) = angle_at(
+                k,
+                &position,
+                &placed,
+                placed_ang.min(),
+                placed_lin,
+                placed_swap,
+            )?
+            else {
+                continue;
+            };
+            let replacement =
+                match given_index.and_then(|idx| given.get(idx).and_then(Option::as_ref)) {
+                    Some(new_surf) => match align_replacement(k, &position, new_surf, target)? {
+                        Some(turned) => turned,
+                        None => continue,
+                    },
+                    None => None,
+                };
+            if turn_on_copy(k, b, face, placed)?.is_none() {
+                if let (Some(idx), Some(turned_new)) = (given_index, replacement) {
+                    if let Some(slot) = given.get_mut(idx) {
+                        *slot = Some(turned_new);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let uv_box =
+            face1::calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
+        let nurb_dom = own_surface.natural_uv_domain_with_nurb(k)?;
+        let (ang_face, ang_surf, lin_face) = if swap_uv {
+            (
+                uv_box.v_interval(),
+                nurb_dom.v_interval(),
+                uv_box.u_interval(),
+            )
+        } else {
+            (
+                uv_box.u_interval(),
+                nurb_dom.u_interval(),
+                uv_box.v_interval(),
+            )
+        };
+        let surf_len = ang_surf.length();
+        let face_len = ang_face.length();
+        if !(surf_len.is_finite()
+            && face_len.is_finite()
+            && face_len > EFF_ZERO * (1.0 + surf_len)
+            && face_len < surf_len * (1.0 - 1.0 / 360.0))
+        {
+            continue;
+        }
+        let (Some(a_lo), Some(a_mid), Some(a_hi), Some(cur_seam)) = (
+            angle_at(
+                k,
+                &position,
+                &own_surface,
+                ang_face.min(),
+                lin_face,
+                swap_uv,
+            )?,
+            angle_at(
+                k,
+                &position,
+                &own_surface,
+                ang_face.mid(),
+                lin_face,
+                swap_uv,
+            )?,
+            angle_at(
+                k,
+                &position,
+                &own_surface,
+                ang_face.max(),
+                lin_face,
+                swap_uv,
+            )?,
+            angle_at(
+                k,
+                &position,
+                &own_surface,
+                ang_surf.min(),
+                lin_face,
+                swap_uv,
+            )?,
+        ) else {
+            continue;
+        };
+        let ccw_lo = (a_mid - a_lo).rem_euclid(TURN);
+        let ccw_hi = (a_hi - a_mid).rem_euclid(TURN);
+        let cw_lo = (a_lo - a_mid).rem_euclid(TURN);
+        let cw_hi = (a_mid - a_hi).rem_euclid(TURN);
+        let (gap, target) = if ccw_lo + ccw_hi < TURN {
+            let gap = TURN - (ccw_lo + ccw_hi);
+            (gap, (a_hi + 0.5 * gap).rem_euclid(TURN))
+        } else if cw_lo + cw_hi < TURN {
+            let gap = TURN - (cw_lo + cw_hi);
+            (gap, (a_lo + 0.5 * gap).rem_euclid(TURN))
+        } else {
+            continue;
+        };
+        if gap <= MIN_GAP_RAD {
+            continue;
+        }
+
+        // Prepare any coaxial replacement cone first so `own` and `new` stay in sync.
+        let replacement = match given_index.and_then(|idx| given.get(idx).and_then(Option::as_ref))
+        {
+            Some(new_surf) => match align_replacement(k, &position, new_surf, target)? {
+                Some(turned) => turned,
+                None => continue,
+            },
+            None => None,
+        };
+
+        let by_own = (target - cur_seam).rem_euclid(TURN);
+        if by_own.min(TURN - by_own) > CLEAR_EPS_RAD {
+            let mut plain_own = own_surface.clone();
+            if is_moving {
+                plain_own.clear_definition();
+            }
+            let turned_own = turned_by(k, &plain_own, &position, by_own)?;
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let replaced = (|| -> Result<()> {
+                let mut state = p2::ArenaNotifyState::new(b);
+                let mut env = state.env(None);
+                let face_ref = b
+                    .face(face)?
+                    .surface
+                    .as_ref()
+                    .and_then(Surface::owner)
+                    .unwrap_or_else(|| (env.key_of)(EntityRef::Face(face)));
+                p2::replace_surface(
+                    k,
+                    b,
+                    &mut env,
+                    face,
+                    turned_own,
+                    face_ref,
+                    p2::OldSurface::Delete,
+                    true,
+                )?;
+                let uv_domain = face1::calculate_uv_domain_from_uv_trim_curves(
+                    k, b, face, false, false, false,
+                )?
+                .domain;
+                face_ops::set_uv_domain(b, face, &uv_domain)?;
+                Ok(())
+            })();
+            b.set_editing_enabled(editing);
+            replaced?;
+        }
+        if let (Some(idx), Some(turned_new)) = (given_index, replacement) {
+            if let Some(slot) = given.get_mut(idx) {
+                *slot = Some(turned_new);
+            }
+        }
     }
     Ok(())
 }

@@ -5791,6 +5791,73 @@ mod drafts {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// #26100: a round boss hanging from a pocket's ceiling and merging into the pocket's
+    /// concave cylindrical wall drafts 1.5° together with the pocket wall regardless of where
+    /// the boss or pocket cylinder seams sit (all at exact centre distance 8: `(8, 0)` at 0°
+    /// with neither seam on the wall, `(6.4, -4.8)` at -36.87° where the open boss seam crosses
+    /// the cone-cone edge, and `(792/101, 160/101)` at +11.42° where the closed pocket seam
+    /// ends on the boss notch). The drafted volume is the closed-form block frustum less the
+    /// widening pocket frustum plus the intersection of the two circles
+    /// `R(z) = 10 + z tan(1.5°)` and `r(z) = 3 - z tan(1.5°)` at centre distance 8 integrated
+    /// over `z ∈ [5, 15]`:
+    /// `31169.364669662580 - 4899.909825388188 + 223.831247871726 = 26493.286092146118`.
+    #[test]
+    fn boss_merging_into_curved_pocket_wall_drafts_at_every_seam_azimuth() {
+        const WANT: f64 = 26_493.286_092_146_118;
+        const ANGLE: f64 = 1.5 * PI / 180.0;
+        all_fixes();
+        for (label, bx, by) in [
+            ("0 deg (neither seam on wall)", 8.0_f64, 0.0_f64),
+            (
+                "-36.87 deg (open boss seam crosses cone-cone edge)",
+                6.4_f64,
+                -4.8_f64,
+            ),
+            (
+                "+11.42 deg (pocket seam ends on boss notch)",
+                792.0 / 101.0,
+                160.0 / 101.0,
+            ),
+        ] {
+            let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+            let pocket = make_cylinder([0.0, 0.0, 0.0], 10.0, 15.0).unwrap();
+            let b = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let boss = make_cylinder([bx, by, 5.0], 3.0, 10.0).unwrap();
+            let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let mut sides = Vec::new();
+            for &(axis, at) in &[(0, 20.0), (0, -20.0), (1, 20.0), (1, -20.0)] {
+                sides.push(side(&b, &o, axis, at));
+            }
+            {
+                let k = super::Kernel::default();
+                let brep = b.lock();
+                for (i, &f) in o.faces.iter().enumerate() {
+                    let bb = super::face_bounding_box(&k, &brep, f, true).unwrap();
+                    let is_pocket = (bb.max().z - 15.0).abs() < 1e-3
+                        && bb.min().z.abs() < 1e-3
+                        && (bb.max().y > 9.0 || bb.min().y < -9.0);
+                    let is_boss = (bb.min().z - 5.0).abs() < 1e-3
+                        && (bb.max().z - 15.0).abs() < 1e-3
+                        && (bb.max().x - bb.min().x) < 7.0;
+                    if is_pocket || is_boss {
+                        sides.push(i);
+                    }
+                }
+            }
+            draft(&b, &o, &sides, [0.0; 3], Z, Z, ANGLE).unwrap();
+            let got = volume(&b);
+            assert!(rel(got, WANT) < 1e-9, "{label}: got {got}, want {WANT}");
+            assert!(b.is_manifold_solid().unwrap(), "{label}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{label}: {}", report.text);
+        }
+    }
+
     /// A boss r 10 about (20, 20), z 10 to 20, drawn as two faces: a circle extruded as two
     /// half arcs, so its wall is split along the rulings through (10, 20) and (30, 20) and its
     /// top has a vertex on each, where the two wall faces and the top meet.

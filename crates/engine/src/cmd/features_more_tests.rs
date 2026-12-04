@@ -6032,6 +6032,32 @@ fn fillet_between_drafted_plane_and_drafted_cylinder() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+#[test]
+fn draft_boss_merging_into_curved_pocket_wall_builds_exact_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [-20, -20, 0], "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 15, "base": [0, 0, 0], "axis": "Z", "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [8, 0, 5], "axis": "Z", "operation": "join", "targets": ["Part"]}));
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces": [[20, 0, 10], [-20, 0, 10], [0, 20, 10], [0, -20, 10], [-10, 0, 10], [5, 0, 10]],
+            "angle": "1.5 deg",
+            "neutral": "XY",
+            "pull": [0, 0, 1]
+        }),
+    );
+    // Exact integral of block frustum - pocket frustum + intersection of R(z) = 10 + z tan(1.5°)
+    // and r(z) = 3 - z tan(1.5°) at distance 8 over z ∈ [5, 15].
+    let want = 26_493.286_092_146_118;
+    let vol = body_volume(&s, "Part");
+    assert!((vol - want).abs() < 1e-3, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Part").unwrap().body;
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
 // ---- Emboss and deboss on any body whose target face is a cylinder or plane patch ----
 
 /// A cylinder r = 10, h = 20 named `Sleeve` with `n` 1 x 1 pockets (5 faces each) cut 3 mm into its top.

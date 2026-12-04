@@ -358,7 +358,7 @@ pub(crate) fn seams_back(
 /// # Errors
 ///
 /// Those of copying `b`; a cancellation, or an unported step, of the turn.
-fn turn_on_copy(
+pub(crate) fn turn_on_copy(
     k: &mut Kernel,
     b: &mut Brep,
     f: FaceId,
