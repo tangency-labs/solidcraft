@@ -11955,6 +11955,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
         }
     } else {
+        // With no dialog the marquee takes what a click takes: the bodies and the regions of the
+        // shown sketches under it. A design whose only feature is an imported SVG has no body at
+        // all, and its regions are what there is to select (#7058); a body elsewhere in the
+        // design does not put regions out of reach.
         let dialog_accept = accepts;
         let accept = dialog_accept.unwrap_or(BODIES | PROFILES);
         let idle_faces = idle_rectangle
@@ -23701,6 +23705,73 @@ mod tests {
         let x = bounds.center().x;
         marquee_drag(&mut h, pos2(x - 10.0, bounds.top() - 30.0), pos2(x + 10.0, bounds.top() - 10.0));
         assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+    }
+
+    #[test]
+    fn a_model_marquee_crossing_inside_one_face_takes_only_that_face() {
+        let mut h = marquee_extrusion();
+        let front = marquee_clicked_face(&mut h, [0.0, -25.0, 10.0]);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let at = proj.to_screen(Vec3::new(0.0, -25.0, 10.0)).unwrap();
+        let crossing = Rect::from_center_size(at, vec2(10.0, 10.0));
+        marquee_drag(&mut h, crossing.right_bottom(), crossing.left_top());
+        assert!(
+            matches!(h.app.session.selection.as_slice(), [Sel::Face { body, index, .. }] if body == "Block" && *index == front),
+            "a box inside the front face touches it and nothing behind it: {:?}",
+            h.app.session.selection
+        );
+    }
+
+    #[test]
+    fn a_model_marquee_window_skips_a_face_the_view_cannot_see() {
+        let mut h = marquee_extrusion();
+        // The back face (y = +25) lies behind the block in the iso view: a window around its
+        // outline alone takes it only if it is visible, and it is not.
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let mut back = Rect::NOTHING;
+        for x in [-25.0, 25.0] {
+            for z in [0.0, 20.0] {
+                back.extend_with(proj.to_screen(Vec3::new(x, 25.0, z)).unwrap());
+            }
+        }
+        let window = back.expand(2.0);
+        marquee_drag(&mut h, window.left_top(), window.right_bottom());
+        let hidden_front = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { .. })).count();
+        assert_eq!(hidden_front, 0, "{:?}", h.app.session.selection);
+    }
+
+    #[test]
+    fn a_model_marquee_in_bodies_mode_still_takes_whole_bodies_only() {
+        let mut h = marquee_extrusion();
+        h.app.ui.pick_mode = solidcraft_engine::PickMode::Bodies;
+        let window = marquee_screen_bounds(&h, &[-25.0]).expand(3.0);
+        marquee_drag(&mut h, window.left_top(), window.right_bottom());
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+    }
+
+    #[test]
+    fn a_model_marquee_with_shift_adds_faces_to_the_selection() {
+        let mut h = marquee_extrusion();
+        let front = marquee_clicked_face(&mut h, [0.0, -25.0, 10.0]);
+        let window = marquee_screen_bounds(&h, &[-25.0]).expand(3.0);
+        h.step(&json!({"click": {"world": [0, 0, 20]}})).unwrap();
+        assert_eq!(h.app.session.selection.len(), 1);
+        h.step(&json!({"drag": [[window.left().to_owned(), window.top()], [window.right(), window.bottom()]], "shift": true})).unwrap();
+        let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { index, .. } if *index == front)).count();
+        assert_eq!((faces, h.app.session.selection.len()), (1, 2), "{:?}", h.app.session.selection);
+    }
+
+    #[test]
+    fn a_ctrl_drag_from_empty_space_still_orbits_and_selects_nothing() {
+        let mut h = marquee_extrusion();
+        let bounds = marquee_screen_bounds(&h, &[-25.0, 25.0]);
+        let from = pos2(bounds.left() - 60.0, bounds.top() - 40.0);
+        let to = pos2(bounds.right() + 60.0, bounds.bottom() + 40.0);
+        let before = format!("{:?}", projection(&h.app, h.app.viewport.rect.unwrap()).cam);
+        h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "ctrl": true})).unwrap();
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        let after = format!("{:?}", projection(&h.app, h.app.viewport.rect.unwrap()).cam);
+        assert_ne!(before, after, "the drag should have orbited");
     }
 
     /// #7058: an imported SVG leaves a sketch with regions and no body. A marquee over it must
