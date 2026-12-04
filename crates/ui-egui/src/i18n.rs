@@ -1922,7 +1922,7 @@ mod tests {
             assert_eq!(de.given_name(name), name);
         }
         assert_eq!(Locale::for_language("en").given_name("Extrude1"), "Extrude1");
-        assert_eq!(Locale::for_language("es").given_name("Extrude1"), "Extrude1", "no entry: shown as stored");
+        assert_eq!(Locale::for_language("es").given_name("Extrude1"), "Extruir1", "no entry: the feature's own label");
         assert_eq!(super::rename_text(de, "Box2"), "Box2", "a rename never starts with a translation");
         // Every name the engine can give has its entry.
         let missing: Vec<&str> = [
@@ -2085,14 +2085,18 @@ mod tests {
         for custom in ["CustomBox", "Boss", "Fillet", "Extrude 1", "Chamfer_top", "Sketch of bracket"] {
             assert_eq!(fr.given_name(custom), custom, "fr custom: {custom}");
         }
-        // German separates default numbers with a space, matching `browser.sketch_name`.
+        // German names come from its `feature_name.<Prefix>` messages.
         let de = Locale::for_language("de");
-        assert_eq!(de.given_name("Extrude1"), "Extrudieren 1");
-        assert_eq!(de.given_name("Chamfer2"), "Abschrägung 2");
+        assert_eq!(de.given_name("Extrude1"), "Extrusion1");
+        assert_eq!(de.given_name("Chamfer2"), "Abschrägung2");
         // Japanese and RTL locales format default feature names cleanly.
         assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
-        assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");
-        assert_eq!(Locale::for_language("he").given_name("Extrude1"), "1שליפה");
+        for rtl in ["ar", "he"] {
+            let locale = Locale::for_language(rtl);
+            let message = locale.format("feature_name.Extrude", &[("number", "1")]);
+            assert_ne!(message, "feature_name.Extrude", "{rtl}: has the message");
+            assert_eq!(locale.given_name("Extrude1"), solidcraft_ui_text::bidi::visual(&message), "{rtl}: the message in display order");
+        }
         // English preserves raw default names verbatim.
         for en_id in ["en", "en-GB"] {
             let en = Locale::for_language(en_id);
