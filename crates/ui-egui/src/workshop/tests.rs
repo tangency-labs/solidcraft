@@ -476,6 +476,57 @@ fn a_link_from_the_browser_build_or_while_busy_opens_nothing() {
     assert!(h.app.workshop.job.is_none() && h.app.workshop.ask.is_none());
 }
 
+/// A harness whose Workshop lookups are counted (and fail) and whose downloads fail.
+fn counted_services() -> (crate::scenario::Harness, Arc<std::sync::atomic::AtomicUsize>) {
+    let mut h = crate::scenario::Harness::new();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    h.app.services.workshop_get = Some(Arc::new(move |_: &str| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("offline".to_string())
+    }));
+    h.app.services.http_download = Some(Arc::new(|_: &str, _: &Path, _: &dyn Fn(u64, Option<u64>) -> bool| {
+        Err(crate::update::FetchError::Failed("offline".into()))
+    }));
+    (h, asked)
+}
+
+/// Every build but the Mac App Store one looks a plugin link up, as any other link.
+#[cfg(not(feature = "mas"))]
+#[test]
+fn a_plugin_link_is_looked_up_in_every_other_build() {
+    let (mut h, _) = counted_services();
+    let ctx = egui::Context::default();
+    open_link(&mut h.app, &ctx, "solidcraft://workshop/plugin/maker/gears");
+    assert!(h.app.workshop.job.is_some(), "the lookup started");
+}
+
+/// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: a plugin link
+/// is refused with a short note before anything is looked up, and a plugin download that got
+/// there anyway never reaches the install review. Model and parts library links still open.
+#[cfg(feature = "mas")]
+#[test]
+fn the_store_build_refuses_workshop_plugin_installs() {
+    crate::i18n::install();
+    let (mut h, asked) = counted_services();
+    let ctx = egui::Context::default();
+    for link in ["solidcraft://workshop/plugin/maker/gears", "solidcraft://workshop/plugin/gears@1.2.0"] {
+        open_link(&mut h.app, &ctx, link);
+        assert!(h.app.workshop.job.is_none() && h.app.workshop.ask.is_none(), "{link}");
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Install plugins from a file in this version."), "{link}");
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was looked up");
+    // A downloaded plugin is deleted, not reviewed.
+    let item = run(signed(&index_json(&test_key().0)), "solidcraft://workshop/plugin/maker/gears", None).unwrap();
+    let path = h.dir.join("gears-1.2.0.zip");
+    std::fs::write(&path, b"PK").unwrap();
+    downloaded(&mut h.app, &item, &path, None);
+    assert!(!path.exists() && h.app.plugin_install.ask.is_none() && !crate::plugins::busy(&h.app));
+    // A model link is looked up as before.
+    open_link(&mut h.app, &ctx, "solidcraft://workshop/model/bherbruck/wall-mount-shelf-bracket");
+    assert!(h.app.workshop.job.is_some(), "a model link is looked up");
+}
+
 /// The question as it draws: what it shows, and pictures for review with
 /// `SOLIDCRAFT_WORKSHOP_EVIDENCE=<folder>`.
 #[test]

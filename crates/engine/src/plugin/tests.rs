@@ -6334,7 +6334,9 @@ mod install_zip {
         }
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_shorthand_with_a_ref_installs_that_githubs_tagged_release() {
         let (mut s, root) = session("url-shorthand");
         let archive = gears("0.1.0");
@@ -6350,7 +6352,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn install_url_refuses_unsupported_hosts_with_a_typed_error() {
         let (mut s, root) = session("url-refusal");
         for url in [
@@ -6373,7 +6377,66 @@ mod install_zip {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Every build but the Mac App Store one installs from an address (issue #26091).
     #[test]
+    #[cfg(not(feature = "mas"))]
+    fn every_other_build_installs_plugins_from_urls() {
+        assert!(crate::plugin::install::NETWORK_INSTALLS);
+        let (mut s, root) = session("url-other-builds");
+        let downloads = stub_fetch(&mut s, release_metadata(&gears("0.1.0")), gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"url":"maker/gears","dry_run":true})).unwrap();
+        assert_eq!(dry["source"], json!("github.com/maker/gears"), "{dry}");
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) refuses installs from an address with a typed
+    /// error before anything is asked or downloaded, dry run or not, and still installs a `.zip`
+    /// the user picked (App Review guideline 2.5.2).
+    #[test]
+    #[cfg(feature = "mas")]
+    fn the_store_build_refuses_url_installs_and_keeps_zip_installs() {
+        use crate::plugin::github::Client;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert!(!crate::plugin::install::NETWORK_INSTALLS);
+        let (mut s, root) = session("url-store-build");
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let (get_count, download_count) = (asked.clone(), asked.clone());
+        s.plugin_state.http = Some(Client {
+            get: std::sync::Arc::new(move |_| {
+                get_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }),
+            download: std::sync::Arc::new(move |_, _, _| {
+                download_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+        });
+        for params in [
+            json!({"url":"maker/gears","dry_run":true}),
+            json!({"url":"https://github.com/maker/gears","dry_run":true}),
+            json!({"url":"maker/gears@v0.1.0","approval":"a","archive":"b"}),
+        ] {
+            let error = s.execute("plugin.install", &params).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::UnsupportedCapability { capability, reason })
+                if capability == "install_from_url" && reason.contains("from a file")),
+                "{params}: {error}"
+            );
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "nothing asked or downloaded");
+        assert!(!root.join("plugins").exists());
+        let path = put(&root, "gears.zip", &gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let reply = s.execute("plugin.install", &json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})).unwrap();
+        assert_eq!(reply["id"], "gears");
+        assert!(root.join("plugins/gears/plugin.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_fetched_url_uses_zip_review_and_records_the_repository_before_approval() {
         let (mut s, root) = session("url-valid");
         let archive = gears("0.1.0");
@@ -6413,7 +6476,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_url_archive_changed_after_review_is_refused_without_publishing_or_grants() {
         let (mut s, root) = session("url-changed");
         let original = gears("0.1.0");
@@ -6432,7 +6497,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn fetched_packages_reject_bad_digests_archives_versions_repositories_and_ambiguous_assets() {
         let archive = gears("0.1.0");
         let metadata = release_metadata(&archive);
