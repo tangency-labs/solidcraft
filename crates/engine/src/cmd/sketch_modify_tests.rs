@@ -2431,6 +2431,85 @@ fn transform_stretch_releases_or_refuses_what_it_cannot_keep() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A stretch that turns an ellipse taller swaps its axes, which would take its major end to the
+/// top: with that end held fixed (typed as a parameter) the stretch is refused, nothing changed.
+#[test]
+fn transform_stretch_refuses_to_move_an_ellipse_s_fixed_major_end() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "20 mm"}));
+    let e = ids(&run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": ["reach", "0"], "minor_radius": 8}))["curves"])[0].clone();
+    let sk = sketch(&s);
+    let Some(CurveKind::Ellipse { m, .. }) = sk.curve_index(&e).map(|i| sk.curves[i].kind.clone()) else { panic!("{:?}", sk.curves) };
+    assert!(sk.points[m].fixed, "the typed major end is held fixed");
+    let before = s.doc.to_json();
+    let err = s.execute("sketch.transform", &json!({"entities": [e], "scale_x": 1, "scale_y": 3})).unwrap_err().to_string();
+    assert!(err.contains(&format!("point `{}` is fixed and cannot move", sk.points[m].id)), "{err}");
+    assert_eq!(s.doc.to_json(), before, "a refused stretch changes nothing");
+}
+
+/// A fit spline is stretched as the exact control spline it is, so the curve is the stretched
+/// image of the old one, not a new fit through stretched points; a spline with tangent handles is
+/// refused, and an even scale keeps fit points.
+#[test]
+fn transform_stretches_a_fit_spline_into_its_exact_image() {
+    let mut s = new_sketch();
+    let given = [[0.0, 0.0], [10.0, 10.0], [30.0, 0.0], [40.0, 20.0]];
+    let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": given, "connect": false}))["curves"])[0].clone();
+    let fit: Vec<Vec2> = given.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let old = solidcraft_sketch::fit_beziers_mode(&fit, false).unwrap();
+    let out = run(&mut s, "sketch.transform", json!({"entities": [sp.clone()], "scale_x": 2, "scale_y": 1}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+    let sk = sketch(&s);
+    let i = sk.curve_index(&sp).unwrap();
+    let CurveKind::Spline { pts, control: true, degree, nurbs: Some(nurbs), .. } = &sk.curves[i].kind else { panic!("{:?}", sk.curves[i].kind) };
+    let at: Vec<Vec2> = pts.iter().map(|q| sk.point(*q).unwrap()).collect();
+    let new = nurbs.segs(&at, *degree).unwrap();
+    assert_eq!(new.len(), old.len());
+    let bezier = |[p0, p1, p2, p3]: [Vec2; 4], t: f64| {
+        let u = 1.0 - t;
+        p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+    };
+    for (piece, before) in new.iter().zip(old) {
+        for n in 0..=8 {
+            let t = f64::from(n) / 8.0;
+            let q = bezier(before, t);
+            assert!(piece.point_at(t).dist(Vec2::new(2.0 * q.x, q.y)) < 1e-9, "t={t}: {:?} is off the stretched curve", piece.point_at(t));
+        }
+    }
+    assert_eq!(sk.points.len(), 1 + at.len(), "the inner fit points nothing uses are gone");
+
+    let mut s = new_sketch();
+    let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": given, "connect": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.transform", json!({"entities": [sp.clone()], "factor": 2}));
+    let sk = sketch(&s);
+    assert!(matches!(sk.curves[sk.curve_index(&sp).unwrap()].kind, CurveKind::Spline { control: false, .. }), "an even scale keeps fit points");
+    run(&mut s, "sketch.spline.handles", json!({"curve": sp.clone()}));
+    let before = s.doc.to_json();
+    let err = s.execute("sketch.transform", &json!({"entities": [sp], "scale_x": 2})).unwrap_err().to_string();
+    assert!(err.contains("fit spline") && err.contains("factor"), "{err}");
+    assert_eq!(s.doc.to_json(), before, "a refused stretch changes nothing");
+}
+
+/// A circle left out of a stretch keeps its radius, so its radius dimension does not refuse the
+/// stretch of a line through its centre; a picked circle's still does.
+#[test]
+fn transform_stretch_refuses_only_the_dimensions_it_changes() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[50, 0], [60, 0]], "connect": false}))["curves"])[0].clone();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": format!("{line}.start"), "radius": 5}))["curves"])[0].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [circle.clone()], "type": "radius", "value": "5 mm"}));
+    let sk = sketch(&s);
+    let Some(CurveKind::Circle { c, .. }) = sk.curve_index(&circle).map(|i| sk.curves[i].kind.clone()) else { panic!() };
+    assert_eq!(Some(c), sk.resolve_point(&format!("{line}.start")), "the circle is centred on the line's start");
+    let out = run(&mut s, "sketch.transform", json!({"entities": [line.clone()], "scale_x": 2, "center": [50, 0]}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+    let sk = sketch(&s);
+    assert!(close(sk.point(sk.resolve_point(&format!("{line}.end")).unwrap()).unwrap().x, 70.0), "the line is stretched");
+    assert!(matches!(sk.curves[sk.curve_index(&circle).unwrap()].kind, CurveKind::Circle { r, .. } if close(r, 5.0)));
+    let err = s.execute("sketch.transform", &json!({"entities": [circle], "scale_x": 2, "center": [50, 0]})).unwrap_err().to_string();
+    assert!(err.contains("dimension") && err.contains("factor"), "{err}");
+}
+
 /// #14411: Scale takes the driving dimensions of what it scales with it, as Transform does: a
 /// 40 × 20 rectangle filleted r5, scaled 2× about the origin, is 80 × 40 with r10 corners, not a
 /// skewed shape the solver bent to keep the old radius.
