@@ -3,7 +3,6 @@
 //! The NURBS Book, algorithm A9.1.
 
 use crate::eval::plan::{basis_ders, span_of, MAX_SPLINE_DEGREE};
-use crate::eval::vec::VecExt;
 use crate::{Result, SolidError, Vec3};
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -169,7 +168,7 @@ pub fn cubic_tensor_with_end_tangents(
     for (corner, pair) in tangents.iter().zip(slots) {
         for (tangent, (a, b, sign)) in corner.iter().zip(pair) {
             if let Some(t) = tangent {
-                if !t.is_finite() {
+                if !(t.x.is_finite() && t.y.is_finite() && t.z.is_finite()) {
                     return Err(invalid("a prescribed end tangent must be finite"));
                 }
                 *data
