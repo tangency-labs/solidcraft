@@ -3639,6 +3639,83 @@ fn a_rounded_offset_of_an_elliptic_cylinder_skips_the_faces_meeting_at_its_seam_
     }
 }
 
+/// A block 16 x 12 x 10 with a keyhole cut in from its side: a straight neck wall at `y = w`,
+/// and across a smooth seam at `(4, w)` one spline wall that runs round the bulb (about 3
+/// across, concave) and back along `y = -w`, so the far part of the face across the seam
+/// returns to within `2 w` of the neck wall.
+fn keyhole_block(w: f64) -> Body {
+    use crate::sweep::Curve;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let profile = [
+        line([10.0, 6.0], [10.0, w]),
+        line([10.0, w], [4.0, w]),
+        Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [4.0, w, 0.0, 1.0],
+                [3.0, w, 0.0, 1.0],
+                [2.5, 3.5, 0.0, 1.0],
+                [-3.5, 3.5, 0.0, 1.0],
+                [-3.5, -3.5, 0.0, 1.0],
+                [2.5, -3.5, 0.0, 1.0],
+                [3.0, -w, 0.0, 1.0],
+                [6.0, -w, 0.0, 1.0],
+                [8.0, -w, 0.0, 1.0],
+                [10.0, -w, 0.0, 1.0],
+            ],
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 7.0, 7.0, 7.0,
+            ],
+        },
+        line([10.0, -w], [10.0, -6.0]),
+        line([10.0, -6.0], [-6.0, -6.0]),
+        line([-6.0, -6.0], [-6.0, 6.0]),
+        line([-6.0, 6.0], [10.0, 6.0]),
+    ];
+    crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#26414: the faces related at a smooth seam's end are not intersected anywhere,
+/// so a face across the seam that returns near the first wall must not give a wrong body.
+/// With the neck wider than twice the offset the offsets stay apart and the grown block is
+/// a sound solid; with the neck narrower (1.5 against 2) they overlap, and the result is a
+/// sound solid or a refusal that leaves the block as it was, as before this relation.
+#[test]
+fn a_rounded_offset_with_a_wall_returning_near_its_smooth_seam_is_sound_or_refused() {
+    all_fixes();
+    for (w, d, apart) in [(1.5, 1.0, true), (0.75, 0.3, true), (0.75, 1.0, false)] {
+        let body = keyhole_block(w);
+        let before = volume(&body);
+        match offset_solid(&body, d, true) {
+            Ok(()) => {
+                assert!(volume(&body) > before, "{w} {d}");
+            }
+            Err(e) => {
+                assert!(!apart, "{w} {d}: {e:?}");
+                assert!(matches!(e, Error::OffsetRefused { .. }), "{w} {d}: {e:?}");
+                assert_eq!(volume(&body), before, "{w} {d}");
+            }
+        }
+        assert!(body.is_manifold_solid().unwrap(), "{w} {d}");
+        assert_eq!(
+            body.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{w} {d}"
+        );
+    }
+}
+
 #[test]
 fn a_block_offsets_as_a_solid_sharp_or_rounded() {
     all_fixes();
