@@ -66,7 +66,7 @@ use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector2d::Point2;
 use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_basic::Curve as Nurbs;
@@ -488,6 +488,7 @@ fn certified_neighbours(
     p: Point3,
 ) -> Result<std::result::Result<Vec<ReEnded>, Refusal>> {
     let vertex_tol = vertex::tolerance(b, v)?;
+    let survivor_unmoved = vertex::point(b, v)? == p;
     let mut out: Vec<ReEnded> = Vec::new();
     let mut seen: Vec<EdgeId> = Vec::new();
     for n in vertex::edges(b, v, None)?
@@ -505,6 +506,9 @@ fn certified_neighbours(
         }
         if at(s) && at(t) {
             return Ok(Err(Refusal::Parallel(n)));
+        }
+        if survivor_unmoved && s != Some(w) && t != Some(w) {
+            continue;
         }
         let at_start = at(s);
         let Some(c) = re_ended(k, b, n, at_start, p)? else {
@@ -741,6 +745,34 @@ pub(super) fn affected_faces(
     Ok(faces.into_iter().collect())
 }
 
+pub(super) fn face_incident_edges(b: &Brep, faces: &[FaceId]) -> Result<Vec<EdgeId>> {
+    let mut edges = BTreeSet::new();
+    for &f in faces {
+        if b.face(f).is_err() {
+            continue;
+        }
+        for l in face2::loops(b, f, false, None)? {
+            if let Some(lu) = b.loop_(l)?.loopuse {
+                for eu in lu1::edgeuses(b, lu, None, None)? {
+                    if let Some(e) = eu1::edge(b, eu)? {
+                        edges.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(edges.into_iter().collect())
+}
+
+pub(super) fn reset_vertex_gap_caches(b: &mut Brep, v: VertexId) -> Result<()> {
+    for vu in vertex::vertexuses(b, v)? {
+        let rec = b.vertexuse_mut(vu)?;
+        rec.vertex_face_gap.reset();
+        rec.vertex_edge_gap.reset();
+    }
+    Ok(())
+}
+
 struct ToleranceSnapshot {
     edges: Vec<(EdgeId, f64)>,
     vertices: Vec<(VertexId, f64)>,
@@ -787,23 +819,25 @@ fn tolerances_grew(b: &Brep, snap: &ToleranceSnapshot) -> bool {
     false
 }
 
-struct LocalCheck {
+pub(super) struct LocalCheck {
     brep: BrepCheck,
     trim_domain_failures: [usize; 3],
+    domain_bounds_failures: usize,
 }
 
 impl LocalCheck {
-    fn regressed_from(&self, before: &Self) -> bool {
+    pub(super) fn regressed_from(&self, before: &Self) -> bool {
         !self.brep.failures_beyond(&before.brep).is_empty()
             || self
                 .trim_domain_failures
                 .iter()
                 .zip(before.trim_domain_failures)
                 .any(|(after, before)| *after > before)
+            || self.domain_bounds_failures > before.domain_bounds_failures
     }
 }
 
-fn local_check(
+pub(super) fn local_check(
     k: &mut Kernel,
     b: &mut Brep,
     faces: &[FaceId],
@@ -817,24 +851,38 @@ fn local_check(
         .copied()
         .filter(|&f| b.face(f).is_ok())
         .collect();
-    let live_edges: Vec<EdgeId> = edges
+    let mut edge_set: BTreeSet<EdgeId> = edges
         .iter()
         .copied()
         .filter(|&e| b.edge(e).is_ok())
         .collect();
-    let brep = check_brep_local(k, b, CheckLevel::Level2, &live_faces, &live_edges)?;
     let mut edgeuses = BTreeSet::<EdgeuseId>::new();
-    for &e in &live_edges {
-        for &eu in &b.edge(e)?.edgeuses {
-            edgeuses.insert(eu);
-        }
-    }
     for &f in &live_faces {
         for l in face2::loops(b, f, false, None)? {
             if let Some(lu) = b.loop_(l)?.loopuse {
                 for eu in lu1::edgeuses(b, lu, None, None)? {
                     edgeuses.insert(eu);
+                    if let Some(e) = eu1::edge(b, eu)? {
+                        edge_set.insert(e);
+                    }
                 }
+            }
+        }
+    }
+    let live_edges: Vec<EdgeId> = edge_set.into_iter().collect();
+    for &e in &live_edges {
+        for &eu in &b.edge(e)?.edgeuses {
+            edgeuses.insert(eu);
+        }
+    }
+    let brep = check_brep_local(k, b, CheckLevel::Level2, &live_faces, &live_edges)?;
+    let mut domain_bounds_failures = 0usize;
+    for &f in &live_faces {
+        let face = b.face(f)?;
+        if let Some(surface) = face.surface.as_ref() {
+            let natural = surface.natural_uv_domain_with_nurb(k)?;
+            if !face.uv_domain.is_contained_by(&natural, EFF_ZERO) {
+                domain_bounds_failures += 1;
             }
         }
     }
@@ -868,10 +916,15 @@ fn local_check(
     Ok(Some(LocalCheck {
         brep,
         trim_domain_failures,
+        domain_bounds_failures,
     }))
 }
 
-fn rebind_affected_edges(b: &mut Brep, env: &NotifyEnv<'_>, edges: &[EdgeId]) -> Result<()> {
+pub(super) fn rebind_affected_edges(
+    b: &mut Brep,
+    env: &NotifyEnv<'_>,
+    edges: &[EdgeId],
+) -> Result<()> {
     let naming = b.naming();
     if !matches!(naming, NamingScheme::Notify | NamingScheme::Arena) {
         return Ok(());
@@ -925,18 +978,18 @@ pub(super) fn try_non_regressing_local(
 }
 
 #[derive(Clone, Copy)]
-struct EditCheckScope<'a> {
-    watched_edges: &'a [EdgeId],
-    extra_vertices: &'a [VertexId],
-    check_faces: &'a [FaceId],
-    check_edges: &'a [EdgeId],
-    cut: bool,
+pub(super) struct EditCheckScope<'a> {
+    pub(super) watched_edges: &'a [EdgeId],
+    pub(super) extra_vertices: &'a [VertexId],
+    pub(super) check_faces: &'a [FaceId],
+    pub(super) check_edges: &'a [EdgeId],
+    pub(super) cut: bool,
 }
 
 /// Runs `edit` inside a `Brep::with_rollback` transaction, also rolling back `env`'s records and
 /// attributes on refusal or soft error, and rejecting any edit that grows a watched tolerance or
 /// introduces a new local SMLib check failure on the surviving affected faces and edges.
-fn try_certified_edit<T>(
+pub(super) fn try_certified_edit<T>(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
@@ -957,7 +1010,9 @@ fn try_certified_edit<T>(
                 Ok(v) => v,
                 Err(why) => return Ok(Err(why)),
             };
-            rebind_affected_edges(b, env, scope.check_edges)?;
+            let mut rebind_edges = scope.check_edges.to_vec();
+            rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
+            rebind_affected_edges(b, env, &rebind_edges)?;
             if tolerances_grew(b, &tols) {
                 return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
             }
@@ -1002,19 +1057,33 @@ pub fn collapse_short_edge(
     e: EdgeId,
     target: Option<Point3>,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
-    let bound = match short_edge_bound(b, e, target)? {
+    let Some((v, w)) = ends(b, e)? else {
+        return Ok(Err(Refusal::Closed));
+    };
+    let (pv, pw) = (vertex::point(b, v)?, vertex::point(b, w)?);
+    let p = target.unwrap_or_else(|| midpoint(pv, pw));
+    collapse_short_edge_into(k, b, env, e, v, w, p)
+}
+
+fn collapse_short_edge_into(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    removed: VertexId,
+    p: Point3,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let bound = match short_edge_bound(b, e, Some(p))? {
         Ok(found) => found,
         Err(why) => return Ok(Err(why)),
     };
     if !within(bound, edge::tolerance(b, e)?) {
         return Ok(Err(Refusal::TooLong(bound)));
     }
-    let Some((v, w)) = ends(b, e)? else {
-        return Ok(Err(Refusal::Closed));
-    };
-    let (pv, pw) = (vertex::point(b, v)?, vertex::point(b, w)?);
-    let p = target.unwrap_or_else(|| midpoint(pv, pw));
-    let neighbours = match certified_neighbours(k, b, e, v, w, p)? {
+    let ps = vertex::point(b, survivor)?;
+    let survivor_unmoved = ps == p;
+    let neighbours = match certified_neighbours(k, b, e, survivor, removed, p)? {
         Ok(n) => n,
         Err(why) => return Ok(Err(why)),
     };
@@ -1022,7 +1091,7 @@ pub fn collapse_short_edge(
     let mut watched_edges = Vec::new();
     watched_edges.push(e);
     watched_edges.extend_from_slice(&surviving_edges);
-    let mut check_faces = affected_faces(b, &watched_edges, &[v, w])?;
+    let mut check_faces = affected_faces(b, &watched_edges, &[survivor, removed])?;
     let mut deferred = Vec::new();
     for &f in &check_faces {
         if becomes_two_edge_face(b, e, f)? {
@@ -1032,32 +1101,35 @@ pub fn collapse_short_edge(
     if !deferred.is_empty() {
         check_faces.retain(|f| !deferred.contains(f));
     }
-    let moved = bounds::points(pv, p)?;
+    let moved = bounds::points(ps, p)?;
     try_certified_edit(
         k,
         b,
         env,
         EditCheckScope {
             watched_edges: &watched_edges,
-            extra_vertices: &[v, w],
+            extra_vertices: &[survivor, removed],
             check_faces: &check_faces,
             check_edges: &surviving_edges,
             cut: false,
         },
         |k, b, env| {
-            crate::topology::brep::p3::squeeze_edge(k, b, env, e, v)?;
-            let vref = (env.key_of)(EntityRef::Vertex(v));
-            let uref = |vu: VertexuseId| (env.key_of)(EntityRef::Vertexuse(vu));
-            vertex::set_point(
-                b,
-                v,
-                p,
-                &mut *env.records,
-                &mut *env.attributes,
-                env.context.as_deref_mut(),
-                vref,
-                &uref,
-            )?;
+            crate::topology::brep::p3::squeeze_edge(k, b, env, e, survivor)?;
+            if !survivor_unmoved {
+                let vref = (env.key_of)(EntityRef::Vertex(survivor));
+                let uref = |vu: VertexuseId| (env.key_of)(EntityRef::Vertexuse(vu));
+                vertex::set_point(
+                    b,
+                    survivor,
+                    p,
+                    &mut *env.records,
+                    &mut *env.attributes,
+                    env.context.as_deref_mut(),
+                    vref,
+                    &uref,
+                )?;
+            }
+            reset_vertex_gap_caches(b, survivor)?;
             let mut re_ended = Vec::new();
             for (n, c, gaps) in neighbours {
                 edge::replace_3d_curve(b, n, Some(c), env)?;
@@ -1068,8 +1140,8 @@ pub fn collapse_short_edge(
             }
             Ok(Ok(Squeezed {
                 edge: e,
-                survivor: v,
-                removed: w,
+                survivor,
+                removed,
                 bound,
                 moved,
                 re_ended,
@@ -1831,5 +1903,65 @@ mod tests {
 
         let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert!(check.is_valid());
+    }
+
+    #[test]
+    fn collapse_short_edge_into_preserves_unmoved_survivor_neighbours() {
+        use super::*;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p3::edit_brep;
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2e-4, 10.0, 10.0).unwrap();
+        let e0 = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                edge::start_end_vertices(&b, e).ok().is_some_and(|(s, t)| {
+                    if let (Some(vs), Some(vt)) = (s, t) {
+                        vs != vt
+                            && vertex::point(&b, vs)
+                                .unwrap()
+                                .distance(vertex::point(&b, vt).unwrap())
+                                < 1e-3
+                    } else {
+                        false
+                    }
+                })
+            })
+            .unwrap();
+        let (Some(v), Some(w)) = edge::start_end_vertices(&b, e0).unwrap() else {
+            panic!("expected open edge");
+        };
+        let pv = vertex::point(&b, v).unwrap();
+        let n_v = vertex::edges(&b, v, None)
+            .unwrap()
+            .into_iter()
+            .find(|&n| n != e0)
+            .unwrap();
+        let n_v_interval_before = edge::interval(&b, n_v).unwrap();
+
+        for e in b.edge_list().to_vec() {
+            b.edge_mut(e).unwrap().tolerance = 1e-3;
+        }
+        b.vertex_mut(v).unwrap().tolerance = 1e-3;
+        b.vertex_mut(w).unwrap().tolerance = 1e-3;
+        let check_before = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+
+        let squeezed = edit_brep(&mut k, &mut b, |k, b, scope| {
+            collapse_short_edge_into(k, b, scope.env, e0, v, w, pv)
+        })
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(squeezed.survivor, v);
+        assert_eq!(squeezed.removed, w);
+        assert_eq!(squeezed.moved, 0.0);
+        assert!(!squeezed.re_ended.iter().any(|(id, _)| *id == n_v));
+        assert_eq!(edge::interval(&b, n_v).unwrap(), n_v_interval_before);
+        let check_after = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert_eq!(check_after.failures_beyond(&check_before), vec![]);
     }
 }

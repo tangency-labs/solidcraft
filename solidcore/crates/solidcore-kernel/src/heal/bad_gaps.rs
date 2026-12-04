@@ -931,7 +931,8 @@ pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(u
             let edges = vertex::edges(b, v, None)?;
             let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
             if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
-                vertex::set_tolerance(b, v, needed, false, false)
+                vertex::set_tolerance(b, v, needed, false, false)?;
+                super::tolerance_defects::reset_vertex_gap_caches(b, v)
             })? {
                 tightened_vertices += 1;
             }
