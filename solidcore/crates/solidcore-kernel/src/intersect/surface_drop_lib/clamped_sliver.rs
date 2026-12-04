@@ -273,6 +273,8 @@ pub(crate) struct Span {
     pub end: DropPt,
     /// The polygon's tangent scale.
     pub tangent_scale: f64,
+    /// A straightened pole polygon checked against the input curve.
+    pub pole_polygon: Option<[Point2; 4]>,
     /// Whether the span was stretched ([`Span::stretch`]): a stretched span's range
     /// moves only where the stretch is proved over the new range.
     pub stretched: bool,
@@ -294,6 +296,7 @@ impl Span {
             start,
             end,
             tangent_scale: end.t - start.t,
+            pole_polygon: None,
             stretched: false,
         }
     }
@@ -326,7 +329,7 @@ impl Span {
     ) -> Result<Option<Self>> {
         let one_end_common = (from == self.start.t) != (to == self.end.t);
         let contains_own = from <= self.start.t && self.end.t <= to;
-        if !one_end_common || !contains_own {
+        if !one_end_common || !contains_own || self.pole_polygon.is_some() {
             return Ok(None);
         }
         let Some(polygon) =
@@ -357,6 +360,7 @@ impl Span {
             start,
             end,
             tangent_scale: self.tangent_scale,
+            pole_polygon: None,
             stretched: true,
         }))
     }
@@ -649,21 +653,37 @@ pub(crate) fn gap_within(
     to: f64,
     tol_3d: f64,
 ) -> Result<bool> {
+    Ok(gap_bound(k, surface, curve, uv_domain, polygon, from, to, tol_3d)?.is_some())
+}
+
+/// The largest proved gap across the pieces of a span, if every piece is within
+/// the tolerance. The caller can use the remainder to budget later changes.
+#[allow(clippy::too_many_arguments)] // the geometry, the polygon, the range and the tolerance
+pub(super) fn gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv_domain: &Extent2d,
+    polygon: [Point2; 4],
+    from: f64,
+    to: f64,
+    tol_3d: f64,
+) -> Result<Option<f64>> {
     if from.partial_cmp(&to) != Some(Ordering::Less)
         || !from.is_finite()
         || !to.is_finite()
         || tol_3d.partial_cmp(&0.0) != Some(Ordering::Greater)
     {
-        return Ok(false);
+        return Ok(None);
     }
     if !polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(net) = SurfaceNet::of(k, surface) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(cn) = CurveNet::of(curve) else {
-        return Ok(false);
+        return Ok(None);
     };
     let (d_lo, d_hi) = (uv_domain.min(), uv_domain.max());
     let length = Ivl::from(to) - Ivl::from(from);
@@ -691,23 +711,25 @@ pub(crate) fn gap_within(
     };
     let mut stack = vec![(0.0_f64, 1.0_f64)];
     let mut pieces = 0usize;
+    let mut max_gap = 0.0_f64;
     while let Some((a, b)) = stack.pop() {
         k.check_cancelled(GAP_OP)?;
         pieces += 1;
         if pieces > MAX_ENCLOSURE_PIECES {
-            return Ok(false);
+            return Ok(None);
         }
-        if gap_over(a, b).is_some_and(|g| g <= tol_3d) {
+        if let Some(gap) = gap_over(a, b).filter(|&g| g <= tol_3d) {
+            max_gap = max_gap.max(gap);
             continue;
         }
         let mid = 0.5 * (a + b);
         if !(a < mid && mid < b) {
-            return Ok(false);
+            return Ok(None);
         }
         stack.push((mid, b));
         stack.push((a, mid));
     }
-    Ok(true)
+    Ok(Some(max_gap))
 }
 
 #[cfg(test)]
