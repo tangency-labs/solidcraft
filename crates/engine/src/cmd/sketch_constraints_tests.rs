@@ -4565,12 +4565,8 @@ fn midpoint_of_two_lines_ignores_a_suppressed_midpoint() {
     run(&mut s, "sketch.line", json!({"points": [[0, 20], [40, 20]]}));
     run(&mut s, "sketch.constraint.midpoint", json!({"a": "l1", "b": "l2"}));
     let ci = sketch(&s).curve_index("l1").unwrap();
-    let first = sketch(&s)
-        .constraints
-        .iter()
-        .find(|c| matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == ci))
-        .map(|c| c.id.clone())
-        .unwrap();
+    let first =
+        sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == ci)).map(|c| c.id.clone()).unwrap();
     run(&mut s, "sketch.suppress", json!({"constraints": [first]}));
     run(&mut s, "sketch.constraint.midpoint", json!({"a": "l1", "b": "l3"}));
     let sk = sketch(&s);
@@ -4637,7 +4633,13 @@ fn unlinking_a_curve_group_ignores_a_suppressed_equal() {
     run(&mut s, "sketch.constraint.equal", json!({"a": "c2", "b": "c3"}));
     let sk = sketch(&s);
     let (c2, c3) = (sk.curve_index("c2").unwrap(), sk.curve_index("c3").unwrap());
-    let tail = sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Equal { a, b } if (a, b) == (c2, c3) || (a, b) == (c3, c2))).unwrap().id.clone();
+    let tail = sk
+        .constraints
+        .iter()
+        .find(|c| matches!(c.kind, ConstraintKind::Equal { a, b } if (a, b) == (c2, c3) || (a, b) == (c3, c2)))
+        .unwrap()
+        .id
+        .clone();
     run(&mut s, "sketch.suppress", json!({"constraints": [tail]}));
     let r = run(&mut s, "sketch.unlink_curve_group", json!({"curve": "c2", "kind": "equal"}));
     assert_eq!(ids(&r["added"]), Vec::<String>::new(), "{r}");
