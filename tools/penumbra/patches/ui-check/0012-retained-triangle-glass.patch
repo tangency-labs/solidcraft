@@ -1,0 +1,454 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -1,5 +1,6 @@
+ //! Opt-in Render v2 image executor. Not registered by any app or used as a fallback.
+ mod caustic_receiver;
++mod closed_mesh;
+ mod core;
+ mod preview_capture;
+ mod prism;
+@@ -263,6 +264,7 @@
+     lo: V3,
+     hi: V3,
+     prism_planes: Option<[[f32; 4]; 5]>,
++    mesh: bool,
+ }
+ // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
+ const OPTICAL_VOLUME_CAP: usize = 4;
+@@ -278,7 +280,11 @@
+     if candidates.len() > OPTICAL_VOLUME_CAP {
+         return Err(scene_error("Penumbra admits at most four certified optical bodies"));
+     }
+-    candidates.into_iter().map(|index| optical_volume(scene, index, request, o)).collect()
++    let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o)).collect::<Result<Vec<_>>>()?;
++    if volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
++        return Err(scene_error("Penumbra permits one general closed mesh without other optical volumes"));
++    }
++    Ok(volumes)
+ }
+ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o: JobOptions) -> Result<OpticalVolume> {
+     let b = &scene.meshes[index];
+@@ -302,8 +308,13 @@
+         return Err(invalid("Penumbra dispersion requires a sample count divisible by three"));
+     }
+ 
+-    if !matches!(b.mesh.triangles.len(), 8 | 12) {
+-        return Err(scene_error("Penumbra glass requires a certified cuboid or triangular prism"));
++    let n = b.mesh.triangles.len();
++    let mesh = (13..=closed_mesh::MAX_FACES).contains(&n);
++    if !mesh && !matches!(n, 8 | 12) {
++        return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
++    }
++    if mesh && (model.roughness != 0.0 || indices[0] != indices[2]) {
++        return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
+     }
+     if request.transparent_background
+         || request.camera.fov <= 0.0
+@@ -315,7 +326,7 @@
+         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
+     {
+         return Err(scene_error(
+-            "Penumbra glass requires a certified cuboid or triangular prism, pinhole perspective, 3+ bounces and opaque output; no volume scattering or straight transparent shadows",
++            "Penumbra glass requires a certified boundary, pinhole perspective, 3+ bounces and opaque output; no volume scattering or straight transparent shadows",
+         ));
+     }
+     let bounds = b.mesh.bounds();
+@@ -347,6 +358,7 @@
+         lo,
+         hi,
+         prism_planes: None,
++        mesh,
+     })
+ }
+ fn lower_scene(scene: &ProductScene, origin: Vec3, n: usize, compensation: bool, optical: &mut [OpticalVolume], cancel: &CancelToken) -> Result<Vec<Triangle>> {
+@@ -419,7 +431,9 @@
+         }
+         if let Some(glass) = glass_here {
+             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
+-            if vertices.len() == 8 {
++            if glass.mesh {
++                closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
++            } else if vertices.len() == 8 {
+                 let mesh: Vec<_> = vertices.iter().map(|t| t.map(|p| p.map(f64::from))).collect();
+                 let planes = prism::certify_prism_triangles(&mesh)
+                     .and_then(|prism| prism.gpu_planes(glass.eye))
+@@ -496,7 +510,12 @@
+     for v in [request.width, request.height, o.seed, 0] {
+         b.extend_from_slice(&v.to_le_bytes());
+     }
+-    for v in [glass.len() as u32, u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2])), 0, 0] {
++    for v in [
++        glass.len() as u32,
++        u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2])),
++        glass.iter().find(|g| g.mesh).map_or(0, |g| (g.body + 1) as u32),
++        0,
++    ] {
+         b.extend_from_slice(&v.to_le_bytes());
+     }
+     for g in (0..OPTICAL_VOLUME_CAP).map(|k| glass.get(k)) {
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -10,7 +10,7 @@
+     eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, back: vec4<f32>,
+     sun: vec4<f32>, sun_rgb: vec4<f32>, environment: vec4<f32>,
+     dims: vec4<u32>, // width, height, seed, ordinal
+-    optical_meta: vec4<u32>, // count and any-dispersion flag
++    optical_meta: vec4<u32>, // count, any-dispersion flag and optional triangle-shell occurrence
+     optical: array<OpticalVolume, 4>,
+ };
+ struct Triangle {
+@@ -190,9 +190,28 @@
+     }
+     return result;
+ }
+-fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32) -> Hit {
++// Shared-edge projected intersection for the exact F32 uploaded shell.
++fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32)->f32 {
++    let xy=select(0u,1u,abs(d.y)>abs(d.x));
++    let kz=select(xy,2u,abs(d.z)>abs(d[xy]));
++    let kx=(kz+1u)%3u;
++    let ky=(kx+1u)%3u;
++    let sx=d[kx]/d[kz]; let sy=d[ky]/d[kz];
++    let a=t.a.xyz-o; let b=t.b.xyz-o; let c=t.c.xyz-o;
++    let ax=a[kx]-sx*a[kz]; let ay=a[ky]-sy*a[kz];
++    let bx=b[kx]-sx*b[kz]; let by=b[ky]-sy*b[kz];
++    let cx=c[kx]-sx*c[kz]; let cy=c[ky]-sy*c[kz];
++    let u=bx*cy-by*cx; let v=cx*ay-cy*ax; let w=ax*by-ay*bx;
++    if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
++    let det=u+v+w;
++    if det==0.0 {return end;}
++    let dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);
++    return select(end,dist,dist>EPS && dist<end);
++}
++fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32) -> Hit {
+     var result=Hit(end,MISS,0u);
+     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
++        if u32(camera.optical[slot].lo.w)==camera.optical_meta.z {continue;}
+         // With disjoint supports, an interior ray must first exit its own volume.
+         if medium>0.0 && camera.optical[slot].lo.w!=medium {continue;}
+         let hit=glass_boundary(o,d,result.distance,medium>0.0,slot);
+@@ -209,8 +228,13 @@
+             for(var i=0u;i<node.count;i++) {
+                 let index=node.start+i;
+                 let t=triangles[index];
+-                if camera.optical_meta.x>0u && t.glass.w>0.0 {continue;}
+-                let dist=triangle_hit(t,o,d,result.distance);
++                var dist=result.distance;
++                if camera.optical_meta.x>0u && t.glass.w>0.0 {
++                    if u32(t.a.w)!=camera.optical_meta.z || index==excluded {continue;}
++                    dist=shell_triangle_hit(t,o,d,result.distance);
++                } else {
++                    dist=triangle_hit(t,o,d,result.distance);
++                }
+                 if dist<result.distance {result=Hit(dist,index,0u);if any {return result;}}
+             }
+         } else {
+@@ -396,7 +420,7 @@
+ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
+     if id.x>=atomicLoad(&incoming.size){return;}
+     let i=incoming.ids[id.x]; var ray=rays[i];
+-    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w);
++    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y);
+     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
+     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
+     // The diffuse/rough continuations already account for directly visible
+@@ -503,6 +527,18 @@
+             var snapped=clamp(ray.hit.xyz,camera.optical[slot].lo.xyz,camera.optical[slot].hi.xyz);
+             snapped[glass_face/2u]=select(camera.optical[slot].lo[glass_face/2u],camera.optical[slot].hi[glass_face/2u],(glass_face&1u)!=0u);
+             ray.o=vec4(snapped,ray.o.w);
++        } else if u32(occurrence)==camera.optical_meta.z && camera.optical_meta.z>0u {
++            // Snap the intersection onto the actual primitive and exclude that
++            // primitive for the next crossing. Do not lose absorption distance
++            // by nudging the origin an arbitrary amount through the glass.
++            let p0=triangles[ray.state.y].a.xyz;
++            let abs_n=abs(n0);
++            let xy=select(0u,1u,abs_n.y>abs_n.x);
++            let k=select(xy,2u,abs_n.z>abs_n[xy]);
++            var delta=ray.hit.xyz-p0;
++            delta[k]=0.0;
++            delta[k]=-dot(delta,n0)/n0[k];
++            ray.o=vec4(p0+delta,ray.o.w);
+         } else {
+             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
+         }
+@@ -663,7 +699,7 @@
+     if id.x>=atomicLoad(&incoming.size){return;}
+     let i=incoming.ids[id.x];var ray=rays[i];
+     if ray.state.z==0u {return;}
+-    let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0);ray.state.w|=h.error;
++    let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,MISS);ray.state.w|=h.error;
+     if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}
+     rays[i]=ray;
+ }
+--- a/crates/gpu/src/wavefront/guide_primary.wgsl
++++ b/crates/gpu/src/wavefront/guide_primary.wgsl
+@@ -23,7 +23,7 @@
+         o=camera.eye.xyz;
+         d=normalize(offset-camera.back.xyz);
+     }
+-    let h=trace(o,d,FAR,false,0.0);
++    let h=trace(o,d,FAR,false,0.0,MISS);
+     if h.error!=0u { guide_pixels[i]=GuidePixel(vec4(-1.0),vec4(0u)); return; }
+     // This bounded guide does not represent refracted surface endpoints.
+     if h.index==MISS || h.index>=GLASS_SIDE_BASE {return;}
+--- /dev/null
++++ b/crates/gpu/src/wavefront/closed_mesh.rs
+@@ -0,0 +1,167 @@
++//! Small exact-coordinate closed boundary certificate for the experimental
++//! wavefront producer. Robust contact predicates are shared with GPU Path.
++//! No tolerance welding, geometry repair, or fallback to an analytic proxy.
++use super::core::V3;
++use solidcraft_geom::Vec3Geom;
++use solidcraft_kernel_api::Vec3;
++use solidcraft_render::{
++    job::{CancelToken, ErrorCode, JobError, Result},
++    optical_boundary::forbidden_contact,
++};
++use std::collections::{BTreeMap, BTreeSet};
++
++pub(super) const MAX_FACES: usize = 128;
++
++fn invalid(detail: &str) -> JobError {
++    JobError::new(ErrorCode::InvalidScene, format!("Penumbra closed mesh: {detail}"))
++}
++fn key(p: V3) -> [u32; 3] {
++    p.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
++}
++fn geometric(p: V3) -> Vec3 {
++    Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
++}
++fn visit(edges: &[Vec<usize>], origin: usize) -> BTreeSet<usize> {
++    let mut stack = vec![origin];
++    let mut seen = BTreeSet::new();
++    while let Some(i) = stack.pop() {
++        if seen.insert(i) {
++            stack.extend(edges[i].iter().copied());
++        }
++    }
++    seen
++}
++
++pub(super) fn certify(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<()> {
++    cancel.check()?;
++    if !(13..=MAX_FACES).contains(&input.len()) {
++        return Err(invalid("requires 13..128 retained triangles"));
++    }
++    if (0..3).any(|k| lo[k] < -256.0 || hi[k] > 256.0 || hi[k] - lo[k] < 0.25)
++        || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01)
++    {
++        return Err(invalid("camera outside bounds and a bounded camera-relative shell are required"));
++    }
++    let mut raw = Vec::with_capacity(input.len());
++    let mut corners = BTreeMap::new();
++    let mut edges = BTreeMap::<(usize, usize), Vec<(usize, bool)>>::new();
++    let mut incident = BTreeMap::<usize, Vec<usize>>::new();
++    let mut volume6: f64 = 0.0;
++    let center = geometric(lo);
++    for (f, &p) in input.iter().enumerate() {
++        cancel.check()?;
++        if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
++            return Err(invalid("nonfinite coordinate or inexact bounds"));
++        }
++        let [a, b, c] = p.map(geometric);
++        if (b-a).cross(c-a).len() <= 1e-8 {
++            return Err(invalid("degenerate or undersized retained triangle"));
++        }
++        raw.push([a, b, c]);
++        volume6 += (a-center).dot((b-center).cross(c-center));
++        let ids = p.map(|p| {
++            let at = corners.len();
++            *corners.entry(key(p)).or_insert(at)
++        });
++        for i in ids { incident.entry(i).or_default().push(f); }
++        for (u, v) in [(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
++            let sides = edges.entry((u.min(v),u.max(v))).or_default();
++            if sides.len() == 2 { return Err(invalid("nonmanifold edge")); }
++            sides.push((f, u < v));
++        }
++    }
++    let mut faces = vec![Vec::new(); input.len()];
++    let mut vertex_links = BTreeMap::<usize, Vec<(usize,usize)>>::new();
++    for ((a,b), sides) in edges {
++        let [(f, a_dir), (g, b_dir)] = sides.as_slice() else {
++            return Err(invalid("open or nonidentical triangle seam"));
++        };
++        if a_dir == b_dir { return Err(invalid("inconsistent boundary winding")); }
++        faces[*f].push(*g);
++        faces[*g].push(*f);
++        for id in [a,b] { vertex_links.entry(id).or_default().push((*f,*g)); }
++    }
++    if visit(&faces, 0).len() != input.len() { return Err(invalid("more than one closed shell")); }
++    for (v, around) in incident {
++        let mut link = vec![Vec::new(); input.len()];
++        for &(f,g) in &vertex_links[&v] {
++            link[f].push(g);
++            link[g].push(f);
++        }
++        if around.iter().any(|&f| link[f].len()!=2) || visit(&link, around[0]).len()!=around.len() {
++            return Err(invalid("pinched boundary vertex"));
++        }
++    }
++    if !volume6.is_finite() || volume6 <= 1e-6 {
++        return Err(invalid("outward boundary with positive volume is required"));
++    }
++    for (i,&tri) in raw.iter().enumerate() {
++        cancel.check()?;
++        for &other in &raw[..i] {
++            if forbidden_contact(tri, other, true) {
++                return Err(invalid("self-intersection or non-topological contact"));
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn tetra() -> Vec<[V3;3]> {
++        let v = [[0.0,0.0,0.0],[8.0,0.0,0.0],[0.0,8.0,0.0],[0.0,0.0,8.0]];
++        let mid = |a:V3,b:V3| std::array::from_fn(|k|(a[k]+b[k])*0.5);
++        let mut mesh = Vec::new();
++        for tri in [[0,2,1],[0,1,3],[0,3,2],[1,2,3]] {
++            let [a,b,c]=tri.map(|k|v[k]);
++            let (ab,bc,ca)=(mid(a,b),mid(b,c),mid(c,a));
++            mesh.extend([[a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca]]);
++        }
++        mesh
++    }
++    fn check(tris:&[[V3;3]]) -> Result<()> {
++        certify(tris,[-10.0,3.0,2.0],[0.0;3],[8.0;3],&CancelToken::default())
++    }
++    fn rejects(tris:&[[V3;3]], detail:&str) {
++        let msg=check(tris).unwrap_err().to_string();
++        assert!(msg.contains(detail),"{msg}");
++    }
++    #[test]
++    fn exact_closed_positive_shell() {
++        let mut t=tetra();
++        t[0][0][0]=-0.0;
++        check(&t).unwrap();
++    }
++    #[test]
++    fn open_shell_is_not_repaired() {
++        let mut t=tetra();
++        t.pop();
++        rejects(&t,"open or nonidentical");
++    }
++    #[test]
++    fn micrometer_crack_is_not_welded() {
++        let mut t=tetra();
++        t[0][0][0]=0.0000005;
++        rejects(&t,"open or nonidentical");
++    }
++    #[test]
++    fn inverted_faces_or_shell_refused() {
++        let mut t=tetra();
++        t[0].swap(1,2);
++        rejects(&t,"inconsistent boundary winding");
++        for face in &mut t[1..] { face.swap(1,2); }
++        rejects(&t,"positive volume");
++    }
++    #[test]
++    fn overlapping_duplicate_face_refused() {
++        let mut t=tetra();
++        t.push(t[0]);
++        rejects(&t,"nonmanifold edge");
++    }
++    #[test]
++    fn rejects_interior_camera() {
++        let e=certify(&tetra(),[2.0;3],[0.0;3],[8.0;3],&CancelToken::default()).unwrap_err();
++        assert!(e.to_string().contains("camera outside bounds"));
++    }
++}
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_closed_mesh_cad.rs
+@@ -0,0 +1,88 @@
++//! True retained-triangle optics on a concave SolidCraft extrusion.
++use serde_json::{Value, json};
++use solidcraft_engine::Session;
++use solidcraft_gpu::wavefront;
++use solidcraft_render::job::{CpuHost, JobId, Phase};
++use std::{error::Error, fs, path::Path, time::Duration};
++
++fn capture(s: &mut Session, params: &Value, out: &Path, name: &str) -> Result<(), Box<dyn Error>> {
++    let checked = s.execute("render.preflight", params)?;
++    if checked["resolved"]["executor"] != wavefront::EXECUTOR_ID {
++        return Err(format!("expected V2: {checked}").into());
++    }
++    let started = s.execute("render.start", params)?;
++    let id: JobId = serde_json::from_value(started["job"].clone())?;
++    let status = s.render_job_handle(id)?.wait_timeout(Duration::from_secs(120))?;
++    if status.progress.phase != Phase::Completed {
++        return Err(format!("{name}: {:?}", status.error).into());
++    }
++    s.execute("render.export", &json!({"job":id,"path":out.join(format!("{name}.png")),"format":"png"}))?;
++    s.execute("render.export", &json!({"job":id,"path":out.join(format!("{name}.exr")),"format":"exr"}))?;
++    fs::write(out.join(format!("{name}.json")), serde_json::to_vec_pretty(&s.execute("render.status", &json!({"job":id}))?)?)?;
++    Ok(())
++}
++fn refuse(s: &mut Session, params: &Value, expected: &str) -> Result<(), Box<dyn Error>> {
++    for command in ["render.preflight", "render.start"] {
++        match s.execute(command, params) {
++            Err(e) if e.to_string().contains(expected) => {}
++            other => return Err(format!("{command} expected {expected:?}; got {other:?}").into()),
++        }
++    }
++    Ok(())
++}
++fn main() -> Result<(), Box<dyn Error>> {
++    let output=std::env::args_os().nth(1).ok_or("usage: penumbra_closed_mesh_cad NEW_OUTPUT_DIR")?;
++    fs::create_dir(&output)?;
++    let out=fs::canonicalize(output)?;
++    let mut scene=Session::default();
++    scene.set_render_job_host(Some(CpuHost::cooperative()))?;
++    scene.register_render_job_host(wavefront::host()?)?;
++    scene.execute("sketch.create",&json!({"plane":"XY","name":"Re-entrant optical section"}))?;
++    scene.execute("sketch.line",&json!({"points":[[0,0],[32,0],[32,10],[14,10],[14,24],[0,24]],"closed":true}))?;
++    scene.execute("sketch.finish",&json!({}))?;
++    scene.execute("solid.extrude",&json!({"distance":18, "body_name":"Stepped glass"}))?;
++    let geometry = scene.execute("render.scene",&json!({}))?;
++    let bodies=geometry["bodies"].as_array().ok_or("missing bodies")?;
++    assert_eq!(bodies.len(),1);
++    let tris = bodies[0]["triangles"].as_u64().ok_or("missing triangles")?;
++    assert!((13..=128).contains(&tris), "{geometry}");
++    fs::write(out.join("geometry.json"), serde_json::to_vec_pretty(&geometry)?)?;
++    let mut params=json!({
++       "progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":12,"seed":37,"linear_exr":true,
++       "lighting":{"environment":[1,1,1]},
++       "settings":{"width":65,"height":55,"camera":{"target":[16,12,9],"yaw":std::f64::consts::FRAC_PI_2,
++           "pitch":0,"distance":90,"fov":0.34}},
++       "raytrace":{"dielectrics":[{"body_index":0,"body_name":"Stepped glass","boundary":"closed_mesh","ior":1,
++                                  "absorption_per_mm":[0,0,0],"thickness_mm":0}]}
++    });
++    capture(&mut scene,&params,&out,"clear")?;
++    params["raytrace"]["dielectrics"][0]["absorption_per_mm"]=json!([0.038,0.015,0.004]);
++    capture(&mut scene,&params,&out,"absorbing")?;
++    let mut bad=params.clone();
++    bad["raytrace"]["dielectrics"][0]["shadow_transmission"]=json!(true);
++    refuse(&mut scene,&bad,"straight transparent shadows")?;
++    let mut bad=params.clone();
++    bad["settings"]["camera"]["distance"]=json!(5);
++    refuse(&mut scene,&bad,"camera outside bounds")?;
++    let mut bad=params.clone();
++    bad["raytrace"]["dielectrics"][0]["ior"]=json!(1.52);
++    bad["raytrace"]["dielectrics"][0]["model"]=json!({"roughness":0.25});
++    refuse(&mut scene,&bad,"polished nondispersive glass")?;
++    fs::write(out.join("oracle-parameters.json"), serde_json::to_vec_pretty(&params)?)?;
++    scene.execute("solid.box",&json!({"length":100,"width":100,"height":2,"corner":[-30,-35,-3],
++        "body_name":"Slate stage","operation":"new"}))?;
++    scene.execute("appearance.assign",&json!({"bodies":["Slate stage"],"color":"#3f5276","opacity":1}))?;
++    params["samples"]=json!(48);
++    params["settings"]=json!({"width":256,"height":176,"camera":{
++        "target":[13,12,7],"yaw":-0.77,"pitch":0.77,"distance":100,"fov":0.49}});
++    params["lighting"]=json!({"environment":[0.15,0.2,0.27],"area_lights":[
++         {"center":[-36,-35,62],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
++         {"center":[45,35,52],"u":[0,13,0],"v":[14,0,0],"radiance":[3.2,4.1,5.7]},
++         {"center":[40,-22,35],"u":[-16,0,0],"v":[0,1,7],"radiance":[2.0,3.8,5.6]}]});
++    params["raytrace"]["dielectrics"][0]["ior"]=json!(1.52);
++    params["raytrace"]["dielectrics"][0]["absorption_per_mm"]=json!([0.028,0.004,0.018]);
++    capture(&mut scene,&params,&out,"closed-mesh")?;
++    fs::write(out.join("parameters.json"), serde_json::to_vec_pretty(&params)?)?;
++    fs::write(out.join("OPUS-Shape-Study.solidcraft"),solidcraft_io::write_design_container(&scene.doc)?)?;
++    Ok(())
++}

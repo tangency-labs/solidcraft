@@ -1,0 +1,41 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -721,15 +721,23 @@
+         let ab=vec2<f32>(random(&direct_rng),random(&direct_rng))*2.0-1.0;
+         var destination=vec4(light.position.xyz+light.u.xyz*ab.x+light.v.xyz*ab.y,1.0);
+         var proposal_weight=0.0;
+-        // A glossy isotropic conductor with a reflected mirror ray landing on the
+-        // selected rectangle is the narrow regression-tested footprint. Points,
+-        // rough/anisotropic/compensated conductors, and off-panel reflections do not change.
+-        if !opaque_dielectric && !mixed_metal && light.rgb.w>0.0 && area>0.0 && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
++        var proposal_frame=ggx_frame;
++        var glossy_weight=0.0;
++        // A narrow coat proposal shares the uniform panel's support. It is
++        // sampled only when the mirror direction lands on the chosen panel.
++        // Leave the previous pure glossy-conductor lane and its RNG intact.
++        if opaque_coat && t.glass.y<=0.0625 {
++            proposal_frame=SurfaceFrame(ggx_frame.n,ggx_frame.t,ggx_frame.b,vec2(t.glass.y));
++            glossy_weight=t.glass.x*0.5;
++        } else if !opaque_dielectric && !mixed_metal && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
++            glossy_weight=0.5;
++        }
++        if glossy_weight>0.0 && light.rgb.w>0.0 && area>0.0 {
+             let ideal=reflect(-v,n);
+             if dot(ideal,n)>0.0 && hit_analytic_rect(ray.hit.xyz,ideal,light).w>0.0 {
+-                proposal_weight=0.5;
++                proposal_weight=glossy_weight;
+                 if random(&direct_rng)<proposal_weight {
+-                    let h=ggx_half_normal(ggx_frame,v,vec2(random(&direct_rng),random(&direct_rng)));
++                    let h=ggx_half_normal(proposal_frame,v,vec2(random(&direct_rng),random(&direct_rng)));
+                     let l=reflect(-v,h);
+                     destination=hit_analytic_rect(ray.hit.xyz,l,light);
+                 }
+@@ -749,7 +757,7 @@
+                 if proposal_weight>0.0 {
+                     // geometry = 1/p_area. Use 1/((1-w)p_area+w*p_VNDF),
+                     // independent of which proposal produced this endpoint.
+-                    geometry/=mix(1.0,ggx_pdf_iso(ggx_frame,v,omega)*geometry,proposal_weight);
++                    geometry/=mix(1.0,ggx_pdf_iso(proposal_frame,v,omega)*geometry,proposal_weight);
+                 }
+                 // Inverse selection PMF. Rectangles are non-geometric emitters
+                 // sampled only here; no overlap with BRDF sampling of the emitter.

@@ -1,0 +1,215 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -258,6 +258,17 @@
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+ 
++/// Three placements in an isolated matched area-light benchmark.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub enum OpusAreaStop {Open,Before,After}
++
++#[doc(hidden)]
++pub fn opus_area_stop_fixture_host(flux_watts:Vec<f32>,stop:OpusAreaStop)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_area_stop(flux_watts,stop)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+ #[doc(hidden)]
+ pub fn opus_combined_adaptive_host(flux_watts: Vec<f32>,step:u32,yaw:i8,budget:Vec<u8>)->Result<ImageHost>{
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -14,7 +14,10 @@
+ const OPUS_SIDE: f64 = 128.0;
+ const OPUS_NAME: &str = "Opus rotor directional receiver";
+ #[derive(Clone,Copy)]
+-enum Screen { LegacyX, OpusRotorY, OpusPairedY { geometry: &'static str } }
++enum Screen {
++    LegacyX, OpusRotorY, OpusPairedY { geometry: &'static str },
++    OpusStoppedY { geometry:&'static str, stop:super::OpusAreaStop },
++}
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
+@@ -159,6 +162,23 @@
+         Self::from_flux(flux_watts,Screen::OpusPairedY { geometry })
+     }
+ 
++    pub(super) fn opus_area_stop(
++        flux:Vec<f32>, stop:super::OpusAreaStop
++    )->Result<Self>{
++        let geometry="966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e";
++        let (screen,expected)=match stop {
++            super::OpusAreaStop::Open => (Screen::OpusPairedY{geometry},"ff5f1a95b83f1fd28d10eadbdf9602b5766dd14968706e1585c3cd0f81c058be"),
++            super::OpusAreaStop::Before => (Screen::OpusStoppedY{geometry,stop},"cfb6a26babb6a66e7ea5ed0f216a8a40667d4bf74d205144998063b070aa76da"),
++            super::OpusAreaStop::After => (Screen::OpusStoppedY{geometry,stop},"32d67b576f0652176c62b653d297b88c908ac1f83bc3ab02fce8e3cb0e9203ab"),
++        };
++        let mut digest=Sha256::new();
++        for v in &flux {digest.update(v.to_le_bytes());}
++        if format!("{:x}",digest.finalize())!=expected{
++            return Err(invalid("Opus area stop requires the independently traced map for its placement"));
++        }
++        Self::from_flux(flux,screen)
++    }
++
+     pub(super) fn opus_adaptive(flux: Vec<f32>, step:u32, yaw:i8, budget:Vec<u8>) -> Result<Self> {
+         let expected=match step {
+             0 => "e85de54b99dc2e7f53a19a86739ff250920dda68b417161f8587fc2f15904ea2",
+@@ -182,7 +202,7 @@
+         self.adaptive.as_ref().map(|(_,b)|b.clone())
+     }
+ 
+-    pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
++    pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. } | Screen::OpusStoppedY { .. }) }
+ 
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+@@ -210,8 +230,25 @@
+                 && l.area_lights.iter().next().is_none() && l.directional_lights.is_empty()) {
+             return Err(invalid("Opus directional receiver owns all lighting; camera lights must be explicitly empty"));
+         }
+-        let body = match (self.screen, scene.meshes.as_slice()) {
+-            (Screen::OpusPairedY { geometry }, [receiver, rotor]) => {
++        let meshes=if let Screen::OpusStoppedY{stop,..}=self.screen {
++            let [_,_,blocker]=scene.meshes.as_slice() else {
++                return Err(scene_error("Opus area stop requires the certified black blocker"));
++            };
++            let (lo,hi)=match stop {
++                super::OpusAreaStop::Before=>([38.,-128.,84.],[59.,-125.,120.]),
++                super::OpusAreaStop::After=>([57.,-59.,78.],[70.,-56.,121.]),
++                super::OpusAreaStop::Open=>return Err(scene_error("unexpected blocker for the open area fixture")),
++            };
++            if blocker.name!="Opus area-light black stop" || blocker.opacity!=1.0 || blocker.color!=[0;3]
++                || blocker.surface.is_some() || blocker.transmission.is_some() || !blocker.faces.is_empty()
++                || blocker.mesh.triangles.len()!=12 || blocker.mesh.positions.is_empty() {
++                return Err(scene_error("Opus area stop requires an opaque black matte blocker"));
++            }
++            certify_box(blocker,lo,hi).map_err(|_|scene_error("Opus area stop placement or topology differs"))?;
++            &scene.meshes[..2]
++        }else{scene.meshes.as_slice()};
++        let body = match (self.screen, meshes) {
++            (Screen::OpusPairedY { geometry } | Screen::OpusStoppedY { geometry,.. }, [receiver, rotor]) => {
+                 let t = solidcraft_render::transmission::Transmission::new(
+                     super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
+                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(
+@@ -259,60 +296,13 @@
+         } else {
+             ([CENTRE_X, -SIDE/2.0, -SIDE/2.0],[CENTRE_X+THICKNESS,SIDE/2.0,SIDE/2.0])
+         };
+-        let mut corners = Vec::new();
+-        for p in &body.mesh.positions {
+-            let mut bits = 0u8;
+-            for (dim, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+-                if (x - min[dim]).abs() <= TOLERANCE {
+-                    continue;
+-                }
+-                if (x - max[dim]).abs() > TOLERANCE || !x.is_finite() {
+-                    return Err(scene_error("optical fixture receiver moved or is not the certified box"));
+-                }
+-                bits |= 1 << dim;
+-            }
+-            corners.push(bits);
+-        }
+-        let mut faces: [Vec<u8>; 6] = Default::default();
+-        for tri in &body.mesh.triangles {
+-            let mut m = [0u8; 3];
+-            for (dst, i) in m.iter_mut().zip(tri) {
+-                *dst = *corners.get(*i as usize).ok_or_else(|| scene_error("invalid receiver triangle"))?;
+-            }
+-            if m[0] == m[1] || m[1] == m[2] || m[0] == m[2] {
+-                return Err(scene_error("degenerate receiver triangle"));
+-            }
+-            let a = m[0] ^ m[1];
+-            let b = m[0] ^ m[2];
+-            let common = (!(a | b)) & 7;
+-            if common.count_ones() != 1 {
+-                return Err(scene_error("receiver triangle is not a certified box face"));
+-            }
+-            let axis = common.trailing_zeros() as usize;
+-            let high = (m[0] & common != 0) as usize;
+-            let v = m.map(|mask| std::array::from_fn(|d| f32::from((mask >> d) & 1)));
+-            let n = core::cross(core::sub(v[1], v[0]), core::sub(v[2], v[0]));
+-            if (if high == 1 { n[axis] } else { -n[axis] }) <= 0.0 {
+-                return Err(scene_error("receiver has an inward-oriented face"));
+-            }
+-            faces[2 * axis + high].push(m.iter().fold(0u8, |bits, c| bits | (1 << c)));
+-        }
+-        for parts in &faces {
+-            if parts.len() != 2 || (parts[0] | parts[1]).count_ones() != 4 {
+-                return Err(scene_error("receiver box face is incomplete"));
+-            }
+-            let diagonal = parts[0] & parts[1];
+-            if (diagonal.count_ones() != 2) || ((diagonal.trailing_zeros() ^ (7 - diagonal.leading_zeros())).count_ones() != 2) {
+-                return Err(scene_error("receiver face triangles do not share a diagonal"));
+-            }
+-        }
+-        Ok(())
++        certify_box(body,min,max)
+     }
+ 
+     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {
+         let (p, signed_side)=match self.screen {
+             Screen::LegacyX => ([CENTRE_X,0.0,0.0],SIDE),
+-            Screen::OpusRotorY | Screen::OpusPairedY { .. } => (OPUS_CENTRE,-OPUS_SIDE),
++            Screen::OpusRotorY | Screen::OpusPairedY { .. } | Screen::OpusStoppedY { .. } => (OPUS_CENTRE,-OPUS_SIDE),
+         };
+         let delta = bounded(super::Vec3::new(p[0],p[1],p[2]) - request.camera.target)?;
+         let mut bytes = Vec::with_capacity(16 + 4 * NX * NX);
+@@ -326,3 +316,56 @@
+         Ok(bytes)
+     }
+ }
++
++
++/// Six outward complete planar faces; validates triangle orientation and coverage.
++fn certify_box(body:&solidcraft_render::ProductMesh,min:[f64;3],max:[f64;3])->Result<()> {
++    let mut corners = Vec::new();
++    for p in &body.mesh.positions {
++        let mut bits = 0u8;
++        for (dim, x) in [p.x, p.y, p.z].into_iter().enumerate() {
++            if (x - min[dim]).abs() <= TOLERANCE {
++                continue;
++            }
++            if (x - max[dim]).abs() > TOLERANCE || !x.is_finite() {
++                return Err(scene_error("optical fixture receiver moved or is not the certified box"));
++            }
++            bits |= 1 << dim;
++        }
++        corners.push(bits);
++    }
++    let mut faces: [Vec<u8>; 6] = Default::default();
++    for tri in &body.mesh.triangles {
++        let mut m = [0u8; 3];
++        for (dst, i) in m.iter_mut().zip(tri) {
++            *dst = *corners.get(*i as usize).ok_or_else(|| scene_error("invalid receiver triangle"))?;
++        }
++        if m[0] == m[1] || m[1] == m[2] || m[0] == m[2] {
++            return Err(scene_error("degenerate receiver triangle"));
++        }
++        let a = m[0] ^ m[1];
++        let b = m[0] ^ m[2];
++        let common = (!(a | b)) & 7;
++        if common.count_ones() != 1 {
++            return Err(scene_error("receiver triangle is not a certified box face"));
++        }
++        let axis = common.trailing_zeros() as usize;
++        let high = (m[0] & common != 0) as usize;
++        let v = m.map(|mask| std::array::from_fn(|d| f32::from((mask >> d) & 1)));
++        let n = core::cross(core::sub(v[1], v[0]), core::sub(v[2], v[0]));
++        if (if high == 1 { n[axis] } else { -n[axis] }) <= 0.0 {
++            return Err(scene_error("receiver has an inward-oriented face"));
++        }
++        faces[2 * axis + high].push(m.iter().fold(0u8, |bits, c| bits | (1 << c)));
++    }
++    for parts in &faces {
++        if parts.len() != 2 || (parts[0] | parts[1]).count_ones() != 4 {
++            return Err(scene_error("receiver box face is incomplete"));
++        }
++        let diagonal = parts[0] & parts[1];
++        if (diagonal.count_ones() != 2) || ((diagonal.trailing_zeros() ^ (7 - diagonal.leading_zeros())).count_ones() != 2) {
++            return Err(scene_error("receiver face triangles do not share a diagonal"));
++        }
++    }
++    Ok(())
++}

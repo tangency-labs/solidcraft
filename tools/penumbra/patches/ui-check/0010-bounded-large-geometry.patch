@@ -1,0 +1,276 @@
+diff --git a/crates/gpu/src/wavefront/mod.rs b/crates/gpu/src/wavefront/mod.rs
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -22,6 +22,8 @@
+ 
+ const LIMITS: RenderLimits = RenderLimits { max_dimension: 1024, max_pixels: 524_288, max_scratch_bytes: 256 << 20 };
+ const LIMIT_TRIANGLES: u64 = 150_000;
++pub const LARGE_GEOMETRY_BENCHMARK_TRIANGLES: u64 = 750_000;
++const LARGE_GEOMETRY_BENCHMARK_BYTES: u64 = 768 << 20;
+ pub use solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID as EXECUTOR_ID;
+ 
+ fn invalid(m: impl Into<String>) -> JobError {
+@@ -38,7 +40,16 @@
+ pub fn host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open().map_err(device_error)?);
+     log::info!("experimental Render v2 adapter {} ({:?})", gpu.info.name, gpu.info.backend);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: false }))
++}
++
++/// Explicit large-geometry qualification host. The ordinary UI and default
++/// renderer do not register or select it; images above the small triangle
++/// limit retain a deliberately bounded workload while geometry is qualified.
++#[doc(hidden)]
++pub fn large_geometry_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: true }))
+ }
+ 
+ /// Separate, exact-fixture host; do not register this in the application.
+@@ -47,7 +58,7 @@
+ pub fn caustic_fixture_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::new(flux_watts)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, large_geometry_benchmark: false }))
+ }
+ 
+ /// Explicit capture for the experimental, pinhole matte pilot, not automatic
+@@ -93,6 +104,12 @@
+ struct Executor {
+     gpu: Arc<Device>,
+     caustic: Option<caustic_receiver::Fixture>,
++    large_geometry_benchmark: bool,
++}
++impl Executor {
++    fn geometry_limit(&self) -> u64 {
++        if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_TRIANGLES } else { LIMIT_TRIANGLES }
++    }
+ }
+ 
+ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
+@@ -494,7 +511,7 @@
+         (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
+     }
+     fn memory_limit_bytes(&self) -> u64 {
+-        LIMITS.max_scratch_bytes
++        if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_BYTES } else { LIMITS.max_scratch_bytes }
+     }
+     fn descriptor(&self) -> Result<ExecutorDescriptor> {
+         Ok(ExecutorDescriptor {
+@@ -504,7 +521,7 @@
+             } else {
+                 Availability::Unavailable { reason: "experimental Render v2 device is unavailable".into() }
+             },
+-            limits: LIMITS,
++            limits: RenderLimits { max_scratch_bytes:self.memory_limit_bytes(),..LIMITS },
+             profiles: [RenderMode::Preview, RenderMode::Final]
+                 .into_iter()
+                 .map(|mode| RenderProfile {
+@@ -538,10 +555,21 @@
+             faces = faces.saturating_add(b.faces.len() as u64);
+             vertices = vertices.saturating_add(b.mesh.positions.len() as u64);
+         }
+-        if triangles == 0 || triangles > LIMIT_TRIANGLES || faces > LIMIT_TRIANGLES || vertices > 3 * LIMIT_TRIANGLES {
++        let triangle_limit = self.geometry_limit();
++        if triangles == 0 || triangles > triangle_limit || faces > triangle_limit || vertices > 3 * triangle_limit {
+             return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
+         }
+         let pixels = u64::from(request.width) * u64::from(request.height);
++        if triangles > LIMIT_TRIANGLES && (pixels > 131_072 || o.samples > 48 || o.max_depth > 12) {
++            return Err(JobError::new(ErrorCode::LimitExceeded,
++                "Penumbra large-geometry benchmark is limited to 131072 pixels, 48 samples, and 12 bounces"));
++        }
++        // Binding-level caps and total admission answer different questions.
++        // Each buffer must fit independently even when the host lease fits.
++        let binding_limit = self.gpu.geometry_binding_limit();
++        if triangles * core::TRIANGLE_BYTES > binding_limit || 2 * triangles * core::NODE_BYTES > binding_limit {
++            return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra geometry buffers exceed the device binding envelope"));
++        }
+         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+         let pixel_scratch_bytes = pixels * 240;
+         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) } else { 0 };
+@@ -549,8 +577,8 @@
+         let encoded_limit = pixels * 8 + 65536;
+         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
+         let estimated_total_bytes = geometry_bytes + pixel_scratch_bytes + preparation_bytes + encoded_limit + exr;
+-        if estimated_total_bytes > LIMITS.max_scratch_bytes {
+-            return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 work exceeds its 256 MiB admission"));
++        if estimated_total_bytes > self.memory_limit_bytes() {
++            return Err(JobError::new(ErrorCode::LimitExceeded, format!("experimental Render v2 work exceeds its {} MiB admission", self.memory_limit_bytes() >> 20)));
+         }
+         Ok(Admission {
+             triangles,
+diff --git a/crates/gpu/src/wavefront/core.rs b/crates/gpu/src/wavefront/core.rs
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -11,6 +11,8 @@
+ pub(super) type V3 = [f32; 3];
+ const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"));
+ const LIGHT_CAP: usize = 16;
++pub(super) const TRIANGLE_BYTES: u64 = 144;
++pub(super) const NODE_BYTES: u64 = 32;
+ 
+ #[derive(Clone, Copy)]
+ pub(super) enum Light {
+@@ -96,8 +98,7 @@
+     nodes.push(Node::default());
+     build_node(&mut triangles, &mut nodes, 0, 0);
+     let mut geom = Vec::new();
+-    const TRIANGLE_BYTES: usize = 144;
+-    geom.try_reserve_exact(triangles.len() * TRIANGLE_BYTES)?;
++    geom.try_reserve_exact(triangles.len() * TRIANGLE_BYTES as usize)?;
+     for t in triangles {
+         for (index, v) in t.vertices.into_iter().enumerate() {
+             vec4(
+@@ -116,7 +117,7 @@
+         words(&mut geom, t.glass);
+     }
+     let mut tree = Vec::new();
+-    tree.try_reserve_exact(nodes.len() * 32)?;
++    tree.try_reserve_exact(nodes.len() * NODE_BYTES as usize)?;
+     for n in nodes {
+         words(&mut tree, n.lo);
+         tree.extend_from_slice(&n.start.to_le_bytes());
+@@ -199,6 +200,10 @@
+         });
+         Ok(Self { info: adapter.get_info(), device, queue, healthy })
+     }
++    pub(super) fn geometry_binding_limit(&self) -> u64 {
++        let limits = self.device.limits();
++        limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64)
++    }
+     /// Capture the independent, center-sampled guides. It does not allocate
+     /// or use beauty, RNG, queues or film resources.
+     pub(super) fn capture_guide(
+@@ -333,6 +338,10 @@
+         gpu.ensure_available()?;
+         let device = &gpu.device;
+         let (geo, node) = pack(geometry)?;
++        let binding_limit = gpu.geometry_binding_limit();
++        if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
++            return Err("Penumbra geometry buffers exceed the device binding envelope".into());
++        }
+         let selected = 0;
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let source = if caustic_data.is_some() {
+diff --git a/crates/gpu/examples/penumbra_opus_extreme.rs b/crates/gpu/examples/penumbra_opus_extreme.rs
+--- a/crates/gpu/examples/penumbra_opus_extreme.rs
++++ b/crates/gpu/examples/penumbra_opus_extreme.rs
+@@ -181,15 +181,101 @@
+     Ok(())
+ }
+ 
++fn large(s: &mut Session, out: &std::path::Path, show: bool) -> Result<(), Box<dyn Error>> {
++    make_stage(s, 16)?;
++    let target = if show { 72u32 } else { 147u32 };
++    // Keep independently tessellated B-rep spheres, not duplicated mesh rows.
++    // Count is set explicitly, actual capture geometry is measured below.
++    let insert = |s: &mut Session, i: u32| -> Result<(), Box<dyn Error>> {
++        let n = format!("High-density machined sphere {i:03}");
++        let (x, y) = (115. + 24. * f64::from(i % 12), -72. + 24. * f64::from(i / 12));
++        s.execute("solid.sphere", &json!({"radius":10.5,"center":[x,y,10.5],"operation":"new","body_name":n}))?;
++        color(s, &n, ["#3f778f", "#9cb6cf", "#c19165", "#9d879c"][(i % 4) as usize], Some(0.18 + 0.12 * f64::from(i % 4)))?;
++        Ok(())
++    };
++    for i in 0..target {
++        insert(s, i)?;
++    }
++    let (bodies, triangles) = geometry_counts(s)?;
++    if bodies != 29 + target as usize || triangles != 22620 + 4832 * u64::from(target) {
++        return Err(format!("large native geometry differs: {bodies}/{triangles}").into());
++    }
++    fs::write(out.join("OPUS-Extreme-Large.solidcraft"), solidcraft_io::write_design_container(&s.doc)?)?;
++    let mut params = shot(0.0, 0);
++    params["samples"] = json!(18);
++    params["settings"] = json!({"width":460,"height":248,"camera":{"target":[148.,16.,3.],"yaw":0.0,"pitch":0.92,
++        "distance":720.,"fov":0.49},"background":[15,20,28]});
++    params["lighting"]["area_lights"].as_array_mut().ok_or("missing area lights")?.push(json!({
++        "center":[214.,-12.,145.],"u":[100.,0.,0.],"v":[0.,-37.,0.],"radiance":[3.5,4.0,5.2]
++    }));
++    let t = Instant::now();
++    let pre = s.execute("render.preflight", &params)?;
++    let pre_ms = t.elapsed().as_millis();
++    if pre["resolved"]["executor"] != wavefront::EXECUTOR_ID {
++        return Err("unexpected producer for large geometry".into());
++    }
++    let mut over_pixels = params.clone();
++    over_pixels["settings"]["height"] = json!(320);
++    let oversampling = match s.execute("render.preflight", &over_pixels) {
++        Err(e) if e.to_string().contains("large-geometry benchmark is limited") => e.to_string(),
++        other => return Err(format!("large image accepted above its qualification workload: {other:?}").into()),
++    };
++    let frame = if show {
++        // Only this explicit submode launches a bounded near-density image.
++        let t = Instant::now();
++        let id: JobId = serde_json::from_value(s.execute("render.start", &params)?["job"].clone())?;
++        if s.render_job_handle(id)?.wait_timeout(Duration::from_secs(120))?.progress.phase != Phase::Completed {
++            return Err(format!("large test render failed: {}", s.execute("render.status", &json!({"job":id}))?).into());
++        }
++        let complete = t.elapsed().as_millis();
++        for f in ["png", "exr"] {
++            s.execute("render.export", &json!({"job":id,"path":out.join(format!("large-frame.{f}")),"format":f}))?;
++        }
++        Some(json!({"render_ms":complete,"status":s.execute("render.status",&json!({"job":id}))?}))
++    } else {
++        None
++    };
++    let over_geometry = if !show {
++        for i in target..151 {
++            insert(s, i)?;
++        }
++        let (b, t) = geometry_counts(s)?;
++        if t <= wavefront::LARGE_GEOMETRY_BENCHMARK_TRIANGLES {
++            return Err("large boundary not crossed".into());
++        }
++        match s.execute("render.preflight", &params) {
++            Err(e) if e.to_string().contains("geometry is empty or over its admission bound") => {
++                Some(json!({"bodies":b,"triangles":t,"reason":e.to_string()}))
++            }
++            other => return Err(format!("large cap refused the wrong thing or admitted too much: {other:?}").into()),
++        }
++    } else {
++        None
++    };
++    fs::write(
++        out.join("large-geometry.json"),
++        serde_json::to_vec_pretty(&json!({
++            "schema":1,"suite":"OPUS Extreme","profile":if show {"large-frame"} else {"large-inventory"},
++            "original_opus_iv":false,"bodies":bodies,"triangles":triangles,"preflight_ms":pre_ms,
++            "triangle_limit":wavefront::LARGE_GEOMETRY_BENCHMARK_TRIANGLES,"request":params,"preflight":pre,
++            "oversized_image_refusal":oversampling,"oversized_geometry_refusal":over_geometry,
++            "renders_started":u32::from(frame.is_some()),"frame":frame
++        }))?,
++    )?;
++    Ok(())
++}
++
+ fn main() -> Result<(), Box<dyn Error>> {
+     let mut args = std::env::args_os().skip(1);
+-    let output = args.next().ok_or("usage: penumbra_opus_extreme NEW_OUTPUT_DIR [pilot|topology|geometry|geometry-frame]")?;
++    let output =
++        args.next().ok_or("usage: penumbra_opus_extreme NEW_OUTPUT_DIR [pilot|topology|geometry|geometry-frame|large-frame|large-inventory]")?;
+     let profile = args.next().unwrap_or_else(|| "pilot".into());
+     let (detail, frames) = match profile.to_str() {
+         Some("pilot") => (16, 3),
+-        Some("topology") => (80, 0),                    // admission only, not a hardware stress run
++        Some("topology") => (80, 0), // admission only, not a hardware stress run
++        Some("large-frame" | "large-inventory") => (16, 0),
+         Some("geometry" | "geometry-frame") => (16, 0), // separate triangle-boundary admission only
+-        _ => return Err("unsupported profile; choose pilot, topology, geometry or geometry-frame".into()),
++        _ => return Err("unsupported profile; choose pilot, topology, geometry, geometry-frame, large-frame or large-inventory".into()),
+     };
+     if args.next().is_some() {
+         return Err("unexpected argument".into());
+@@ -199,6 +285,10 @@
+     let started = Instant::now();
+     let mut s = Session::default();
+     s.set_render_job_host(Some(CpuHost::cooperative()))?;
++    if profile == "large-frame" || profile == "large-inventory" {
++        s.register_render_job_host(wavefront::large_geometry_benchmark_host()?)?;
++        return large(&mut s, &out, profile == "large-frame");
++    }
+     s.register_render_job_host(wavefront::host()?)?;
+     if profile == "geometry" || profile == "geometry-frame" {
+         return geometry_scale(&mut s, &out, profile == "geometry-frame");

@@ -1,0 +1,199 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -256,6 +256,58 @@
+     let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Three independently calibrated physical spectral-line fixtures for Opus.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub enum OpusMonoLine{ Blue,Yellow,Red }
++impl OpusMonoLine {
++    pub fn wavelength_nm(self)->f64{
++        match self {Self::Blue=>486.1,Self::Yellow=>587.6,Self::Red=>656.3}
++    }
++    pub fn ior(self)->f64{
++        match self {Self::Blue=>1.5223786557708987,Self::Yellow=>1.5167984379050088,Self::Red=>1.5143214899520483}
++    }
++}
++
++/// Native monochromatic camera rays and photon atlas must agree on line.
++/// Per-wavelength EXR is grayscale transport, not a display colour.
++#[doc(hidden)]
++pub fn opus_mono_line_fixture_host(band:OpusMonoLine,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_mono_line(band,left,right,receiver_only)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
++
++/// Bounded, immutable experiment grid, 380–780 nm in 10 nm steps.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub struct OpusVisibleBand(u8);
++impl OpusVisibleBand{
++    pub fn from_index(index:u8)->Result<Self>{
++        if index>=41 {return Err(invalid("Opus spectral band index outside the certified visible grid"));}
++        Ok(Self(index))
++    }
++    pub const fn wavelength_nm(self)->u16{380+10*self.0 as u16}
++    pub const fn ior(self)->f64{
++        const VALUES:[f64;41]=[1.5337448659252324, 1.53223613808004, 1.5308485382492993, 1.5295687672239822, 1.5283853345951357, 1.5272882650886161, 1.5262688601289898, 1.5253195028678679, 1.5244334977011411, 1.5236049373630842, 1.5228285922279536, 1.522099817614206, 1.5214144757734767, 1.5207688699278228, 1.5201596882462758, 1.5195839560632158, 1.5190389949642533, 1.5185223876207927, 1.5180319474576867, 1.5175656924009988, 1.5171218220837157, 1.5166986979930528, 1.5162948261290008, 1.515908841813981, 1.515539496351094, 1.5151856452759003, 1.514846237985938, 1.5145203085647796, 1.5142069676446184, 1.5139053951741006, 1.5136148339772117, 1.5133345840051025, 1.513063997196311, 1.5128024728723606, 1.5125494536054878, 1.512304421503593, 1.5120668948646394, 1.5118364251588263, 1.5116125943021161, 1.511395012189204, 1.5111833144579327];
++        VALUES[self.0 as usize]
++    }
++}
++
++/// One adapter is shared by the sequential wavelength passes. No changes
++/// to the public renderer selection; this is a bounded qualification host.
++#[doc(hidden)]
++pub struct OpusVisibleBatch{gpu:Arc<Device>}
++impl OpusVisibleBatch{
++    pub fn open()->Result<Self>{
++        Ok(Self{gpu:Arc::new(Device::open_optical_fixture().map_err(device_error)?)})
++    }
++    pub fn host(&self,band:OpusVisibleBand,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<ImageHost>{
++        let caustic=Some(caustic_receiver::Fixture::opus_visible_band(band,left,right,receiver_only)?);
++        ImageHost::with_executor(Arc::new(Executor{gpu:self.gpu.clone(),caustic,workload:Workload::Standard,layout:None}))
++    }
+ }
+ 
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -18,6 +18,7 @@
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
++    camera_ior: f64,
+     screen: Screen,
+     adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
+ }
+@@ -184,6 +185,99 @@
+ 
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
++    // Each run is a scalar physical wavelength. No CIE observer colour
++    // enters the path tracer, and geometry and detector match that line.
++    pub(super) fn opus_mono_line(band:super::OpusMonoLine,left:Vec<f32>,
++        right:Vec<f32>,receiver_only:bool)->Result<Self>{
++        use super::OpusMonoLine as W;
++        let expected=match band{
++            W::Blue=>["59f97899947acfc5846cf3993ca41b889b509bfea7a95dba805d66ddaeb33ae6","a98d902e8d66f1a5266e1a1767a0ea83d6fca7a7f4a824af7cb3af3a03d51df4"],
++            W::Yellow=>["08345bcf6dbc0661545757f944d93d27c7181ae26d6a6a7dded40d9051753648","d4683dda867b1a5116fe3b39762add99236e49728ec45ad76f2d19f68b54f82a"],
++            W::Red=>["40d10ed214aaf73a9983119a6fa4318ab3343672d4dc4a59066805844769bc8d","8295972ab9e4ed8030b0e475923ffdd3a80e36ab429681bde18761efd36d3bf6"],
++        };
++        for (i,plane) in [&left,&right].into_iter().enumerate(){
++            if plane.len()!=NX*NX || plane.iter().any(|v| !(0.0..=1.0).contains(v)) {
++                return Err(invalid("Opus spectral map needs finite flux at exact resolution"));
++            }
++            let mut digest=Sha256::new();
++            for v in plane{digest.update(v.to_le_bytes());}
++            if format!("{:x}",digest.finalize())!=expected[i]{
++                return Err(invalid("Opus spectral map does not match chosen line and emitter"));
++            }
++        }
++        let profile=if receiver_only{Screen::OpusRotorY}else{Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        }};
++        let flux=left.into_iter().zip(right).map(|(a,b)|(0.42*f64::from(a)+0.58*f64::from(b)) as f32).collect();
++        let mut f=Self::from_flux(flux,profile)?;
++        f.camera_ior=band.ior();
++        Ok(f)
++    }
++
++    pub(super) fn opus_visible_band(band:super::OpusVisibleBand,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<Self>{
++        const DIGESTS:[[&str;2];41]=[
++  ["b20d76e1a25a075200bb11396fbe7dfd4056f950c8af151c80655554cd7560eb","419d3f9e65b278569418da2114ed0db79197bda673898244c3a4be0e4904dfa6"],
++  ["7c45990607fa58c66d89a58b82111f697e28db8422daa586c83b33a8f47ff35b","93e91f3e2e6b0cae4bbeb587db1a60d3eb95cca755b84ea6ab625a81ca9b955b"],
++  ["429832ee7d99cbe8d383b132e7c772bc8a44b7c97e77931163eecbda4fe08153","503df748823fdc9ef9f0104982389c282819f89288940760b280fdcbdbc72971"],
++  ["18b3f4c89e4c644a864f152662bebc4a814413d41811f4088d8d51347336a2f0","0ba5d96e0bfe247e309a69f7cea6fdba04183d065bbdecd7333730c0b116de2f"],
++  ["1da4e74e52243b573d8a315c4bbb28e0d4067a53a3b1031e4dc0dcca45746432","d47d511c0dd08f386942f61cca3f7ccc16510b097727008d142d3e5aa821c00e"],
++  ["93c325a58c57e38b00426c1bfe9200c120f1608ec642be2def461095b29333aa","c5803cb23b2f3c490ef73792625274a9bc30ef0a607a08fef3181938a34c2730"],
++  ["c137af96e69dcdeb3240c523564a40c2c8536739ac1eda607b1900bb3364d0db","382d910c94273a8f556dc1cebfc4b3a3ccb75e68179cb4bcd6d21a6b1ae62230"],
++  ["537e317e9fd2a6478e57214c0b9db5904895b52ffbee9db19ace8e2761b6f498","3286a5a7a6be03acdfc30417c387430b4c88eca71a0e632c700c434af9fce37a"],
++  ["fac3c2110f2a71715b1f10d337f6ef310683f504a0876764c0e7e894923bbae6","fecab1989e4c7e97258bd37911b038e3ee12cb05928402c6194cc6c52c412116"],
++  ["931401ec567ca879f715e4bf1504582b3d355c829e1cb68dc9cc89b6dc38ec3a","2b618bd0225707669ce59e6897dd4eacaccce6f3a27fa8ce1dc5875ca206ef82"],
++  ["1075d6d77935b0fbcdbdc4b79fa6f8bc47634b1e2211ed075605bbf059905f98","e094e36884cc703ec8c364fdc0ba7fe22c85d5a09ef5663335ae4a5ef0d91fa9"],
++  ["9e4df4c2ddb3cb9772a60c35d9d9acdb8e3c5d3a8d0b494ea7ce57efc6547c55","12027cbfb72ef4e00a7c6d6ffe188f72e28507b5b44504136a51b5eda52a9b0b"],
++  ["c718fa81c09547fd83a4d5f2798e6d3fb6da787628c50560ade57937e5ac81b0","7e80a241720d3ebdb8d09df89758a326205ca440735879f5cb6ab8a253d9c09a"],
++  ["4f53793f30125231f3bec3e9dbb8ac846120e379d59af7173586a69f63c407ae","25ce38970d43264a9a366c000d15f1404a0c1b703b2476f9bb5cfea62e22b15d"],
++  ["a80cf75eabadbc46062c41351ea2ff745a4a67c13d359911ba011d0978884a46","9607f518d17859ea5edbdafa896c00c0d72f96cf8ad9c0b50604e3e9da848b6e"],
++  ["fa974a76163ead8e7068c42fa9da2d76be829838a2c54e2761653006ad4a1ee1","4a03b048a762f9e5155e7ff0b3fde26d3ed6971e3076913aad5561ca0c35b928"],
++  ["288d5b21cd2b7cc9fee941176a01e9292146128f32ab92cec42d939efe065632","fa276a9740be9a0b86039d64b62490e3e9e23d4b8e41386d319d83cb29e8e5d5"],
++  ["3a2628f6c962c9196fda9bb61d1044de57c8958d49c326751383918372082548","ac9379e2aced86a9d66bfd2ce085f437f48191d95a696b0d3dc1e23ef6710374"],
++  ["4f8d891ca91c3af3ef6f15ec38bc6d3ab1e32629463256f95a5f6e5751fbc3c5","88db99561b7ae7a45c7d8e4d62dd6910cf9ed4e6ca7ff110cc328c4e06be5140"],
++  ["b69e348994aef9c3cce2ec6c0224cd78cb4d3c6f54e9accc6203ba5a38921acc","31ce9dd7c5ffb11443d80276c5cd41435b35977fe635fb920bb4c36c8950ab42"],
++  ["86dc39fcd106a7ad20d08b459d01dc9bd8162c15657657db8c175557a95b916d","a15fa187da1c33169a89d49db88690127d368992e15759963688ad7f09ebdbc1"],
++  ["94765c8cc178dd2ffc48fd29fd66762eef05636179e9e56a5e057d96bcd02673","2e62c12f7fd9088be88634e3e81341287f252df33c9d56ac4da6fb29f7453148"],
++  ["01ec4454acbee0fa6a921573881b0875f18283c15c9def5202ff3604358d8971","7cddc7bfc60d57df9cdf167cd481ae6d489e5b4326d7ad54af2f62d3f0f7821e"],
++  ["52dc1cf7e39244692a4e6cdcebb067e830a3d691dfae7bb6a89c5c1a887d6b1d","b4b48ea4e3b45f7bd57208d7d9cd38f9b932517dac1f384d0db0b08d28dfee2f"],
++  ["70c9b2a27dd6bb868760fed66af379cdefb7637b1815c2c06abe0091c65196fd","5e1e5c200be08b459d2a5629ab3fb2b94b8a0cb64ab8c5b8484d219f3cd187db"],
++  ["e6de14c854328f82ebdbd122f8555f5864c5a3781c8f9e1807a5ae340a09d9ab","84069e7459d2acc8fd32a6d3fad3422930bedd30b61e7bdb8f826033c35c1855"],
++  ["000e45191824f8e5855197b575293f3fcb4129ca03bb48ec80bf390d73714e1d","70e56b18020ce643b2cf10eb9c92e00acc0a4147a301e933e353068c2b3df513"],
++  ["99de7e734d4b4dbd75463aea75ea9db0fbefbd0e2474c024546caf46520cbb06","43e0f0b700be5e670e3a17d537e3c9b006c08c816a53b8bdfac96ca7c0909545"],
++  ["c3d310045992b7cff0082657b505f1aedf9cbaf368b48a1775b2bfae023994bd","d67c0e238b4497fd42fa1343dbd82285f15d99ca7579a4458556eb7cd1971e8f"],
++  ["80d64ad27d4a2d87a4bc1f284b251af19157045bf1f13550ae68eb3769a6db12","4a80d314cece1cbfe63a860b908ee84e139d92089ac4f8d4e90e18e34b0223fd"],
++  ["49ec783d3a61cb6da8d249b6633c90269a92b95f9597319c32187230c9ffd301","868ecb5a00dea6fd99e87d45a263b4f986c1ff5c195f9e10d684b240fc96c098"],
++  ["8f33a91cfff5f20f3b954a09a7e59dcd36b1a32dc7f2ac078c7269dd3da522fd","9e41a5c2255070edafee13f8a0a8bb2aea8ad176473f458692221159caa9ebb6"],
++  ["a28da0322d74cea5101cac2e0d0b4b4d738f06d05441f42953452f9e114223fd","8429eb02d49b0ff3ca3c25ee1db88386a46ac63fc444aff315b56e3175e77a90"],
++  ["b072f1db052a537a6bca0676b65204db22c47f38a8e6f338fc33f2560932966f","f402df95ed6cc2771c21170bc66eb2ef476074318168a5aa43e931363e40cf1e"],
++  ["579ceb32da9747fe9557332a7ccba4bc240bad557f25160c9829ff78d0a7eb15","0fc0854a990d3efd3441ba0a4bb0a74b1e8964f90c52ed12cf9291d54386dcad"],
++  ["e9d1f5d3a0c6d61e97eae94ff52742057b9d1b97dd4916cca154a4b6f645b1b0","187d9c9b912ed8526a043fa0a46f0ad090311790bfb8f6583fbd03daf6be5fd5"],
++  ["1469f26d0e29b94a24df14cd929042c27d97bbe01a28047128b4a00cfab9a2f5","e58135f317bc99b67417aa0fb1c96e2c393d10279e3fec42e87062aab3291146"],
++  ["36416d89caa9e24c88290155f7774d0d60b570aa1ccc2d901b84a610b2440563","3e0a99a0331133aa737d5e9246e1f713d210861ab1cea15c628eb66a87fe074d"],
++  ["490eda84499e1d543e0c0ecb2b91cc1b0fd5184d40a0ab1a50b1c7218cf49914","6541111286c284f4b5482edd6fdc1de3e669d4d38d68bc459dcbbaf130201661"],
++  ["a2defb4b04609a10af69f7f7a18fd57eba1fff28ff3af83a4aa90c13ce44993f","3c047ce5549b6e1553545e54d9cb2048912ebdc5d726bbce6ceb3bf803b055f7"],
++  ["6d4ad961d9593e5ef1fc65bc599a41e54be7a2d2389a299a7c68ad832e9657b4","af637ddd17a7e47034d9c0a80727dc7c2524a2b549ea2bfcf4c11f1194417afa"],
++        ];
++        let expected=DIGESTS[band.0 as usize];
++        for (i,p) in [&left,&right].into_iter().enumerate(){
++            if p.len()!=NX*NX || p.iter().any(|v| !(0.0..=1.0).contains(v)){
++                return Err(invalid("Opus visible map needs finite flux at exact resolution"));
++            }
++            let mut digest=Sha256::new();
++            for w in p {digest.update(w.to_le_bytes());}
++            if format!("{:x}",digest.finalize())!=expected[i]{
++                return Err(invalid("Opus visible map does not match chosen band and source"));
++            }
++        }
++        let screen=if receiver_only {Screen::OpusRotorY}else{Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        }};
++        let flux=left.into_iter().zip(right).map(|(a,b)|(0.42*f64::from(a)+0.58*f64::from(b)) as f32).collect();
++        let mut f=Self::from_flux(flux,screen)?;
++        f.camera_ior=band.ior();
++        Ok(f)
++    }
++
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+             || flux_watts.iter().any(|f| !f.is_finite() || !(0.0..=1.0).contains(f))
+@@ -191,7 +285,7 @@
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+-        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None })
++        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None, camera_ior: 1.52 })
+     }
+ 
+     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
+@@ -215,7 +309,7 @@
+                 let t = solidcraft_render::transmission::Transmission::new(
+                     super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
+                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(
+-                    super::Vec3::new(0.,0.,0.), 0., 0.5, 1.52).expect("constant valid glass surface");
++                    super::Vec3::new(0.,0.,0.), 0., 0.5, self.camera_ior).expect("constant valid glass surface");
+                 if rotor.name != "Rotor - twelve facet convex glass" || rotor.opacity != 1.0
+                     || rotor.surface != Some(surface) || rotor.transmission != Some(t) || !rotor.faces.is_empty()
+                     || rotor.mesh.positions.len() != 360 || rotor.mesh.triangles.len() != 120
+@@ -240,6 +334,9 @@
+             (Screen::LegacyX | Screen::OpusRotorY, [receiver]) => receiver,
+             _ => return Err(scene_error("optical fixture does not admit these CAD bodies")),
+         };
++        if self.camera_ior!=1.52 && body.color!=[255;3] {
++            return Err(scene_error("Opus spectral receiver requires the calibrated white surface"));
++        }
+         if body.name != if opus {OPUS_NAME} else {NAME}
+             || body.opacity != 1.0
+             || body.surface.is_some()

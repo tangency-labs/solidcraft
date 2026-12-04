@@ -1,0 +1,276 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -256,6 +256,67 @@
+     let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Three independently calibrated physical spectral-line fixtures for Opus.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub enum OpusMonoLine{ Blue,Yellow,Red }
++impl OpusMonoLine {
++    pub fn wavelength_nm(self)->f64{
++        match self {Self::Blue=>486.1,Self::Yellow=>587.6,Self::Red=>656.3}
++    }
++    pub fn ior(self)->f64{
++        match self {Self::Blue=>1.5223786557708987,Self::Yellow=>1.5167984379050088,Self::Red=>1.5143214899520483}
++    }
++}
++
++/// Native monochromatic camera rays and photon atlas must agree on line.
++/// Per-wavelength EXR is grayscale transport, not a display colour.
++#[doc(hidden)]
++pub fn opus_mono_line_fixture_host(band:OpusMonoLine,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_mono_line(band,left,right,receiver_only)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
++
++/// Bounded, immutable experiment grid, 380–780 nm in 10 nm steps.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub struct OpusVisibleBand(u8);
++impl OpusVisibleBand{
++    pub fn from_index(index:u8)->Result<Self>{
++        if index>=41 {return Err(invalid("Opus spectral band index outside the certified visible grid"));}
++        Ok(Self(index))
++    }
++    pub const fn wavelength_nm(self)->u16{380+10*self.0 as u16}
++    pub const fn ior(self)->f64{
++        const VALUES:[f64;41]=[1.5337448659252324, 1.53223613808004, 1.5308485382492993, 1.5295687672239822, 1.5283853345951357, 1.5272882650886161, 1.5262688601289898, 1.5253195028678679, 1.5244334977011411, 1.5236049373630842, 1.5228285922279536, 1.522099817614206, 1.5214144757734767, 1.5207688699278228, 1.5201596882462758, 1.5195839560632158, 1.5190389949642533, 1.5185223876207927, 1.5180319474576867, 1.5175656924009988, 1.5171218220837157, 1.5166986979930528, 1.5162948261290008, 1.515908841813981, 1.515539496351094, 1.5151856452759003, 1.514846237985938, 1.5145203085647796, 1.5142069676446184, 1.5139053951741006, 1.5136148339772117, 1.5133345840051025, 1.513063997196311, 1.5128024728723606, 1.5125494536054878, 1.512304421503593, 1.5120668948646394, 1.5118364251588263, 1.5116125943021161, 1.511395012189204, 1.5111833144579327];
++        VALUES[self.0 as usize]
++    }
++}
++
++/// One adapter is shared by the sequential wavelength passes. No changes
++/// to the public renderer selection; this is a bounded qualification host.
++#[doc(hidden)]
++pub struct OpusVisibleBatch{gpu:Arc<Device>}
++impl OpusVisibleBatch{
++    pub fn open()->Result<Self>{
++        Ok(Self{gpu:Arc::new(Device::open_optical_fixture().map_err(device_error)?)})
++    }
++    pub fn host(&self,band:OpusVisibleBand,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<ImageHost>{
++        let caustic=Some(caustic_receiver::Fixture::opus_visible_band(band,left,right,receiver_only)?);
++        ImageHost::with_executor(Arc::new(Executor{gpu:self.gpu.clone(),caustic,workload:Workload::Standard,layout:None}))
++    }
++}
++
++impl OpusVisibleBatch{
++    /// Same 8 mm white CAD receiver and camera geometry for both profiles.
++    /// This explicitly certifies only the physical detector and current rotor.
++    pub fn focused_host(&self,band:OpusVisibleBand,dispersive:bool,flux:Vec<f32>,receiver_only:bool)->Result<ImageHost>{
++        let caustic=Some(caustic_receiver::Fixture::opus_focused_band(band,dispersive,flux,receiver_only)?);
++        ImageHost::with_executor(Arc::new(Executor{gpu:self.gpu.clone(),caustic,workload:Workload::Standard,layout:None}))
++    }
+ }
+ 
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -18,6 +18,8 @@
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
++    camera_ior: f64,
++    focused: bool,
+     screen: Screen,
+     adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
+ }
+@@ -184,6 +186,127 @@
+ 
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
++    // Each run is a scalar physical wavelength. No CIE observer colour
++    // enters the path tracer, and geometry and detector match that line.
++    pub(super) fn opus_mono_line(band:super::OpusMonoLine,left:Vec<f32>,
++        right:Vec<f32>,receiver_only:bool)->Result<Self>{
++        use super::OpusMonoLine as W;
++        let expected=match band{
++            W::Blue=>["59f97899947acfc5846cf3993ca41b889b509bfea7a95dba805d66ddaeb33ae6","a98d902e8d66f1a5266e1a1767a0ea83d6fca7a7f4a824af7cb3af3a03d51df4"],
++            W::Yellow=>["08345bcf6dbc0661545757f944d93d27c7181ae26d6a6a7dded40d9051753648","d4683dda867b1a5116fe3b39762add99236e49728ec45ad76f2d19f68b54f82a"],
++            W::Red=>["40d10ed214aaf73a9983119a6fa4318ab3343672d4dc4a59066805844769bc8d","8295972ab9e4ed8030b0e475923ffdd3a80e36ab429681bde18761efd36d3bf6"],
++        };
++        for (i,plane) in [&left,&right].into_iter().enumerate(){
++            if plane.len()!=NX*NX || plane.iter().any(|v| !(0.0..=1.0).contains(v)) {
++                return Err(invalid("Opus spectral map needs finite flux at exact resolution"));
++            }
++            let mut digest=Sha256::new();
++            for v in plane{digest.update(v.to_le_bytes());}
++            if format!("{:x}",digest.finalize())!=expected[i]{
++                return Err(invalid("Opus spectral map does not match chosen line and emitter"));
++            }
++        }
++        let profile=if receiver_only{Screen::OpusRotorY}else{Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        }};
++        let flux=left.into_iter().zip(right).map(|(a,b)|(0.42*f64::from(a)+0.58*f64::from(b)) as f32).collect();
++        let mut f=Self::from_flux(flux,profile)?;
++        f.camera_ior=band.ior();
++        Ok(f)
++    }
++
++    pub(super) fn opus_visible_band(band:super::OpusVisibleBand,left:Vec<f32>,right:Vec<f32>,receiver_only:bool)->Result<Self>{
++        const DIGESTS:[[&str;2];41]=[
++  ["b20d76e1a25a075200bb11396fbe7dfd4056f950c8af151c80655554cd7560eb","419d3f9e65b278569418da2114ed0db79197bda673898244c3a4be0e4904dfa6"],
++  ["7c45990607fa58c66d89a58b82111f697e28db8422daa586c83b33a8f47ff35b","93e91f3e2e6b0cae4bbeb587db1a60d3eb95cca755b84ea6ab625a81ca9b955b"],
++  ["429832ee7d99cbe8d383b132e7c772bc8a44b7c97e77931163eecbda4fe08153","503df748823fdc9ef9f0104982389c282819f89288940760b280fdcbdbc72971"],
++  ["18b3f4c89e4c644a864f152662bebc4a814413d41811f4088d8d51347336a2f0","0ba5d96e0bfe247e309a69f7cea6fdba04183d065bbdecd7333730c0b116de2f"],
++  ["1da4e74e52243b573d8a315c4bbb28e0d4067a53a3b1031e4dc0dcca45746432","d47d511c0dd08f386942f61cca3f7ccc16510b097727008d142d3e5aa821c00e"],
++  ["93c325a58c57e38b00426c1bfe9200c120f1608ec642be2def461095b29333aa","c5803cb23b2f3c490ef73792625274a9bc30ef0a607a08fef3181938a34c2730"],
++  ["c137af96e69dcdeb3240c523564a40c2c8536739ac1eda607b1900bb3364d0db","382d910c94273a8f556dc1cebfc4b3a3ccb75e68179cb4bcd6d21a6b1ae62230"],
++  ["537e317e9fd2a6478e57214c0b9db5904895b52ffbee9db19ace8e2761b6f498","3286a5a7a6be03acdfc30417c387430b4c88eca71a0e632c700c434af9fce37a"],
++  ["fac3c2110f2a71715b1f10d337f6ef310683f504a0876764c0e7e894923bbae6","fecab1989e4c7e97258bd37911b038e3ee12cb05928402c6194cc6c52c412116"],
++  ["931401ec567ca879f715e4bf1504582b3d355c829e1cb68dc9cc89b6dc38ec3a","2b618bd0225707669ce59e6897dd4eacaccce6f3a27fa8ce1dc5875ca206ef82"],
++  ["1075d6d77935b0fbcdbdc4b79fa6f8bc47634b1e2211ed075605bbf059905f98","e094e36884cc703ec8c364fdc0ba7fe22c85d5a09ef5663335ae4a5ef0d91fa9"],
++  ["9e4df4c2ddb3cb9772a60c35d9d9acdb8e3c5d3a8d0b494ea7ce57efc6547c55","12027cbfb72ef4e00a7c6d6ffe188f72e28507b5b44504136a51b5eda52a9b0b"],
++  ["c718fa81c09547fd83a4d5f2798e6d3fb6da787628c50560ade57937e5ac81b0","7e80a241720d3ebdb8d09df89758a326205ca440735879f5cb6ab8a253d9c09a"],
++  ["4f53793f30125231f3bec3e9dbb8ac846120e379d59af7173586a69f63c407ae","25ce38970d43264a9a366c000d15f1404a0c1b703b2476f9bb5cfea62e22b15d"],
++  ["a80cf75eabadbc46062c41351ea2ff745a4a67c13d359911ba011d0978884a46","9607f518d17859ea5edbdafa896c00c0d72f96cf8ad9c0b50604e3e9da848b6e"],
++  ["fa974a76163ead8e7068c42fa9da2d76be829838a2c54e2761653006ad4a1ee1","4a03b048a762f9e5155e7ff0b3fde26d3ed6971e3076913aad5561ca0c35b928"],
++  ["288d5b21cd2b7cc9fee941176a01e9292146128f32ab92cec42d939efe065632","fa276a9740be9a0b86039d64b62490e3e9e23d4b8e41386d319d83cb29e8e5d5"],
++  ["3a2628f6c962c9196fda9bb61d1044de57c8958d49c326751383918372082548","ac9379e2aced86a9d66bfd2ce085f437f48191d95a696b0d3dc1e23ef6710374"],
++  ["4f8d891ca91c3af3ef6f15ec38bc6d3ab1e32629463256f95a5f6e5751fbc3c5","88db99561b7ae7a45c7d8e4d62dd6910cf9ed4e6ca7ff110cc328c4e06be5140"],
++  ["b69e348994aef9c3cce2ec6c0224cd78cb4d3c6f54e9accc6203ba5a38921acc","31ce9dd7c5ffb11443d80276c5cd41435b35977fe635fb920bb4c36c8950ab42"],
++  ["86dc39fcd106a7ad20d08b459d01dc9bd8162c15657657db8c175557a95b916d","a15fa187da1c33169a89d49db88690127d368992e15759963688ad7f09ebdbc1"],
++  ["94765c8cc178dd2ffc48fd29fd66762eef05636179e9e56a5e057d96bcd02673","2e62c12f7fd9088be88634e3e81341287f252df33c9d56ac4da6fb29f7453148"],
++  ["01ec4454acbee0fa6a921573881b0875f18283c15c9def5202ff3604358d8971","7cddc7bfc60d57df9cdf167cd481ae6d489e5b4326d7ad54af2f62d3f0f7821e"],
++  ["52dc1cf7e39244692a4e6cdcebb067e830a3d691dfae7bb6a89c5c1a887d6b1d","b4b48ea4e3b45f7bd57208d7d9cd38f9b932517dac1f384d0db0b08d28dfee2f"],
++  ["70c9b2a27dd6bb868760fed66af379cdefb7637b1815c2c06abe0091c65196fd","5e1e5c200be08b459d2a5629ab3fb2b94b8a0cb64ab8c5b8484d219f3cd187db"],
++  ["e6de14c854328f82ebdbd122f8555f5864c5a3781c8f9e1807a5ae340a09d9ab","84069e7459d2acc8fd32a6d3fad3422930bedd30b61e7bdb8f826033c35c1855"],
++  ["000e45191824f8e5855197b575293f3fcb4129ca03bb48ec80bf390d73714e1d","70e56b18020ce643b2cf10eb9c92e00acc0a4147a301e933e353068c2b3df513"],
++  ["99de7e734d4b4dbd75463aea75ea9db0fbefbd0e2474c024546caf46520cbb06","43e0f0b700be5e670e3a17d537e3c9b006c08c816a53b8bdfac96ca7c0909545"],
++  ["c3d310045992b7cff0082657b505f1aedf9cbaf368b48a1775b2bfae023994bd","d67c0e238b4497fd42fa1343dbd82285f15d99ca7579a4458556eb7cd1971e8f"],
++  ["80d64ad27d4a2d87a4bc1f284b251af19157045bf1f13550ae68eb3769a6db12","4a80d314cece1cbfe63a860b908ee84e139d92089ac4f8d4e90e18e34b0223fd"],
++  ["49ec783d3a61cb6da8d249b6633c90269a92b95f9597319c32187230c9ffd301","868ecb5a00dea6fd99e87d45a263b4f986c1ff5c195f9e10d684b240fc96c098"],
++  ["8f33a91cfff5f20f3b954a09a7e59dcd36b1a32dc7f2ac078c7269dd3da522fd","9e41a5c2255070edafee13f8a0a8bb2aea8ad176473f458692221159caa9ebb6"],
++  ["a28da0322d74cea5101cac2e0d0b4b4d738f06d05441f42953452f9e114223fd","8429eb02d49b0ff3ca3c25ee1db88386a46ac63fc444aff315b56e3175e77a90"],
++  ["b072f1db052a537a6bca0676b65204db22c47f38a8e6f338fc33f2560932966f","f402df95ed6cc2771c21170bc66eb2ef476074318168a5aa43e931363e40cf1e"],
++  ["579ceb32da9747fe9557332a7ccba4bc240bad557f25160c9829ff78d0a7eb15","0fc0854a990d3efd3441ba0a4bb0a74b1e8964f90c52ed12cf9291d54386dcad"],
++  ["e9d1f5d3a0c6d61e97eae94ff52742057b9d1b97dd4916cca154a4b6f645b1b0","187d9c9b912ed8526a043fa0a46f0ad090311790bfb8f6583fbd03daf6be5fd5"],
++  ["1469f26d0e29b94a24df14cd929042c27d97bbe01a28047128b4a00cfab9a2f5","e58135f317bc99b67417aa0fb1c96e2c393d10279e3fec42e87062aab3291146"],
++  ["36416d89caa9e24c88290155f7774d0d60b570aa1ccc2d901b84a610b2440563","3e0a99a0331133aa737d5e9246e1f713d210861ab1cea15c628eb66a87fe074d"],
++  ["490eda84499e1d543e0c0ecb2b91cc1b0fd5184d40a0ab1a50b1c7218cf49914","6541111286c284f4b5482edd6fdc1de3e669d4d38d68bc459dcbbaf130201661"],
++  ["a2defb4b04609a10af69f7f7a18fd57eba1fff28ff3af83a4aa90c13ce44993f","3c047ce5549b6e1553545e54d9cb2048912ebdc5d726bbce6ceb3bf803b055f7"],
++  ["6d4ad961d9593e5ef1fc65bc599a41e54be7a2d2389a299a7c68ad832e9657b4","af637ddd17a7e47034d9c0a80727dc7c2524a2b549ea2bfcf4c11f1194417afa"],
++        ];
++        let expected=DIGESTS[band.0 as usize];
++        for (i,p) in [&left,&right].into_iter().enumerate(){
++            if p.len()!=NX*NX || p.iter().any(|v| !(0.0..=1.0).contains(v)){
++                return Err(invalid("Opus visible map needs finite flux at exact resolution"));
++            }
++            let mut digest=Sha256::new();
++            for w in p {digest.update(w.to_le_bytes());}
++            if format!("{:x}",digest.finalize())!=expected[i]{
++                return Err(invalid("Opus visible map does not match chosen band and source"));
++            }
++        }
++        let screen=if receiver_only {Screen::OpusRotorY}else{Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        }};
++        let flux=left.into_iter().zip(right).map(|(a,b)|(0.42*f64::from(a)+0.58*f64::from(b)) as f32).collect();
++        let mut f=Self::from_flux(flux,screen)?;
++        f.camera_ior=band.ior();
++        Ok(f)
++    }
++
++    fn opus_receiver_geometry(&self)->([f64;3],f64){
++        if self.focused {([44.73625111916978,450.0,113.88279151684401],8.)}
++        else {(OPUS_CENTRE,OPUS_SIDE)}
++    }
++
++    pub(super) fn opus_focused_band(band:super::OpusVisibleBand,dispersive:bool,flux:Vec<f32>,receiver_only:bool)->Result<Self>{
++        const DIGESTS:[[&str;41];2]=[
++["a5c1a2ffff95382993264a860c88df0e250d6911bc15d43c588b828af19cb978","54ab45082e3d5e677f10b316a687915d0ae0be43a8f27f964013d4a4b9fdec42","21e50ffc1dcb840a1569db92a2181826377c343f75aa06b7920d3fd5ac5f4f93","64d2e53976aa79db22c822c15947fae92dbf071da634e008123e19297c1a2ab5","4c027f5b0270bfa2688e208e54b976bad04a6f965d38579f56f76d25e5d19ccc","7724577b97894c73e0613b13175f22622ed3619618895f260a15721939232122","17ea494129a1501e834366ee7d6107714d141b8353982c4b360e53dd21329a76","47fa0383bffcf19f32c6ad3139504ed2682d49780ef1ea983bdbb3aedaeb6ae4","1c0e3c75bf07497f0c739a4fd8929768f7b13096c94cc7c8682d33bfcf7288aa","1f850e8e90203034ddc1c9b9cf7c38d738e19c98b7fbbcdf8931e2c4952c7384","46285f5112869729a7f52dc7b6d6569a2143ce8ced12928e966623e5e799cace","e9c288e53fa0ccbd3a58e4b108595576892c6624f7ebc5fea810caef102afee0","5c4b80abb24b84a4ae5de3fd8a2240b1e0ca2561d1e7d6c41f16a61876e2e8b7","c1fae343bb063ff6172d02d9488bd393682fc48c6a04984df47d93ae854fd047","1edf680cd0335b6318f023e281d8d60ba96988b23b426b467122ae0b0f0e5de5","130a091072e24bb3a61eda391c3aa89de28d8f9a360d0f7f08e9ba720e5b9c24","90cd1b7171c63b3080eae0914bf57c71c8bffa39e0e5c6bb379dff5769b5fe24","956c711f8fdf5d784a6856c6ae75ec6e489bf77d03eeb06ad3fa6681bbc35439","06867fd00c9b130a2816974252193a76464a3075c7ab9ad99a3c826e6aec5ff7","54b7c8a44374f9c315ce0cb499f9ffc8123a05bec5035cfb8d235345979de3b4","4e779c230eb543e135a839ae53cfc0073bbaddc68bae62d79babdedf5ec36f83","eb4422a0372450488cdc95f117c4ac05f1b0e2ac1378740dbe3a6f7b931742e6","eccd5520f76f2319122e1cc977d96fe605bd0ea5a306003c10a12792cc835c7a","01b460e795b96e5417e4f788be62f96a5816657328cc35026ddfc51873f33ea9","6e5d060fdd6939ccdf7c9711846da949074de183db47ba1946683bf32c9161e7","5e4cd90e455bc17ff694f4ae0f9b5cc2cc921336781557ecbe909ae4aeaf69e2","ae368c4cff0122253e1a5430339d706bce266402017595fd341d1226c8542842","eacda8f004138d08fd31712b2b807e72b5e098f2c09adaa6eb5c16a20f28a577","b2eb26046cd4b66255bda2f0260e4aebf5f7d9bd68a0318b54e0105feb4931f6","afd4cb7cfcc1a7f0f94efea81492bc9597f3ea8ff77ae90a3194684103aef4db","70c1fe0d5af14ad961295e8066c208a78fdda30024ed1724fb0ebb6b9a1b3368","828c39b00f9df0e5569971136838ade3cd946d4b2cc626e79e234ef83b6d262e","617e725c5ab82c14ee6bc14a243b919583cfec80be69eab8baa40d5c3956ee63","44de570a834570c2ba70d6298b8ab3e4e1a73d49b22324432b1fa349a593c398","e230f59de42163691d11f38417cc0649fcbdc8f783fe63ca6e1dabddc5301e35","15cd73b58a39f7893d9f8de78b7609ece504ebacf27ab0f8f9d08b4480e02274","e58edd7a3a56e2a4eb472d46afa5e32ad6341fdb168f225fc1d3c0fff3470f74","5877131200db214e1a881f25ba8efbc1709b14b2fdb5733ddfb1e4cc00657188","f6e067f6d7b03c392cc02c6c207fde38ad9981f17975987e6a37fdd7339d80d7","cfffff68c2075524f03a0126d1ed0dd7f59a83b46a634a8fc3fc725b0acce6bb","e92da672b156fc65aa5de36074a1da8ad4bed8b68dce07c6f93d69994957b01f"],
++["8613164d0c1a922398dca70d20a3667278a15bd67c94d591aa5b2f4d86d279b0","63d2f6199ebe53ba11b6932a1e2493d4ca3108f60df9188a935c36e07240717d","c1a975015346de6c175a8806da591e7becc101c8f81928cfbf43d3128801bbfb","a8170b42dc352e55c6bb59bb6cb275de262b32c04c646d881886cf79edad14e8","c1c58393092e34c2ac23899fa658377474d6f1d0aebc7f8e6ad52fb6908236bd","111541d43c7a603ad838c4a642e14fa94aa82630982a94eb963ae921b3a460a3","14f5a73d264d5e88ee0d37ccab51dd54cda243ebc907a372d291a1fa08255619","8dd1d3b1c8ec9ccd64ba17836d84eaee254bc859676c088c76bce48e1a7421d4","597d4dee0c1adb453e23bcb74055d65498a9edd66cf82628bffcf27e0a76ce7a","85c171cc2f84696516caf10ae032dbf630a95fb6fc9c637b074d844d4c4a1ee8","b6b2ed3ee9955139211c77109a2be6a9295d09d1ebb0221747687f7aab82905e","838f69dc1154d1e328f0e6e9fc96f6d686918277a3e0d78b026900ebcf2f57ef","1135e2068d20e684739612717f424f7d64ad4d7348194f3dc5216e0d6bd81a8f","4aca0f2932de8478586326fb68312253cdd5e1a7c6cda7f0b7980506305f7007","60e8fa2b18af44417226f1fcb23e54924e0595a976d005d4310e48cfeb1c2333","3fd6403e630f9831c1407e8871d5ba7227fe1fc64b36a2c90b4bd9e5347e342b","8cda056f7aa14356e68522ada20f8112cf92ce160b5b78c274b33e7b0707d583","de33163a147ff9945ea9bdc3a5a011151290e6729f593191ccc9ddeed7cdf440","14aa8cd7a80f977c00f1308a5d5837e5d6200afe13f8958848f404f9634fb2b8","15ac6f27404d0e3db9da447258a7f482e6b8d9f9cba4ebbb2fc03d9430225394","8d40201498afc8182d4868de2ecd69b25d8271f47388a4dfe32cdd29cb45b23b","4d83517164207a38f722a9bce548f0567809ac378e29b704ec65e176cfab8c94","a625663df95a53b2b53aff7c851085852ea890037ec5e55d997de0b2a261109c","5620ead485f4303e917c7d70c11bc7395eff9fea1843dca5aeb557408fdceffd","3a4404e33f9de9f93dba580244326b4f62932595804da44416a18dc7c31caee2","d09a65e9d257b5e5c018a84033b7e7b037ff575f675d22136a552c26daa012ba","a00353ee233c7a2e45c45475bf63ed6763e91dee013de377ddecb04c49d28881","26c880e9e9275c104c2141e1ab424a07a60547973435e4e632f68f523cc299ff","2a7d76f401fdf48cf2aa165c26d9a4c76c1a4cbe3c8988431b973857b182199b","b739e7ef1e0560deb08c0f99e43ea9cb7aa361ee2db82ec24b301b68a1b3e34f","d9c4279019bcc2e60c4c2aa66e4eacfd8b8994ff3250c62040a343279af02e97","082bad0f6bf48268e30a53748a461f95f954556628f0cfa52ca2236677ea8b5c","0553106e7e56450d3b8251a5906528612a717a3bbc1e41efba96c2e46e6ee307","abba6ad79f9916407109b39d485abc04ac24b18272e5d5d9d040abb6713aa54a","5cc16721f30f98a75f3997977a194da7814725882353d7437f77450be39b58b0","9fbb360e506b793e4a1d40e052ea0e42eb4c293c9eb0f5e523ab4f7e6f4da98b","73954c778f1d6b6857467fa153718650fd5f09b71ead5340594dc0313c47e81c","e7e33ff268e5de40fa9ac99a98dd82620535dcc1a9e42b7934134939adf27151","69afea01942b763636b86cc623e352ed6130444ca24ddf8d35f1c5d1f36799da","d30cf6fe72a04d3ab996a232b008ca682891ef27cf0d26b43bccfa1235114834","13db04e6acc58f2ac9fa393b205307904ec86a6c6c7e19b10aa0a0b86b1979fe"],
++        ];
++        let expected=DIGESTS[usize::from(dispersive)][band.0 as usize];
++        if flux.len()!=NX*NX || flux.iter().any(|v|!(0.0..=1.0).contains(v)){
++            return Err(invalid("focused monochromatic map must be finite unit flux"));
++        }
++        let mut digest=Sha256::new();
++        for v in &flux{digest.update(v.to_le_bytes());}
++        if format!("{:x}",digest.finalize())!=expected{
++            return Err(invalid("focused spectral map does not match chosen band or index profile"));
++        }
++        if !receiver_only {
++            return Err(invalid("focused receiver is qualified without requiring camera transport through the upstream rotor"));
++        }
++        let mut f=Self::from_flux(flux,Screen::OpusRotorY)?;
++        f.camera_ior=if dispersive {band.ior()}else{1.5167984379050088};
++        f.focused=true;
++        Ok(f)
++    }
++
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+             || flux_watts.iter().any(|f| !f.is_finite() || !(0.0..=1.0).contains(f))
+@@ -191,7 +314,7 @@
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+-        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None })
++        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None, camera_ior: 1.52, focused: false })
+     }
+ 
+     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
+@@ -205,6 +328,7 @@
+             }
+         }
+         let opus=!matches!(self.screen,Screen::LegacyX);
++        let (centre,side)=self.opus_receiver_geometry();
+         if opus && !opts.lighting.is_some_and(|l| l.environment == [0.;3]
+                 && l.sun.is_none() && l.punctual_lights.is_empty()
+                 && l.area_lights.iter().next().is_none() && l.directional_lights.is_empty()) {
+@@ -215,7 +339,7 @@
+                 let t = solidcraft_render::transmission::Transmission::new(
+                     super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
+                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(
+-                    super::Vec3::new(0.,0.,0.), 0., 0.5, 1.52).expect("constant valid glass surface");
++                    super::Vec3::new(0.,0.,0.), 0., 0.5, self.camera_ior).expect("constant valid glass surface");
+                 if rotor.name != "Rotor - twelve facet convex glass" || rotor.opacity != 1.0
+                     || rotor.surface != Some(surface) || rotor.transmission != Some(t) || !rotor.faces.is_empty()
+                     || rotor.mesh.positions.len() != 360 || rotor.mesh.triangles.len() != 120
+@@ -240,6 +364,9 @@
+             (Screen::LegacyX | Screen::OpusRotorY, [receiver]) => receiver,
+             _ => return Err(scene_error("optical fixture does not admit these CAD bodies")),
+         };
++        if self.camera_ior!=1.52 && body.color!=[255;3] {
++            return Err(scene_error("Opus spectral receiver requires the calibrated white surface"));
++        }
+         if body.name != if opus {OPUS_NAME} else {NAME}
+             || body.opacity != 1.0
+             || body.surface.is_some()
+@@ -247,15 +374,15 @@
+             || !body.faces.is_empty()
+             || body.mesh.positions.is_empty()
+             || body.mesh.triangles.len() != 12
+-            || if opus { request.camera.eye().y >= OPUS_CENTRE[1] } else { request.camera.eye().x >= CENTRE_X }
++            || if opus { request.camera.eye().y >= centre[1] } else { request.camera.eye().x >= CENTRE_X }
+         {
+             return Err(scene_error("optical fixture requires its single matte receiver and a front-side camera"));
+         }
+         // Check the Cartesian box corners and all six literal, outward,
+         // two-triangle faces, including orientation and diagonal coverage.
+         let (min,max)=if opus {
+-            ([OPUS_CENTRE[0]-OPUS_SIDE/2.0,OPUS_CENTRE[1],OPUS_CENTRE[2]-OPUS_SIDE/2.0],
+-             [OPUS_CENTRE[0]+OPUS_SIDE/2.0,OPUS_CENTRE[1]+THICKNESS,OPUS_CENTRE[2]+OPUS_SIDE/2.0])
++            ([centre[0]-side/2.0,centre[1],centre[2]-side/2.0],
++             [centre[0]+side/2.0,centre[1]+THICKNESS,centre[2]+side/2.0])
+         } else {
+             ([CENTRE_X, -SIDE/2.0, -SIDE/2.0],[CENTRE_X+THICKNESS,SIDE/2.0,SIDE/2.0])
+         };
+@@ -310,9 +437,10 @@
+     }
+ 
+     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {
++        let (centre,side)=self.opus_receiver_geometry();
+         let (p, signed_side)=match self.screen {
+             Screen::LegacyX => ([CENTRE_X,0.0,0.0],SIDE),
+-            Screen::OpusRotorY | Screen::OpusPairedY { .. } => (OPUS_CENTRE,-OPUS_SIDE),
++            Screen::OpusRotorY | Screen::OpusPairedY { .. } => (centre,-side),
+         };
+         let delta = bounded(super::Vec3::new(p[0],p[1],p[2]) - request.camera.target)?;
+         let mut bytes = Vec::with_capacity(16 + 4 * NX * NX);

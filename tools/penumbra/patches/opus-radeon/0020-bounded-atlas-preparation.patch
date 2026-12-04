@@ -1,0 +1,183 @@
+--- a/crates/render/src/job/textures.rs
++++ b/crates/render/src/job/textures.rs
+@@ -178,13 +178,21 @@
+     pub fn decode(&self, cancel: &CancelToken) -> Result<Vec<f32>> {
+         self.decode_with_source(cancel).map(|(_, linear)| linear)
+     }
++    /// Normalized RGBA8 channel codes, before linearization. This uses exactly
++    /// the same validated and cancellable codec entry as the float lane.
++    pub fn decode_encoded(&self, cancel: &CancelToken) -> Result<crate::texture_input::DecodedTexture> {
++        cancel.check()?;
++        self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
++            if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
++        })
++    }
++    /// Codec admission bound, not a measured RSS or a guarantee about external drivers.
++    pub const CODEC_ALLOCATION_LIMIT: u64 = crate::texture_input::MAX_CODEC_BYTES;
++
+     /// Decode once and retain exact source bytes for compact GPU upload alongside
+     /// normalized linear pixels for mip generation.
+     pub fn decode_with_source(&self, cancel: &CancelToken) -> Result<(crate::texture_input::DecodedTexture, Vec<f32>)> {
+-        cancel.check()?;
+-        let decoded = self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
+-            if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
+-        })?;
++        let decoded = self.decode_encoded(cancel)?;
+         let mut rgba = Vec::new();
+         rgba.try_reserve_exact(decoded.rgba().len()).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "texture pixel allocation failed"))?;
+         for (index, pixel) in decoded.rgba().as_chunks::<4>().0.iter().enumerate() {
+--- a/crates/gpu/src/path/textures.rs
++++ b/crates/gpu/src/path/textures.rs
+@@ -42,8 +42,8 @@
+     if let Some(record) = shared.get(&map.identity()) {
+         return Ok(*record);
+     }
+-    let (encoded, mut rgba) = map.decode_with_source(cancel)?;
+     if compact_legacy && !quality && !map.gpu_mip_filtering() {
++        let encoded = map.decode_encoded(cancel)?;
+         let offset = bytes.len() / 4;
+         bytes.resize(bytes.len() + 8 * 4, 0);
+         let pixel_offset = u32::try_from(bytes.len() / 4)
+@@ -64,6 +64,7 @@
+         shared.insert(map.identity(), record);
+         return Ok(record);
+     }
++    let (encoded, mut rgba) = map.decode_with_source(cancel)?;
+     let normal_variance = quality && map.role() == MapRole::NormalOpenGl;
+     if normal_variance {
+         for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+@@ -238,10 +239,47 @@
+ }
+ 
+ pub(crate) fn packed_bytes_with_legacy_layout(resources: &RuntimeTextures, body_count: usize, compact_legacy: bool) -> u64 {
++    atlas_plan(resources, body_count, compact_legacy).packed_bytes()
++}
++
++/// Logical byte counts, not RSS or VRAM. Packing owns only one decoded image
++/// (and, for the float/quality lanes, its mip chain) at a time.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct AtlasPlan {
++    pub records_bytes: u64,
++    pub byte_texels: u64,
++    pub float_or_mip_texels: u64,
++    pub max_rgba8_bytes: u64,
++    pub max_prepared_map_bytes: u64,
++}
++
++impl AtlasPlan {
++    pub(crate) fn packed_bytes(self) -> u64 {
++        self.records_bytes + self.byte_texels + self.float_or_mip_texels
++    }
++
++    /// Retained source/control memory, one bounded codec and one active
++    /// prepared image, plus host Vec, mapped upload and device allocation.
++    /// The sum intentionally overcharges non-overlapping phases. Driver,
++    /// codec/allocator bookkeeping and transient metadata keep the old slack.
++    pub(crate) fn compact_working_bytes(self, resources: &RuntimeTextures) -> Result<u64> {
++        const SLACK: u64 = 10 << 20;
++        Ok(resources.captured_bytes()?
++            + TextureMap::CODEC_ALLOCATION_LIMIT
++            + self.max_prepared_map_bytes.max(self.max_rgba8_bytes)
++            + 3 * self.packed_bytes()
++            + SLACK)
++    }
++}
++
++pub(crate) fn atlas_plan(resources: &RuntimeTextures, body_count: usize, compact_legacy: bool) -> AtlasPlan {
+     let bindings = resources.bindings().len() as u64;
+     let quality = resources.filtering();
+-    let mut bytes = 4 * ((5 + body_count as u64).next_multiple_of(4) + bindings * 24);
+-    if compact_legacy { bytes += (COMPACT_DECODE_WORDS * 4) as u64; }
++    let mut plan = AtlasPlan {
++        records_bytes: 4 * ((5 + body_count as u64).next_multiple_of(4) + bindings * 24)
++            + if compact_legacy { (COMPACT_DECODE_WORDS * 4) as u64 } else { 0 },
++        ..AtlasPlan::default()
++    };
+     let mut seen = std::collections::BTreeSet::new();
+     for binding in resources.bindings() {
+         for map in [&binding.base_color, &binding.normal, &binding.roughness, &binding.metallic].into_iter().flatten() {
+@@ -250,18 +288,27 @@
+             }
+             let [mut width, mut height] = map.dimensions().map(u64::from);
+             let mut levels = 1;
+-            let compact_base = compact_legacy && !map.gpu_mip_filtering();
+-            let mut pixel_bytes = width * height * if quality || compact_base { 4 } else { 16 };
++            let rgba8 = width * height * 4;
++            let compact_only = compact_legacy && !quality && !map.gpu_mip_filtering();
++            if quality || compact_only {
++                plan.byte_texels += rgba8;
++            } else {
++                plan.float_or_mip_texels += rgba8 * 4;
++            }
++            let mut prepared = rgba8 + if compact_only { 0 } else { rgba8 * 4 };
+             if quality || map.gpu_mip_filtering() {
+                 while width > 1 || height > 1 {
+                     width = (width / 2).max(1);
+                     height = (height / 2).max(1);
+-                    pixel_bytes += width * height * if quality { 8 } else { 16 };
++                    plan.float_or_mip_texels += width * height * if quality { 8 } else { 16 };
++                    prepared += width * height * 16;
+                     levels += 1;
+                 }
+             }
+-            bytes += (4 + levels * 4) * 4 + pixel_bytes;
++            plan.records_bytes += (4 + levels * 4) * 4;
++            plan.max_rgba8_bytes = plan.max_rgba8_bytes.max(rgba8);
++            plan.max_prepared_map_bytes = plan.max_prepared_map_bytes.max(prepared);
+         }
+     }
+-    bytes
++    plan
+ }
+--- a/crates/gpu/src/wavefront/textured.rs
++++ b/crates/gpu/src/wavefront/textured.rs
+@@ -45,27 +45,26 @@
+             }
+         }
+     }
+-    atlas_layout(gpu, maps, scene.meshes.len())?;
+-    // The existing conservative lease intentionally continues to charge
+-    // the decoded CPU data and an upper bound on the packed GPU bytes.
+-    Ok(maps.working_bytes())
++    let (compact, plan) = atlas_layout(gpu, maps, scene.meshes.len())?;
++    if compact { plan.compact_working_bytes(maps) } else { Ok(maps.working_bytes()) }
+ }
+ 
+-fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize) -> Result<bool> {
++fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize) -> Result<(bool, crate::path::textures::AtlasPlan)> {
+     let limit = MAX_PACKED_BYTES.min(gpu.geometry_binding_limit());
+-    let bytes = crate::path::textures::packed_bytes(maps, count);
+-    if bytes <= limit {
+-        return Ok(false);
++    let float = crate::path::textures::atlas_plan(maps, count, false);
++    if float.packed_bytes() <= limit {
++        return Ok((false, float));
+     }
+-    let compact = crate::path::textures::packed_bytes_with_legacy_layout(maps, count, true);
+-    if compact > limit {
+-        return Err(invalid(format!("Penumbra packed planar atlas exceeds its 16 MiB/device binding limit ({compact} > {limit} bytes after compact legacy packing)")));
++    let compact = crate::path::textures::atlas_plan(maps, count, true);
++    let bytes = compact.packed_bytes();
++    if bytes > limit {
++        return Err(invalid(format!("Penumbra packed planar atlas exceeds its 16 MiB/device binding limit ({bytes} > {limit} bytes after compact legacy packing)")));
+     }
+-    Ok(true)
++    Ok((true, compact))
+ }
+ 
+ pub(super) fn pack(gpu: &Device, maps: &RuntimeTextures, count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
+-    let compact = atlas_layout(gpu, maps, count)?;
++    let (compact, _) = atlas_layout(gpu, maps, count)?;
+     crate::path::textures::flatten_with_legacy_layout(Some(maps), count, origin, cancel, compact)
+ }
+ 
+--- a/crates/gpu/examples/penumbra_opus_carousel.rs
++++ b/crates/gpu/examples/penumbra_opus_carousel.rs
+@@ -11,6 +11,7 @@
+ fn capture(s: &mut Session, p: &Value, o: &Path, k: &str) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
+     let checked = s.execute("render.preflight", p)?;
+     assert_eq!(checked["resolved"]["executor"], wavefront::EXECUTOR_ID);
++    fs::write(o.join(format!("{k}-preflight.json")), serde_json::to_vec_pretty(&checked)?)?;
+     let mut capsule = prepare(s.scratch(), Kind::Start, p.clone(), CancelToken::default())?;
+     let submitted = finish_retained(s, &mut capsule)?;
+     let id: JobId = serde_json::from_value(submitted["job"].clone())?;

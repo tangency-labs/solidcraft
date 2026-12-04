@@ -1,0 +1,24 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -623,7 +623,10 @@
+     let sides=vec3(dot(cross(b-a,snapped-a),face),
+                    dot(cross(c-b,snapped-b),face),
+                    dot(cross(a-c,snapped-c),face));
+-    if min(sides.x,min(sides.y,sides.z))>=0.0 {return snapped;}
++    // A close but nominally positive barycentric coordinate does not
++    // rule out adjacent-facet self-intersection at F32 precision.
++    let near_edge=8.0e-6*dot(face,face);
++    if min(sides.x,min(sides.y,sides.z))>near_edge {return snapped;}
+     var ab:array<vec2<f32>,3>;
+     var ac:array<vec2<f32>,3>;
+     var start:array<vec2<f32>,3>;
+@@ -647,7 +650,8 @@
+     let correction=-shell_dp_dot(start,n).x/denominator;
+     // A refinement is only valid near the reported hit. Never move a distant
+     // or ill-conditioned ray to a different crossing and never clamp distance.
+-    if !(abs(correction)<=4.8e-7*max(1.0,distance)) {return snapped;}
++    let origin_extent=max(abs(o.x),max(abs(o.y),abs(o.z)));
++    if !(abs(correction)<=4.8e-7*max(1.0,distance)+1.2e-7*origin_extent) {return snapped;}
+     var result=vec3(0.0);
+     for(var k=0u;k<3u;k++){
+         result[k]=shell_dp_add(point[k],shell_dp_mul(ray[k],vec2(correction,0.0))).x;

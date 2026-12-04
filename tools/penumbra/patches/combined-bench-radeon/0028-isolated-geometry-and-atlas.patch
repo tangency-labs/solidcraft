@@ -1,0 +1,47 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -27,6 +27,7 @@
+ const LIMITS: RenderLimits = RenderLimits { max_dimension: 1024, max_pixels: 524_288, max_scratch_bytes: 256 << 20 };
+ const LIMIT_TRIANGLES: u64 = 150_000;
+ const ATLAS_BENCHMARK_TRIANGLES: u64 = 32_768;
++const COMBINED_BENCHMARK_TRIANGLES: u64 = 400_000;
+ pub const LARGE_GEOMETRY_BENCHMARK_TRIANGLES: u64 = 750_000;
+ const LARGE_GEOMETRY_BENCHMARK_BYTES: u64 = 768 << 20;
+ pub use solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID as EXECUTOR_ID;
+@@ -75,6 +76,17 @@
+     }))
+ }
+ 
++/// Isolated simultaneous geometry and atlas qualification. The regular
++/// Wavefront host and both single-axis fixture constructors keep their
++/// previous ceilings and refusals. No application registers this host.
++#[doc(hidden)]
++pub fn combined_geometry_atlas_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, large_geometry_benchmark: true, atlas_benchmark: true, layout: None,
++    }))
++}
++
+ /// Separate, exact-fixture host; do not register this in the application.
+ /// The experimental executor must still be explicitly requested per render.
+ #[doc(hidden)]
+@@ -133,7 +145,8 @@
+ }
+ impl Executor {
+     fn geometry_limit(&self) -> u64 {
+-        if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_TRIANGLES }
++        if self.large_geometry_benchmark && self.atlas_benchmark { COMBINED_BENCHMARK_TRIANGLES }
++        else if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_TRIANGLES }
+         else if self.atlas_benchmark { ATLAS_BENCHMARK_TRIANGLES }
+         else { LIMIT_TRIANGLES }
+     }
+@@ -673,7 +686,7 @@
+         let pixel_scratch_bytes = pixels * 240;
+         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) } else { 0 };
+         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
+-            if self.caustic.is_some() || self.large_geometry_benchmark {
++            if self.caustic.is_some() || self.large_geometry_benchmark && !self.atlas_benchmark {
+                 return Err(invalid("Penumbra planar maps are only admitted on the normal experimental host"));
+             }
+             textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.atlas_benchmark)?

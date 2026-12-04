@@ -1,0 +1,172 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -26,6 +26,7 @@
+ 
+ const LIMITS: RenderLimits = RenderLimits { max_dimension: 1024, max_pixels: 524_288, max_scratch_bytes: 256 << 20 };
+ const LIMIT_TRIANGLES: u64 = 150_000;
++const ATLAS_BENCHMARK_TRIANGLES: u64 = 32_768;
+ pub const LARGE_GEOMETRY_BENCHMARK_TRIANGLES: u64 = 750_000;
+ const LARGE_GEOMETRY_BENCHMARK_BYTES: u64 = 768 << 20;
+ pub use solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID as EXECUTOR_ID;
+@@ -51,7 +52,7 @@
+     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+     log::info!("experimental Render v2 adapter {} ({:?})", gpu.info.name, gpu.info.backend);
+     let layout = Arc::new(LayoutCache::default());
+-    let host = ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: false, layout: Some((layout.clone(), reuse)) }))?;
++    let host = ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: false, atlas_benchmark: false, layout: Some((layout.clone(), reuse)) }))?;
+     Ok((host, layout))
+ }
+ 
+@@ -61,7 +62,17 @@
+ #[doc(hidden)]
+ pub fn large_geometry_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: true, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: true, atlas_benchmark: false, layout: None }))
++}
++
++/// Explicit benchmark for many authored opaque textures. This replaces a
++/// host only in the fixture session, not in the application or ordinary tests.
++#[doc(hidden)]
++pub fn large_atlas_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, large_geometry_benchmark: false, atlas_benchmark: true, layout: None,
++    }))
+ }
+ 
+ /// Separate, exact-fixture host; do not register this in the application.
+@@ -70,7 +81,7 @@
+ pub fn caustic_fixture_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::new(flux_watts)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, large_geometry_benchmark: false, layout: None }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, large_geometry_benchmark: false, atlas_benchmark: false, layout: None }))
+ }
+ 
+ /// Explicit capture for the experimental, pinhole matte pilot, not automatic
+@@ -117,11 +128,14 @@
+     gpu: Arc<Device>,
+     caustic: Option<caustic_receiver::Fixture>,
+     large_geometry_benchmark: bool,
++    atlas_benchmark: bool,
+     layout: Option<(Arc<LayoutCache>,bool)>,
+ }
+ impl Executor {
+     fn geometry_limit(&self) -> u64 {
+-        if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_TRIANGLES } else { LIMIT_TRIANGLES }
++        if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_TRIANGLES }
++        else if self.atlas_benchmark { ATLAS_BENCHMARK_TRIANGLES }
++        else { LIMIT_TRIANGLES }
+     }
+ }
+ 
+@@ -551,7 +565,7 @@
+         true
+     }
+     fn supports_glass_models(&self) -> bool {
+-        self.caustic.is_none()
++        self.caustic.is_none() && !self.atlas_benchmark
+     }
+     fn preview_samples(&self, o: JobOptions) -> Option<u32> {
+         (o.samples > 3).then_some(o.samples)
+@@ -586,7 +600,7 @@
+                     mode,
+                     operation: RenderOperation::Image,
+                     formats: vec![RenderFormat::Png],
+-                    features: if self.caustic.is_some() { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
++                    features: if self.caustic.is_some() || self.atlas_benchmark { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
+                         vec![RenderFeature::Progressive, RenderFeature::Pbr, RenderFeature::Refraction]
+                     },
+                 })
+@@ -622,6 +636,11 @@
+             return Err(JobError::new(ErrorCode::LimitExceeded,
+                 "Penumbra large-geometry benchmark is limited to 131072 pixels, 48 samples, and 12 bounces"));
+         }
++        if self.atlas_benchmark && (pixels > 131_072 || o.samples > 48 || o.max_depth > 12
++            || o.lens.is_some() || scene.has_transmission()) {
++            return Err(JobError::new(ErrorCode::LimitExceeded,
++                "Penumbra large-atlas benchmark requires opaque pinhole work at up to 131072 pixels, 48 samples, and 12 bounces"));
++        }
+         // Binding-level caps and total admission answer different questions.
+         // Each buffer must fit independently even when the host lease fits.
+         let binding_limit = self.gpu.geometry_binding_limit();
+@@ -635,7 +654,7 @@
+             if self.caustic.is_some() || self.large_geometry_benchmark {
+                 return Err(invalid("Penumbra planar maps are only admitted on the normal experimental host"));
+             }
+-            textured::validate(&self.gpu,maps,scene,request.camera.target,o)?
++            textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.atlas_benchmark)?
+         } else {0};
+         let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + texture_bytes;
+         let encoded_limit = pixels * 8 + 65536;
+@@ -675,7 +694,7 @@
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let geometry = lower_scene(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation, &mut glass, &cancel)?;
+         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
+-        let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel)).transpose()?;
++        let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.atlas_benchmark)).transpose()?;
+         drop(scene);
+         cancel.check()?;
+         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
+--- a/crates/gpu/src/wavefront/textured.rs
++++ b/crates/gpu/src/wavefront/textured.rs
+@@ -9,17 +9,21 @@
+ const MAX_PACKED_BYTES: u64 = 16 << 20;
+ const MAX_DIMENSION: u32 = 1024;
+ const MAX_BINDINGS: usize = 16;
++const BENCHMARK_MAX_PACKED_BYTES: u64 = 32 << 20;
++const BENCHMARK_MAX_BINDINGS: usize = 32;
+ const LEGACY_SAMPLER: &str = include_str!("../path/textures.wgsl");
+ 
+-pub(super) fn validate(gpu: &Device, maps: &RuntimeTextures, scene: &ProductScene, origin: Vec3, options: JobOptions) -> Result<u64> {
++pub(super) fn validate(gpu: &Device, maps: &RuntimeTextures, scene: &ProductScene, origin: Vec3, options: JobOptions, benchmark: bool) -> Result<u64> {
+     if !gpu.supports_texture_storage() {
+         return Err(invalid("Penumbra texture maps require seven compute storage buffers"));
+     }
+     if options.texture_filtering || maps.filtering() || options.lens.is_some() {
+         return Err(invalid("Penumbra planar maps do not yet support anisotropic filtering or lens blur"));
+     }
+-    if maps.bindings().len() > MAX_BINDINGS {
+-        return Err(invalid("Penumbra planar map pilot accepts at most sixteen body bindings"));
++    let binding_limit = if benchmark { BENCHMARK_MAX_BINDINGS } else { MAX_BINDINGS };
++    if maps.bindings().len() > binding_limit {
++        return Err(invalid(if benchmark { "Penumbra large-atlas benchmark accepts at most thirty-two body bindings" }
++            else { "Penumbra planar map pilot accepts at most sixteen body bindings" }));
+     }
+     // Validate by bound body, not by scene. Independently certified glass
+     // can share the film and BVH, but never owns an opaque texture slot.
+@@ -45,12 +49,13 @@
+             }
+         }
+     }
+-    let (compact, plan) = atlas_layout(gpu, maps, scene.meshes.len())?;
++    let (compact, plan) = atlas_layout(gpu, maps, scene.meshes.len(), benchmark)?;
+     if compact { plan.compact_working_bytes(maps) } else { Ok(maps.working_bytes()) }
+ }
+ 
+-fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize) -> Result<(bool, crate::path::textures::AtlasPlan)> {
+-    let limit = MAX_PACKED_BYTES.min(gpu.geometry_binding_limit());
++fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize, benchmark: bool) -> Result<(bool, crate::path::textures::AtlasPlan)> {
++    let cap = if benchmark { BENCHMARK_MAX_PACKED_BYTES } else { MAX_PACKED_BYTES };
++    let limit = cap.min(gpu.geometry_binding_limit());
+     let float = crate::path::textures::atlas_plan(maps, count, false);
+     if float.packed_bytes() <= limit {
+         return Ok((false, float));
+@@ -58,13 +63,13 @@
+     let compact = crate::path::textures::atlas_plan(maps, count, true);
+     let bytes = compact.packed_bytes();
+     if bytes > limit {
+-        return Err(invalid(format!("Penumbra packed planar atlas exceeds its 16 MiB/device binding limit ({bytes} > {limit} bytes after compact legacy packing)")));
++        return Err(invalid(format!("Penumbra packed planar atlas exceeds its {} MiB/device binding limit ({bytes} > {limit} bytes after compact legacy packing)", cap >> 20)));
+     }
+     Ok((true, compact))
+ }
+ 
+-pub(super) fn pack(gpu: &Device, maps: &RuntimeTextures, count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
+-    let (compact, _) = atlas_layout(gpu, maps, count)?;
++pub(super) fn pack(gpu: &Device, maps: &RuntimeTextures, count: usize, origin: Vec3, cancel: &CancelToken, benchmark: bool) -> Result<Vec<u8>> {
++    let (compact, _) = atlas_layout(gpu, maps, count, benchmark)?;
+     crate::path::textures::flatten_with_legacy_layout(Some(maps), count, origin, cancel, compact)
+ }
+ 
