@@ -211,6 +211,11 @@ const MAX_TRIALS: usize = 2000;
 /// Add `k` if it removes a degree of freedom and the sketch still solves; else leave the
 /// sketch as it was. Returns the new dof when kept.
 fn try_add(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, k: ConstraintKind, dof: usize, dim: bool) -> Result<Option<usize>> {
+    // A relation the sketch already says is not added again; when it is a suppressed one, the
+    // user said "not this" (#26053), so it stays suppressed instead of being brought back.
+    if sk.same_constraint(&k).is_some() {
+        return Ok(None);
+    }
     let saved = sk.clone();
     let param = if dim {
         let Some(v) = k.value() else { return Ok(None) };

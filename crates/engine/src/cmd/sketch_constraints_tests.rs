@@ -4953,11 +4953,26 @@ fn a_suppressed_direction_is_not_named_in_a_conflict() {
 fn a_fillet_is_not_refused_for_a_group_a_suppressed_coincident_would_reach() {
     let mut s = new_sketch();
     plate_group(&mut s, "fixed");
-    let corner = at(&s, "l1.start");
     run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 10]], "ids": ["fa", "fb"], "connect": true, "infer": false}));
     run(&mut s, "sketch.constraint.coincident", json!({"a": "fa.end", "b": "l1.start"}));
-    let _ = corner;
     suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
     let r = s.execute("sketch.fillet", &json!({"point": "fa.end", "radius": 2}));
     assert!(r.is_ok(), "{r:?}");
+}
+
+/// AutoConstrain does not add or bring back a relation a suppressed constraint on the same
+/// entities already says (#26053): suppressing it means "not this". A nearly horizontal line whose
+/// Horizontal is suppressed stays so, with no new Horizontal and none in `added`.
+#[test]
+fn auto_constrain_leaves_a_suppressed_relation_suppressed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0.05]], "ids": ["tilt"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "tilt", "mode": "horizontal"}));
+    let id = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Horizontal { .. }));
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    let sk = sketch(&s);
+    let all: Vec<_> = sk.constraints.iter().filter(|k| matches!(k.kind, ConstraintKind::Horizontal { .. })).collect();
+    assert_eq!(all.len(), 1, "{:?}", sk.constraints);
+    assert!(all[0].id == id && all[0].suppressed, "still suppressed: {all:?}");
+    assert!(!r["added"].as_array().is_some_and(|a| a.iter().any(|x| x == id.as_str())), "{r}");
 }

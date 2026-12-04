@@ -8166,3 +8166,52 @@ fn meeting_two_lines_keeps_a_driving_pin_over_a_suppressed_twin() {
     assert!(pins.iter().any(|k| !k.suppressed), "the driving pin stays: {:?}", sk.constraints);
     assert!(pins.len() <= 1 || pins.iter().filter(|k| !k.suppressed).count() == 1, "{pins:?}");
 }
+
+/// A suppressed Horizontal or Vertical is as if deleted (#26053): turning a rectangle whose four
+/// are all suppressed asks for no parallel or perpendicular in their place, and leaves the four
+/// kept, listed and still suppressed.
+#[test]
+fn turning_a_rectangle_with_suppressed_horizontals_adds_nothing_and_keeps_them() {
+    let (mut s, sides) = rect_with_sides();
+    let hv: Vec<String> = sketch(&s)
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::Horizontal { .. } | ConstraintKind::Vertical { .. }))
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(hv.len(), 4);
+    run(&mut s, "sketch.suppress", json!({"constraints": hv.clone(), "suppressed": true}));
+    let r = run(&mut s, "sketch.move", json!({"entities": sides, "angle": 30, "center": [1, 1]}));
+    assert!(r["added"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let sk = sketch(&s);
+    for id in &hv {
+        assert!(sk.constraints.iter().any(|c| &c.id == id && c.suppressed), "{id} kept and suppressed: {:?}", sk.constraints);
+    }
+    assert!(
+        !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. } | ConstraintKind::Perpendicular { .. })),
+        "{:?}",
+        sk.constraints
+    );
+}
+
+/// A relation a turned rectangle would gain that a suppressed one already says is brought back
+/// for the probe solve; when that fails or finds it redundant, the user's suppressed constraint is
+/// put back as it was, not deleted (#26053). Two collinear horizontal lines already imply the
+/// Parallel between them, so bringing the suppressed Parallel back is redundant.
+#[test]
+fn turning_lines_does_not_delete_a_suppressed_parallel_the_probe_rejects() {
+    let mut s = new_sketch();
+    let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let c = ids(&run(&mut s, "sketch.line", json!({"points": [[5, 5], [5, 15]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": a.clone(), "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": b.clone(), "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": c.clone(), "mode": "vertical"}));
+    run(&mut s, "sketch.constraint.collinear", json!({"a": a.clone(), "b": b.clone()}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": a.clone(), "b": b.clone()}));
+    let par = sketch(&s).constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Parallel { .. })).map(|k| k.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [par.clone()], "suppressed": true}));
+    run(&mut s, "sketch.move", json!({"entities": [a, b, c], "angle": 30, "center": [0, 0]}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|k| k.id == par && k.suppressed), "kept and still suppressed: {:?}", sk.constraints);
+}

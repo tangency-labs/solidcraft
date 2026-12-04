@@ -820,3 +820,18 @@ fn long_growth_chains_are_not_starved() {
         assert!(s.pos[*q].is_some_and(|at| at.dist(o + u * (20.0 + 3.0 * j as f64)) < 1e-9), "point {j}: {s:?}");
     }
 }
+
+/// A suppressed Radius is as if deleted (#26053), so it does not set what an overall slot length
+/// must exceed: with the caps' radius 1 by their geometry, a length of 4 is fine though a
+/// suppressed Radius of 5 on one cap would make it too short. The same Radius driving refuses it.
+#[test]
+fn a_suppressed_radius_does_not_set_the_least_overall_slot_length() {
+    let mut sk = Sketch::new();
+    let a = sk.add_arc(v(0.0, 0.0), v(1.0, 0.0), v(-1.0, 0.0), [None, None, None], None).unwrap();
+    let b = sk.add_arc(v(10.0, 0.0), v(9.0, 0.0), v(11.0, 0.0), [None, None, None], None).unwrap();
+    let radius = push(&mut sk, ConstraintKind::Radius { c: a, value: 5.0 });
+    let slot = ConstraintKind::SlotOverallLength { a, b, value: 4.0 };
+    assert!(sk.add_constraint(slot.clone(), None).is_err(), "driving: the radius 5 and 1 leave no room");
+    sk.constraints[radius].suppressed = true;
+    assert!(sk.add_constraint(slot, None).is_ok(), "suppressed: only the geometry's radii count");
+}

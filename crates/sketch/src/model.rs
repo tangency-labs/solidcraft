@@ -1530,17 +1530,17 @@ impl Sketch {
                 let radius = |cap: usize| {
                     self.constraints
                         .iter()
-                        .filter(|c| !c.driven)
+                        // A suppressed one is as if deleted (#26053).
+                        .filter(|c| !c.driven && !c.suppressed)
                         .find_map(|dimension| match dimension.kind {
                             Radius { c, value } if c == cap => Some(value),
                             Diameter { c, value } if c == cap => Some(value / 2.0),
                             // Slot caps are constrained equal; a diameter on either drives both.
                             Diameter { c, value } | Radius { c, value }
                                 if (c == a || c == b)
-                                    && self
-                                        .constraints
-                                        .iter()
-                                        .any(|e| matches!(e.kind, Equal { a: x, b: y } if (x == a && y == b) || (x == b && y == a))) =>
+                                    && self.constraints.iter().any(|e| {
+                                        !e.suppressed && matches!(e.kind, Equal { a: x, b: y } if (x == a && y == b) || (x == b && y == a))
+                                    }) =>
                             {
                                 Some(if matches!(dimension.kind, Diameter { .. }) { value / 2.0 } else { value })
                             }

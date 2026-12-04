@@ -1444,3 +1444,23 @@ fn a_fillet_of_a_conic_is_not_refused_for_a_suppressed_hold_on_it() {
     run(&mut s, "sketch.suppress", json!({"constraints": [k], "suppressed": true}));
     run(&mut s, "sketch.fillet", params);
 }
+
+/// A corner drawn as two points held coincident is welded though a suppressed constraint names
+/// both points (#26053): a suppressed one is as if deleted, so it does not stop the weld, as it
+/// does not stop a fillet's merge of the same points.
+#[test]
+fn a_weld_is_not_stopped_by_a_suppressed_constraint_naming_both_points() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let c =
+        curves(&run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 5], "end": [20, 10], "rho": 0.5, "connect": false})))[0].clone();
+    let mut k = sk(&s);
+    let end = k.resolve_point(&format!("{l}.end")).unwrap();
+    let partner = k.resolve_point(&format!("{c}.start")).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: end, q: partner }, None).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::HorizontalPoints { p: end, q: partner }, None).unwrap();
+    let last = k.constraints.len() - 1;
+    k.constraints[last].suppressed = true;
+    super::weld_corner(&mut k, &json!({"a": l, "b": c}));
+    assert_eq!(k.resolve_point(&format!("{l}.end")), k.resolve_point(&format!("{c}.start")), "welded");
+}

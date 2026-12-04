@@ -645,14 +645,21 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         }
         // Each pasted dimension gets its own parameter, with the same expression.
         let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
+        let before = sk.constraints.len();
         let id = sk.add_constraint(kind, param)?;
-        if let Some(nc) = sk.constraints.last_mut() {
+        // Only a constraint that is really new takes the copied state: one that said the same as
+        // a kept one (add_constraint answers with that one) must leave the kept one as it is.
+        if sk.constraints.len() > before
+            && let Some(nc) = sk.constraints.iter_mut().find(|k| k.id == id)
+        {
             nc.driven = c.driven;
             nc.suppressed = c.suppressed;
             nc.text = c.text;
         }
         pasted.push(Some(id.clone()));
-        cons.push(id);
+        if !cons.contains(&id) {
+            cons.push(id);
+        }
     }
     if same_sketch {
         for eq in &clip.external_equals {

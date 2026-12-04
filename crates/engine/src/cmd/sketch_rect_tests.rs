@@ -896,3 +896,18 @@ fn a_snapped_corner_and_a_corner_over_another_point_go_together() {
     let typed = r["corners"]["top_right"].as_str().unwrap().to_string();
     assert_eq!(point_at(&mut s, &typed), [35.0, 25.0], "{r}");
 }
+
+/// The constraints a snap made to hold its own point do not include a suppressed one (#26053):
+/// a suppressed hold is as if deleted.
+#[test]
+fn a_suppressed_hold_is_not_listed_among_a_snap_s_holds() {
+    use solidcraft_sketch::{ConstraintKind, Sketch};
+    let mut sk = Sketch::new();
+    let line = sk.add_line(super::Vec2::new(0.0, 0.0), super::Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let p = sk.add_point(super::Vec2::new(5.0, 0.0), None).unwrap();
+    let hold = sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+    let corner = super::Corner { at: super::Vec2::new(5.0, 0.0), exprs: Default::default(), snap: Some(p) };
+    assert_eq!(super::snap_holds(&sk, &corner), vec![hold.clone()]);
+    sk.constraints.iter_mut().find(|c| c.id == hold).unwrap().suppressed = true;
+    assert!(super::snap_holds(&sk, &corner).is_empty());
+}

@@ -2336,9 +2336,8 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
     let Some(mut q) = q else { return };
     // Each pass welds one partner; a pass removes a constraint, so this ends.
     for _ in 0..sk.constraints.len() {
-        // Only a driving coincidence welds (#26053). What else names both points is read over
-        // every constraint, suppressed ones too: the weld must not leave one naming the corner
-        // twice for when it is unsuppressed.
+        // Only a driving coincidence welds (#26053), and only a driving constraint naming both
+        // points stops it: a suppressed one is as if deleted, as it is for a fillet's merge.
         let partner = sk.driving_constraints().find_map(|k| {
             let o = match k.kind {
                 ConstraintKind::Coincident { p, q: r } if p == q && r != q => r,
@@ -2350,7 +2349,7 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
             // twice in one constraint (other than a repeat of this coincidence).
             let twice = sk.constraints.iter().any(|other| {
                 let points = other.kind.indices().0;
-                !matches!(other.kind, ConstraintKind::Coincident { .. }) && points.contains(&o) && points.contains(&q)
+                other.drives() && !matches!(other.kind, ConstraintKind::Coincident { .. }) && points.contains(&o) && points.contains(&q)
             });
             let linked = (0..sk.curves.len()).any(|c| sk.is_linked_curve(c) && sk.curves.get(c).is_some_and(|x| x.kind.uses(o)));
             // A partner with a place of its own (fixed, or set by an expression) would lose it.
@@ -5325,6 +5324,11 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
         if odd {
             c.kind = swapped;
         }
+        // A suppressed one is as if deleted (#26053): it asks for no parallel or perpendicular
+        // in its place, and stays kept (still suppressed) instead of being removed.
+        if c.suppressed {
+            return true;
+        }
         if !square {
             match c.kind {
                 Horizontal { l } => level.push(l),
@@ -5368,11 +5372,22 @@ fn keep_rectangles(sk: &mut Sketch, level: &[usize], upright: &[usize]) -> Vec<V
             continue;
         }
         let name = kind.name();
+        // A kept twin that add_constraint answers with (a suppressed one it brings back) is the
+        // user's: it is never deleted here, only put back as it was.
+        let twin = sk.same_constraint(&kind).and_then(|t| sk.constraints.iter().find(|c| c.id == t)).map(|c| (c.id.clone(), c.suppressed));
         let Ok(id) = sk.add_constraint(kind, None) else { continue };
+        let was_suppressed = matches!(&twin, Some((t, true)) if *t == id);
+        let was_kept = matches!(&twin, Some((t, _)) if *t == id);
         let mut probe = sk.clone();
         let report = solidcraft_sketch::solve(&mut probe);
         if report.status != solidcraft_sketch::SolveStatus::Solved || report.redundant.contains(&id) {
-            sk.constraints.retain(|c| c.id != id);
+            if was_kept {
+                if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == id) {
+                    c.suppressed = was_suppressed;
+                }
+            } else {
+                sk.constraints.retain(|c| c.id != id);
+            }
         } else {
             added.push(json!({"id": id, "kind": name}));
         }

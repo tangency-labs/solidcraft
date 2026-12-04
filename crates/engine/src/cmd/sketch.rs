@@ -2375,7 +2375,7 @@ fn snap_point(sk: &Sketch, c: &Corner) -> Option<usize> {
 fn snap_holds(sk: &Sketch, c: &Corner) -> Vec<String> {
     let Some(i) = snap_point(sk, c) else { return Vec::new() };
     let holds = |k: &ConstraintKind| matches!(k, ConstraintKind::PointOnCurve { p, .. } | ConstraintKind::Midpoint { p, .. } if *p == i);
-    sk.constraints.iter().filter(|c| holds(&c.kind)).map(|c| c.id.clone()).collect()
+    sk.constraints.iter().filter(|c| !c.suppressed && holds(&c.kind)).map(|c| c.id.clone()).collect()
 }
 
 /// Joins the built `corner` to the point `c` snapped to, when the corner is not that point itself
