@@ -14,6 +14,14 @@
 //! opposite along their edge). P, O and N meet at the points where the feature's foot crosses
 //! the tangent edge.
 //!
+//! **An overhang within the tolerance.** Where the feature crosses the tangent edge by so little
+//! that N stays on O's plane within the tolerance beneath it (a crossing of 0.01 on a round of
+//! radius 4 falls away by 0.01^2 / 8), the feature's foot rests on N and P has no width: the
+//! feature's side S, standing on O, shares an edge with N that lies on O's plane. S, O and N meet
+//! where the foot crosses the tangent edge. The feature then rests on N along that edge, a
+//! curve, as it would along P's edge with N, so it is refused the same way. A feature touching
+//! the tangent edge at a point has no such edge and is built.
+//!
 //! **Why it is refused.** The inset shell takes the cavity up to O's plane wherever the walls
 //! leave room, under a feature standing on O as well: a feature wholly on O is left a lump of
 //! its own above the opening. One that crosses onto N then touches the walls only along the
@@ -21,7 +29,8 @@
 //! Another construction, carrying the wall on under the feature, could build it as one body.
 //!
 //! **How it is decided.** From the input's topology and its faces' normals at the points
-//! where P, O and N meet, before anything is offset.
+//! where P, O and N (or S, O and N) meet, and the points of the edge S shares with N, before
+//! anything is offset.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the search is bounded by the open
 //! faces' vertices and the faces at each.
@@ -36,7 +45,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::{p2 as face2, p4 as face4};
-use crate::topology::{vertex, Brep, FaceId, VertexId};
+use crate::topology::{vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// The plane face `f` of `b` lies on, by a point and its unit normal facing out of the body;
 /// `None` for a face on any other surface.
@@ -70,20 +79,50 @@ fn outward_normal_at(k: &Kernel, b: &mut Brep, f: FaceId, v: VertexId) -> Result
     Ok(Some(face_normal_at_vertex(k, b, v, f, fu)?.value))
 }
 
-/// Whether faces `a` and `b` of `brep` share an edge.
-fn share_an_edge(brep: &Brep, a: FaceId, b: FaceId) -> Result<bool> {
+/// The edges faces `a` and `b` of `brep` share.
+fn shared_edges(brep: &Brep, a: FaceId, b: FaceId) -> Result<Vec<EdgeId>> {
+    let mut shared = Vec::new();
     for e in face4::edges(brep, a, None, false, None)? {
         if edge::faces(brep, e, None)?.contains(&b) {
-            return Ok(true);
+            shared.push(e);
         }
     }
-    Ok(false)
+    Ok(shared)
+}
+
+/// Whether faces `a` and `b` of `brep` share an edge.
+fn share_an_edge(brep: &Brep, a: FaceId, b: FaceId) -> Result<bool> {
+    Ok(!shared_edges(brep, a, b)?.is_empty())
+}
+
+/// Whether edge `e` of `b` lies on the plane through `on` of unit normal `n`: its curve at its
+/// ends and at points evenly between them, within `tol` or the edge's own tolerance, the larger.
+/// `false` for an edge without a curve.
+fn edge_on_plane(k: &Kernel, b: &Brep, e: EdgeId, on: Point3, n: Vec3, tol: f64) -> Result<bool> {
+    /// The parts the edge's interval is cut into: its points are read at their ends.
+    const PARTS: u32 = 8;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let curve = curve.copy(k)?;
+    let interval = edge::interval(b, e)?;
+    let tol = tol.max(edge::tolerance(b, e)?);
+    for i in 0..=PARTS {
+        let t = interval.min() + interval.length() * (f64::from(i) / f64::from(PARTS));
+        let p = curve.evaluate_point(k, t)?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN is off the plane
+        if !((p - on).dot(n).abs() <= tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The first point of `b` where a feature standing on one of the `open` faces overhangs a face
 /// tangent to it (see the module notes): a vertex of an open face O on a plane where a face P
-/// on O's plane facing away from it meets a face N, beside P, whose normal there is O's. `None`
-/// where there is none.
+/// on O's plane facing away from it meets a face N, beside P, whose normal there is O's; or,
+/// overhanging within the tolerance, where a face S beside O meets such a face N along an edge
+/// on O's plane. `None` where there is none.
 ///
 /// # Errors
 ///
@@ -123,6 +162,33 @@ pub(super) fn overhang_on_opening(
                     };
                     if out_n.dot(out_o) >= parallel {
                         return Ok(Some(b.vertex(v)?.point));
+                    }
+                }
+            }
+            // overhanging within the tolerance: S standing on O, its foot on N along an edge on
+            // O's plane
+            for &s in &at {
+                if s == o || open.contains(&s) || !share_an_edge(b, s, o)? {
+                    continue;
+                }
+                for &n in &at {
+                    if n == o || n == s || open.contains(&n) {
+                        continue;
+                    }
+                    let shared = shared_edges(b, s, n)?;
+                    if shared.is_empty() {
+                        continue;
+                    }
+                    let Some(out_n) = outward_normal_at(k, b, n, v)? else {
+                        continue;
+                    };
+                    if out_n.dot(out_o) < parallel {
+                        continue;
+                    }
+                    for e in shared {
+                        if edge_on_plane(k, b, e, on_o, out_o, tol)? {
+                            return Ok(Some(b.vertex(v)?.point));
+                        }
                     }
                 }
             }

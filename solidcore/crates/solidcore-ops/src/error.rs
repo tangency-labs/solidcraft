@@ -960,7 +960,10 @@ impl std::fmt::Display for OffsetRefusal {
             ),
             OffsetRefusal::FeatureOverhangsOpening { at: [x, y, z] } => write!(
                 f,
-                "a feature standing on the open face overhangs a round tangent to it (at ({}, {},                  {})): this shell takes the hollow up to the open face under the feature, so the                  feature would be held only along the curve where its underside meets the round,                  and that is not built",
+                "a feature standing on the open face overhangs a round tangent to it (at ({}, {}, \
+                 {})): this shell takes the hollow up to the open face under the feature, so the \
+                 feature would be held only along the curve where its underside meets the round, \
+                 and that is not built",
                 down_to_4_places(*x),
                 down_to_4_places(*y),
                 down_to_4_places(*z)
