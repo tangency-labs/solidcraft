@@ -2597,8 +2597,8 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// its material; a shell inside others keeps the way the file gave it, so a cavity stays a
 /// cavity and a solid given inside another (material over material) stays a solid. The way a
 /// shell was given is the way most of its given facets run: each counts once, against the
-/// shell's facet that shares one of its sides and lies in its plane, so a facet split at a
-/// T-junction still counts, and copies given both ways cancel. Only a nested shell with no
+/// shell's facet in its plane at one of its corners whose centre lies within it, so a facet
+/// split at T-junctions, on any of its sides, still counts, and copies given both ways cancel. Only a nested shell with no
 /// given facet left to count, or a tie, is turned by parity: inside an odd number of shells it
 /// looks in. Whether one shell
 /// lies inside another is its [`winding`] number at a point of the first.
@@ -2651,43 +2651,71 @@ fn by_nesting(
     };
     let mut work = 0u64;
     // Each shell's vote on the way it was given: every given facet counts once, + where it
-    // runs as the shell's facet that shares one of its sides and lies in its plane runs now
-    // (outward after `orient`), - where it runs against it. A facet split at a T-junction keeps
-    // its unsplit sides, so its vote is still counted; one with no such facet left has none.
+    // runs as the shell runs now (outward after `orient`) over it, - where it runs against it.
+    // What lies over a given facet is a present facet in its plane, at one of its corners, whose
+    // centre lies within it: the facet itself, or one of its pieces where the passes split it,
+    // as every corner of a split facet is a corner of one of its pieces. One with no such
+    // facet left has no vote.
     let normal = |t: &Tri| {
         let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
             return [0.0; 3];
         };
         cross(sub(*q, *p), sub(*r, *p))
     };
-    let mut by_side: HashMap<(u32, u32), Vec<(usize, V3)>> = HashMap::new();
+    let centre = |t: &Tri| {
+        let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
+            return [f64::NAN; 3];
+        };
+        [0, 1, 2].map(|i| {
+            (p.get(i).copied().unwrap_or(0.0)
+                + q.get(i).copied().unwrap_or(0.0)
+                + r.get(i).copied().unwrap_or(0.0))
+                / 3.0
+        })
+    };
+    // A facet the passes left whole is found by its corners at once; only a split one is
+    // looked for among the facets at its corners.
+    let mut present: HashMap<Tri, (usize, bool)> = HashMap::new();
+    let mut by_corner: HashMap<u32, Vec<(usize, V3, V3)>> = HashMap::new();
     for (me, (_, mine)) in shell_tris.iter().enumerate() {
         for t in mine {
             charge(&mut work, 1, cancelled)?;
-            let n = normal(t);
-            for (x, y) in sides(*t) {
-                by_side
-                    .entry((x.min(y), x.max(y)))
-                    .or_default()
-                    .push((me, n));
+            present.insert(sorted_tri(*t), (me, runs_forward(*t)));
+            let (n, o) = (normal(t), centre(t));
+            for corner in t {
+                by_corner.entry(*corner).or_default().push((me, n, o));
             }
         }
     }
     let mut given_votes = vec![0i64; shell_tris.len()];
     for g in given {
         charge(&mut work, 1, cancelled)?;
+        if let Some((me, forward)) = present.get(&sorted_tri(*g)) {
+            if let Some(slot) = given_votes.get_mut(*me) {
+                *slot += if *forward == runs_forward(*g) { 1 } else { -1 };
+            }
+            continue;
+        }
         let n = normal(g);
         let size = dot(n, n);
-        let found = sides(*g).into_iter().find_map(|(x, y)| {
-            by_side
-                .get(&(x.min(y), x.max(y)))?
+        let [Some(p), Some(q), Some(r)] = g.map(|i| points.get(i as usize).copied()) else {
+            continue;
+        };
+        // Whether `o` lies within the given facet, on its plane.
+        let within = |o: V3| {
+            [(p, q), (q, r), (r, p)]
                 .iter()
-                .find_map(|(me, m)| {
-                    let c = cross(n, *m);
-                    (size > 0.0 && dot(c, c) <= 1e-18 * size * dot(*m, *m))
-                        .then_some((*me, dot(n, *m)))
-                })
-        });
+                .all(|(u, v)| dot(cross(sub(*v, *u), sub(o, *u)), n) >= -1e-9 * size)
+        };
+        let mut found = None;
+        for (me, m, o) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
+            charge(&mut work, 1, cancelled)?;
+            let c = cross(n, *m);
+            if size > 0.0 && dot(c, c) <= 1e-18 * size * dot(*m, *m) && within(*o) {
+                found = Some((*me, dot(n, *m)));
+                break;
+            }
+        }
         if let Some(slot) =
             found.and_then(|(me, along)| given_votes.get_mut(me).map(|s| (s, along)))
         {

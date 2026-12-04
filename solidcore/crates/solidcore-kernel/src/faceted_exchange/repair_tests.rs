@@ -1639,6 +1639,37 @@ fn a_cavity_given_with_doubled_facets_keeps_the_way_most_copies_run() {
 }
 
 #[test]
+fn a_facet_split_on_all_three_sides_still_counts_its_way() {
+    // CodeRabbit's case: the tetrahedron's base A-C-B meets T-junctions at the middle of all
+    // three of its sides, so the repair leaves no side of it whole. Four of its seven given
+    // facets look out and three look in: without the base's vote, a tie would turn the
+    // tetrahedron inward by its nesting.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d) = (base, base + 1, base + 2, base + 3);
+    let (mab, mbc, mca) = (base + 4, base + 5, base + 6);
+    points.extend([
+        [4.0, 4.0, 4.0],
+        [6.0, 4.0, 4.0],
+        [4.0, 6.0, 4.0],
+        [4.0, 4.0, 6.0],
+        [5.0, 4.0, 4.0],
+        [5.0, 5.0, 4.0],
+        [4.0, 5.0, 4.0],
+    ]);
+    triangles.extend([
+        [a, c, b],
+        [a, d, mab],
+        [mab, b, d],
+        [b, d, mbc],
+        [mbc, c, d],
+        [c, d, mca],
+        [mca, a, d],
+    ]);
+    assert_solid(&repaired(&points, &triangles), 1000.0 + 8.0 / 6.0, 1e-9);
+}
+
+#[test]
 fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
     // A tetrahedron given looking out inside a box (material over material, kept as given): its
     // facet A-B-C meets two facets that run to M, halfway along A-B, so the repair splits it. The
@@ -1796,8 +1827,8 @@ fn thirteen_thousand_held_needles_given_inside_out_are_all_turned_out() {
 #[test]
 fn a_cancel_is_seen_while_one_large_shell_is_read() {
     // A small box inside a cylinder of 12,000 facets: weighing whether the box lies inside
-    // reads every facet of the cylinder in one winding number. A cancel asked for after the
-    // first poll must stop that read, not wait for it to end.
+    // reads every facet of the cylinder in one winding number. That read polls on the way (every
+    // 4096 facets), so a cancel asked for after its first poll stops it, not its end.
     let (mut points, mut triangles) = cylinder(3000, 10.0, 10.0);
     let (box_points, box_triangles) = cuboid([-1.0, -1.0, 4.0], [1.0, 1.0, 6.0]);
     let base = points.len() as u32;
@@ -1814,10 +1845,24 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
         asked.set(asked.get() + 1);
         asked.get() > 1
     };
-    let mut tris = triangles.clone();
+    let (mut work, at) = (0, [0.0, 0.0, 5.0]);
+    let cylinder_triangles = &triangles[..triangles.len() - 12];
     assert_eq!(
-        by_nesting(&points, &mut tris, &ways, &cancel_after_first),
+        winding(
+            &points,
+            cylinder_triangles,
+            at,
+            &mut work,
+            &cancel_after_first
+        ),
         Err(RepairError::Cancelled)
+    );
+    assert_eq!(asked.get(), 2, "polled at 4096 and at 8192 facets");
+    let mut work = 0;
+    let w = winding(&points, cylinder_triangles, at, &mut work, NEVER).unwrap();
+    assert!(
+        w.is_some_and(|w| (w - 1.0).abs() < 1e-9) && work == 12_000,
+        "{w:?} {work}"
     );
     let mut tris = triangles;
     by_nesting(&points, &mut tris, &ways, NEVER).unwrap();
@@ -1855,14 +1900,14 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
         "the needle stays a cavity"
     );
     let last = polls.get();
-    // Putting the needle back weighs the given facets (two polls here) and reads the cylinder's
-    // 12,000 facets, polled on the way (every 4096: three more), not once before the read as
-    // before: six more polls than the cylinder alone, where the old charge gave four.
+    // Putting the needle back weighs the shells' facets and the given ones, then reads the
+    // cylinder's 12,000 facets, polled on the way (every 4096), not once before the read: nine
+    // more polls than the cylinder alone, where one charge before the read gave seven.
     let (cylinder_points, cylinder_triangles) = cylinder(3000, 10.0, 10.0);
     polls.set(0);
     repair(&cylinder_points, &cylinder_triangles, &counting).unwrap();
     assert!(
-        last >= polls.get() + 5,
+        last >= polls.get() + 8,
         "{last} polls with the needle, {} without",
         polls.get()
     );
