@@ -3655,15 +3655,16 @@ mod tests {
     /// faces' domains. The edge of the unit box from the origin to the corner at `(1, 0, 0)`
     /// takes a line whose domain runs on past the corner. Its two faces' domains are the
     /// box's `[0, 1]` squares. The corner moved to `(1.5, 0, 0)` lies on that line past both
-    /// faces' domains: the re-trim to it is not kept. With both faces' domains grown to hold
-    /// `x = 1.5`, as a surface that runs on past its face, the same re-trim is kept. The
-    /// corner moved to `(0.5, 0, 0)` shortens the edge, and that re-trim is kept.
+    /// faces' domains: the re-trim to it is not kept. An edge that ends at `x = 0.5` and
+    /// grows to the corner moved to `(0.8, 0, 0)` stays inside both squares: that re-trim is
+    /// kept. The corner moved to `(0.5, 0, 0)` shortens the edge, and that re-trim is kept.
     #[test]
     fn issue_21898_a_face_edge_is_not_re_trimmed_off_its_faces_surfaces() {
-        for (to, grown, carried) in [
-            (Point3::new(1.5, 0.0, 0.0), false, false),
-            (Point3::new(1.5, 0.0, 0.0), true, true),
-            (Point3::new(0.5, 0.0, 0.0), false, true),
+        // (the corner's new point, how far along x the edge reaches before the carry, kept)
+        for (to, reach, carried) in [
+            (Point3::new(1.5, 0.0, 0.0), 1.0, false),
+            (Point3::new(0.8, 0.0, 0.0), 0.5, true),
+            (Point3::new(0.5, 0.0, 0.0), 1.0, true),
         ] {
             let mut k = Kernel::default();
             let mut b =
@@ -3690,7 +3691,8 @@ mod tests {
             assert_eq!(faces.len(), 2);
             // the box's own line spans only the edge; the planes' intersection line runs on
             // past it, as a boolean's intersection edge does: the edge takes that line,
-            // through the same two points over [0, 1] of its domain [-2, 3]
+            // through the same two points over [0, 1] of its domain [-2, 3], over the part of
+            // [0, 1] that reaches `reach` along x
             {
                 let rec = b.edge(on_x).unwrap();
                 let c = rec.curve.as_ref().unwrap();
@@ -3699,15 +3701,14 @@ mod tests {
                 let mut line = Line::from_points(p0, p1, 3);
                 line.set_analytic_domain(Extent1d::from_min_max(-2.0, 3.0));
                 assert_eq!(line.natural_interval(), Extent1d::from_min_max(-2.0, 3.0));
+                let interval = if p0.distance(Point3::ZERO) < 1e-12 {
+                    Extent1d::from_min_max(0.0, reach)
+                } else {
+                    Extent1d::from_min_max(1.0 - reach, 1.0)
+                };
                 let rec = b.edge_mut(on_x).unwrap();
                 rec.curve = Some(Curve::from(line));
-                rec.interval = Extent1d::from_min_max(0.0, 1.0);
-            }
-            if grown {
-                for &f in &faces {
-                    let domain = crate::geom::extent2d::Extent2d::from_bounds(-3.0, -3.0, 4.0, 4.0);
-                    crate::topology::face::p2::set_uv_domain(&mut b, f, &domain).unwrap();
-                }
+                rec.interval = interval;
             }
             b.vertex_mut(corner).unwrap().point = to;
             let mut records = crate::topology::topology::NotifyRecords::new();
@@ -3725,14 +3726,11 @@ mod tests {
                 [rec.interval.min(), rec.interval.max()].map(|t| c.evaluate_point(&k, t).unwrap());
             let half = 0.5 * b.vertex(corner).unwrap().tolerance;
             let reached = ends.iter().any(|p| p.distance(to) <= half);
-            assert_eq!(reached, carried, "to {to:?}, grown {grown}: {ends:?}");
-            // without grown domains, every point of the edge stays in the unit box, where its
-            // faces' domains are
-            if !grown {
-                for p in ends {
-                    for c in [p.x, p.y, p.z] {
-                        assert!((-1e-12..=1.0 + 1e-12).contains(&c), "to {to:?}: {p:?}");
-                    }
+            assert_eq!(reached, carried, "to {to:?}: {ends:?}");
+            // every point of the edge stays in the unit box, where its faces' domains are
+            for p in ends {
+                for c in [p.x, p.y, p.z] {
+                    assert!((-1e-12..=1.0 + 1e-12).contains(&c), "to {to:?}: {p:?}");
                 }
             }
         }
