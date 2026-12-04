@@ -1,6 +1,6 @@
 //! Constraint tools accept a selected curve pair as well as tool-first clicks.
 
-mod support;
+use crate::support;
 
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;

@@ -382,7 +382,9 @@ SOLIDCRAFT_MCP_COMPACT=1 solidcraft-cli mcp --connect 127.0.0.1:7878
 
 `solidcraft-cli mcp` lists eight tools: `find_commands` and `call_command`, which reach every
 command, and `batch`, `measure`, `inspect_design`, `body_topology`, `skill_reference` and
-`pending`. Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
+`pending` (when connected to the running desktop app for an external client, the six `assistant_*`
+tools are listed alongside them as well; headless sessions and the in-app Assistant omit them).
+Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
 when a client calls it by name, and `--all-tools` (or `SOLIDCRAFT_MCP_ALL_TOOLS=1`) lists them all,
 with the instructions that speak of them. An agent pays for the tool list and the instructions on
 every request, and most of the tools it never calls. Measured with Claude Sonnet 5.5 in Claude Code,
