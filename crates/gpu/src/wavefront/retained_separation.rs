@@ -183,19 +183,31 @@ pub(super) fn validate(
             let Some(clearance) = clearance_if_close(bounds[shell.body], bounds[i]) else {
                 continue;
             };
-            if other.is_some_and(|g| !g.mesh) {
-                return Err(scene_error(
+            let checked = if other.is_some_and(|g| !g.mesh) {
+                Err(scene_error(
                     "Penumbra retains the bounds guard for analytic optical volumes",
-                ));
-            }
-            certify_pair(
-                &bodies[shell.body],
-                body,
-                other.is_some(),
-                clearance,
-                &mut steps,
-                cancel,
-            )?;
+                ))
+            } else {
+                certify_pair(
+                    &bodies[shell.body],
+                    body,
+                    other.is_some(),
+                    clearance,
+                    &mut steps,
+                    cancel,
+                )
+            };
+            checked.map_err(|mut error| {
+                // Both are the captured zero-based body order used by render.scene.
+                // Keep cancellation/resource semantics, and do not weaken the test.
+                if error.code == ErrorCode::InvalidScene {
+                    error.message = format!(
+                        "{} (render.scene indices: optical body {}, other body {i})",
+                        error.message, shell.body
+                    );
+                }
+                error
+            })?;
         }
     }
     Ok(())
