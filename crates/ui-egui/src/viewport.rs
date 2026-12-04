@@ -23491,6 +23491,104 @@ mod tests {
         assert!(a == 0 && b > 20, "Deutan: {a} fixed-line pixels in Off's colour, {b} in Deutan's");
     }
 
+    fn marquee_extrusion() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-25, -25], "p1": [25, 25]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 20, "body_name": "Block"})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.camera", "params": {"target": [0, 0, 10], "distance": 150}})).unwrap();
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none());
+        h
+    }
+
+    fn marquee_screen_bounds(h: &crate::scenario::Harness, ys: &[f64]) -> Rect {
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let mut bounds = Rect::NOTHING;
+        for x in [-25.0, 25.0] {
+            for &y in ys {
+                for z in [0.0, 20.0] {
+                    bounds.extend_with(proj.to_screen(Vec3::new(x, y, z)).unwrap());
+                }
+            }
+        }
+        bounds
+    }
+
+    fn marquee_drag(h: &mut crate::scenario::Harness, from: Pos2, to: Pos2) {
+        h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]]})).unwrap();
+    }
+
+    fn marquee_clicked_face(h: &mut crate::scenario::Harness, world: [f64; 3]) -> usize {
+        h.step(&json!({"click": {"world": world}})).unwrap();
+        let [Sel::Face { body, index, .. }] = h.app.session.selection.as_slice() else {
+            panic!("click at {world:?} should pick one face: {:?}", h.app.session.selection);
+        };
+        assert_eq!(body, "Block");
+        let index = *index;
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.session.selection.is_empty());
+        index
+    }
+
+    #[test]
+    fn a_model_marquee_window_takes_the_enclosed_side_face() {
+        let mut h = marquee_extrusion();
+        let front = marquee_clicked_face(&mut h, [0.0, -25.0, 10.0]);
+        let window = marquee_screen_bounds(&h, &[-25.0]).expand(3.0);
+        marquee_drag(&mut h, window.left_top(), window.right_bottom());
+        assert!(
+            matches!(h.app.session.selection.as_slice(), [Sel::Face { body, index, .. }] if body == "Block" && *index == front),
+            "the window should take the same side face as a click: {:?}",
+            h.app.session.selection
+        );
+    }
+
+    #[test]
+    fn a_model_marquee_crossing_takes_the_two_faces_at_the_shared_edge() {
+        let mut h = marquee_extrusion();
+        let mut expected = [marquee_clicked_face(&mut h, [0.0, -25.0, 10.0]), marquee_clicked_face(&mut h, [0.0, 0.0, 20.0])];
+        assert_ne!(expected[0], expected[1]);
+        expected.sort_unstable();
+        // Only the front and top faces touch this small box about the midpoint of their shared edge.
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let edge = proj.to_screen(Vec3::new(0.0, -25.0, 20.0)).unwrap();
+        let crossing = Rect::from_center_size(edge, vec2(16.0, 16.0));
+        marquee_drag(&mut h, crossing.right_top(), crossing.left_bottom());
+        let mut faces: Vec<_> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|s| match s {
+                Sel::Face { body, index, .. } if body == "Block" => Some(*index),
+                _ => None,
+            })
+            .collect();
+        faces.sort_unstable();
+        assert_eq!((faces.as_slice(), h.app.session.selection.len()), (expected.as_slice(), 2), "{:?}", h.app.session.selection);
+    }
+
+    #[test]
+    fn a_model_marquee_window_takes_the_whole_enclosed_body() {
+        let mut h = marquee_extrusion();
+        let window = marquee_screen_bounds(&h, &[-25.0, 25.0]).expand(5.0);
+        marquee_drag(&mut h, window.left_top(), window.right_bottom());
+        assert_eq!(h.app.session.selection, [Sel::Body { name: "Block".into() }]);
+    }
+
+    #[test]
+    fn a_model_marquee_over_empty_space_clears_selection() {
+        let mut h = marquee_extrusion();
+        h.step(&json!({"click": {"world": [0, 0, 20]}})).unwrap();
+        assert!(!h.app.session.selection.is_empty());
+        let bounds = marquee_screen_bounds(&h, &[-25.0, 25.0]);
+        let x = bounds.center().x;
+        marquee_drag(&mut h, pos2(x - 10.0, bounds.top() - 30.0), pos2(x + 10.0, bounds.top() - 10.0));
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+    }
+
     /// #7058: an imported SVG leaves a sketch with regions and no body. A marquee over it must
     /// take those regions, as a click on one does: the box selection only looked for bodies, and
     /// the regions of a body-less design were out of reach.
