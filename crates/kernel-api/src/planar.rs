@@ -1,5 +1,5 @@
-//! Planar helpers ([`Planar`]): the arcs a sketch tool draws from its picks, the side of a sketch
-//! curve a region lies on, the turn between two path directions, a frame section's corners, paper
+//! Planar helpers ([`Planar`]): the arcs a sketch tool draws from its picks, the circle a curve
+//! drawn as short lines lies on, the side of a sketch curve a region lies on, the turn between two path directions, a frame section's corners, paper
 //! strokes and the runs a round-joined line is stroked in, where a board's drilled hole reaches,
 //! whether a path runs through a profile's inside, and a sketch plane's normal and points as a sketch solver holds them. Plain numbers and the
 //! record's values in, plain numbers out.
@@ -12,17 +12,6 @@ use crate::Backend;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct PlanarRefused(pub String);
-
-/// One run of a stroked line ([`Planar::stroke_runs`]): the points from one sharp turn or line end
-/// to the next, or a whole loop that has no sharp turn.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StrokeRun {
-    /// The run's points in order. A sharp turn is the last point of one run and the first of the
-    /// next.
-    pub points: Vec<[f64; 2]>,
-    /// Whether the run is a loop without ends: its last point joins its first.
-    pub closed: bool,
-}
 
 /// The planar helpers of one kernel ([`crate::OpKind::Planar`]).
 pub trait Planar: Backend {
@@ -45,6 +34,12 @@ pub trait Planar: Backend {
     fn on_line(&self, p: [f64; 2], origin: [f64; 2], dir: [f64; 2], tol: f64) -> bool;
     /// The centre of the circle through `a`, `b` and `c`; `None` for points on one line.
     fn circumcentre(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]>;
+    /// The circle the short lines `lines` (each its two ends) all lie on, as a curve drawn as its
+    /// chords does, such as a spline edge on paper: its centre and radius. `None` unless there are
+    /// at least three lines, every end lies on one circle within `tol` times one more than the
+    /// lines' span, and no line is longer than the radius, so that a few lines meeting at corners
+    /// on one circle are no arc.
+    fn lines_on_circle(&self, lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)>;
     /// The circle through `s`, `e` and `t`: its centre, radius and the sweep (radians) of the arc
     /// from `s` to `e` that passes through `t`; `None` for points on one line.
     fn three_point_circle(&self, s: [f64; 2], e: [f64; 2], t: [f64; 2]) -> Option<([f64; 2], f64, f64)>;
@@ -95,27 +90,6 @@ pub trait Planar: Backend {
         rounds: &[(Vec3, Vec3, f64)],
         most: f64,
     ) -> Result<f64, PlanarRefused>;
-    /// The length of a straight paper stroke from `a` to `b`.
-    fn straight_length(&self, a: [f64; 2], b: [f64; 2]) -> f64;
-    /// The runs a paper line through `points` is stroked in so that its sharp turns get round
-    /// joins: cut at every turn sharper than the angle whose cosine is `smooth_turn_cos`. Points
-    /// closer than `min_step` are one point, and so are the two ends of a `closed` line that
-    /// repeats its start; a `closed` line without a sharp turn is one closed run.
-    fn stroke_runs(&self, points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f64) -> Vec<StrokeRun>;
-    /// Whether a line's endpoints project to distinct points in the view plane `basis`.
-    fn projected_endpoints_are_distinct(&self, basis: Plane, ends: [Vec3; 2]) -> bool;
-    /// The direction from `from` to `to`, in radians anticlockwise from +X; `0` where the points
-    /// coincide or a coordinate is not finite.
-    fn direction_angle(&self, from: [f64; 2], to: [f64; 2]) -> f64;
-    /// Whether a drilled hole touches or crosses any of the closed `loops`: a stadium centred at
-    /// `center`, `size[0]` wide along `angle` (radians anticlockwise from +X) and `size[1]`
-    /// across; a non-finite or negative input reaches nothing.
-    fn hole_reaches_loops(&self, center: [f64; 2], size: [f64; 2], angle: f64, loops: &[Vec<[f64; 2]>]) -> bool;
-    /// Whether a side of a board's outline lies on the wall of the drilled hole of
-    /// `hole_reaches_loops`: every one of `points` is, within `chord` (the sag of a wall drawn as
-    /// chords) or 0.6 % of the hole's radius, whichever is larger. No points, or a non-finite or
-    /// negative input, is on no wall.
-    fn side_on_hole_wall(&self, center: [f64; 2], size: [f64; 2], angle: f64, points: &[[f64; 2]], chord: f64) -> bool;
     /// Whether the polyline `path` runs through the inside of one of `regions` (each its outer
     /// loop and then its holes, each loop a list of corners that closes back to its first), not
     /// only along their outline or through one of its corners: a piece of it lies in a region

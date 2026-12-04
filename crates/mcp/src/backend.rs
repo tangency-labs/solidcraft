@@ -120,7 +120,10 @@ pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";
 
-/// An in-process headless session (no window); renders with the CPU rasterizer.
+/// An in-process headless session (no window). Its pictures of the model (`ui.render`, which the
+/// `screenshot` tool uses) are drawn by the renderer the host installs ([`solidcraft_engine::capture`]):
+/// `solidcraft-cli mcp` draws them on a GPU (a software GPU driver where there is no GPU), with the
+/// CPU rasterizer as the last resort.
 pub struct Headless {
     pub session: Session,
     /// Orientation for renders; the camera is refitted to the model every time.

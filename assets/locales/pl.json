@@ -2163,7 +2163,6 @@
   "dialog.hole_held_off_its_line": "Krawędź odniesienia trzyma ten otwór na linii, która opuszcza ścianę przed wskazanym punktem. Wskaż miejsce, w którym linia przecina ścianę, albo usuń krawędź, aby swobodnie przesuwać otwór.",
   "dialog.move_kept_axis": "Obraca wokół zapisanej osi, dopóki nie wybierzesz innej.",
   "dialog.move_kept_edge": "Obraca wokół zapisanej krawędzi lub ściany, dopóki nie wybierzesz innej osi.",
-  "dialog.no_shown_body": "Brak widocznej bryły do zmiany: pokaż którąś lub wybierz opcję Nowa bryła",
   "dialog.pattern_sketch_not_object": "Wybierz bryły lub operacje: szkic nie jest ani jednym, ani drugim. Powiel jego krzywe własnym szykiem lub lustrem szkicu albo najpierw go wyciągnij.",
   "dialog.primitive_point_tip": "Punkt, który wypełnia X, Y i Z: kliknij tutaj, a potem kliknij wierzchołek, krawędź lub ścianę modelu, punkt szkicu albo początek układu.",
   "dialog.reference_edge_tip": "Prosta krawędź wybranej ściany, od której mierzona jest odległość poniżej: kliknij tutaj, a potem kliknij krawędź.",

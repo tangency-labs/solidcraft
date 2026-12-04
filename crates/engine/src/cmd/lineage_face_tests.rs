@@ -262,6 +262,33 @@ fn a_sketch_on_a_chamfer_face_saved_in_the_older_name_form_opens() {
     assert!((plane.origin - saved_plane.origin).len() < 1e-9 && plane.normal().dot(saved_plane.normal()) > 1. - 1e-12, "{plane:?}");
 }
 
+#[test]
+fn a_sphere_intersection_keeps_its_curved_face_after_an_edit_and_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":330,"width":30,"height":280,"corner":[45,-30,120],"body_name":"Screen"}));
+    let sphere = run(&mut s, "solid.sphere", json!({"radius":1428,"center":[210,1400,260],"operation":"intersect","targets":["Screen"]}));
+    let id = sphere["feature"].as_u64().unwrap();
+    let side = format!("F{id}:side");
+    let point = [210, -28, 260];
+    let screen = run(&mut s, "plugin.screen", json!({"plugin":"arcade","body":"Screen","point":point}));
+    assert_eq!(screen["face"], side);
+    let table = run(&mut s, "config.configure", json!({"face_appearances":[{"body":"Screen","point":point}]}));
+    assert_eq!(table["targets"][0]["target"]["face_appearance"]["name"], side);
+
+    run(&mut s, "timeline.edit", json!({"feature":id,"set":{"radius":"1427"}}));
+    let mut s = reopened(&s);
+    let table = run(&mut s, "config.table", json!({}));
+    assert_eq!(table["targets"][0]["target"]["face_appearance"]["name"], side);
+    assert_eq!(table["style_status"][0]["dormant"], false);
+    let world = s.world_state().unwrap();
+    let screen = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    assert_eq!(solidcraft_doc::naming::face_names(screen.body)[screen.face], side);
+    assert!(matches!(
+        solidcraft_kernel::face_surface(&screen.body.body, screen.face),
+        Some(solidcraft_kernel::FaceSurface::Sphere { radius, .. }) if (radius - 1427.0).abs() < 1e-6
+    ));
+}
+
 /// #7476: a cone's base and the flat top of a cut-off cone take a sketch, as a cylinder's caps
 /// do, on the origin and placed along a slanted axis. The sketch on the top follows the height.
 #[test]
