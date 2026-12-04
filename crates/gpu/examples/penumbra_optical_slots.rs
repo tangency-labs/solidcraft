@@ -247,7 +247,7 @@ fn main() -> R<()> {
         diagonal_scene(8.0 / 3.0 + 0.0001, false, false)?,
         &r,
         o,
-        "insufficient optical clearance",
+        "cannot certify sufficient optical clearance",
     )?;
     for optical in [false, true] {
         reject(

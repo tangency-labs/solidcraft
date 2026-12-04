@@ -10,7 +10,7 @@ use solidcraft_render::{
     optical_boundary::{ContactIndex, forbidden_contact},
 };
 
-const MAX_QUERY_STEPS: usize = 8_000_000;
+pub(super) const MAX_QUERY_STEPS: usize = 8_000_000;
 const MIN_CLEARANCE: f64 = 0.001;
 
 fn v(p: [f64; 3]) -> Vec3 {
@@ -76,7 +76,7 @@ fn outside(shell: &[Triangle], subject: &[Triangle], cancel: &CancelToken) -> Re
     Ok(())
 }
 
-fn certify_pair(
+pub(super) fn certify_pair(
     a: &[Triangle],
     b: &[Triangle],
     both_shells: bool,
@@ -115,11 +115,14 @@ fn certify_pair(
             if let Some(i) = entry {
                 let target =
                     load(i).ok_or_else(|| scene_error("invalid retained contact index"))?;
-                if forbidden_contact(source, target, false)
-                    || !proven_gap(source, target, clearance)
-                {
+                if forbidden_contact(source, target, false) {
                     return Err(scene_error(
-                        "Penumbra rejects touching or overlapping surfaces or insufficient optical clearance",
+                        "Penumbra rejects touching or overlapping surfaces",
+                    ));
+                }
+                if !proven_gap(source, target, clearance) {
+                    return Err(scene_error(
+                        "Penumbra cannot certify sufficient optical clearance",
                     ));
                 }
             }
@@ -130,6 +133,20 @@ fn certify_pair(
         outside(b, a, cancel)?;
     }
     Ok(())
+}
+
+pub(super) fn clearance_if_close(
+    (alo, ahi): ([f64; 3], [f64; 3]),
+    (blo, bhi): ([f64; 3], [f64; 3]),
+) -> Option<f64> {
+    let scale = [alo, ahi, blo, bhi]
+        .into_iter()
+        .flatten()
+        .map(f64::abs)
+        .fold(1.0_f64, f64::max);
+    let clearance = MIN_CLEARANCE.max(32.0 * f64::from(f32::EPSILON) * scale);
+    (!(0..3).any(|axis| blo[axis] - ahi[axis] > clearance || alo[axis] - bhi[axis] > clearance))
+        .then_some(clearance)
 }
 
 pub(super) fn validate(
@@ -163,19 +180,9 @@ pub(super) fn validate(
             if other.is_some_and(|g| g.mesh && i < shell.body) {
                 continue;
             }
-            let (alo, ahi) = bounds[shell.body];
-            let (blo, bhi) = bounds[i];
-            let scale = [alo, ahi, blo, bhi]
-                .into_iter()
-                .flatten()
-                .map(f64::abs)
-                .fold(1.0_f64, f64::max);
-            let clearance = MIN_CLEARANCE.max(32.0 * f64::from(f32::EPSILON) * scale);
-            if (0..3)
-                .any(|axis| blo[axis] - ahi[axis] > clearance || alo[axis] - bhi[axis] > clearance)
-            {
+            let Some(clearance) = clearance_if_close(bounds[shell.body], bounds[i]) else {
                 continue;
-            }
+            };
             if other.is_some_and(|g| !g.mesh) {
                 return Err(scene_error(
                     "Penumbra retains the bounds guard for analytic optical volumes",

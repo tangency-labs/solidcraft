@@ -177,6 +177,39 @@ were an archive audit, not a certificate for this new clearance policy.
 [Native retained-coordinate evidence](../../tools/penumbra/evidence/optical-clearance-native.json).
 Run `cargo run -p solidcraft-gpu --example penumbra_optical_slots -- NEW_OUTPUT_DIRECTORY`.
 
+### Full retained-coordinate archive audit
+
+The original 511 bodies (729,874 triangles) were reconstructed from their
+hash-verified mesh blobs and saved occurrence transforms. All 511 world bounds
+matched the native inventory. Every triangle was narrowed only after subtracting
+the saved shot target. The resulting capture is an archive reconstruction, not
+a fresh application render or a substitute for application preflight.
+
+The exact same clearance policy as the experimental host found 136 candidate
+pairs. It certified 129 glass/opaque pairs and both glass/glass pairs, with
+no added clearance refusals. Three glass/opaque pairs returned actual triangle
+contact; two more were excluded because their closed shell self-intersects.
+Of the 30 placed glass shells, 29 passed topology/contact certification.
+The pair checks used 5,996,117 total query steps across the attempted pairs
+(each pair used a fresh budget in this audit), below the comparison budget of
+8,000,000. That is not a full native job or memory-admission receipt.
+
+A separate limit remains: 18 authored glass bodies have camera-relative
+coordinates outside the closed-mesh render envelope of ±256 mm. This limit is
+not lifted here. Material/light transport, contact and the source mesh defect
+still must be addressed. The original source, application and default are
+unchanged. Sixteen CPU module tests passed; the 26 native fixture exports per
+Vulkan backend were byte-identical to their prior same-backend references.
+
+[Aggregate evidence](../../tools/penumbra/evidence/opus-retained-clearance-audit.json).
+Reproduce privately (stdout includes synthetic labels associated with private
+geometry; do not redistribute the staged mesh payloads):
+
+```sh
+python tools/penumbra/prepare_opus_optical_audit.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json NEW_PRIVATE_DIRECTORY --full-retained
+cargo run -p solidcraft-gpu --example penumbra_retained_clearance_audit -- NEW_PRIVATE_DIRECTORY
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.
