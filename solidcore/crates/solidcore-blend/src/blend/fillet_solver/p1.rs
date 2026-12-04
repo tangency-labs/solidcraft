@@ -203,7 +203,7 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
 /// processing status of a solver and of fillet geometries, vertices and edges.
 pub use crate::blend::fillet_geom::p1::FilStatus;
 
-/// `SmFilletSurfaceGeneratorType`; discriminants are the upstream values.
+/// `SmFilletSurfaceGeneratorType`; the original kinds keep their upstream values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilletSurfaceGeneratorType {
     /// `SM_FSG_UNKNOWN`.

@@ -458,7 +458,7 @@ impl FilletSession<'_> {
         let asked = match fit.kind {
             FitKind::Scale => 1.0,
             FitKind::Radius => offset,
-            _ => return Ok(()),
+            FitKind::Chord => return Ok(()),
         };
         if fit.size < asked {
             return Err(SolidError::blend_at(
