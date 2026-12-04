@@ -1836,8 +1836,10 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         );
         let models = !modern && chat.models_shown();
         let providers = if models { chat.model_providers() } else { Vec::new() };
-        let w =
-            (ui.available_width() - if modern || chat.modes.is_empty() { 4.0 } else { 116.0 } - if models { 146.0 } else { 0.0 }).clamp(90.0, 260.0);
+        let mode_name = (!modern && !chat.modes.is_empty())
+            .then(|| chat.modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone()));
+        let mode_width = mode_name.as_deref().map(|name| picker_width(ui, name));
+        let w = (ui.available_width() - mode_width.map_or(4.0, |m| m + 46.0) - if models { 146.0 } else { 0.0 }).clamp(90.0, 260.0);
         let mut picked: Option<String> = None;
         let mut add = false;
         let combo = ui
@@ -1874,12 +1876,11 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             chat.actions.push(PanelAction::SwitchAgent(id));
         }
         // The agent's own modes (ACP `modes`): its own tools follow them.
-        if !modern && !chat.modes.is_empty() {
+        if let (Some(cur), Some(width)) = (mode_name, mode_width) {
             let modes = chat.modes.clone();
-            let cur = modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone());
             let mut pick: Option<String> = None;
             let r = ui
-                .allocate_ui(vec2(t.form_label_width, t.control_height), |ui| {
+                .allocate_ui(vec2(width, t.control_height), |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui_kit::dropdown_menu(ui, "sc_agent_mode", &cur, |ui| {
                         for (id, name) in &modes {
@@ -4315,7 +4316,12 @@ mod tests {
         app.agent_chat.state = Some(State::Ready);
         app.agent_chat.detection = Some(discover::Detection::default());
         app.agent_chat.agent_id = Some("fixture".into());
-        app.preferences.agents.push(agents::AgentConfig { id: "fixture".into(), name: "Agent".into(), command: "fixture".into(), ..Default::default() });
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "fixture".into(),
+            name: "Agent".into(),
+            command: "fixture".into(),
+            ..Default::default()
+        });
         app.agent_chat.modes = vec![("acceptEdits".into(), "Accept Edits".into()), ("plan".into(), "Plan Mode".into())];
         app.agent_chat.mode = "acceptEdits".into();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(456.0, 720.0))), ..Default::default() };
