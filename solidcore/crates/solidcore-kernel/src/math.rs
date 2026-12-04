@@ -1560,6 +1560,33 @@ pub fn distance_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
     length_2d(sub_2d(b, a))
 }
 
+/// Not upstream: the circle the short lines `lines` (each its two ends) all lie on, as a curve
+/// drawn as its chords does: its centre and radius. The circle is the one through three ends
+/// far apart: the first, the end furthest from it, and the end furthest from both. `None`
+/// unless there are at least three lines, every end lies on that circle within `tol` times one
+/// more than the distance between the first two of those ends, and no line is longer than the
+/// radius (a sixth of the circle), so that a few lines meeting at corners that lie on one
+/// circle (two lines, three sides of a rectangle) are no arc; `None` too for a `tol` or an end
+/// that is not finite.
+#[must_use]
+pub fn lines_on_circle_2d(lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)> {
+    if lines.len() < 3 || !(tol.is_finite() && tol >= 0.0) {
+        return None;
+    }
+    let ends = || lines.iter().flatten().copied();
+    let furthest =
+        |from: &dyn Fn([f64; 2]) -> f64| ends().max_by(|p, q| from(*p).total_cmp(&from(*q)));
+    let a = ends().next()?;
+    let b = furthest(&|p| distance_2d(p, a))?;
+    let c = furthest(&|p| distance_2d(p, a).min(distance_2d(p, b)))?;
+    let centre = circumcentre_2d(a, b, c)?;
+    let radius = distance_2d(centre, a);
+    let near = tol * (1.0 + distance_2d(a, b));
+    let on_circle = ends().all(|p| (distance_2d(p, centre) - radius).abs() <= near);
+    let short = lines.iter().all(|[p, q]| distance_2d(*p, *q) <= radius);
+    (radius.is_finite() && near.is_finite() && on_circle && short).then_some((centre, radius))
+}
+
 /// Not upstream: the side of the line from `p` to `q` the region lies on that is on the left
 /// of the piece from `a` to `b` (a piece of a counter-clockwise loop lying on that line):
 /// `Some(true)` left of the line seen from `p` towards `q`, `Some(false)` right. `None` when
@@ -2504,6 +2531,92 @@ mod tests {
             left_side_inside_circle_2d(c, 3.04, f64::NAN, c, 3.04, 1e-9),
             None
         );
+    }
+
+    /// Short lines along a circle, as a curve drawn as its chords is, give its centre and radius:
+    /// a quarter of a fillet in 1000 lines, a whole circle in 64, a slight bend of a big arc,
+    /// three lines, and pieces in any order. Lines along an ellipse give none, nor do a few lines
+    /// meeting at corners that lie on one circle (two lines, three sides of a rectangle, a
+    /// square), a bad tolerance or an end that is not finite.
+    #[test]
+    fn short_lines_on_a_circle_give_its_centre_and_radius() {
+        use core::f64::consts::{FRAC_PI_2, PI, TAU};
+        let centre = [127.0, 183.0];
+        let lines = |at: &dyn Fn(f64) -> [f64; 2], from: f64, to: f64, n: usize| {
+            let t = |i: usize| from + (to - from) * i as f64 / n as f64;
+            (0..n).map(|i| [at(t(i)), at(t(i + 1))]).collect::<Vec<_>>()
+        };
+        let ellipse = |rx: f64, ry: f64| {
+            move |t: f64| {
+                let (s, c) = det::sin_cos(t);
+                [centre[0] + rx * c, centre[1] + ry * s]
+            }
+        };
+        let circle = |r: f64| ellipse(r, r);
+        let mut reordered = lines(&circle(2.0), 0.0, PI, 40);
+        reordered.reverse();
+        reordered.swap(3, 17);
+        for (path, r) in [
+            (lines(&circle(2.0), FRAC_PI_2, PI, 1000), 2.0),
+            (lines(&circle(2.0), 0.0, TAU, 64), 2.0),
+            (lines(&circle(500.0), 0.0, 0.1, 50), 500.0),
+            (lines(&circle(2.0), 0.0, FRAC_PI_2, 3), 2.0),
+            (reordered, 2.0),
+        ] {
+            let found = lines_on_circle_2d(&path, 1e-6);
+            assert!(
+                found.is_some_and(
+                    |(c, radius)| distance_2d(c, centre) < 1e-6 && (radius - r).abs() < 1e-6
+                ),
+                "{found:?} for {} lines of radius {r}",
+                path.len()
+            );
+        }
+        // An end may lie off the circle by `tol` times one more than the span between the first
+        // end and the one furthest from it: 1e-6 * (1 + 2 * sqrt(2)), about 3.83e-6, for a
+        // quarter of radius 2. One end of the 100 is pushed out by a little less, then more.
+        for (by, fits) in [(3.7e-6, true), (3.9e-6, false)] {
+            let mut path = lines(&circle(2.0), 0.0, FRAC_PI_2, 100);
+            let (s, c) = det::sin_cos(FRAC_PI_2 * 0.2);
+            path[20][0] = [centre[0] + (2.0 + by) * c, centre[1] + (2.0 + by) * s];
+            assert_eq!(
+                lines_on_circle_2d(&path, 1e-6).is_some(),
+                fits,
+                "pushed out by {by}"
+            );
+        }
+        let corners = |at: &[[f64; 2]]| at.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>();
+        let quarter = lines(&circle(2.0), 0.0, FRAC_PI_2, 100);
+        let mut bad_end = quarter.clone();
+        bad_end[50][1][0] = f64::NAN;
+        for (path, tol) in [
+            (lines(&ellipse(2.0, 1.9), 0.0, FRAC_PI_2, 100), 1e-6),
+            (corners(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]), 1e-6),
+            (
+                corners(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]),
+                1e-6,
+            ),
+            (
+                corners(&[
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 10.0],
+                    [0.0, 10.0],
+                    [0.0, 0.0],
+                ]),
+                1e-6,
+            ),
+            (lines(&circle(2.0), 0.0, FRAC_PI_2, 2), 1e-6),
+            (quarter.clone(), f64::NAN),
+            (quarter, -1e-6),
+            (bad_end, 1e-6),
+        ] {
+            assert_eq!(
+                lines_on_circle_2d(&path, tol),
+                None,
+                "{path:?} within {tol}"
+            );
+        }
     }
 
     #[test]

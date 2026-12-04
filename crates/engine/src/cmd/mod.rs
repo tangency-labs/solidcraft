@@ -54,6 +54,7 @@ mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
 mod drawing_fill;
+pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_model_dimensions;
@@ -220,6 +221,7 @@ mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
@@ -831,6 +833,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());

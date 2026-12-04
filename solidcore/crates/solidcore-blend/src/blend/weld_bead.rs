@@ -369,12 +369,11 @@ fn frame(
     setback_below_resolution(OP, edge_id, [d1, d2], resolution(k, target))
         .map_err(|e| e.or_at(at_edge))?;
     // the legs before the sagitta: an obtuse toe and a toe past its face do not depend on the
-    // sagitta, so a retry at the sagitta that fits is not refused for a leg. Legs with an
-    // obtuse toe fold the chamfer's ball (its offsets are not both positive), and the
-    // cylinder's side is read from that ball, so they are refused here
-    // (`ChamferDefinition::offsets` refuses nothing else)
-    let Ok(offsets) = chamfer.offsets() else {
-        return Err(not_built(WeldGap::ObtuseToe, at_edge));
+    // sagitta, so a retry at the sagitta that fits is not refused for a leg. The
+    // planar weld reads the cylinder's side from a centre strictly inside the wedge.
+    let offsets = match chamfer.offsets() {
+        Ok(offsets) if offsets.iter().all(|&offset| offset > 0.0) => offsets,
+        _ => return Err(not_built(WeldGap::ObtuseToe, at_edge)),
     };
     // over what the bead covers: all of the edge, or its spans (a toe off its face where
     // no span runs is no toe of the bead's)
