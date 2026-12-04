@@ -860,6 +860,41 @@ fn a_corner_is_found_at_any_exact_end_of_its_edges_when_the_vertex_sits_off_them
     assert!(nowhere.contains("no corner at"), "{nowhere}");
 }
 
+/// The same imported block, with a separate 8 x 9 x 7 box whose corner sits 0.0005 mm beyond the
+/// block's displaced vertex, inside that vertex's tolerance but not at any exact end of the
+/// block's edges. The box's own corner is at the point picked, so the box is picked there, and a
+/// length between its two front corners reads its 8 mm; the block's corner still reads 40.
+#[test]
+fn an_exact_corner_of_another_body_inside_an_imported_vertex_tolerance_is_that_bodys() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-vertex-near-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("block.step");
+    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_vertex_off_its_edges.step")).unwrap();
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+    let import = ins["feature"].as_u64().unwrap();
+    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = [40.001, 30.0005, 20.0005];
+    {
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        let near = (0..body.vertex_count())
+            .filter_map(|v| Some((body.vertex_point(v)?.dist(Vec3::from(p)), body.vertex_tolerance(v)?)))
+            .find(|(d, _)| *d < 1e-3)
+            .unwrap();
+        assert!(near.0 < near.1, "the box's corner should lie inside the vertex's tolerance: {near:?}");
+    }
+    run(&mut s, "solid.box", json!({"length": 8, "width": 9, "height": 7, "corner": p, "operation": "new", "body_name": "Nearby"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let length = add(&mut s, view, json!({"linear": {"a": p, "b": [48.001, 30.0005, 20.0005], "direction": "horizontal"}}));
+    reads(&length, 8.0, "8.00");
+    assert_eq!(length["record"]["kind"]["linear"]["a"]["body"].as_str(), Some("Nearby"), "{length}");
+    let block = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[40.0, 30.0, 20.0]], "direction": "horizontal"}}));
+    let value = block["members"][0]["value"].as_f64().unwrap();
+    assert!((value - 40.0).abs() <= 1e-3, "the block's corner reads {value}: {block}");
+}
+
 /// An ordinate set from the box's bottom front corner to the box's top corner over it and holes at
 /// x = 10, 30 and 60 (z = 15), read horizontally: 0, 10, 30 and 60, in target order, its value the
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
