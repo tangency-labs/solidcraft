@@ -336,10 +336,7 @@ const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "
 /// (2) the result's cusp count does not exceed the operands' total cusp count, and (3)
 /// [`failing_check_local`] proves zero failures on every face and edge created or modified by the
 /// operation according to its [`crate::history::History`].
-const INHERITED_CURVE_CUSP_TESTS: &[&str] = &[
-    "SmBSplineCurve::Test #13 Bad CurveCusp",
-    "SmBSplineCurve::Test #14 Bad CurveCusp",
-];
+const INHERITED_CURVE_CUSP_TESTS: &[&str] = &["SmBSplineCurve::Test #13 Bad CurveCusp", "SmBSplineCurve::Test #14 Bad CurveCusp"];
 
 fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
@@ -453,7 +450,12 @@ pub fn check_kept(body: &Body) -> Result<()> {
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands),
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[]),
-        None => verdict("SMLib", Some(body), body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[]),
+        None => verdict(
+            "SMLib",
+            Some(body),
+            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+            &[],
+        ),
     }
 }
 
@@ -464,9 +466,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
         DecodedCheck::Refused(detail) => {
             let checks: Vec<_> =
                 operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
-            if inherited(&detail, &checks)
-                || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks))
-            {
+            if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
                 return Ok(());
             }
             Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
@@ -640,9 +640,12 @@ impl Kept {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
             Kept::Step { what, body, operands } => verdict(&what, Some(&body), check_imported(&what, &body), &operands),
-            Kept::Copy(copy) => {
-                verdict("SMLib", None, (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[])
-            }
+            Kept::Copy(copy) => verdict(
+                "SMLib",
+                None,
+                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+                &[],
+            ),
         }
     }
 }

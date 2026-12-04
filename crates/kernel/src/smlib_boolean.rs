@@ -217,9 +217,7 @@ mod smlib {
         // Each operand is checked as a copy: a check edits the body it is given, and an operand may
         // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
         let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
-        if crate::validation::inherited(&detail, &checks)
-            || crate::validation::inherited_untouched_curve_cusps(body, &detail, &checks)
-        {
+        if crate::validation::inherited(&detail, &checks) || crate::validation::inherited_untouched_curve_cusps(body, &detail, &checks) {
             return Ok(());
         }
         Err(failed(&crate::validation::refuses(checks.into_iter()), detail))
