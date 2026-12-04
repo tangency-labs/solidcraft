@@ -598,6 +598,157 @@ oblique-bond diagnostic outputs were unchanged.
 
 ![Independent native effects from GGX alpha and complex index in a synthetic bond](gallery/optical-contact-explicit-conductors.png)
 
+### Native final tiled ImageHost execution
+
+A separately registered native final ImageHost now processes one bounded
+film tile at a time, keeping GPU geometry and pipelines across tiles.
+The scheduler can cancel between passes and scanlines. The display is
+encoded in complete output rows while one scanline band, not a full
+linear framebuffer, bridges GPU tile output. The host bills GPU scratch,
+band, final RGBA and encoded PNG/EXR before allocation. No provisional or
+cancelled frame is published.
+
+At 287 × 151 with thin lens and partial final row and column tiles, 1×
+PNG/EXR were byte-identical to the ordinary native job on Radeon and
+software Vulkan. The 2× EXR was byte-identical to the independent
+scanline job using 37 × 31 tiles. Cancellation produced no PNG, EXR or
+preview on either backend; an unsupported 3× request refused.
+Radeon also published a real 3840 × 2160 PNG and EXR from the new host,
+where the unchanged interactive host refused the same size. This was a
+procedural calibration, not Opus: scene complexity limits, authored
+optics and saved-workspace integration remain separate gates.
+
+[Tiled ImageHost evidence](../../tools/penumbra/evidence/tiled-final-image-host.json).
+
+### Current saved Opus preflight with the native final tiled host
+
+The read-only native engine harness reopened the untouched archived
+setup and verified **511 bodies and 729,874 triangles** before calling
+saved-job preflight with the explicit Penumbra executor. The interactive
+baseline and the separate tiled-final registration were checked on the
+RX 9070 XT and software Vulkan. No source geometry, appearance, setting,
+or installed SolidCraft executable was changed. The saved pilot is a
+separate archived low-resolution shot, not a substitute for the master.
+
+- Master, standard: invalid parameters for `render.preflight`: render width exceeds limit: 3840 > 1024.
+- Master, tiled_before_profile_fix: invalid parameters for `render.preflight`: unsupported render feature: Progressive.
+- Master, tiled_after_profile_fix: LimitExceeded: experimental Render v2 geometry is empty or over its admission bound.
+- Pilot, standard: InvalidRequest: registered executor does not implement certified nested media.
+- Pilot, tiled_before_profile_fix: invalid parameters for `render.preflight`: unsupported render feature: Progressive.
+- Pilot, tiled_after_profile_fix: InvalidRequest: registered executor does not implement certified nested media.
+
+The engine now distinguishes the progressive request form from the
+provisional-frame capability for an explicitly selected Penumbra Final
+executor with no Preview profile. A focused policy test verifies that
+legacy, non-Penumbra, Preview and ordinary progressive cases still
+require the feature. Physical and budget admission are unchanged.
+
+Both backends reported the same results. This is a saved-job admission
+receipt, not a completed native render.
+
+[Whole Opus preflight evidence](../../tools/penumbra/evidence/opus-saved-current-native-preflight.json).
+
+### Native final tiled geometry and atlas capacity
+
+The separate tiled final executor accepts up to 750,000 triangles, while
+the ordinary image host retains its existing 150,000 triangle envelope.
+The new lane keeps the global pixel/sample checks and independent GPU
+binding checks, and enforces a 131,072-sampled-pixel limit per tile.
+For more than sixteen planar bindings the route selects the previously
+bounded compact atlas policy for qualified 512-square maps, keeping the
+standard policy for small sources.
+
+A native procedural 511-body scene with exactly 729,874 triangles was
+rendered on Radeon and software Vulkan, without maps and with 104
+bindings to 74 distinct maps. Every expected body center was present in its own disconnected region.
+A few subpixel edge samples form isolated pixels at two samples per pixel. All 104 mapped
+centers agreed with the independent linear color source; all 407
+unmapped centers were unchanged. A geometry-only preflight at 750,000
+triangles passed; 750,002 and 105 atlas bindings refused. Previous tiled
+calibration PNG/EXR outputs were byte-identical.
+
+The saved original Opus preflight was then replayed unchanged on both
+backends. Raising the geometry capacity moved the first failure to the
+sixteen-binding atlas limit. With the opt-in extended atlas the next
+reported rejection was: InvalidScene: Penumbra admits at most four certified optical bodies. Neither test started an original
+Opus render or changed the source design.
+
+[Native capacity and saved Opus preflight evidence](../../tools/penumbra/evidence/opus-tiled-capacity-and-atlas.json).
+
+![Native synthetic tiled scene, without and with atlas bindings](gallery/tiled-large-scene-atlas.png)
+
+### Fifty certified optical bodies in the tiled final host
+
+The tiled final route now admits up to 50 certified disjoint optical bodies.
+The native analytic event IDs use a separately bounded range, and two
+unsigned shadow-mask words cover slots on either side of index 32.
+The standard four-body and legacy 32-body qualification hosts keep
+their existing admission limits. The tiled path certifies mesh topology,
+out-of-volume camera origins and retained clearance during both
+preparation and execution. Interpenetration and finite straight-shadow
+transport are still refused.
+
+On Radeon and software Vulkan, eight native frames per backend exercised
+all 50 analytic glass bodies, the optical return from body 50 at IOR
+1.52, and directional shadow transmission with only body 50 enabled.
+The shadow result was unchanged when reordering moved the marked body
+from the upper mask to the lower mask. The calibrated transmission and
+shadow controls agreed with independent Beer-law ratios, and the 51-body,
+overlapping-body and finite-shadow cases refused. Existing 32-body and
+tiled PNG/EXRs were byte-identical across the same backend.
+
+The original 511-body Opus Master cleared the former four-optical-body
+count gate on both devices. Its next real refusal is an opaque triangle
+rejected during camera-relative geometry capture. No original Opus
+render was started, and no part was modified or omitted.
+
+[Native optical capacity and exact-Opus preflight evidence](../../tools/penumbra/evidence/tiled-fifty-optical-bodies.json).
+
+![Native synthetic optical capacity and body 50 tint and shadow](gallery/tiled-fifty-optical-bodies.png)
+
+### Narrow opaque triangle capture in the tiled final host
+
+An original Opus opaque triangle had three distinct packed vertices and
+nonzero double-precision area. The original edge rebase canceled both
+products in Float32, returning zero area. Either cyclic vertex reordering
+preserved winding and recovered the oriented cross product within 2.42%
+of the source reference. The tiled path now uses that already bounded
+opaque-only correction during both preparation and execution. Identical
+positions, corner identity, face identity and attributes are retained;
+a genuinely collapsed packed triangle still refuses.
+
+The synthetic native PNG and EXR matched a separately pre-rotated
+reference byte-for-byte on the RX 9070 XT and on software Vulkan. All
+32 previous 50-glass PNG/EXRs were also unchanged. The original saved
+Opus Master clears the prior opaque triangle on both backends and now stops at an
+optical mesh self-intersection or non-topological contact. No original
+image was rendered and the archived design remains unchanged.
+
+[Native opaque precision evidence and exact Opus preflight outcome](../../tools/penumbra/evidence/opus-tiled-opaque-cyclic-precision.json).
+
+### Whole saved scene with the private M2 connectivity candidate
+
+The connectivity-only M2 candidate was applied to a **separate private
+copy of the complete saved scene**, not to the authored asset. The copy
+retains all vertex coordinates and all 50 filter triangles. Exactly 25
+index rows changed; all but two archive members were byte-identical.
+Outside the single changed content-addressed mesh reference, the
+document metadata was byte-identical, including geometry assignments,
+camera, lights, materials, and all 511 body identities.
+
+Both native backends reopened the original and the copy using the saved
+4K setup. The original still refused the internal glass cross. The
+private copy moved past it and then refused an actual transverse
+intersection between the glass toroid and its opaque support, in
+agreement with the independent earlier geometry audit. The contact
+validator now gives both zero-based render.scene body indices in its
+error without changing optical admission, cancellation or resource
+limits. A synthetic overlapping pair checks those indices, and all 32
+prior native 50-glass PNG/EXRs were byte-identical. Neither full scene
+rendered. No source/copy archive or private mesh data is published.
+
+[Whole-scene comparison evidence](../../tools/penumbra/evidence/opus-m2-whole-copy-preflight.json).
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

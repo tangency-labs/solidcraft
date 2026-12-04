@@ -26,11 +26,11 @@ fn fixture(c:[f64;3],len:f64)->R<(ProductScene,ImageRequest)>{
        "camera":{"target":c,"yaw":0.,"pitch":std::f64::consts::FRAC_PI_2,"distance":len/0.8*0.9,"fov":0.}}))?;
  Ok((product_scene::extract(&s)?,r))
 }
-fn full_preflight(input:&Path,shot:&str,out:&Path)->R<()>{
+fn full_preflight(input:&Path,shot:&str,out:&Path,tiled:bool)->R<()>{
  let before=fs::read(input)?;
  let mut session=Session::new(solidcraft_io::read_design(&before)?);
  let doc=session.doc.clone();
- session.register_render_job_host(wavefront::host()?)?;
+ session.register_render_job_host(if tiled {wavefront::tiled_final_host()?} else {wavefront::host()?})?;
  let scene=session.execute("render.scene",&json!({}))?;
  let inventory=scene["bodies"].as_array().ok_or("missing original inventory")?;
  assert_eq!(inventory.len(),511);
@@ -55,8 +55,8 @@ fn full_preflight(input:&Path,shot:&str,out:&Path)->R<()>{
 }
 fn main()->R<()>{
  let a=std::env::args_os().collect::<Vec<_>>();
- if a.len()==5&&a[1]=="--full-preflight"{
-   return full_preflight(Path::new(&a[2]),a[3].to_str().ok_or("invalid shot name")?,Path::new(&a[4]));
+ if a.len()==5&&(a[1]=="--full-preflight"||a[1]=="--full-preflight-tiled"){
+   return full_preflight(Path::new(&a[2]),a[3].to_str().ok_or("invalid shot name")?,Path::new(&a[4]),a[1]=="--full-preflight-tiled");
  }
  if a.len()!=4{return Err("usage: penumbra_opus_punctual_lighting OPUS_SETUP.json NEW_OUT all|quick".into());}
  let settings:Value=serde_json::from_slice(&fs::read(&a[1])?)?;
