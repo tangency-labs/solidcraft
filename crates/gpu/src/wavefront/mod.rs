@@ -214,6 +214,15 @@ pub fn conducting_contact_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// Native single-pass light transmission through one certified planar slab.
+#[doc(hidden)]
+pub fn finite_slab_transmission_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::FiniteSlabTransmission, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// One certified closed mesh carrying polished C/d/F band dispersion.
 #[doc(hidden)]
 pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
@@ -403,6 +412,7 @@ enum Workload {
     AbsorbingContact,
     ReflectingContact,
     ConductingContact,
+    FiniteSlabTransmission,
     CompatibilityShadows,
     MixedAuthoredGlass,
     MixedAuthoredQuality,
@@ -413,6 +423,7 @@ impl Workload {
         match self {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
+            Self::FiniteSlabTransmission => 14,
             Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
@@ -436,7 +447,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -860,6 +871,7 @@ struct OpticalVolume {
     ideal_contact_mode: u8,
     mesh: bool,
     straight_shadow: bool,
+    finite_slab: bool,
     authored_large: bool,
     extended_placement: bool,
 }
@@ -926,12 +938,13 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         || (indices[0] != indices[2] && workload != Workload::DispersiveClosedMesh)) {
         return Err(scene_error("Penumbra closed mesh currently requires polished nondispersive glass"));
     }
+    let finite_slab = workload == Workload::FiniteSlabTransmission;
     if request.transparent_background
         || (request.camera.fov <= 0.0 && !extended_placement)
         || o.lens.is_some()
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
-        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement) || !mesh))
+        || (dielectric.shadow_transmission() && !finite_slab && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement) || !mesh))
         || dielectric.subsurface().is_some()
         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
     {
@@ -974,7 +987,8 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         ideal_opaque_box: None,
         ideal_contact_mode: 0,
         mesh,
-        straight_shadow: dielectric.shadow_transmission(),
+        straight_shadow: dielectric.shadow_transmission() && !finite_slab,
+        finite_slab,
         authored_large,
         extended_placement,
     })
@@ -1156,6 +1170,64 @@ fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
     Ok(())
 }
 
+/// Proves that every direct ray segment stays within the slab's lateral
+/// support, and that no other opaque geometry can occlude it. Receiver and
+/// emitters must be on opposite sides and parallel to the single Z slab.
+fn certify_finite_slab_fixture(scene:&ProductScene, request:&ImageRequest, glass:&[OpticalVolume], studio:&Studio) -> Result<()> {
+    let fail = || scene_error("Penumbra finite slab fixture requires one parallel matte receiver, fully supported slab and finite source");
+    let [g] = glass else { return Err(fail()); };
+    if studio.lights.is_empty() || studio.lights.len()>core::LIGHT_CAP {return Err(fail());}
+    if scene.meshes.len()!=2 || g.mesh || g.prism_planes.is_some() || studio.environment!=[0.;3] {return Err(fail());}
+    let origin=request.camera.target;
+    let receiver=&scene.meshes[1-g.body];
+    let b=receiver.mesh.bounds();
+    let lo=bounded(b.min-origin)?;
+    let hi=bounded(b.max-origin)?;
+    let pad=0.25;
+    if lo[2]!=hi[2] || (0..2).any(|k| hi[k]-lo[k]<pad || lo[k]-g.lo[k]<pad || g.hi[k]-hi[k]<pad)
+        || g.lo[2]-hi[2]<pad || g.hi[2]-g.lo[2]<pad {
+        return Err(fail());
+    }
+    let corners = [[lo[0],lo[1],lo[2]],[hi[0],lo[1],lo[2]],[hi[0],hi[1],lo[2]],[lo[0],hi[1],lo[2]]];
+    let mut seen = [false;2];
+    let get=|i:u32| receiver.mesh.positions.get(i as usize).copied().ok_or_else(fail).and_then(|p| bounded(p-origin));
+    for triangle in &receiver.mesh.triangles {
+        let q = [get(triangle[0])?,get(triangle[1])?,get(triangle[2])?];
+        let mut matched = None;
+        for (i,f) in [[0,1,2],[0,2,3]].into_iter().enumerate() {
+            if (0..3).any(|j| (0..3).all(|k| q[k]==corners[f[(j+k)%3]])) {matched=Some(i);}
+        }
+        let i=matched.ok_or_else(fail)?;
+        if seen[i] {return Err(fail());}
+        seen[i]=true;
+    }
+    if seen!=[true;2] {return Err(fail());}
+    for light in &studio.lights {
+        let (position,extent) = match *light {
+            Light::Rectangle{position, half_u, half_v,..} => {
+                if half_u[2]!=0.0 || half_v[2]!=0.0 || cross(half_u,half_v)[2]>=0.0 {return Err(fail());}
+                (position,std::array::from_fn::<_,3,_>(|k|half_u[k].abs()+half_v[k].abs()))
+            }
+            Light::Punctual{position,minimum_sq,..} => {
+                if (position[2]-lo[2]).powi(2) <= minimum_sq {return Err(fail());}
+                (position,[0.0;3])
+            }
+        };
+        if position[2]-g.hi[2]<pad || (0..2).any(|k| position[k]-extent[k]-g.lo[k]<pad || g.hi[k]-position[k]-extent[k]<pad) {
+            return Err(fail());
+        }
+    }
+    let camera=&request.camera;
+    let eye=bounded(camera.eye()-origin)?;
+    let (right,up,back)=camera.basis();
+    let height=(camera.fov*0.5).tan();
+    let horizontal=height*f64::from(request.width)/f64::from(request.height);
+    if eye[2]-lo[2]<pad || g.lo[2]-eye[2]<pad || back.z<=right.z.abs()*horizontal+up.z.abs()*height+1e-4 {
+        return Err(scene_error("Penumbra finite slab fixture camera must stay between receiver and slab and look toward receiver"));
+    }
+    Ok(())
+}
+
 fn image_lighting_options(mut o:JobOptions, r:&ImageRequest)->JobOptions {
     if r.environment.is_some() && o.lighting.is_none() { o.lighting=Some(Default::default()); }
     o
@@ -1291,7 +1363,8 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     for v in [
         glass.len() as u32,
         u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2]))
-            | (u32::from(glass.iter().any(|g| g.mesh && g.alpha > 0.0)) << 1),
+            | (u32::from(glass.iter().any(|g| g.mesh && g.alpha > 0.0)) << 1)
+            | (u32::from(glass.iter().any(|g| g.finite_slab)) << 2),
         glass.iter().filter(|g| g.mesh).count() as u32,
         glass.iter().enumerate().fold(0u32, |mask, (k, g)| mask | (u32::from(g.straight_shadow) << k)),
     ] {
@@ -1454,6 +1527,21 @@ impl ImageExecutor for Executor {
             return Err(JobError::new(ErrorCode::LimitExceeded,
                 "Penumbra optical-array fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps or HDRI"));
         }
+        if self.workload == Workload::FiniteSlabTransmission {
+            if pixels>BENCHMARK_MAX_PIXELS || o.samples>BENCHMARK_MAX_SAMPLES || o.max_depth>BENCHMARK_MAX_DEPTH
+                || scene.meshes.len()!=2 || request.textures.is_some() || request.environment.is_some() || o.aging.active()
+                || o.lighting.is_none_or(|l| l.sun.is_some() || l.directional_lights.iter().next().is_some()
+                    || l.environment!=[0.;3]
+                    || !(1..=core::LIGHT_CAP).contains(&(l.area_lights.iter().count()+l.punctual_lights.iter().count()))) {
+                return Err(invalid("Penumbra finite slab fixture allows a single finite source and no other illumination"));
+            }
+            if scene.meshes.iter().filter(|b|b.transmission.is_some()).count()!=1
+                || scene.meshes.iter().any(|b|b.opacity!=1.0 || !b.faces.is_empty() || if let Some(t)=b.transmission {
+                    b.mesh.triangles.len()!=12 || t.model().is_some() || !t.shadow_transmission()
+                } else {b.mesh.triangles.len()!=2 || b.surface.is_some()}) {
+                return Err(scene_error("Penumbra finite slab fixture requires one polished twelve-triangle glass box and a plain matte quad"));
+            }
+        }
         if self.workload.ideal_contact() {
             if pixels > BENCHMARK_MAX_PIXELS || o.samples>BENCHMARK_MAX_SAMPLES || o.max_depth>BENCHMARK_MAX_DEPTH
                 || scene.meshes.len()>2 || request.textures.is_some() || request.environment.is_some() || o.aging.active()
@@ -1595,6 +1683,9 @@ impl ImageExecutor for Executor {
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
         }
+        if self.workload == Workload::FiniteSlabTransmission {
+            certify_finite_slab_fixture(scene, request, &glass, &studio)?;
+        }
         let _ = camera(request, o, &studio, d, rgb, &glass)?;
         if let Some(hdr)=request.environment.as_deref() { let _=hdr_environment::pack(hdr,cancel)?; }
         cancel.check()
@@ -1614,6 +1705,9 @@ impl ImageExecutor for Executor {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;
         }
         for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
+        if self.workload == Workload::FiniteSlabTransmission {
+            certify_finite_slab_fixture(&scene, &request, &glass, &studio)?;
+        }
         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
         let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
         let hdr=request.environment.as_deref().map(|source| hdr_environment::pack(source,&cancel)).transpose()?;

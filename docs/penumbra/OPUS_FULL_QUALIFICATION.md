@@ -412,6 +412,48 @@ python tools/penumbra/checks/check_opus_finite_transmission.py --self-test --aut
 python tools/penumbra/checks/audit_contact_materials.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json PRIVATE_RETAINED PRIVATE_CONTACT_RECEIPT.json PRIVATE_CONTACT_CLASSES.json
 ```
 
+### Native finite lighting through a certified slab
+
+A hidden native lane evaluates the first transmitted path from finite
+rectangle, point and spot sources through one aligned, bounded glass slab
+onto a certified pure matte receiver. The fixture proves all source and
+receiver endpoints stay laterally inside the convex slab support, disallows
+unproven blockers and material/shadow modes, and certifies the camera's
+receiver-facing envelope. Rectangle samples use projected solid angle;
+point and spot intensity use the endpoint Jacobian without a duplicate
+receiver cosine. A mixed rig uses uniform finite light selection and the
+inverse selection probability. Spot falloff uses the actual exterior
+emission direction. Shared Snell geometry uses the two per-polarization
+Fresnel transmissions and Beer along the refracted glass segment.
+
+Each Vulkan backend completed ten renders and six quantitative checks
+against the independent analytic and quadrature oracle. Point, spot,
+rectangle and their combined synthetic rig matched the predicted mean
+linear intensity; the mixed-rig absolute channel error stayed below
+0.00008. The off-cone control returned exactly zero. The 136 previous
+optical control exports were byte-identical across their respective same-
+backend references; the 32 single-source exports from the pre-mix
+prototype were also byte-identical with mixed-rig support enabled.
+
+This is the single-transmitted path in a strict planar diagnostic, not a
+general connector for arbitrary curved or multiple glass shells. It omits
+internal reflection series, caustic MIS and opaque crossings. The original
+Opus rig is **not** admitted by this lane, and SolidCraft's saved-job
+registration and complete original scene are unchanged. A separate
+read-only check of the untouched `OPUS Master` with the **installed release**
+refused the experimental executor override because the saved job already
+defines its method. No installed renderer or file was changed, and the
+check did not launch an image.
+
+![Actual native point, spot, area and mixed finite illumination test](gallery/finite-slab-native.png)
+
+[Native finite lighting evidence](../../tools/penumbra/evidence/finite-slab-native.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_finite_slab -- NEW_OUTPUT_DIRECTORY
+python tools/penumbra/checks/check_finite_slab_native.py NEW_OUTPUT_DIRECTORY
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

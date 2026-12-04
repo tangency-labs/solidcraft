@@ -953,6 +953,62 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     return result;
 }
 
+// Single transmitted Snell path between the strictly parallel receiver
+// and finite source planes. Bounds prove that all segment endpoints and
+// interfaces are in the slab's supported transverse footprint.
+fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
+    let n=u32(camera.back.w);
+    var index=0u;
+    if n>1u { index=min(u32(random(rng)*f32(n)),n-1u); }
+    let light=studio.lights[index];
+    let rect=light.position.w>0.0;
+    var e=light.position.xyz;
+    if rect {
+        let sample_pos=vec2(random(rng),random(rng))*2.0-1.0;
+        e+=sample_pos.x*light.u.xyz+sample_pos.y*light.v.xyz;
+    }
+    let glass=camera.optical[0];
+    let thickness=glass.hi.z-glass.lo.z;
+    let eta=glass.attenuation_ior.w;
+    let span=e.z-p.z;
+    let air=span-thickness;
+    let lateral=e.xy-p.xy;
+    let rho=length(lateral);
+    var lo=0.0;
+    var hi=0.99999994;
+    if rho>0.0 {
+        for (var j=0u;j<28u;j++) {
+            let mid=(lo+hi)*0.5;
+            let sg=mid/eta;
+            let dx=air*mid/sqrt((1.0-mid)*(1.0+mid))
+                +thickness*sg/sqrt((1.0-sg)*(1.0+sg));
+            if dx<rho {lo=mid;} else {hi=mid;}
+        }
+    }
+    let s=select(0.0,(lo+hi)*0.5,rho>0.0);
+    let c=sqrt((1.0-s)*(1.0+s));
+    let sg=s/eta;
+    let cg=sqrt((1.0-sg)*(1.0+sg));
+    let derivative=air/(c*c*c)+thickness/(eta*cg*cg*cg);
+    var area_to_solid=1.0/(derivative*derivative);
+    if rho>1.0e-4 {area_to_solid=s/(rho*c*derivative);}
+    let rs=(c-eta*cg)/(c+eta*cg);
+    let rp=(eta*c-cg)/(eta*c+cg);
+    let ts=1.0-rs*rs;
+    let tp=1.0-rp*rp;
+    let surface_pass=(ts*ts+tp*tp)*0.5;
+    var sample_weight=area_to_solid*c*light.position.w;
+    if !rect {
+        var cone=1.0;
+        if light.v.w>0.0 {
+            let travel=-vec3(lateral*(s/max(rho,1e-12)),c);
+            cone=smoothstep(light.v.y,light.v.z,dot(light.u.xyz,travel));
+        }
+        sample_weight=area_to_solid*light.v.x*cone;
+    }
+    return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
+}
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -1121,6 +1177,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}
     let t=triangles[ray.state.y];
+    if (camera.optical_meta.y&4u)!=0u {
+        // This fixture only evaluates the first transmitted direct path.
+        // No opaque bounce or multiply-reflected slab path is counted.
+        var direct_rng=hash32(ray.state.x ^ 0x534c4142u);
+        let e=finite_slab_irradiance(ray.hit.xyz,&direct_rng);
+        ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(e/PI),ray.value.w);
+        rays[i]=ray;return;
+    }
     if t.color.w>0.0 {
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*t.color.w,ray.value.w);
         rays[i]=ray;return;
