@@ -159,9 +159,24 @@ impl Picks<'_> {
 }
 
 pub(crate) fn picks_range(host: &mut impl ToolBody, dialog: &mut Dialog, session: &Session, range: Range<usize>, layout: PickLayout) {
-    let end = range.end.min(dialog.inputs.len());
+    // Target Bodies stays last, and a window other than Extrude draws it under its Operation
+    // ([`target_bodies_row`]), never among its own picks.
+    let own = if super::targets::row_apart(&dialog.kind) { super::targets::own_inputs_end(&dialog.inputs) } else { dialog.inputs.len() };
+    let end = range.end.min(own);
     let start = range.start.min(end);
     host.picks(Picks { dialog, session, range: start..end, layout });
+}
+
+/// The Target Bodies row of a window other than Extrude, drawn under its Operation: after the
+/// window's own rows, or among them where rows follow Operation (Loft, Sweep). Extrude shows it
+/// among its picks.
+pub(crate) fn target_bodies_row(host: &mut impl ToolBody, dialog: &mut Dialog, session: &Session) {
+    if !super::targets::row_apart(&dialog.kind) {
+        return;
+    }
+    if let Some(at) = dialog.inputs.iter().position(|i| i.label == super::targets::TARGETS) {
+        host.picks(Picks { dialog, session, range: at..at + 1, layout: PickLayout::Inline });
+    }
 }
 
 /// Present an active command's complete body. A producer may emit dependent groups in sequence

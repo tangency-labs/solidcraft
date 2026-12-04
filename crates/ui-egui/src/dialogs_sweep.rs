@@ -153,8 +153,11 @@ pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
     if !matches!(d.kind, crate::dialogs::Kind::Loft { .. } | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) {
         return;
     }
-    grow_rails(&mut d.inputs, 1);
-    d.active = d.active.min(d.inputs.len() - 1);
+    // Target Bodies stays after the rails.
+    crate::dialogs::targets::without_input(d, |d| {
+        grow_rails(&mut d.inputs, 1);
+        d.active = d.active.min(d.inputs.len().saturating_sub(1));
+    });
     if d.listed.is_some_and(|i| i >= d.inputs.len()) {
         d.listed = None;
     }
@@ -210,14 +213,18 @@ pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
 
 /// The option rows; true when Enter was pressed in a field.
 pub fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
-    rows_with(host, o, id, |_| {})
+    orientation_row(host, o, id);
+    advanced_rows(host, o, id)
 }
 
-/// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
-/// feature's own rows (such as its operation) stay above the section.
-pub fn rows_with<H: ToolBody>(host: &mut H, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut H)) -> bool {
+/// The Orientation row, first of [`rows`]: a feature's own rows (its operation) go between it
+/// and [`advanced_rows`], above the collapsed section.
+pub fn orientation_row(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) {
     render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
-    between(host);
+}
+
+/// The collapsed Advanced section of [`rows`]; true when Enter was pressed in a field.
+pub fn advanced_rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
     render(
         host,
         [Field::section(
