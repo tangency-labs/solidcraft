@@ -12,9 +12,10 @@ use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
     AddedValue, Completion, CompletionKind, DrivenFeature, EvalKind, ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated,
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
-    ParamCommentParams, ParamCommented, ParamDeleted, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited, ParamGraphParams,
-    ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved, ParamNameParams,
-    ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow, ParameterUser, SwitchedFeature,
+    ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
+    ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
+    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow,
+    ParameterUser, SwitchedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -23,6 +24,7 @@ const ADD_CONTRACT: TypedContract<ParamAddParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<ParamRenameParams> = TypedContract::new();
 const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
 const COMMENT_CONTRACT: TypedContract<ParamCommentParams> = TypedContract::new();
+const NAME_DRIVEN_CONTRACT: TypedContract<ParamNameDrivenParams> = TypedContract::new();
 const FAVORITE_CONTRACT: TypedContract<ParamFavoriteParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<ParamMoveParams> = TypedContract::new();
 const CHANGE_CONTRACT: TypedContract<ParamChangeParams> = TypedContract::new();
@@ -41,8 +43,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), unit?: mm|cm|m|in|ft|deg|rad|\"\"|text (new parameters default to their value's unit, a length the design's units; \
-         a text parameter's expression is its text, quotes round it optional: sketch texts' words are built from it), comment?, \
+        "name, expression (number or text), unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
+         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
+         parameter's expression is its text, quotes round it optional: sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
@@ -53,12 +56,13 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("parameters.list", "List Parameters", crate::checked!("parameters.list", list))
         .icon("list")
         .noundo()
+        .read_only()
         .doc_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ParamListResult>)
         .params(
-        "favorites?: bool (only favourites), filter?: all|user|sketch|feature|favorites → parameters (name, expression, unit, value (mm/deg in every \
-         reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, error) and cycles",
+        "favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
+         reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, read_only, error) and cycles",
     ),
     CommandSpec::new("parameters.add", "Add User Parameter", crate::checked!("parameters.add", add))
         .icon("new")
@@ -90,6 +94,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMMENT_CONTRACT)
         .output(output_schema_for::<ParamCommented>)
         .params("name, comment"),
+    CommandSpec::new("parameters.name_driven", "Name Driven Dimension", crate::checked!("parameters.name_driven", name_driven))
+        .icon("dimension")
+        .contract(&NAME_DRIVEN_CONTRACT)
+        .output(output_schema_for::<ParamDrivenNamed>)
+        .params("sketch: the sketch feature's id, constraint: a driven dimension's id that has no name, name: the parameter name to give it. The dimension then shows in Parameters, read-only, and other dimensions of its sketch can use it; use parameters.rename to change a name later"),
     CommandSpec::new("parameters.users", "Parameter Users", crate::checked!("parameters.users", users))
         .icon("graph")
         .noundo()
@@ -119,7 +128,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&EVALUATE_CONTRACT)
         .output(output_schema_for::<ExprEvaluated>)
-        .params("expression, kind?: length|angle|unitless (or unit?: mm|in|deg…; text: the text a text parameter would hold, as `text`) → ok, value (mm/rad), display_value, references, error"),
+        .params(
+            "expression, kind?: length|angle|mass|volume|area|unitless (or unit?: mm|in|deg|kg…; text: the text a text \
+             parameter would hold, as `text`) → ok, value (mm/rad/g/mm³/mm²), kind, display_value (in the unit, else the \
+             kind's: deg, kg…), references, error",
+        ),
     CommandSpec::new("parameters.complete", "Complete Expression", crate::checked!("parameters.complete", complete))
         .icon("params")
         .noundo()
@@ -147,12 +160,125 @@ fn failing(s: &Session) -> Vec<FailedFeature> {
 }
 
 pub(super) fn known(s: &Session, name: &str) -> bool {
-    s.doc.param(name).is_some() || s.doc.text_param(name).is_some() || s.doc.features.iter().any(|f| f.param_names.iter().any(|n| n == name))
+    s.doc.param(name).is_some()
+        || s.doc.text_param(name).is_some()
+        || s.doc.is_driven_param(name)
+        || s.doc.features.iter().any(|f| f.param_names.iter().any(|n| n == name))
 }
 
 /// Whether `name` is (or, with this unit, becomes) a text parameter, whose expression is text.
 fn is_text(s: &Session, name: &str, unit: Option<&str>) -> bool {
     s.doc.text_param(name).is_some() || unit.is_some_and(solidcraft_doc::text_params::is_text_unit)
+}
+
+fn pending_move_users(s: &Session, name: &str) -> Vec<solidcraft_doc::ParamUser> {
+    let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
+    let mut by_occ: std::collections::BTreeMap<u64, std::collections::BTreeSet<&'static str>> = std::collections::BTreeMap::new();
+    for r in &s.pending_move_records {
+        let inputs = by_occ.entry(r.occurrence).or_default();
+        for (label, e) in ["translate x", "translate y", "translate z"].into_iter().zip(&r.step.translate) {
+            if uses(e) {
+                inputs.insert(label);
+            }
+        }
+        if let Some(origin) = &r.step.origin {
+            for (label, e) in ["origin x", "origin y", "origin z"].into_iter().zip(origin) {
+                if uses(e) {
+                    inputs.insert(label);
+                }
+            }
+        }
+        if let Some(angle) = &r.step.angle
+            && uses(angle)
+        {
+            inputs.insert("angle");
+        }
+    }
+    by_occ
+        .into_iter()
+        .flat_map(|(id, inputs)| {
+            let occ_name = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_else(|| id.to_string());
+            inputs.into_iter().map(move |input| solidcraft_doc::ParamUser::Occurrence {
+                occurrence: id,
+                name: occ_name.clone(),
+                input: input.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::ParamUser> {
+    let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
+    let mut out = Vec::new();
+    for (&jid, (_, exprs)) in &s.pending_joint_bases {
+        let joint = s.doc.assembly.joints.iter().find(|j| j.id == jid);
+        let jname = joint.map(|j| j.name.clone()).unwrap_or_else(|| jid.to_string());
+        let dofs = joint.map(|j| j.kind.dofs()).unwrap_or(&[]);
+        for (i, e) in exprs.iter().enumerate() {
+            if let Some(e) = e.as_deref()
+                && joint.is_none_or(|j| j.exprs.value(i) != Some(e))
+                && uses(e)
+            {
+                let dof = dofs.get(i).copied().unwrap_or("value");
+                out.push(solidcraft_doc::ParamUser::Joint { joint: jid, name: jname.clone(), input: format!("{dof} (before capture)") });
+            }
+        }
+    }
+    out
+}
+
+fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
+    let mut users = pending_move_users(s, name);
+    users.extend(pending_joint_base_users(s, name));
+    if !users.is_empty() {
+        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+        return Err(bad(cmd, format!("`{name}` is used by {}", list.join(", "))));
+    }
+    Ok(())
+}
+
+fn rename_pending_joint_bases(s: &mut Session, old: &str, new: &str) -> usize {
+    let mut n = 0;
+    for (_, exprs) in s.pending_joint_bases.values_mut() {
+        for slot in exprs.iter_mut().flatten() {
+            let updated = expr::rename_reference(slot, old, new);
+            if updated != *slot {
+                *slot = updated;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn rename_pending_move_records(s: &mut Session, old: &str, new: &str) -> usize {
+    let mut n = 0;
+    for r in &mut s.pending_move_records {
+        for e in &mut r.step.translate {
+            let updated = expr::rename_reference(e, old, new);
+            if updated != *e {
+                *e = updated.into();
+                n += 1;
+            }
+        }
+        if let Some(origin) = &mut r.step.origin {
+            for e in origin {
+                let updated = expr::rename_reference(e, old, new);
+                if updated != *e {
+                    *e = updated.into();
+                    n += 1;
+                }
+            }
+        }
+        if let Some(angle) = &mut r.step.angle {
+            let updated = expr::rename_reference(angle, old, new);
+            if updated != *angle {
+                *angle = updated.into();
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
@@ -162,6 +288,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         return change_many(s, changes, &solved);
     }
     if let Some(n) = str_(p, "delete") {
+        check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
         return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
@@ -170,11 +297,16 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let mut renamed: Option<ParamRename> = None;
     let mut changed_through: Option<String> = None;
     if let Some(new) = str_(p, "new_name") {
-        let n = s.doc_mut().rename_param(&name, new)?;
+        let mut n = s.doc_mut().rename_param(&name, new)?;
+        n += rename_pending_move_records(s, &name, new.trim());
+        n += rename_pending_joint_bases(s, &name, new.trim());
         renamed = Some(ParamRename { from: name, to: new.trim().to_string(), references_updated: n });
         name = new.trim().to_string();
     }
     let has_expr = p.get("expression").is_some() || p.get("value").is_some();
+    if (has_expr || str_(p, "unit").is_some()) && s.doc.is_driven_param(&name) {
+        return Err(bad(cmd, format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+    }
     let mut e = if has_expr {
         Some(expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?)
     } else if renamed.is_some() || p.get("favorite").is_some() || p.get("comment").is_some() {
@@ -204,14 +336,20 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             if known(s, &new) {
                 return Err(bad(cmd, format!("there is already a parameter `{new}`: type `{new}` to use it, or change it in Parameters")));
             }
-            let n = s.doc_mut().rename_param(&name, &new)?;
+            let mut n = s.doc_mut().rename_param(&name, &new)?;
+            n += rename_pending_move_records(s, &name, &new);
+            n += rename_pending_joint_bases(s, &name, &new);
             renamed = Some(ParamRename { from: name, to: new.clone(), references_updated: n });
             name = new;
         }
         e = Some(rhs);
     }
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
-    let before = s.doc.param_values().0;
+    let live_before = s.model.state().driven_params();
+    let before = s.doc.param_values_with(Some(&live_before)).0;
+    if e.is_some() {
+        super::sketch_group::refuse_held_parameters(&s.doc, &[name.as_str()], cmd)?;
+    }
     match &e {
         Some(e) => s.doc_mut().change_param(&name, e, unit, comment)?,
         None => {
@@ -227,6 +365,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
         && let Some(flipped) = normalize_negative_dimension(s, &name, expr)
     {
@@ -236,7 +375,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_dimension_start(s, &name);
     }
     s.settle_value_edit(&solved)?;
-    let (vals, _) = s.doc.param_values();
+    let live_driven = s.model.state().driven_params();
+    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let one = ParamChangedOne {
         renamed,
         changed_through,
@@ -262,32 +402,48 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
     if w >= 0.0 {
         return None;
     }
-    let targets: Vec<(u64, ConstraintKind)> = s
+    let targets: Vec<(u64, Vec<ConstraintKind>)> = s
         .doc
         .features
         .iter()
         .filter_map(|f| match &f.kind {
-            FeatureKind::Sketch { sketch, .. } => sketch
-                .constraints
-                .iter()
-                .find(|c| !c.driven && c.param.as_deref() == Some(name) && !c.kind.is_angle())
-                .map(|c| (f.id, c.kind.clone())),
+            FeatureKind::Sketch { sketch, .. } => {
+                let matched: Vec<ConstraintKind> = sketch
+                    .constraints
+                    .iter()
+                    .filter(|c| !c.driven && c.param.as_deref() == Some(name) && !c.kind.is_angle())
+                    .map(|c| c.kind.clone())
+                    .collect();
+                (!matched.is_empty()).then_some((f.id, matched))
+            }
             _ => None,
         })
         .collect();
     if targets.is_empty() {
         return None;
     }
-    let mut flipped = false;
-    for (id, kind) in targets {
-        let Ok(stored) = sketch_store::read(&s.doc, id) else { continue };
+    let mut updated = Vec::with_capacity(targets.len());
+    for (id, kinds) in targets {
+        let Ok(stored) = sketch_store::read(&s.doc, id) else { return None };
         let mut sk = stored.clone();
-        if sk.flip_for_negative_dimension(&kind, -w) && sketch_store::write(s.doc_mut(), id, sk).is_ok() {
-            flipped = true;
+        let mut has_offset = false;
+        for kind in &kinds {
+            if !sk.flip_for_negative_dimension(kind, -w) {
+                return None;
+            }
+            if matches!(kind, ConstraintKind::OffsetDistance { .. }) {
+                has_offset = true;
+            }
         }
+        if has_offset {
+            let _ = sk.refresh_offsets();
+        }
+        updated.push((id, sk));
     }
-    if !flipped {
-        return None;
+    for (id, sk) in updated {
+        if sketch_store::write(s.doc_mut(), id, sk).is_err() {
+            return None;
+        }
     }
     let flipped_expr = if expr::references(expr_text).is_empty() { s.doc.design_length(-w).1 } else { format!("-({expr_text})") };
     if s.doc_mut().change_param(name, &flipped_expr, None, None).is_ok() { Some(flipped_expr) } else { None }
@@ -430,15 +586,20 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         }
         list.push((name.trim().to_string(), e));
     }
-    let before = s.doc.param_values().0;
+    let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+    super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
+    let live_before = s.model.state().driven_params();
+    let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     for (name, expr) in &list {
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
     }
     s.settle_value_edit(solved)?;
-    let (vals, _) = s.doc.param_values();
+    let live_driven = s.model.state().driven_params();
+    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
     let body = ParamChangedBody::Many { changed, recomputed: s.model.last_recomputed, restored: s.model.last_restored, errors: failing(s), switched };
     reply(cmd, ParamChanged { body, param_warnings: Vec::new() })
@@ -468,13 +629,14 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         (_, Some(f)) => f.to_ascii_lowercase(),
         _ => "all".to_string(),
     };
+    let live_driven = s.model.state().driven_params();
     let mut rows: Vec<solidcraft_doc::ParamRow> = s
         .doc
-        .param_rows()
+        .param_rows_with(Some(&live_driven))
         .into_iter()
         .filter(|r| match filter.as_str() {
             "favorites" | "favourites" | "favorite" => r.favorite,
-            "user" | "sketch" | "feature" => r.source == filter,
+            "user" | "sketch" | "driven" | "feature" => r.source == filter,
             "model" => r.source != "user",
             _ => true,
         })
@@ -497,7 +659,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
-    let (vals, _) = s.doc.param_values();
+    let live_driven = s.model.state().driven_params();
+    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let value = match s.doc.text_param(&name) {
         Some(t) => AddedValue::Text { unit: solidcraft_doc::text_params::TEXT_UNIT.into(), text: t.text.clone(), value: None },
         None => AddedValue::Number {
@@ -519,7 +682,9 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.rename";
     let name = param_name(cmd, p)?.to_string();
     let new = str_(p, "new_name").ok_or_else(|| bad(cmd, "`new_name` is required"))?;
-    let references_updated = s.doc_mut().rename_param(&name, new)?;
+    let mut references_updated = s.doc_mut().rename_param(&name, new)?;
+    references_updated += rename_pending_move_records(s, &name, new.trim());
+    references_updated += rename_pending_joint_bases(s, &name, new.trim());
     reply(cmd, ParamRenamed { from: name, to: new.trim().to_string(), references_updated, param_warnings: Vec::new() })
 }
 
@@ -527,6 +692,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.delete";
     let name = param_name(cmd, p)?.to_string();
     let solved = s.solved_sketches();
+    check_pending_move_delete(s, &name, cmd)?;
     s.doc_mut().remove_param(&name)?;
     s.settle_value_edit(&solved)?;
     reply(cmd, ParamDeleted { deleted: name, param_warnings: Vec::new() })
@@ -561,13 +727,33 @@ fn comment(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ParamCommented { name, comment: c.to_string(), param_warnings: Vec::new() })
 }
 
+fn name_driven(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.name_driven";
+    let sketch = p.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`sketch` must be a sketch feature id"))?;
+    let constraint =
+        str_(p, "constraint").filter(|c| !c.is_empty()).ok_or_else(|| bad(cmd, "`constraint` must be a driven dimension id"))?.to_string();
+    let name = param_name(cmd, p)?.to_string();
+    let named = super::sketch_store::read(&s.doc, sketch)?
+        .driven_dimensions()
+        .into_iter()
+        .find(|(id, ..)| *id == constraint)
+        .map(|(_, existing, ..)| existing.to_string());
+    if let Some(existing) = named {
+        return Err(bad(cmd, format!("`{constraint}` is already named `{existing}`; use parameters.rename to change it")));
+    }
+    s.doc_mut().set_driven_dimension_param(sketch, &constraint, Some(&name))?;
+    reply(cmd, ParamDrivenNamed { sketch, constraint, name, param_warnings: Vec::new() })
+}
+
 fn users(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.users";
     let name = param_name(cmd, p)?;
     if !known(s, name) {
         return Err(bad(cmd, format!("no parameter `{name}`")));
     }
-    let users = s.doc.param_users(name);
+    let mut users = s.doc.param_users(name);
+    users.extend(pending_move_users(s, name));
+    users.extend(pending_joint_base_users(s, name));
     let users = users.into_iter().map(ParameterUser::from).collect();
     let drives = s
         .doc
@@ -581,8 +767,10 @@ fn users(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn graph(s: &mut Session, _p: &Value) -> Result<Value> {
     let cmd = "parameters.graph";
-    let (_, errs) = s.doc.param_values();
-    let nodes: Vec<String> = s.doc.param_defs().into_iter().map(|d| d.name).collect();
+    let live_driven = s.model.state().driven_params();
+    let (_, errs) = s.doc.param_values_with(Some(&live_driven));
+    let mut nodes: Vec<String> = s.doc.param_defs().into_iter().map(|d| d.name).collect();
+    nodes.extend(s.doc.driven_params().into_iter().map(|d| d.name));
     let edges: Vec<[String; 2]> = s.doc.param_graph().into_iter().map(|(a, b)| [a, b]).collect();
     let cycles = solidcraft_doc::cycles(&s.doc.all_param_exprs());
     reply(cmd, ParamGraphResult { nodes, edges, cycles: cycles.into_iter().collect(), errors: errs, param_warnings: Vec::new() })
@@ -644,20 +832,21 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
         let body = ExprEvaluatedBody::Text { ok: true, kind: "text".into(), text: solidcraft_doc::text_params::unquote(&e), references: Vec::new() };
         return reply(cmd, ExprEvaluated { body, param_warnings: Vec::new() });
     }
-    if let Some(u) = unit
-        && expr::unit_info(u).is_none()
-    {
-        return Err(bad(cmd, format!("unknown unit `{u}`")));
+    if let Some(why) = unit.and_then(expr::unit_problem) {
+        return Err(bad(cmd, why));
     }
+    // A kind by the name `Kind` has for itself (`length`, `mass`…), or `number` for a unit-less one.
     let kind = match (str_(p, "kind"), unit) {
-        (Some("length"), _) => Some(Kind::Length),
-        (Some("angle"), _) => Some(Kind::Angle),
-        (Some("unitless" | "number"), _) => Some(Kind::Unitless),
-        (Some(other), _) => return Err(bad(cmd, format!("unknown kind `{other}` (length, angle or unitless)"))),
+        (Some("number"), _) => Some(Kind::Unitless),
+        (Some(name), _) => Some(serde_json::from_value::<Kind>(json!(name)).map_err(|_| {
+            let names: Vec<String> = Kind::ALL.iter().filter_map(|k| json!(k).as_str().map(str::to_string)).collect();
+            bad(cmd, format!("unknown kind `{name}` ({} or number)", names.join(", ")))
+        })?),
         (None, Some(u)) => Some(Kind::from_unit(u)),
         (None, None) => None,
     };
-    let (vals, _) = s.doc.param_values();
+    let live_driven = s.model.state().driven_params();
+    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Bare numbers follow the asked-for unit when given, else the design's length unit (#9015).
     let doc_len = expr::unit_info(s.doc.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
     let defaults = expr::Defaults::for_unit(unit.unwrap_or(""), doc_len);
@@ -671,16 +860,8 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let defines = expr::definition(&e).map(|(n, _)| n);
     let body = match r {
         Ok((v, k)) => {
-            let value = match k {
-                Kind::Length => expr::Value::length(v),
-                Kind::Angle => expr::Value::angle(v),
-                Kind::Unitless => expr::Value::num(v),
-            };
-            let shown = match (unit, k) {
-                (Some(u), _) => expr::value_in_unit(value, u),
-                (None, Kind::Angle) => v.to_degrees(),
-                (None, _) => v,
-            };
+            // Shown in the unit asked for, else in its kind's (degrees, kilograms…).
+            let shown = expr::value_in_unit(expr::Value::of_kind(k, v), unit.unwrap_or(k.default_unit()));
             ExprEvaluatedBody::Value {
                 ok: true,
                 value: expr::round_reported(v),
@@ -701,8 +882,26 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn complete(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "parameters.complete";
-    let text = str_(p, "prefix").unwrap_or("");
+    reply("parameters.complete", completions(&completion_rows(s), str_(p, "prefix").unwrap_or("")))
+}
+
+/// What `parameters.complete` answers for each of `prefixes`, with the design's parameters listed
+/// once for them all. The expression boxes ask for every name and then for each unit's first
+/// letter: listing the parameters for each of those fourteen prefixes took 140 ms on a design of
+/// thousands of features, on the frame a feature window opened.
+pub fn parameter_completions(s: &Session, prefixes: &[String]) -> Vec<Value> {
+    let rows = completion_rows(s);
+    prefixes.iter().filter_map(|prefix| reply("parameters.complete", completions(&rows, prefix)).ok()).collect()
+}
+
+/// The design's parameters as [`completions`] reads them, with the sketches' driven values.
+fn completion_rows(s: &Session) -> Vec<solidcraft_doc::ParamRow> {
+    let live_driven = s.model.state().driven_params();
+    s.doc.param_rows_with(Some(&live_driven))
+}
+
+/// What `parameters.complete` answers for `text` (the text before the cursor).
+fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions {
     // The identifier being typed: trailing letters, digits and underscores.
     let word: String = text.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
     let lower = word.to_ascii_lowercase();
@@ -714,7 +913,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
     let contains = |n: &str| word.is_empty() || n.to_ascii_lowercase().contains(&lower);
     let within = |n: &str| contains(n) || solidcraft_doc::name_words_match(n, &word);
     let mut out: Vec<Completion> = Vec::new();
-    let mut rows: Vec<solidcraft_doc::ParamRow> = s.doc.param_rows().into_iter().filter(|r| within(&r.name)).collect();
+    let mut rows: Vec<&solidcraft_doc::ParamRow> = all.iter().filter(|r| within(&r.name)).collect();
     // Names that start with the word, then names that contain it, then names matched only by
     // the starts of their words; within each, favourites, then user parameters, then the others.
     rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
@@ -728,7 +927,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
         if !r.comment.is_empty() {
             detail.push_str(&format!(" — {}", r.comment));
         }
-        out.push(Completion { text: r.name, kind: CompletionKind::Parameter, detail });
+        out.push(Completion { text: r.name.clone(), kind: CompletionKind::Parameter, detail });
     }
     for (f, sig) in expr::FUNCTIONS {
         if starts(f) {
@@ -743,7 +942,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
             out.push(Completion { text: u.to_string(), kind: CompletionKind::Unit, detail: EvalKind::from(*k).word().to_string() });
         }
     }
-    reply(cmd, ExprCompletions { word, suggestions: out, param_warnings: Vec::new() })
+    ExprCompletions { word, suggestions: out, param_warnings: Vec::new() }
 }
 
 #[cfg(test)]

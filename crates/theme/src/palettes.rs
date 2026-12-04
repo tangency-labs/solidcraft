@@ -4,7 +4,7 @@ use egui::Color32;
 use solidcraft_color::AnalysisColors;
 
 /// The primary (`active-3`) strokes, light then dark, that the tokens share with SolidCraft's icon artwork
-/// (`crates/look/icons/design/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
+/// (`crates/color/inputs/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
 pub mod icon_strokes {
     pub const SKETCH_PRIMARY: [[u8; 3]; 2] = [[5, 127, 69], [18, 141, 69]];
     pub const CONSTRAINT_PRIMARY: [[u8; 3]; 2] = [[202, 71, 61], [193, 99, 88]];
@@ -177,6 +177,8 @@ impl Tokens {
             sel_edge_rim: Color32::from_rgb(127, 191, 255),
             hover_edge: Color32::from_rgb(0, 0, 0),
             hover_edge_halo: Color32::from_rgb(203, 203, 203),
+            hover_edge_lit: Color32::from_rgb(255, 128, 0),
+            hover_feature_edge: Color32::from_rgb(0, 168, 84),
             hover_face_lift: 40,
             sel_profile: Color32::from_rgb(26, 84, 167),
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
@@ -211,6 +213,7 @@ impl Tokens {
             navigator_hover: Color32::from_rgb(190, 220, 252),
             viewport_top: Color32::from_rgb(240, 243, 247),
             viewport_bottom: Color32::from_rgb(203, 210, 221),
+            viewport_middle: None,
             grid: Color32::from_rgb(196, 202, 212),
             grid_major: Color32::from_rgb(170, 178, 190),
             body_selected: Color32::from_rgb(110, 170, 235),
@@ -255,6 +258,7 @@ impl Tokens {
             dialog_label: Color32::from_rgb(58, 70, 86),
             selected_ink: Color32::from_rgb(26, 80, 127),
             selected_bg: Color32::from_rgb(232, 241, 250),
+            card_fill: Color32::from_rgba_unmultiplied_const(255, 255, 255, 153),
             figure_ground: Color32::from_rgb(247, 248, 250),
             figure_line: Color32::from_rgb(111, 124, 143),
             figure_highlight: Color32::WHITE,
@@ -292,6 +296,7 @@ impl Tokens {
             sketch_lost: Color32::from_rgb(200, 60, 90),
             sketch_construction: Color32::from_rgb(230, 130, 40),
             sketch_centerline: Color32::from_rgb(200, 110, 60),
+            sketch_group: Color32::from_rgb(0, 80, 95),
             bend_up: Color32::from_rgb(30, 140, 50),
             bend_down: Color32::from_rgb(200, 90, 20),
             // The sheet colours of #4894 (22 and 30 Oct) and the drawing UI design's paper presets
@@ -304,6 +309,25 @@ impl Tokens {
             paper_prussian_blue_ink: Color32::from_rgb(0xD6, 0xE3, 0xEC),
             paper_dark: Color32::from_rgb(0x2B, 0x2F, 0x36),
             paper_dark_ink: Color32::from_rgb(0xD9, 0xDD, 0xE3),
+            // Hidden, centre, dimension, dimension text and note (`PaperLine`) on a white and a
+            // dark sheet (#18989): teal, red, violet, a deeper or lighter violet, and rose. Every
+            // pair, the ink too, stays apart (CIEDE2000 10 or more) for normal vision and each
+            // colour vision simulation (`colour_vision_tests`), so no mode changes them. The white
+            // set is the print colours too; a blueprint sheet keeps its one white ink.
+            paper_lines: [
+                Color32::from_rgb(0x17, 0x9C, 0x97),
+                Color32::from_rgb(0xFC, 0x34, 0x1C),
+                Color32::from_rgb(0x9A, 0x65, 0xEE),
+                Color32::from_rgb(0x41, 0x10, 0xB2),
+                Color32::from_rgb(0x97, 0x40, 0x60),
+            ],
+            paper_dark_lines: [
+                Color32::from_rgb(0x1D, 0xAD, 0xA4),
+                Color32::from_rgb(0xF8, 0x18, 0x2C),
+                Color32::from_rgb(0x99, 0x70, 0xD9),
+                Color32::from_rgb(0xE6, 0xAE, 0xE9),
+                Color32::from_rgb(0xFF, 0x7B, 0xB0),
+            ],
             interference: Color32::from_rgb(235, 45, 40),
             comb_envelope: Color32::from_rgb(130, 40, 175),
             comb_teeth: Color32::from_rgb(215, 105, 0),
@@ -454,6 +478,7 @@ impl Tokens {
         t.sketch_halo = Color32::from_rgb(28, 32, 40);
         t.sketch_point = Color32::from_rgb(232, 234, 238);
         t.sketch_locked = Color32::from_rgb(96, 204, 116);
+        t.sketch_group = Color32::from_rgb(0, 210, 255);
         // Sketch dimensions: Light's plum, lightened for the dark view (#7861).
         t.dimension = Color32::from_rgb(224, 176, 224);
         t.dimension_driven = Color32::from_rgb(176, 104, 144);
@@ -492,6 +517,7 @@ impl Tokens {
         t.form_error_fill = t.timeline_item_error;
         t.form_success = Color32::from_rgb(143, 219, 154);
         t.form_success_fill = Color32::from_rgb(44, 74, 51);
+        t.card_fill = Color32::from_rgba_unmultiplied_const(255, 255, 255, 14);
         t
     }
 

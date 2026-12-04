@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 /// Polyline samples per spline span / conic / ellipse quarter.
 const SPAN_SAMPLES: usize = 24;
@@ -43,8 +43,8 @@ const ALONG_SAMPLES: usize = 64;
 /// the first one's start. Lines and arcs are measured exactly; other pieces over
 /// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
 /// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[solidcore_record::Seg2], at: f64) -> Option<Vec2> {
-    use solidcore_record::Seg2;
+pub fn point_along(segs: &[solidcraft_kernel::api::record::Seg2], at: f64) -> Option<Vec2> {
+    use solidcraft_kernel::api::record::Seg2;
     let first = segs.first()?;
     if !at.is_finite() {
         return None;
@@ -98,6 +98,49 @@ pub fn ellipse_point(c: Vec2, m: Vec2, r: f64, t: f64) -> Vec2 {
     c + u * t.cos() + v * t.sin()
 }
 
+/// The principal half axes of the ellipse `c + u·cos t + v·sin t` (`u` and `v` two conjugate half
+/// axes, as an affine map leaves a circle's): the major one on `u`'s side and the minor one on
+/// `toward`'s (a quarter turn counter-clockwise from the major when `toward` is square to it).
+pub fn ellipse_axes(u: Vec2, v: Vec2, toward: Vec2) -> (Vec2, Vec2) {
+    // The eigenvectors of [u v][u v]^T.
+    let (p, s, q) = (u.x * u.x + v.x * v.x, u.y * u.y + v.y * v.y, u.x * u.y + v.x * v.y);
+    let spread = (((p - s) / 2.0).powi(2) + q * q).sqrt();
+    let (big, small) = ((p + s) / 2.0 + spread, ((p + s) / 2.0 - spread).max(0.0));
+    let phi = 0.5 * (2.0 * q).atan2(p - s);
+    let mut major = Vec2::new(phi.cos(), phi.sin()) * big.sqrt();
+    if major.dot(u) < 0.0 {
+        major = major * -1.0;
+    }
+    let mut minor = major.perp() * (small.sqrt() / major.len().max(1e-12));
+    if toward.dot(minor) < 0.0 {
+        minor = minor * -1.0;
+    }
+    (major, minor)
+}
+
+/// The counter-clockwise arc about `o` from `from` to `to` (radius |from − o|; a full turn when
+/// they meet) as the exact rational quadratic spline it is, in spans of a quarter turn at most:
+/// its control points, from `from` to the point at `to`'s angle, and their knots and weights.
+pub fn arc_nurbs(o: Vec2, from: Vec2, to: Vec2) -> (Vec<Vec2>, crate::Nurbs) {
+    let r = (from - o).len();
+    let start = (from.y - o.y).atan2(from.x - o.x);
+    let mut sweep = ((to.y - o.y).atan2(to.x - o.x) - start).rem_euclid(TAU);
+    if sweep < 1e-12 {
+        sweep = TAU;
+    }
+    let spans = (sweep / std::f64::consts::FRAC_PI_2).ceil().clamp(1.0, 4.0) as usize;
+    let half = sweep / spans as f64 / 2.0;
+    let at = |angle: f64, radius: f64| o + Vec2::new(angle.cos(), angle.sin()) * radius;
+    let (mut pts, mut weights, mut knots) = (vec![from], vec![1.0], vec![0.0; 3]);
+    for n in 0..spans {
+        let knot = (n + 1) as f64;
+        pts.extend([at(start + half * (2 * n + 1) as f64, r / half.cos()), at(start + half * (2 * n + 2) as f64, r)]);
+        weights.extend([half.cos(), 1.0]);
+        knots.extend(std::iter::repeat_n(knot, if n + 1 == spans { 3 } else { 2 }));
+    }
+    (pts, crate::Nurbs { knots, weights })
+}
+
 pub fn ellipse_polyline(c: Vec2, m: Vec2, r: f64) -> Vec<Vec2> {
     let n = SPAN_SAMPLES * 4;
     (0..=n).map(|i| ellipse_point(c, m, r, TAU * i as f64 / n as f64)).collect()
@@ -141,7 +184,7 @@ pub fn conic_polyline(a: Vec2, apex: Vec2, b: Vec2, rho: f64) -> Vec<Vec2> {
 /// Natural cubic interpolation through `p` (chord-length parameters): per span the cubic
 /// Hermite data (start, end, start tangent, end tangent) in span-parameter units.
 fn fit_spans(p: &[Vec2]) -> Vec<(Vec2, Vec2, Vec2, Vec2)> {
-    solidcore_ops::fit_projection::natural_spans(p).unwrap_or_default()
+    solidcraft_kernel::curves::natural_spans(p).unwrap_or_default()
 }
 
 fn hermite(p0: Vec2, p1: Vec2, t0: Vec2, t1: Vec2, s: f64) -> Vec2 {
@@ -190,7 +233,7 @@ pub fn spline_point(p: &[Vec2], control: bool, degree: u8, t: f64) -> Vec2 {
         return p.first().copied().unwrap_or_default();
     }
     if control {
-        return bspline_at(p, degree.clamp(1, solidcore_record::MAX_BEZIER_DEGREE as u8) as usize, t);
+        return bspline_at(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize, t);
     }
     let spans = fit_spans(p);
     let n = spans.len().max(1);
@@ -220,7 +263,7 @@ pub fn end_curvature(f: &dyn Fn(f64) -> Vec2, at_end: bool) -> Vec2 {
 
 /// The cubic Bézier pieces of a fit spline (exact: each span is a cubic Hermite).
 pub fn fit_beziers(p: &[Vec2]) -> Vec<[Vec2; 4]> {
-    solidcore_ops::fit_projection::fit_beziers(p, false).unwrap_or_default()
+    solidcraft_kernel::curves::fit_beziers(p, false).unwrap_or_default()
 }
 
 /// Fit pieces in the explicitly selected interpolation mode.
@@ -228,9 +271,200 @@ pub fn fit_beziers_mode(p: &[Vec2], periodic: bool) -> crate::model::Result<Vec<
     if periodic {
         crate::periodic_beziers(p)
     } else {
-        solidcore_ops::fit_projection::fit_beziers(p, false).map_err(|e| crate::SketchError::Invalid(e.to_string()))
+        solidcraft_kernel::curves::fit_beziers(p, false).map_err(|e| crate::SketchError::Invalid(e.to_string()))
     }
 }
+
+/// The distance (mm) from `q` to a cubic Bézier piece. The closest point on the piece is at a
+/// root of the derivative of the squared distance, a degree-5 polynomial in the parameter, so
+/// the roots are bracketed between samples and bisected, and the nearest of them and the two
+/// ends is the answer: never less than the true distance. (A pair of roots inside one sample
+/// interval would be missed, which can only leave the answer too large, never too small.)
+pub fn bezier_distance(b: &[Vec2; 4], q: Vec2) -> f64 {
+    let at = |t: f64| {
+        let s = 1.0 - t;
+        b[0] * (s * s * s) + b[1] * (3.0 * t * s * s) + b[2] * (3.0 * t * t * s) + b[3] * (t * t * t)
+    };
+    let slope = |t: f64| {
+        let s = 1.0 - t;
+        let d1 = (b[1] - b[0]) * (3.0 * s * s) + (b[2] - b[1]) * (6.0 * t * s) + (b[3] - b[2]) * (3.0 * t * t);
+        let d0 = at(t) - q;
+        d0.x * d1.x + d0.y * d1.y
+    };
+    let mut best = at(0.0).dist(q).min(at(1.0).dist(q));
+    const SAMPLES: usize = 64;
+    let (mut prev_t, mut prev_s) = (0.0, slope(0.0));
+    for i in 1..=SAMPLES {
+        let t = i as f64 / SAMPLES as f64;
+        let s = slope(t);
+        if prev_s * s <= 0.0 {
+            // The squared distance turns around between the two samples: bisect the root.
+            let (mut lo, mut hi) = (prev_t, t);
+            for _ in 0..50 {
+                let mid = 0.5 * (lo + hi);
+                if slope(lo) * slope(mid) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            best = best.min(at(0.5 * (lo + hi)).dist(q));
+        }
+        prev_t = t;
+        prev_s = s;
+    }
+    best
+}
+
+/// Distance from `q` to the cubic Bézier `b` in space, sampled finely.
+pub fn bezier_distance3(b: &[Vec3; 4], q: Vec3) -> f64 {
+    const STEPS: usize = 32;
+    let at = |t: f64| {
+        let s = 1.0 - t;
+        b[0] * (s * s * s) + b[1] * (3.0 * t * s * s) + b[2] * (3.0 * t * t * s) + b[3] * (t * t * t)
+    };
+    let mut best = f64::INFINITY;
+    let mut prev = at(0.0);
+    for i in 1..=STEPS {
+        let next = at(i as f64 / STEPS as f64);
+        let d = next - prev;
+        let l2 = d.len2();
+        let t = if l2 > 0.0 { ((q - prev).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        best = best.min(q.dist(prev + d * t));
+        prev = next;
+    }
+    best
+}
+
+/// A fit of given contour points within a tolerance (#20048): the points a spline passes
+/// through, and how far the furthest given point strays from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToleranceFit {
+    /// The points the spline passes through, in their order along the contour. A closed
+    /// contour's list holds each point once; the closing repeat is the caller's, as
+    /// `sketch.spline.fit_point` takes it.
+    pub chosen: Vec<Vec2>,
+    /// The largest distance (mm) from any given point to the spline through `chosen`.
+    pub deviation: f64,
+}
+
+/// How near (mm) two given points must be to count as one, so spans of no length are not made:
+/// relative to the contour's size, and never more than a thousandth of the tolerance, so no
+/// point the tolerance could tell apart is folded away (#20048 review).
+fn dup_tolerance(points: &[Vec2], tolerance: f64) -> f64 {
+    let size = points.iter().fold(f64::MIN, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    (1e-9 * size.max(1.0)).min(tolerance * 1e-3)
+}
+
+/// The distance (mm) from `given[i]` to the nearest of the pieces `window` indexes: for a point
+/// of the span between `chosen[j]` and `chosen[j+1]`, the span's own piece and its neighbours.
+/// The window is some of the spline's pieces, so its answer is never nearer than the spline as
+/// a whole: a tolerance this meets, the whole spline meets.
+fn spanned_distance(given: &[Vec2], pieces: &[[Vec2; 4]], i: usize, window: [usize; 3]) -> f64 {
+    window.iter().filter_map(|w| pieces.get(*w)).map(|p| bezier_distance(p, given[i])).fold(f64::INFINITY, f64::min)
+}
+
+/// Fit one spline through as few of `points` — in order along the contour — as keep every given
+/// point within `tolerance` (mm) (#20048). Starts from the two ends of the contour (a closed
+/// one from three spread points) and adds, each round, the given point furthest from the spline
+/// in each span between chosen points, until every given point is within the tolerance or the
+/// spline's [`MAX_SPLINE_POINTS`] points cannot reach it; then the error names the deviation
+/// reached, so a caller can raise the tolerance. The returned `deviation` is measured against
+/// the whole spline, not only each span's neighbourhood.
+///
+/// The distance watched while fitting is each span's own piece and its neighbours, which is
+/// never nearer than the spline as a whole, so the tolerance is met honestly; the reported
+/// deviation is measured against every piece at the end.
+pub fn fit_within_tolerance(points: &[Vec2], tolerance: f64, periodic: bool) -> crate::model::Result<ToleranceFit> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(crate::SketchError::Invalid("the tolerance must be a positive number of mm".into()));
+    }
+    // Duplicates would make spans of no length between the same place. A folded point is
+    // within `eps` of the point kept in its place, and distance is 1-Lipschitz, so the fold is
+    // reserved in the budget: the fit aims a little inside the tolerance, and then every given
+    // point, folded ones included, is within it (#20048 review).
+    let eps = dup_tolerance(points, tolerance);
+    let budget = tolerance - eps;
+    let mut given: Vec<Vec2> = Vec::with_capacity(points.len());
+    for p in points {
+        if !p.is_finite() {
+            return Err(crate::SketchError::Invalid("a point is not a finite position".into()));
+        }
+        if given.last().is_none_or(|q| q.dist(*p) > eps) {
+            given.push(*p);
+        }
+    }
+    if periodic && given.len() >= 2 && given[0].dist(given[given.len() - 1]) <= eps {
+        given.pop();
+    }
+    let (least, what) =
+        if periodic { (3, "a closed contour needs at least 3 distinct points") } else { (2, "a curve needs at least 2 distinct points") };
+    if given.len() < least {
+        return Err(crate::SketchError::Invalid(what.into()));
+    }
+    let n = given.len();
+    // The closing repeat counts towards the spline's point limit, as the sketch stores it.
+    let cap = (MAX_SPLINE_POINTS - usize::from(periodic)).min(n);
+    let mut chosen: Vec<usize> = if periodic {
+        // A seed point away from both ends, so no seed chord is of no length: a contour may
+        // repeat a position without being adjacent to it (#20048 review).
+        let away = |i: usize| given[i].dist(given[0]) > eps && given[i].dist(given[n - 1]) > eps;
+        let far = |i: usize| given[0].dist(given[i]);
+        let farthest = |f: &dyn Fn(usize) -> bool| (1..n - 1).filter(|i| f(*i)).max_by(|a, b| far(*a).total_cmp(&far(*b)));
+        let far = farthest(&away).or_else(|| farthest(&|_| true)).unwrap_or(1);
+        vec![0, far, n - 1]
+    } else {
+        vec![0, n - 1]
+    };
+    // The list `fit_beziers_mode` takes: the chosen points, a closed one ending where it starts.
+    let closed_list = |chosen: &[usize]| -> Vec<Vec2> {
+        let mut v: Vec<Vec2> = chosen.iter().map(|&i| given[i]).collect();
+        if periodic {
+            v.push(given[chosen[0]]);
+        }
+        v
+    };
+    loop {
+        let pieces = fit_beziers_mode(&closed_list(&chosen), periodic)?;
+        let last_piece = pieces.len().saturating_sub(1);
+        let mut insert: Vec<(usize, usize)> = Vec::new();
+        let mut worst_seen: f64 = 0.0;
+        for j in 0..chosen.len() - 1 {
+            // A point of this span may sit nearest the piece before or after it, or (on a
+            // closed contour, for the first span) the piece that closes the contour.
+            let window = [if periodic && j == 0 { last_piece } else { j.saturating_sub(1) }, j, (j + 1).min(last_piece)];
+            let (a, b) = (chosen[j], chosen[j + 1]);
+            let mut worst: Option<(f64, usize)> = None;
+            for i in a + 1..b {
+                let d = spanned_distance(&given, &pieces, i, window);
+                worst_seen = worst_seen.max(d);
+                if d > budget && worst.is_none_or(|(w, _)| d > w) {
+                    worst = Some((d, i));
+                }
+            }
+            if let Some((_, i)) = worst {
+                insert.push((j + 1, i));
+            }
+        }
+        if insert.is_empty() {
+            // Every given point is within the tolerance of its span's neighbourhood, and so of
+            // the spline; measure against every piece and every point as supplied, folded
+            // duplicates included, for the honest deviation to report.
+            let deviation =
+                points.iter().map(|q| pieces.iter().map(|piece| bezier_distance(piece, *q)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+            return Ok(ToleranceFit { chosen: chosen.iter().map(|&i| given[i]).collect(), deviation });
+        }
+        if chosen.len() + insert.len() > cap {
+            return Err(crate::SketchError::Invalid(format!(
+                "even {MAX_SPLINE_POINTS} spline points do not reach the tolerance: the largest deviation is still {worst_seen:.4} mm; the points may be too rough for a smooth spline, or the tolerance too tight"
+            )));
+        }
+        for (pos, i) in insert.iter().rev() {
+            chosen.insert(*pos, *i);
+        }
+    }
+}
+
 /// Tangent endpoints for one editable handle at each fit point. Each handle stores the natural
 /// tangent derivative per unit chord length times [`handle_unit`]; evaluation divides it back
 /// out, preserving the natural interpolant until a handle is moved.
@@ -536,7 +770,7 @@ pub fn spline_polyline(p: &[Vec2], control: bool, degree: u8) -> Vec<Vec2> {
         return p.to_vec();
     }
     if control {
-        return bspline_polyline(p, degree.clamp(1, solidcore_record::MAX_BEZIER_DEGREE as u8) as usize);
+        return bspline_polyline(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize);
     }
     let mut out = Vec::new();
     for (p0, p1, t0, t1) in fit_spans(p) {
@@ -583,6 +817,31 @@ pub fn polyline_signed_dist(poly: &[Vec2], q: Vec2) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arc_s_spline_lies_on_its_circle_from_end_to_end() {
+        let o = Vec2::new(40.0, 0.0);
+        for (from, to, spans) in [(Vec2::new(50.0, 0.0), Vec2::new(30.0, 0.0), 2), (Vec2::new(50.0, 0.0), Vec2::new(50.0, 0.0), 4)] {
+            let (pts, nurbs) = arc_nurbs(o, from, to);
+            assert_eq!((pts.len(), nurbs.knots.len()), (2 * spans + 1, 2 * spans + 4), "{pts:?} {nurbs:?}");
+            nurbs.check(pts.len(), 2).unwrap();
+            assert!(pts[0].dist(from) < 1e-12 && pts[pts.len() - 1].dist(to) < 1e-9, "{pts:?}");
+            for q in nurbs.polyline(&pts, 2) {
+                assert!(((q - o).len() - 10.0).abs() < 1e-9, "{q:?} is off the circle");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretched_circle_s_principal_axes_are_found_from_any_conjugate_pair() {
+        // A circle of radius 1 stretched 3 along x and 1 along y, its half axes turned 30 degrees first.
+        let (s, c) = 30f64.to_radians().sin_cos();
+        let (u, v) = (Vec2::new(3.0 * c, s), Vec2::new(-3.0 * s, c));
+        let (major, minor) = ellipse_axes(u, v, Vec2::new(0.0, -1.0));
+        assert!(major.dist(Vec2::new(3.0, 0.0)) < 1e-12 && minor.dist(Vec2::new(0.0, -1.0)) < 1e-12, "{major:?} {minor:?}");
+        let (_, minor) = ellipse_axes(u, v, Vec2::new(0.0, 0.0));
+        assert!(minor.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{minor:?}");
+    }
 
     #[test]
     fn editable_fit_handles_preserve_natural_curves_and_change_the_curvature() {

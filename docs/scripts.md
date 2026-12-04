@@ -41,6 +41,37 @@ Absolute paths are unchanged.
 or `--in` without a positional script, cannot use the option. Other CLI commands keep their
 existing path behavior.
 
+## A step that fails
+
+A script stops at its first step that fails, and `solidcraft-cli run` exits with 1 without
+writing `--out` or `--save`, with `--allow-errors` too (that option is for a design whose
+timeline features fail or whose bodies cannot be measured, not for steps). With `--results`, it
+still prints, or writes to `--json-out`, what the steps before the failure gave, and the failing
+step's number, command and error:
+
+```json
+{"results": [{"...": "the first step's result"}, {"...": "the second step's"}],
+ "error": {"step": 3, "command": "solid.extrude", "error": "..."}}
+```
+
+With `--timings`, the `error` is added beside `timings` and `total_ms`, and the failing step's
+time is in `timings`. A script whose steps all work prints the same JSON as before.
+
+## A body that cannot be measured
+
+Every step can work and still leave a body the kernel cannot measure. That body is left out of
+every total, so the totals are not the whole part: with no other body they read as an empty part
+(`total.volume_mm3` is `-0.0` and `total.faces` is 0), and with a body that does measure they hold
+that body's share alone. `run` names the bodies on stderr and exits with 1, as it does for a
+failing feature; its measurement report is unchanged: the whole list is still in
+`unmeasured_bodies`, each entry with a `reason`, and each body that was left out still carries its
+own `error` in `bodies`. `eval` fails the same
+way, after printing its report, and names a failing feature and an unmeasurable body together when
+a design has both; its report copies `bodies` and `total`, so there each body appears as its own
+`error`, not in an `unmeasured_bodies` list. `--allow-errors` exits with 0, for a design you are
+checking despite that. A body that is simply open, enclosing no volume, is not one of these: it is
+counted in `total.open_bodies_skipped` and the run succeeds.
+
 ## Moving bodies
 
 `solid.move` rotates about `origin` and then applies `translate`.

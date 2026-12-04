@@ -6,14 +6,14 @@
 //! parallel boundary: the plain offset of every piece, joined round each corner by an arc
 //! about the corner, keeping only the points that no point of the source is nearer to than
 //! the offset distance. The kept arcs meet at the plain offset's own crossings, where they
-//! form sharp corners. Each kept run of pieces is fitted with an open spline and certified
+//! form sharp corners. Each kept run is fitted with a spline, periodic when the run covers a smooth loop, and certified
 //! like a linked offset; a corner's arc is exact. Every pair of fitted spans is proven
 //! apart except at the nodes they share. The result is ordinary curves: it is not linked
 //! to its source.
 use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, normal_point};
-use crate::{CurveKind, Sketch, fit_beziers};
-use solidcore_record::{Seg2, Vec2};
+use crate::{CurveKind, Sketch, fit_beziers_mode};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 /// Samples of the plain offset used to find its crossings (whole chain).
 const MAX_SAMPLES: usize = 32_768;
@@ -328,7 +328,7 @@ struct Arc {
 
 /// One output curve of a kept arc.
 enum Out {
-    Spline { nodes: Vec<Vec2>, cubics: Vec<[Vec2; 4]> },
+    Spline { nodes: Vec<Vec2>, cubics: Vec<[Vec2; 4]>, periodic: bool },
     Arc { center: Vec2, start: Vec2, end: Vec2, sweep: f64 },
 }
 
@@ -635,7 +635,7 @@ fn arc_pieces(raw: &Raw, arc: &Arc) -> Result<Vec<(usize, f64, f64)>> {
 /// and halves only the spans whose certificate fails, refitting until every span passes:
 /// sharp bends (a fold's neighbourhood, a set-aside tail) get dense nodes, the rest stays
 /// sparse. `first` and `last` are its exact end nodes.
-fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: &mut usize) -> Result<Out> {
+fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, periodic: bool, work: &mut usize) -> Result<Out> {
     let segs = run
         .iter()
         .map(|(i, _, _)| match raw.piece(*i)? {
@@ -644,11 +644,17 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
         })
         .collect::<Result<Vec<_>>>()?;
     let homogeneous = segs.iter().map(H::from_seg).collect::<Result<Vec<_>>>()?;
+    // A periodic fit needs three distinct samples before returning to its first point.
+    let divisions = if periodic && run.len() == 1 { 4 } else { 2 };
     // Spans as (piece of the run, from, to) in that piece's parameter.
     let mut spans: Vec<(usize, f64, f64)> = run
         .iter()
         .enumerate()
-        .flat_map(|(k, (_, from, to))| (0..2).map(move |j| (k, from + (to - from) * j as f64 / 2.0, from + (to - from) * (j + 1) as f64 / 2.0)))
+        .flat_map(|(k, (_, from, to))| {
+            (0..divisions).map(move |j| {
+                (k, from + (to - from) * f64::from(j) / f64::from(divisions), from + (to - from) * f64::from(j + 1) / f64::from(divisions))
+            })
+        })
         .collect();
     let mut failure = bad("offset arc could not be fitted");
     for _ in 0..32 {
@@ -673,7 +679,7 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
         if let Some(end) = nodes.last_mut() {
             *end = last;
         }
-        let cubics = fit_beziers(&nodes);
+        let cubics = fit_beziers_mode(&nodes, periodic)?;
         if cubics.len() != ranges.len() {
             return Err(bad("offset arc fit has a mismatched span count"));
         }
@@ -699,7 +705,7 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
             }
         }
         if failing.is_empty() {
-            return Ok(Out::Spline { nodes, cubics });
+            return Ok(Out::Spline { nodes, cubics, periodic });
         }
         let located = |error: &crate::SketchError| {
             bad(&format!("the offset could not be fitted within {OFFSET_TOLERANCE} mm near ({:.3}, {:.3}): {error}", near.x, near.y))
@@ -752,7 +758,8 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], work: &mut usize) -> Re
             let Src::Corner { at, sweep, .. } = raw.piece(piece)? else { return Err(bad("offset run changed kind")) };
             outs.push(Out::Arc { center: *at, start: node, end: next, sweep: sweep * (to - from) });
         } else {
-            outs.push(fit_run(raw, run, node, next, work)?);
+            let periodic = arc.start == End::Seam && arc.end == End::Seam && start == 0 && end == pieces.len();
+            outs.push(fit_run(raw, run, node, next, periodic, work)?);
         }
         node = next;
         start = end;
@@ -1005,7 +1012,8 @@ impl Sketch {
     /// Offset a free-form curve. A curve whose plain offset is smooth and simple gets a
     /// linked offset ([`Sketch::add_freeform_offset`]). Where the plain offset folds over
     /// a bend tighter than the distance, or crosses itself, its loops are trimmed away and
-    /// the result is open splines meeting at sharp corners, not linked to the source.
+    /// the result is open splines meeting at sharp corners, not linked to the source. A curve
+    /// with a corner of its own is offset the same way, its outer corners rounded.
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         let plain = match self.add_freeform_offset(source, forward, distance) {
             Ok(output) => return Ok(FreeformOffsetOutput::Linked(output)),
@@ -1015,7 +1023,10 @@ impl Sketch {
             return Err(plain);
         };
         let us = samples(&raw);
-        match self.add_trimmed_offset(&raw, &us, true) {
+        // A corner of the curve itself (a closed spline's seam, #26196, or an interior kink) has no
+        // linked offset on either side: like a chain's corner, it is rounded where it is outer.
+        let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
+        match self.add_trimmed_offset(&raw, &us, !cornered) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
             Err(Trim::NothingToTrim) => Err(explain(&raw, &us, distance, plain)),
             Err(Trim::Failed(error)) => Err(explain(&raw, &us, distance, error)),
@@ -1078,13 +1089,13 @@ impl Sketch {
                     shared(arc.end, end_at, &mut candidate)?
                 };
                 let kind = match out {
-                    Out::Spline { nodes, .. } => {
+                    Out::Spline { nodes, periodic, .. } => {
                         let mut pts = vec![node];
                         for p in nodes.iter().skip(1).take(nodes.len().saturating_sub(2)) {
                             pts.push(candidate.add_point(*p, None)?);
                         }
                         pts.push(end);
-                        CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }
+                        CurveKind::Spline { pts, control: false, degree: 3, periodic: *periodic, nurbs: None, handles: Vec::new() }
                     }
                     Out::Arc { center, sweep, .. } => {
                         let c = candidate.add_point(*center, None)?;
@@ -1162,7 +1173,7 @@ impl Sketch {
     fn move_chain_output(&mut self, curve: usize, out: &Out, set_start: bool, set_end: bool) -> Result<()> {
         let kind = self.curves.get(curve).ok_or_else(|| bad("an offset output vanished"))?.kind.clone();
         match (kind, out) {
-            (CurveKind::Spline { pts, .. }, Out::Spline { nodes, .. }) => {
+            (CurveKind::Spline { pts, .. }, Out::Spline { nodes, periodic, .. }) => {
                 let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) else {
                     return Err(bad("an offset output has no points"));
                 };
@@ -1174,8 +1185,9 @@ impl Sketch {
                 let interior = nodes.len() - 2;
                 let mut points = Vec::with_capacity(interior + 2);
                 points.push(first);
+                let mut old_interior = pts.iter().skip(1).take(pts.len().saturating_sub(2));
                 for i in 0..interior {
-                    let index = match pts.get(1 + i) {
+                    let index = match old_interior.next() {
                         Some(index) => *index,
                         None => self.add_point(nodes[1 + i], None)?,
                     };
@@ -1198,7 +1210,7 @@ impl Sketch {
                     self.hold_point(last, nodes[nodes.len() - 1]);
                 }
                 if let Some(curve) = self.curves.get_mut(curve) {
-                    curve.kind = CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+                    curve.kind = CurveKind::Spline { pts: points, control: false, degree: 3, periodic: *periodic, nurbs: None, handles: Vec::new() };
                 }
                 Ok(())
             }
@@ -1309,6 +1321,31 @@ mod tests {
         assert!((source_distance(&exact, sk.points[pts[0]].pos) - 1.26).abs() < 1e-6);
     }
 
+    /// #26196: a closed clamped spline whose first and last control point coincide has a
+    /// corner at its seam. Its offset is the trimmed boundary on both sides: rounded where
+    /// the corner is outer, trimmed where it is inner.
+    #[test]
+    fn closed_spline_with_a_corner_at_its_seam_offsets_both_ways() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [(0., 0.), (10., -15.), (30., -20.), (45., 0.), (30., 20.), (10., 15.)]
+            .into_iter()
+            .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+            .collect();
+        pts.push(pts[0]);
+        let nurbs = crate::Nurbs { knots: vec![0., 0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1., 1.], weights: Vec::new() };
+        let source = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        let exact = sk.exact_segs(source).unwrap();
+        for distance in [2.0, -2.0] {
+            let mut sk = sk.clone();
+            let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, distance).unwrap() else {
+                panic!("a seam corner leaves no smooth linked offset ({distance})");
+            };
+            check_offset(&sk, &exact, &curves, 2.0, true);
+        }
+    }
+
     #[test]
     fn untrimmed_offsets_stay_linked_and_inward_is_unchanged() {
         let (mut sk, source) = spline(&COOKIE, true);
@@ -1352,6 +1389,47 @@ mod tests {
             start = end;
         }
         (sk, order)
+    }
+
+    #[test]
+    fn an_offset_of_a_smooth_closed_chain_keeps_its_periodic_fit() {
+        let (mut sk, order) = chain_of(&[
+            [(30.0, 0.0), (30.0, 8.0), (14.0, 16.0), (0.0, 16.0)],
+            [(0.0, 16.0), (-12.0, 16.0), (-30.0, 10.0), (-30.0, 0.0)],
+            [(-30.0, 0.0), (-30.0, -9.0), (-14.0, -16.0), (0.0, -16.0)],
+            [(0.0, -16.0), (16.0, -16.0), (30.0, -12.0), (30.0, 0.0)],
+        ]);
+        let outputs = sk.offset_freeform_chain(&order, -3.0).unwrap();
+        let &[rim] = outputs.as_slice() else { panic!("one smooth rim") };
+        sk.record_freeform_chain_offset(&order, &outputs, -3.0).unwrap();
+        let assert_periodic = |sk: &Sketch| {
+            let CurveKind::Spline { periodic, pts, .. } = &sk.curves[rim].kind else { panic!("spline rim") };
+            assert!(*periodic);
+            assert_eq!(pts.first(), pts.last());
+            assert!(!pts[1..pts.len() - 1].contains(&pts[0]), "the seam point belongs only at the ends");
+        };
+        assert_periodic(&sk);
+
+        // Rebuild an older nonperiodic output with fewer interior nodes.
+        let CurveKind::Spline { periodic, pts, .. } = &mut sk.curves[rim].kind else { panic!("spline rim") };
+        *periodic = false;
+        pts.drain(1..3);
+        sk.refresh_freeform_chain_offsets().unwrap();
+        sk.validate_periodic_splines().unwrap();
+        assert_periodic(&sk);
+    }
+
+    #[test]
+    fn a_single_closed_bezier_piece_can_make_a_periodic_offset() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> =
+            [(0., 0.), (20., 0.), (0., 40.), (-20., 0.)].into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        pts.push(pts[0]);
+        let source =
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 4, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let output = sk.offset_freeform_chain(&[(source, true)], -1.0).unwrap();
+        let &[rim] = output.as_slice() else { panic!("one smooth rim") };
+        assert!(matches!(sk.curves[rim].kind, CurveKind::Spline { periodic: true, .. }));
     }
 
     /// An outline like an imported SVG: real corners both ways, a joint with a tiny kink,

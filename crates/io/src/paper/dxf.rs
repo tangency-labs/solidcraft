@@ -18,13 +18,16 @@
 //! - **Fills** are their boundary loops as closed polylines: DXF has no fill this writer uses.
 //! - **Pictures** (shaded views, images) can't be lines: they are left out and counted in the
 //!   report.
+//! - **Size:** whatever a valid scene holds is written: the geometry budget is the scene's own (each
+//!   piece it draws at the most one piece can cost), not the fixed one of a DXF built from other
+//!   input. The 64 MiB output and 1,000,000-entity limits stay.
 
-use solidcore_record::Seg2;
-use solidcraft_geom::paper::{Item, Prepared};
+use solidcraft_geom::paper::{Item, ObjectKind, Prepared};
+use solidcraft_kernel::api::record::Seg2;
 
 use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
-    DxfStandardWeight as StandardWeight, path_shapes, write_dxf_file,
+    DxfStandardWeight as StandardWeight, path_shapes, write_scene_dxf_file,
 };
 use crate::{IoError, Result};
 
@@ -56,12 +59,24 @@ enum Layer {
     Fill,
 }
 
+/// The least width of a wide line on the sheet's own furniture: its border, title block and tables
+/// are drawn in fixed ISO 5457 widths (0.7 mm outlines, 0.35 mm grid and cell lines), whatever
+/// line group the views use, so they are read against this, not against the group's wide line.
+const FURNITURE_WIDE_MM: f64 = 0.5;
+
+/// Whether `kind` is the sheet's own furniture, drawn in fixed widths.
+fn is_furniture(kind: ObjectKind) -> bool {
+    matches!(kind, ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::TitleBlock | ObjectKind::PartsList | ObjectKind::RevisionTable)
+}
+
 /// The layer of a stroke `width_mm` wide, dashed in `pattern` lengths, in a line group whose wide
-/// line is `wide_mm`.
-fn stroke_layer(width_mm: f64, pattern: Option<usize>, wide_mm: f64) -> Layer {
+/// line is `wide_mm`. `furniture` strokes are wide from [`FURNITURE_WIDE_MM`] up.
+fn stroke_layer(width_mm: f64, pattern: Option<usize>, wide_mm: f64, furniture: bool) -> Layer {
     match pattern {
         Some(2) => Layer::Hidden,
         Some(_) => Layer::Dashed,
+        None if furniture && width_mm >= FURNITURE_WIDE_MM => Layer::Visible,
+        None if furniture => Layer::Thin,
         None if width_mm >= 0.75 * wide_mm => Layer::Visible,
         None => Layer::Thin,
     }
@@ -79,6 +94,9 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
     let mut file: DxfFile<DxfShape> = DxfFile::new()?;
     let mut declared: [Option<LayerId>; 6] = [None; 6];
     let mut report = DxfReport::default();
+    // The pieces drawn, a glyph's at each place it stands: the scene's own budget, which the
+    // writer's is sized to.
+    let mut pieces = 0usize;
     let mut layer = |file: &mut DxfFile<DxfShape>, which: Layer, wide: f64| -> Result<LayerId> {
         let at = which as usize;
         if let Some(id) = declared[at] {
@@ -107,9 +125,14 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
         for item in &group.items {
             match item {
                 Item::Stroke { path, closed, width_mm, pattern } => {
-                    let on = layer(&mut file, stroke_layer(*width_mm, pattern.as_ref().map(|p| p.lengths_mm.len()), wide), wide)?;
+                    pieces = pieces.saturating_add(path.len());
+                    let on = layer(
+                        &mut file,
+                        stroke_layer(*width_mm, pattern.as_ref().map(|p| p.lengths_mm.len()), wide, is_furniture(group.kind)),
+                        wide,
+                    )?;
                     let shapes = if *closed {
-                        let lp = solidcore_record::Loop2 { segs: path.clone() };
+                        let lp = solidcraft_kernel::api::record::Loop2 { segs: path.clone() };
                         path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?
                     } else {
                         path_shapes(DxfPath::Open(path), DxfPathStyle::Polyline)?
@@ -119,6 +142,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                 Item::Fill { region } => {
                     let on = layer(&mut file, Layer::Fill, wide)?;
                     for lp in region.loops() {
+                        pieces = pieces.saturating_add(lp.segs.len());
                         push(&mut file, on, path_shapes(DxfPath::Closed(lp), DxfPathStyle::Polyline)?, None)?;
                     }
                 }
@@ -129,6 +153,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                         if lp.segs.iter().all(|s| matches!(s, Seg2::Line { a, b } if a == b)) {
                             continue;
                         }
+                        pieces = pieces.saturating_add(lp.segs.len());
                         push(&mut file, on, path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?, None)?;
                     }
                 }
@@ -136,7 +161,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
             }
         }
     }
-    Ok((write_dxf_file(&file)?, report))
+    Ok((write_scene_dxf_file(&file, pieces)?, report))
 }
 
 #[cfg(test)]

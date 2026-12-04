@@ -2,14 +2,8 @@
 //! neutral model and writes that as STEP AP214, which SolidCraft's STEP reader then reads and the
 //! Import feature keeps like any STEP file. The records route ([`crate::StepReader::Cadmpeg`],
 //! the Preferences switch "Import with cadmpeg", off by default) reads the same model straight
-//! into B-rep records instead.
-
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth};
-use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-use cadmpeg_ir::validate::validate_neutral_for_decode;
-use cadmpeg_registry::{Format, build_encoder};
-
-use super::{ACCEPTED, decode_at, hide_body_members, policy};
+//! into B-rep records instead. Both are read by `crates/cadmpeg`; this route through
+//! `solidcraft_cadmpeg::staged::restate_as_step` until RFC 0021's step 4 removes it.
 
 /// Restate a FreeCAD or Rhino file (`file` is its name) as STEP text, with the losses
 /// and warnings cadmpeg reported. Panics inside cadmpeg become errors.
@@ -45,48 +39,8 @@ pub(crate) fn invisible_items(step: &str) -> std::collections::HashSet<u64> {
 }
 
 fn to_step(name: &str, bytes: &[u8]) -> Result<(String, Vec<String>), String> {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    if !crate::NATIVE_CAD_EXTS.contains(&ext.as_str()) {
+    if !crate::NATIVE_CAD_EXTS.contains(&super::super::extension(name).as_str()) {
         return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
     }
-    let (format, decoded) = decode_at(name, &ext, bytes, &ACCEPTED, DecodeDepth::Full)?;
-    let policy = policy();
-    let (mut ir, report, fidelity) = decoded.into_parts();
-    hide_body_members(&mut ir);
-    if !report.geometry_transferred() {
-        return Err(format!("{name}: no geometry could be read from this {format} file"));
-    }
-    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
-
-    // Validate the neutral model, as cadmpeg's own conversion does.
-    let arena = DecodeArena::new();
-    let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
-    let validation = validate_neutral_for_decode(&ctx, &ir, Vec::new()).map_err(|e| e.to_string())?;
-    ctx.finish_session().map_err(|e| e.to_string())?;
-    warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
-    if !validation.is_ok() {
-        return Err(format!("{name}: the {format} model is invalid ({} errors)", validation.error_count()));
-    }
-
-    // Write it as STEP AP214.
-    let plan = build_encoder(Format::Step)
-        .plan(EncodeInput::new(&ir, Some(&fidelity)), TargetRequest::Explicit("ap214"))
-        .map_err(|e| format!("{name}: could not restate as STEP: {e}"))?;
-    let losses = &plan.report().losses;
-    if losses.iter().any(|l| l.code.to_string() == "step/export.no-exportable-solids") {
-        return Err(format!("{name}: this {format} file has no solids that can be imported"));
-    }
-    warnings.extend(losses.iter().map(|l| format!("{}: {}", l.code, l.message)));
-    let mut out = Vec::new();
-    plan.write_to(&mut out).map_err(|e| e.to_string())?;
-    let step = String::from_utf8(out).map_err(|e| e.to_string())?;
-    Ok((name_unnamed_products(step, name), warnings))
-}
-
-/// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the
-/// file instead, written as a STEP string so quotes and letters such as `ü` come through.
-pub(crate) fn name_unnamed_products(step: String, file: &str) -> String {
-    const PLACEHOLDER: &str = "'cadmpeg_model'";
-    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if stem.trim().is_empty() || !step.contains(PLACEHOLDER) { step } else { step.replace(PLACEHOLDER, &solidcore_step::write::string(&stem)) }
+    solidcraft_cadmpeg::staged::restate_as_step(name, bytes, super::super::cadmpeg_limit())
 }

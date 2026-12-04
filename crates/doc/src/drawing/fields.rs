@@ -9,21 +9,25 @@
 //! still opens: the field reads unknown. Sheet tables'
 //! cells (B3) and notes read the same fields.
 //!
-//! - **component:** `name`, `part_number`, `description`, `revision` (its part properties),
-//!   `material`, `mass`, and `properties.<name>` (its free-text properties, such as a finish);
+//! - **component:** `name`, `part_number`, `description`, `revision`, `finish` (its part properties; a part with no
+//!   finish property shows its free property of that name), `material`, `mass`, and `properties.<name>`
+//!   (its free-text properties);
 //!   for a sheet metal part ([`SheetMetal`]), `thickness`, `sheet_rule`, `k_factor`, `bend_radius`,
 //!   `flat_length` and `flat_width`, each shown only when every sheet metal body it owns gives the
 //!   same value;
 //! - **drawing:** `name`, `number` (its `part_number` property: the drawing's identification
 //!   number; without one, the name of the component the sheet documents), `organization`, `author`,
-//!   `project`, and `properties.<key>` (any of its properties);
+//!   `language` (its language code in capitals, `EN`), `project`, and `properties.<key>` (any of its properties);
 //! - **sheet:** `name`, `number`, `count`: sheets left out of the count are neither counted nor
 //!   numbered, and such a sheet shows neither; `scale`: the scale its base views share (neither a
 //!   drawing nor a sheet sets a scale of its own), written `1:2`; a sheet with no base view, such as
 //!   one of projected views only, shows the scale its views draw at. A sheet whose base views (or,
 //!   without any, its views) differ in scale shows none, as each view then carries its own scale label;
 //! - **revision:** the newest revision row's fields ([`Field`]);
-//! - **prompt:** any key; answers come with templates, so a prompt shows [`MISSING`] until then.
+//! - **prompt:** any key; a placed symbol's answers fill them ([`Values::answers`]), and anywhere
+//!   else, or unanswered, a prompt shows [`MISSING`].
+
+use std::collections::BTreeMap;
 
 use solidcraft_geom::cell::{Content, MISSING, Part, Source};
 use solidcraft_geom::revision::{Field, RevisionRow};
@@ -31,14 +35,14 @@ use solidcraft_geom::title_block::{CellKind, TitleBlock};
 
 use super::Drawing;
 use crate::display_units::format_length;
-use crate::{DocError, Metadata, Result};
+use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
-const COMPONENT: [&str; 6] = ["name", "part_number", "description", "revision", "material", "mass"];
+const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
 /// A component's sheet metal fields ([`SheetMetal`]).
 pub const SHEET_METAL: [&str; 6] = ["bend_radius", "flat_length", "flat_width", "k_factor", "sheet_rule", "thickness"];
 /// The decimals a sheet metal length is shown with: a new dimension's.
 const SHEET_DECIMALS: u8 = 2;
-const DRAWING: [&str; 5] = ["name", "number", "organization", "author", "project"];
+const DRAWING: [&str; 6] = ["name", "number", "organization", "author", "project", "language"];
 const SHEET: [&str; 4] = ["name", "number", "count", "scale"];
 /// Before a property's name: the field reads that property.
 const PROPERTIES: &str = "properties.";
@@ -50,7 +54,9 @@ pub struct Component<'a> {
     /// Its part properties.
     pub metadata: &'a Metadata,
     /// Its free-text properties (the design's own: none).
-    pub properties: Option<&'a std::collections::BTreeMap<String, String>>,
+    pub properties: Option<&'a BTreeMap<String, String>>,
+    /// An optional fallback from the current name for missing free-text properties.
+    pub name_split: Option<&'a ComponentNameSplit>,
     /// What it is made of, as its bill of materials row would say: none when nothing is assigned.
     pub material: Option<&'a str>,
     /// What one of it weighs, written for the sheet: none when it can't be weighed.
@@ -228,6 +234,8 @@ pub struct Values<'a> {
     pub drawing: &'a Drawing,
     pub sheet: usize,
     pub component: Documented<'a>,
+    /// A placed symbol's answers to its prompts, by key: none for anything else.
+    pub answers: Option<&'a BTreeMap<String, String>>,
 }
 
 impl Values<'_> {
@@ -288,6 +296,7 @@ impl Values<'_> {
                 "name" => Some(d.name.clone()),
                 "number" => d.properties.part_number().or(self.component.component().map(|c| c.name)).map(str::to_string),
                 "organization" | "author" | "project" => d.properties.text(key).map(str::to_string),
+                "language" => Some(d.language.to_uppercase()),
                 _ => property(&d.properties),
             },
             Source::Sheet => {
@@ -315,10 +324,19 @@ impl Values<'_> {
                     "mass" => c.mass.map(str::to_string),
                     "part_number" | "description" | "revision" => c.metadata.text(key).map(str::to_string),
                     _ if SHEET_METAL.contains(&key) => c.sheet_metal?.get(key).map(str::to_string),
-                    _ => key.strip_prefix(PROPERTIES).and_then(|name| c.properties?.get(name)).cloned(),
+                    "finish" => c.metadata.finish().or_else(|| c.properties?.get(key).map(String::as_str)).map(str::to_string),
+                    _ => {
+                        let property = key.strip_prefix(PROPERTIES)?;
+                        c.properties
+                            .and_then(|properties| properties.get(property))
+                            .map(String::as_str)
+                            .or_else(|| c.name_split?.property(c.name, property))
+                            .map(str::to_string)
+                    }
                 }
             }
-            Source::Prompt | Source::Row => None,
+            Source::Prompt => self.answers?.get(key).cloned(),
+            Source::Row => None,
         }
     }
 }

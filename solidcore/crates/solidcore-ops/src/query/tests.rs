@@ -1,5 +1,5 @@
 //! The record queries' cases, on records built as producers make them (moved with the queries
-//! from SolidCraft's `crates/develop`).
+//! from SolidCraft's `crates/feature-sheet-metal`).
 #![allow(
     clippy::disallowed_methods, // closed-form oracles and the forms' set-up, not ops geometry
     clippy::float_arithmetic,
@@ -18,6 +18,7 @@ use solidcore_record::brep::*;
 use solidcore_record::Vec3;
 
 use super::*;
+use solidcore::math::det;
 
 /// A record vector's length.
 fn len(v: Vec3) -> f64 {
@@ -468,18 +469,51 @@ fn queries_find_a_tetrahedrons_faces_from_its_record() {
     assert!(len(Vec3::new(n.x, n.y, n.z + 1.)) < 1e-12, "{n:?}");
     // From inside: down to the floor 0.1 away, and along x to the slanted face x + y + z = 1.
     let o = Vec3::new(0.1, 0.1, 0.1);
-    let down = q.ray(o, Vec3::new(0., 0., -1.), 1e-9).unwrap();
+    let down = q
+        .ray(o, Vec3::new(0., 0., -1.), 1e-9, f64::INFINITY)
+        .unwrap();
     assert!(
         down.first()
             .is_some_and(|h| h.1 == 0 && (h.0 - 0.1).abs() < 1e-12),
         "{down:?}"
     );
-    let along = q.ray(o, Vec3::X, 1e-9).unwrap();
+    let along = q.ray(o, Vec3::X, 1e-9, f64::INFINITY).unwrap();
     assert!(
         along
             .first()
             .is_some_and(|h| h.1 == 2 && (h.0 - 0.7).abs() < 1e-12),
         "{along:?}"
+    );
+}
+
+/// Which of a tetrahedron's faces face against a curve along its edge from the origin along x,
+/// with +z as the normal: run along +x the curve means its faces to face -y, as the wall y = 0
+/// does (the floor, facing -z, is square to it and says nothing); run back, the wall faces
+/// against it. A point on no face judges none.
+#[test]
+fn faces_facing_against_a_curve_along_an_edge() {
+    let b = tetra();
+    let q = Query::new(&b);
+    let p = Vec3::new(0.5, 0., 0.);
+    let wall = q.faces_at(p, 1e-9);
+    assert_eq!(wall.len(), 2, "{wall:?}");
+    assert_eq!(
+        q.faces_against(Vec3::Z, &[(p, Vec3::X)], 1e-9),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        q.faces_against(Vec3::Z, &[(p, Vec3::X * -1.0)], 1e-9),
+        vec![1]
+    );
+    let off = Vec3::new(5., 5., 5.);
+    assert_eq!(
+        q.faces_against(Vec3::Z, &[(off, Vec3::X * -1.0)], 1e-9),
+        Vec::<usize>::new()
+    );
+    // along the normal: no side meant
+    assert_eq!(
+        q.faces_against(Vec3::Z, &[(p, Vec3::Z)], 1e-9),
+        Vec::<usize>::new()
     );
 }
 
@@ -515,7 +549,9 @@ fn queries_read_a_tube_side_on_its_form() {
         !q.face_contains(0, Vec3::new(1., 4., 9.), 1e-9),
         "past the top circle"
     );
-    let hit = q.ray(Vec3::new(1., 2., 5.5), Vec3::Y, 1e-9).unwrap();
+    let hit = q
+        .ray(Vec3::new(1., 2., 5.5), Vec3::Y, 1e-9, f64::INFINITY)
+        .unwrap();
     assert!(
         hit.first()
             .is_some_and(|h| h.1 == 0 && (h.0 - 2.0).abs() < 1e-12),
@@ -557,7 +593,7 @@ fn a_point_a_hair_inside_a_round_trim_is_on_its_face() {
     let q = Query::new(&b);
     assert!(q.face_contains(0, Vec3::ZERO, 1e-9), "the center");
     for k in 0..360 {
-        let (s, c) = f64::from(k).to_radians().sin_cos();
+        let (s, c) = det::sin_cos(f64::from(k).to_radians());
         let at = |r: f64| Vec3::new(r * c, r * s, 0.);
         assert!(
             q.face_contains(0, at(100. - 1e-6), 1e-9),
@@ -630,15 +666,39 @@ fn a_faces_boundary_is_measured_in_space() {
     );
 }
 
-/// A ray is not met with a torus face exactly yet, so it names the face instead of an answer that
-/// would leave the face out.
+/// A ray is not met with a torus face exactly yet, so one that may reach it names the face instead
+/// of an answer that would leave the face out; one passing clear of the torus's sphere (radius
+/// 5 + 1 about the origin) cannot meet it, and is answered.
 #[test]
 fn a_ray_names_a_face_it_cannot_meet_exactly() {
     let b = closed_band();
+    let q = Query::new(&b);
     assert_eq!(
-        Query::new(&b).ray(Vec3::new(0., 0., 0.5), Vec3::X, 1e-9),
+        q.ray(Vec3::new(0., 0., 0.5), Vec3::X, 1e-9, f64::INFINITY),
         Err(0)
     );
+    assert_eq!(
+        q.ray(Vec3::new(-20., 0., 10.), Vec3::X, 1e-9, f64::INFINITY),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        q.ray(Vec3::new(-20., 0., 5.5), Vec3::X, 1e-9, f64::INFINITY),
+        Err(0)
+    );
+    // Toward it, but stopping short of its sphere (which starts 14 along): answered.
+    assert_eq!(
+        q.ray(Vec3::new(-20., 0., 0.5), Vec3::X, 1e-9, 10.),
+        Ok(Vec::new())
+    );
+    // From inside its sphere, the first ray's start, with nothing past `accept` and within
+    // `reach` (or a bound that is no number): no meeting can count, so none is answered.
+    for (accept, reach) in [(1e-3, 0.), (1e-3, 1e-3), (1e-3, f64::NAN), (f64::NAN, 1.)] {
+        assert_eq!(
+            q.ray(Vec3::new(0., 0., 0.5), Vec3::X, accept, reach),
+            Ok(Vec::new()),
+            "{accept} {reach}"
+        );
+    }
 }
 
 /// A tetrahedron seen from above: its slanted face faces the viewer, its floor faces away and its

@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -134,6 +135,28 @@ fn the_same_constraint_twice_adds_nothing() {
     assert_eq!(sk.constraints.len(), n);
 }
 
+/// Tangent between the same line and circle, picked three times, leaves one Tangent constraint
+/// (#1174: each pick added another). The second and third picks create nothing and hand back
+/// the first as redundant, and the degrees of freedom stay where the first tangent left them.
+#[test]
+fn the_same_tangent_three_times_keeps_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 10], [20, 12]]}));
+    let first = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+    assert_eq!(ids(&first["created"]["constraints"]).len(), 1, "{first}");
+    let dof = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof;
+    for _ in 0..2 {
+        let again = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+        assert_eq!(again["redundant"], true, "{again}");
+        assert_eq!(again["constraint"], first["constraint"], "the one already there: {again}");
+        assert!(ids(&again["created"]["constraints"]).is_empty(), "{again}");
+        assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof, dof);
+    }
+    let tangents = sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).count();
+    assert_eq!(tangents, 1);
+}
+
 /// `measured` is the dimension on the solved sketch: a trough drawn 99.84 long and dimensioned
 /// 100 reports 100, not the length it had before solving.
 #[test]
@@ -202,6 +225,67 @@ fn curvature_polygon_arc_length_linear_diameter() {
     assert!((dist - 15.0).abs() < 1e-6, "{rim:?} {dist}");
 }
 
+/// #20660: a distance from a point to a construction line switches to a diameter (twice the
+/// distance, the point staying put), types as a diameter, and goes back; a distance between two
+/// ordinary lines has no diameter.
+#[test]
+fn a_distance_from_a_construction_line_toggles_to_a_diameter() {
+    use solidcraft_sketch::ConstraintKind;
+    let mut s = new_sketch();
+    let axis = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 40]], "construction": true}))["curves"])[0].clone();
+    run(&mut s, "sketch.point", json!({"point": [5, 10], "id": "rim"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["rim", axis], "type": "distance"}));
+    let param = d["param"].as_str().unwrap().to_string();
+    let find = |s: &Session| sketch(s).constraints.iter().find(|c| c.param.as_deref() == Some(param.as_str())).unwrap().clone();
+    let cid = find(&s).id;
+    assert!(matches!(find(&s).kind, ConstraintKind::PointLineDistance { value, .. } if (value - 5.0).abs() < 1e-9));
+    let r = run(&mut s, "sketch.toggle_diameter", json!({"constraint": cid}));
+    assert_eq!(r["diameter"], true, "{r}");
+    assert!(matches!(find(&s).kind, ConstraintKind::LinearDiameter { value, .. } if (value - 10.0).abs() < 1e-9), "{:?}", find(&s).kind);
+    assert_eq!(s.doc.param(&param).unwrap().expr, "10 mm", "the parameter holds the shown (diameter) value");
+    // The point's distance from the (infinite) axis line. The axis is free, so the solver may tilt
+    // or move it; only the perpendicular distance is fixed, not the x difference.
+    let x = |s: &Session| {
+        let sk = sketch(s);
+        let p = sk.point(sk.point_index("rim").unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[sk.curve_index(&axis).unwrap()].kind else { panic!("the axis is a line") };
+        let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / dx.hypot(dy)
+    };
+    assert!((x(&s) - 5.0).abs() < 1e-6, "the point stays put");
+    // Saved and reopened, it is still a diameter.
+    // The reopened session edits no sketch: it is read by its feature id.
+    let sid = s.active_sketch.unwrap();
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(
+        reopened
+            .model
+            .state()
+            .sketch(sid)
+            .unwrap()
+            .sketch
+            .constraints
+            .iter()
+            .any(|c| matches!(c.kind, ConstraintKind::LinearDiameter { value, .. } if (value - 10.0).abs() < 1e-9)),
+        "the diameter survives save and reopen"
+    );
+    // Typing 12 moves the point to 6 mm.
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "12 mm"}));
+    assert!((x(&s).abs() - 6.0).abs() < 1e-6, "{}", x(&s));
+    // And back to the distance, the point still 6 mm out.
+    run(&mut s, "sketch.toggle_diameter", json!({"constraint": cid, "diameter": false}));
+    assert!(matches!(find(&s).kind, ConstraintKind::PointLineDistance { value, .. } if (value - 6.0).abs() < 1e-9));
+
+    // Two ordinary lines have no diameter to switch to.
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 40]]}))["curves"])[0].clone();
+    let l2 = ids(&run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 40]]}))["curves"])[0].clone();
+    let d2 = run(&mut s, "sketch.dimension", json!({"entities": [l1, l2], "type": "distance"}));
+    let p2 = d2["param"].as_str().unwrap().to_string();
+    let id2 = sketch(&s).constraints.iter().find(|c| c.param.as_deref() == Some(p2.as_str())).unwrap().id.clone();
+    assert!(s.execute("sketch.toggle_diameter", &json!({"constraint": id2})).is_err());
+}
+
 #[test]
 fn glyphs_and_snaps() {
     let mut s = new_sketch();
@@ -217,6 +301,24 @@ fn glyphs_and_snaps() {
     assert_eq!(sn["snaps"][0]["curve"], json!(l[0]));
     let sn = run(&mut s, "sketch.snap", json!({"at": [40, 10.4], "from": [30, 10], "radius": 1}));
     assert!(sn["snaps"].as_array().unwrap().iter().any(|x| x["type"] == "horizontal"), "{sn}");
+}
+
+#[test]
+fn auto_constrain_refuses_parameter_exhaustion_without_changing_the_design() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
+    s.doc_mut().params = (0..solidcraft_doc::MAX_PARAMS - 1)
+        .map(|i| solidcraft_doc::Param { name: format!("p{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
+        .collect();
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let error = s.execute("sketch.auto_constrain", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("too many parameters"), "{error}");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.undo.len(), undo);
+    let result = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!(result["dof"], 3);
+    assert_eq!(s.doc.params.len(), solidcraft_doc::MAX_PARAMS - 1);
 }
 
 #[test]
@@ -239,6 +341,31 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     let r = run(&mut s, "sketch.finish_auto_constrain", json!({"datum": "d"}));
     assert!(s.active_sketch.is_none());
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
+}
+
+#[test]
+fn auto_constrain_dimensions_keep_the_measured_values() {
+    for units in ["mm", "in", "m", "km"] {
+        let mut s = new_sketch();
+        s.doc_mut().units = units.into();
+        let id = s.active_sketch.unwrap();
+        let points = json!([[0, 0], [40.123456789, 0.000004321], [40.2, 25.987654321], [0.000007, 26], [0, 0]]);
+        run(&mut s, "sketch.line", json!({"points": points, "infer": false}));
+        let drawn = sketch(&s);
+        let r = run(&mut s, "sketch.auto_constrain", json!({"tolerance": 1e-6, "angle_tolerance": 0.0001}));
+        assert_eq!(r["dof"], 0, "{units}: {r}");
+        let state = s.model.state();
+        let after = &state.sketch(id).unwrap().sketch;
+        // Horizontal and Vertical level the bottom and left lines (4.3 and 7 µm), as the angle
+        // tolerance asks; the dimensions move nothing else.
+        for i in 0..drawn.points.len() {
+            let (a, b) = (drawn.point(i).unwrap(), after.point(i).unwrap());
+            let x = if a.x < 1e-5 { 0.0 } else { a.x };
+            assert!((x - b.x).abs() < 1e-8, "{units}, point {i}: {a:?} -> {b:?}");
+        }
+        let top = |sk: &solidcraft_sketch::Sketch| sk.point(sk.points.len() - 1).unwrap().y;
+        assert!((top(&drawn) - top(after)).abs() < 1e-8, "{units}");
+    }
 }
 
 #[test]
@@ -321,12 +448,12 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     let mut doc = solidcraft_doc::Document::default();
     let before = sk.clone();
     let (rejected, profile) = capture(|| super::try_add(&mut sk, &mut doc, k, dof, false));
-    assert_eq!(rejected, None, "a duplicate must not be accepted as a DOF reduction");
+    assert_eq!(rejected.unwrap(), None, "a duplicate must not be accepted as a DOF reduction");
     assert_eq!(sk, before);
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (accepted, profile) = capture(|| super::try_add(&mut sk, &mut doc, ConstraintKind::DistanceX { p: 0, q, value: 6.0 }, dof, false));
-    assert_eq!(accepted, Some(0));
+    assert_eq!(accepted.unwrap(), Some(0));
     assert_eq!(profile.counters.redundancy_checks, 0);
     let full = solidcraft_sketch::solve(&mut sk);
     assert!(full.ok());
@@ -846,6 +973,388 @@ fn symmetry_pairs_ends_by_their_mirror_images() {
         for (end, [x, y]) in ["b.start", "b.end"].into_iter().zip(want) {
             assert!(at(end).dist(Vec2::new(x, y)) < 1e-6, "{a:?} {b:?}: {end} at {:?}, want [{x}, {y}]", at(end));
         }
+    }
+}
+
+#[test]
+fn line_symmetry_mirrors_supporting_lines_and_undoes_in_one_step() {
+    let mut s = line_symmetry_repro();
+    // Three independent segments start with four freedoms each. Connecting axis.start to
+    // the origin removes two, and reflection imposes two equations on the supporting lines.
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 10);
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "axis", "mode": "lines"}));
+    assert_eq!(reply["sketch"]["solved"], true);
+    assert_eq!(reply["sketch"]["dof"], 8);
+    let check = |s: &Session| {
+        let sk = sketch(s);
+        let (start, end) = line_ends(&sk, "r");
+        for p in [start, end] {
+            // Reflecting l in x = 0 gives x = 3 + y/5.
+            assert!((p.x - (3.0 + p.y / 5.0)).abs() < 1e-6, "{p:?}");
+        }
+        // r's midpoint (4, 7) projects onto (3, 0) + t * (2, 10) at t = 72/104, and r keeps its own length
+        // sqrt(200) along that support, so its far end is the midpoint plus half of sqrt(200/104) * (2, 10).
+        let (mid_t, half) = (72.0 / 104.0, (200.0f64 / 104.0).sqrt() / 2.0);
+        let expected = Vec2::new(3.0 + 2.0 * (mid_t + half), 10.0 * (mid_t + half));
+        assert!(end.dist(expected) < 1e-6, "the far end moved to {end:?}, expected {expected:?}");
+        let (a, b) = line_ends(&sk, "l");
+        assert!((end.dist(start) - b.dist(a)).abs() > 2.0, "the two segments keep different lengths");
+    };
+    check(&s);
+    assert_eq!(s.undo.len(), undo + 1);
+    let after = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(line_ends(&sketch(&s), "r").1, Vec2::new(5.0, 14.0));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), after);
+    check(&s);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&after).unwrap());
+    reopened.active_sketch = s.active_sketch;
+    assert_eq!(run(&mut reopened, "sketch.inspect", json!({}))["dof"], 8);
+    check(&reopened);
+}
+
+fn line_symmetry_repro() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["axis"], "construction": true}));
+    run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-5, 10]], "ids": ["l"]}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 0], [5, 14]], "ids": ["r"]}));
+    s
+}
+
+#[test]
+fn line_symmetry_preserves_independently_dimensioned_lengths() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-6, 4]], "ids": ["l"]}));
+    // The reverse direction and different length leave r on l's mirror in x = 0.
+    run(&mut s, "sketch.line", json!({"points": [[9, 8], [3, 0]], "ids": ["r"]}));
+    for (id, length) in [("l", 5.0), ("r", 10.0)] {
+        run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": length}));
+    }
+    let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+    // Two segments have eight freedoms. Two lengths and reflection remove four in total.
+    assert_eq!(reply["sketch"]["solved"], true);
+    assert_eq!(reply["sketch"]["dof"], 4);
+    let sk = sketch(&s);
+    for (id, length, ends) in [("l", 5.0, [(-3.0, 0.0), (-6.0, 4.0)]), ("r", 10.0, [(9.0, 8.0), (3.0, 0.0)])] {
+        let (a, b) = line_ends(&sk, id);
+        assert!((a.dist(b) - length).abs() < 1e-6, "{id} length");
+        for (p, (x, y)) in [a, b].into_iter().zip(ends) {
+            assert!(p.dist(Vec2::new(x, y)) < 1e-6, "{id} moved to {p:?}");
+        }
+    }
+}
+
+#[test]
+fn line_symmetry_aligns_perpendicular_segments_without_collapsing_them() {
+    for (fixed, moving) in [("l", "r"), ("r", "l")] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, -5], [-3, 7]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[1, 2], [7, 2]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": fixed}));
+        let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        assert_eq!(reply["sketch"]["solved"], true, "{fixed} fixed");
+        assert_eq!(reply["sketch"]["dof"], 2, "the moving segment's ends can slide independently");
+        let (a, b) = line_ends(&sketch(&s), moving);
+        assert!(a.dist(b) > 1e-6, "{moving} collapsed: {a:?} to {b:?}");
+        for p in [a, b] {
+            // Reflection across the Y axis maps x = -3 to x = 3 and leaves y = 2 invariant.
+            let offset = if fixed == "l" { p.x - 3.0 } else { p.y - 2.0 };
+            assert!(offset.abs() < 1e-6, "{fixed} fixed: {p:?}");
+        }
+    }
+}
+
+/// A segment keeps its own length however close to perpendicular it starts to the mirrored support,
+/// at any scale: it turns onto the mirror of the support's direction instead of being projected.
+#[test]
+fn line_symmetry_keeps_the_length_of_a_nearly_perpendicular_segment_at_any_scale() {
+    for scale in [1e-6, 1e-3, 1.0, 1000.0] {
+        for deg in [0.0f64, 1.0, 30.0, 60.0, 89.0, 89.99, 89.9999, 89.99999, 90.0] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[-3.0 * scale, 0.0], [-3.0 * scale, 10.0 * scale]], "ids": ["l"]}));
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let length = 10.0 * scale;
+            run(&mut s, "sketch.line", json!({"points": [[3.0 * scale, 0.0], [3.0 * scale + length * sin, length * cos]], "ids": ["r"]}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "l"}));
+            let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+            let what = format!("scale {scale}, {deg} degrees");
+            assert_eq!(reply["sketch"]["solved"], true, "{what}");
+            let (a, b) = line_ends(&sketch(&s), "r");
+            assert!((a.dist(b) - length).abs() <= 1e-9 * length, "{what}: length {length} became {}", a.dist(b));
+            // Reflecting the vertical support across the Y axis leaves it vertical, at x = 3 * scale.
+            assert!((b.x - a.x).abs() <= 1e-9 * length, "{what}: direction {a:?} to {b:?}");
+            for p in [a, b] {
+                assert!((p.x - 3.0 * scale).abs() <= 1e-9 * length, "{what}: {p:?} is off the mirrored support");
+            }
+        }
+    }
+}
+
+/// The mirrored segment keeps its own length when the source line is turned after the symmetry
+/// exists, by a parameter or by moving its end, as it does when the source was turned first.
+#[test]
+fn line_symmetry_keeps_the_mirrored_length_when_the_source_turns_later() {
+    let build = |dimensioned: bool| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l.start"}));
+        if dimensioned {
+            run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        }
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        s
+    };
+    // l turns about (-3, 0), so r's support passes (3, 0) along the unit vector `u`. r's midpoint (3, 5)
+    // lands at t = 5 * u.y on it and r keeps its length 10, so its ends sit at t = 5 * u.y -/+ 5.
+    let check = |s: &Session, u: Vec2, what: &str| {
+        let (a, b) = line_ends(&sketch(s), "r");
+        assert!((a.dist(b) - 10.0).abs() <= 1e-9 * 10.0, "{what}: length 10 became {}", a.dist(b));
+        let at = |t: f64| Vec2::new(3.0, 0.0) + u * t;
+        let (lo, hi) = (at(5.0 * u.y - 5.0), at(5.0 * u.y + 5.0));
+        assert!(a.dist(lo) < 1e-6 && b.dist(hi) < 1e-6, "{what}: {a:?} to {b:?}, expected {lo:?} to {hi:?}");
+    };
+    for deg in [30.0f64, 89.0, 89.9, 179.0] {
+        let mut s = build(true);
+        run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let t = deg.to_radians();
+        check(&s, Vec2::new(-t.cos(), t.sin()), &format!("ang {deg}"));
+    }
+    // Without the dimensions l is free to follow its dragged end.
+    let mut s = build(false);
+    run(&mut s, "sketch.move_point", json!({"point": "l.end", "to": [-13, 0.2]}));
+    let u = Vec2::new(10.0, 0.2).normalized().unwrap();
+    check(&s, u, "l.end moved");
+}
+
+/// Where a line of a line symmetry lands when it keeps its length on the support through
+/// `support.0` along `support.1`: the midpoint of its old ends `was` projected onto the support,
+/// its ends half its old length either side, in its old order.
+fn assert_on_support(s: &Session, id: &str, support: (Vec2, Vec2), was: (Vec2, Vec2), what: &str) {
+    let (origin, u) = support;
+    let (len, mid) = (was.0.dist(was.1), (was.0 + was.1) * 0.5);
+    let u = if u.dot(was.1 - was.0) < 0.0 { u * -1.0 } else { u };
+    let t = (mid - origin).dot(u);
+    let (lo, hi) = (origin + u * (t - len / 2.0), origin + u * (t + len / 2.0));
+    let (a, b) = line_ends(&sketch(s), id);
+    assert!((a.dist(b) - len).abs() <= 1e-9 * len, "{what}: {id} length {len} became {}", a.dist(b));
+    assert!(a.dist(lo) < 1e-6 && b.dist(hi) < 1e-6, "{what}: {id} at {a:?} to {b:?}, expected {lo:?} to {hi:?}");
+}
+
+/// A mirrored line tied by Equal to a free line keeps its length when the source turns later: r on
+/// its new support with length 10 and c left at 10 satisfy every constraint.
+#[test]
+fn line_symmetry_keeps_an_equal_partner_when_the_source_turns_later() {
+    for deg in [1.0f64, 30.0, 60.0, 89.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "ids": ["c"]}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "r", "b": "c"}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l.start"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let what = format!("ang {deg}: {reply}");
+        // l from (-3, 0) along (cos t, sin t) mirrors in x = 0 to the support through (3, 0) along (-cos t, sin t).
+        let t = deg.to_radians();
+        assert_on_support(&s, "r", (Vec2::new(3.0, 0.0), Vec2::new(-t.cos(), t.sin())), (Vec2::new(3.0, 0.0), Vec2::new(3.0, 10.0)), &what);
+        let (a, b) = line_ends(&sketch(&s), "c");
+        assert!(a.dist(Vec2::new(10.0, 0.0)) < 1e-6 && b.dist(Vec2::new(20.0, 0.0)) < 1e-6, "{what}: c moved to {a:?} to {b:?}");
+    }
+}
+
+/// Line symmetry treats its two lines alike: when b is the one that is set (dimensioned, or fixed
+/// while the axis turns), a is the line that moves, and it keeps its length.
+#[test]
+fn line_symmetry_keeps_the_length_of_whichever_line_moves() {
+    // r is set by its fixed start, its length and its angle; l follows on r's mirror in x = 0, the
+    // support through (-3, 0) along (-cos t, sin t).
+    for deg in [1.0f64, 30.0, 89.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "r.start"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["r"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["r"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let t = deg.to_radians();
+        let what = format!("r at {deg}: {reply}");
+        assert_on_support(&s, "l", (Vec2::new(-3.0, 0.0), Vec2::new(-t.cos(), t.sin())), (Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0)), &what);
+    }
+    // r is fixed and the axis through the origin turns to w = (cos a, sin a): l follows on r's
+    // reflection v -> 2 (v . w) w - v, through the image of (3, 0) along the image of (0, 1). (At 45
+    // degrees that image is perpendicular to l, and either order of its ends is as near.)
+    for deg in [10.0f64, 30.0, 60.0, 80.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["axis"], "construction": true}));
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["axis.start", "r"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["axis"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "axis", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let a = deg.to_radians();
+        let w = Vec2::new(a.cos(), a.sin());
+        let reflect = |v: Vec2| w * (2.0 * v.dot(w)) - v;
+        let what = format!("axis at {deg}: {reply}");
+        assert_on_support(&s, "l", (reflect(Vec2::new(3.0, 0.0)), reflect(Vec2::Y)), (Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0)), &what);
+    }
+}
+
+/// Turning the source a right angle turns the mirrored support across the line itself: its ends
+/// would project onto one point. r keeps its length 10 on y = 0 about its midpoint (3, 5) projected
+/// to (3, 0); its old direction (0, 1) is square to the support, so either order of its ends is as near.
+#[test]
+fn line_symmetry_turns_a_mirrored_line_a_right_angle() {
+    for deg in [0.0f64, 180.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l.start"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let (a, b) = line_ends(&sketch(&s), "r");
+        let (lo, hi) = if a.x < b.x { (a, b) } else { (b, a) };
+        assert!(lo.dist(Vec2::new(-2.0, 0.0)) < 1e-6 && hi.dist(Vec2::new(8.0, 0.0)) < 1e-6, "ang {deg}: r at {a:?} to {b:?}");
+    }
+}
+
+/// A chain of mirrors: r mirrors l in x = 0 and q mirrors r in x = 10. Turning l turns both, and
+/// each keeps its own length.
+#[test]
+fn line_symmetry_keeps_lengths_along_a_chain_of_mirrors() {
+    for deg in [1.0f64, 30.0, 89.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 20]], "ids": ["m"], "construction": true}));
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.line", json!({"points": [[17, 0], [17, 10]], "ids": ["q"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["m", "l.start"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "r", "b": "q", "line": "m", "mode": "lines"}));
+        let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let t = deg.to_radians();
+        let what = format!("ang {deg}: {reply}");
+        // r's support passes (3, 0) along (-cos t, sin t); its mirror in x = 10 passes (17, 0) along (cos t, sin t).
+        assert_on_support(&s, "r", (Vec2::new(3.0, 0.0), Vec2::new(-t.cos(), t.sin())), (Vec2::new(3.0, 0.0), Vec2::new(3.0, 10.0)), &what);
+        assert_on_support(&s, "q", (Vec2::new(17.0, 0.0), Vec2::new(t.cos(), t.sin())), (Vec2::new(17.0, 0.0), Vec2::new(17.0, 10.0)), &what);
+    }
+}
+
+#[test]
+fn line_symmetry_moves_a_free_axis_between_fixed_supporting_lines() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[-8, 0], [-4, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.line", json!({"points": [[6, -2], [6, 2]], "ids": ["r"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 4], [0, 12]], "ids": ["axis"], "construction": true}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l", "r"]}));
+    let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "axis", "mode": "lines"}));
+    assert_eq!(reply["sketch"]["solved"], true);
+    assert_eq!(reply["sketch"]["dof"], 2, "the axis ends can slide along either bisector");
+    let (a, b) = line_ends(&sketch(&s), "axis");
+    let direction = b - a;
+    let length = direction.len();
+    assert!(length > 1e-6, "the axis collapsed: {a:?} to {b:?}");
+    // The supporting lines intersect at (6, 0). Both bisectors pass through it at ±45°.
+    let offset = Vec2::new(6.0, 0.0) - a;
+    assert!((direction.x * offset.y - direction.y * offset.x).abs() / length < 1e-6, "the axis misses the intersection: {a:?} to {b:?}");
+    assert!((direction.x.abs() - direction.y.abs()).abs() / length < 1e-6, "the axis does not bisect the angle: {a:?} to {b:?}");
+}
+
+#[test]
+fn line_symmetry_endpoint_mode_matches_the_default() {
+    for mode in [None, Some("endpoints")] {
+        let mut s = line_symmetry_repro();
+        let mut params = json!({"a": "l", "b": "r", "line": "axis"});
+        if let Some(mode) = mode {
+            params["mode"] = json!(mode);
+        }
+        let reply = run(&mut s, "sketch.constraint.symmetry", params);
+        // The two endpoint pairs contribute four equations to a sketch with ten freedoms.
+        assert_eq!(reply["sketch"]["dof"], 6, "{mode:?}");
+        let (start, end) = line_ends(&sketch(&s), "r");
+        assert!(start.dist(Vec2::new(3.0, 0.0)) < 1e-6, "{mode:?}: {start:?}");
+        assert!(end.dist(Vec2::new(5.0, 10.0)) < 1e-6, "{mode:?}: {end:?}");
+    }
+}
+
+#[test]
+fn line_symmetry_reopens_a_historical_endpoint_pair() {
+    // A format 64 sketch with the two `symmetric` records written for an endpoint pair.
+    let saved = r#"{
+        "format": "solidcraft/64", "name": "Old symmetry", "params": [], "next_id": 2,
+        "features": [{
+            "id": 1, "name": "S", "type": "sketch", "plane": {"type": "origin", "name": "XY"},
+            "sketch": {
+                "points": [
+                    {"id": "origin", "pos": [0, 0], "fixed": true},
+                    {"id": "axis.end", "pos": [0, 20], "fixed": true},
+                    {"id": "l.start", "pos": [-3, 0], "fixed": true},
+                    {"id": "l.end", "pos": [-5, 10], "fixed": true},
+                    {"id": "r.start", "pos": [3, 0]},
+                    {"id": "r.end", "pos": [5, 10]}
+                ],
+                "curves": [
+                    {"id": "axis", "type": "line", "a": 0, "b": 1, "construction": true},
+                    {"id": "l", "type": "line", "a": 2, "b": 3},
+                    {"id": "r", "type": "line", "a": 4, "b": 5}
+                ],
+                "constraints": [
+                    {"id": "c1", "type": "symmetric", "p": 2, "q": 4, "l": 0},
+                    {"id": "c2", "type": "symmetric", "p": 3, "q": 5, "l": 0}
+                ]
+            }
+        }]
+    }"#;
+    let mut s = Session::new(solidcraft_doc::Document::from_json(saved).unwrap());
+    s.active_sketch = Some(1);
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0);
+    let sk = sketch(&s);
+    assert_eq!(line_ends(&sk, "l").1, Vec2::new(-5.0, 10.0));
+    assert_eq!(line_ends(&sk, "r").1, Vec2::new(5.0, 10.0));
+}
+
+#[test]
+fn line_symmetry_rejects_invalid_operands_atomically() {
+    let mut s = line_symmetry_repro();
+    let check = |s: &mut Session, params: Value| {
+        let before = s.doc.to_json();
+        let steps = (s.undo.len(), s.redo.len());
+        assert!(s.execute("sketch.constraint.symmetry", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+        assert_eq!((s.undo.len(), s.redo.len()), steps, "{params}");
+    };
+    for (a, b, axis) in
+        [("axis", "r", "axis"), ("l", "axis", "axis"), ("l", "l", "axis"), ("missing", "r", "axis"), ("l", "missing", "axis"), ("l", "r", "missing")]
+    {
+        check(&mut s, json!({"a": a, "b": b, "line": axis, "mode": "lines"}));
+    }
+    check(&mut s, json!({"a": "l", "b": "r", "line": "axis", "mode": "wrong"}));
+    check(&mut s, json!({"a": "l.start", "b": "r.start", "line": "axis", "mode": "lines"}));
+    // The line command refuses zero length at creation. Simulate coincident ends in authored geometry.
+    let id = s.active_sketch.unwrap();
+    for (start, end) in [("l.start", "l.end"), ("r.start", "r.end"), ("axis.start", "axis.end")] {
+        let mut doc = (*s.doc).clone();
+        let sk = doc.sketch_mut(id).unwrap();
+        let a = sk.resolve_point(start).unwrap();
+        let b = sk.resolve_point(end).unwrap();
+        sk.points[b].pos = sk.points[a].pos;
+        let mut invalid = Session::new(doc);
+        invalid.active_sketch = Some(id);
+        check(&mut invalid, json!({"a": "l", "b": "r", "line": "axis", "mode": "lines"}));
     }
 }
 
@@ -1524,7 +2033,7 @@ fn a_constraint_that_squeezes_a_side_to_a_hair_is_refused() {
     }
     let before = sketch(&s);
     let e = s.execute("sketch.constraint.coincident", &json!({"a": "p6", "b": "p3"})).unwrap_err().to_string();
-    assert!(e.contains("shrink") && e.contains("to a point"), "{e}");
+    assert!(e.contains("conflicts with k2, k5"), "{e}");
     assert_eq!(sketch(&s), before);
 }
 
@@ -1749,6 +2258,100 @@ fn equal_over_a_list_refuses_bad_lists_and_conflicts_without_changing_the_sketch
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// Two ellipses, a circle, a line and two fit-point splines, for Equal (#24228).
+fn equal_kinds_sketch() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 15, "axes": false}));
+    run(&mut s, "sketch.ellipse", json!({"center": [60, 0], "major": [80, 5], "minor_radius": 8, "axes": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 50], "radius": 6, "id": "c1"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 50], [40, 50]], "ids": ["l1"]}));
+    for (id, y) in [("s1", 80), ("s2", 100)] {
+        let made = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, y], [10, y + 5], [20, y]]}));
+        let made = ids(&made["curves"]);
+        assert_eq!(made, [id], "the splines' ids");
+    }
+    s
+}
+
+/// #24228: Equal makes two ellipses the same size, both half-axes, as a pair or in a list. Before,
+/// it was accepted as redundant and did nothing.
+#[test]
+fn equal_makes_two_ellipses_the_same_size() {
+    for params in [json!({"a": "e1", "b": "e2"}), json!({"curves": ["e1", "e2"]})] {
+        let mut s = equal_kinds_sketch();
+        let before = run(&mut s, "sketch.inspect", json!({}))["dof"].as_u64().unwrap();
+        let out = run(&mut s, "sketch.constraint.equal", params.clone());
+        assert_eq!(out["sketch"]["dof"].as_u64(), Some(before - 2), "{params}: two half-axes");
+        let sk = sketch(&s);
+        let axes = |id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+            solidcraft_sketch::CurveKind::Ellipse { c, m, r } => (sk.point(c).unwrap().dist(sk.point(m).unwrap()), r),
+            ref other => panic!("{id}: {other:?}"),
+        };
+        let ((major1, minor1), (major2, minor2)) = (axes("e1"), axes("e2"));
+        assert!((major1 - major2).abs() < 1e-6 && (minor1 - minor2).abs() < 1e-6, "{params}: {major1} {minor1} / {major2} {minor2}");
+    }
+}
+
+/// #24228: two selected ellipses take Equal from the selection, as two lines or two circles do;
+/// an ellipse with a circle doesn't.
+#[test]
+fn two_selected_ellipses_take_equal_from_the_selection() {
+    let mut s = equal_kinds_sketch();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    s.selection = vec![curve("e1"), curve("e2")];
+    assert_eq!(equal.for_selection(&s), Some(json!({"a": "e1", "b": "e2"})));
+    s.selection = vec![curve("e1"), curve("c1")];
+    assert_eq!(equal.for_selection(&s), None);
+}
+
+/// #24228: Equal refuses two curves it can't compare, and leaves the sketch as it was. It read an
+/// ellipse's or a spline's radius as 0: with a circle it shrank the circle ("that would shrink c1
+/// to a point"), and two splines it accepted and left as they were.
+#[test]
+fn equal_refuses_curves_it_cannot_compare() {
+    let mut s = equal_kinds_sketch();
+    let before = s.doc.to_json();
+    for (a, b) in [("e1", "c1"), ("c1", "e1"), ("e1", "l1"), ("s1", "s2"), ("c1", "s1"), ("e1", "s1")] {
+        for params in [json!({"a": a, "b": b}), json!({"curves": [a, b]})] {
+            let refused = s.execute("sketch.constraint.equal", &params).unwrap_err().to_string();
+            assert!(refused.contains("Equal takes two lines, two circles or arcs, or two ellipses"), "{params}: {refused}");
+            assert_eq!(s.doc.to_json(), before, "{params}");
+        }
+    }
+}
+
+/// #24228: a design saved with an Equal between two splines (the command took it then, and it did
+/// nothing) still opens and solves, with the splines where they were.
+#[test]
+fn a_saved_equal_between_two_splines_still_evaluates() {
+    let mut s = equal_kinds_sketch();
+    let sid = s.active_sketch.unwrap();
+    let mut doc = (*s.doc).clone();
+    {
+        let sk = doc.sketch_mut(sid).unwrap();
+        let (a, b) = (sk.curve_index("s1").unwrap(), sk.curve_index("s2").unwrap());
+        sk.constraints.push(solidcraft_sketch::Constraint {
+            id: "k_saved_equal".into(),
+            kind: ConstraintKind::Equal { a, b },
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+        });
+    }
+    let spline_points = |s: &Session| {
+        let sk = sketch(s);
+        sk.curves[sk.curve_index("s2").unwrap()].kind.point_ids().iter().map(|p| sk.point(*p).unwrap()).collect::<Vec<Vec2>>()
+    };
+    let before = spline_points(&s);
+    s.set_doc(doc);
+    s.refresh();
+    run(&mut s, "sketch.point", json!({"point": [50, 50]}));
+    assert!(sketch(&s).constraints.iter().any(|c| c.id == "k_saved_equal"), "kept");
+    assert!(before.iter().zip(&spline_points(&s)).all(|(a, b)| a.dist(*b) < 1e-9), "the spline stays");
+}
+
 /// MidPoint on a point and a line, picked either way round: the point goes to the line's
 /// middle and the line stays. Picked point first, the line used to turn about its far end to
 /// bring its middle to the point (the end of another line clicked, then the line).
@@ -1938,6 +2541,33 @@ fn constraints_take_the_selection_from_their_own_specs() {
     assert!(fits(&s).is_empty(), "{:?}", fits(&s));
 }
 
+/// #25717: selecting a fit-point spline together with one of its own tangent handle lines (or the
+/// handle line alone) lets Horizontal/Vertical, Horizontal and Vertical constrain that handle.
+#[test]
+fn horizontal_vertical_preselection_takes_a_splines_own_tangent_handle() {
+    let mut s = new_sketch();
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, 2]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    let other_line = run(&mut s, "sketch.line", json!({"points": [[0, -10], [10, -10]], "infer": false}))["curves"][0].as_str().unwrap().to_string();
+    let handle =
+        sketch(&s).curves.iter().find(|c| c.spline_handle_of.as_deref() == Some(spline.as_str())).expect("a stored tangent handle line").id.clone();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+
+    for sel in [vec![curve(&handle)], vec![curve(&spline), curve(&handle)], vec![curve(&handle), curve(&spline)]] {
+        s.selection = sel.clone();
+        for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+            let params = crate::find_command(cmd).and_then(|c| c.for_selection(&s));
+            assert_eq!(params, Some(json!({"line": handle})), "{cmd} for {sel:?}");
+        }
+    }
+
+    // An unrelated line selected with the spline is not accepted as the spline's handle.
+    s.selection = vec![curve(&spline), curve(&other_line)];
+    for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+        assert!(crate::find_command(cmd).and_then(|c| c.for_selection(&s)).is_none(), "{cmd} must refuse spline + unrelated line");
+    }
+}
+
 /// A point placed by a parameter expression (#16554): the inspection says why it is fixed,
 /// Unfix frees it as plain numbers, and moving it before that is refused with the expression.
 #[test]
@@ -2033,4 +2663,1474 @@ fn negative_distance_dimension_flips_to_the_opposite_side() {
     assert!(s.execute("sketch.dimension", &json!({"entities": ["la"], "value": -10})).is_err());
     let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}))["curves"])[0].clone();
     assert!(s.execute("sketch.dimension", &json!({"entities": [c], "value": -5})).is_err());
+}
+
+/// An arc's centre and radius, as the sketch holds them.
+fn round_of(sk: &solidcraft_sketch::Sketch, id: &str) -> (Vec2, f64) {
+    let i = sk.curve_index(id).unwrap();
+    let solidcraft_sketch::CurveKind::Arc { c, .. } = sk.curves[i].kind else { panic!("{id} is not an arc") };
+    (sk.point(c).unwrap(), sk.radius(i).unwrap())
+}
+
+/// Where the point halfway along an arc lies, from the arc as the sketch holds it, and the middle
+/// of its chord.
+fn arc_middles(sk: &solidcraft_sketch::Sketch, id: &str) -> (Vec2, Vec2) {
+    let i = sk.curve_index(id).unwrap();
+    let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[i].kind else { panic!("{id} is not an arc") };
+    let (centre, start, end) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+    let mut sweep = (end - centre).angle() - (start - centre).angle();
+    while sweep <= 0.0 {
+        sweep += std::f64::consts::TAU;
+    }
+    let half = (start - centre).angle() + sweep / 2.0;
+    let radius = centre.dist(start);
+    (centre + Vec2::new(radius * half.cos(), radius * half.sin()), (start + end) * 0.5)
+}
+
+/// MidPoint on an arc: the point goes halfway along the arc, which is not the middle of its
+/// chord, from a point and an arc picked either way round or given as `point` and `line`; it
+/// stays there when the arc's radius is dimensioned afterwards (#16860).
+#[test]
+fn midpoint_holds_a_point_halfway_along_an_arc() {
+    for form in 0..3 {
+        let mut s = new_sketch();
+        let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"])[0].clone();
+        run(&mut s, "sketch.point", json!({"point": [3, 1], "id": "m", "connect": false}));
+        let params = match form {
+            0 => json!({"point": "m", "line": arc}),
+            1 => json!({"a": "m", "b": arc}),
+            _ => json!({"a": arc, "b": "m"}),
+        };
+        let made = run(&mut s, "sketch.constraint.midpoint", params);
+        assert_eq!(made["sketch"]["solved"], true, "form {form}: {made}");
+        let sk = sketch(&s);
+        let m = sk.point(sk.resolve_point("m").unwrap()).unwrap();
+        let (middle, chord) = arc_middles(&sk, &arc);
+        assert!(m.dist(middle) < 1e-5, "form {form}: {m:?} should be halfway along the arc, at {middle:?}");
+        // The arc stays and the point comes to it, whichever way it was named: halfway along the
+        // arc, not at the middle of its chord (5, 5).
+        let r = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+        assert!(m.dist(Vec2::new(r, r)) < 1e-5, "form {form}: {m:?}");
+        assert!(m.dist(chord) > 1.0, "form {form}: not the middle of the chord {chord:?}: {m:?}");
+        run(&mut s, "sketch.dimension", json!({"entities": [arc], "value": 20}));
+        let sk = sketch(&s);
+        let m = sk.point(sk.resolve_point("m").unwrap()).unwrap();
+        let (centre, radius) = round_of(&sk, &arc);
+        assert!((radius - 20.0).abs() < 1e-6, "form {form}: radius {radius}");
+        assert!(m.dist(arc_middles(&sk, &arc).0) < 1e-5, "form {form}: still halfway along the arc: {m:?} (centre {centre:?})");
+    }
+}
+
+/// What MidPoint on an arc refuses: a circle, which has no middle, and one of the arc's own
+/// ends, which would shrink the arc to a point.
+#[test]
+fn midpoint_refuses_a_circle_and_an_end_of_the_arc() {
+    let mut s = new_sketch();
+    let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"])[0].clone();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5}))["curves"])[0].clone();
+    run(&mut s, "sketch.point", json!({"point": [3, 1], "id": "m", "connect": false}));
+    let e = s.execute("sketch.constraint.midpoint", &json!({"a": "m", "b": circle})).unwrap_err().to_string();
+    assert!(e.contains("a point and a line or an arc"), "{e}");
+    let end = sketch(&s).curves.iter().find_map(|c| (c.id == arc).then(|| c.kind.ends())).flatten().unwrap().0;
+    let end = sketch(&s).points[end].id.clone();
+    let e = s.execute("sketch.constraint.midpoint", &json!({"a": end, "b": arc})).unwrap_err().to_string();
+    assert!(e.contains("an arc's own end"), "{e}");
+}
+
+/// A menu or toolbar offers MidPoint for a point picked with an arc, but not with a circle, which
+/// has no ends (#16860).
+#[test]
+fn midpoint_is_offered_for_a_point_and_an_arc_but_not_a_circle() {
+    let mut s = new_sketch();
+    let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"])[0].clone();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 4}))["curves"])[0].clone();
+    run(&mut s, "sketch.point", json!({"point": [3, 1], "id": "m", "connect": false}));
+    let midpoint = crate::find_command("sketch.constraint.midpoint").unwrap();
+    let pick = |curve: &str| vec![crate::Sel::SketchPoint { id: "m".into() }, crate::Sel::SketchCurve { id: curve.into(), sketch: None }];
+    s.selection = pick(&arc);
+    assert!(midpoint.for_selection(&s).is_some(), "a point and an arc");
+    s.selection = pick(&circle);
+    assert!(midpoint.for_selection(&s).is_none(), "a point and a circle");
+}
+
+/// A 40 × 20 rectangle (l1 bottom, l2 right, l3 top, l4 left) with its sizes dimensioned and a
+/// circle c1 of radius 5 inside, made into group "Plate" with `scale`; returns the group's reply.
+fn plate_group(s: &mut Session, scale: &str) -> Value {
+    run(s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    run(s, "sketch.circle.center", json!({"center": [30, 15], "radius": 5}));
+    run(s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4", "c1"], "scale": scale, "name": "Plate"}))
+}
+
+fn at(s: &Session, point: &str) -> Vec2 {
+    let sk = sketch(s);
+    sk.point(sk.resolve_point(point).unwrap()).unwrap()
+}
+
+fn refused(s: &mut Session, id: &str, p: Value) -> String {
+    match s.execute(id, &p) {
+        Ok(v) => panic!("{id} {p} should be refused: {v}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// #4069: Make Group holds the profile's own constraints and leaves the group three freedoms;
+/// a coincident on its origin and a horizontal on its axis place it fully.
+#[test]
+fn a_group_is_placed_by_a_coincident_on_its_origin_and_a_direction_on_its_axis() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    assert_eq!(made["dof"], json!(3), "{made}");
+    assert!(made["sketch"]["solved"].as_bool().unwrap(), "{made}");
+    let held = ids(&made["held"]);
+    assert!(held.len() >= 6, "the rectangle's relations and dimensions are held: {made}");
+    let sk = sketch(&s);
+    assert!(held.iter().all(|h| sk.is_held(h)));
+    let origin = made["origin"].as_str().unwrap().to_string();
+    let axis = made["axis"].as_str().unwrap().to_string();
+    assert!(at(&s, &origin).dist(Vec2::new(30.0, 15.0)) < 1e-9, "the origin goes at the box centre");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": origin, "b": "origin"}));
+    let placed = run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": axis, "mode": "horizontal"}));
+    assert_eq!(placed["sketch"]["dof"], json!(0), "{placed}");
+    assert!(at(&s, "l1.start").dist(Vec2::new(-20.0, -10.0)) < 1e-6, "the group moved as one: {:?}", at(&s, "l1.start"));
+    assert!(at(&s, "l3.start").dist(Vec2::new(20.0, 10.0)) < 1e-6);
+}
+
+/// Ungrouping a group makes its held constraints drive again; a group's id given to Delete, or its
+/// axis deleted, ungroups it too; deleting its last member deletes it with its axis.
+#[test]
+fn ungroup_and_delete_turn_a_group_back_into_plain_geometry() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let group = made["group"].as_str().unwrap().to_string();
+    let ungrouped = run(&mut s, "sketch.group.ungroup", json!({"group": group}));
+    assert_eq!(ids(&ungrouped["restored"]), ids(&made["held"]));
+    assert_eq!(ids(&ungrouped["curves"]), ["l1", "l2", "l3", "l4", "c1"]);
+    let sk = sketch(&s);
+    assert!(sk.groups.is_empty() && !sk.is_held(&ids(&made["held"])[0]));
+    assert!(sk.curve_index(made["axis"].as_str().unwrap()).is_some(), "the axis stays as a construction line");
+
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    run(&mut s, "sketch.delete", json!({"entities": [made["group"]]}));
+    let sk = sketch(&s);
+    assert!(sk.groups.is_empty() && sk.curves.len() == 6, "only the group goes: {:?}", sk.curves);
+
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    run(&mut s, "sketch.delete", json!({"entities": [made["axis"]]}));
+    assert!(sketch(&s).groups.is_empty());
+
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    assert_eq!(sketch(&s).groups[0].curves, ["l1", "l2", "l3", "l4"]);
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    let sk = sketch(&s);
+    assert!(sk.groups.is_empty() && sk.curve_index(made["axis"].as_str().unwrap()).is_none(), "{:?}", sk.curves);
+}
+
+/// In a free group one length dimension between members sets the size; a second that disagrees
+/// is refused. A closed group keeps its shape: any other constraint wholly inside it is refused
+/// and points to Edit Group Contents, and is taken while the group is open (and held once it closes);
+/// a reference dimension inside it is taken.
+#[test]
+fn a_group_takes_one_size_when_free_and_none_when_rigid() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "free");
+    assert_eq!(made["dof"], json!(4), "{made}");
+    let sized = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 80}));
+    assert_eq!(sized["sketch"]["dof"], json!(3), "{sized}");
+    assert!((at(&s, "l2.start").dist(at(&s, "l2.end")) - 40.0).abs() < 1e-6, "the proportions stay");
+    let second = refused(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 50}));
+    assert!(second.contains("over-constrain"), "{second}");
+
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let group = made["group"].as_str().unwrap();
+    let edit_contents = "which keeps its shape: open the group with Edit Group Contents to change its shape";
+    let parallel = refused(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": "l3"}));
+    assert!(parallel.contains("group Plate") && parallel.contains(edit_contents), "{parallel}");
+    let length = refused(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": 45}));
+    assert!(length.contains(edit_contents), "{length}");
+    let reference = run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true}));
+    assert_eq!(reference["driven"], json!(true), "{reference}");
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    let parallel = run(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": "l3"}));
+    let id = parallel["constraint"].as_str().unwrap().to_string();
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    assert!(ids(&closed["held"]).contains(&id), "a constraint added while open is held once it closes: {closed}");
+}
+
+/// Members cannot be trimmed, filleted, offset or patterned on their own; what cannot be a
+/// member is refused; bad parameters are refused, not crashed on.
+#[test]
+fn group_members_refuse_edits_that_would_change_them_alone() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let why = "`l1` is part of group Plate, which keeps its shape: open it with Edit Group Contents to change it";
+    assert!(refused(&mut s, "sketch.trim", json!({"curve": "l1", "at": [20, 5]})).contains(why));
+    assert!(refused(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2})).contains("is part of group Plate"));
+    assert!(refused(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2})).contains(why));
+    assert!(
+        refused(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [0, 0], "count": 3}))
+            .contains("patterns of a group's curves")
+    );
+    run(&mut s, "sketch.line", json!({"points": [[100, 0], [120, 0]], "infer": false}));
+    let lines = sketch(&s).curves.iter().filter(|c| c.link.is_none()).count();
+    assert!(refused(&mut s, "sketch.group.make", json!({"curves": ["l2"]})).contains("already part of group Plate"));
+    let axis = sketch(&s).groups[0].axis.clone();
+    assert!(refused(&mut s, "sketch.group.make", json!({"curves": [axis]})).contains("axis"));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l6.start", "b": "x"}));
+    let linked = sketch(&s).curves.iter().find(|c| c.link.is_some()).map(|c| c.id.clone()).unwrap();
+    assert!(refused(&mut s, "sketch.group.make", json!({"curves": [linked]})).contains("projected"));
+    for p in [
+        json!({}),
+        json!({"curves": []}),
+        json!({"curves": ["nope"]}),
+        json!({"curves": ["l6"], "origin": "nope"}),
+        json!({"curves": ["l6"], "scale": "huge"}),
+        json!({"curves": ["l6"], "origin": [f64::MAX, 0]}),
+    ] {
+        refused(&mut s, "sketch.group.make", p);
+    }
+    refused(&mut s, "sketch.group.ungroup", json!({"group": "l6"}));
+    refused(&mut s, "sketch.group.properties", json!({"group": "nope"}));
+    assert_eq!(sketch(&s).curves.iter().filter(|c| c.link.is_none()).count(), lines, "refusals change nothing");
+}
+
+/// Placed "Plate" (fixed): its origin coincident with the sketch origin and its axis horizontal,
+/// and an outside line whose end is coincident with the member point `l3.start` (the top right
+/// corner). Returns (group id, axis id, the ids of those three constraints, the outside line).
+fn placed_plate(s: &mut Session) -> (String, String, Vec<String>, String) {
+    let made = plate_group(s, "fixed");
+    let (group, axis, origin) =
+        (made["group"].as_str().unwrap().to_string(), made["axis"].as_str().unwrap().to_string(), made["origin"].as_str().unwrap().to_string());
+    let mut placing = Vec::new();
+    placing.push(run(s, "sketch.constraint.coincident", json!({"a": origin, "b": "origin"}))["constraint"].as_str().unwrap().to_string());
+    placing.push(
+        run(s, "sketch.constraint.horizontal_vertical", json!({"line": axis, "mode": "horizontal"}))["constraint"].as_str().unwrap().to_string(),
+    );
+    let line = ids(&run(s, "sketch.line", json!({"points": [[60, 40], [45, 30]], "infer": false}))["curves"])[0].clone();
+    placing.push(
+        run(s, "sketch.constraint.coincident", json!({"a": "l3.start", "b": format!("{line}.end")}))["constraint"].as_str().unwrap().to_string(),
+    );
+    (group, axis, placing, line)
+}
+
+/// The axis ends and the outside line's ends, which an open group holds still.
+fn held_still(s: &Session, axis: &str, line: &str) -> Vec<Vec2> {
+    [format!("{axis}.start"), format!("{axis}.end"), format!("{line}.start"), format!("{line}.end")].iter().map(|p| at(s, p)).collect()
+}
+
+/// #4069 Edit Group Contents: a group opened in place keeps its place while a dimension inside it
+/// changes; closing it captures the new shape into the same group, its axis and the outside
+/// constraints (onto the axis and onto a member point) unchanged and satisfied, the constraints
+/// inside it held again. Trim and Fillet are refused on a closed group and taken on an open one;
+/// a curve drawn while it is open joins it, and a member deleted leaves it.
+#[test]
+fn a_group_is_edited_in_place_and_closes_into_the_same_group() {
+    let mut s = new_sketch();
+    let (group, axis, placing, line) = placed_plate(&mut s);
+    let before = held_still(&s, &axis, &line);
+    let placed_dof = run(&mut s, "sketch.solve", json!({}))["dof"].clone();
+    let held = sketch(&s).groups[0].held.clone();
+    let opened = run(&mut s, "sketch.group.open", json!({"group": group}));
+    assert_eq!(ids(&opened["restored"]), held, "{opened}");
+    assert!(ids(&opened["dropped"]).is_empty() && opened.get("closed").is_none(), "{opened}");
+    assert!(sketch(&s).groups[0].is_open());
+    // The dimension of l1 (40) changes while the group is open.
+    let param = sketch(&s).constraints.iter().find(|c| c.kind.value() == Some(40.0)).and_then(|c| c.param.clone()).unwrap();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "30 mm"}));
+    assert!((at(&s, "l1.start").dist(at(&s, "l1.end")) - 30.0).abs() < 1e-6, "the shape changes");
+    assert_eq!(held_still(&s, &axis, &line), before, "nothing outside moves, nor the axis");
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(closed["group"], json!(group), "{closed}");
+    assert!(closed.get("removed").is_none() && ids(&closed["added"]).is_empty(), "{closed}");
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 1);
+    assert!(!sk.groups[0].is_open() && sk.groups[0].axis == axis);
+    let mut now = sk.groups[0].held.clone();
+    let mut was = held.clone();
+    now.sort();
+    was.sort();
+    assert_eq!(now, was, "the constraints inside are held again");
+    assert!(placing.iter().all(|id| sk.constraints.iter().any(|c| c.id == *id) && !sk.is_held(id)), "the outside constraints stay");
+    assert!(closed["sketch"]["solved"].as_bool().unwrap(), "{closed}");
+    assert_eq!(run(&mut s, "sketch.solve", json!({}))["dof"], placed_dof, "placed as before");
+    assert_eq!(held_still(&s, &axis, &line), before);
+    assert!((at(&s, "l1.start").dist(at(&s, "l1.end")) - 30.0).abs() < 1e-6, "the new shape is kept");
+    assert!(at(&s, format!("{line}.end").as_str()).dist(at(&s, "l3.start")) < 1e-9, "the outside coincident still holds");
+
+    // Trim and Fillet: refused while closed, taken while open; what they make joins the group.
+    let why = "open it with Edit Group Contents to change it";
+    assert!(refused(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2})).contains(why));
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    let fillet = run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2}));
+    assert!(fillet["sketch"]["solved"].as_bool().unwrap(), "{fillet}");
+    let drawn = ids(&run(&mut s, "sketch.line", json!({"points": [[-15, 5], [5, 5]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    let closed = run(&mut s, "sketch.group.close", json!({"group": group}));
+    let added = ids(&closed["added"]);
+    assert!(added.contains(&drawn) && added.len() >= 2, "the fillet's arc and the line join: {closed}");
+    let sk = sketch(&s);
+    assert!(added.iter().all(|c| sk.groups[0].curves.contains(c)) && !sk.groups[0].curves.iter().any(|c| c == "c1"));
+    assert!(!sk.groups[0].curves.contains(&line));
+    assert!(refused(&mut s, "sketch.trim", json!({"curve": drawn, "at": [-12.5, 5]})).contains(why));
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    run(&mut s, "sketch.trim", json!({"curve": drawn, "at": [-12.5, 5]}));
+    run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(held_still(&s, &axis, &line), before);
+}
+
+/// A free group opened and closed keeps the length that sizes it driving; Undo and Redo step
+/// over Edit Group Contents, an edit inside and Close Group one at a time; finishing the sketch with a
+/// group open closes it with what was drawn; a design saved with a group open opens with it
+/// closed, with only the members it lists.
+#[test]
+fn a_free_group_and_undo_redo_and_leaving_the_sketch_with_a_group_open() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "free");
+    let group = made["group"].as_str().unwrap().to_string();
+    let param = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 80}))["param"].as_str().unwrap().to_string();
+    let size = sketch(&s).constraints.iter().find(|c| c.param.as_deref() == Some(param.as_str())).unwrap().id.clone();
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    assert_eq!(sketch(&s).groups[0].open.as_ref().unwrap().driving, vec![size.clone()]);
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    assert!(!ids(&closed["held"]).contains(&size), "{closed}");
+    assert_eq!(closed["dof"], json!(3), "{closed}");
+
+    // Undo and redo, one step each.
+    let shape = |s: &Session| (sketch(s).groups.clone(), sketch(s).curves.len());
+    let start = shape(&s);
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    let opened = shape(&s);
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    let deleted = shape(&s);
+    run(&mut s, "sketch.group.close", json!({}));
+    let end = shape(&s);
+    for want in [&deleted, &opened, &start] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(&shape(&s), want);
+    }
+    for want in [&opened, &deleted, &end] {
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(&shape(&s), want);
+    }
+    assert!(!sketch(&s).groups[0].curves.iter().any(|c| c == "c1"));
+
+    // Saved while open: opened closed, with the members it lists; what was drawn stays plain.
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    let drawn = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 10], [25, 12]], "infer": false}))["curves"])[0].clone();
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    let back = reopened.sketch(s.active_sketch.unwrap()).unwrap();
+    assert!(!back.groups[0].is_open() && !back.groups[0].curves.contains(&drawn) && back.curve_index(&drawn).is_some(), "{:?}", back.groups[0]);
+
+    // Finishing the sketch closes the open group, with what was drawn in it.
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let sk = s.doc.sketch(id).unwrap();
+    assert!(!sk.groups[0].is_open() && sk.groups[0].curves.contains(&drawn), "{:?}", sk.groups[0]);
+}
+
+/// While a group is open everything outside it stays as it is: a command that would change,
+/// consume or move an outside curve, point or constraint, or the group's axis, is refused and
+/// says to close the group first; one that only reads outside geometry as a reference is taken.
+/// Curves and points made while it is open, a copy of an outside curve included, join it; a
+/// curve of a group made while it is open stays that group's and is not reported. A relation
+/// between a member and the axis of a closed group is refused.
+#[test]
+fn an_open_group_keeps_the_outside_still_and_takes_what_is_made_in_it() {
+    let mut s = new_sketch();
+    let (group, axis, _, line) = placed_plate(&mut s);
+    let close_first = "is open for editing its contents: close the group first";
+    assert!(refused(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": axis})).contains("Edit Group Contents"), "a member and the axis");
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    let before = s.doc.to_json();
+    let middle = (at(&s, &format!("{line}.start")) + at(&s, &format!("{line}.end"))) * 0.5;
+    for (id, p) in [
+        ("sketch.break", json!({"curve": line, "points": [[middle.x, middle.y]]})),
+        ("sketch.delete", json!({"entities": [line]})),
+        ("sketch.move", json!({"entities": [line], "translate": [5, 0]})),
+        ("sketch.construction", json!({"curves": [line], "value": true})),
+        ("sketch.constraint.horizontal_vertical", json!({"line": line, "mode": "horizontal"})),
+        ("sketch.move", json!({"entities": [axis], "translate": [5, 0]})),
+        ("sketch.delete", json!({"entities": [axis]})),
+        ("sketch.group.make", json!({"curves": [line]})),
+    ] {
+        let why = refused(&mut s, id, p.clone());
+        assert!(why.contains(close_first), "{id} {p}: {why}");
+    }
+    assert_eq!(s.doc.to_json(), before, "the refusals change nothing");
+    // Read as references: a dimension from a member point to an outside point.
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.start", format!("{line}.start")], "driven": true}));
+    // Made while open: a copy of the outside line, a lone point, and a group of its own.
+    run(&mut s, "sketch.copy", json!({"entities": [line]}));
+    let pasted = ids(&run(&mut s, "sketch.paste", json!({"at": [0, -30]}))["curves"]);
+    let point = run(&mut s, "sketch.point", json!({"point": [0, -5]}))["point"].as_str().unwrap().to_string();
+    let inner = ids(&run(&mut s, "sketch.line", json!({"points": [[-5, -40], [5, -40]], "infer": false}))["curves"]);
+    let inner_group = run(&mut s, "sketch.group.make", json!({"curves": inner}));
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    let sk = sketch(&s);
+    let b = sk.groups.iter().find(|b| b.id == group).unwrap();
+    assert!(pasted.iter().all(|c| b.curves.contains(c)), "the pasted copy joins: {closed}");
+    assert!(b.loose.contains(&point) && b.points.iter().any(|(p, _)| *p == point), "the lone point joins: {:?}", b.loose);
+    assert!(!b.curves.contains(&line) && !b.curves.iter().any(|c| inner.contains(c)), "{:?}", b.curves);
+    let reported = closed.get("left_out").map(ids).unwrap_or_default();
+    assert!(
+        !reported.iter().any(|c| inner.contains(c) || Some(c.as_str()) == inner_group["axis"].as_str()),
+        "another group's curves are not left out: {closed}"
+    );
+    assert!(closed["sketch"]["solved"].as_bool().unwrap(), "{closed}");
+}
+
+/// Edit Group Contents on a turned group keeps the directions its lines had: a held Horizontal or
+/// Vertical that no longer holds becomes Parallel or Perpendicular to the group's axis and is
+/// held again when the group closes; nothing is dropped. Copy and Paste take an open group's
+/// curves as a group holding what it will hold.
+#[test]
+fn a_turned_group_keeps_its_directions_on_the_axis_and_an_open_group_copies() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let group = made["group"].as_str().unwrap().to_string();
+    let axis = made["axis"].as_str().unwrap().to_string();
+    // Turned by a constraint, so its held horizontals and verticals stay as they were.
+    let slope = ids(&run(&mut s, "sketch.line", json!({"points": [[-80, -40], [6.6, 10]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [slope]}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": slope, "b": axis}));
+    let directions: Vec<String> = sketch(&s)
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::Horizontal { .. } | ConstraintKind::Vertical { .. }) && sketch(&s).is_held(&c.id))
+        .map(|c| c.id.clone())
+        .collect();
+    assert!(!directions.is_empty(), "the rectangle's horizontals and verticals are held");
+    let opened = run(&mut s, "sketch.group.open", json!({"group": group}));
+    assert!(ids(&opened["dropped"]).is_empty(), "{opened}");
+    let sk = sketch(&s);
+    let a = sk.curve_index(&axis).unwrap();
+    for id in &directions {
+        let c = sk.constraints.iter().find(|c| c.id == *id).unwrap();
+        assert!(
+            matches!(c.kind, ConstraintKind::Parallel { b, .. } | ConstraintKind::Perpendicular { b, .. } if b == a),
+            "{id} is on the axis now: {:?}",
+            c.kind
+        );
+    }
+    // Copy and Paste of the open group's curves.
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2", "l3", "l4", "c1"]}));
+    let pasted = run(&mut s, "sketch.paste", json!({"at": [100, 0]}));
+    assert_eq!(sketch(&s).groups.len(), 2, "{pasted}");
+    run(&mut s, "sketch.group.close", json!({"group": group}));
+    let sk = sketch(&s);
+    let b = sk.groups.iter().find(|b| b.id == group).unwrap();
+    assert!(directions.iter().all(|id| b.held.contains(id)), "held again on closing: {:?}", b.held);
+}
+
+/// Every way of leaving a sketch closes its open group: Finish with AutoConstrain, a redo of a
+/// step undone while the sketch was edited after it was finished, and a sheet sketch's Finish.
+/// A drawing's sketch saved with a group open opens with it closed.
+#[test]
+fn every_way_out_of_a_sketch_closes_its_open_group() {
+    // Finish with AutoConstrain.
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.group.open", json!({"group": made["group"]}));
+    run(&mut s, "sketch.finish_auto_constrain", json!({}));
+    assert!(s.active_sketch.is_none() && s.doc.sketch(id).unwrap().groups.iter().all(|b| !b.is_open()));
+
+    // A redo after Finish of a step undone while editing (with a later feature, so the edit rolls
+    // the timeline back and Finish folds its steps).
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    run(&mut s, "sketch.group.open", json!({"group": made["group"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 5]], "infer": false}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sketch.finish", json!({}));
+    let redone = s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(redone["redone"], json!("Line"), "{redone}");
+    {
+        let sk = s.doc.sketch(id).unwrap();
+        let at = |p: &str| sk.point(sk.resolve_point(p).unwrap()).unwrap();
+        let line = sk.curves.iter().rev().find(|c| !c.construction).unwrap().id.clone();
+        assert!(
+            at(&format!("{line}.start")).dist(Vec2::new(0.0, 0.0)) < 1e-9 && at(&format!("{line}.end")).dist(Vec2::new(5.0, 5.0)) < 1e-9,
+            "the redo restores the line"
+        );
+    }
+    assert!(s.active_sketch.is_none(), "the redo stays out of the sketch");
+    assert!(s.doc.sketch(id).unwrap().groups.iter().all(|b| !b.is_open()), "no group is left open outside its sketch's edit");
+
+    // A sheet sketch.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5}));
+    let drawing = run(&mut s, "drawing.create", json!({"name": "Sheet"}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": drawing["sheets"][0]["id"]}));
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 10], [70, 10], [70, 40]], "infer": false}))["curves"]);
+    let group = run(&mut s, "sketch.group.make", json!({"curves": lines}))["group"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    let open_in = |doc: &solidcraft_doc::Document| doc.drawings.iter().flat_map(|d| d.sketches.iter()).any(|r| r.sketch.open_group_now().is_some());
+    assert!(open_in(&s.doc), "the sheet sketch's group is open");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert!(!open_in(&reopened), "a drawing's sketch saved with a group open opens with it closed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(!open_in(&s.doc), "finishing the sheet sketch closes its group");
+}
+
+/// Edit Group Contents and Close Group refuse what they cannot take, without changing anything.
+#[test]
+fn edit_contents_and_close_group_refuse_bad_parameters() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let group = made["group"].as_str().unwrap();
+    let before = s.doc.to_json();
+    for (id, p) in [
+        ("sketch.group.open", json!({})),
+        ("sketch.group.open", json!({"group": 5})),
+        ("sketch.group.open", json!({"group": "nope"})),
+        ("sketch.group.open", json!({"group": "l1"})),
+        ("sketch.group.close", json!({})),
+        ("sketch.group.close", json!({"group": 3})),
+        ("sketch.group.close", json!({"group": "nope"})),
+        ("sketch.group.close", json!({"group": group})),
+    ] {
+        refused(&mut s, id, p);
+    }
+    assert_eq!(s.doc.to_json(), before, "refusals change nothing");
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    assert!(refused(&mut s, "sketch.group.properties", json!({"group": group, "name": "X"})).contains("close it first"));
+    let again = run(&mut s, "sketch.group.open", json!({"group": group}));
+    assert!(again.get("closed").is_none(), "opening the open group again changes nothing: {again}");
+}
+
+/// Move, Transform and Scale take the whole group when any member is picked; Scale resizes a
+/// rigid group, which keeps its new size.
+#[test]
+fn a_group_moves_turns_and_scales_as_one() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let before = [at(&s, "l1.start"), at(&s, "l3.start"), at(&s, "c1.center")];
+    let moved = run(&mut s, "sketch.move", json!({"entities": ["l1"], "translate": [10, 5]}));
+    assert!(moved["sketch"]["solved"].as_bool().unwrap(), "{moved}");
+    for (p, was) in ["l1.start", "l3.start", "c1.center"].into_iter().zip(before) {
+        assert!(at(&s, p).dist(was + Vec2::new(10.0, 5.0)) < 1e-6, "{p}");
+    }
+    run(&mut s, "sketch.transform", json!({"entities": ["c1"], "angle": 90, "center": [0, 0]}));
+    assert!(at(&s, "l1.start").dist(Vec2::new(-10.0, 20.0)) < 1e-6, "{:?}", at(&s, "l1.start"));
+    let scaled = run(&mut s, "sketch.scale", json!({"entities": ["l2"], "base": [0, 0], "factor": 2}));
+    assert!(scaled["sketch"]["solved"].as_bool().unwrap(), "{scaled}");
+    assert_eq!(scaled["sketch"]["dof"], json!(3), "{scaled}");
+    assert!((at(&s, "l1.start").dist(at(&s, "l1.end")) - 80.0).abs() < 1e-6);
+    let sk = sketch(&s);
+    assert!((sk.groups[0].length - 40.0).abs() < 1e-9, "the rigid group's length doubled: {}", sk.groups[0].length);
+    let r = sk.radius(sk.curve_index("c1").unwrap()).unwrap();
+    assert!((r - 10.0).abs() < 1e-6, "{r}");
+    let spans = |s: &Session| at(s, "l1.start").dist(at(s, "l3.start"));
+    let diagonal = spans(&s);
+    let turned = run(&mut s, "sketch.move", json!({"entities": ["l4"], "angle": 30, "center": [0, 0]}));
+    assert_eq!(turned["sketch"]["dof"], json!(3), "{turned}");
+    assert!((spans(&s) - diagonal).abs() < 1e-6);
+    let state = s.model.state();
+    let report = &state.sketch(s.active_sketch.unwrap()).unwrap().report;
+    assert!(report.redundant.is_empty(), "the relations put in place of the held ones are held too: {report:?}");
+}
+
+/// Copying a whole group pastes an independent group; copying part of one pastes plain geometry.
+/// Move with copy makes a group of a whole group's copies too.
+#[test]
+fn a_whole_group_copies_as_a_group_and_a_part_as_plain_geometry() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "free");
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2", "l3", "l4", "c1"]}));
+    let pasted = run(&mut s, "sketch.paste", json!({"at": [100, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 2, "{pasted}");
+    assert_eq!(sk.groups[1].scale, solidcraft_sketch::GroupScale::Free);
+    assert_eq!(sk.groups[1].name.as_deref(), Some("Plate"));
+    assert_eq!(sk.groups[1].curves.len(), 5);
+    assert!(pasted["sketch"]["solved"].as_bool().unwrap(), "{pasted}");
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    run(&mut s, "sketch.paste", json!({"at": [0, 100]}));
+    assert_eq!(sketch(&s).groups.len(), 2, "a part of a group pastes as plain geometry");
+    run(&mut s, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4", "c1"], "translate": [0, -60], "copy": true}));
+    assert_eq!(sketch(&s).groups.len(), 3, "a copy of a whole group is a group");
+}
+
+/// AutoConstrain adds nothing among a group's members: that would only lock its pose.
+#[test]
+fn auto_constrain_leaves_a_groups_insides_alone() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 10]], "infer": false}));
+    run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2"]}));
+    let out = run(&mut s, "sketch.auto_constrain", json!({}));
+    let sk = sketch(&s);
+    let insides = sk.group_members_now(true);
+    let added = out["added"].as_array().unwrap_or_else(|| panic!("AutoConstrain names what it added: {out}"));
+    assert!(!added.is_empty(), "it adds something outside the group: {out}");
+    for id in ids(&out["added"]) {
+        let c = sk.constraints.iter().find(|c| c.id == id).unwrap();
+        assert!(!insides.hold(&c.kind), "{id}: {:?}, nothing among the members or on the axis", c.kind);
+    }
+}
+
+/// Groups are saved with the design and read back as they were.
+#[test]
+fn a_group_survives_save_and_open() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "free");
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    reopened.refresh();
+    let id = s.active_sketch.unwrap();
+    let state = reopened.model.state();
+    let back = state.sketch(id).unwrap();
+    assert_eq!(back.sketch.groups, sketch(&s).groups);
+    assert_eq!(back.report.dof, 4);
+}
+
+/// Whether a closed group shows the constraints it holds: off on a new group and not saved
+/// then, set by Group Properties alone (on an open group too) or with Make Group, saved and read back,
+/// undone and redone, kept by a paste, and refused when it is not true or false.
+#[test]
+fn a_groups_show_constraints_choice_is_saved_undone_and_copied() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let group = made["group"].as_str().unwrap().to_string();
+    let shows = |s: &Session| sketch(s).groups.iter().find(|b| b.id == group).map(|b| b.show_held);
+    assert_eq!(shows(&s), Some(false), "hidden by default");
+    assert!(!s.doc.to_json().contains("show_held"), "the default is not saved");
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let shown = run(&mut s, "sketch.group.properties", json!({"group": group, "show_constraints": true}));
+    assert_eq!(shown["held"], made["held"], "showing them changes nothing else: {shown}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert_eq!(shows(&s), Some(true));
+    let after = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&after).unwrap());
+    reopened.refresh();
+    let state = reopened.model.state();
+    assert_eq!(state.sketch(s.active_sketch.unwrap()).unwrap().sketch.groups, sketch(&s).groups, "saved and read back");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), after);
+    for bad in [json!(1), json!("yes"), json!([true])] {
+        assert!(refused(&mut s, "sketch.group.properties", json!({"group": group, "show_constraints": bad})).contains("true or false"));
+        assert!(refused(&mut s, "sketch.group.make", json!({"curves": ["l1"], "show_constraints": bad})).contains("true or false"));
+    }
+    assert_eq!(s.doc.to_json(), after, "refusals change nothing");
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2", "l3", "l4", "c1"]}));
+    run(&mut s, "sketch.paste", json!({"at": [100, 0]}));
+    assert!(sketch(&s).groups.get(1).is_some_and(|b| b.show_held), "a pasted group keeps the choice");
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    run(&mut s, "sketch.group.properties", json!({"group": group, "show_constraints": false}));
+    assert_eq!(shows(&s), Some(false), "an open group takes the choice");
+    assert!(sketch(&s).groups.iter().any(|b| b.id == group && b.is_open()), "and stays open");
+    run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(shows(&s), Some(false), "closing keeps it");
+    run(&mut s, "sketch.line", json!({"points": [[0, 60], [20, 60]], "ids": ["q"]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 60], [20, 70]], "ids": ["r"]}));
+    let other = run(&mut s, "sketch.group.make", json!({"curves": ["q", "r"], "show_constraints": true}));
+    assert!(sketch(&s).groups.iter().any(|b| b.id == other["group"] && b.show_held), "Make Group takes it: {other}");
+}
+
+/// A group of 300 points (150 separate lines) is made, placed and solved through the commands.
+#[test]
+fn a_group_of_three_hundred_points_is_made_and_placed() {
+    let mut s = new_sketch();
+    let id = s.active_sketch.unwrap();
+    let mut doc = (*s.doc).clone();
+    let sk = doc.sketch_mut(id).unwrap();
+    let mut curves = Vec::new();
+    for i in 0..150 {
+        let x = i as f64 * 3.0;
+        let l = sk.add_line(Vec2::new(x, 0.0), Vec2::new(x + 2.0, 1.0 + (i % 7) as f64), None, None, None).unwrap();
+        curves.push(sk.curves[l].id.clone());
+    }
+    *s.doc_mut() = doc;
+    s.refresh();
+    let made = run(&mut s, "sketch.group.make", json!({"curves": curves}));
+    assert_eq!(made["dof"], json!(3), "{made}");
+    let placed = run(&mut s, "sketch.constraint.coincident", json!({"a": made["origin"], "b": "origin"}));
+    assert_eq!(placed["sketch"]["dof"], json!(1), "{placed}");
+}
+
+/// Fillet and Chamfer at a point held coincident with a group member's end would weld the member
+/// in and cut it back: refused, as on the member itself.
+#[test]
+fn a_corner_welded_to_a_group_member_is_refused() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let line = run(&mut s, "sketch.line", json!({"points": [[-10, -20], [10, 5]], "infer": false}));
+    let end = format!("{}.end", ids(&line["curves"])[0]);
+    for (cmd, p) in [("sketch.fillet", json!({"point": end, "radius": 1})), ("sketch.chamfer.equal_distance", json!({"point": end, "distance": 1}))] {
+        let why = refused(&mut s, cmd, p);
+        assert!(why.contains("is part of group Plate"), "{cmd}: {why}");
+    }
+}
+
+/// Ungroup leaves a solved sketch: a resized free group's parameter-driven dimensions, and a
+/// turned rigid group's horizontals and verticals, no longer hold and are dropped (and reported);
+/// what still holds drives again.
+#[test]
+fn ungroup_drops_held_constraints_that_no_longer_hold() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "free");
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 80}));
+    let ungrouped = run(&mut s, "sketch.group.ungroup", json!({"group": made["group"]}));
+    assert_eq!(ungrouped["sketch"]["solved"], json!(true), "{ungrouped}");
+    assert_eq!(ids(&ungrouped["dropped"]).len(), 2, "the two old dimensions: {ungrouped}");
+    assert!((at(&s, "l2.start").dist(at(&s, "l2.end")) - 40.0).abs() < 1e-6);
+
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let slope = run(&mut s, "sketch.line", json!({"points": [[-50, 0], [-32.679, 10]], "infer": false}));
+    let slope = ids(&slope["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": slope}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": slope}));
+    let ungrouped = run(&mut s, "sketch.group.ungroup", json!({"group": made["group"]}));
+    assert_eq!(ungrouped["sketch"]["solved"], json!(true), "{ungrouped}");
+    let sk = sketch(&s);
+    for id in ids(&ungrouped["dropped"]) {
+        assert!(sk.constraints.iter().all(|c| c.id != id), "{id} is gone");
+    }
+    assert!(!ids(&ungrouped["dropped"]).is_empty() && !ids(&ungrouped["restored"]).is_empty(), "{ungrouped}");
+}
+
+/// A group member spline keeps its points and handles until the group is ungrouped; a held
+/// dimension, and the parameter that drives only it, cannot be changed while it is held.
+#[test]
+fn group_members_and_held_dimensions_refuse_changes_that_would_do_nothing_or_break_them() {
+    let mut s = new_sketch();
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
+    let curve = ids(&spline["curves"])[0].clone();
+    let made = run(&mut s, "sketch.group.make", json!({"curves": [curve]}));
+    assert_eq!(made["dof"], json!(3), "{made}");
+    for (cmd, p) in [
+        ("sketch.spline.insert_point", json!({"curve": curve, "at": [5, 3]})),
+        ("sketch.spline.insert_point", json!({"curve": curve, "at": [25, 0], "end": "end"})),
+        ("sketch.spline.remove_point", json!({"curve": curve, "point": format!("{curve}.end")})),
+        ("sketch.spline.handles", json!({"curve": curve})),
+        ("sketch.spline.reset_handles", json!({"curve": curve})),
+    ] {
+        assert!(refused(&mut s, cmd, p.clone()).contains("is part of group"), "{cmd} {p}");
+    }
+
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let held = ids(&made["held"]);
+    let sk = sketch(&s);
+    let dimension = sk.constraints.iter().find(|c| held.contains(&c.id) && c.param.is_some()).unwrap().clone();
+    let why = refused(&mut s, "sketch.toggle_driven", json!({"constraint": dimension.id}));
+    assert!(why.contains("held by group Plate"), "{why}");
+    let why = refused(&mut s, "parameters.change", json!({"name": dimension.param, "expression": "45 mm"}));
+    assert!(why.contains("open the group with Edit Group Contents"), "{why}");
+}
+
+/// A pasted copy of a whole sized free group keeps the size: the length that drove in the source
+/// drives in the copy, so the copy has three freedoms, not four.
+#[test]
+fn a_pasted_sized_free_group_keeps_its_size() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "free");
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 80}));
+    let before = sketch(&s).groups[0].held.len();
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2", "l3", "l4", "c1"]}));
+    let pasted = run(&mut s, "sketch.paste", json!({"at": [300, 0]}));
+    assert_eq!(pasted["sketch"]["dof"], json!(6), "two placed-free groups of three freedoms each: {pasted}");
+    assert_eq!(sketch(&s).groups[1].held.len(), before);
+}
+
+/// Move with copy follows the clipboard: a whole group makes a new group with an axis of its own,
+/// part of one makes plain geometry.
+#[test]
+fn move_copy_of_a_group_follows_the_clipboard_rule() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let axis = sketch(&s).groups[0].axis.clone();
+    let curves = sketch(&s).curves.len();
+    run(&mut s, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4", "c1", axis], "translate": [0, 60], "copy": true}));
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 2);
+    assert_eq!(sk.curves.len(), curves * 2, "five copies and one new axis, no stray copy of the old axis");
+    run(&mut s, "sketch.move", json!({"entities": ["l1"], "translate": [0, -60], "copy": true}));
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 2, "part of a group copies as plain geometry");
+    assert_eq!(sk.curves.len(), curves * 2 + 1);
+}
+
+/// A group's points are never merged into another point: a line drawn from a group corner, and
+/// a Coincident from a group corner, each tie on with a constraint and the group keeps its points.
+#[test]
+fn a_group_point_is_tied_with_a_coincident_not_merged() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let corner = at(&s, "l1.start");
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[corner.x, corner.y], [0, -20]]}));
+    assert_eq!(ids(&drawn["constraints"]).len(), 1, "{drawn}");
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[70, 40], [60, 30]], "infer": false}))["curves"])[0].clone();
+    let tied = run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.start", "b": format!("{line}.end")}));
+    assert!(tied["constraint"].is_string(), "{tied}");
+    let sk = sketch(&s);
+    assert!(sk.groups[0].points.iter().all(|(id, _)| sk.resolve_point(id).is_some()), "every group point is still there");
+    sk.validate_groups().unwrap();
+}
+
+/// Edit Group Contents opens a group only in the sketch being edited.
+#[test]
+fn edit_contents_refuses_a_sketch_not_being_edited() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let why = refused(&mut s, "sketch.group.open", json!({"sketch": id, "group": made["group"]}));
+    assert!(why.contains("sketch being edited"), "{why}");
+    assert!(s.doc.sketch(id).unwrap().groups.iter().all(|b| !b.is_open()));
+}
+
+/// A dimension wholly inside a closed group is refused, or with `if_redundant: "driven"` placed
+/// as a reference dimension that measures the group.
+#[test]
+fn a_dimension_inside_a_closed_group_can_measure_it() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    assert!(s.execute("sketch.dimension", &json!({"entities": ["l3"]})).is_err());
+    let driven = |s: &Session| sketch(s).constraints.iter().filter(|c| c.driven).count();
+    let before = driven(&s);
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "if_redundant": "driven"}));
+    assert_eq!(driven(&s), before + 1, "a reference dimension on the group's top edge");
+}
+
+/// Rounding a corner refuses a group's curve only when the curve meets that corner, not when it
+/// meets the far end of one of the corner's lines.
+#[test]
+fn a_fillet_away_from_a_group_is_not_refused() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let corner = at(&s, "l1.start");
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[corner.x, corner.y], [-20, 5], [-20, 30]], "infer": false}))["curves"]);
+    run(&mut s, "sketch.fillet", json!({"a": lines[0], "b": lines[1], "radius": 2}));
+    assert_eq!(sketch(&s).groups[0].curves.len(), 5, "the group is as it was");
+    let why = refused(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l4", "radius": 2}));
+    assert!(why.contains("part of group Plate"), "{why}");
+}
+
+/// Make Group from the selection takes curves of the sketch being edited only.
+#[test]
+fn make_group_from_the_selection_ignores_another_sketchs_curves() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "infer": false}));
+    let id = s.active_sketch.unwrap();
+    let make = crate::find_command("sketch.group.make").unwrap();
+    s.selection = vec![crate::Sel::SketchCurve { id: "l1".into(), sketch: Some(id) }];
+    assert!(make.for_selection(&s).is_some());
+    s.selection = vec![crate::Sel::SketchCurve { id: "l1".into(), sketch: Some(id + 1000) }];
+    assert!(make.for_selection(&s).is_none(), "l1 of another sketch is not this sketch's l1");
+}
+
+/// Detach Point follows a Symmetry to the mirrored curve, and refuses when that curve is a
+/// closed group's.
+#[test]
+fn detach_point_refuses_a_mirrored_curve_in_a_closed_group() {
+    let mut s = new_sketch();
+    let member = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 5]], "infer": false}))["curves"])[0].clone();
+    let x = ids(&run(&mut s, "sketch.line", json!({"points": [[-10, 0], [-20, 5]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [-10, 10]], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10]], "infer": false}));
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": format!("{x}.start"), "b": format!("{member}.start"), "line": "y"}));
+    run(&mut s, "sketch.group.make", json!({"curves": [member]}));
+    let why = refused(&mut s, "sketch.detach_point", json!({"curve": x, "point": format!("{x}.start"), "distance": 2}));
+    assert!(why.contains("part of group"), "{why}");
+}
+
+/// A constraint that would shrink a free group's axis to a point, collapsing the group onto its
+/// origin, is refused.
+#[test]
+fn a_free_groups_axis_cannot_shrink_to_a_point() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "free");
+    let axis = made["axis"].as_str().unwrap().to_string();
+    for p in [json!({"a": format!("{axis}.start"), "b": format!("{axis}.end")}), json!({"a": format!("{axis}.end"), "b": made["origin"]})] {
+        let why = refused(&mut s, "sketch.constraint.coincident", p.clone());
+        assert!(why.contains("shrink to a point"), "{p}: {why}");
+    }
+    // Both axis ends onto one outside point, one at a time.
+    let point = run(&mut s, "sketch.point", json!({"point": [-30, -30]}))["created"]["points"][0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": made["origin"], "b": point}));
+    let why = refused(&mut s, "sketch.constraint.coincident", json!({"a": format!("{axis}.end"), "b": point}));
+    assert!(why.contains("group Plate"), "{why}");
+    let why = refused(&mut s, "sketch.dimension", json!({"entities": [axis], "value": 0}));
+    assert!(why.contains("group Plate"), "{why}");
+    let sk = sketch(&s);
+    assert!(sk.groups[0].points.iter().all(|(id, _)| sk.resolve_point(id).is_some()));
+}
+
+/// Delete Group on an open group closes it first: the curves drawn in it go with it, in one
+/// undo step.
+#[test]
+fn deleting_an_open_group_takes_what_was_drawn_in_it() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let axis = made["axis"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.group.open", json!({"group": made["group"]}));
+    let drawn = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 10], [40, 20]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4", "c1"]}));
+    let sk = sketch(&s);
+    assert!(sk.groups.is_empty(), "{:?}", sk.groups);
+    assert!(sk.curve_index(&drawn).is_none() && sk.curve_index(&axis).is_none(), "{:?}", sk.curves.iter().map(|c| &c.id).collect::<Vec<_>>());
+    run(&mut s, "edit.undo", json!({}));
+    let sk = sketch(&s);
+    assert!(sk.groups.len() == 1 && sk.groups[0].is_open() && sk.curve_index(&drawn).is_some(), "one undo brings it all back, still open");
+}
+
+/// Detach Point and Unlink From Group change one curve, so a closed group's member refuses them.
+#[test]
+fn detach_and_unlink_refuse_a_closed_groups_member() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    let why = refused(&mut s, "sketch.detach_point", json!({"curve": "l1", "point": "l1.start"}));
+    assert!(why.contains("part of group Plate"), "{why}");
+    let why = refused(&mut s, "sketch.unlink_curve_group", json!({"curve": "l1", "kind": "equal"}));
+    assert!(why.contains("part of group Plate"), "{why}");
+}
+
+#[test]
+fn detach_point_uses_real_curve_arc_length_and_propagates_mirror_symmetry() {
+    let mut s = new_sketch();
+    // Quarter arc of radius 10 from (10, 0) to (0, 10) meeting a line at (10, 0).
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}))["curves"])[0].clone();
+    let a1 = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"])[0].clone();
+    let shared_id = {
+        let sk = sketch(&s);
+        let p = sk.resolve_point(&format!("{l1}.start")).unwrap();
+        assert_eq!(Some(p), sk.resolve_point(&format!("{a1}.start")));
+        sk.points[p].id.clone()
+    };
+    // Detach arc by 5 mm along the real arc: endpoint must stay exactly on radius 10 at angle 0.5 rad.
+    let res = run(&mut s, "sketch.detach_point", json!({"curve": a1, "point": shared_id, "distance": 5.0}));
+    let new_pt_id = res["point"].as_str().unwrap().to_string();
+    let sk = sketch(&s);
+    let new_pos = sk.point(sk.resolve_point(&new_pt_id).unwrap()).unwrap();
+    let want = Vec2::new(10.0 * 0.5_f64.cos(), 10.0 * 0.5_f64.sin());
+    assert!(new_pos.dist(want) < 1e-4, "detached arc point {new_pos:?} vs exact {want:?}");
+
+    // Mirror detachment: two symmetric shared corners stay symmetric when one branch detaches.
+    let mut s = new_sketch();
+    let ax = ids(&run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, 20]], "construction": true, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [ax]}));
+    let l_a = ids(&run(&mut s, "sketch.line", json!({"points": [[-10, 0], [-20, 10]], "infer": false}))["curves"])[0].clone();
+    let l_base = ids(&run(&mut s, "sketch.line", json!({"points": [[-10, 0], [-10, -10]], "infer": false}))["curves"])[0].clone();
+    let r_a = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 10]], "infer": false}))["curves"])[0].clone();
+    let r_base = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -10]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": format!("{l_a}.start"), "b": format!("{r_a}.start"), "line": ax}));
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": format!("{l_a}.end"), "b": format!("{r_a}.end"), "line": ax}));
+    let p_left = sketch(&s).points[sketch(&s).resolve_point(&format!("{l_a}.start")).unwrap()].id.clone();
+    run(&mut s, "sketch.detach_point", json!({"curve": l_a, "point": p_left, "distance": 3.0}));
+    let sk = sketch(&s);
+    let la_start = sk.curves[sk.curve_index(&l_a).unwrap()].kind.ends().unwrap().0;
+    let lbase_start = sk.curves[sk.curve_index(&l_base).unwrap()].kind.ends().unwrap().0;
+    let ra_start = sk.curves[sk.curve_index(&r_a).unwrap()].kind.ends().unwrap().0;
+    let rbase_start = sk.curves[sk.curve_index(&r_base).unwrap()].kind.ends().unwrap().0;
+    assert_ne!(la_start, lbase_start);
+    assert_ne!(ra_start, rbase_start, "mirrored curve also detached");
+    assert!(
+        sk.constraints
+            .iter()
+            .any(|c| matches!(c.kind, ConstraintKind::Symmetric { p, q, .. } if (p, q) == (la_start, ra_start) || (p, q) == (ra_start, la_start))),
+        "detached mirrored ends gained a replacement symmetry constraint"
+    );
+}
+
+#[test]
+fn point_merge_protects_expression_referenced_points_and_remaps_draw_point_reply() {
+    let mut s = new_sketch();
+    let p1 = run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "A"}))["point"].as_str().unwrap().to_string();
+    // Second plain point on A merges and returns the surviving point id, never empty.
+    let p2 = run(&mut s, "sketch.point", json!({"point": [10, 0]}))["point"].as_str().unwrap().to_string();
+    assert_eq!(p2, p1, "merged sketch.point returns surviving point id");
+
+    // A point named by another point's expression is protected and keeps a Coincident instead of being deleted.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "B"}));
+    run(&mut s, "sketch.point", json!({"point": ["B.x + 5", "0"], "id": "C"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 0], "id": "D"}));
+    let r = run(&mut s, "sketch.constraint.coincident", json!({"a": "D", "b": "B"}));
+    assert!(r.get("constraint").is_some(), "expression-referenced point stays protected: {r}");
+    assert!(sketch(&s).resolve_point("B").is_some(), "point B still exists for C's expression");
+}
+
+/// A point given an `id` that lands on an existing point keeps its id: it is made coincident
+/// with that point, not merged into it, so later commands can name it (#24863).
+#[test]
+fn a_point_with_an_id_landing_on_a_point_keeps_its_id() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [1, 2], "id": "first"}));
+    let r = run(&mut s, "sketch.point", json!({"point": [1, 2], "id": "second"}));
+    assert_eq!(r["point"], "second", "{r}");
+    let k = r["constraints"].as_array().unwrap();
+    assert_eq!(k.len(), 1, "one coincident with `first`: {r}");
+    let sk = sketch(&s);
+    let (a, b) = (sk.resolve_point("first").unwrap(), sk.resolve_point("second").unwrap());
+    assert_ne!(a, b, "two points");
+    let c = sk.constraints.iter().find(|c| c.id == k[0].as_str().unwrap()).unwrap();
+    assert!(matches!(c.kind, ConstraintKind::Coincident { p, q } if [p, q] == [a, b] || [p, q] == [b, a]), "{:?}", c.kind);
+
+    // The issue's script runs through: `second` can be dimensioned, and stays on `first`.
+    // `third` starts 8 mm away, so only the solved dimension brings it to 4.
+    run(&mut s, "sketch.point", json!({"point": [9, 2], "id": "third"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["second", "third"], "value": "4", "type": "distance"}));
+    assert_eq!(d["sketch"]["solved"], true, "{d}");
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Distance { .. })), "the dimension is kept: {d}");
+    let at = |id: &str| sk.points[sk.resolve_point(id).unwrap()].pos;
+    assert!((at("second").dist(at("third")) - 4.0).abs() < 1e-9, "{:?} {:?}", at("second"), at("third"));
+    assert!(at("first").dist(at("second")) < 1e-9);
+}
+
+#[test]
+fn saved_sketch_with_coincident_constraints_replays_unchanged() {
+    let mut s = new_sketch();
+    let sid = s.active_sketch.unwrap();
+    // Construct a legacy-style closed triangle whose three corners use separate endpoints tied by
+    // explicit Coincident constraints (as saved by designs created before point merging).
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let l2 = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 15]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let l3 = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 15], [0, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let mut doc = (*s.doc).clone();
+    {
+        let sk = doc.sketch_mut(sid).unwrap();
+        let (a0, a1) = sk.curves[sk.curve_index(&l1).unwrap()].kind.ends().unwrap();
+        let (b0, b1) = sk.curves[sk.curve_index(&l2).unwrap()].kind.ends().unwrap();
+        let (c0, c1) = sk.curves[sk.curve_index(&l3).unwrap()].kind.ends().unwrap();
+        assert_ne!(a1, b0);
+        assert_ne!(b1, c0);
+        assert_ne!(c1, a0);
+        for (id, p, q) in [("k_legacy_1", a1, b0), ("k_legacy_2", b1, c0), ("k_legacy_3", c1, a0)] {
+            sk.constraints.push(solidcraft_sketch::Constraint {
+                id: id.into(),
+                kind: ConstraintKind::Coincident { p, q },
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+            });
+        }
+    }
+    s.set_doc(doc);
+    s.refresh();
+    let saved = s.doc.to_json();
+    let before = sketch(&s);
+    let before_coinc: Vec<String> =
+        before.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Coincident { .. })).map(|c| c.id.clone()).collect();
+    assert_eq!(before_coinc, vec!["k_legacy_1", "k_legacy_2", "k_legacy_3"]);
+
+    // Reload the saved design into a cold session and replay from scratch.
+    let mut cold = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), ..Default::default() };
+    cold.refresh();
+    assert_eq!(cold.doc.to_json(), saved, "saved design JSON replays without mutation");
+    let state = cold.model.state();
+    let replayed = state.sketch(sid).unwrap();
+    assert!(replayed.report.ok(), "replayed legacy sketch solves cleanly: {:?}", replayed.report);
+    assert_eq!(replayed.sketch.points.len(), before.points.len(), "legacy points are not retroactively merged on load");
+    for (p_after, p_before) in replayed.sketch.points.iter().zip(before.points.iter()) {
+        assert_eq!(p_after.id, p_before.id);
+        assert!(p_after.pos.dist(p_before.pos) < 1e-12, "point {} moved: {:?} vs {:?}", p_before.id, p_after.pos, p_before.pos);
+    }
+    assert_eq!(replayed.sketch.curves, before.curves, "curve endpoint indices stay identical");
+    assert_eq!(replayed.sketch.constraints, before.constraints, "legacy Coincident constraints stay intact");
+    let total_area: f64 = replayed.profiles.iter().map(|p| p.area.abs()).sum();
+    assert!((total_area - 75.0).abs() < 1e-6, "replayed triangle profile area unchanged: {total_area}");
+}
+
+#[test]
+fn detach_point_on_circle_centre_respects_distance_and_explicit_offset() {
+    let mut s = new_sketch();
+    let c1 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 5}))["curves"])[0].clone();
+    let c2 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 5}))["curves"])[0].clone();
+    let shared_zero = {
+        let sk = sketch(&s);
+        let p = sk.resolve_point(&format!("{c1}.center")).unwrap();
+        assert_eq!(Some(p), sk.resolve_point(&format!("{c2}.center")));
+        sk.points[p].id.clone()
+    };
+    run(&mut s, "sketch.detach_point", json!({"curve": c2, "point": shared_zero, "distance": 0.0}));
+    let sk = sketch(&s);
+    assert_ne!(sk.resolve_point(&format!("{c1}.center")), sk.resolve_point(&format!("{c2}.center")));
+    assert!(sk.point(sk.resolve_point(&format!("{c2}.center")).unwrap()).unwrap().dist(Vec2::new(10.0, 0.0)) < 1e-9);
+
+    let c3 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 5}))["curves"])[0].clone();
+    let c4 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 5}))["curves"])[0].clone();
+    let shared_dist = {
+        let sk = sketch(&s);
+        let p = sk.resolve_point(&format!("{c3}.center")).unwrap();
+        assert_eq!(Some(p), sk.resolve_point(&format!("{c4}.center")));
+        sk.points[p].id.clone()
+    };
+    run(&mut s, "sketch.detach_point", json!({"curve": c4, "point": shared_dist, "distance": 3.0}));
+    let sk = sketch(&s);
+    assert_ne!(sk.resolve_point(&format!("{c3}.center")), sk.resolve_point(&format!("{c4}.center")));
+    assert!(
+        sk.point(sk.resolve_point(&format!("{c4}.center")).unwrap()).unwrap().dist(Vec2::new(30.0, 0.0)) < 1e-9,
+        "non-zero distance on a circle centre must not jump along its circumference"
+    );
+
+    let c5 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}))["curves"])[0].clone();
+    let c6 = ids(&run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}))["curves"])[0].clone();
+    let shared_off = {
+        let sk = sketch(&s);
+        let p = sk.resolve_point(&format!("{c5}.center")).unwrap();
+        assert_eq!(Some(p), sk.resolve_point(&format!("{c6}.center")));
+        sk.points[p].id.clone()
+    };
+    run(&mut s, "sketch.detach_point", json!({"curve": c6, "point": shared_off, "offset": [2.0, -1.0]}));
+    let sk = sketch(&s);
+    assert_ne!(sk.resolve_point(&format!("{c5}.center")), sk.resolve_point(&format!("{c6}.center")));
+    assert!(sk.point(sk.resolve_point(&format!("{c6}.center")).unwrap()).unwrap().dist(Vec2::new(52.0, -1.0)) < 1e-9);
+}
+
+#[test]
+fn unlink_curve_group_removes_one_curve_and_relinks_the_rest() {
+    let mut s = new_sketch();
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let l2 = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 5], [15, 5]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let l3 = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.equal", json!({"a": l1, "b": l2}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": l2, "b": l3}));
+
+    let unlinked_eq = run(&mut s, "sketch.unlink_curve_group", json!({"curve": l2, "kind": "equal"}));
+    assert_eq!(ids(&unlinked_eq["removed"]).len(), 2, "{unlinked_eq}");
+    assert_eq!(ids(&unlinked_eq["added"]).len(), 1, "{unlinked_eq}");
+    let sk = sketch(&s);
+    let (i1, i2, i3) = (sk.curve_index(&l1).unwrap(), sk.curve_index(&l2).unwrap(), sk.curve_index(&l3).unwrap());
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { a, b } if a == i2 || b == i2)));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { a, b } if (a, b) == (i1, i3) || (a, b) == (i3, i1))));
+
+    run(&mut s, "sketch.constraint.parallel", json!({"a": l1, "b": l2}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": l2, "b": l3}));
+    let unlinked_par = run(&mut s, "sketch.unlink_curve_group", json!({"curve": l2, "kind": "parallel"}));
+    assert_eq!(ids(&unlinked_par["removed"]).len(), 2, "{unlinked_par}");
+    assert_eq!(ids(&unlinked_par["added"]).len(), 1, "{unlinked_par}");
+    let sk = sketch(&s);
+    let (i1, i2, i3) = (sk.curve_index(&l1).unwrap(), sk.curve_index(&l2).unwrap(), sk.curve_index(&l3).unwrap());
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if a == i2 || b == i2)));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a, b) == (i1, i3) || (a, b) == (i3, i1))));
+}
+
+/// Horizontal and Vertical on their own go the way they say, not the nearer way that
+/// Horizontal/Vertical picks: a line drawn nearly vertical can be made horizontal, and two points
+/// nearly level can be put one above the other. Their length and first end stay where they were.
+#[test]
+fn horizontal_and_vertical_go_the_way_they_say() {
+    for (id, from, to) in [("sketch.constraint.horizontal", [10.0, 10.0], [13.0, 40.0]), ("sketch.constraint.vertical", [10.0, 10.0], [40.0, 13.0])] {
+        let horizontal = id.ends_with(".horizontal");
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [from, to], "infer": false, "connect": false}));
+        run(&mut s, id, json!({"line": "l1"}));
+        let sk = sketch(&s);
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Horizontal { .. }) == horizontal
+                && matches!(c.kind, ConstraintKind::Horizontal { .. } | ConstraintKind::Vertical { .. })),
+            "{id}"
+        );
+        let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
+        let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+        let d = b - a;
+        if horizontal {
+            assert!(d.y.abs() < 1e-6, "{id}: {a:?} {b:?}");
+        } else {
+            assert!(d.x.abs() < 1e-6, "{id}: {a:?} {b:?}");
+        }
+        // A mode the combined command would read is not one these take: the command decides.
+        let mut s = new_sketch();
+        run(&mut s, "sketch.point", json!({"point": [0, 20], "id": "p", "connect": false}));
+        run(&mut s, "sketch.point", json!({"point": [30, 21], "id": "q", "connect": false}));
+        run(&mut s, id, json!({"points": ["p", "q"]}));
+        let sk = sketch(&s);
+        let (p, q) = (sk.point(sk.resolve_point("p").unwrap()).unwrap(), sk.point(sk.resolve_point("q").unwrap()).unwrap());
+        let kind = &sk.constraints.last().unwrap().kind;
+        if horizontal {
+            assert!(matches!(kind, ConstraintKind::HorizontalPoints { .. }) && (p.y - q.y).abs() < 1e-6, "{id}: {p:?} {q:?}");
+        } else {
+            assert!(matches!(kind, ConstraintKind::VerticalPoints { .. }) && (p.x - q.x).abs() < 1e-6, "{id}: {p:?} {q:?}");
+        }
+    }
+}
+
+/// Horizontal on a line running the other way, exactly vertical or nearly, and Vertical on one
+/// lying flat, turn the line keeping its length (it would otherwise shrink to its short extent,
+/// or to nothing): about its middle when both ends are free, about a fixed end when one is.
+#[test]
+fn horizontal_and_vertical_turn_a_line_running_the_other_way_keeping_its_length() {
+    for (id, to) in [
+        ("sketch.constraint.horizontal", [10.0, 40.0]),
+        ("sketch.constraint.horizontal", [13.0, 40.0]),
+        ("sketch.constraint.vertical", [40.0, 10.0]),
+        ("sketch.constraint.vertical", [40.0, 13.0]),
+    ] {
+        for fixed_start in [false, true] {
+            let horizontal = id.ends_with(".horizontal");
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[10.0, 10.0], to], "infer": false, "connect": false}));
+            if fixed_start {
+                run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+            }
+            let length = (Vec2::new(to[0], to[1]) - Vec2::new(10.0, 10.0)).len();
+            run(&mut s, id, json!({"line": "l1"}));
+            let sk = sketch(&s);
+            let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
+            let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+            let d = b - a;
+            let case = format!("{id} to {to:?}, fixed start {fixed_start}: {a:?} {b:?}");
+            assert!((d.len() - length).abs() < 1e-6, "{case}: length {} not {length}", d.len());
+            assert!(if horizontal { d.y.abs() < 1e-6 && d.x > 0.0 } else { d.x.abs() < 1e-6 && d.y > 0.0 }, "{case}");
+            if fixed_start {
+                assert!((a - Vec2::new(10.0, 10.0)).len() < 1e-9, "{case}: the fixed end stays");
+            } else {
+                let middle = (Vec2::new(to[0], to[1]) + Vec2::new(10.0, 10.0)) * 0.5;
+                assert!(((a + b) * 0.5 - middle).len() < 1e-6, "{case}: turned about its middle");
+            }
+        }
+    }
+}
+
+/// A selection the combined tool takes, Horizontal and Vertical take too, without a `mode`: one
+/// line, two points, or a point and a line (aligned with the line's middle).
+#[test]
+fn horizontal_and_vertical_take_the_selection_without_a_mode() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 10]], "infer": false, "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [5, 30], "id": "p", "connect": false}));
+    let line = crate::Sel::SketchCurve { id: "l1".into(), sketch: None };
+    let point = crate::Sel::SketchPoint { id: "p".into() };
+    for id in ["sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+        let spec = crate::find_command(id).unwrap();
+        s.selection = vec![line.clone()];
+        assert_eq!(spec.for_selection(&s), Some(json!({"line": "l1"})), "{id}");
+        s.selection = vec![point.clone(), line.clone()];
+        assert_eq!(spec.for_selection(&s), Some(json!({"points": ["p", {"midpoint": "l1"}]})), "{id}");
+        s.selection = vec![point.clone(), crate::Sel::SketchPoint { id: "l1.start".into() }];
+        assert_eq!(spec.for_selection(&s), Some(json!({"points": ["p", "l1.start"]})), "{id}");
+    }
+    // The vertical one runs on the point and line: the point goes above the line's middle.
+    s.selection = vec![point, line];
+    let p = crate::find_command("sketch.constraint.vertical").unwrap().for_selection(&s).unwrap();
+    run(&mut s, "sketch.constraint.vertical", p);
+    let sk = sketch(&s);
+    let at = sk.point(sk.resolve_point("p").unwrap()).unwrap();
+    let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
+    let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+    assert!((at.x - (a.x + b.x) / 2.0).abs() < 1e-6, "{at:?} {a:?} {b:?}");
+}
+
+/// Two points and an origin axis, selected in any order, take Symmetry about the axis: the
+/// sketch's own `x` / `y` it lies along. An axis that isn't one of them, or an `x` / `y` id that a
+/// curve of the sketch has, gives nothing, as the tool doesn't take that axis either.
+#[test]
+fn symmetry_takes_two_points_and_an_origin_axis_from_the_selection() {
+    use crate::Sel;
+    let spec = crate::find_command("sketch.constraint.symmetry").unwrap();
+    let axis = |name: &str| Sel::Axis { name: name.into() };
+    let point = |id: &str| Sel::SketchPoint { id: id.into() };
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    for (name, line) in [("Y", "y"), ("X", "x")] {
+        for order in [[0, 1, 2], [0, 2, 1], [2, 0, 1]] {
+            let picks = [point("p"), point("q"), axis(name)];
+            s.selection = order.iter().map(|i| picks[*i].clone()).collect();
+            assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": line})), "{name} {order:?}");
+        }
+    }
+    s.selection = vec![point("p"), point("q"), axis("Y")];
+    let params = spec.for_selection(&s).unwrap();
+    run(&mut s, "sketch.constraint.symmetry", params);
+    let sk = sketch(&s);
+    let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+    let (p, q) = (at("p"), at("q"));
+    assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the Y axis: {p:?} {q:?}");
+    // The Z axis runs through an XY sketch, not along it.
+    s.selection = vec![point("p"), point("q"), axis("Z")];
+    assert_eq!(spec.for_selection(&s), None);
+
+    // In an XZ sketch the Z axis is the sketch's own y.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    s.selection = vec![axis("Z"), point("p"), point("q")];
+    assert_eq!(spec.for_selection(&s), Some(json!({"a": "p", "b": "q", "line": "y"})));
+
+    // A sketch 10 above XY: the Y axis lies outside it.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    s.selection = vec![point("p"), point("q"), axis("Y")];
+    assert_eq!(spec.for_selection(&s), None);
+
+    // A line with the id `y`: the command would read that line, not the axis.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [10, 5], "id": "p"}));
+    run(&mut s, "sketch.point", json!({"point": [-12, -3], "id": "q"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]], "ids": ["y"]}));
+    s.selection = vec![point("p"), point("q"), axis("Y")];
+    assert_eq!(spec.for_selection(&s), None);
+}
+
+/// Pre-selecting an external model edge/vertex or another sketch's curve/point alongside active
+/// sketch geometry produces constraint parameters that project the external entity in one undo
+/// step (#25898). Selecting external entities alone never produces a constraint.
+#[test]
+fn constraints_project_preselected_external_edges_and_vertices() {
+    use crate::Sel;
+    use solidcraft_kernel::api::record::Vec3;
+
+    // A 40x30x20 box ([0..40] x [0..30] x [0..20]) with a sketch on its top face (z = 20) plus an
+    // earlier reference sketch.
+    let setup = || -> (Session, Sel, Sel, Sel, Sel, u64) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Box"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
+        let earlier = s.active_sketch.unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[5, -10], [25, -10]], "ids": ["ref_l"], "infer": false}));
+        run(&mut s, "sketch.point", json!({"point": [12, -10], "id": "ref_p"}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [15, 9]], "ids": ["l1"], "infer": false}));
+        run(&mut s, "sketch.line", json!({"points": [[22, 6], [27, 13]], "ids": ["l2"], "infer": false}));
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 12], "radius": 4, "ids": ["c1"]}));
+        run(&mut s, "sketch.point", json!({"point": [10, 18], "id": "p1"}));
+        run(&mut s, "sketch.point", json!({"point": [14, 10], "id": "p2"}));
+
+        let top_edge = Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(20.0, 30.0, 20.0) };
+        let corner_vertex = Sel::Vertex { body: "Box".into(), point: Vec3::new(40.0, 30.0, 20.0) };
+        let ext_curve = Sel::ExternalSketchCurve { sketch: earlier, id: "ref_l".into() };
+        let ext_point = Sel::ExternalSketchPoint { sketch: earlier, id: "ref_p".into() };
+        (s, top_edge, corner_vertex, ext_curve, ext_point, earlier)
+    };
+
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: None };
+    let point = |id: &str| Sel::SketchPoint { id: id.into() };
+
+    // External entities alone never produce constraint parameters.
+    let (mut s, edge, vertex, ext_curve, ext_point, earlier) = setup();
+    let other_edge = Sel::Edge { body: "Box".into(), index: 1, point: Vec3::new(40.0, 15.0, 20.0) };
+    let other_vertex = Sel::Vertex { body: "Box".into(), point: Vec3::new(0.0, 30.0, 20.0) };
+    for cmd in [
+        "sketch.constraint.coincident",
+        "sketch.constraint.parallel",
+        "sketch.constraint.perpendicular",
+        "sketch.constraint.collinear",
+        "sketch.constraint.equal",
+        "sketch.constraint.tangent",
+        "sketch.constraint.concentric",
+        "sketch.constraint.midpoint",
+        "sketch.constraint.horizontal_vertical",
+        "sketch.constraint.horizontal",
+        "sketch.constraint.vertical",
+        "sketch.constraint.curvature",
+        "sketch.constraint.symmetry",
+        "sketch.constraint.fix",
+    ] {
+        let spec = crate::find_command(cmd).unwrap();
+        for external_only in [
+            vec![edge.clone()],
+            vec![edge.clone(), other_edge.clone()],
+            vec![vertex.clone(), other_vertex.clone()],
+            vec![ext_curve.clone(), edge.clone()],
+            vec![ext_point.clone(), vertex.clone()],
+            vec![edge.clone(), other_edge.clone(), ext_curve.clone()],
+        ] {
+            s.selection = external_only;
+            assert_eq!(spec.for_selection(&s), None, "{cmd} must not accept external-only selection");
+        }
+    }
+    // Fix never accepts an external entity even when mixed with a sketch entity.
+    s.selection = vec![curve("l1"), edge.clone()];
+    assert_eq!(crate::find_command("sketch.constraint.fix").unwrap().for_selection(&s), None);
+
+    // Every constraint accepts pre-selected external geometry alongside active sketch geometry
+    // and applies cleanly via `execute`.
+    let cases: Vec<(&str, Vec<Sel>)> = vec![
+        ("sketch.constraint.coincident", vec![point("p1"), edge.clone()]),
+        ("sketch.constraint.coincident", vec![edge.clone(), point("p1")]),
+        ("sketch.constraint.coincident", vec![point("p1"), vertex.clone()]),
+        ("sketch.constraint.coincident", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.coincident", vec![point("p1"), ext_curve.clone()]),
+        ("sketch.constraint.coincident", vec![point("p1"), ext_point.clone()]),
+        ("sketch.constraint.parallel", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.parallel", vec![edge.clone(), curve("l1")]),
+        ("sketch.constraint.parallel", vec![curve("l1"), Sel::SketchCurve { id: "ref_l".into(), sketch: Some(earlier) }]),
+        ("sketch.constraint.perpendicular", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.collinear", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.equal", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.equal", vec![curve("l1"), curve("l2"), edge.clone()]),
+        ("sketch.constraint.tangent", vec![curve("c1"), edge.clone()]),
+        ("sketch.constraint.concentric", vec![curve("c1"), vertex.clone()]),
+        ("sketch.constraint.midpoint", vec![point("p1"), edge.clone()]),
+        ("sketch.constraint.midpoint", vec![curve("l1"), edge.clone()]),
+        ("sketch.constraint.horizontal_vertical", vec![point("p1"), vertex.clone()]),
+        ("sketch.constraint.horizontal", vec![point("p1"), vertex.clone()]),
+        ("sketch.constraint.vertical", vec![point("p1"), ext_point.clone()]),
+        ("sketch.constraint.horizontal", vec![point("p1"), ext_curve.clone()]),
+        ("sketch.constraint.vertical", vec![point("p1"), edge.clone()]),
+        ("sketch.constraint.horizontal_vertical", vec![point("p1"), ext_curve.clone()]),
+        ("sketch.constraint.symmetry", vec![point("p1"), point("p2"), edge.clone()]),
+        ("sketch.constraint.symmetry", vec![point("p1"), edge.clone(), point("p2")]),
+        ("sketch.constraint.symmetry", vec![edge.clone(), point("p1"), point("p2")]),
+    ];
+    for (cmd, sel) in cases {
+        let (mut s, _, _, _, _, _) = setup();
+        let links_before = sketch(&s).links.len();
+        s.selection = sel.clone();
+        let params = crate::find_command(cmd).unwrap().for_selection(&s).unwrap_or_else(|| panic!("{cmd} rejected {sel:?}"));
+        run(&mut s, cmd, params);
+        let sk = sketch(&s);
+        assert!(sk.links.len() > links_before, "{cmd} should project external selection into the sketch");
+        assert!(!sk.constraints.is_empty(), "{cmd} should add a constraint");
+    }
+
+    // Concentric with a circular external edge on a cylinder.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [3, 4], "radius": 5, "ids": ["c1"]}));
+    let rim = Sel::Edge { body: "Cyl".into(), index: 0, point: Vec3::new(10.0, 0.0, 20.0) };
+    s.selection = vec![curve("c1"), rim];
+    let params = crate::find_command("sketch.constraint.concentric").unwrap().for_selection(&s).unwrap();
+    run(&mut s, "sketch.constraint.concentric", params);
+    let centre = at(&s, "c1.center");
+    assert!(centre.dist(Vec2::ZERO) < 1e-6, "circle moved onto cylinder axis: {centre:?}");
+
+    // Curvature (G2) between an active spline and an external edge meeting at an endpoint:
+    // projection creates a distinct point index, so Smooth ties the endpoints and solves cleanly.
+    let (mut s, edge, _, _, _, _) = setup();
+    let sp = ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 30], [-5, 32], [-10, 36], [-15, 45]]}))["curves"])[0].clone();
+    s.selection = vec![curve(&sp), edge];
+    let params = crate::find_command("sketch.constraint.curvature").unwrap().for_selection(&s).unwrap();
+    let res = run(&mut s, "sketch.constraint.curvature", params);
+    assert_eq!(res["sketch"]["solved"], true, "{res}");
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Smooth { .. })));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { .. })));
+    // G2 to the horizontal edge y = 30 brings the spline's first two interior control points onto y = 30.
+    let c = sk.curves.iter().find(|c| c.id == sp).unwrap();
+    if let solidcraft_sketch::CurveKind::Spline { pts, .. } = &c.kind {
+        for &pi in &pts[..3] {
+            let pt = sk.point(pi).unwrap();
+            assert!((pt.y - 30.0).abs() < 1e-4, "G2 should flatten spline onto y=30: {pt:?}");
+        }
+    } else {
+        panic!("expected spline");
+    }
 }

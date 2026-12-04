@@ -208,7 +208,7 @@ impl Jobs {
         prepared: solidcraft_render::job::PreparedSubmission,
         replace: bool,
         shot: Option<String>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         self.try_start_prepared(revision, &mut Some(prepared), replace, shot)
     }
 
@@ -218,7 +218,7 @@ impl Jobs {
         slot: &mut Option<solidcraft_render::job::PreparedSubmission>,
         replace: bool,
         shot: Option<String>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         self.try_start_prepared_inner(revision, slot, replace, shot, None)
     }
     pub(crate) fn try_start_prepared_inner(
@@ -228,7 +228,7 @@ impl Jobs {
         replace: bool,
         shot: Option<String>,
         ticket: Option<crate::render_preparation::batch::Ticket>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         let prepared = slot.as_ref().ok_or_else(|| JobError::new(ErrorCode::InvalidRequest, "prepared render was already consumed"))?;
         let batch_next = if let Some(ticket) = ticket {
             let native = self
@@ -262,6 +262,7 @@ impl Jobs {
             return Err(JobError::new(ErrorCode::WrongOwner, "prepared render host changed before enqueue"));
         }
         prepared.check_cancel()?;
+        let mut replaced = Vec::new();
         if replace {
             for job in self.live.drain(..) {
                 let mut status = job.handle.cancel()?;
@@ -270,6 +271,10 @@ impl Jobs {
                 // publication; the host can finish releasing its buffers asynchronously.
                 if !status.progress.phase.terminal() {
                     status.progress.phase = Phase::Cancelled;
+                }
+                if status.progress.phase == Phase::Cancelled {
+                    replaced.push(status.job);
+                    status.error = Some(JobError::new(ErrorCode::Cancelled, "render job was replaced by a new render"));
                 }
                 self.history.push_back(status);
             }
@@ -297,7 +302,7 @@ impl Jobs {
             }
             self.batch_job = Some(status.job);
         }
-        Ok(status)
+        Ok((status, replaced))
     }
 
     pub(crate) fn regrade(
@@ -392,6 +397,23 @@ impl Jobs {
         self.history.iter().find(|s| s.job == id).cloned().ok_or_else(|| JobError::new(ErrorCode::UnknownJob, "render job is no longer retained"))
     }
 
+    /// The job submitted last that has ended, whether it has an image or not: `render.export` asks
+    /// this before taking a selected result without a named job, because while the newest render
+    /// ended without one the selected result is an older picture (#23754).
+    ///
+    /// Newest by `serial`, not by which entry sits last. `collect` appends in the order live jobs
+    /// turn terminal, so a job cancelled while still queued is retained ahead of a job that was
+    /// already running and completes after it: measured in one history as
+    /// `[(2, Cancelled), (1, Completed)]`. Reading the last entry there calls the older job the
+    /// newest, and an unnamed export writes the image the guard exists to refuse.
+    pub(crate) fn newest_terminal(&self) -> Option<JobStatus> {
+        self.history
+            .iter()
+            .filter(|status| status.progress.phase.terminal())
+            .max_by(|a, b| (a.job.session, a.job.serial, a.job.generation).cmp(&(b.job.session, b.job.serial, b.job.generation)))
+            .cloned()
+    }
+
     pub(crate) fn pin(&mut self, id: Option<JobId>) -> Result<Option<solidcraft_render::job::FrameInfo>, JobError> {
         self.collect()?;
         let Some(id) = id else {
@@ -423,7 +445,21 @@ impl Jobs {
     }
 
     pub(crate) fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
+        self.check_owner(id)?;
         self.collect()?;
+        // A retained terminal status is still a known job, even when its
+        // image handle was released. Report why no image can be exported.
+        if let Some(status) = self.history.iter().find(|status| status.job == id) {
+            match status.progress.phase {
+                Phase::Cancelled => {
+                    return Err(status.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::Cancelled, "render job was cancelled")));
+                }
+                Phase::Failed => {
+                    return Err(status.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::NotCompleted, "render job failed")));
+                }
+                _ => {}
+            }
+        }
         self.handle(id)?.frame()?.ok_or_else(|| JobError::new(ErrorCode::NotCompleted, "render has no completed image"))
     }
 }
@@ -725,6 +761,36 @@ mod displayed_result_tests {
         }
         panic!("bounded result fixture did not finish")
     }
+
+    /// The history is appended in the order live jobs turn terminal, not the order they were
+    /// submitted: a job cancelled while still queued enters it ahead of a job that was already
+    /// running, and that job's own status lands after it once it completes. The newest render the
+    /// export guard asks about is the one submitted last, whichever of the two ended first (#23754).
+    #[test]
+    fn newest_terminal_reads_submission_order_where_the_history_records_ending_order() {
+        let mut s = crate::Session::default();
+        let host = CpuHost::cooperative();
+        s.set_render_job_host(Some(host.clone())).unwrap();
+        let running = complete(&mut s, [200, 0, 0]);
+        let queued = complete(&mut s, [0, 200, 0]);
+        s.render_jobs.collect().unwrap();
+        assert!(queued.serial > running.serial, "the second job was submitted later");
+        // The history as that interleaving fills it: the queued job retained as cancelled first,
+        // the job that had been running completing afterwards and landing behind it.
+        let cancelled = {
+            let mut status = s.render_jobs.status(queued).unwrap();
+            status.progress.phase = Phase::Cancelled;
+            status.error = Some(JobError::new(ErrorCode::Cancelled, "cancelled while still queued"));
+            status.frame = None;
+            status
+        };
+        let completed = s.render_jobs.status(running).unwrap();
+        s.render_jobs.history = VecDeque::from([cancelled, completed]);
+        let newest = s.render_jobs.newest_terminal().unwrap();
+        assert_eq!(newest.job, queued, "the job submitted last, not the one that ended last");
+        assert_eq!(newest.progress.phase, Phase::Cancelled, "and it is a render left without an image");
+    }
+
     #[test]
     fn explicit_display_pin_selects_exact_bytes_within_bounded_retention() {
         let mut s = crate::Session::default();

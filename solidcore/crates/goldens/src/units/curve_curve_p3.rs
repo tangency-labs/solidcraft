@@ -20,8 +20,7 @@
 //! (`SmCurve::Length`), the ray point solves and property solves that reach
 //! `SmCurve::LocalPropertyAnalysis`, and every curve/curve solve and intersection
 //! (`SmFindCCNormalENFO::Evaluate`, `SmCCIntersectENFO::Evaluate`). `CrvsFixGaps`
-//! cases that delete a duplicate curve (a use after free upstream, see
-//! `plan/findings.md`) are generated and record the port's result.
+//! cases that delete a duplicate curve (a use after free upstream) are generated and record the port's result.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +52,7 @@ use crate::case::CaseContext;
 use crate::cases::contract::{self as contract, Limits};
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 3000;
@@ -693,7 +693,7 @@ fn leaves(tree: &Tree<Obj>) -> Result<Vec<NodeId>, HarnessError> {
 
 #[allow(clippy::too_many_lines)]
 fn rust(op: &OpIn) -> Result<Output, HarnessError> {
-    let k = Kernel::default();
+    let k = crate::runner_kernel();
     let mut o: Vec<f64> = Vec::new();
     match op {
         OpIn::Normal { curves } => {
@@ -721,7 +721,11 @@ fn rust(op: &OpIn) -> Result<Output, HarnessError> {
         OpIn::ArcLength { curve, start, len } => {
             let c = build(curve)?;
             let r = tri!(o, c.find_parameter_at_arc_length(&k, *start, *len));
-            o.extend([f64::from(r.status()), r.end_param, b(r.past_end)]);
+            o.extend([
+                f64::from(crate::output::arc_length_status(&r)),
+                r.end_param,
+                b(r.past_end),
+            ]);
         }
         OpIn::PcExtrema {
             curve,
@@ -1259,7 +1263,7 @@ fn gen_polygon(rng: &mut Rng, k: usize) -> Vec<[f64; 3]> {
                 a = -a;
             }
             let rr = r * rng.uniform(0.7, 1.3);
-            add(c, add(scale3(x, rr * a.cos()), scale3(y, rr * a.sin())))
+            add(c, add(scale3(x, rr * det::cos(a)), scale3(y, rr * det::sin(a))))
         })
         .collect()
 }
@@ -1722,6 +1726,10 @@ impl UnitDiff for Runner {
 }
 
 #[cfg(test)]
+#[path = "curve_curve_p3/area_normal.rs"]
+mod area_normal;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
@@ -1753,7 +1761,7 @@ mod tests {
 
     /// One bound hit cannot establish a minimum while another parameter remains free.
     #[test]
-    fn review_projected_minimum_requires_stationarity_or_a_known_failure() {
+    fn review_projected_minimum_requires_stationarity_or_refusal() {
         let case = crate::case::regression_case(&Runner, "gen0607");
         let input: OpIn = case.parse().unwrap();
         let OpIn::CurveSolve {
@@ -1816,12 +1824,9 @@ mod tests {
         };
         let stationary = meets_bound_condition(u, *ivl1, project(direction))
             && meets_bound_condition(v, *ivl2, -project(derivative));
-        let known =
-            crate::golden::known_failing(&crate::golden::default_dir(), Runner.id()).unwrap();
         assert!(
-            stationary || known.contains_key(&case.name),
-            "accepted projected pair ({u}, {v}) violates constrained stationarity; \
-             it must be repaired or recorded as known wrong, never blessed"
+            stationary,
+            "accepted projected pair ({u}, {v}) violates constrained stationarity"
         );
     }
 
@@ -1855,5 +1860,67 @@ mod tests {
             );
         }
         assert_eq!(stats.len(), 10);
+    }
+
+    // ---- WR-587: every blessed `Normal` row is its loop's area normal ----------------
+
+    /// Every committed `Normal` row (not only the ones the retirement moved) is certified by
+    /// [`area_normal::certify`](super::area_normal::certify): a success is the direction of the exact area vector
+    /// of the loop's samples within a derived rounding bound, a 1007 refusal an exact area
+    /// vector shorter than `SM_EFF_ZERO`. So the rows are right by construction, not by
+    /// comparison with the code that blessed them.
+    #[test]
+    fn wr587_every_normal_row_is_the_area_normal() {
+        use super::area_normal::{certify, Answer, Cert};
+        let ctx = CaseContext {
+            root: crate::case::repo_root(),
+            seeds: 16,
+        };
+        let cases = Runner.cases(&ctx).unwrap();
+        let golden = crate::golden::read(&crate::golden::default_dir(), Runner.id()).unwrap();
+        let k = Kernel::default();
+        let mut counts: BTreeMap<Cert, usize> = BTreeMap::new();
+        let mut deferred = 0;
+        for case in &cases {
+            let Ok(OpIn::Normal { curves }) = case.parse::<OpIn>() else {
+                continue;
+            };
+            let row = &golden[&case.name];
+            if !row["deferred"].is_null() {
+                deferred += 1;
+                continue;
+            }
+            // the run's own row, which must be the committed one (the golden stores its
+            // values rounded, so the certificate reads the run's)
+            let run = Runner.run_rust(case).unwrap();
+            assert!(
+                crate::golden::diff(row, &crate::golden::encode(&case.name, &run), Runner.abs_floors())
+                    .is_none(),
+                "{}: the run is not the committed row",
+                case.name
+            );
+            let status = run.ints["status"][0];
+            let out: Vec<f64> = run.values["out"].clone();
+            let answer = match status {
+                0 => Answer::Normal(Vec3::new(out[0], out[1], out[2])),
+                1007 => Answer::ZeroNormal,
+                _ => Answer::OtherRefusal,
+            };
+            let built: Vec<Curve> = curves.iter().map(|c| build(c).unwrap()).collect();
+            let cert = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                certify(&k, &built, answer)
+            }))
+            .unwrap_or_else(|_| panic!("{}: not the certified area normal", case.name));
+            if cert == Cert::SingleLinear {
+                // a single line's refusal is `SM_ERR`, not an area refusal's 1007
+                assert_eq!(status, 1001, "{}: a single line's status", case.name);
+            }
+            *counts.entry(cert).or_default() += 1;
+        }
+        eprintln!("WR-587 Normal rows by class: {counts:?}; deferred {deferred}");
+        assert_eq!(
+            format!("{counts:?}; deferred {deferred}"),
+            "{AreaNormal: 271, ZeroArea: 1, BelowEffZero: 2, SingleLinear: 28}; deferred 0"
+        );
     }
 }

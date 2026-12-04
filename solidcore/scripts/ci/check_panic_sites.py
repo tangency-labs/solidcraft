@@ -5,7 +5,7 @@ The workspace denies unwrap/expect/panic/indexing. What they miss: integer `/` a
 on a zero divisor), and std calls that panic on a bad index, length or bound (`Vec::remove`,
 `insert`, `chunks`/`windows`, `f64::clamp`, `swap`, `split_at`, ...) or on capacity overflow
 (`with_capacity`). Each such call in non-test library code of the crates applications use
-(CRATES) is listed in plan/panic-sites.tsv. A new site fails this check, unless a mechanical
+(CRATES) is listed in scripts/ci/panic-sites.tsv. A new site fails this check, unless a mechanical
 rule (AUTO_PROVEN: a literal `windows(2)`, `clamp(-1.0, 1.0)`, divisor) proves it cannot
 panic. A listed site that is gone is only reported: removing a site never fails a build, and
 the next `--update` drops its row.
@@ -42,11 +42,10 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-LIST = Path("plan/panic-sites.tsv")
+LIST = Path("scripts/ci/panic-sites.tsv")
 # solidcore and the STEP crates SolidCraft links (solidcore-step: SolidCraft's STEP reader,
-# moved in by tangency-labs/solidcraft#13979). nurbs-grid-mesh is not here: nothing depends on
-# it, and docs/layers.md has it merged into solidcore-tess and then deleted.
-CRATES = ["solidcore", "step-export", "solidcore-step", "solidcore-cadir"]
+# moved in by tangency-labs/solidcraft#13979).
+CRATES = ["solidcore", "solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-step-export", "solidcore-step", "solidcore-cadir"]
 COLUMNS = ["file", "fn", "pattern", "n", "status", "code", "reason"]
 
 # clippy `disallowed-methods` path -> pattern name. Only calls that can panic on their
@@ -104,7 +103,16 @@ LINTS = [
 # a non-zero literal divisor; the only other type with DivAssign/RemAssign is Vec3, allowed.
 DIVISION = {"/": "int-div", "%": "int-rem"}
 COMPOUND = re.compile(r"^[^=]*?([/%])=")
-SIDE_EFFECTS_ALLOWED = ["Vec3", "geom::vector3d::Vec3", "solidcore::geom::vector3d::Vec3"]
+SIDE_EFFECTS_ALLOWED = [
+    "Vec3",
+    "geom::vector3d::Vec3",
+    "solidcore::geom::vector3d::Vec3",
+    # as the layer crates above the kernel name it
+    "solidcore_kernel::geom::vector3d::Vec3",
+    "solidcore_kernel::Vec3",
+    "solidcore_kernel::math::Vec3",
+    "solidcore_kernel::geom::Vec3",
+]
 
 INT = r"(?:_?(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize))?"
 LIT = r"[1-9][0-9_]*" + INT
@@ -406,10 +414,16 @@ def keyed_sites(raw, read_source):
 
 def run_clippy(root):
     conf = (root / "clippy.toml").read_text()
-    if "disallowed-methods" in conf:
-        raise SystemExit("clippy.toml sets disallowed-methods; merge it into METHODS here first")
+    # The workspace's own disallowed methods (the platform's transcendental functions) stay in
+    # the list: their rows are merged with METHODS, and their sites map to no pattern, so none
+    # becomes a row.
+    own = re.search(r"^disallowed-methods = \[\n(.*?)^\]\n", conf, re.M | re.S)
+    if "disallowed-methods" in conf and own is None:
+        raise SystemExit("clippy.toml's disallowed-methods is not one `[ ... ]` block at line starts")
+    kept = own.group(1).rstrip().rstrip(",") + ",\n" if own else ""
+    conf = conf[: own.start()] + conf[own.end() :] if own else conf
     with tempfile.TemporaryDirectory() as tmp:
-        paths = ",\n".join(f'  "{p}"' for p in METHODS)
+        paths = kept + ",\n".join(f'  "{p}"' for p in METHODS)
         allowed = ", ".join(f'"{t}"' for t in SIDE_EFFECTS_ALLOWED)
         Path(tmp, "clippy.toml").write_text(
             f"{conf}\ndisallowed-methods = [\n{paths},\n]\n"
@@ -521,7 +535,7 @@ def check(current, listed, base=None, read_source=lambda f: ""):
             f"{r['file']}: new panic-prone call `{r['code']}` ({r['pattern']}) in {r['fn']}. "
             "Return a typed SolidError instead (checked arithmetic, .get(), a length check). "
             "If it provably cannot panic, run `python3 scripts/ci/check_panic_sites.py "
-            "--update` and mark its row in plan/panic-sites.tsv `proven` with the reason."
+            "--update` and mark its row in scripts/ci/panic-sites.tsv `proven` with the reason."
         )
     for r in listed:
         k = key(r)
@@ -542,7 +556,7 @@ def stale(current, listed):
     names = ", ".join(f"{r['file']} {r['fn']} {r['pattern']} #{r['n']}" for r in gone[:5])
     more = f" and {len(gone) - 5} more" if len(gone) > 5 else ""
     return (
-        f"{len(gone)} row(s) of plan/panic-sites.tsv no longer match a site ({names}{more}); "
+        f"{len(gone)} row(s) of scripts/ci/panic-sites.tsv no longer match a site ({names}{more}); "
         "`python3 scripts/ci/check_panic_sites.py --update` drops them."
     )
 
@@ -561,7 +575,7 @@ def ratchet(listed, base):
             spare[(r["pattern"], r["code"])] -= 1
             continue
         errors.append(
-            f"{r['file']}: plan/panic-sites.tsv gains an open row ({r['fn']} {r['pattern']} "
+            f"{r['file']}: scripts/ci/panic-sites.tsv gains an open row ({r['fn']} {r['pattern']} "
             f"`{r['code']}`). The list may only shrink: fix the call with a typed SolidError, "
             "or mark it `proven` with the reason it cannot panic."
         )

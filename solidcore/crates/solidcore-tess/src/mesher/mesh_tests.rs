@@ -16,7 +16,8 @@ use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{PoleCap, SplitSide, cap_fan, cap_ring, edges, on_edges, ring_off_boundary, size};
+use super::{Lenient, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
     body.to_record().expect("the body's record").0
@@ -29,7 +30,7 @@ fn sunk_ball() -> (brep::Brep, f64) {
     let plate = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).expect("plate");
     let ball = make_sphere([0.0, 0.0, 19.9], 20.0).expect("ball");
     let joined = boolean(plate, ball, BooleanOp::Union).expect("join").expect("a body");
-    (record(&joined), (2.0 * 60f64.powi(2) + 49.9f64.powi(2)).sqrt())
+    (record(&joined), (2.0 * det::powi(60f64, 2) + det::powi(49.9f64, 2)).sqrt())
 }
 
 fn sub(a: P, b: P) -> [f64; 3] {
@@ -49,7 +50,7 @@ fn length(a: [f64; 3]) -> f64 {
 fn smallest_angle([a, b, c]: [P; 3]) -> f64 {
     let at = |o: P, x: P, y: P| {
         let (u, v) = (sub(x, o), sub(y, o));
-        length(cross(u, v)).atan2(dot(u, v)).to_degrees()
+        det::atan2(length(cross(u, v)), dot(u, v)).to_degrees()
     };
     at(a, b, c).min(at(b, c, a)).min(at(c, a, b))
 }
@@ -108,7 +109,7 @@ fn a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles() {
 #[test]
 fn a_torus_on_the_mesh_path_keeps_its_angle() {
     let b = record(&make_torus([0.0; 3], 20.0, 5.0).expect("torus"));
-    let _ = shaped_in_3d(&b, (50f64.powi(2) * 2.0 + 10f64.powi(2)).sqrt(), "torus");
+    let _ = shaped_in_3d(&b, (det::powi(50f64, 2) * 2.0 + det::powi(10f64, 2)).sqrt(), "torus");
 }
 
 /// A box with its top edges rounded: the fillets are strips a few sides wide, curved across
@@ -117,6 +118,27 @@ fn a_torus_on_the_mesh_path_keeps_its_angle() {
 fn rounded_edges_on_the_mesh_path_keep_their_angle() {
     let name = "box_with_filleted_top";
     let _ = shaped_in_3d(&crate::fixtures::fixture(name), crate::fixtures::size_of(name), name);
+}
+
+/// Shaping at the edge budget can keep a complete mesh with poor angles.
+/// Required trim crossings must still be resolved. Either refusal keeps both
+/// incident faces on the same unchanged boundary.
+#[test]
+fn an_edge_at_the_node_budget_keeps_its_existing_boundary() {
+    let b = record(&make_box([0.0; 3], [10.0; 3]).expect("box"));
+    let edge = b.edges.iter().position(|e| matches!(e.curve, brep::Curve::Line { .. })).unwrap();
+    let mut nodes = edges::sample_edge(&b, edge, &size::Rules::new(0.01, 20.0, None), 100.0).unwrap();
+    let [lo, hi] = b.edges[edge].interval;
+    let ts: Vec<_> = (1..edges::MAX_EDGE_NODES).map(|i| lo + (hi - lo) * i as f64 / edges::MAX_EDGE_NODES as f64).collect();
+    let (last, fill) = ts.split_last().unwrap();
+    assert!(edges::insert_at(&b, edge, &mut nodes, fill).unwrap());
+    let before = nodes.params.clone();
+    assert_eq!(before.len(), edges::MAX_EDGE_NODES);
+    assert!(edges::insert_at(&b, edge, &mut nodes, fill).unwrap(), "existing parameters cost no nodes");
+    assert!(!edges::insert_at(&b, edge, &mut nodes, &[*last]).unwrap());
+    assert_eq!(nodes.params, before);
+    assert!(edges::insert_crossings(&b, edge, &mut nodes, &[*last]).is_err());
+    assert_eq!(nodes.params, before);
 }
 
 /// Two faces of one edge split the same side in a round: each gives its fraction in its own
@@ -211,10 +233,10 @@ fn a_ring_bounded_by_a_slit_loop_follows_its_boundary_on_the_mesh_path() {
     // the outer circle cuts off it, plus the segment each chord of the inner circle cuts off the
     // hole (r² (θ − sin θ) / 2 for a chord c of a circle of radius r, θ = 2 asin(c / 2r)).
     let segment = |r: f64, c: f64| {
-        let theta = 2.0 * (c / (2.0 * r)).min(1.0).asin();
-        0.5 * r * r * (theta - theta.sin())
+        let theta = 2.0 * det::asin((c / (2.0 * r)).min(1.0));
+        0.5 * r * r * (theta - det::sin(theta))
     };
-    let annulus = std::f64::consts::PI * (15.0f64.powi(2) - 10.0f64.powi(2));
+    let annulus = std::f64::consts::PI * (det::powi(15.0f64, 2) - det::powi(10.0f64, 2));
     let (mut bounded, mut slit) = (annulus, 0.0);
     for (&(i, j), &uses) in &sides {
         let c = length(sub(m.positions[i as usize], m.positions[j as usize]));
@@ -364,7 +386,7 @@ fn chords_moved_by_the_shaping_rounds_are_untangled_on_the_mesh_path() {
 #[test]
 fn a_box_on_the_mesh_path_keeps_its_angle_and_its_side() {
     let b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
-    let size = (20f64.powi(2) + 10f64.powi(2) + 5f64.powi(2)).sqrt();
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.01, size: Some(2.0), min_angle: 25.0 };
     let (plan, stats) = meshed(&b, &spec, size, None);
     assert!(stats.over_tolerance.is_empty(), "{:?}", stats.over_tolerance);
@@ -433,13 +455,27 @@ fn a_sliver_narrower_than_its_pole_reach_meshes_on_the_mesh_path() {
     assert_closed(&w, "sliver body");
 }
 
+/// SolidCraft #258: a coarse mesh of a small cylinder has two copies of its seam in
+/// parameter space, but each edge of the welded mesh still has exactly two triangles.
+#[test]
+fn a_small_cylinder_mesh_stays_closed_at_a_coarse_chord() {
+    let body = record(&make_cylinder([0.0; 3], 0.25, 2.0).expect("cylinder"));
+    for chord in [0.1, 0.5] {
+        let (plan, _) = meshed(&body, &MeshSpec::chord(chord), 4.5f64.sqrt(), None);
+        let (mesh, refused) = plan.welded().expect("welded cylinder");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(!mesh.triangles.is_empty());
+        assert_closed(&mesh, &format!("0.5 mm cylinder at chord {chord}"));
+    }
+}
+
 /// A cylinder's wall, shaped by its triangles in 3D, keeps 20 degrees (FieldCraft's trial at
 /// e728f90e: 0.08 degrees on a cylinder's side, shaped in (u, v) and then flipped toward the
 /// surface's normals as the display is).
 #[test]
 fn a_cylinder_wall_on_the_mesh_path_is_shaped() {
     let b = record(&make_cylinder([0.0; 3], 10.0, 20.0).expect("cylinder"));
-    let size = (20f64.powi(2) * 2.0 + 20f64.powi(2)).sqrt();
+    let size = (det::powi(20f64, 2) * 2.0 + det::powi(20f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.01, size: Some(2.0), min_angle: 25.0 };
     let (plan, stats) = meshed(&b, &spec, size, None);
     let (m, refused) = plan.evaluate();
@@ -452,6 +488,34 @@ fn a_cylinder_wall_on_the_mesh_path_is_shaped() {
     assert_nothing_folds(&m, "cylinder");
     let (w, _) = plan.welded().unwrap();
     assert_closed(&w, "cylinder");
+}
+
+/// The axial span is shorter than the imported vertex tolerance. Both circular
+/// rims are real boundaries and the cylinder has finite volume.
+#[test]
+fn a_short_cylinder_keeps_both_rims_when_its_vertices_have_a_larger_tolerance() {
+    let height = 0.00044;
+    let mut body = record(&make_cylinder([0.0; 3], 0.65, height).expect("cylinder"));
+    for vertex in &mut body.vertices {
+        vertex.tolerance = 0.0018;
+    }
+    let wall = body.faces.iter().position(|f| matches!(f.surface, brep::Surface::Cylinder { .. })).expect("cylinder wall");
+    let middle = body.faces[wall].domain.map(|[lo, hi]| lo.midpoint(hi));
+    let prepared = super::prepare(&body, 0.01, None, Purpose::Display, &[]).expect("cylinder boundaries");
+    // The cylinder's NURBS runs from one rim to the other along v, even within the boundary's pole tolerance.
+    assert!(!prepared.evals[wall].pole(middle, 1, prepared.boundaries[wall].reach), "the axial generator has two distinct ends");
+    let (plan, _) = meshed(&body, &MeshSpec::chord(0.01), 2.0, None);
+    let (mesh, refused) = plan.welded().expect("welded cylinder");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!mesh.triangles.is_empty(), "a solid cylinder needs triangles");
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &i in mesh.triangles.iter().flatten() {
+        let z = mesh.positions[i as usize].z;
+        lo = lo.min(z);
+        hi = hi.max(z);
+    }
+    assert!(lo.abs() < height * 1e-9 && (hi - height).abs() < height * 1e-9, "triangle heights {lo}..{hi}, expected 0..{height}");
+    assert_closed(&mesh, "short cylinder");
 }
 
 /// The kernel rig's `booleans/2928-join-cap-touching-lips-with-offset-walls`, its body `Base` as
@@ -521,7 +585,7 @@ fn a_sliver_narrower_than_the_chord_is_not_split_without_end_on_the_mesh_path() 
 #[test]
 fn a_size_function_gives_shorter_sides_where_it_asks() {
     let b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
-    let size = (20f64.powi(2) + 10f64.powi(2) + 5f64.powi(2)).sqrt();
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.01, size: Some(2.0), min_angle: 25.0 };
     let centre = P::new(10.0, 5.0, 5.0);
     let near = |p: P, r: f64| length(sub(p, centre)) < r;
@@ -566,7 +630,7 @@ fn the_mesh_path_gives_one_plan_on_any_number_of_threads() {
         plate = boolean(plate, hole, BooleanOp::Subtract).expect("cut").expect("a body");
     }
     let b = record(&plate);
-    let size = (2.0 * 40f64.powi(2) + 10f64.powi(2)).sqrt();
+    let size = (2.0 * det::powi(40f64, 2) + det::powi(10f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.02, size: Some(3.0), min_angle: 25.0 };
     let on = |threads: usize| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(8 << 20).build().expect("a pool");
@@ -641,6 +705,305 @@ fn a_pole_ring_is_even_round_the_pole_in_3d() {
     }
 }
 
+
+/// A face of a spline sphere whose only loop is 45 nodes all at its north pole (a manufacturer
+/// IGES fitting's face, #19469) has no area: the mesh path leaves the collapsed loop out and
+/// gives the face no triangles, where it refused the body with "a loop of 45 nodes all at one
+/// pole". The same face with a real loop beside it keeps meshing that loop.
+#[test]
+fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
+    let s = spline_sphere();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let nodes: Vec<[f64; 2]> = (0..45).map(|k| [f64::from(k) / 45.0, 1.0]).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let collapsed = seam::Loop { uv: nodes, pts };
+    let rules = size::Rules::new(0.05, 22.9, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let Ok(Planned::Face(fp)) = plan else { panic!("the collapsed loop is left out") };
+    assert_eq!(fp.face, 3);
+    assert!(fp.triangles.is_empty() && fp.uv.is_empty());
+}
+
+/// The same collapsed loop run the other way round the pole has the surface's whole patch on its
+/// left: the face has area, but its boundary is one point, so the mesh path refuses it with "a
+/// loop of 45 nodes all at one pole" rather than leave a silent hole of zero-area triangles.
+#[test]
+fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
+    let s = spline_sphere();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let nodes: Vec<[f64; 2]> = (0..45).map(|k| [1.0 - f64::from(k) / 45.0, 1.0]).collect();
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let collapsed = seam::Loop { uv: nodes, pts };
+    let rules = size::Rules::new(0.05, 22.9, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    match plan {
+        Err(why) => {
+            let why = format!("{why:?}");
+            assert!(why.contains("all at one pole") || why.contains("boundary winds around the surface"), "refused for another reason: {why}");
+        }
+        Ok(_) => panic!("a face whose boundary is one point was planned"),
+    }
+}
+
+/// A loop with every node at a pole is refused ("a loop of N nodes all at one pole") when its
+/// nodes are one point in 3D, and is no cap to fan (a sliver, meshed by its boundary nodes) when
+/// they are spread along the collapsed line: the cap planner tells the two apart by the 3D points.
+#[test]
+fn an_all_pole_loop_is_refused_when_one_point_and_left_to_its_nodes_when_spread() {
+    let s = spline_sphere();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let uvs: Vec<[f64; 2]> = (0..45).map(|k| [f64::from(k) / 45.0, 1.0]).collect();
+    let whole = 0..uvs.len();
+    let ranges = std::slice::from_ref(&whole);
+    let one_point: Vec<Vec3> = uvs.iter().map(|_| Vec3::new(0.0, 0.0, 1.0)).collect();
+    let why = super::pole_caps(&face, &uvs, &one_point, ranges, 1e-3).err();
+    assert_eq!(why.as_deref(), Some("a loop of 45 nodes all at one pole"));
+    let spread: Vec<Vec3> = (0..45).map(|k| Vec3::new(f64::from(k), 0.0, 1.0)).collect();
+    let caps = super::pole_caps(&face, &uvs, &spread, ranges, 1e-3).expect("a sliver is not refused");
+    assert!(caps.is_empty());
+}
+
+/// tangency-labs/solidcraft#19628: a three-sided corner patch as another CAD system writes one, a
+/// rational degree 2 x 2 spline, u from 0 to pi/2 and v from 0 to 100 degrees, whose side u = 0
+/// is the one point (5, 0, 0): a pole, collapsed along v. Its sides v = 0 and v = `CUSP_V` are
+/// circles of radius 5 that touch at the pole, so the face is a cusp there: at u = 0.0245,
+/// 0.11 mm from the pole, it is 0.0012 mm wide.
+fn cusp_patch() -> EvalSurface {
+    let (w, c) = (std::f64::consts::FRAC_1_SQRT_2, 0.906307787036650);
+    let rows: [([[f64; 3]; 5], f64); 3] = [
+        ([[5.0, 0.0, 0.0]; 5], 1.0),
+        ([[0.0; 3]; 5], w),
+        ([[0.0, -5.0, 0.0], [0.0, -5.0, 2.331538290775], [0.0, -3.213938048433, 3.830222215595], [0.0, -1.427876096865, 5.328906140415], [0.0, 0.868240888335, 4.924038765061]], 1.0),
+    ];
+    let along: [f64; 5] = [1.0, c, 1.0, c, 1.0];
+    let mut ctrl = Vec::new();
+    for (j, wv) in along.iter().enumerate() {
+        for (points, wu) in &rows {
+            let (p, wt) = (points[j], wu * wv);
+            ctrl.push([p[0] * wt, p[1] * wt, p[2] * wt, wt]);
+        }
+    }
+    let half = std::f64::consts::FRAC_PI_2;
+    let knots_u = vec![0.0, 0.0, 0.0, half, half, half];
+    let knots_v = vec![0.0, 0.0, 0.0, 0.5 * CUSP_V, 0.5 * CUSP_V, CUSP_V, CUSP_V, CUSP_V];
+    EvalSurface::nurbs([2, 2], [knots_u, knots_v], [3, 5], ctrl)
+}
+
+/// Where [`cusp_patch`]'s v ends: 100 degrees.
+const CUSP_V: f64 = 1.74532925199433;
+
+/// The boundary of [`cusp_patch`], the face on its left: along v = 0 away from the pole, up
+/// u = pi/2, back along v = `CUSP_V`, then the pole with the free parameter `pole_v`. Beside the
+/// pole it has a node at u = 0.049 on each side, and one more at u = 0.0245 on the side v =
+/// `CUSP_V` (`before`: the neighbour face put a node there) and on the side v = 0 (`after`).
+/// Each of those two is nearer than 0.0036 mm to the collapsed side. The other nodes are 128 to
+/// a side, so the sides' chords keep that tolerance.
+fn cusp_loop(s: &EvalSurface, pole_v: f64, before: bool, after: bool) -> seam::Loop {
+    let half = std::f64::consts::FRAC_PI_2;
+    let mut uv: Vec<[f64; 2]> = Vec::new();
+    if after {
+        uv.push([0.0245, 0.0]);
+    }
+    let share = |k: u32| f64::from(k) / 128.0;
+    uv.extend((0..128).map(|k| [0.049 + (half - 0.049) * share(k), 0.0]));
+    uv.extend((0..128).map(|k| [half, CUSP_V * share(k)]));
+    uv.extend((0..=128).map(|k| [half - (half - 0.049) * share(k), CUSP_V]));
+    if before {
+        uv.push([0.0245, CUSP_V]);
+    }
+    uv.push([0.0, pole_v]);
+    let pts = uv.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    seam::Loop { uv, pts }
+}
+
+/// Twice the area of the polygon `uv`, and whether it is not simple: two of its sides that share
+/// no end cross, or a node lies inside a side it is no end of.
+fn area_and_crossing(uv: &[[f64; 2]]) -> (f64, bool) {
+    let n = uv.len();
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let area = (0..n).map(|k| uv[k][0] * uv[(k + 1) % n][1] - uv[(k + 1) % n][0] * uv[k][1]).sum();
+    let mut crossing = false;
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b, c, d) = (uv[i], uv[(i + 1) % n], uv[j], uv[(j + 1) % n]);
+            crossing |= turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0;
+            let inside = |p: [f64; 2], x: [f64; 2], y: [f64; 2]| {
+                turn(x, y, p).abs() < 1e-12 && (p[0] - x[0]) * (p[0] - y[0]) + (p[1] - x[1]) * (p[1] - y[1]) < -1e-12
+            };
+            crossing |= inside(c, a, b) || inside(d, a, b) || inside(a, c, d) || inside(b, c, d);
+        }
+    }
+    (area, crossing)
+}
+
+/// tangency-labs/solidcraft#19628: a node of [`cusp_loop`] next to the pole and within the reach
+/// of it keeps its own v. It took the pole's free v instead, whatever that was (0 in the
+/// report), as its second copy, across the face: with the pole's two copies the polygon ran
+/// (0.0245, V), (0.0245, 0), (0, V), (0, 0) and crossed itself. Whatever the pole's free v, and
+/// with such a node before the pole, after it or both: each has one copy, on its own side, the
+/// pole has its two, and the polygon is the simple one, of the box's area. With no such node,
+/// and with a reach too small to make one a pole, the polygon is as it was.
+#[test]
+fn a_node_within_reach_beside_a_pole_keeps_its_own_parameter() {
+    let s = cusp_patch();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(3.6e-3, 18.0, None);
+    let (h, _) = size::face_size(&s, &uv::domain(&s), &rules);
+    let box_area = 2.0 * std::f64::consts::FRAC_PI_2 * CUSP_V;
+    for (before, after) in [(true, false), (false, true), (true, true), (false, false)] {
+        for pole_v in [0.0, 0.8, CUSP_V] {
+            for reach in [3.6e-3, 1e-7] {
+                let what = format!("before {before}, after {after}, the pole's v {pole_v}, reach {reach}");
+                let l = cusp_loop(&s, pole_v, before, after);
+                let Ok(p) = super::polygons(&face, std::slice::from_ref(&l), &rules, h, reach) else { panic!("{what}: polygons") };
+                let near: Vec<[f64; 2]> = p.uvs.iter().copied().filter(|q| q[0] == 0.0245).collect();
+                let mut expected = Vec::new();
+                if after {
+                    expected.push([0.0245, 0.0]);
+                }
+                if before {
+                    expected.push([0.0245, CUSP_V]);
+                }
+                assert_eq!(near, expected, "{what}: the nodes beside the pole");
+                let pole: Vec<[f64; 2]> = p.uvs.iter().copied().filter(|q| q[0] == 0.0).collect();
+                assert_eq!(pole, [[0.0, CUSP_V], [0.0, 0.0]], "{what}: the pole's copies");
+                assert_eq!(p.uvs.len(), l.uv.len() + 1, "{what}: one node more than the loop, the pole's second copy");
+                let (area, crossing) = area_and_crossing(&p.uvs);
+                assert!(!crossing, "{what}: the polygon crosses itself: {:?}", p.uvs);
+                assert!((area - box_area).abs() < 1e-9, "{what}: twice the polygon's area {area}, the box's {box_area}");
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#19628: the face of [`cusp_loop`] is planned on the mesh path, the
+/// run of the node beside the pole and the pole's copies fanned as one cap. It was refused
+/// with "a pole's cap cannot be fanned in (u, v)". Its triangles all turn one way in (u, v) and
+/// cover the polygon once, but for the fan's one triangle with the pole's two copies as corners,
+/// which is one side in 3D and is left out of the plan: its third corner is on the ring, the
+/// line u = 0.049, so twice its area is 0.049 `CUSP_V`, and the triangles' areas sum to the
+/// box's less that.
+#[test]
+fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
+    let s = cusp_patch();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(3.6e-3, 18.0, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        let l = cusp_loop(&s, 0.0, before, after);
+        let mut stats = PlanStats::default();
+        let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+        let fp = match plan {
+            Ok(Planned::Face(fp)) => fp,
+            Ok(Planned::Split(_)) => panic!("before {before}, after {after}: sides split though they are kept"),
+            Err(why) => panic!("before {before}, after {after}: {why:?}"),
+        };
+        assert!(!fp.triangles.is_empty());
+        let mut sum = 0.0;
+        for t in &fp.triangles {
+            let [a, b, c] = t.map(|i| fp.uv[i as usize]);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(area > 0.0, "before {before}, after {after}: triangle {t:?} has the area {area} in (u, v)");
+            sum += area;
+        }
+        let covered = 2.0 * std::f64::consts::FRAC_PI_2 * CUSP_V - 0.049 * CUSP_V;
+        assert!((sum - covered).abs() < 1e-9, "before {before}, after {after}: twice the triangles' area {sum}, the polygon's less the pole's triangle {covered}");
+    }
+}
+
+/// A sliver face narrower than the reach all along (a degree 1 patch 5.6 mm long and 0.0002 mm
+/// wide, cut along its diagonal: a triangle, #20167) has every boundary node at a collapsed
+/// line, though its loop is no point. The mesh path (with its sides kept whole, as the planner
+/// plans a face whose shaping would split sides on no edge) triangulates it by its boundary nodes
+/// instead of refusing it with "a loop of nodes all at one pole".
+#[test]
+fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
+    let ctrl = vec![[0.0, 0.0, 0.0, 1.0], [5.6, 0.0, 0.0, 1.0], [0.0, 0.0, 2e-4, 1.0], [5.6, 0.0, 2e-4, 1.0]];
+    let s = EvalSurface::nurbs([1, 1], [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]], [2, 2], ctrl);
+    let face = poles::Face::new(s.clone(), 0.0);
+    let mut nodes: Vec<[f64; 2]> = Vec::new();
+    for k in 0..4 {
+        let t = f64::from(k) / 4.0;
+        nodes.push([t, 0.0]);
+    }
+    for k in 0..4 {
+        let t = f64::from(k) / 4.0;
+        nodes.push([1.0, t]);
+    }
+    for k in 0..4 {
+        let t = f64::from(k) / 4.0;
+        nodes.push([1.0 - t, 1.0 - t]);
+    }
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let sliver = seam::Loop { uv: nodes, pts };
+    let rules = size::Rules::new(0.001, 22.9, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let fp = match plan {
+        Ok(Planned::Face(fp)) => fp,
+        Ok(Planned::Split(sides)) => panic!("the sliver asked for {} sides split", sides.len()),
+        Err(why) => panic!("the sliver is meshed, not refused: {why:?}"),
+    };
+    assert_eq!(fp.face, 7);
+    assert!(!fp.triangles.is_empty());
+    let n = u32::try_from(fp.uv.len()).expect("a count");
+    assert!(fp.triangles.iter().all(|t| t.iter().all(|&i| i < n)));
+}
+
+/// A flat open patch 0.0005 mm by 0.0002 mm, every boundary node within the reach (0.001 mm) of a
+/// collapsed line and of one point, has an area of 1e-7 mm2 though its surface has no period to
+/// run round: the mesh path never gives it an empty plan (it meshes it or refuses it).
+#[test]
+fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
+    let ctrl = vec![[0.0, 0.0, 0.0, 1.0], [5e-4, 0.0, 0.0, 1.0], [0.0, 2e-4, 0.0, 1.0], [5e-4, 2e-4, 0.0, 1.0]];
+    let s = EvalSurface::nurbs([1, 1], [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]], [2, 2], ctrl);
+    let face = poles::Face::new(s.clone(), 0.0);
+    let nodes: Vec<[f64; 2]> = vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 0.5], [1.0, 1.0], [0.5, 1.0], [0.0, 1.0], [0.0, 0.5]];
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let tiny = seam::Loop { uv: nodes, pts };
+    let rules = size::Rules::new(0.001, 22.9, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    if let Ok(Planned::Face(fp)) = plan {
+        assert!(!fp.triangles.is_empty(), "a face with area was given an empty plan");
+    }
+}
+
+/// A flat open patch whose v span is 1e-10 of its domain (0.0005 mm by 2e-14 mm) has area: its
+/// nodes are within the reach of one point, but the span is no rounding of a pole line, so the
+/// mesh path never gives it an empty plan.
+#[test]
+fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_empty_plan() {
+    let ctrl = vec![[0.0, 0.0, 0.0, 1.0], [5e-4, 0.0, 0.0, 1.0], [0.0, 2e-4, 0.0, 1.0], [5e-4, 2e-4, 0.0, 1.0]];
+    let s = EvalSurface::nurbs([1, 1], [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]], [2, 2], ctrl);
+    let face = poles::Face::new(s.clone(), 0.0);
+    let top = 1e-10;
+    let nodes: Vec<[f64; 2]> = vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, top], [0.5, top], [0.0, top]];
+    let pts: Vec<Vec3> = nodes.iter().map(|q| s.derivs(q[0], q[1]).expect("evaluates").0).collect();
+    let thin = seam::Loop { uv: nodes, pts };
+    let rules = size::Rules::new(0.001, 22.9, None);
+    let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    if let Ok(Planned::Face(fp)) = plan {
+        assert!(!fp.triangles.is_empty(), "a face with area was given an empty plan");
+    }
+}
 
 /// The (u, v) points and 3D points of a cap test: ring nodes 0..=5 along v = 0 from (0, 0) to
 /// (1, 0), and the run's nodes from 10 on, at the given (u, v) (their 3D points: the same, at

@@ -25,9 +25,21 @@ pub mod sweeps;
 pub mod trace;
 pub mod trim;
 
-pub use check::{CheckLevel, CheckReport};
-pub use measure::{MEASURE_ACCURACY, MassProperties, PointClass};
-pub use ops::{Blend, BooleanOp, ChamferSecond, Hole, HoleEdge, MAX_POINTS, MAX_UNION_BREPS, Turn};
+pub use check::CheckLevel;
+pub use check::CheckReport;
+pub use measure::MEASURE_ACCURACY;
+pub use measure::MassProperties;
+pub use measure::PointClass;
+pub use ops::Blend;
+pub use ops::BooleanOp;
+pub use ops::ChamferSecond;
+pub use ops::EdgeTurn;
+pub use ops::Hole;
+pub use ops::HoleEdge;
+pub use ops::MAX_POINTS;
+pub use ops::MAX_UNION_BREPS;
+pub use ops::PickedFace;
+pub use ops::Turn;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,10 +83,16 @@ pub enum Error {
     SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
-    /// when solidcore names one.
-    WallFolds { largest: Option<f64> },
+    /// when solidcore names one, and a point of the face where the fold is proved, when it
+    /// gives one.
+    WallFolds { largest: Option<f64>, at: Option<[f64; 3]> },
     /// SMLib cannot build this operation exactly.
     Unsupported,
+    /// A draft refused by the kernel whose drafted face would cut through a face it does not
+    /// meet (solidcore's `drafted_through`): a hole's wall within the draft of the side. `at` is a
+    /// point of that face between the face's plane and its drafted plane, `depth` how far it
+    /// lies past the drafted plane.
+    DraftCutsThrough { at: [f64; 3], depth: f64 },
     /// A face move whose tangent blends cannot follow the moved faces, with solidcore's reason
     /// (`SmOffsetFacesExecutive`'s refusal comment): `exact` false where the blend cannot be taken
     /// off and put back ([`Error::Unsupported`] without a reason), true where following it needs a
@@ -84,6 +102,9 @@ pub enum Error {
     /// A blend's edges meet at a vertex of a kind no SMLib blend corner handles yet: solidcore's
     /// reason and the vertex's point, where it notes them.
     CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
+    /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
+    /// that face narrows to a point, so no blend of any size fits there (#16404).
+    FaceClosesToPoint { at: Option<[f64; 3]> },
     /// A swept turn ([`Turn::Swept`]) solidcore does not build at the corner `at`: `room` where
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
@@ -123,8 +144,16 @@ pub enum Error {
     RefusedWithDiagnostic { refusal: solidcore_ops::Error, diagnostic: String },
     /// solidcore panicked; the guard caught it (the call, then the panic's message).
     Internal(String),
+    /// A classification that needs one nearest point on a face's surface found `found` of them
+    /// (the kernel's `compute_point_parameters`, its `IntersectFailure::NotOneFoot`): the
+    /// point's place on the face is undecided, the operation refuses. Status `SM_ERR`.
+    NotOneFoot {
+        /// How many nearest points the wider solve found.
+        found: usize,
+    },
     /// A step of SMLib solidcore has not ported yet, refused rather than built another way: what
-    /// is missing, and the solidcore issue that ports it.
+    /// is missing, and the solidcore issue that ports it; or what solidcore cannot build yet, in
+    /// its words (solidcore-ops' `Unsupported`, a blend corner of a kind it has no patch for).
     Unported(&'static str),
     /// The work's token was stopped ([`stop::Stop::stop`]) before or during the call: no result,
     /// even one solidcore finished first. Never a failure of the operation on its input.
@@ -133,7 +162,16 @@ pub enum Error {
 
 /// Why a blend has no room, and what the largest size that builds a refused blend sizes
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
-pub use solidcore_ops::{FitKind, RoomReason};
+pub use solidcore_ops::FitKind;
+pub use solidcore_ops::RoomReason;
+
+impl Error {
+    /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
+    /// union can be retried in reverse order or on rebuilt native operands.
+    pub(crate) fn is_radial_sector_failure(&self) -> bool {
+        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -143,6 +181,7 @@ impl std::fmt::Display for Error {
             Error::Argument => write!(f, "invalid argument for SMLib"),
             Error::Empty => write!(f, "SMLib returned an empty body"),
             Error::NotSolid => write!(f, "SMLib's result is not a closed solid"),
+            Error::NotOneFoot { found } => write!(f, "a classification found {found} nearest points on the face's surface, where one is needed"),
             Error::NoMatch { point } => write!(f, "selection point {} is not near any edge or face", point + 1),
             Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two edges or faces", point + 1),
             Error::NoRoom => write!(f, "there is no room for it: an offset leaves none inside the body, or a blend is larger than its faces allow"),
@@ -175,7 +214,7 @@ impl std::fmt::Display for Error {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }
             }
-            Error::WallFolds { largest } => {
+            Error::WallFolds { largest, .. } => {
                 write!(f, "the wall is thicker than a face curves, so the face's offset folds")?;
                 match largest {
                     Some(w) => write!(f, "; the largest wall that works is {w}"),
@@ -183,6 +222,10 @@ impl std::fmt::Display for Error {
                 }
             }
             Error::Unsupported => write!(f, "not supported yet: SMLib cannot build this exactly"),
+            Error::DraftCutsThrough { at: [x, y, z], depth } => write!(
+                f,
+                "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
+            ),
             Error::CornerUnsupported { why, at } => {
                 write!(f, "not supported yet: a corner of this kind is not supported yet by SMLib's blends")?;
                 if let Some([x, y, z]) = at {
@@ -192,6 +235,13 @@ impl std::fmt::Display for Error {
                     write!(f, ": {why}")?;
                 }
                 Ok(())
+            }
+            Error::FaceClosesToPoint { at } => {
+                write!(f, "a face beside the blend's edge narrows to a point")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -267,6 +317,22 @@ pub fn hold_a_kernel() -> core::HeldKernel {
 pub fn in_call() -> bool {
     core::in_call()
 }
+
+/// Every pooled kernel's profile (solidcore's `profile` feature), written as JSON Lines: the
+/// scopes and counted work of its calls so far (feature `solidcore-profile`).
+///
+/// # Errors
+///
+/// Those of writing to `w`.
+#[cfg(feature = "solidcore-profile")]
+pub fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Result<()> {
+    core::write_kernel_profiles(w)
+}
+
+/// [`solidcore_ops::session::profiled`], re-exported so the applications can dump each
+/// solidcore-ops call's kernel profile (feature `solidcore-profile`).
+#[cfg(feature = "solidcore-profile")]
+pub use solidcore_ops::session::profiled;
 
 /// A panic inside a solidcore call, which the call catches as it catches any
 /// ([`Error::Internal`], the kernel replaced by a fresh one): the crash-report check

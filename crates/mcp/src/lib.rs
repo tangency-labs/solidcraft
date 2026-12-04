@@ -11,20 +11,48 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod batch_report;
+mod find;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http;
 mod mesh_warnings;
 mod options;
 mod plugin_tools;
+mod prompts;
+mod resources;
 mod server;
 mod skill_reference;
 mod tools;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use backend::{Auto, Remote};
-pub use backend::{Backend, Headless};
-pub use options::{COMPACT_ENV, COMPACT_FLAG, Options};
+pub use backend::Auto;
+pub use backend::Backend;
+pub use backend::DesignState;
+pub use backend::DesignStructure;
+pub use backend::Headless;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::Remote;
+pub use options::ALL_TOOLS_ENV;
+pub use options::ALL_TOOLS_FLAG;
+pub use options::COMPACT_ENV;
+pub use options::COMPACT_FLAG;
+pub use options::Options;
+pub use options::STRUCTURED_FLAG;
+pub use server::MAX_RESOURCE_SUBSCRIPTIONS;
+pub use server::NotificationSink;
 pub use server::Server;
-pub use solidcraft_mcp_server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
-pub use tools::{call_tool, call_tool_with, tool_definitions, tool_definitions_with};
+pub use skill_reference::skill_file;
+pub use skill_reference::skills;
+pub use solidcraft_mcp_server::PROTOCOL_VERSION;
+pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use tools::ASSISTANT_TOOLS;
+pub use tools::CORE_TOOLS;
+pub use tools::CallContext;
+pub use tools::call_tool;
+pub use tools::call_tool_with;
+pub use tools::call_tool_with_context;
+pub use tools::tool_definitions;
+pub use tools::tool_definitions_with;
 
 use std::path::PathBuf;
 
@@ -43,6 +71,10 @@ pub fn agent_scope(allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
 
 /// [`agent_scope`] with the recovery folder given (tests).
 pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
+    let allowed: Vec<PathBuf> = allowed.into_iter().collect();
+    // Only a server started without any explicit `--allow-path` follows whichever design is open
+    // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
+    let follow_open_design = allowed.is_empty();
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(d) = recovery
         && std::fs::create_dir_all(&d).is_ok()
@@ -53,7 +85,7 @@ pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<It
         roots.push(d);
     }
     roots.extend(allowed);
-    PathScope::new(roots)
+    PathScope::new(roots).with_follow_open_design(follow_open_design)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
