@@ -220,6 +220,42 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
     }
 }
 
+/// #25933: with value stepping on, the wheel over the Section details' Offset (it holds the
+/// keyboard as the card opens) steps it as the arrow keys do, and the camera does not zoom. Off, it
+/// does nothing.
+#[test]
+fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [true, false] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        // The card opens with the Offset field holding the keyboard.
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!(offset(&h) > 4.0, "a notch up steps the focused Offset, got {}", offset(&h));
+            let up = offset(&h);
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!(offset(&h) < up, "notches down step it back");
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
+    }
+}
+
 #[test]
 fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_changes() {
     let mut h = Harness::new();
@@ -784,6 +820,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
             }
         }
     }
+}
+
+/// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
+/// (#25828): the refusal named every mesh, a message too tall for the toast, which then showed
+/// nothing, so the export seemed to end silently.
+#[test]
+fn a_refused_export_of_many_meshes_shows_its_refusal() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("solidcraft-many-meshes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 312 tetrahedra, an OBJ object (a mesh body) each, as a mesh model imported from 3DS.
+    let mut obj = String::new();
+    for k in 0..312 {
+        let (x, y, b) = ((k % 20) * 3, (k / 20) * 3, 4 * k);
+        obj += &format!("o Mesh{:03}\nv {x} {y} 0\nv {} {y} 0\nv {x} {} 0\nv {x} {y} 1\n", k + 1, x + 1, y + 1);
+        for [p, q, r] in [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]] {
+            obj += &format!("f {} {} {}\n", b + p, b + q, b + r);
+        }
+    }
+    let path = dir.join("many.obj");
+    std::fs::write(&path, obj).unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+    let refused = h.app.run("file.export", json!({"path": dir.join("many.step").to_string_lossy()})).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    h.frames(2);
+    let (text, _, error) = h.app.status.clone().unwrap();
+    assert!(error && text.contains("Convert Mesh"), "{text}");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the refusal shows in the toast: {text}");
+    assert!(refused.contains("the 312 bodies to export are all meshes") && refused.contains("and 309 more"), "{refused}");
 }
 
 #[test]
@@ -1992,16 +2057,36 @@ fn analysis_status_ignores_invalid_layout_bounds_without_ending_the_effect() {
 }
 
 #[test]
+fn section_details_show_the_planes_name_and_its_angles_and_an_angle_turns_it() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"hatch":false})).unwrap();
+    let id = h.app.session.section[0].id;
+    h.app.run("inspect.section.save", json!({"name": "Mid cut", "plane": id})).unwrap();
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.caption.as_deref(), Some("Mid cut"));
+    let ids: Vec<_> = details.settings.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["plane", "offset", "angle_x", "angle_y", "flip", "hatch"]);
+    assert!(details.actions.iter().any(|(id, _)| id == "section_edit"));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "angle_y", &V::Angle(30.0)).unwrap();
+    h.app.run("inspect.section", params).unwrap();
+    assert_eq!(h.app.session.section.len(), 1, "the plane shown turns, no new one");
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    assert_eq!(crate::viewport_status::presentation(&h.app, &effect).unwrap().setting, "Y · 10.00 mm · 0° / 30°");
+}
+
+#[test]
 fn section_status_formats_actual_geometry_in_design_units_without_flip_sign_changes() {
     let mut h = Harness::new();
     h.app.preferences.viewport_status_details = false;
     for (params, metric, imperial) in [
-        (json!({"plane":"XY","at":25.4,"hatch":false}), "Z 25.40 mm", "Z 1.000 in"),
-        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y -25.40 mm · hatch", "Y -1.000 in · hatch"),
-        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X -25.40 mm", "X -1.000 in"),
-        (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z 25.40 mm", "Z 1.000 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "tilted · -14.40 mm", "tilted · -0.5669 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "tilted · -14.40 mm · hatch", "tilted · -0.5669 in · hatch"),
+        (json!({"plane":"XY","at":25.4,"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
+        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y · -25.40 mm", "Y · -1.000 in"),
+        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X · -25.40 mm", "X · -1.000 in"),
+        (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
     ] {
         h.app.session.doc_mut().units = "mm".into();
         h.app.run("inspect.section", params).unwrap();
@@ -2091,7 +2176,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
-        h.step(&json!({"widget":"OK"})).unwrap();
+        h.step(&json!({"widget":"Save"})).unwrap();
         h.frames(3);
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
         let cut = h.app.session.section.clone();
@@ -2927,6 +3012,51 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
 }
 
 #[test]
+fn section_popup_opened_beside_a_command_dialog_edits_live_and_keeps_the_dialog() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[10,10,10],"length":20,"width":20,"height":20,"body_name":"Cutter"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":3})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.combine");
+    h.frames(4);
+    h.step(&json!({"click": {"browser": "Block"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": {"browser": "Cutter"}})).unwrap();
+    h.frames(1);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.inputs[0].items.is_empty() && !d.inputs[1].items.is_empty()), "Combine took target and tool");
+    let picks = |h: &Harness| h.app.dialog.as_ref().map(|d| (d.active, d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>()));
+    let before = picks(&h);
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+    h.step(&json!({"click":{"handle":format!("viewport_status:{}:key",item.id)}})).unwrap();
+    h.frames(4);
+    assert!(h.app.viewport_status.open_key.is_some(), "the chevron opens the details beside the dialog");
+    assert!(crate::scenario::rect_of("viewport_status:card").is_some());
+    assert!(h.app.dialog.is_some());
+    assert!(!crate::ui_kit::details_field_owns_focus(&h.ctx), "opening the popup leaves the dialog's focus alone");
+    assert_eq!(picks(&h), before, "the dialog keeps its picks and active input");
+    let owner = crate::viewport_status::identity(&effect);
+    let edit = V::Length { value: 8.0, units: "mm".into(), decimals: 2 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("offset".into(), edit));
+    h.frames(2);
+    assert!((h.app.session.section[0].origin.z - 8.0).abs() < 1e-9, "the offset changed live: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(picks(&h), before);
+    assert!(h.app.viewport_status.open_key.is_some());
+    // Enter in the popup's field commits that field only; the dialog is not applied or closed.
+    h.step(&json!({"click":{"handle":"details:field:offset"}})).unwrap();
+    h.step(&json!({"text":"6"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!((h.app.session.section[0].origin.z - 6.0).abs() < 1e-9, "Enter applied the offset: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some(), "Enter in the popup field must not apply the command dialog");
+    assert_eq!(picks(&h), before, "and the picks stay");
+    assert_eq!(h.app.session.doc.features.len(), 2, "Combine did not run");
+}
+
+#[test]
 fn summary_menu_keeps_tool_owned_row_clear_available() {
     let mut h = summary_three_effects();
     h.app.run("inspect.continuity", json!({"clear":true})).unwrap();
@@ -3055,9 +3185,10 @@ fn summary_preferences_cancel_restores_layout_independently_of_all_effect_polici
 #[test]
 fn a_section_card_shows_every_row_and_reads_like_its_pill() {
     // #10708: the card was cut off below Hatch (and Flip for a tilted plane), and showed
-    // "15.000000 mm" and a normal with 16 digits.
+    // "15.000000 mm" and a normal with 16 digits. A tilted plane now reads as its origin plane
+    // turned by its angles: (1, 1, 0) is XZ (Y) turned 45° about its y.
     use crate::ui_kit::DetailValue as V;
-    for (plane, rows, normal) in [(json!("XZ"), 3, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 3, Some("(0.707, 0.707, 0)"))] {
+    for (plane, rows, turned) in [(json!("XZ"), 5, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 5, Some(("Y", 45.0)))] {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         h.app.run("inspect.section", json!({"plane":plane,"offset":15})).unwrap();
@@ -3067,13 +3198,17 @@ fn a_section_card_shows_every_row_and_reads_like_its_pill() {
         h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
         h.frames(4);
         let card = crate::scenario::rect_of("viewport_status:card").expect("the card");
-        let fields: Vec<_> = ["offset", "flip", "hatch"].iter().filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}"))).collect();
+        let fields: Vec<_> = ["offset", "angle_x", "angle_y", "flip", "hatch"]
+            .iter()
+            .filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}")))
+            .collect();
         assert_eq!(fields.len(), rows);
         assert!(fields.iter().all(|f| card.contains_rect(*f)), "{plane}: card {card:?}, rows {fields:?}");
         let description = crate::viewport_details::description(&h.app, &effect);
         assert!(description.settings.iter().any(|s| matches!(&s.value, V::Length { decimals: 2, .. })));
-        if let Some(normal) = normal {
-            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == normal)), "{plane}");
+        if let Some((axis, angle)) = turned {
+            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == axis)), "{plane}");
+            assert!(description.settings.iter().any(|s| s.id == "angle_y" && matches!(s.value, V::Angle(a) if (a - angle).abs() < 1e-9)), "{plane}");
         }
     }
 }

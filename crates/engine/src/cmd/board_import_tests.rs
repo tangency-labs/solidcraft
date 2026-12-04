@@ -1,9 +1,9 @@
 use std::f64::consts::PI;
 
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_io::{DrillArc, DrillHit, DrillSlot, Drills, Geom2};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use super::{Board, Finish, Origin, build_board, trace_steps};
 use crate::Session;
@@ -539,4 +539,15 @@ fn an_outline_drawn_in_tiny_steps_is_read_as_its_arcs() {
     let mut s = Session::default();
     let _ = build(&mut s, &outline, &Drills::default(), 1.6, Origin::File);
     near(volume(&mut s), (w * h - (4.0 - PI) * r * r) * 1.6);
+}
+
+#[test]
+fn a_kicad_board_says_to_open_it_instead() {
+    let mut s = Session::default();
+    for (command, params) in
+        [("file.insert_gerber", json!({"set": "boards/amp.kicad_pcb"})), ("file.gerber_files", json!({"path": "boards/AMP.KICAD_PCB"}))]
+    {
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains("File → Open"), "{command}: {refused}");
+    }
 }

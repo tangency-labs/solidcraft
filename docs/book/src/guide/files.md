@@ -262,6 +262,21 @@ Closed meshes can be rebuilt as solids with the `mesh.convert` command (command 
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
 cylindrical faces, any other closed mesh as the faceted solid its triangles describe.
 
+Its **Method** list chooses how the faces are found. **Standard**, the default, is the rule above.
+**Reconstruct** (`method: "reconstruct"`) paints the mesh into faces and fits each one a plane,
+cylinder, cone, sphere or torus, then rebuilds the solid on those surfaces, meeting along their
+intersections. A fitted face holds its vertices within the tolerance (kept between 1e-5 and 1e-2
+of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vertices may lie up to
+1e-3 of the diagonal from its surface, or twice the tolerance when that is more. A face stays the
+mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
+near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
+body; a mesh of several separate bodies is refused. The painting and fitting come from
+[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
+
+**Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method
+runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
+the repair cannot close is refused, naming the edges left.
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.
@@ -475,7 +490,8 @@ With `{part_number}_rev{revision}`, a design with part number RV-102 and revisio
 `Bracket-Base.stl`. Characters that file names cannot hold (`/ \ : * ? " < > |`) become `_`. A
 name that Windows keeps for a device, such as `CON` or `NUL`, gets a `_` in front. A long name is
 cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, File → Export
-offers the design's name, and Save As Mesh and a body's Export… offer the body's name. The control
+offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
+is exported is exactly the bodies of one browser group, they offer the group's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
 
 **Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
@@ -545,6 +561,11 @@ none, and is saved exactly as before:
 
 - **SolidCraft's keys are unprefixed** and hold text. Every other unprefixed key is reserved for
   later SolidCraft versions.
+- **`cache_level`** is the one key that holds a number, 1 to 9: how hard a save of this design
+  compresses its saved model (1 is the fastest save, 9 the smallest file), unless that save is
+  given a `cache_level` of its own. Without it a save from the window does as Preferences says,
+  and a save from a script or the command line uses level 6. Only a design takes it, not a component. In the window it is the
+  **Saved model compression** row: Fastest (1), Balanced (6), Smallest (9), or Default.
 - **Other tools keep their data under one reverse-DNS key** of their own (`com.example.tool`:
   two or more dot-separated labels of letters, digits, `-` and `_`), holding an object. A tool
   writes only under its own key and leaves the others alone.
@@ -580,9 +601,9 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
   owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
   user's); with `prune_stale: true` it deletes the stale ones only.
-- **Changed on disk.** SolidCraft remembers the file's size and modification time when it opens
-  or saves a design. If another program or computer wrote the file since, Save asks first:
-  **Save a Copy** (the default), **Overwrite** or **Cancel**.
+- **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
+  checks the contents and saves normally when they match. If another program edits the file,
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`

@@ -453,6 +453,29 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
+/// plate, all build, to the volume the same threads have with continuous flanks. Through 11 mm
+/// the first groove leaves a face SMLib finds no point inside, and setting a later hole's wall to
+/// size asks for a point inside that wall alone.
+#[test]
+fn flat_flank_threads_on_holes_beside_each_other_all_build() {
+    let build = |continuous: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 90, "width": 30, "height": 11, "body_name": "Plate"}));
+        for x in [10.0, 30.0, 50.0, 70.0] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 10, -1], "radius": 2, "height": 13, "operation": "cut", "targets": ["Plate"]}));
+        }
+        for x in [12.0, 32.0, 52.0, 72.0] {
+            run(&mut s, "solid.thread", json!({"face": [x, 10, 5], "designation": "M4x0.7", "modeled": true, "continuous_flanks": continuous}));
+        }
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{e:?}"))).collect();
+        assert!(errors.is_empty(), "continuous flanks {continuous}: {errors:?}");
+        exact_volume(&s, "Plate")
+    };
+    let (flat, continuous) = (build(false), build(true));
+    assert!((flat - continuous).abs() < 1e-6 * continuous, "{flat} vs {continuous} mm3");
+}
+
 const SIZES: [(f64, f64); 9] = [(3.0, 0.5), (4.0, 0.7), (5.0, 0.8), (6.0, 1.0), (8.0, 1.25), (10.0, 1.5), (12.0, 1.75), (16.0, 2.0), (20.0, 2.5)];
 
 fn assert_tapped_depth(state: &solidcraft_doc::ModelState, entry: Vec3, inward: Vec3, offset: f64, depth: f64) {
@@ -3410,6 +3433,18 @@ fn a_thread_goes_on_a_body_of_its_own_component() {
     assert_eq!(on, [body_of(&s, "Stud B")]);
 }
 
+/// Issue #20445: A modelled internal M83x3 thread in an 80 mm hole failed in the boolean
+/// with "no radial edge use classifies the face's edge use". 80 mm is the standard tap drill
+/// for M83x3 (83 - 3 = 80 mm).
+#[test]
+fn modelled_m83x3_thread_in_standard_80mm_tap_drill_hole_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 60, "height": 40, "base": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 40, "base": [0, 0, 0], "operation": "cut"}));
+    let res = s.execute("solid.thread", &json!({"face": [40, 0, 20], "designation": "M83x3", "modeled": true, "ease_out": "standard"}));
+    assert!(res.is_ok(), "M83x3 in 80mm hole failed: {:?}", res.err());
+}
+
 #[test]
 fn thread_designation_follows_text_parameters_and_configuration_rows() {
     let mut s = Session::default();
@@ -4959,5 +4994,128 @@ fn editing_a_hole_thread_class_to_a_non_text_value_is_refused() {
         let error = s.execute("timeline.edit", &json!({"feature":"H","set":{"thread_class":class}})).expect_err("refused");
         assert!(matches!(&error, crate::EngineError::BadParams { .. }), "{class}: {error:?}");
         assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// A sketch on the tube's end at height `z` (pick by point), a circle of radius 2 about the world
+/// point (`x`, `y`, `z`) on it, extruded `distance` along the sketch's normal as `operation`.
+fn circle_on_end(s: &mut Session, x: f64, y: f64, z: f64, distance: f64, operation: &str) {
+    let id = run(s, "sketch.create", json!({"plane": {"face": [x, y, z]}, "project_edges": false}))["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let at = Vec3::new(x, y, z) - plane.origin;
+    run(s, "sketch.circle.center", json!({"center": [at.dot(plane.x), at.dot(plane.y)], "radius": 2}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": id, "distance": distance, "operation": operation}));
+}
+
+/// #8219: in a tube with a modeled internal thread, a sketch on the tube's end face could not be
+/// extruded either way ("boolean operation error"; the triage's rebuild had the cut into the end
+/// face of the fully threaded tube running for minutes). A Ø40 tube with a Ø28 bore, 20 mm long,
+/// threaded M30x2 its whole length: a Ø4 circle on each end, centred at r = 17.5 in the wall
+/// (r 15.5 to 19.5, clear of the thread, whose grooves reach r = 15, half its major diameter),
+/// joined 5 mm out of the end and cut 5 mm into it. Each extrude builds and changes the body by
+/// exactly the circle's prism, π 2² 5 = 20π mm³, added or removed.
+#[test]
+fn the_end_face_of_a_tube_with_a_modeled_internal_thread_extrudes_both_ways() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 14, "height": 20, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.thread", json!({"face": [14, 0, 10], "designation": "M30x2", "modeled": true}));
+    let mut expected = exact_volume(&s, "Tube");
+    let prism = 20.0 * PI;
+    for (x, y, z, operation) in [(17.5, 0.0, 20.0, "join"), (-17.5, 0.0, 20.0, "cut"), (0.0, 17.5, 0.0, "join"), (0.0, -17.5, 0.0, "cut")] {
+        let distance = if operation == "join" { 5.0 } else { -5.0 };
+        circle_on_end(&mut s, x, y, z, distance, operation);
+        expected += if operation == "join" { prism } else { -prism };
+        let got = exact_volume(&s, "Tube");
+        assert!((got - expected).abs() < 1e-6 * expected, "{operation} at ({x}, {y}, {z}): {got} vs {expected}");
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{operation} at ({x}, {y}, {z}): {errors:?}");
+    }
+}
+
+/// #8448: a bushing (Ø20, 15 mm long, Ø8.5 bore) with a modeled M10 internal thread, and a sketch
+/// on its end face with the face's edges projected. The thread came out as 3419 flat facets, and
+/// the end face projected as 443 short lines (an "array of points") instead of a circle. The
+/// thread is exact helical faces now: the body has tens of faces, not thousands, and the
+/// projection is the end's outer circle (radius 10) plus the few curves of the thread's mouth,
+/// not hundreds of lines (the bounds below are a tenth of what the facets gave, and more).
+#[test]
+fn the_end_of_a_bushing_with_a_modeled_internal_thread_projects_as_a_few_curves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 15, "body_name": "Bushing"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.25, "height": 15, "operation": "cut", "targets": ["Bushing"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 7.5], "designation": "M10", "modeled": true}));
+    let faces = s.model.state().body("Bushing").unwrap().body.face_count();
+    assert!(faces < 100, "the thread is exact faces, not facets: {faces} faces");
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": [7, 0, 15]}}))["sketch"].as_u64().unwrap();
+    let sk = s.model.state().sketch(id).unwrap().sketch.clone();
+    assert!(sk.curves.len() < 40, "{} projected curves", sk.curves.len());
+    let circle = sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { r, .. } if (r - 10.0).abs() < 1e-6));
+    assert!(circle, "the end's outer edge projects as one circle of radius 10: {:?}", sk.curves.iter().map(|c| &c.kind).collect::<Vec<_>>());
+    assert!(!sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })), "no facet lines");
+}
+
+/// #25509: a chamfered internal thread in a shallow flat-bottomed blind hole (Ø30 × 5 mm in a
+/// Ø40 × 20 mm cylinder) must not carve a groove into the flat bottom face at z = 15. Before,
+/// `tip_cones` extended the countersink cone to half the bore radius (`r_in = 0.5 * minor`),
+/// plunging ~8.7 mm below the mouth and cutting through the 5 mm hole's bottom.
+#[test]
+fn a_chamfered_internal_thread_in_a_shallow_blind_hole_does_not_cut_the_bottom() {
+    let make_lid = |extra: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Lid"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 30, "depth": 5}));
+        let mut p = json!({"face": [15, 0, 17.5], "from": [15, 0, 20], "designation": "M30", "modeled": true, "tip": "start"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.thread", p);
+        s
+    };
+
+    for (label, extra, want_cone) in [
+        ("M30 default 45 deg", json!({}), true),
+        ("M30 tip both", json!({"tip": "both"}), true),
+        ("M30x1 fine pitch", json!({"designation": "M30x1", "tip": "both"}), true),
+        // At 25 deg, h_chamfer = 2.147 / tan(25 deg) ≈ 4.604 mm < 5 mm, while a full `reach`
+        // overrun would reach 5.355 mm and stab the bottom unless bounded by axial room.
+        ("M30 shallow 25 deg angle", json!({"chamfer_angle": "25 deg"}), true),
+        // Cosmetic thread on a 30 mm hole with chamfer_depth = 1 mm: r_f ≈ 14.11 < radius 15.0,
+        // so the countersink never reaches the bore wall and must not cut into the bottom either.
+        ("M30 cosmetic smaller than bore", json!({"modeled": false, "chamfer_depth": 1}), false),
+    ] {
+        let s = make_lid(extra);
+        let st = s.model.state();
+        let lid = &st.body("Lid").unwrap().body;
+        assert!(lid.validity().is_empty(), "{label}: {:?}", lid.validity());
+        let faces = lid.faces(1e-4).unwrap();
+        // The flat hole bottom at z = 15 must stay a single unbroken plane (no annular groove
+        // splitting it into a central disk and outer ring).
+        let bottom_planes: Vec<_> =
+            faces.iter().filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 15.0).abs() < 1e-3).collect();
+        assert_eq!(bottom_planes.len(), 1, "{label}: flat bottom at z=15 should be one unbroken plane, got {bottom_planes:?}");
+        // No chamfer cone or inner cylinder may extend below the hole bottom (z < 15).
+        let below_bottom: Vec<_> = faces
+            .iter()
+            .filter(|f| f.centroid.z > 0.1 && f.centroid.z < 14.99 && f.plane_normal.is_none())
+            .filter(|f| {
+                !matches!(
+                    solidcraft_kernel::face_surface(lid, f.index),
+                    Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 20.0).abs() < 1e-3
+                )
+            })
+            .collect();
+        assert!(below_bottom.is_empty(), "{label}: unexpected faces below hole bottom z=15: {below_bottom:?}");
+        // The entry countersink cone above z = 15 is present when the chamfer reaches the bore.
+        let entry_cones = faces
+            .iter()
+            .filter(|f| {
+                f.centroid.z > 15.0
+                    && matches!(
+                        solidcraft_kernel::face_surface(lid, f.index),
+                        Some(solidcraft_kernel::FaceSurface::Cone { axis, .. }) if axis.z.abs() > 1.0 - 1e-9
+                    )
+            })
+            .count();
+        assert_eq!(entry_cones > 0, want_cone, "{label}: expected entry cone={want_cone}, got {entry_cones}");
     }
 }

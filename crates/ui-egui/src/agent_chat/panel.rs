@@ -118,6 +118,10 @@ pub enum PanelAction {
     AddAgent,
     /// Switch back to the design tab (`index`) where a shared Assistant turn is running.
     SwitchTab(usize),
+    /// Insert a quoted excerpt from an Assistant reply into the composer.
+    QuoteSelection {
+        text: String,
+    },
 }
 
 /// Run one thing the panel recorded.
@@ -190,6 +194,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::OpenSettings => crate::prefs::open_at(app, crate::prefs::PAGE_ASSISTANT),
         PanelAction::AddAgent => super::settings::open_add(app),
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
+        PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
 
@@ -403,6 +408,16 @@ const PREVIEW_MAX: (f32, f32) = (560.0, 380.0);
 
 /// Show or hide the panel (a folded panel unfolds first).
 pub fn toggle(app: &mut SolveApp) {
+    toggle_or_reveal(app, false);
+}
+
+/// Show the panel: open, unfolded and the active one in its section. Does nothing when it shows.
+pub fn reveal(app: &mut SolveApp) {
+    toggle_or_reveal(app, true);
+}
+
+/// [`toggle`], or with `only_show` [`reveal`]: what the button does, but never hiding the panel.
+fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
     use solidcraft_engine::panels::{LayoutAction, Mutation};
 
     let shared = app.panel_runtime().filter(|_| !app.preferences.agent_chat_popped).and_then(|runtime| {
@@ -425,6 +440,9 @@ pub fn toggle(app: &mut SolveApp) {
         Some((reveal, LayoutAction::Apply { expected_revision: None, mutations }))
     });
     if let Some((reveal, action)) = shared {
+        if only_show && !reveal {
+            return;
+        }
         let was_open = app.agent_chat.open;
         if reveal {
             app.agent_chat.open = true;
@@ -436,7 +454,7 @@ pub fn toggle(app: &mut SolveApp) {
         }
         return;
     }
-    app.agent_chat.open = !app.agent_chat.open;
+    app.agent_chat.open = only_show || !app.agent_chat.open;
 }
 
 /// The tooltip of the chat's buttons: its name and shortcut.
@@ -529,12 +547,16 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if !shown(app) || !app.agent_chat.open {
         app.agent_chat.keyboard_owned = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.agent_chat.quote_anchor.clear();
         app.agent_chat.hover.clear();
         app.agent_chat.model_changes_shown = None;
         return;
     }
     if app.agent_chat.panel_rect.is_none() {
         app.agent_chat.keyboard_owned = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.agent_chat.quote_anchor.clear();
         // Not drawn this frame: nothing in it is under the pointer.
         app.agent_chat.hover.clear();
     }
@@ -1602,6 +1624,152 @@ fn format_usage(usage: backend::Usage) -> (String, String) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct QuoteAnchor {
+    selecting: bool,
+    just_released: bool,
+    pressing_button: bool,
+    pos: Option<egui::Pos2>,
+    button_rect: Option<Rect>,
+    button_size: Option<egui::Vec2>,
+    latched_text: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl QuoteAnchor {
+    pub(crate) fn clear(&mut self) {
+        self.selecting = false;
+        self.just_released = false;
+        self.pressing_button = false;
+        self.pos = None;
+        self.button_rect = None;
+        self.latched_text = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[Rect]) {
+    let ctx = ui.ctx();
+    let (primary_pressed, primary_down, primary_released, press_origin, latest_pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.press_origin(),
+            i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
+        )
+    });
+    let in_reply = |p: egui::Pos2| prose_rects.iter().any(|r| r.contains(p));
+    if primary_pressed {
+        let hit_pos = press_origin.or(latest_pos);
+        if chat.quote_anchor.button_rect.is_some_and(|r| hit_pos.is_some_and(|p| r.contains(p))) {
+            chat.quote_anchor.pressing_button = true;
+        } else {
+            chat.quote_anchor.clear();
+            if hit_pos.is_some_and(in_reply) {
+                chat.quote_anchor.selecting = true;
+                chat.quote_anchor.pos = hit_pos;
+            }
+        }
+    } else if primary_down
+        && !chat.quote_anchor.pressing_button
+        && let Some(p) = latest_pos
+    {
+        if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || in_reply(p)) {
+            chat.quote_anchor.selecting = true;
+        }
+        if chat.quote_anchor.selecting {
+            chat.quote_anchor.pos = Some(p);
+        }
+    }
+    if primary_released && !chat.quote_anchor.pressing_button {
+        if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || latest_pos.is_some_and(in_reply)) {
+            chat.quote_anchor.selecting = true;
+        }
+        if chat.quote_anchor.selecting {
+            if let Some(p) = latest_pos {
+                chat.quote_anchor.pos = Some(p);
+            }
+            chat.quote_anchor.just_released = true;
+            ctx.request_repaint();
+        }
+    }
+    if ui_kit::Menu::any_open(ctx) {
+        chat.quote_anchor.button_rect = None;
+        return;
+    }
+    let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+    let quote_text = if chat.quote_anchor.pressing_button {
+        chat.quote_anchor.latched_text.clone()
+    } else if !primary_down && chat.quote_anchor.selecting {
+        if let Some(selected) = ui_kit::selected_label_text(ctx).filter(|s| !s.trim().is_empty()) {
+            chat.quote_anchor.just_released = false;
+            chat.quote_anchor.latched_text = Some(selected.clone());
+            Some(selected)
+        } else if chat.quote_anchor.just_released || has_selection {
+            chat.quote_anchor.just_released = false;
+            ctx.request_repaint();
+            None
+        } else {
+            chat.quote_anchor.clear();
+            None
+        }
+    } else if !primary_down && has_selection && (press_origin.is_some_and(in_reply) || latest_pos.is_some_and(in_reply)) {
+        if let Some(selected) = ui_kit::selected_label_text(ctx).filter(|s| !s.trim().is_empty()) {
+            chat.quote_anchor.selecting = true;
+            chat.quote_anchor.latched_text = Some(selected.clone());
+            if chat.quote_anchor.pos.is_none() {
+                chat.quote_anchor.pos = latest_pos.or(press_origin);
+            }
+            Some(selected)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(quote_text) = quote_text else {
+        if !chat.quote_anchor.pressing_button {
+            chat.quote_anchor.button_rect = None;
+        }
+        return;
+    };
+    let t = Tokens::get();
+    let bounds = chat.panel_rect.unwrap_or_else(|| ctx.content_rect()).shrink(4.0);
+    let size = chat.quote_anchor.button_size.unwrap_or(vec2(104.0, 32.0));
+    let anchor = chat.quote_anchor.pos.unwrap_or(bounds.center());
+    let x = (anchor.x - size.x * 0.5).clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
+    let above = anchor.y - size.y - 8.0;
+    let y = if above >= bounds.top() { above } else { (anchor.y + 8.0).clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())) };
+    let pos = pos2(x, y);
+    let area = ui_kit::Container::new(ctx, Surface::Viewport)
+        .area(Id::unique("sc_agent_chat_quote_popup"))
+        .movable(false)
+        .default_size(size)
+        .constrain_to(bounds)
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui_kit::scope(ui, |ui| {
+                ui.spacing_mut().button_padding = vec2(14.0, 7.0);
+                ui_kit::button(ui, RichText::new(format!("“ {}", tr!("ui.agent_chat_quote"))).size(t.font_heading).semibold(), ui_kit::Button::Normal)
+            })
+        });
+    let resp = area.inner;
+    chat.quote_anchor.button_rect = Some(resp.rect);
+    chat.quote_anchor.button_size = Some(resp.rect.size());
+    solidcraft_ui_registry::publish_rect("agent_chat:quote_selection", resp.rect);
+    solidcraft_ui_registry::publish_handle("agent_chat:quote_selection", resp.rect.center());
+    if resp.clicked() {
+        ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+        chat.quote_anchor.clear();
+        chat.actions.push(PanelAction::QuoteSelection { text: quote_text });
+    } else if !primary_down && chat.quote_anchor.pressing_button {
+        chat.quote_anchor.clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) -> f32 {
     // Select All and Copy of the whole conversation, read before its labels see the keys.
     super::select_all::handle(chat, ui.ctx());
@@ -1621,6 +1789,7 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
     let height = ui.available_height();
     // The height inside the margins, less a point so rounding never shows a scroll bar.
     let room = (height - 2.0 * f32::from(margin) - 1.0).max(0.0);
+    let mut prose_rects = Vec::new();
     let conversation = egui::ScrollArea::vertical()
         .id_salt("sc_agent_chat_scroll")
         .min_scrolled_height(0.0)
@@ -1630,12 +1799,13 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
         .show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = Tokens::get().space_10;
-                conversation(chat, view, ui, room);
+                prose_rects = conversation(chat, view, ui, room);
             });
             // Last, so the scroll goes to this area and not to one nested in the conversation.
             scroll_while_selecting(ui);
         });
     solidcraft_ui_registry::publish_rect("agent_chat:conversation", conversation.inner_rect);
+    quote_selection_overlay(chat, ui, &prose_rects);
     stage_height + conversation.content_size.y
 }
 
@@ -1679,8 +1849,10 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         );
         let models = !modern && chat.models_shown();
         let providers = if models { chat.model_providers() } else { Vec::new() };
-        let w =
-            (ui.available_width() - if modern || chat.modes.is_empty() { 4.0 } else { 116.0 } - if models { 146.0 } else { 0.0 }).clamp(90.0, 260.0);
+        let mode_name = (!modern && !chat.modes.is_empty())
+            .then(|| chat.modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone()));
+        let mode_width = mode_name.as_deref().map(|name| picker_width(ui, name));
+        let w = (ui.available_width() - mode_width.map_or(4.0, |m| m + 46.0) - if models { 146.0 } else { 0.0 }).clamp(90.0, 260.0);
         let mut picked: Option<String> = None;
         let mut add = false;
         let combo = ui
@@ -1717,12 +1889,11 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             chat.actions.push(PanelAction::SwitchAgent(id));
         }
         // The agent's own modes (ACP `modes`): its own tools follow them.
-        if !modern && !chat.modes.is_empty() {
+        if let (Some(cur), Some(width)) = (mode_name, mode_width) {
             let modes = chat.modes.clone();
-            let cur = modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone());
             let mut pick: Option<String> = None;
             let r = ui
-                .allocate_ui(vec2(t.form_label_width, t.control_height), |ui| {
+                .allocate_ui(vec2(width, t.control_height), |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui_kit::dropdown_menu(ui, "sc_agent_mode", &cur, |ui| {
                         for (id, name) in &modes {
@@ -1747,9 +1918,11 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             let list = chat.grouped_models();
             let open = chat.shown_provider().filter(|_| !providers.is_empty());
             let cur = list.iter().find(|(m, _, _, _)| m.id == chat.model).map_or_else(|| chat.model.clone(), |(_, name, _, _)| name.clone());
-            let width = if providers.is_empty() { t.form_label_width } else { picker_width(ui, &cur) };
-            let choices: Vec<ui_kit::SearchChoice<'_>> =
-                list.iter().map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref() }).collect();
+            let width = picker_width(ui, &cur);
+            let choices: Vec<ui_kit::SearchChoice<'_>> = list
+                .iter()
+                .map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref(), ..Default::default() })
+                .collect();
             let custom = chat.custom_models_accepted();
             let picker = ui
                 .allocate_ui(vec2(width, t.control_height), |ui| {
@@ -1767,6 +1940,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
                             note: chat.models_note.as_deref(),
                             open_group: open.as_deref(),
                             enabled: true,
+                            ..Default::default()
                         },
                     )
                 })
@@ -2003,6 +2177,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
                 label: &choice.name,
                 tip: &choice.description,
                 group: choice.group.as_deref(),
+                ..Default::default()
             })
             .collect();
         let id = format!("sc_agent_config:{}", option.id);
@@ -2021,6 +2196,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
                         note: None,
                         open_group: None,
                         enabled,
+                        ..Default::default()
                     },
                 )
             })
@@ -2442,20 +2618,26 @@ fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
 /// keeps the selection, and the menu holds the text it opened with, since the press on its row
 /// ends the selection before the click is reported.
 #[cfg(not(target_arch = "wasm32"))]
-fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str) {
+fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str, allow_quote: bool) -> Option<String> {
     solidcraft_ui_registry::publish_rect(&format!("agent_chat:msg:{n}"), response.rect);
     ui_kit::keep_selection_on_right_click(response);
     let selection_id = response.id.with("selection");
     let opening = !ui_kit::Menu::response_is_open(response);
     if !ui_kit::Menu::context_active(response) {
-        return;
+        return None;
     }
     if opening {
         let selected = ui_kit::selected_label_text(ui.ctx());
         ui.data_mut(|d| d.insert_temp(selection_id, selected));
     }
     let selected = ui.data(|d| d.get_temp::<Option<String>>(selection_id)).flatten();
-    let mut items = Vec::with_capacity(2);
+    let has_quote = allow_quote && selected.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let mut items = Vec::with_capacity(3);
+    if has_quote {
+        let mut item = ui_kit::Item::action("quote_selection", tr!("ui.agent_chat_quote"), "");
+        item.aliases.push(format!("agent_chat:quote_selection_menu:{n}"));
+        items.push(item);
+    }
     if selected.is_some() {
         let mut item = ui_kit::Item::action("copy_selection", tr!("ui.agent_chat_copy"), "copy");
         item.aliases.push(format!("agent_chat:copy_selection_menu:{n}"));
@@ -2464,13 +2646,22 @@ fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &
     let mut item = ui_kit::Item::action("copy_message", tr!("ui.agent_chat_copy_message"), "copy");
     item.aliases.push(format!("agent_chat:copy_menu:{n}"));
     items.push(item);
-    let copy = match ui_kit::Menu::context_items(response, &items) {
-        Some(picked) if picked.id == "copy_selection" => selected,
-        Some(_) => Some(text.to_owned()),
+    match ui_kit::Menu::context_items(response, &items) {
+        Some(picked) if picked.id == "quote_selection" => {
+            ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+            selected.filter(|s| !s.trim().is_empty())
+        }
+        Some(picked) if picked.id == "copy_selection" => {
+            if let Some(copy) = selected {
+                ui.ctx().copy_text(copy);
+            }
+            None
+        }
+        Some(_) => {
+            ui.ctx().copy_text(text.to_owned());
+            None
+        }
         None => None,
-    };
-    if let Some(copy) = copy {
-        ui.ctx().copy_text(copy);
     }
 }
 
@@ -2508,10 +2699,12 @@ fn scroll_while_selecting(ui: &egui::Ui) {
     ui.scroll_with_delta_animation(vec2(0.0, -step), egui::style::ScrollAnimation::none());
 }
 
-/// The conversation, in `room` points of height before it scrolls.
+/// The conversation, in `room` points of height before it scrolls. Returns the visible prose
+/// rectangles of Assistant replies (`Item::Agent { thought: false, .. }`).
 #[cfg(not(target_arch = "wasm32"))]
-fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room: f32) {
+fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room: f32) -> Vec<Rect> {
     let t = Tokens::get();
+    let mut prose_rects = Vec::new();
     let mut answer: Option<(usize, Option<String>)> = None;
     // Allow (true), Deny (false), Always allow (None).
     let mut approval: Option<(u64, Option<bool>)> = None;
@@ -2531,14 +2724,14 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
     for (n, item) in chat.items.iter().enumerate() {
         let stamp = chat.stamp(n);
         match item {
-            Item::User { text, image, pictures, context, files } => {
+            Item::User { text, image, pictures, context, files, quotes } => {
                 // A picture-only prompt has no text to copy: no action rather than an empty copy (#10675).
                 let copyable = !text.is_empty();
                 let before = ui.cursor();
                 let bubble = ui_kit::assistant_bubble(ui, |ui| {
                     let gone = chat.gone.sent.get(&n).map_or(&[][..], Vec::as_slice);
                     if !text.is_empty()
-                        && let Some(group) = user_text(ui, text, context, gone, &format!("agent_chat:sent:{n}"), all_selected)
+                        && let Some(group) = user_text(ui, text, context, quotes, gone, &format!("agent_chat:sent:{n}"), all_selected, true)
                     {
                         hovered = Some(Hovered::Group { sent: true, at: n, group });
                     }
@@ -2574,7 +2767,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 if copyable {
                     let drawn = egui::Rect::from_x_y_ranges(before.x_range(), before.min.y..=ui.cursor().min.y);
                     let resp = ui.interact(drawn, Id::unique(("agent_chat_msg", n)), Sense::hover());
-                    copy_message_menu(ui, &resp, n, text);
+                    copy_message_menu(ui, &resp, n, text, false);
                 }
             }
             Item::Agent { thought, text } => {
@@ -2605,14 +2798,22 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 } else {
                     let before = ui.cursor();
                     ui_kit::assistant_prose(ui, |ui| super::markdown_view::show(ui, n, text, all_selected));
+                    let prose_rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), (before.min.y - 6.0)..=(ui.cursor().min.y + 6.0));
                     if !text.is_empty() {
+                        let visible_prose = prose_rect.intersect(ui.clip_rect());
+                        if visible_prose.is_positive() {
+                            prose_rects.push(visible_prose);
+                        }
                         ui.horizontal(|ui| {
                             copy_message_button(ui, n, text);
                             time_label(ui, n, &stamp, now);
                         });
                         let drawn = egui::Rect::from_x_y_ranges(before.x_range(), before.min.y..=ui.cursor().min.y);
                         let resp = ui.interact(drawn, Id::unique(("agent_chat_msg", n)), Sense::hover());
-                        copy_message_menu(ui, &resp, n, text);
+                        if let Some(quote) = copy_message_menu(ui, &resp, n, text, true) {
+                            chat.quote_anchor.clear();
+                            chat.actions.push(PanelAction::QuoteSelection { text: quote });
+                        }
                     }
                 }
             }
@@ -2926,7 +3127,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 }
                 _ => {
                     if !p.text.is_empty()
-                        && let Some(group) = user_text(ui, &p.text, &p.context, &[], &format!("agent_chat:queued:{n}"), false)
+                        && let Some(group) = user_text(ui, &p.text, &p.context, &p.quotes, &[], &format!("agent_chat:queued:{n}"), false, false)
                     {
                         hovered = Some(Hovered::Group { sent: false, at: n, group });
                     }
@@ -3016,6 +3217,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
     if let Some(n) = toggle_model_changes {
         chat.actions.push(PanelAction::ShowModelChanges(n));
     }
+    prose_rects
 }
 
 /// A new chat's short introduction and the hint to type in the message box, at the bottom of the
@@ -3087,9 +3289,19 @@ fn unplaced<'a>(context: &'a Context, gone: &'a [bool]) -> (std::borrow::Cow<'a,
 /// selected (#10676). Returns the number of the pill under the pointer (its group), for the host to
 /// light what it stands for.
 #[cfg(not(target_arch = "wasm32"))]
-fn user_text(ui: &mut egui::Ui, text: &str, context: &Context, gone: &[bool], handle: &str, selected: bool) -> Option<u32> {
+#[allow(clippy::too_many_arguments)]
+fn user_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    context: &Context,
+    quotes: &[QuotePill],
+    gone: &[bool],
+    handle: &str,
+    selected: bool,
+    in_bubble: bool,
+) -> Option<u32> {
     let t = Tokens::get();
-    if context.groups.is_empty() {
+    if context.groups.is_empty() && quotes.is_empty() {
         super::markdown_view::selectable(ui, egui::Label::new(RichText::new(text).color(t.text)).wrap(), selected);
         return None;
     }
@@ -3101,8 +3313,15 @@ fn user_text(ui: &mut egui::Ui, text: &str, context: &Context, gone: &[bool], ha
             pills::Look { background: t.chip, text: if gone { t.text_dim } else { t.text }, gone }
         })
     };
+    let quote_look = |id: u32| {
+        quotes.iter().any(|q| q.id == id).then_some(pills::Look {
+            background: if in_bubble { t.chip } else { t.accent_soft },
+            text: if in_bubble { t.on_accent } else { t.selected_ink },
+            gone: false,
+        })
+    };
     let font = egui::FontId::proportional(ui.style().text_styles.get(&egui::TextStyle::Body).map_or(t.font_label, |f| f.size));
-    let galley = ui.fonts_mut(|f| f.layout_job(pills::job(text, &font, t.text, ui.available_width(), &look)));
+    let galley = ui.fonts_mut(|f| f.layout_job(pills::job_with_quotes(text, &font, t.text, ui.available_width(), &look, &quote_look)));
     // Through the conversation's selectable label, so it stays in a selection scrolled out of view.
     let response = super::markdown_view::selectable(ui, egui::Label::new(egui::WidgetText::Galley(Arc::clone(&galley))), selected);
     // Where each pill is, for tests and scripts.
@@ -3110,15 +3329,26 @@ fn user_text(ui: &mut egui::Ui, text: &str, context: &Context, gone: &[bool], ha
         let row = galley.pos_from_cursor(egui::text::CCursor::new(span.start + 2));
         solidcraft_ui_registry::publish_handle(&format!("{handle}:pill:{}", span.id), response.rect.min + row.center().to_vec2());
     }
+    for span in pills::quote_spans(text) {
+        if quotes.iter().any(|q| q.id == span.id) {
+            let row = galley.pos_from_cursor(egui::text::CCursor::new(span.start + 2));
+            solidcraft_ui_registry::publish_handle(&format!("{handle}:quote:{}", span.id), response.rect.min + row.center().to_vec2());
+        }
+    }
     // The pointer on a pill: which one is read from the text layout, which starts at the label's corner.
     let pos = response.hover_pos()?;
     let at = galley.cursor_from_pos(pos - response.rect.min).index.0;
+    if let Some(quote) = pills::quote_spans(text).into_iter().find(|s| s.start <= at && at < s.end).and_then(|s| quotes.iter().find(|q| q.id == s.id))
+    {
+        let _ = response.backing_on_hover_text(&quote.full_text);
+        return None;
+    }
     pills::spans(text).into_iter().find(|s| s.start <= at && at < s.end).map(|s| s.id)
 }
 
 /// The id of the message box.
 #[cfg(not(target_arch = "wasm32"))]
-fn input_id() -> Id {
+pub(super) fn input_id() -> Id {
     Id::unique("sc_agent_chat_input")
 }
 
@@ -3137,10 +3367,10 @@ fn place_caret(ctx: &egui::Context, at: usize) {
     ctx.memory_mut(|m| m.request_focus(input_id()));
 }
 
-/// The message box, with the pills of its picks drawn as pills. A pill is text (see [`pills`]), so
-/// the box edits, selects and pastes as always; what is added here: the caret goes after a pill just
-/// made, Backspace and Delete take a pill whole, typing `@` asks the host to open the picker where
-/// the `@` was, and the pointer on a pill says what it holds and has the host light it.
+/// The message box, with the pills of its picks and quotes drawn as pills. A pill is text (see
+/// [`pills`]), so the box edits, selects and pastes as always; what is added here: the caret goes
+/// after a pill just made, Backspace and Delete take a pill whole, typing `@` asks the host to open
+/// the picker where the `@` was, and the pointer on a pill shows what it stands for.
 #[cfg(not(target_arch = "wasm32"))]
 fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused: bool, hint: &str) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -3154,10 +3384,14 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
         && r.primary == r.secondary
     {
         let at = r.primary.index.0;
-        let known = |id: u32| chat.pills.iter().any(|p| p.id == id);
-        let spans = pills::spans(&chat.input);
-        let back = spans.iter().find(|s| s.end == at && known(s.id)).cloned();
-        let forward = spans.iter().find(|s| s.start == at && known(s.id)).cloned();
+        let known_pick = |id: u32| chat.pills.iter().any(|p| p.id == id);
+        let known_quote = |id: u32| chat.quotes.iter().any(|q| q.id == id);
+        let pick_spans = pills::spans(&chat.input);
+        let quote_spans = pills::quote_spans(&chat.input);
+        let all_known =
+            pick_spans.into_iter().filter(|s| known_pick(s.id)).chain(quote_spans.into_iter().filter(|s| known_quote(s.id))).collect::<Vec<_>>();
+        let back = all_known.iter().find(|s| s.end == at).cloned();
+        let forward = all_known.iter().find(|s| s.start == at).cloned();
         // Plain, and with the word-delete modifiers (Ctrl, Alt): a word would take only part of a mark.
         let modifiers = |k: egui::Key, ui: &egui::Ui| {
             [egui::Modifiers::NONE, egui::Modifiers::CTRL, egui::Modifiers::ALT]
@@ -3187,11 +3421,22 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
             })
         }
     };
-    let mut layouter =
-        |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| ui.fonts_mut(|f| f.layout_job(pills::job(text.as_str(), &font, t.text, wrap, &look)));
+    let quote_look = {
+        let quote_ids: Vec<u32> = chat.quotes.iter().map(|q| q.id).collect();
+        move |id: u32| quote_ids.contains(&id).then_some(pills::Look { background: t.accent_soft, text: t.selected_ink, gone: false })
+    };
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+        ui.fonts_mut(|f| f.layout_job(pills::job_with_quotes(text.as_str(), &font, t.text, wrap, &look, &quote_look)))
+    };
     let out = ui_kit::assistant_input_laid_out(ui, input_id(), &mut chat.input, hint, &mut layouter);
     let chars = chat.input.chars().count();
     chat.input_chars = chars;
+    for span in pills::quote_spans(&chat.input) {
+        if chat.quotes.iter().any(|q| q.id == span.id) {
+            let row = out.galley.pos_from_cursor(egui::text::CCursor::new(span.start + 2));
+            solidcraft_ui_registry::publish_handle(&format!("agent_chat:input:quote:{}", span.id), out.galley_pos + row.center().to_vec2());
+        }
+    }
     // `@` typed as a new word opens the picker (the host opens it after the frame), and is not
     // left in the text.
     if out.response.changed()
@@ -3210,16 +3455,20 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
             chat.actions.push(PanelAction::StartPick { at: Some(at - 1) });
         }
     }
-    // The pointer on a pill lights what it stands for in the model, and says what that is.
+    // The pointer on a pill lights what it stands for in the model, or shows the full quoted text.
     if out.response.hovered()
         && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
     {
         let at = out.galley.cursor_from_pos(pos - out.galley_pos).index.0;
-        let over = pills::spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
-        if let Some(pill) = over.and_then(|s| chat.pills.iter().find(|p| p.id == s.id)) {
+        let over_pick = pills::spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
+        if let Some(pill) = over_pick.and_then(|s| chat.pills.iter().find(|p| p.id == s.id)) {
             chat.hovered = Some(Hovered::Pill(pill.id));
             let tip = pill.context.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join("\n");
-            return out.response.response.on_hover_text(tip);
+            return out.response.response.backing_on_hover_text(tip);
+        }
+        let over_quote = pills::quote_spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
+        if let Some(quote) = over_quote.and_then(|s| chat.quotes.iter().find(|q| q.id == s.id)) {
+            return out.response.response.backing_on_hover_text(&quote.full_text);
         }
     }
     out.response.response
@@ -3768,7 +4017,9 @@ mod tests {
             // The conversation is drawn in the room it has before it scrolls (#17355).
             let mut output = ctx.run_ui(input, |ui| {
                 let room = ui.available_height();
-                ui_kit::scope(ui, |ui| conversation(&mut app.agent_chat, &view, ui, room))
+                ui_kit::scope(ui, |ui| {
+                    conversation(&mut app.agent_chat, &view, ui, room);
+                })
             });
             output.textures_delta.clear();
         };
@@ -4070,6 +4321,38 @@ mod tests {
         }
     }
 
+    /// The closed mode picker is as wide as the agent's mode name, not cut down to 70 points.
+    #[test]
+    fn assistant_mode_picker_shows_the_mode_name_whole() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.agent_id = Some("fixture".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "fixture".into(),
+            name: "Agent".into(),
+            command: "fixture".into(),
+            ..Default::default()
+        });
+        app.agent_chat.modes = vec![("acceptEdits".into(), "Accept Edits".into()), ("plan".into(), "Plan Mode".into())];
+        app.agent_chat.mode = "acceptEdits".into();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(456.0, 720.0))), ..Default::default() };
+        solidcraft_ui_registry::clear_handles();
+        let view = PanelView::of(&mut app, &ctx);
+        let mut name = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(440.0);
+            let t = Tokens::get();
+            name = ui.painter().layout_no_wrap("Accept Edits".into(), egui::FontId::proportional(t.font_label), t.text).size().x;
+            ui_kit::scope(ui, |ui| switcher(&mut app.agent_chat, &view, ui));
+        });
+        output.textures_delta.clear();
+        let mode = solidcraft_ui_registry::rect_of("agent_chat:mode").expect("mode picker drawn");
+        assert!(mode.width() >= name + 20.0, "the picker ({:.1}) holds the name ({name:.1}) and its arrow: {mode:?}", mode.width());
+        assert!(mode.right() <= 456.0, "inside the panel: {mode:?}");
+    }
+
     #[test]
     fn assistant_agent_mode_and_model_wrap_without_escaping_narrow_width() {
         let ctx = crate::fonts::test_context();
@@ -4115,6 +4398,41 @@ mod tests {
                 assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "picker overlap: {a:?} {b:?}");
             }
         }
+    }
+
+    /// Models from one provider: the closed model picker is as wide as the current model's name,
+    /// not cut down to `gpt-` (#11265).
+    #[test]
+    fn assistant_model_picker_shows_a_single_provider_model_name_whole() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.agent_id = Some("fixture".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "fixture".into(),
+            name: "Endpoint".into(),
+            command: "fixture".into(),
+            ..Default::default()
+        });
+        app.agent_chat.models =
+            ["gpt-5.4-mini", "gpt-5.4"].into_iter().map(|id| acp::ModelInfo { id: id.into(), name: id.into(), description: String::new() }).collect();
+        app.agent_chat.model = "gpt-5.4-mini".into();
+        assert!(app.agent_chat.model_providers().is_empty(), "one provider");
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(456.0, 720.0))), ..Default::default() };
+        solidcraft_ui_registry::clear_handles();
+        let view = PanelView::of(&mut app, &ctx);
+        let mut name = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(440.0);
+            let t = Tokens::get();
+            name = ui.painter().layout_no_wrap("gpt-5.4-mini".into(), egui::FontId::proportional(t.font_label), t.text).size().x;
+            ui_kit::scope(ui, |ui| switcher(&mut app.agent_chat, &view, ui));
+        });
+        output.textures_delta.clear();
+        let model = solidcraft_ui_registry::rect_of("agent_chat:model").expect("model picker drawn");
+        assert!(model.width() >= name + 20.0, "the picker ({:.1}) holds the name ({name:.1}) and its arrow: {model:?}", model.width());
+        assert!(model.right() <= 456.0, "inside the panel: {model:?}");
     }
 
     /// Draws a new chat with one agent in a panel of `size`, a few frames as the app does, and

@@ -112,6 +112,13 @@ fn with_operation(cmds: &[(String, Value)], op: &str) -> Option<Vec<(String, Val
         {
             *o = Value::from(op);
             any = true;
+            // Whether the body a Join runs to joins too belongs to a Join alone: a New Body
+            // refuses it.
+            if op != "join"
+                && let Some(map) = fields.as_object_mut()
+            {
+                map.remove("to_body_apart");
+            }
         }
     }
     any.then_some(out)

@@ -232,20 +232,67 @@ fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u
     face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
 }
 
-/// The feature of the face, edge or vertex under the pointer in the view.
+/// The sketch feature `id`, when the design has one.
+fn sketch_feature(app: &SolveApp, id: u64) -> Option<u64> {
+    app.session.doc.feature(id).filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).map(|feature| feature.id)
+}
+
+/// The construction plane, axis or point feature named `name`; an origin plane or axis has none.
+fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
+    app.session
+        .doc
+        .features
+        .iter()
+        .find(|feature| {
+            feature.name == name
+                && matches!(
+                    feature.kind,
+                    FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. }
+                )
+        })
+        .map(|feature| feature.id)
+}
+
+/// The feature of what is under the pointer in the view: the feature that made a face, edge or
+/// vertex, the sketch of a sketch curve, point or profile, or a construction plane, axis or point.
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
+    use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(crate::viewport::Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
+        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(
+            Hit::SketchPoint { sketch, .. }
+            | Hit::SketchPoint3d { sketch, .. }
+            | Hit::PlacedSketchPoint { sketch, .. }
+            | Hit::SketchMidpoint { sketch, .. }
+            | Hit::SketchCurve { sketch, .. }
+            | Hit::Profile { sketch, .. },
+        ) => sketch_feature(app, *sketch),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name } | Hit::ConstructionPoint { name }) => construction_feature(app, name),
         _ => None,
     }
 }
 
-/// The feature of the first face or edge picked in the view.
+/// The feature of the first face, edge, sketch profile, curve or point, or construction plane,
+/// axis or point picked in the view. A curve, point, midpoint or dimension picked in the open
+/// sketch names no sketch: it lights the open one.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
+    use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        solidcraft_engine::Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        solidcraft_engine::Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
+        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Profile { sketch, .. }
+        | Sel::ExternalSketchCurve { sketch, .. }
+        | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::PlacedSketchPoint { sketch, .. }
+        | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        item if of_open_sketch(item) => app
+            .tree
+            .open_sketch_pick
+            .as_ref()
+            .filter(|(sketch, _)| app.session.active_sketch == Some(*sketch))
+            .and_then(|(sketch, _)| sketch_feature(app, *sketch)),
+        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -255,10 +302,30 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
     [hovered_feature(app).or(app.viewport.hover_feature), picked_feature(app)]
 }
 
+/// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
+/// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
+/// started from it takes it).
+fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
+    use solidcraft_engine::Sel;
+    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+}
+
+/// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
+/// still selected when the next sketch opens were made in the last one, and light nothing.
+fn note_open_sketch_pick(app: &mut SolveApp) {
+    let picks: Vec<_> = app.session.selection.iter().filter(|item| of_open_sketch(item)).cloned().collect();
+    if picks.is_empty() {
+        app.tree.open_sketch_pick = None;
+    } else if app.tree.open_sketch_pick.as_ref().is_none_or(|(_, seen)| *seen != picks) {
+        app.tree.open_sketch_pick = app.session.active_sketch.map(|sketch| (sketch, picks));
+    }
+}
+
 /// A new face or edge picked in the view scrolls the history shown to the feature that made it,
 /// once per pick; the history stays where it is while the pick does not change.
 pub(crate) fn follow_view_pick(app: &mut SolveApp) {
     crate::browser::sync_reveals(app);
+    note_open_sketch_pick(app);
     let picked = picked_feature(app);
     if picked == app.tree.view_pick {
         return;
@@ -327,6 +394,8 @@ pub(crate) fn edit_label(kind: TimelineKind) -> (&'static str, &'static str) {
 pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
     match k {
         FeatureKind::Sketch { .. } => "sketch",
+        // A cut reads apart from a join in History (#16273).
+        FeatureKind::Extrude { operation: solidcraft_engine::doc::Operation::Cut, .. } => "extrude_cut",
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SurfaceExtrude { .. } => "surface_extrude",
         FeatureKind::Unstitch { .. } => "surface_unstitch",
@@ -748,8 +817,9 @@ pub(crate) fn result_index(results: &[solidcraft_engine::doc::FeatureResult]) ->
 /// then its error and its warning, each labelled.
 pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Option<&str>) -> StatusTip {
     let line = |key: &str, message: &str| solidcraft_ui_text::format(key, &[("message", &crate::i18n::tr_diagnostic(message))]);
+    let display_name = crate::i18n::tr_name(name);
     StatusTip {
-        head: format!("{name}  ({ty})"),
+        head: format!("{display_name}  ({ty})"),
         error: error.map(|error| line("timeline.feature_error", error)),
         warning: warning.map(|warning| line("timeline.feature_warning", warning)),
         tail: String::new(),
@@ -779,6 +849,10 @@ pub(crate) fn feature_tooltip(
         lines.push(tr!("timeline.feature_rolled_back").to_string());
     }
     lines.extend(sketch_state.map(|state| state.text()));
+    if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
+        let distance = format!("{distance:.6}");
+        lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
     lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
@@ -891,12 +965,24 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    use crate::i18n::LocaleNames as _;
+
     if reply.get("link_warning").is_some() {
         return None;
     }
+    // Both the report and the fallback are built from the thread's locale. The direct command
+    // paths (`open_path`, `insert_path_with`) call us outside the frame's language scope, so enter
+    // it here to keep every sentence in the app's language.
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
+        Some(tr!(
+            language,
+            "ui.import_warning_status",
+            count = &w.len().to_string(),
+            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+        ))
     })
 }
 
@@ -1005,6 +1091,36 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
     // The chat's picker takes the step into Features whichever list is active (#11318).
     if let Some(d) = app.dialog.as_mut() {
         d.activate_input_taking(crate::selection::FEATURES);
+    }
+    // A construction plane, axis or point clicked in History or Browser Features stands for its
+    // construction geometry for non-Chat dialogs (#25338): route it through `Dialog::candidate`
+    // like a Browser Construction click, and never put it in a pattern/mirror's Features list.
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, crate::dialogs::Kind::ChatContext))
+        && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
+    {
+        let hit = match &construction {
+            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default() }),
+            solidcraft_engine::Sel::Axis { name } => Some(crate::viewport::Hit::Axis { name: name.clone() }),
+            solidcraft_engine::Sel::ConstructionPoint { name } => Some(crate::viewport::Hit::ConstructionPoint { name: name.clone() }),
+            _ => None,
+        };
+        if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
+            if matches!(sel, solidcraft_engine::Sel::Plane { .. })
+                && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
+                && let Some(d) = app.dialog.take()
+            {
+                crate::command_sketch::begin(app, d, Some(sel));
+                return true;
+            }
+            if let Some(d) = app.dialog.as_mut() {
+                let toggle = modifiers.command || modifiers.ctrl;
+                if toggle || !d.active_input().is_some_and(|i| i.items.contains(&sel)) {
+                    d.pick(&app.session, sel);
+                }
+            }
+            return true;
+        }
+        return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
@@ -1575,10 +1691,11 @@ impl history_bar::Contents for BarSteps<'_> {
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
             let tip = || feature_tooltip(name, ty, res, rolled, sketch_state);
+            let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
                 slot: i,
-                label: name,
+                label: &display_name,
                 icon,
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
@@ -2101,9 +2218,30 @@ mod tests {
                 start_fraction: None,
                 follow_frame: true,
                 from_seed: true,
+                skip: Vec::new(),
+                skip_members: Vec::new(),
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+    }
+
+    /// #16273: a cut Extrude has its own History icon, so it no longer reads as a join; a new
+    /// body, a join and an intersect keep the Extrude command's.
+    #[test]
+    fn a_cut_extrude_has_its_own_history_icon() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        for (name, operation, distance) in [("Pad", "new", 10), ("Boss", "join", 5), ("Pocket", "cut", -3), ("Keep", "intersect", 8)] {
+            h.app.run("solid.extrude", json!({"sketch": "Base", "distance": distance, "operation": operation, "name": name})).unwrap();
+        }
+        let feature = |name: &str| h.app.session.doc.find_feature(name).unwrap();
+        let extrude = solidcraft_engine::find_command("solid.extrude").unwrap().icon;
+        assert_eq!(["Pad", "Boss", "Keep"].map(|name| super::icon_of(&feature(name).kind)), [extrude; 3]);
+        // The History bar reads the same icon for the row it draws.
+        assert_eq!(super::bar_feature(feature("Pocket")).2, "extrude_cut");
+        assert!(!crate::icon_svg::resolve("extrude_cut").placeholder);
     }
 
     #[test]
@@ -3088,6 +3226,67 @@ mod tests {
             assert!(shown(&h), "left={left}: Find in Timeline scrolled the found feature into the timeline");
             assert!(h.app.tree.timeline_reveal.is_none(), "left={left}: the request is done once drawn");
         }
+    }
+
+    /// A sketch or construction plane under the pointer or picked in the view lights its own
+    /// timeline item, as a face lights the feature that made it (#25290); an origin plane has none.
+    #[test]
+    fn a_sketch_or_construction_plane_hovered_or_picked_in_the_view_lights_its_timeline_item() {
+        use crate::viewport::Hit;
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Outline").unwrap().id;
+        let shelf = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.viewport.hover_feature = None;
+
+        h.app.viewport.hover = Some(Hit::Profile { sketch, index: 0 });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered profile lights its sketch");
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "x".into(), straight: true, point: Default::default(), ink_frame: None });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(sketch), "a hovered curve lights its sketch");
+        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default() });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(shelf), "a hovered construction plane lights itself");
+        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default() });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), None, "an origin plane is in no timeline");
+        h.app.viewport.hover = None;
+
+        h.app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a picked profile lights its sketch");
+        h.app.run("select.set", json!({"items": [{"type": "plane", "name": "Shelf"}]})).unwrap();
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(shelf), "a picked construction plane lights itself");
+
+        // In the open sketch, a point lights the sketch when hovered or picked, and so does a
+        // curve or point picked there, which names no sketch.
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        let point = h.app.run("sketch.point", json!({"point": [20, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+        h.app.viewport.hover = Some(Hit::SketchPoint { sketch, id: point.clone(), at: Default::default() });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered sketch point lights its sketch");
+        h.app.viewport.hover = None;
+        h.app.run("select.set", json!({"items": [{"type": "sketch_point", "id": point}]})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a point picked in the open sketch lights it");
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "x".into(), sketch: None }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(sketch), "a curve picked in the open sketch lights it");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: "x".into() }];
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "with no sketch open, a bare point lights nothing");
+
+        // A point picked in the last sketch of the timeline stays picked after Finish Sketch (a
+        // command started from it takes it), but the next sketch opened is not lit for it.
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": "Side"})).unwrap();
+        let side_point = h.app.run("sketch.point", json!({"point": [5, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+        h.app.run("select.set", json!({"items": [{"type": "sketch_point", "id": side_point}]})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        h.app.run("sketch.create", json!({"plane": "YZ", "name": "End"})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert!(!h.app.session.selection.is_empty(), "the old point is still picked");
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "the next sketch is not lit for the last one's pick");
     }
 
     /// A face picked in the view lights the feature that made it, the hole rather than the block

@@ -83,6 +83,46 @@ pub fn rigor() -> Rigor {
     RIGOR.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// A failure of this thread's work is run again certified ([`CertifiedRetry`]).
+    static RETRY_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a failure of this thread's work is run again certified: the evaluation runs a
+/// feature that fails with "Certify geometry" off once more with the proofs, and reports that
+/// run's result. A refusal of the fast run is never shown, so the work that only words a refusal
+/// (a shell's search for a thinner wall that builds) is left to the certified run, whose refusal
+/// is the one reported. Dropped, the thread's own setting is back, also on a panic.
+#[must_use = "the scope ends when the value is dropped"]
+pub struct CertifiedRetry(bool);
+
+impl CertifiedRetry {
+    /// A failure of this thread's work from now on is run again certified when `retried`.
+    pub fn follows(retried: bool) -> Self {
+        Self(RETRY_FOLLOWS.with(|c| c.replace(retried)))
+    }
+}
+
+impl Drop for CertifiedRetry {
+    fn drop(&mut self) {
+        RETRY_FOLLOWS.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with its failures run again certified ([`CertifiedRetry`]).
+pub fn with_certified_retry<R>(f: impl FnOnce() -> R) -> R {
+    let _retried = CertifiedRetry::follows(true);
+    f()
+}
+
+/// Whether a refusal of this thread's work now is dropped for a certified run of the same work
+/// ([`CertifiedRetry`]): fast work inside it. Certified work is never run again, so its
+/// refusals are always worded in full.
+#[must_use]
+pub(crate) fn certified_retry_follows() -> bool {
+    rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
+}
+
 /// Sets this thread's rigor, and tells the kernels the router reaches, giving the one before.
 fn set(rigor: Rigor) -> Rigor {
     crate::backend::Solidcore.set_thread_rigor(rigor);
@@ -262,5 +302,32 @@ mod tests {
         let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         let (a, b) = (volume(&proved), volume(&fast));
         assert!((a - b).abs() < 1e-6 * a, "the same round: {a} vs {b}");
+    }
+
+    /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net
+    /// of their offset): built fast, the walls' nets are sampled, not proved, and come back
+    /// unchecked; the body goes in again on a certified thread with them taken as built, and
+    /// proving it gives each a certainty. Built certified, nothing is unchecked. Both are the
+    /// same shell, to the sheets' tolerance.
+    #[test]
+    fn a_shell_built_fast_has_its_walls_unchecked_taken_and_proved_on_request() {
+        use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+        use solidcraft_geom::PlaneGeom as _;
+        let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+        let loft = crate::loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+        let top = Vec3::new(0.0, 0.0, 40.0);
+        let proved = crate::shell(&loft, &[top], 1.0).unwrap();
+        assert!(proved.unchecked_faces().is_empty(), "built certified");
+        let fast = with_rigor(Rigor::Fast, || crate::shell(&loft, &[top], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        assert!(!unchecked.is_empty(), "the walls' sampled nets come back unchecked");
+        assert!(fast.smlib().is_ok(), "a certified thread takes the body: {:?}", fast.smlib_refusal());
+        let proof = fast.prove(None).unwrap();
+        assert_eq!(proof.faces.iter().map(|(f, _)| *f).collect::<Vec<_>>(), unchecked, "each unchecked face is looked at");
+        assert!(proof.count(Certainty::Unchecked) == 0, "every sampled wall proves: {proof:?}");
+        use solidcraft_geom::MeshGeom as _;
+        let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+        let (a, b) = (volume(&proved), volume(&fast));
+        assert!((a - b).abs() < 1e-6 * a, "the same shell: {a} vs {b}");
     }
 }

@@ -3,9 +3,9 @@
 //! round face), and, at sketch points, into the part unless Flip is on.
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 
@@ -39,6 +39,7 @@ fn a_hole_picked_under_a_thin_plate_on_xy_drills_up_into_it_as_its_arrow_shows()
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [150, 100]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("solid.extrude", json!({"sketch": "S", "distance": 1.5})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"fit": true}})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "bottom"}})).unwrap();
     h.settle();
     h.step(&json!({"start": "solid.hole"})).unwrap();

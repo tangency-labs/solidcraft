@@ -153,6 +153,9 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
+    /// as it was, and the dialog says so.
+    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// The reply of a previewed drive that stopped short of the asked values (the dialog says
     /// where and why, in the UI's language).
     pub stopped: Option<serde_json::Value>,
@@ -263,6 +266,13 @@ pub struct PreviewState {
     running_tool: bool,
     /// Inputs of a joint or distance preview, excluding only its driven values.
     running_stream_key: Option<u64>,
+    /// The setup ([`stream_key`]) of the inputs last polled: what [`PreviewState::largest_fit`]
+    /// answers for.
+    stream_now: Option<u64>,
+    /// The largest size that fits a blend, as the last refusal in a setup ([`stream_key`]: every
+    /// input but the dragged size) named it (#18722). It is kept even when the refusal came for a
+    /// size the drag has since left, so a radius arrow can stop there.
+    fit: Option<(u64, solidcraft_engine::kernel::BlendFit)>,
     /// The running job is a joint pose (see [`motion_key`]): once obsolete, it gets
     /// [`STALE_MOTION_MS`].
     running_motion: bool,
@@ -306,6 +316,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
+    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
@@ -459,6 +471,8 @@ impl PreviewState {
         self.detach();
         self.running_tool = false;
         self.running_stream_key = None;
+        self.stream_now = None;
+        self.fit = None;
         self.plugin_inputs = None;
         self.shown_key = None;
         self.error = None;
@@ -469,6 +483,7 @@ impl PreviewState {
         self.placed = None;
         self.report = None;
         self.tapered.clear();
+        self.grown = None;
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.points.clear();
@@ -545,6 +560,7 @@ impl PreviewState {
     }
 
     fn apply(&mut self, key: u64, job: Job) {
+        self.note_fit(self.stream_now, &job);
         self.shown_key = Some(key);
         self.ms = crate::now_ms() - self.started;
         match job {
@@ -563,6 +579,7 @@ impl PreviewState {
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
+                self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
                 self.set_pose(b.joints);
@@ -609,6 +626,7 @@ impl PreviewState {
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
+                self.grown = None;
                 self.mirror_meets = None;
                 self.mirror_decided = None;
                 self.points.clear();
@@ -624,11 +642,32 @@ impl PreviewState {
         self.poll_at(key, stream_key, crate::now_ms());
     }
 
+    /// Keeps the largest size that fits a blend when `job`, a preview for the setup `setup`
+    /// ([`stream_key`]), was refused with one (#18722). A refusal for a size the inputs have
+    /// already left still counts: the size that fits does not depend on the size asked for.
+    fn note_fit(&mut self, setup: Option<u64>, job: &Job) {
+        let error = match job {
+            Ok(b) => b.error.as_deref(),
+            Err(e) => Some(e.as_str()),
+        };
+        if let (Some(setup), Some(fit)) = (setup, error.and_then(solidcraft_engine::kernel::named_blend_fit)) {
+            self.fit = Some((setup, fit));
+        }
+    }
+
+    /// The largest size that fits the blend of the current inputs, when a preview in their setup
+    /// was refused with one (#18722): a dragged radius or distance stops there.
+    pub(crate) fn largest_fit(&self) -> Option<solidcraft_engine::kernel::BlendFit> {
+        self.fit.filter(|(setup, _)| self.stream_now == Some(*setup)).map(|(_, fit)| fit)
+    }
+
     fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
+        self.stream_now = stream_key;
         if self.shown_key != Some(key) {
             self.sketches.clear();
             self.error = None;
             self.warning = None;
+            self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
             self.placed = None;
@@ -648,6 +687,7 @@ impl PreviewState {
             };
             if let Some(job) = job {
                 self.running = None;
+                self.note_fit(self.running_stream_key, &job);
                 let good = matches!(&job, Ok(b) if b.error.is_none());
                 let intermediate = good && (self.running_tool || stream_key.is_some() && self.running_stream_key == stream_key);
                 self.running_stream_key = None;
@@ -788,14 +828,17 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
-            // A radius dragged or typed: each result shows while the next computes, rather than
-            // the preview holding still until the input stops changing.
-            "solid.fillet" => &["radius", "radius2", "mid"],
+            // Each size change can show its result while the next computes. A side
+            // swap has its own setup, so the previous side's result is discarded.
+            "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
             "solid.pattern.rectangular" => &[],
+            // A connector or an end arrow dragged (#16528): each loft shows while the next
+            // computes.
+            "solid.loft" | "surface.loft" => &["connectors", "leave"],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -842,6 +885,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
+        return;
+    }
+    // Do not turn a half-typed joint offset into a preview refusal. In particular,
+    // drawing the refusal scrolls the form away from the active editor.
+    if crate::dialogs_assembly::pending_offset(app, ctx) {
+        if app.preview.error.take().is_some() {
+            app.preview.shown_key = None;
+        }
         return;
     }
     crate::dialogs_assembly::update_alignment_order(app);
@@ -1155,7 +1206,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             Ok(b)
         }
         None => {
-            let p = s.preview(cmds).map_err(|e| e.to_string())?;
+            let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
+                Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
+                None => s.preview(cmds),
+            }
+            .map_err(|e| e.to_string())?;
             let guard =
                 |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
             let mut combine = combine_of(cmds);
@@ -1167,7 +1222,14 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             // A plugin run's new bodies in the colours Run gives them (#19707).
             let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
             let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-            let mut b = guard(&|| build_as(&p.before, &p.after, colors, combine.as_ref(), &looks))?;
+            let kept = kept_template(cmds);
+            let mut b = guard(&|| {
+                let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
+                if let Some(name) = &kept {
+                    ghost_kept(&mut b, &p.before, &p.after, name, colors);
+                }
+                b
+            })?;
             b.bounds = state_bounds(&p.after);
             // The radius a previewed fillet used when it reduced the one asked for (a new
             // fillet or an edited one: the feature the replies name).
@@ -1177,6 +1239,10 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
+                mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+                b.grown = Some(grown.clone());
+            }
             b.centrelines = crate::dialogs_frame::centrelines(&p);
             b.placed = combine_freedom(cmds, &p);
             if let Some((command, params)) = cmds.first() {
@@ -1347,26 +1413,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
     let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
     for a in after.bodies.iter().filter(|a| before.body(&a.name).is_none()) {
         let m = a.mesh();
-        for t in &m.triangles {
-            let Some(corners) = m.tri(t) else { continue };
-            if kept.iter().any(|k| on_surface(k, corners)) {
-                continue;
-            }
-            for k in t {
-                let i = *k as usize;
-                if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                    sc.ghost_tri(p.to_f32(), n.to_f32(), fill);
-                }
-            }
-        }
-        // Depth-tested, as a body's own edges: the renderer draws no on-top line of a preview.
-        for (ei, e) in m.edges.iter().enumerate() {
-            if m.shaded_edge_visible(ei) {
-                for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
-                }
-            }
-        }
+        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
     Built {
         interaction: None,
@@ -1379,6 +1426,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -1390,6 +1438,31 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+    }
+}
+
+/// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
+/// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
+/// preview.
+fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
+    for t in &m.triangles {
+        let Some(corners) = m.tri(t) else { continue };
+        if !keep(corners) {
+            continue;
+        }
+        for k in t {
+            let i = *k as usize;
+            if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
+                sc.ghost_tri(p.to_f32(), n.to_f32(), fill);
+            }
+        }
+    }
+    for (ei, e) in m.edges.iter().enumerate() {
+        if m.shaded_edge_visible(ei) {
+            for w in e.windows(2) {
+                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+            }
+        }
     }
 }
 
@@ -1439,6 +1512,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -1471,6 +1545,11 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         {
             *op = Value::from("new");
             changed = Some(o);
+            // Whether the body a Join runs to joins too means nothing to a new body, and is
+            // refused there.
+            if let Some(map) = p.as_object_mut() {
+                map.remove("to_body_apart");
+            }
         }
     }
     changed.map(|op| (out, op))
@@ -1537,6 +1616,39 @@ fn combine_of(cmds: &[(String, Value)]) -> Option<Combine> {
             placed: None,
         })
     })
+}
+
+/// The body a sheet metal conversion the commands make or redefine keeps (Keep Original Body), if
+/// one does.
+fn kept_template(cmds: &[(String, Value)]) -> Option<String> {
+    cmds.iter().find_map(|(command, p)| {
+        let p = match command.as_str() {
+            "sheet.convert" => p,
+            "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("sheet.convert") => p.get("params")?,
+            _ => return None,
+        };
+        if p.get("keep_body").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        p.get("body").and_then(Value::as_str).map(str::to_string)
+    })
+}
+
+/// Draws the body a conversion keeps as a see-through ghost in the body colour, with its edges,
+/// standing in for it while the dialog is open: the sheet made from it lies inside it, so drawn
+/// as itself the body hid the preview.
+fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str, c: Colors) {
+    let (Some(_), Some(kept)) = (before.body(name), after.body(name)) else { return };
+    if b.replaced.iter().any(|r| r == name) {
+        return;
+    }
+    let m = kept.mesh();
+    let fill = b.scene.color([c.body[0], c.body[1], c.body[2], c.removed[3]]);
+    let edge = b.scene.color(c.edge);
+    ghost_mesh(&mut b.scene, &m, fill, edge, |_| true);
+    // Hovered, the ghost is outlined by its own shape.
+    b.outlines.push((name.to_string(), m.clone()));
+    b.replaced.push(name.to_string());
 }
 
 fn same(a: &Mesh, b: &Mesh) -> bool {
@@ -1807,6 +1919,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points,
@@ -1819,6 +1932,14 @@ fn build_scene(
         plugin_view: None,
         centrelines: Vec::new(),
     }
+}
+
+/// The faces a Delete Face deletes beyond its pick, on the body as it was: drawn through the
+/// model in the colour of material a preview drops, apart from the picked faces' selection blue.
+fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine::doc::GrownFaces, c: Colors) {
+    let Some(body) = before.body(&grown.body) else { return };
+    let colour = sc.color(c.lost);
+    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(p, n, colour));
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
@@ -2200,6 +2321,39 @@ mod tests {
         assert_eq!(pv.error.as_deref(), Some("current invalid expression"), "current errors still prevent invalid Apply");
     }
 
+    /// #18722: a fillet refused for a radius the drag has already left is not shown, but the
+    /// largest radius that fits it names is kept for its setup (every input but the radius), so
+    /// the arrow can stop there. Another setup (other edges) does not take it.
+    #[test]
+    fn an_obsolete_refusal_still_gives_the_largest_fit_of_its_setup() {
+        use solidcraft_engine::kernel::BlendFit;
+        let mut pv = PreviewState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((1, rx));
+        pv.running_stream_key = Some(7);
+        tx.send(Err("the fillet is larger than the faces beside its edges allow; the largest radius that fits is 19.5 mm".into())).unwrap();
+        // The radius moved on (key 2) within the same setup (7).
+        pv.poll(2, Some(7));
+        assert!(pv.error.is_none(), "the refusal was for a radius left behind");
+        assert_eq!(pv.largest_fit(), Some(BlendFit::Radius(19.5)));
+        // Other edges: another setup, no size to stop at.
+        pv.poll(3, Some(8));
+        assert_eq!(pv.largest_fit(), None);
+        pv.poll(2, Some(7));
+        assert_eq!(pv.largest_fit(), Some(BlendFit::Radius(19.5)), "back to the same setup");
+        // A refusal naming no size leaves the one known.
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((2, rx));
+        pv.running_stream_key = Some(7);
+        tx.send(Err("the operation failed".into())).unwrap();
+        pv.poll(2, Some(7));
+        assert_eq!(pv.largest_fit(), Some(BlendFit::Radius(19.5)));
+        // A closed window forgets it.
+        pv.clear();
+        pv.poll(2, Some(7));
+        assert_eq!(pv.largest_fit(), None);
+    }
+
     #[test]
     fn a_joint_preview_does_not_report_a_pose_from_an_older_design() {
         fn finish_preview(h: &mut crate::scenario::Harness) {
@@ -2290,6 +2444,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
+            grown: None,
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
@@ -2850,6 +3005,40 @@ mod tests {
         assert!(lines(&intersect, c.lost) > 0, "the yellow tool's outline");
         assert_eq!(lines(&join, c.removed) + lines(&join, c.lost), 0);
         assert!(cut.scene.overlay.is_empty() && intersect.scene.overlay.is_empty(), "nothing the renderer leaves out");
+    }
+
+    /// Convert to Sheet Metal with Keep Original Body draws the kept body as a see-through ghost
+    /// in the body colour, standing in for it, so the sheet made inside it shows; before, the
+    /// body was drawn as itself and hid the preview. Without the option the sheet replaces the
+    /// body, and nothing is ghosted in the body colour. Edit Feature's redefinition does the same.
+    #[test]
+    fn a_kept_conversion_body_is_ghosted_so_its_sheet_shows() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"})).unwrap();
+        let c = colors();
+        let ghost = [c.body[0], c.body[1], c.body[2], c.removed[3]];
+        let params = |keep: bool| {
+            let mut p = json!({"body": "Block", "skip": [[50, 30, 30]], "bends": [[50, 0, 0], [100, 30, 0], [50, 60, 0], [0, 30, 0]]});
+            if keep {
+                p["keep_body"] = json!(true);
+            }
+            p
+        };
+        let preview = |s: &Session, cmd: (String, Value)| compute(s, &[cmd], c).unwrap_or_else(|e| panic!("{e}"));
+        let kept = preview(&s, ("sheet.convert".to_string(), params(true)));
+        assert!(kept.error.is_none(), "{:?}", kept.error);
+        assert!(count(&kept.scene, &kept.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "the kept body, see-through");
+        assert!(count(&kept.scene, &kept.scene.tris, crate::gpu::TRI_SIZE, c.new_body) > 0, "the sheet, a new body");
+        assert!(kept.replaced.contains(&"Block".to_string()), "the ghost stands in for the kept body");
+        assert!(kept.outlines.iter().any(|(n, _)| n == "Block"), "hovered, the ghost outlines itself");
+        assert!(count(&kept.scene, &kept.scene.lines, crate::gpu::LINE_SIZE, c.edge) > 0, "with its edges");
+        let replaced = preview(&s, ("sheet.convert".to_string(), params(false)));
+        assert_eq!(count(&replaced.scene, &replaced.scene.ghost, crate::gpu::TRI_SIZE, ghost), 0, "nothing kept, nothing ghosted as kept");
+        let made = s.execute("sheet.convert", &params(true)).unwrap();
+        let redefine = json!({"feature": made["feature"], "command": "sheet.convert", "params": params(true)});
+        let edit = preview(&s, ("timeline.redefine".to_string(), redefine));
+        assert!(edit.error.is_none(), "{:?}", edit.error);
+        assert!(count(&edit.scene, &edit.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "Edit Feature ghosts the kept body too");
     }
 
     /// A plate in its own component, stood up by its placement (an imported part set upright)

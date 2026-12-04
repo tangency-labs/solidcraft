@@ -3,8 +3,7 @@
 //! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use solidcore::math::det;
-use solidcore_ops::bead::{beads, Joint};
+use solidcore_ops::bead::{beads, inside_corners, pair_angle, weld_body, End, Joint, Run, Size};
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
 
@@ -46,7 +45,7 @@ fn close(got: f64, want: f64) -> bool {
 fn segment_area(c: f64, h: f64) -> f64 {
     let h = h.abs();
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    r * r * det::asin(c / (2.0 * r)) - (c / 2.0) * (r - h)
+    r * r * (c / (2.0 * r)).asin() - (c / 2.0) * (r - h)
 }
 
 #[test]
@@ -337,24 +336,12 @@ fn the_kernel_s_refusals_of_its_input_come_through_with_its_reasons() {
         faces: Some([web, base]),
     };
     for (joints, want) in [
-        (
-            vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])],
-            "each edge is listed once",
-        ),
-        (
-            vec![joint(0, top, [LEG, LEG])],
-            "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-        ),
-        (
-            vec![off],
-            "a bead's two faces are two different faces of its edge",
-        ),
+        (vec![joint(0, e, [LEG, LEG]), joint(0, e, [LEG, LEG])], "each edge is listed once"),
+        (vec![joint(0, top, [LEG, LEG])], "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge"),
+        (vec![off], "a bead's two faces are two different faces of its edge"),
     ] {
         let got = beads(&[&t], &joints, 0.0);
-        assert!(
-            matches!(got, Err(Error::Refused { reason, .. }) if reason == want),
-            "{want}: {got:?}"
-        );
+        assert!(matches!(got, Err(Error::Refused { reason, .. }) if reason == want), "{want}: {got:?}");
     }
     let got = beads(&[&t], &[joint(0, e, [1e-9, LEG])], 0.0);
     let Err(Error::BlendFailed {
@@ -456,5 +443,173 @@ fn bad_arguments_are_refused() {
     ] {
         let got = beads(&bodies, &joints, h);
         assert!(matches!(got, Err(Error::Argument)), "{got:?}");
+    }
+}
+
+/// The record index of the edge of `body`'s record through `p`, and the record's order.
+fn record_edge_at(body: &Body, p: [f64; 3]) -> (usize, solidcore_ops::Order) {
+    let (record, order) = body.to_record().unwrap();
+    let e = (0..record.edges.len())
+        .find(|&e| solidcore_ops::pick::stored_edge(&record, e, p).unwrap())
+        .unwrap();
+    (e, order)
+}
+
+/// One weld's beads as one body ([`weld_body`]), by record indices: a throat gives the legs of
+/// its angle (here 90 degrees: `a sqrt 2`), spans lay their share of the edge, shaped ends take
+/// from the spans' ends, and the tee is left as it was whatever is built or refused. The tee's
+/// corner is its one inside corner, at 90 degrees.
+#[test]
+fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
+    let t = tee(0.0);
+    // the record names the edges and faces; making it gives the union's edge uses the uv curves
+    // it left out (as every body SolidCraft holds already has), so the bytes are read after it
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let before = t.to_smb(false).unwrap();
+    let corners = inside_corners(&t, &order, e).unwrap();
+    assert_eq!(corners.len(), 1, "{corners:?}");
+    let angle = pair_angle(&t, &order, e, None).unwrap();
+    assert!(
+        (angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+        "{angle}"
+    );
+    let triangle = LEG * LEG / 2.0;
+    let run = |size| Run {
+        edge: e,
+        faces: None,
+        size,
+    };
+    let square = [End::Square; 2];
+    for size in [
+        Size::Legs([LEG, LEG]),
+        Size::Throat(LEG / std::f64::consts::SQRT_2),
+    ] {
+        let bead = weld_body(&t, &order, &[run(size)], 0.0, &[], square).unwrap();
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        assert!(close(v, triangle * LENGTH), "{size:?}: {v}");
+    }
+    let spans = [[0.1, 0.4], [0.6, 0.9]];
+    let bead = weld_body(
+        &t,
+        &order,
+        &[run(Size::Legs([LEG, LEG]))],
+        0.0,
+        &spans,
+        square,
+    )
+    .unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!(close(v, triangle * LENGTH * 0.6), "spans: {v}");
+    for ends in [[End::Taper; 2], [End::Round; 2]] {
+        let shaped = weld_body(
+            &t,
+            &order,
+            &[run(Size::Legs([LEG, LEG]))],
+            1.0,
+            &spans,
+            ends,
+        )
+        .unwrap();
+        shaped.check_solid().unwrap();
+        assert!(shaped.volume(1e-12).unwrap() > 0.0, "{ends:?}");
+    }
+    for (runs, sagitta, spans) in [
+        (vec![], 0.0, vec![]),
+        (vec![run(Size::Throat(f64::NAN))], 0.0, vec![]),
+        (vec![run(Size::Legs([LEG, 0.0]))], 0.0, vec![]),
+        (
+            vec![Run {
+                edge: usize::MAX,
+                faces: None,
+                size: Size::Legs([LEG, LEG]),
+            }],
+            0.0,
+            vec![],
+        ),
+        (vec![run(Size::Legs([LEG, LEG]))], f64::INFINITY, vec![]),
+        (
+            vec![run(Size::Legs([LEG, LEG]))],
+            0.0,
+            vec![[0.5, f64::NAN]],
+        ),
+    ] {
+        assert!(
+            matches!(
+                weld_body(&t, &order, &runs, sagitta, &spans, square),
+                Err(Error::Argument)
+            ),
+            "{runs:?} {sagitta} {spans:?}"
+        );
+    }
+    assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
+}
+
+/// A weld follows its part: the tee turned by 37 degrees about z and about x (and that turn
+/// about (1, 2, 3) shifted too), each read back from its record as SolidCraft holds a moved
+/// part, takes the bead it takes in place. Read back, the joint's ends sit off their faces by
+/// the turn's rounding (nanometres), past the rounding the feet are otherwise solved to; the
+/// feet are solved to that gap there.
+#[test]
+fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
+    // the turns by 37 degrees about z, about x and about (1, 2, 3), as numbers (rows the images
+    // of x, y and z): written out, so the test turns the part by exactly these
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_x = [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.7986355100472928, 0.6018150231520483],
+        [0.0, -0.6018150231520483, 0.7986355100472928],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("z", about_z, [0.0; 3]),
+        ("x", about_x, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let t = tee(0.0);
+        let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+        t.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+            .unwrap();
+        let (record, _) = t.to_record().unwrap();
+        let (moved, _) = Body::from_record(&record, false).unwrap();
+        let p = [45.0, 50.0, 10.0];
+        let q: [f64; 3] =
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j]);
+        let (e, order) = record_edge_at(&moved, q);
+        let run = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([LEG, LEG]),
+        };
+        let bead = weld_body(&moved, &order, &[run], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        bead.check_solid().unwrap();
+        // a foot at the joint's end is taken at its face's edge, within twice the end's gap
+        // (nanometres) of the solved foot, so the volume is the one in place to the bead's area
+        // (about 2000 mm^2) times that: 1e-5 mm^3 holds a gap up to 2.5 nm
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - triangle * LENGTH).abs() <= 1e-5, "{name}: {v}");
+        // a leg past the base's 45 mm is still refused on the turned part, with a leg that fits:
+        // only a foot past its face's edge by the edge's own rounding is taken at that edge
+        let long = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([60.0, 60.0]),
+        };
+        match weld_body(&moved, &order, &[long], 0.0, &[], [End::Square; 2]) {
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}");
+            }
+            other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
+        }
     }
 }

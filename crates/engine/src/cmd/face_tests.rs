@@ -4,10 +4,10 @@ mod annular_samples;
 
 use crate::Session;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use std::f64::consts::PI;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -538,6 +538,28 @@ fn cylinder_primitive_caps_take_attachments_that_follow_edits_and_reopen() {
 }
 
 #[test]
+fn emboss_on_a_cylinder_wall_keeps_the_cap_attachable() {
+    use solidcraft_doc::config::FaceCertificate;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":20,"name":"Post","body_name":"Post"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"Mark"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-2,5],"p1":[2,8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch":"Mark","depth":1,"face":[0,-10,6.5],"targets":["Post"]}));
+
+    let cap = run(&mut s, "sketch.create", json!({"plane":{"face":[0,0,20]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(matches!(certificate_of(&s, cap), Some(FaceCertificate::CylinderCap { high: true } | FaceCertificate::Lineage)));
+
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"24"}}));
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|result| result.error.is_none()), "{:?}", reopened.model.results);
+    assert!((reopened.model.state().sketch(cap).unwrap().plane.origin.z - 24.).abs() < 1e-9);
+}
+
+#[test]
 fn crossed_cylinder_primitives_keep_their_caps_attachable() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius":10,"height":40}));
@@ -645,7 +667,7 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     run(&mut s, "solid.fillet", json!({"body":"Block","edges":[[5,10,10]],"radius":1}));
     let rounded = s.model.state();
     let block = rounded.body("Block").unwrap();
-    let (before, edges) = block.body.rounds().expect("fillet over the box");
+    let (before, edges, turn) = block.body.rounds().expect("fillet over the box");
     let names = solidcraft_doc::naming::face_names(block);
     let cap = block.body.face_at_point(Vec3::new(5., 5., 10.)).unwrap().unwrap();
     let out = run(&mut s, "solid.transform_face", json!({"body":"Block","face":names[cap],"translate":[2,0,0]}));
@@ -661,9 +683,10 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     assert_eq!(solidcraft_doc::naming::face_names(after), names);
     // The evaluator passes the original fillet through on a no-op. Its rounds still have
     // the fillet history over the sharp box, not identity history over the rounded one.
-    let (sharp, restored_edges) = after.body.rounds().unwrap();
+    let (sharp, restored_edges, restored_turn) = after.body.rounds().unwrap();
     assert_eq!(sharp.record(), before.record());
     assert_eq!(restored_edges, edges);
+    assert_eq!(restored_turn, turn);
     assert_eq!(after.body.history(), block.body.history());
 }
 
@@ -1055,6 +1078,30 @@ fn offset_face_half_torus_flat_face_outward_inward_and_past_minor_radius() {
     let mut past = make_half_torus();
     let err = past.execute("solid.offset_face", &json!({"faces": [[15, 0, 0]], "distance": 5})).unwrap_err();
     assert!(!err.to_string().is_empty(), "expected refusal for distance past minor radius");
+}
+
+/// Offset Face on a face that lies in one plane with another face of the body and touches it at one
+/// corner only. A 10 x 5 x 2 plate on z 2..4 with a 9 x 5 x 2 plate behind it (y 5..10) and a
+/// 4 x 5 x 2 boss under it (x 5..9): the boss's back face (y = 5, x 5..9, z 0..2) and the strip of
+/// the front plate's back face beside the rear plate (y = 5, x 9..10, z 2..4) touch at (9, 5, 2).
+/// Moving either in 0.2 parts them there; it was refused as no manifold solid. The volumes:
+/// 100 + 90 + 40 = 230 less the slab moved through, 4 x 2 x 0.2 = 1.6 for the boss's back face and
+/// 1 x 2 x 0.2 = 0.4 for the strip.
+#[test]
+fn offset_face_parts_a_face_from_a_coplanar_face_it_touches_at_one_corner() {
+    for (face, want) in [([7.0, 5.0, 1.0], 228.4), ([9.5, 5.0, 3.0], 229.6)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 2], "length": 10, "width": 5, "height": 2, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 5, 2], "length": 9, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 4, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": -0.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{face:?}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{face:?}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < want * 1e-9, "{face:?}: {v} vs {want}");
+    }
 }
 
 /// #22808: timing benchmark for moving the top face of a periodic spline extrusion with a

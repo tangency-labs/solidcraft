@@ -1,6 +1,7 @@
-//! Retain a proven evaluation across changes to assembly placement. Unknown feature kinds
-//! and any cross-component or external-placement reference use the ordinary evaluator; adding
-//! an eligible kind requires checking all of its inputs.
+//! Retain a proven evaluation across changes to assembly placement. Kinds not classified yet
+//! and any cross-component or external-placement reference use the ordinary evaluator.
+//! [`placement_local_feature`] names every feature kind, with no catch-all: a new kind must be
+//! given a rule, after checking all of its inputs, or listed as not classified.
 
 use super::{AxisRef, Document, Feature, FeatureId, FeatureKind, Model, ModelState, Operation, PlaneRef, ScaleAbout};
 use std::collections::HashMap;
@@ -173,6 +174,12 @@ fn own_sketch(doc: &Document, components: &HashMap<u64, u64>, sketch: u64, own: 
     components.get(&sketch) == Some(&own) && doc.sketch(sketch).is_ok_and(|s| s.wires.is_empty())
 }
 
+/// Whether every cosmetic thread record `f` made is on a body of component `own`: a thread, or a
+/// pattern's or mirror's copy of one, looks on other components' bodies when its own have no face there.
+fn threads_owned_by(doc: &Document, after: &ModelState, f: &Feature, own: u64) -> bool {
+    after.threads.iter().filter(|t| t.feature == f.id).all(|t| body_owned_by(doc, after, &t.body, own))
+}
+
 fn face_names_owned_by(doc: &Document, st: &ModelState, f: &Feature, own: u64) -> bool {
     f.face_names
         .iter()
@@ -278,10 +285,23 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             copy_at_end2: _,
             spacing_list1: _,
             spacing_list2: _,
-        } => true,
-        crate::PatternKind::Circular { origin: _, axis: _, count: _, angle: _, alignment: _, reversed: _, axis_ref, axis_feature } => {
-            axis_ref.is_none() && axis_feature.is_none()
-        }
+            reference1,
+            reference2,
+            skip: _,
+            skip_members: _,
+        } => reference1.is_none() && reference2.is_none(),
+        crate::PatternKind::Circular {
+            origin: _,
+            axis: _,
+            count: _,
+            angle: _,
+            alignment: _,
+            reversed: _,
+            axis_ref,
+            axis_feature,
+            skip: _,
+            skip_members: _,
+        } => axis_ref.is_none() && axis_feature.is_none(),
         crate::PatternKind::Path {
             path_sketch,
             path: _,
@@ -297,6 +317,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             follow_frame: _,
             // Reads only where the patterned bodies sit, which the caller requires to be local.
             from_seed: _,
+            skip: _,
+            skip_members: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -313,7 +335,10 @@ fn local_replayed_features(doc: &Document, f: &Feature, before: &ModelState, aft
         return false;
     }
     for src in &sources {
-        if src.component != f.component || super::kept_in(doc, before, f.component, src).is_some() {
+        if src.component != f.component
+            || super::kept_in(doc, before, f.component, src).is_some()
+            || crate::body_transfer::carried_between(doc, src.id, f.id, &[]).1.is_some_and(|c| c != f.component)
+        {
             return false;
         }
         match &src.kind {
@@ -344,7 +369,7 @@ fn local_replayed_features(doc: &Document, f: &Feature, before: &ModelState, aft
             }
         }
     }
-    modified_or_created_bodies_owned_by(doc, before, after, f.component, false)
+    modified_or_created_bodies_owned_by(doc, before, after, f.component, false) && threads_owned_by(doc, after, f, f.component)
 }
 
 /// Whether `f`'s evaluation (from `before` to `after`) depends strictly on geometry and inputs
@@ -368,11 +393,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
-        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
+        | FeatureKind::Torus { center: _, major: _, minor: _, operation } => {
             no_attachments(f) && boolean_targets_local(doc, before, f, *operation, &[])
         }
-        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references } => {
+        FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation, references }
+        | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, before, f, *operation, &[])
         }
         FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, thin: _ } => {
@@ -464,7 +489,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
@@ -475,7 +500,19 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                     .all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
+        FeatureKind::Fillet {
+            faces: _,
+            edges: _,
+            radius: _,
+            body,
+            style: _,
+            fit: _,
+            corner: _,
+            setbacks: _,
+            turn: _,
+            tangent_chain: _,
+            edge_radii: _,
+        }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
                 && match body {
@@ -519,8 +556,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             to,
             references,
             old_surface_start: _,
+            mirror_outward: _,
             measure_from: _,
             hardware: _,
+            from_position: _,
+            position_in_component: _,
             face_as_drawn: _,
             far: _,
         } => {
@@ -530,6 +570,45 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && face_names_owned_by(doc, before, f, f.component)
                 && points.as_ref().is_none_or(|sp| own_sketch(doc, components, sp.sketch.0, f.component))
                 && boolean_targets_local(doc, before, f, Operation::Cut, &[])
+        }
+        // A thread finds its faces on its target bodies, or (an older thread without them) on its
+        // own component's bodies before any other's; an Up To face by name or as a point, an Up To
+        // plane as a plane. What it marks or cuts shows which bodies it found its faces on.
+        FeatureKind::Thread {
+            face: _,
+            designation: _,
+            length: _,
+            offset: _,
+            modeled: _,
+            continuous_flanks: _,
+            from: _,
+            up_to,
+            series: _,
+            class: _,
+            hand: _,
+            starts: _,
+            ease_out: _,
+            to_bottom: _,
+            tip: _,
+            chamfer_angle: _,
+            chamfer_depth: _,
+            steep_flank: _,
+            old_auto_size: _,
+            face_as_drawn: _,
+            series_from_designation: _,
+            additional_faces: _,
+            target_bodies,
+            single_face_selection: _,
+        } => {
+            no_edge_attachments(f)
+                && match up_to {
+                    None | Some(crate::ThreadLimit::Face(_)) => true,
+                    Some(crate::ThreadLimit::Plane(plane)) => local_plane(plane, 0),
+                }
+                && face_names_owned_by(doc, before, f, f.component)
+                && target_bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
+                && threads_owned_by(doc, after, f, f.component)
+                && modified_or_created_bodies_owned_by(doc, before, after, f.component, false)
         }
         FeatureKind::Pattern {
             body_name_template: _,
@@ -751,13 +830,128 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                     crate::frame::TrimTarget::Body { body } => body_owned_by(doc, before, &body.0, f.component),
                 })
         }
+        FeatureKind::BodyTransfer { bodies, from, to, transform } => {
+            no_attachments(f)
+                && !bodies.is_empty()
+                && crate::body_transfer::valid_transfer_matrix(transform)
+                && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, *from) && body_owned_by(doc, after, &b.0, *to))
+        }
         FeatureKind::FrameCope { member, tools, end: _ } => {
             no_attachments(f)
                 && body_owned_by(doc, before, &member.0, f.component)
                 && !tools.is_empty()
                 && tools.iter().all(|t| body_owned_by(doc, before, &t.0, f.component))
         }
-        _ => false,
+        // A pipe reads its path (the named curves of one sketch, mapped into the pipe's frame, or a
+        // chain of one body's edges) and the bodies it cuts or joins: the inputs of a Sweep without
+        // a profile sketch or rails.
+        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets } => {
+            let path_ok = match path_body {
+                Some(body) => body_owned_by(doc, before, &body.0, f.component),
+                None => own_sketch(doc, components, path_sketch.0, f.component),
+            };
+            no_attachments(f) && path_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
+        }
+        // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
+        // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
+        // world axis is taken into the coil's frame through its component's placement, unlike a
+        // revolve's (read in its sketch plane), so it is never local here.
+        FeatureKind::Coil {
+            base: _,
+            axis: _,
+            axis_ref,
+            reversed: _,
+            sketch,
+            profiles: _,
+            diameter: _,
+            pitch: _,
+            turns: _,
+            section_size: _,
+            section: _,
+            position: _,
+            start_angle: _,
+            clockwise: _,
+            end_cut: _,
+            operation,
+            targets,
+        } => {
+            let sketch_ok = sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component));
+            let axis_ok = match axis_ref {
+                None => true,
+                Some(AxisRef::SketchAxis { axis: _ } | AxisRef::SketchLine { curve: _, sketch: None }) => sketch.is_some(),
+                Some(AxisRef::World { axis: _ }) => false,
+                Some(axis) => local_axis(doc, components, axis, f.component),
+            };
+            no_attachments(f) && sketch_ok && axis_ok && boolean_body_targets_local(doc, before, f, *operation, targets)
+        }
+        // A construction plane given by numbers, or offset, flipped or turned from one, reads
+        // nothing of the model and makes no body.
+        FeatureKind::ConstructionPlane { plane } => no_attachments(f) && local_plane(plane, 0),
+        // Defined by faces, edges or points of the model, which may be any component's.
+        FeatureKind::ConstructionAxis { def: _ } | FeatureKind::ConstructionPoint { def: _ } => false,
+        // Holds what a newer version wrote; this one cannot tell what it reads.
+        FeatureKind::NewerFileFeature { .. } => false,
+        // Records the occurrences' placements: it reads them by definition.
+        FeatureKind::CapturePosition { .. } => false,
+        // Not classified yet: their inputs have not been checked against the rule above. Give a kind
+        // its own arm, with a test, once every input it reads is known to be in its component. There
+        // is no catch-all on purpose: a new kind cannot compile until it is placed in one of these.
+        FeatureKind::Form { .. }
+        | FeatureKind::VertexChamfer { .. }
+        | FeatureKind::Dogbone { .. }
+        | FeatureKind::FingerJoint { .. }
+        | FeatureKind::Dome { .. }
+        | FeatureKind::SplitFace { .. }
+        | FeatureKind::OffsetFace { .. }
+        | FeatureKind::TransformFace { .. }
+        | FeatureKind::DeleteFace { .. }
+        | FeatureKind::BoundingSolid { .. }
+        | FeatureKind::FrameGusset { .. }
+        | FeatureKind::FrameEndCap { .. }
+        | FeatureKind::FramePlate { .. }
+        | FeatureKind::Emboss { .. }
+        | FeatureKind::Rib { .. }
+        | FeatureKind::ReplaceFace { .. }
+        | FeatureKind::Align { .. }
+        | FeatureKind::CellGrid { .. }
+        | FeatureKind::TabSlot { .. }
+        | FeatureKind::ShaftSpline { .. }
+        | FeatureKind::SheetCornerJoin { .. }
+        | FeatureKind::SheetConvert { .. }
+        | FeatureKind::SheetSurfaceConvert { .. }
+        | FeatureKind::SheetRecognize { .. }
+        | FeatureKind::Boss { .. }
+        | FeatureKind::Lip { .. }
+        | FeatureKind::SnapFit { .. }
+        | FeatureKind::Rest { .. }
+        | FeatureKind::BoundaryFill { .. }
+        | FeatureKind::Remove { .. }
+        | FeatureKind::Patch { .. }
+        | FeatureKind::Stitch { .. }
+        | FeatureKind::Thicken { .. }
+        | FeatureKind::SurfaceExtrude { .. }
+        | FeatureKind::Unstitch { .. }
+        | FeatureKind::ReverseNormal { .. }
+        | FeatureKind::SurfaceUntrim { .. }
+        | FeatureKind::SurfaceRevolve { .. }
+        | FeatureKind::SurfaceSweep { .. }
+        | FeatureKind::SurfaceLoft { .. }
+        | FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMidsurface { .. }
+        | FeatureKind::SurfaceRuled { .. }
+        | FeatureKind::SurfaceExtend { .. }
+        | FeatureKind::SurfaceBlend { .. }
+        | FeatureKind::SurfaceBoundary { .. }
+        | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceFillet { .. }
+        | FeatureKind::SurfaceChamfer { .. }
+        | FeatureKind::MeshConvert { .. }
+        | FeatureKind::MeshReduce { .. }
+        | FeatureKind::Repair { .. } => false,
     }
 }
 
