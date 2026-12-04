@@ -7043,7 +7043,7 @@ mod tests {
         assert!(cap.curve_orientations.is_empty());
         let domain = surface.natural_uv_domain_if_built();
         for (u, v) in [(0.17, 0.29), (0.43, 0.61), (0.83, 0.79)] {
-            let uv = crate::math::Point2::new(
+            let uv = Point2::new(
                 (1.0 - u) * domain.min().x + u * domain.max().x,
                 (1.0 - v) * domain.min().y + v * domain.max().y,
             );
