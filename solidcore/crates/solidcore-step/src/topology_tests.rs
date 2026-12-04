@@ -6884,7 +6884,7 @@ fn a_finer_read_holds_only_while_no_edge_gap_reaches_the_shortest_edge() {
     assert!(!fine_read_holds(&brep, shortest));
 }
 
-use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::brep::validation::{CheckLevel, check_brep};
 
 /// A trusted build of one shell of `brep`, the level-2 check's report lines over it.
 fn level2_lines(brep: &brep::Brep) -> Vec<String> {

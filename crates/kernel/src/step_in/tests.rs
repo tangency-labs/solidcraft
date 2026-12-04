@@ -1743,36 +1743,16 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
 #[test]
 fn cylinders_far_from_the_origin_round_trip_without_failing_the_check() {
     for (file, text) in [
-        (
-            "w-cb146199d09b7002.step",
-            include_str!("../../../../tests/step-regressions/w-cb146199d09b7002.step"),
-        ),
-        (
-            "w-a7addca74fa79cb4.step",
-            include_str!("../../../../tests/step-regressions/w-a7addca74fa79cb4.step"),
-        ),
-        (
-            "w-1c2e3ec0626d9446.step",
-            include_str!("../../../../tests/step-regressions/w-1c2e3ec0626d9446.step"),
-        ),
-        (
-            "w-f1bd61624ebebe31.step",
-            include_str!("../../../../tests/step-regressions/w-f1bd61624ebebe31.step"),
-        ),
+        ("w-cb146199d09b7002.step", include_str!("../../../../tests/step-regressions/w-cb146199d09b7002.step")),
+        ("w-a7addca74fa79cb4.step", include_str!("../../../../tests/step-regressions/w-a7addca74fa79cb4.step")),
+        ("w-1c2e3ec0626d9446.step", include_str!("../../../../tests/step-regressions/w-1c2e3ec0626d9446.step")),
+        ("w-f1bd61624ebebe31.step", include_str!("../../../../tests/step-regressions/w-f1bd61624ebebe31.step")),
     ] {
         let imp = step_import(text).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(imp.bodies.len(), 1, "{file}: {:?}", imp.warnings);
-        assert!(
-            imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair),
-            "{file}: {:?}",
-            imp.report.issues
-        );
+        assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{file}: {:?}", imp.report.issues);
         let body = &imp.bodies[0].body;
-        let check = body
-            .smlib()
-            .unwrap()
-            .check(solidcraft_smlib::CheckLevel::All)
-            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(check.is_valid(), "{file}: {}", check.text.lines().next().unwrap_or_default());
         let m = measure(body).unwrap();
         assert!(m.volume > 0.0 && m.volume.is_finite(), "{file}: volume {}", m.volume);

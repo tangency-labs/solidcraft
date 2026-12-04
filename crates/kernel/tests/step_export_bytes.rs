@@ -122,6 +122,18 @@ const NO_READ_BACK: &[&str] = &[];
 /// `SPHERICAL_SURFACE`, `discord-2026-10-30-fillet.step`'s four toroidal fillet patches export as
 /// `TOROIDAL_SURFACE`, and `torus_ring_nurbs.step` takes the revolution-derived torus placement.
 /// Every one of the six reads back with identical face count and volume within 1e-6.
+/// #22886's reach: a whole-turn conic whose seam lies within its edge's tolerance of a quarter
+/// line is parameterized exactly from the line (`curve_within_tolerance`), not only within a
+/// rounding hair of it. That snaps the rims of the four `w-*.step` files, and the seams of
+/// `cone-wall-side-edge-bulging-into-its-gap.step`, `stepped_tapered_hole.step`,
+/// `1721-closed-bspline-tube-face`, `3880-nurbs-hemisphere-dome`, `cylinder_nurbs.step`,
+/// `dome_nurbs.step`, `torus_ring_nurbs.step`, `block_bore_rim_edge_without_curve.step`,
+/// `tube_windows_covering_every_angle.step`, `thread_crest_band.step` and
+/// `torus_patch_and_rest.step`, whose whole turns sat within the file's own tolerance of a
+/// quarter line: each keeps its 3D points, curves and surfaces, and its fifth quarter only a
+/// hair long (whose control points coincide) is gone. `thread_crest_band.step` and
+/// `torus_patch_and_rest.step` no longer need their Windows fixed records: their imports'
+/// exports equal the pinned digests, so the records left with the pins they carried.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -166,7 +178,7 @@ fn with_macos_digests(expected: Vec<(String, String)>) -> Vec<(String, String)> 
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "f69c2c4bb066ee1f"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "68bc4a1c8de802f0"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "299a413ead9e56dc"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0cb877702d6d2640"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
@@ -174,8 +186,8 @@ const DIGESTS: &[(&str, &str)] = &[
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "5289d02cb6b82e50"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
-    ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "fdd65baea04385f7"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "2c3d70467b5fe664"),
+    ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f6b54ebed039364a"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "d8c5f6b3ce4ea3cf"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "be8c91bead2f5a20"),
     ("tests/kernel-cases/import/258-cone-to-point/input.step", "112fb1ed128b8863"),
@@ -185,7 +197,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/kernel-cases/import/3352-vertex-off-its-edge-curve/input.step", "5e6454bed8d85bc3"),
     ("tests/kernel-cases/import/3730-void-oriented-shell-false/input.step", "e461e3732a479928"),
     ("tests/kernel-cases/import/3880-cylinder-seam-edge/input.step", "183935caa3bdda17"),
-    ("tests/kernel-cases/import/3880-nurbs-hemisphere-dome/input.step", "6d3e604e3fe966e6"),
+    ("tests/kernel-cases/import/3880-nurbs-hemisphere-dome/input.step", "bae5a1d331ce8fdb"),
     ("tests/kernel-cases/import/3963-closed-spline-edge-vertex-past-start/input.step", "3bc30242fa9c3a3f"),
     ("tests/kernel-cases/import/4005-cylinder-written-as-near-zero-cone/input.step", "6f13fdd4ff99c151"),
     ("tests/kernel-cases/import/4006-plane-written-as-cone-of-nearly-right-angle/input.step", "05c07f99a56d82c1"),
@@ -193,21 +205,21 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/cone_point_vertex.step", "bc4c5fab88085533"),
     ("tests/step-conformance/cylinder.step", "e4e777124e084560"),
     ("tests/step-conformance/cylinder_inch.step", "11564eb93051bc70"),
-    ("tests/step-conformance/cylinder_nurbs.step", "58fd3cbedb9a4db8"),
+    ("tests/step-conformance/cylinder_nurbs.step", "7db36d0d0f55ed9f"),
     ("tests/step-conformance/cylinder_placed.step", "54916a649b258555"),
     ("tests/step-conformance/cylinder_seam.step", "fba8ee481853a674"),
     ("tests/step-conformance/cylinder_twice.step", "0d40e99e9e7e5d6d"),
     ("tests/step-conformance/dome.step", "054949758cf68925"),
-    ("tests/step-conformance/dome_nurbs.step", "b6562ae5224b28da"),
+    ("tests/step-conformance/dome_nurbs.step", "d4d5cc123320a28d"),
     ("tests/step-conformance/far_cylinder.step", "dcaaaadcc9f0ef04"),
     ("tests/step-conformance/grooved_shaft.step", "83cb26c7776bcf55"),
     ("tests/step-conformance/plate_100_holes.step", "414bd143a34716e6"),
     ("tests/step-conformance/sheet_disc.step", "a88c4d5661255edc"),
     ("tests/step-conformance/tiny_pin.step", "e86130e9cc19deff"),
-    ("tests/step-conformance/torus_ring_nurbs.step", "c25cd0c7ff01c91b"),
+    ("tests/step-conformance/torus_ring_nurbs.step", "65ec1c34f9c63386"),
     ("tests/step-conformance/washer.step", "490ba83889e1002f"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
-    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "b3e07c1bd01d2acd"),
+    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "23e70a87ffdf1980"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
@@ -223,18 +235,18 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/swept_tube_last_wall.step", "711d9a8df3f56e3a"),
     ("tests/step-regressions/thread_crest_band.step", "3a61cca531bd124b"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "0909a2e6b030bd2c"),
-    ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
+    ("tests/step-regressions/torus_patch_and_rest.step", "021df09f0ee43427"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "fb3871bc4126a806"),
-    ("tests/step-regressions/tube_windows_covering_every_angle.step", "1f1c703470962d5e"),
+    ("tests/step-regressions/tube_windows_covering_every_angle.step", "e8a18d73684e49da"),
     // Cylinders far from the origin round trip since #22886: on main their whole-turn circle
     // forms held a hair-long fifth quarter whose control points coincide, and SMLib's check
     // failed the read-back by 15, 11, 3 and 15 tests.
-    ("tests/step-regressions/w-1c2e3ec0626d9446.step", "697f93f5b7a7ab6d"),
-    ("tests/step-regressions/w-a7addca74fa79cb4.step", "dfb742d39af1869d"),
-    ("tests/step-regressions/w-cb146199d09b7002.step", "1db2179cb13a213d"),
-    ("tests/step-regressions/w-f1bd61624ebebe31.step", "a41654ef5c30eb23"),
+    ("tests/step-regressions/w-1c2e3ec0626d9446.step", "2c38295b74fee612"),
+    ("tests/step-regressions/w-a7addca74fa79cb4.step", "44d97d623d9d8f74"),
+    ("tests/step-regressions/w-cb146199d09b7002.step", "3526378d58494391"),
+    ("tests/step-regressions/w-f1bd61624ebebe31.step", "1b46543f34bd80b3"),
     ("(assembly)", "a5c1a20692d65f3e"),
 ];
 
@@ -278,8 +290,6 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
             include_bytes!("fixtures/step-export-inputs/discord-2026-10-30-fillet.scbrep")
         }
         "tests/step-regressions/cylinder_rim_off_its_wall.step" => include_bytes!("fixtures/step-export-inputs/cylinder_rim_off_its_wall.scbrep"),
-        "tests/step-regressions/thread_crest_band.step" => include_bytes!("fixtures/step-export-inputs/thread_crest_band.scbrep"),
-        "tests/step-regressions/torus_patch_and_rest.step" => include_bytes!("fixtures/step-export-inputs/torus_patch_and_rest.scbrep"),
         _ => return None,
     };
     let [live] = live else { panic!("{name}: expected one imported body, got {}", live.len()) };

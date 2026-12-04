@@ -126,3 +126,73 @@ fn a_whole_turn_really_off_the_line_keeps_its_fifth_quarter() {
     assert!((last - first - 4.0).abs() < 1e-9, "{knots:?}");
     assert!(first > 0.0 && last > 4.0, "{knots:?}");
 }
+
+/// An edge the read holds to a tolerance takes its whole turn's form from the quarter line its
+/// start lies within that tolerance's angle of, circle or ellipse, on either side of any of the
+/// four quarter lines; a start beyond the tolerance's angle keeps its own start (issue #22886's
+/// near-origin seams, whose offsets the file holds rather than the position's rounding).
+#[test]
+fn a_whole_turn_within_its_tolerance_of_a_quarter_line_starts_on_it() {
+    let tol = 1.0e-5;
+    for (what, c, reach) in [
+        (
+            "circle",
+            Curve::Circle {
+                frame: Frame {
+                    origin: [0.0, 0.0, 0.0],
+                    x_axis: [1.0, 0.0, 0.0],
+                    y_axis: [0.0, 0.0, 1.0],
+                },
+                radius: 2.6,
+            },
+            tol / 2.6,
+        ),
+        (
+            "ellipse",
+            Curve::Ellipse {
+                frame: Frame {
+                    origin: [0.0, 0.0, 0.0],
+                    x_axis: [1.0, 0.0, 0.0],
+                    y_axis: [0.0, 0.0, 1.0],
+                },
+                radii: [3.0, 1.5],
+            },
+            tol / 3.0,
+        ),
+    ] {
+        for line in [0.0, FRAC_PI_2, FRAC_PI_2 * 2.0, -FRAC_PI_2] {
+            for sign in [1.0, -1.0] {
+                let inside = line + sign * reach * 0.9;
+                let (form, on) = curve_within_tolerance(&c, [inside, inside + TAU], tol).unwrap();
+                let Curve::RationalSpline { knots, .. } = form else {
+                    panic!("{what}: a conic's form is a rational spline")
+                };
+                assert!(
+                    (on[0] - line / FRAC_PI_2).abs() < 1e-9
+                        && (on[1] - (line / FRAC_PI_2 + 4.0)).abs() < 1e-9,
+                    "{what} at {line:+} {sign:+}: {on:?}"
+                );
+                assert!(
+                    (knots[0] - on[0]).abs() < 1e-9
+                        && (knots[knots.len() - 1] - on[1]).abs() < 1e-9,
+                    "{what} at {line:+} {sign:+}: {knots:?}"
+                );
+                let outside = line + sign * reach * 1.1;
+                let (form, on) = curve_within_tolerance(&c, [outside, outside + TAU], tol).unwrap();
+                let Curve::RationalSpline { knots, .. } = form else {
+                    panic!("{what}: a conic's form is a rational spline")
+                };
+                let (s0, s1) = (param(outside), param(outside + TAU));
+                assert!(
+                    (on[0] - s0).abs() < 1e-9 && (on[1] - s1).abs() < 1e-9,
+                    "{what} at {line:+} {sign:+}: {on:?}"
+                );
+                // The kept start is off the line, so the form's knots are not whole quarters.
+                assert!(
+                    (knots[0].round() - knots[0]).abs() > 1e-9,
+                    "{what} at {line:+} {sign:+}: {knots:?}"
+                );
+            }
+        }
+    }
+}
