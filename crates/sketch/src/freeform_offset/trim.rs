@@ -1317,6 +1317,31 @@ mod tests {
         assert!((source_distance(&exact, sk.points[pts[0]].pos) - 1.26).abs() < 1e-6);
     }
 
+    /// #26196: a closed clamped spline whose first and last control point coincide has a
+    /// corner at its seam. Its offset is the trimmed boundary on both sides: rounded where
+    /// the corner is outer, trimmed where it is inner.
+    #[test]
+    fn closed_spline_with_a_corner_at_its_seam_offsets_both_ways() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [(0., 0.), (10., -15.), (30., -20.), (45., 0.), (30., 20.), (10., 15.)]
+            .into_iter()
+            .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+            .collect();
+        pts.push(pts[0]);
+        let nurbs = crate::Nurbs { knots: vec![0., 0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1., 1.], weights: Vec::new() };
+        let source = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        let exact = sk.exact_segs(source).unwrap();
+        for distance in [2.0, -2.0] {
+            let mut sk = sk.clone();
+            let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, distance).unwrap() else {
+                panic!("a seam corner leaves no smooth linked offset ({distance})");
+            };
+            check_offset(&sk, &exact, &curves, 2.0, true);
+        }
+    }
+
     #[test]
     fn untrimmed_offsets_stay_linked_and_inward_is_unchanged() {
         let (mut sk, source) = spline(&COOKIE, true);
