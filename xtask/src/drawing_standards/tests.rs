@@ -71,6 +71,10 @@ fn has_rule(findings: &[Finding], rule_id: &str) -> bool {
     findings.iter().any(|f| f.rule_id == rule_id)
 }
 
+fn rule_ids(bundle: &SheetBundle, standard: Standard) -> Vec<String> {
+    evaluate(bundle, standard, &ExportFiles::default()).into_iter().map(|f| f.rule_id).collect()
+}
+
 fn assert_pair(name: &str, bad: &SheetBundle, good: &SheetBundle, standard: Standard, rule_id: &str) {
     let bf = evaluate(bad, standard, &ExportFiles::default());
     let gf = evaluate(good, standard, &ExportFiles::default());
@@ -111,11 +115,15 @@ fn sheet_size_and_text_heights() {
         "view_label_height",
     );
 
-    // Rule 4: border zone label height (6 mm ASME).
+    // Rule 4: border zone label height (6 mm ASME); sheet-size labels like "ANSI B" are not zone labels.
     assert_pair(
         "zone label height",
         &make_bundle([431.8, 279.4], vec![text_group("drawing_border", "A1", json!({ "scale": 0.0025 }))], Some(2)),
-        &make_bundle([431.8, 279.4], vec![text_group("drawing_border", "A1", json!({ "scale": 0.006 }))], Some(2)),
+        &make_bundle(
+            [431.8, 279.4],
+            vec![text_group("drawing_border", "A1", json!({ "scale": 0.006 })), text_group("drawing_border", "ANSI B", json!({ "scale": 0.0025 }))],
+            Some(2),
+        ),
         Standard::Asme,
         "zone_label_height",
     );
@@ -158,13 +166,18 @@ fn sheet_size_and_text_heights() {
 
 #[test]
 fn title_block_notes_and_revisions() {
-    // Rule 8: units note.
+    // Rule 8: units note (including explicit UNITS title-block cell).
     assert_pair(
         "units note",
         &make_bundle([420.0, 297.0], vec![text_group("note", "BREAK ALL SHARP EDGES", json!({}))], None),
         &make_bundle([420.0, 297.0], vec![text_group("note", "DIMENSIONS ARE IN MILLIMETRES", json!({}))], None),
         Standard::Iso,
         "units_note",
+    );
+    assert!(
+        !rule_ids(&make_bundle([420.0, 297.0], vec![text_group("title_block", "UNITS: MM", json!({}))], None), Standard::Iso)
+            .contains(&"units_note".to_string()),
+        "explicit UNITS: MM cell should satisfy units_note"
     );
 
     // Rule 9: required title-block fields.
@@ -185,24 +198,29 @@ fn title_block_notes_and_revisions() {
         "projection_symbol",
     );
 
-    // Rule 66: ASME decimal-keyed tolerance block.
-    let bad_tol = make_bundle(
+    // Rule 66: ASME inch decimal-keyed tolerance block (ASME Y14.5-2018 §1.6.2); metric ASME
+    // (§1.6.1) omits trailing zeros on whole numbers and allows a uniform linear+angular note.
+    let uniform_tol = make_bundle(
         [431.8, 279.4],
         vec![json!({
             "kind": "title_block",
             "items": [
-                { "kind": "text", "text": "Material Finish Sheet Created by Identification Document type tolerance ±0.2 angles ±0.5" },
+                { "kind": "text", "text": "Material Finish Sheet Created by Identification Document type Unless stated: linear ±0.2 mm, angles ±0.5°" },
                 { "kind": "stroke", "width_mm": 0.35, "path": [{ "type": "arc" }, { "type": "arc" }] }
             ]
         })],
         None,
     );
     assert_pair(
-        "ASME decimal-keyed tolerance",
-        &bad_tol,
+        "ASME inch decimal-keyed tolerance",
+        &uniform_tol,
         &make_bundle([431.8, 279.4], vec![], Some(2)),
-        Standard::Asme,
+        Standard::AsmeInch,
         "asme_general_tolerance_keyed",
+    );
+    assert!(
+        !rule_ids(&uniform_tol, Standard::Asme).contains(&"asme_general_tolerance_keyed".to_string()),
+        "metric ASME with uniform linear+angular general tolerance should not require decimal-place keying"
     );
 
     // Rules 10, 12, 101: sheet n of N, filled title/number, revision rows.
@@ -338,12 +356,39 @@ fn lines_patterns_and_sections() {
         Some(2),
     );
     assert_pair("thin line consistency", &bad_thin, &good_thin, Standard::Iso, "line_pair_thin_consistency");
+    // Exact ASME Y14.2 inch weights (0.032 in = 0.813 mm thick, 0.016 in = 0.406 mm thin) pass.
+    let asme_inch_weights = make_bundle(
+        [431.8, 279.4],
+        vec![
+            json!({ "kind": "view", "items": [{ "kind": "stroke", "width_mm": 0.813, "path": [] }] }),
+            json!({ "kind": "dimension", "items": [{ "kind": "stroke", "width_mm": 0.406, "path": [] }] }),
+        ],
+        Some(2),
+    );
+    assert!(
+        !rule_ids(&asme_inch_weights, Standard::AsmeInch).contains(&"line_pair_asme_weights".to_string()),
+        "ASME Y14.2 0.032/0.016 in line weights should satisfy line_pair_asme_weights"
+    );
 
-    // Rule 25: ISO 128 line width series.
+    // Rule 25: ISO 128-20 §3.2 line width series (accepts ISO 5456-2 h/20 = 0.175 & 0.125 mm within ±5%).
     assert_pair(
         "ISO line width series",
         &make_bundle([420.0, 297.0], vec![json!({ "kind": "view", "items": [{ "kind": "stroke", "width_mm": 0.3, "path": [] }] })], Some(2)),
         &make_bundle([420.0, 297.0], vec![json!({ "kind": "view", "items": [{ "kind": "stroke", "width_mm": 0.35, "path": [] }] })], Some(2)),
+        Standard::Iso,
+        "iso_line_width",
+    );
+    assert_pair(
+        "ISO 5456-2 projection symbol centreline width (0.175/0.125 mm within ±5% of 0.18/0.13)",
+        &make_bundle([420.0, 297.0], vec![json!({ "kind": "title_block", "items": [{ "kind": "stroke", "width_mm": 0.42, "path": [] }] })], Some(2)),
+        &make_bundle(
+            [420.0, 297.0],
+            vec![json!({ "kind": "title_block", "items": [
+                { "kind": "stroke", "width_mm": 0.175, "path": [] },
+                { "kind": "stroke", "width_mm": 0.125, "path": [] }
+            ] })],
+            Some(2),
+        ),
         Standard::Iso,
         "iso_line_width",
     );
@@ -554,6 +599,15 @@ fn dimension_formatting_tolerances_and_annotations() {
     );
     assert_pair("metric leading zero", &dim_sheet(".5", json!({})), &dim_sheet("0.5", json!({})), Standard::Asme, "metric_leading_zero");
     assert_pair("metric trailing zeros", &dim_sheet("100.00", json!({})), &dim_sheet("100", json!({})), Standard::Asme, "metric_trailing_zeros");
+    assert_pair("metric trailing zeros comma", &dim_sheet("100,00", json!({})), &dim_sheet("100", json!({})), Standard::Iso, "metric_trailing_zeros");
+    assert!(
+        !rule_ids(&dim_sheet("45.00-45.25", json!({})), Standard::Asme).contains(&"metric_trailing_zeros".to_string()),
+        "metric limit dimension must keep matching decimal places (ASME Y14.5 §2.2)"
+    );
+    assert!(
+        !rule_ids(&dim_sheet("25.0° ±0.4°", json!({})), Standard::Asme).contains(&"metric_trailing_zeros".to_string()),
+        "toleranced angle must keep matching decimal places (ASME Y14.5 §1.6.4)"
+    );
     assert_pair("inch leading zero", &dim_sheet("0.50", json!({})), &dim_sheet(".50", json!({})), Standard::AsmeInch, "inch_leading_zero");
     assert_pair(
         "inch tolerance decimals",
@@ -576,6 +630,23 @@ fn dimension_formatting_tolerances_and_annotations() {
     assert_pair("angle leading zero", &dim_sheet(".5°", json!({})), &dim_sheet("0.5°", json!({})), Standard::Iso, "angle_format");
     assert_pair("implied zero", &dim_sheet("0.00", json!({})), &dim_sheet("0", json!({})), Standard::Iso, "implied_zero_or_90");
     assert_pair("implied 90 deg", &dim_sheet("90°", json!({})), &dim_sheet("45°", json!({})), Standard::Iso, "implied_zero_or_90");
+    // Cone included angle (e.g. 90° chamfer / countersink) is not an implied orthographic 90°.
+    let cone_90 = parse_bundle(json!({
+        "sheet": "Sheet 1",
+        "scene": {
+            "size_mm": [420.0, 297.0],
+            "groups": [
+                base_title_block(2),
+                { "kind": "dimension", "object": "dcone", "items": [{ "kind": "text", "text": "90.00°", "scale": 0.0035 }] }
+            ],
+            "fonts": [base_font()]
+        },
+        "dim_kinds": { "dcone": "cone" }
+    }));
+    assert!(
+        !rule_ids(&cone_90, Standard::Asme).contains(&"implied_zero_or_90".to_string()),
+        "cone included 90° angle (e.g. 45° chamfer/countersink) must not trigger implied_zero_or_90"
+    );
     assert_pair(
         "gauge format",
         &kind_sheet("note", "16 GA STEEL", json!({})),
