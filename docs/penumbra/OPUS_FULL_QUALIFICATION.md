@@ -620,6 +620,34 @@ optics and saved-workspace integration remain separate gates.
 
 [Tiled ImageHost evidence](../../tools/penumbra/evidence/tiled-final-image-host.json).
 
+### Current saved Opus preflight with the native final tiled host
+
+The read-only native engine harness reopened the untouched archived
+setup and verified **511 bodies and 729,874 triangles** before calling
+saved-job preflight with the explicit Penumbra executor. The interactive
+baseline and the separate tiled-final registration were checked on the
+RX 9070 XT and software Vulkan. No source geometry, appearance, setting,
+or installed SolidCraft executable was changed. The saved pilot is a
+separate archived low-resolution shot, not a substitute for the master.
+
+- Master, standard: invalid parameters for `render.preflight`: render width exceeds limit: 3840 > 1024.
+- Master, tiled_before_profile_fix: invalid parameters for `render.preflight`: unsupported render feature: Progressive.
+- Master, tiled_after_profile_fix: LimitExceeded: experimental Render v2 geometry is empty or over its admission bound.
+- Pilot, standard: InvalidRequest: registered executor does not implement certified nested media.
+- Pilot, tiled_before_profile_fix: invalid parameters for `render.preflight`: unsupported render feature: Progressive.
+- Pilot, tiled_after_profile_fix: InvalidRequest: registered executor does not implement certified nested media.
+
+The engine now distinguishes the progressive request form from the
+provisional-frame capability for an explicitly selected Penumbra Final
+executor with no Preview profile. A focused policy test verifies that
+legacy, non-Penumbra, Preview and ordinary progressive cases still
+require the feature. Physical and budget admission are unchanged.
+
+Both backends reported the same results. This is a saved-job admission
+receipt, not a completed native render.
+
+[Whole Opus preflight evidence](../../tools/penumbra/evidence/opus-saved-current-native-preflight.json).
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

@@ -733,6 +733,23 @@ pub(crate) fn prepare_with_metadata(
     Ok(Prepared { replace: input.replace, submission: Some(submission), reply })
 }
 
+// The progressive request form selects the native path-tracing machinery.
+// Explicit Penumbra Final may use a final-only tiled executor, which does not
+// publish uniformly sampled provisional frames. Legacy and Preview selections
+// still require their previously advertised progressive feature.
+fn requests_progressive_frames(
+    explicit_penumbra: bool,
+    mode: solidcraft_render::RenderMode,
+    executors: &[solidcraft_render::ExecutorDescriptor],
+) -> bool {
+    use solidcraft_render::{RenderMode, RenderOperation, EXPERIMENTAL_WAVEFRONT_V2_ID};
+    !(explicit_penumbra && mode == RenderMode::Final && executors.iter().any(|e| {
+        e.id.as_str() == EXPERIMENTAL_WAVEFRONT_V2_ID
+            && e.profiles.iter().any(|p| p.mode == RenderMode::Final && p.operation == RenderOperation::Image)
+            && !e.profiles.iter().any(|p| p.mode == RenderMode::Preview && p.operation == RenderOperation::Image)
+    }))
+}
+
 fn prepare_progressive(
     s: &Session,
     params: &Value,
@@ -900,7 +917,9 @@ fn prepare_progressive(
         features.push(solidcraft_render::RenderFeature::Hdri);
     }
     if input.progressive {
-        features.push(solidcraft_render::RenderFeature::Progressive);
+        if requests_progressive_frames(explicit_v2, settings.mode, &backend.executors) {
+            features.push(solidcraft_render::RenderFeature::Progressive);
+        }
         if scene.has_transmission() {
             features.push(solidcraft_render::RenderFeature::Refraction);
         }
@@ -1288,4 +1307,29 @@ fn validate_studio_weights(weights: Option<[f64; 3]>, command: &str) -> Result<O
 /// (`schema::render_start`) calls it, so it accepts what these readers accept.
 pub(crate) fn read_request(params: Value, progressive: bool) -> serde_json::Result<()> {
     if progressive { serde_json::from_value::<ProgressiveStart>(params).map(drop) } else { serde_json::from_value::<Start>(params).map(drop) }
+}
+
+#[cfg(test)]
+mod tiled_final_profile_tests {
+    use super::requests_progressive_frames;
+    use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, RenderMode};
+
+    #[test]
+    fn only_explicit_penumbra_final_can_use_a_final_only_profile() {
+        let mut executor = solidcraft_render::builtin_backend().executors.remove(0);
+        executor.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+        let mut profile = executor.profiles[0].clone();
+        profile.mode = RenderMode::Final;
+        executor.profiles = vec![profile.clone()];
+        assert!(!requests_progressive_frames(true, RenderMode::Final, &[executor.clone()]));
+        assert!(requests_progressive_frames(true, RenderMode::Preview, &[executor.clone()]));
+        assert!(requests_progressive_frames(false, RenderMode::Final, &[executor.clone()]));
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[]));
+        profile.mode = RenderMode::Preview;
+        executor.profiles.push(profile);
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[executor.clone()]));
+        executor.profiles.remove(1);
+        executor.id = ExecutorId::new("other-engine").unwrap();
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[executor]));
+    }
 }
