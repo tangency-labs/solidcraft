@@ -72,17 +72,17 @@ blessed), `1` any failure, `2` usage or setup error.
     with its exact reason), or none of them (it built); plus `input_hash`, a fingerprint of
     the case's inputs;
   * `values`: each float array of up to 16 entries in full, rounded to 8 significant
-    digits; a longer one as its length and measures, `{"n": n, "m": [sum, abs, moment, log,
-    min, max]}`
-    (`sum` Σx, `abs` Σ|x|, `moment` Σ(j+1)x/n, which shows a reversal, `log`
-    Σ ln(1 + |x|/s) with `s` a power of two near `1e-9` of the median magnitude, which shows
-    a small entry such as an edge tolerance among coordinates, and the extremes);
+    digits; a longer one as its length and measures,
+    `{"n": n, "m": [sum, abs, moment, log, min, max]}`: `sum` Σx, `abs` Σ|x|, `moment`
+    Σ(j+1)x/n, which shows a reversal, `log` Σ ln(1 + |x|/s) with `s` a power of two near
+    `1e-9` of the median magnitude, which shows a small entry such as an edge tolerance
+    among coordinates, and the extremes;
   * `ints`: each integer array of up to 16 entries in full, a longer one as `{n, sum, moment}`;
   * `topology`: each entity list's count and each adjacency list's `[rows, links]`.
 
-  What a runner records is its unit's measures: B-rep runners record status, the body's
-  counts, mass properties (volume, area, centroid, inertia) and geometry; curve and numeric
-  units their key scalars.
+  What a runner records is its unit's measures: B-rep runners record the status, the body's
+  counts and geometry, some also its mass properties (volume, area, centroid,
+  inertia); curve and numeric units record their key scalars.
 * **Agreement.** The status, deferrals, rejection reasons, integers, topology counts, key
   sets and array lengths agree exactly: built → refused, refused → built, a changed refusal
   code or a moved count always fails. Floats agree within `TOL = 1e-6` relative:
@@ -108,9 +108,10 @@ blessed), `1` any failure, `2` usage or setup error.
   A golden change without that justification is not reviewed. A bless rewrites only the
   cases the check reports as changed and adds the added ones; a case whose output still
   agrees with its golden line (the agreement rule above) keeps that line byte for byte, so
-  float noise never reaches the diff. A move within the tolerance needs no bless at all. An unfiltered bless drops the cases the run no longer
-  produces; a bless with `--filter` keeps every case it did not run. A bless never hides a
-  broken case: a unit with one is refused.
+  float noise never reaches the diff. A move within the tolerance needs no bless at all.
+  An unfiltered bless drops the cases the run no longer produces; a bless with `--filter`
+  keeps every case it did not run. A bless never hides a broken case: a unit with one is
+  refused.
 * **Known failures.** A case whose result is wrong is never blessed. It is listed in
   `expected/known_failing.json` (`{"<unit>": {"<case>": "<issue>: <what is wrong>"}}`)
   and has no golden line. It still runs, so a harness error or panic still fails, and
