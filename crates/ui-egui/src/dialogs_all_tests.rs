@@ -700,7 +700,7 @@ fn extrude_target_bodies_follow_operation_in_the_form() {
         for _ in 0..2 {
             scenario::clear_handles();
             let mut out = h.ctx.run_ui(
-                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 1600.0))), ..Default::default() },
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
                 |ui| {
                     ui_kit::scope(ui, |ui| {
                         rows(&mut h.app, &h.ctx, &mut d, ui);
