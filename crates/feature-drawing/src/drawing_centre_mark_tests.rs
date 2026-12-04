@@ -132,10 +132,8 @@ fn a_malformed_obstacle_is_refused_outside_the_stroke_bounds() {
 #[test]
 fn dense_strokes_keep_both_pieces_within_the_gap_budget() {
     // Distinct dimension strokes all cross x = 2 across the full height of the test.
-    let obstacles = GapObstacles {
-        lines: (0..9600).map(|i| (Vec2::new(2.0, -10.0 - f64::from(i) * 0.001), Vec2::new(2.0, 10.0))).collect(),
-        boxes: Vec::new(),
-    };
+    let obstacles =
+        GapObstacles { lines: (0..9600).map(|i| (Vec2::new(2.0, -10.0 - f64::from(i) * 0.001), Vec2::new(2.0, 10.0))).collect(), boxes: Vec::new() };
     let mut cutter = GapCutter::new(&obstacles, 1.0);
     for i in 0..100 {
         let y = f64::from(i) * 0.05;
