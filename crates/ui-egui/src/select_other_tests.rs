@@ -1640,3 +1640,15 @@ fn a_pen_held_then_moved_in_the_line_tool_box_selects_and_draws_nothing() {
     assert!(!crate::select_other::is_open(&h.app));
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the lift placed the line's first point");
 }
+
+/// A held finger released outside the view cancels its selection box, like a mouse drag.
+#[test]
+fn a_finger_hold_box_released_outside_the_view_cancels() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, _) = around_both_lines(&mut h);
+    let to = egui::pos2(h.app.viewport.rect.unwrap().right() + 20.0, from.y + 40.0);
+    assert!(hold_then_drag(&mut h, from, to, false));
+    assert!(h.app.session.selection.is_empty(), "an outside release must not select the enclosed lines");
+    assert!(h.app.viewport.boxsel.is_none());
+}

@@ -9984,6 +9984,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
+    // A drag that began on the canvas keeps following the pointer over a panel inside the view
+    // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it. Anywhere
+    // else (the flat pattern, cards, dialogs, outside the view) the drag reads `hover` as before.
+    let pointer = ui.input(|i| i.pointer.interact_pos()).filter(|p| p.is_finite());
+    let over_panel = !flat && pointer.is_some_and(|p| rect.contains(p) && crate::shell::over_panel(app, p));
+    let canvas_drag = resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary);
+    let drag_at = hover.or_else(|| pointer.filter(|_| over_panel && canvas_drag));
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
@@ -10888,19 +10895,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if crate::sketch3d::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::sketch3d::drag_to(app, &proj, p);
         }
         if crate::sketch_text_handles::dragging(app)
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::sketch_text_handles::drag_to(app, &proj, p, mods.shift);
         }
         if crate::dim_view::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(q) = hover.and_then(|p| on_plane(app, p))
+            && let Some(q) = drag_at.and_then(|p| on_plane(app, p))
         {
             crate::dim_view::drag_to(app, q);
         }
@@ -10962,14 +10969,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if let Some((id, depth, grab, offset, mirrored)) = app.viewport.point_drag.clone()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
-            && let Some(mut q) = hover.and_then(|p| on_plane(app, p))
+            && let Some(mut q) = drag_at.and_then(|p| on_plane(app, p))
         {
             q = if mirrored { offset - q } else { q + offset };
             let from = grab.map_or(q, |point| if mirrored { offset - point } else { point + offset });
             let with = dragged_with(app, &id);
             let q_raw = q;
             // Snap the dragged point (or the line's ends / curve tangency) near the cursor.
-            let (snap, snap_mm_px) = {
+            // Over a panel the geometry under the pointer is hidden: nothing snaps there, and no
+            // snap found earlier is kept for the release.
+            let (snap, snap_mm_px) = if hover.is_none() {
+                crate::drag_snap::clear();
+                (None, 0.0)
+            } else {
                 let st = crate::open_meshing::shown_world(app);
                 let found = crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)).and_then(|ss| {
                     let sk = &ss.sketch;
@@ -11097,12 +11109,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
         }
         if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
-            && let Some(p) = hover
+            && let Some(p) = drag_at
         {
             if crate::joint_handles::active(app) {
                 // Captured handle motion is handled below, including the release frame.
@@ -11135,7 +11147,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Pulling a face or profile extrudes it; the release applies.
     if resp.dragged_by(egui::PointerButton::Primary)
-        && let Some(p) = hover
+        && let Some(p) = drag_at
     {
         crate::drag_extrude::to(app, &proj, p);
     }
@@ -11174,7 +11186,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let origin = ui.input(|i| i.pointer.press_origin());
         if resp.dragged_by(egui::PointerButton::Primary)
-            && let (Some(a), Some(b)) = (origin, hover)
+            && let (Some(a), Some(b)) = (origin, drag_at)
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
@@ -11187,10 +11199,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 _ => app.viewport.boxsel = Some(BoxSel::from_drag(a, b)),
             }
         }
+        // A held pen or finger can lift inside the view and send PointerGone in the same frame.
+        let held_release_in_view = hold_box
+            && ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } if rect.contains(*pos))
+                })
+            });
         // A shell card disables its underlying widgets. The release still ends a
-        // rubber band even when egui no longer sends drag_stopped to the viewport.
-        // A touch's release comes with the pointer gone: that release still selects.
-        if !primary_down && !inside && !resp.drag_stopped() {
+        // rubber band even when egui no longer sends drag_stopped to the viewport;
+        // a release over a panel inside the view applies it.
+        if !primary_down && !inside && !((over_panel || held_release_in_view) && resp.drag_stopped()) {
             app.viewport.boxsel = None;
         }
         if resp.drag_stopped()
@@ -14145,16 +14164,16 @@ mod tests {
         }
         // The touch start can arrive in a later frame than the pen's pointer down.
         h.frame_with_input(vec![button(start, true), touch(egui::TouchPhase::Start, start)], source);
-        let mut kept = h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        let mut kept = h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         let mut at = start;
         for _ in 0..12 {
             at += egui::vec2(8.0, 3.0);
             h.frame_with_input(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)], stream(Phase::Move, at));
-            kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+            kept += h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         }
         h.frame_with_input(vec![button(at, false)], stream(Phase::Up, at));
         h.frame_with_input(vec![button(at, false), egui::Event::PointerGone, touch(egui::TouchPhase::End, at)], PointerFrame::default());
-        kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        kept += h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count();
         h.frames(10);
         assert_eq!(h.app.cam, before, "named {named}, Pencil mode {pencil}: the pen never moves the view");
         assert_eq!(kept, 0, "named {named}, Pencil mode {pencil}: no pen touch reaches navigation");
@@ -14228,11 +14247,9 @@ mod tests {
                 vec![button(old, false), egui::Event::PointerGone, touch(end, old), button(start, true), touch(egui::TouchPhase::Start, start)],
                 PointerFrame::default(),
             );
-            h.ctx.input(|i| {
-                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
-                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
-                assert!(!i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
-            });
+            assert!(h.last_raw_events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
+            assert!(h.last_raw_events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
+            assert!(!h.last_raw_events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
             let before = h.app.cam;
             let mut at = start;
             for _ in 0..12 {
