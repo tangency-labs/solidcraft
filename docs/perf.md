@@ -1040,6 +1040,50 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## Mirror: a body of planes and splines is its record reflected (2026-12-03)
+
+Mirroring a body made a new body in SMLib: the body's SMLib form, `SmBrep::Transform` on a copy
+of it, then that copy's export read back as the mirror image. A reflection goes through
+`SmBrep::Transform`'s decomposition and mirror steps, and the mirror step makes the trim curves
+of every face again (`solidcore-kernel`'s `topology::brep::mirror`). A user's IGES surface body
+of about 3,000 spline faces took 30 minutes to mirror (`solid.mirror`, 1,797.7 s through
+`solidcraft-cli run`), and moving it took 0.02 s.
+
+A mirror keeps lengths and angles, so a record of planes, splines, lines and conics is reflected
+as it is moved: every point and control point is reflected and every parameter, pcurve and
+tolerance stays (`solidcraft_kernel::placement::reflected`). What a reflection changes is the
+side: each surface's natural normal comes out against the image of its old one, so each shell
+uses each face from its other side, and each edge's radial cycle runs the other way round it.
+The canonical walk takes a face used from its other side backwards, so the edges and vertices
+are numbered again; faces keep their order, and the history maps each edge to its source's. A
+body with other surfaces (cylinders, cones, spheres, tori, revolutions, blends, sweeps) or a
+mirror that also scales still goes through SMLib.
+
+`benchmark_mirror_large_sheet` (`crates/kernel/src/placement_tests.rs`) imports an open sheet of
+n × n bilinear spline patches from IGES and mirrors it both ways, alternating, three runs each in
+one process (Windows 11, 6 cores, `profiling` build, other builds running), medians and ranges:
+
+| Faces | SMLib's mirror | Record reflected |
+|---:|---:|---:|
+| 100 | 272 ms (226–956 ms) | 1.5 ms (1.2–1.6 ms) |
+| 400 | 1,360 ms (1,260–2,912 ms) | 7.5 ms (7.4–8.1 ms) |
+| 900 | 4,348 ms (4,152–4,558 ms) | 17 ms (17–70 ms) |
+| 1,600 | 4,196 ms (4,108–5,050 ms) | 57 ms (36–79 ms) |
+
+At 400 faces `SmBrep::Transform` was 2,528 ms of the 2,912 ms profiled; reading its export back
+took 185 ms more. A rotation of the same sheets takes 0.3–9 ms. On the same machine the user's
+body took 1,709 s through SMLib, 1,707 s of it in `SmBrep::Transform`; its record is reflected in
+0.05–0.29 s (two runs), with the same counts, area and box, and the whole `solid.mirror` command
+takes 0.73 s.
+
+The image is the one SMLib made: `a_mirrored_sheet_is_its_record_reflected` checks, for a sheet
+of patches and a box, the same face, edge and vertex counts, area, volume and box as SMLib's
+mirror, every face at the image of its source's points and facing the image of the side it
+faced, the history, a valid SMLib check of the record read back, and the source again when
+mirrored twice. On the user's body, `inspect.compare` of the body and its mirror image gives the
+same counts and area as before, and the same deviations (largest, mean, area past the tolerance)
+to 1e-12 mm.
+
 
 ## Prism pairs, body measurements and the evaluation cache budget (2026-10-13)
 
@@ -1345,7 +1389,8 @@ features whose inputs and targets stay strictly inside their own component: boxe
 (without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
 embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
 extrudes (without To/From Object or picked placements), revolves (without To Object or external
-axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+axes), sweeps and lofts over own sketches/bodies, pipes (along an own sketch or an own body's edges),
+coils (numeric or own-sketch axis; own section sketch), construction planes on local planes, fillets, chamfers, shells, drafts (on local
 neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
 the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
 component patterns, picked placements, external axes or foreign sources), moves (without model
@@ -1361,6 +1406,10 @@ The borrowed-document `evaluate` invalidates the retained proof. A saved model e
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
 fingerprints can change while the geometry state stays identical.
+
+`placement_local_feature` matches every feature kind by name, with no catch-all: a new kind does not
+compile until it is given a rule or listed as not classified. Kinds not classified yet are listed
+together, so adding one means checking all of its inputs and moving it to its own arm with a test.
 
 Every non-placement document field and every feature field is compared explicitly. Immutable
 import arrays/text are accepted by retained Arc identity; replacing an allocation conservatively

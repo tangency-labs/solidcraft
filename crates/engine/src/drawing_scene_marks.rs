@@ -53,14 +53,15 @@ pub(super) fn groups(
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
+    let gdt = super::gdt::groups(s, drawing, frames);
     if marks.is_empty() && lines.is_empty() && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some())) {
-        return Vec::new();
+        return gdt;
     }
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
     let wanted_lines: Vec<_> = lines.iter().map(|line| line.id).collect();
     let resolved_lines = s.doc.resolve_centre_lines(&s.model, drawing, &wanted_lines);
-    let mut groups = Vec::new();
+    let mut groups = gdt;
     for (i, mark) in marks.into_iter().enumerate() {
         let result = if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, mark.view) {
             Err(format!("centre annotations on {apart} are not supported yet"))
