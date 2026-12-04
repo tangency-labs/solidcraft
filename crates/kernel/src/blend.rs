@@ -496,6 +496,116 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     }
 }
 
+/// A concave chamfer of the edges `picks` select (one chain sharing a floor) whose leg along
+/// the walls would stand proud of the outside surface past the walls' rims, which SMLib refuses
+/// as larger than the walls (#2695): `blend` of the edges on the body with the walls carried on
+/// past their rims, of what it adds, what lies inside the outside surface, joined to the body.
+/// So the outside surface grows over the groove up to the chamfer, the walls it covers are
+/// gone, and no new face appears. A chamfer that removes material is never this: past a rim it
+/// builds as if the faces went on (the owner's ruling of 2026-10-30, d7). `reach`: the
+/// chamfer's larger distance.
+///
+/// The kernel says where that applies and measures it
+/// ([`solidcore_ops::fill_past_rim_ordered`]: walls ruled along one direction, as an extruded
+/// cut's are, a floor and an outside surface each a plane or a cylinder holding the material).
+/// The walls are carried on by filling the groove, joining on the box past the outside surface
+/// (cut back to any plane the floor meets past the chain's ends) and cutting the groove again
+/// as one column down to the floor, so that each wall is one face from the floor up. This only
+/// sequences the operations. `Ok(None)` where it does not apply, or where the chamfer fails on
+/// the body with the walls carried on: the caller keeps SMLib's refusal. Where the chamfer
+/// builds there but a later step fails, [`KernelError::Failed`] naming that step and why. The
+/// result has no history: its faces come through several booleans, and a guessed history is
+/// never given. Its steps are checked as they are built whatever the evaluation checks.
+fn filled_past_rim(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || filled_past_rim_steps(body, picks, reach, blend)).0
+}
+
+/// The failure of a concave chamfer carried on past its walls' rims, at the step `what`, for
+/// `why`.
+fn filled_past_rim_failure((what, why, _): FailedStep) -> KernelError {
+    KernelError::Failed(format!(
+        "the chamfer fills past the rims of the walls beside its edges, and building it clipped at the outside surface failed {what}: {why}"
+    ))
+}
+
+/// [`filled_past_rim`]'s steps.
+fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
+    let Ok(Some(plan)) = plan else { return Ok(None) };
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let failed = |what: &'static str| {
+        move |cause: KernelError| -> FailedStep {
+            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
+            (what, why, Some(cause))
+        }
+    };
+    let nothing = |what: &'static str| -> FailedStep { (what, "it gave no body".to_owned(), None) };
+    let bool_op = |what: &'static str, a: &Body, b: &Body, op: crate::BoolOp| -> std::result::Result<Body, FailedStep> {
+        crate::boolean(a, b, op).map_err(failed(what))?.ok_or_else(|| nothing(what))
+    };
+    let solid = |what: &'static str, bound: &solidcore_ops::RimBound| -> std::result::Result<Body, FailedStep> {
+        match *bound {
+            solidcore_ops::RimBound::Prism { origin, x, y, outline, from, to } => {
+                let plane = Plane { origin: v(origin), x: v(x), y: v(y) };
+                let square = Loop2::polygon(&outline.map(|p| Vec2::new(p[0], p[1])));
+                let made = crate::build::extrude(&plane, &[Region2 { outer: square, holes: vec![] }], from, to).map_err(failed(what))?;
+                made.into_iter().next().ok_or_else(|| nothing(what))
+            }
+            solidcore_ops::RimBound::Cylinder { base, axis, radius, height } => {
+                crate::build::cylinder(v(base), v(axis), radius, height).map_err(failed(what))
+            }
+        }
+    };
+    let steps = || -> std::result::Result<Option<Body>, FailedStep> {
+        let what = "building the box the walls are carried on within";
+        let mut block = crate::box_solid(v(plan.bounds[0]), v(plan.bounds[1])).map_err(failed(what))?;
+        for end in &plan.ends {
+            let behind = solid("building the solid behind a face the chain ends on", end)?;
+            block = bool_op("cutting the box back to a face the chain ends on", &block, &behind, crate::BoolOp::Intersect)?;
+        }
+        let inside = solid("building the solid inside the outside surface", &plan.inside)?;
+        let inside = bool_op("taking the solid inside the outside surface within the box", &inside, &block, crate::BoolOp::Intersect)?;
+        let outside = bool_op("taking what lies outside the outside surface within the box", &block, &inside, crate::BoolOp::Cut)?;
+        let what = "building the groove's column";
+        let column = crate::build::extrude(&plan.plane, std::slice::from_ref(&plan.profile), plan.levels[0], plan.levels[1]).map_err(failed(what))?;
+        let column = column.into_iter().next().ok_or_else(|| nothing(what))?;
+        // the groove filled and the box past the outside surface joined on, then the groove
+        // cut again in one piece: each wall is then one face from the floor up (a wall joined
+        // on at its rim need not merge with the wall it carries on, an edge of the part's own
+        // being looser than its faces)
+        let below = solid("building the solid below the floor", &plan.below)?;
+        let groove = bool_op("cutting what lies below the floor from the groove's column", &column, &below, crate::BoolOp::Cut)?;
+        let filling = bool_op("taking the groove's column inside the outside surface", &column, &inside, crate::BoolOp::Intersect)?;
+        let filled = bool_op("filling the groove", body, &filling, crate::BoolOp::Union)?;
+        let collared = bool_op("joining the box past the outside surface to the body", &filled, &outside, crate::BoolOp::Union)?;
+        let carried = bool_op("cutting the groove again, carried on past the rims", &collared, &groove, crate::BoolOp::Cut)?;
+        // the chamfer failing with the walls carried on: carrying them on does not apply
+        let chamfered = match blend(&carried) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let fill = bool_op("cutting the carried-on body from the chamfered one", &chamfered, &carried, crate::BoolOp::Cut)?;
+        let kept = bool_op("keeping what the chamfer adds inside the outside surface", &fill, &inside, crate::BoolOp::Intersect)?;
+        let joined = bool_op("joining what the chamfer adds to the body", body, &kept, crate::BoolOp::Union)?;
+        let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
+        let what = "measuring the result";
+        let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
+        if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
+            Ok(Some(joined.without_history()))
+        } else {
+            Err(("checking that the result adds material", "it adds none".to_owned(), None))
+        }
+    };
+    steps().map_err(filled_past_rim_failure)
+}
+
 /// What a refusal of a setback too short for its corner says before the least that builds (in
 /// mm): SMLib certifies the corner's fill convex only from that setback on ([`fillet_setback`]).
 pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
@@ -1215,13 +1325,20 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 /// fits ([`chamfer_max_why`]) uses [`chamfer`], without it. The two-distance and
 /// distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    match (chamfer(body, edges, distance), edges) {
+    match chamfer(body, edges, distance) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?.ok_or(e)
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+            if let [pick] = edges
+                && let Some(b) = concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?
+            {
+                return Ok(b);
+            }
+            // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
+            // walls' rims, clipped there
+            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))?.ok_or(e)
         }
-        (plain, _) => plain,
+        plain => plain,
     }
 }
 
@@ -1236,12 +1353,10 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    match (chamfer_sides(body, edges, d1, side, flip), edges) {
+    match chamfer_sides(body, edges, d1, side, flip) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            // Deliberate: where the first face cannot be told, SMLib's refusal stands.
-            let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
             // The reach sizes only the slab the flat face is carried on as (four times the
             // body's size and the reach, each way from the edge). By an angle the second side's
             // contact may lie further than any multiple of the first distance: where it lies past
@@ -1251,10 +1366,26 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 ChamferSide::Distance(d2) => d1.max(d2),
                 ChamferSide::Angle(_) => d1,
             };
-            concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
-                .ok_or(e)
+            if let [pick] = edges {
+                // Deliberate: where the first face cannot be told, SMLib's refusal stands.
+                let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
+                if let Some(b) =
+                    concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
+                {
+                    return Ok(b);
+                }
+            }
+            // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
+            // walls' rims, clipped there. The walls and the floor carried on lie on the same
+            // surfaces, so where every edge's two faces lean clearly apart the face facing up most
+            // (down most with `flip`) is the same one there; where they lean alike the face order
+            // chooses, which carrying them on may change, and SMLib's refusal stands.
+            if edges.iter().any(|pick| first_face_normal(body, *pick, flip).is_none()) {
+                return Err(e);
+            }
+            filled_past_rim(body, edges, reach, |carried| chamfer_sides(carried, edges, d1, side, flip))?.ok_or(e)
         }
-        (plain, _) => plain,
+        plain => plain,
     }
 }
 
@@ -2020,6 +2151,110 @@ mod tests {
         let (_, _, area) = boss_chamfer_section(7.0);
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((24.0 * area - added).abs() < 1e-3, "{added}");
+    }
+
+    /// A racetrack pocket 0.5 deep in the top of a 60 x 30 x 10 plate (straights 20 long, ends
+    /// r 6), its floor's four edges chamfered 1: the chamfer's leg up each wall would pass the
+    /// rim, and SMLib refuses it. Carried on past the rims and clipped at the top face, each
+    /// edge's section is the chamfer's triangle less the part above the top, z + s <= 1 and
+    /// z <= 0.5 (s back from the wall), area d h - h^2 / 2 = 0.375; the straights add it over
+    /// their 2 x 20, the two half turns add it turned about their axes, by Pappus
+    /// 2 pi (6 x 0.375 - (d^3 - (d - h)^3) / 6). One valid shell. The same by two distances,
+    /// where the floor clearly takes the first.
+    #[test]
+    fn a_concave_chamfer_of_a_pockets_floor_past_its_rim_is_clipped_at_the_top() {
+        let (d, h, r, run) = (1.0, 0.5, 6.0, 20.0);
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 10.0)).unwrap();
+        let track = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(20.0, 9.0), b: Vec2::new(40.0, 9.0) },
+                Seg2::Arc { center: Vec2::new(40.0, 15.0), radius: r, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(40.0, 21.0), b: Vec2::new(20.0, 21.0) },
+                Seg2::Arc { center: Vec2::new(20.0, 15.0), radius: r, start: std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+            ],
+        };
+        let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: track, holes: vec![] }], 10.0 - h, 11.0).unwrap().pop().unwrap();
+        let body = crate::boolean(&plate, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let floor = 10.0 - h;
+        let picks = [Vec3::new(30.0, 9.0, floor), Vec3::new(46.0, 15.0, floor), Vec3::new(30.0, 21.0, floor), Vec3::new(14.0, 15.0, floor)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = d * h - h * h / 2.0;
+        let turn = 2.0 * std::f64::consts::PI * (r * section - (d.powi(3) - (d - h).powi(3)) / 6.0);
+        let want = 2.0 * run * section + turn;
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.z <= 10.0 + 1e-9, "{:?}", m.bbox);
+        // 0.8 along the floor (it faces up most) and 1 up the walls: the section is
+        // s / 0.8 + z <= 1 below z = 0.5, area 0.8 (h - h^2 / 2) = 0.3, and turned about the
+        // ends' axes 2 pi (6 x 0.3 - 0.8^2 / 2 (1 - (1 - h)^3) / 3).
+        let a = 0.8;
+        assert!(chamfer_sides(&body, &picks, a, ChamferSide::Distance(d), false).is_err());
+        let out = chamfer_sides_carrying_face(&body, &picks, a, ChamferSide::Distance(d), false).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = a * (h - h * h / (2.0 * d));
+        let turn = 2.0 * std::f64::consts::PI * (r * section - a * a / 2.0 * d / 3.0 * (1.0 - (1.0 - h / d).powi(3)));
+        let want = 2.0 * run * section + turn;
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "by sides: added {added}, want {want}");
+    }
+
+    /// A slot 4 wide (|y| <= 2) cut along the whole length of a cylinder r 10, 20 long, its flat
+    /// floor at x = 9.5, so its walls rise only to the cylinder at x = sqrt(96); both floor edges
+    /// chamfered 0.5, which would pass the rims. Clipped at the cylinder, each edge's section is
+    /// the triangle (9.5, 2), (9.5, 1.5), (10, 2) less what lies outside the circle: the
+    /// triangle from the wall's top (sqrt(96), 2) to (10, 2) and to where the chamfer's line
+    /// meets the circle, less the circular segment on that chord. Over the 20 of length, both
+    /// edges alike. One valid shell, within the cylinder.
+    #[test]
+    fn a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder() {
+        let (big, w, h, d, length) = (10.0_f64, 2.0_f64, 9.5_f64, 0.5_f64, 20.0);
+        let rod = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, big, length).unwrap();
+        let slot = crate::box_solid(Vec3::new(h, -w, -1.0), Vec3::new(big + 1.0, w, length + 1.0)).unwrap();
+        let body = crate::boolean(&rod, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(h, -w, length / 2.0), Vec3::new(h, w, length / 2.0)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        // the chamfer's line (h + t, w - d + t) meets the circle at t
+        let b = h + w - d;
+        let t = (-b + (b * b - 2.0 * (h * h + (w - d).powi(2) - big * big)).sqrt()) / 2.0;
+        let (top, apex, q) = ((big * big - w * w).sqrt(), (h + d, w), (h + t, w - d + t));
+        let outside = 0.5 * ((apex.0 - top) * (q.1 - w) - (q.0 - top) * (apex.1 - w)).abs();
+        let phi = w.atan2(top) - q.1.atan2(q.0);
+        let segment = 0.5 * big * big * (phi - phi.sin());
+        let want = 2.0 * length * (d * d / 2.0 - outside + segment);
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
+    }
+
+    /// A groove like [`a_concave_chamfer_of_a_slots_floor_past_its_rim_is_clipped_at_the_cylinder`]'s
+    /// slot but with its floor on a cylinder r 9.8 about the rod's axis, so the floor and the
+    /// outside are both curved and its walls rise 0.2 or more; both floor edges chamfered 0.3. It
+    /// builds one valid shell that adds material, within the cylinder, and less than the
+    /// chamfer's whole triangle (0.045) over both edges' 20.
+    #[test]
+    fn a_concave_chamfer_of_a_grooves_curved_floor_past_its_rim_builds() {
+        let (big, w, d, length) = (10.0_f64, 2.0_f64, 0.3_f64, 20.0);
+        let rod = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, big, length).unwrap();
+        let reach = crate::box_solid(Vec3::new(0.0, -w, -1.0), Vec3::new(big + 1.0, w, length + 1.0)).unwrap();
+        let core = crate::cylinder(Vec3::new(0.0, 0.0, -2.0), Vec3::Z, 9.8, length + 4.0).unwrap();
+        let groove = crate::boolean(&reach, &core, crate::BoolOp::Cut).unwrap().unwrap();
+        let body = crate::boolean(&rod, &groove, crate::BoolOp::Cut).unwrap().unwrap();
+        let on_floor = (9.8_f64 * 9.8 - w * w).sqrt();
+        let picks = [Vec3::new(on_floor, -w, length / 2.0), Vec3::new(on_floor, w, length / 2.0)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && added > 0.0 && added < 2.0 * length * d * d / 2.0, "added {added}");
+        assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
     }
 
     /// The carried-on sequence checks each step as it is built, whatever the evaluation around it
