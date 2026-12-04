@@ -818,7 +818,7 @@ fn a_row_with_its_own_backing_hugs_its_name_and_leaves_a_hole_beside_it() {
         })
         .expect("the backing is painted");
     assert_eq!(fill, row_backing_fill());
-    assert_eq!(fill.a(), (255.0 * ROW_BACKING_OPACITY).round() as u8, "40 % opaque");
+    assert_eq!(fill.a(), (255.0 * ROW_BACKING_OPACITY).round() as u8, "55 % opaque");
     let (name, opaque) = shapes
         .iter()
         .find_map(|shape| match shape {

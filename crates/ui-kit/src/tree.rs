@@ -208,7 +208,7 @@ pub fn eye_drag_id() -> egui::Id {
 
 /// How opaque a row's own backing is, when rows have one (`begin_row_backings`): the text on it
 /// stays fully opaque.
-pub const ROW_BACKING_OPACITY: f32 = 0.4;
+pub const ROW_BACKING_OPACITY: f32 = 0.55;
 
 /// The fill of a row's own backing: the panel's colour at [`ROW_BACKING_OPACITY`], whatever the
 /// theme's own panel opacity.
