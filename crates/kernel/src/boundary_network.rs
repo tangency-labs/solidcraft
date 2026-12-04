@@ -24,7 +24,7 @@ use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
-use crate::{KernelError, Result};
+use crate::{KernelError, PathSeg, PointPath, Result};
 
 /// How far apart curves of the two directions may pass and still cross (mm).
 pub const CROSS_TOLERANCE: f64 = 0.01;
@@ -62,8 +62,14 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
 pub enum CurveSource<'a> {
     /// Sketch segments on a plane, each starting where the one before it ends.
     Sketch { plane: Plane, segs: Vec<Seg2> },
-    /// A 3D sketch curve's points: followed smoothly through them (a cubic spline).
+    /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
+    /// a side of the face, the curve the side is proved against is the lines between the points.
     Points(Vec<Vec3>),
+    /// A 3D sketch curve as its path: followed smoothly through the path's points
+    /// ([`PointPath::points`]), as [`CurveSource::Points`] is. Where it is a side of the face, the
+    /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
+    /// line), one proof a curve, not against each line between two of those points.
+    Path(&'a PointPath),
     /// A chain of a body's edges, each picked by a point on it.
     Edges { body: &'a Body, at: Vec<Vec3> },
     /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
@@ -325,6 +331,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                     OpsCurve::Sketch(pieces)
                 }
                 CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
+                CurveSource::Path(path) => OpsCurve::Points(path.points().iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -415,6 +422,31 @@ fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidc
     segs.iter().filter(|s| s.length() != 0.0).map(|s| crate::freeform::segment(plane, s).map(|(curve, _)| curve).map_err(named)).collect()
 }
 
+/// The curves the 3D sketch path `path` is made of, each on its interval, in the path's order: a
+/// drawn spline's spans (cubics), an arc as its circle, any other exact curve as itself, and a
+/// polyline's lines. A span is one curve however many points [`PointPath::points`] gives it
+/// ([`solidcraft_geom::catmull_rom::SPAN_SAMPLES`] for a drawn spline's): the proof of a side
+/// runs once a curve ([`input_gap`]), and a proof costs the same for a short line as for a whole
+/// span (#26358). A curve of no length is left out: it bounds nothing, as a line between two
+/// equal points bounds nothing.
+fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+    let mut out = Vec::new();
+    for seg in path.segs()? {
+        if seg.length().is_some_and(|l| l <= 0.0) {
+            continue;
+        }
+        out.push(match seg {
+            // from `a`, `angle` about `axis`: a turn the other way is a turn about the axis reversed
+            PathSeg::Arc { a, center, axis, angle } => {
+                let (normal, sweep) = if angle < 0.0 { (-axis, -angle) } else { (axis, angle) };
+                crate::datum::arc_curve(center, normal, a.dist(center), a, sweep)?
+            }
+            seg => crate::datum::record_curve(&seg)?,
+        });
+    }
+    Ok(out)
+}
+
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1
 /// spline whose knots span `interval`, its parameter as the line's: `start + t * (end - start)`,
 /// which an edge's interval need not keep inside `[0, 1]`); `None` for a curve with no spline form
@@ -455,6 +487,14 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
                     };
                     out.push((curve, [0.0, 1.0]));
                 }
+            }
+        }
+        CurveSource::Path(path) => {
+            for (curve, interval) in path_pieces(path)? {
+                let Some(curve) = as_spline(curve, interval) else {
+                    return Err(unproved(&c.label, "a curve has no spline form"));
+                };
+                out.push((curve, interval));
             }
         }
         CurveSource::Edges { body, at } => {
@@ -1587,6 +1627,197 @@ mod tests {
         on_face(&edged, 1.5 * PI, 0.0);
         on_face(&edged, 1.5 * PI, 200.0);
         on_cylinder(&edged);
+    }
+
+    /// The 3D sketch path of one drawn spline through `fit`.
+    fn drawn(fit: Vec<Vec3>) -> PointPath {
+        PointPath { pieces: vec![crate::PathPiece::Spline { fit, reversed: false }] }
+    }
+
+    fn on_path<'a>(label: &str, path: &'a PointPath) -> BoundaryCurve<'a> {
+        BoundaryCurve { label: label.into(), source: CurveSource::Path(path), continuity: Continuity::G0, strength: 1.0 }
+    }
+
+    /// The points of `path` alone: the curve as the surface is fitted to it, and as a side was
+    /// proved before #26358.
+    fn on_points(label: &str, path: &PointPath) -> BoundaryCurve<'static> {
+        BoundaryCurve { label: label.into(), source: CurveSource::Points(path.points()), continuity: Continuity::G0, strength: 1.0 }
+    }
+
+    /// The widest tolerance of the edges of `b`.
+    fn widest(b: &Body) -> f64 {
+        b.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max)
+    }
+
+    /// #26358: a drawn 3D spline that is a side of the face is proved on the spline itself, one
+    /// curve a span. It was proved on each line between two of its points, 24 a span and one
+    /// kernel proof each, which was 32.3 s of the 32.4 s a network of 13 × 7 such curves took.
+    ///
+    /// The case: a loft between two splines of five fit points on an arch of height 12 over 100
+    /// (`y = 12 sin(πx/100)`), 40 apart. The surface is fitted to the splines' points either
+    /// way, so it is the same surface. What its sides state differs. A line between two points
+    /// sags from the arch by up to `c²κ/8` = 1.6e-3 mm, with `c` the line's length (at least
+    /// 25/24 mm, its run along x) and `κ = 12 (π/100)²` the arch's curvature at its top. An
+    /// edge's tolerance is twice the distance proved, so the lines made it about two sags (over
+    /// 1.8 here). The spline is not a sag away from the surface: its side's tolerance is under
+    /// one.
+    #[test]
+    fn a_drawn_spline_side_is_proved_once_a_span() {
+        use std::f64::consts::PI;
+        let arch = |z: f64| {
+            drawn(
+                (0..5)
+                    .map(|i| {
+                        let x = 25.0 * f64::from(i);
+                        Vec3::new(x, 12.0 * (PI * x / 100.0).sin(), z)
+                    })
+                    .collect(),
+            )
+        };
+        let (near, far) = (arch(0.0), arch(40.0));
+        let pieces = |c: &BoundaryCurve| input_curves(c).unwrap().unwrap().len();
+        assert_eq!(pieces(&on_path("U1", &near)), 4, "one curve a span");
+        assert_eq!(pieces(&on_points("U1", &near)), 4 * solidcraft_geom::catmull_rom::SPAN_SAMPLES, "points alone: a line between each two");
+
+        let by_path = boundary_surface(&[on_path("U1", &near), on_path("U2", &far)], &[]).unwrap();
+        let by_points = boundary_surface(&[on_points("U1", &near), on_points("U2", &far)], &[]).unwrap();
+        assert_eq!((by_path.face_count(), by_path.edge_count()), (1, 4));
+        assert_eq!(by_path.record().faces[0].surface, by_points.record().faces[0].surface, "the surface is fitted to the same points");
+        let sag = (25.0_f64 / 24.0).powi(2) * 12.0 * (PI / 100.0).powi(2) / 8.0;
+        assert!(widest(&by_points) > 1.8 * sag, "the lines: {} vs a sag of {sag}", widest(&by_points));
+        assert!(widest(&by_path) < sag, "the spline: {} vs a sag of {sag}", widest(&by_path));
+    }
+
+    /// A 3D sketch path of an arc, a line and a drawn spline end to end is proved as those three
+    /// kinds of curve: the arc as its circle, the line as itself, the spline as its spans. The
+    /// case is a loft from that path (a quarter circle of radius 10, a line 10 long on from its
+    /// end along its tangent, a spline of three fit points on from there) to its copy 30 above.
+    #[test]
+    fn a_path_of_an_arc_a_line_and_a_spline_is_proved_on_each() {
+        use std::f64::consts::FRAC_PI_2;
+        let side = |z: f64| {
+            let frame = solidcore_record::brep::Frame { origin: [0.0, 0.0, z], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+            let circle = solidcore_record::brep::Curve::Circle { frame, radius: 10.0 };
+            PointPath {
+                pieces: vec![
+                    crate::PathPiece::Segs(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
+                    crate::PathPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
+                    crate::PathPiece::Spline {
+                        fit: vec![Vec3::new(-10.0, 10.0, z), Vec3::new(-20.0, 8.0, z), Vec3::new(-30.0, 2.0, z)],
+                        reversed: false,
+                    },
+                ],
+            }
+        };
+        let (low, high) = (side(0.0), side(30.0));
+        let pieces = input_curves(&on_path("U1", &low)).unwrap().unwrap();
+        let kinds: Vec<&str> = pieces
+            .iter()
+            .map(|(c, _)| match c {
+                solidcore_record::brep::Curve::Circle { .. } => "circle",
+                solidcore_record::brep::Curve::Spline { points, .. } if points.len() == 2 => "line",
+                _ => "span",
+            })
+            .collect();
+        assert_eq!(kinds, ["circle", "line", "span", "span"]);
+        // the pieces run from the path's first point to its last
+        let ends = free_ends("U1", &pieces).unwrap();
+        let has = |p: Vec3| ends.iter().any(|e| e.dist(p) < 1e-9);
+        assert!(ends.len() == 2 && has(Vec3::new(10.0, 0.0, 0.0)) && has(Vec3::new(-30.0, 2.0, 0.0)), "{ends:?}");
+        // an arc that turns nothing has no length: it is no curve to prove
+        let still = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0 };
+        let mut with_still = low.clone();
+        with_still.pieces.insert(0, crate::PathPiece::Segs(vec![still]));
+        assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
+        let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
+        assert_eq!((body.face_count(), body.edge_count()), (1, 4));
+    }
+
+    /// A small drawn spline keeps its ends as a side. Where the lines between a spline's points
+    /// are shorter than the distance at which two curve ends are one point ([`CROSS_TOLERANCE`]),
+    /// the ends of a chain of those lines can't be told from its joints, and such a side was
+    /// refused ("its distance from the surface can't be proved (its ends)"). Its spans are 24
+    /// times as long.
+    ///
+    /// The case: a loft between two splines of 12 fit points, 1.2 mm apart and 2 mm long. A
+    /// span covers 2/11 mm along x and bulges by no more than 0.16 mm in all, so a line between
+    /// two of its 24 points is well under the 0.01 mm, and a span (at least 2/11 mm from end to
+    /// end) is well over it.
+    #[test]
+    fn a_small_drawn_spline_side_keeps_its_ends() {
+        use std::f64::consts::PI;
+        let side = |y: f64| {
+            drawn(
+                (0..12)
+                    .map(|k| {
+                        let x = 100.0 * f64::from(k) / 11.0;
+                        let z = 8.0 * (PI * x / 100.0).sin() * (PI * y / 160.0).cos() + 0.05 * x;
+                        Vec3::new(0.02 * x, 0.02 * y, 0.02 * z)
+                    })
+                    .collect(),
+            )
+        };
+        let (near, far) = (side(0.0), side(60.0));
+        let points = near.points();
+        assert!(points.windows(2).all(|w| w[0].dist(w[1]) < CROSS_TOLERANCE), "the lines are shorter than the tolerance");
+        // the lines alone: no end is told from a joint
+        let lines = input_curves(&on_points("U1", &near)).unwrap().unwrap();
+        assert_ne!(free_ends("U1", &lines).unwrap().len(), 2);
+        // the spans: the path's two ends
+        let spans = input_curves(&on_path("U1", &near)).unwrap().unwrap();
+        let ends = free_ends("U1", &spans).unwrap();
+        let has = |p: Vec3| ends.iter().any(|e| e.dist(p) < 1e-9);
+        assert!(ends.len() == 2 && has(points[0]) && has(points[points.len() - 1]), "{ends:?}");
+        let body = boundary_surface(&[on_path("U1", &near), on_path("U2", &far)], &[]).unwrap();
+        assert_eq!((body.face_count(), body.edge_count()), (1, 4));
+    }
+
+    /// The time of a network of drawn 3D splines, each side proved on its spans (as built) and on
+    /// the lines between its points (as before #26358), with the number of kernel proofs of each.
+    /// `NETWORK_BENCH` lists the networks as `NUxNV` (default `5x4,13x7`): NU splines across and NV
+    /// along a canopy 1.1 m by 1.78 m, every fit point a crossing. Run by hand, without other
+    /// builds running:
+    /// `cargo test -p solidcraft-kernel --profile profiling --lib benchmark_network_of_drawn_splines -- --ignored --nocapture`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "benchmark: run by hand"]
+    fn benchmark_network_of_drawn_splines() {
+        /// The curves of one direction, on their paths (`spans`) or on the paths' points.
+        fn curves<'a>(paths: &'a [PointPath], dir: &str, spans: bool) -> Vec<BoundaryCurve<'a>> {
+            let curve = |(k, p): (usize, &'a PointPath)| if spans { on_path(&format!("{dir}{k}"), p) } else { on_points(&format!("{dir}{k}"), p) };
+            paths.iter().enumerate().map(curve).collect()
+        }
+        let cases = std::env::var("NETWORK_BENCH").unwrap_or_else(|_| "5x4,13x7".into());
+        let at = |s: f64, t: f64| Vec3::new(550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5));
+        for case in cases.split(',') {
+            let Some((nu, nv)) = case.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))) else {
+                panic!("NETWORK_BENCH: `{case}` is not NUxNV");
+            };
+            let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+            let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
+            let across: Vec<PointPath> = ts.iter().map(|&t| drawn(ss.iter().map(|&s| at(s, t)).collect())).collect();
+            let along: Vec<PointPath> = ss.iter().map(|&s| drawn(ts.iter().map(|&t| at(s, t)).collect())).collect();
+            for run in 0..3 {
+                let order: [bool; 2] = if run % 2 == 0 { [true, false] } else { [false, true] };
+                for spans in order {
+                    let (u, v) = (curves(&across, "U", spans), curves(&along, "V", spans));
+                    solidcraft_profile::reset();
+                    solidcraft_profile::set_enabled(true);
+                    let t = std::time::Instant::now();
+                    let body = boundary_surface(&u, &v).unwrap();
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    solidcraft_profile::set_enabled(false);
+                    // the span is entered twice a proof (the curve's form, then the proof)
+                    let proofs = solidcraft_profile::report().rows.iter().find(|r| r.name == "curve_face_gap_bound").map_or(0, |r| r.count / 2);
+                    println!(
+                        "NETWORK_BENCH {nu}x{nv} run={run} sides_proved_on={} ms={ms:.0} proofs={proofs} faces={} widest_tolerance={:.2e}",
+                        if spans { "spans" } else { "lines" },
+                        body.face_count(),
+                        widest(&body)
+                    );
+                }
+            }
+        }
     }
 
     /// A side whose distance from the surface cannot be enclosed is refused by name; a proved

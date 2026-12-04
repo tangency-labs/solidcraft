@@ -966,9 +966,6 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    if fit == crate::FilletFit::KeepEdge {
-        return kernel::fillet_keep_edge(body, edges, r).map(|b| (b, None, Vec::new()));
-    }
     match kernel::fillet_removing(body, edges, r, turn) {
         Ok((b, gone)) => Ok((b, None, gone)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
@@ -1373,7 +1370,9 @@ impl ModelState {
         self.tab_slots.get(&feature)
     }
 
-    /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out.
+    /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
+    /// for an Endplate Connector, the body-name slots it left empty
+    /// ([`crate::Feature::body_name_slots_left_out`]).
     pub fn pattern_left_out(&self, feature: u64) -> &[usize] {
         self.pattern_left_out.get(&feature).map_or(&[], Vec::as_slice)
     }
@@ -1508,8 +1507,9 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
-    /// ([`crate::Feature::pattern_pins`]).
-    pattern_left_out: BTreeMap<u64, Vec<usize>>,
+    /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
+    /// empty ([`crate::Feature::body_name_slots_left_out`]).
+    pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
     /// How each Frame Member feature finished its members' ends (by feature id, #4003): each body it made with its
@@ -6740,8 +6740,13 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         // Each end is read as a sketch on a face is: in the frame it was capped in, its member
         // through the placement it was picked at, so moving that occurrence rebuilds the cap
         // unless the anchor captured its relative placement.
-        FeatureKind::FrameEndCap { ends, .. } => {
-            for anchor in ends.iter().filter_map(|end| crate::face_anchor::plane_face_anchor(&end.plane)) {
+        FeatureKind::FrameEndCap { .. } | FeatureKind::FrameEndPlate { .. } => {
+            let planes: Vec<&PlaneRef> = match &f.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter().map(|end| &end.plane).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter().map(|end| &end.plane).collect(),
+                _ => Vec::new(),
+            };
+            for anchor in planes.into_iter().filter_map(crate::face_anchor::plane_face_anchor) {
                 if anchor.placement.is_some() {
                     hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
                     has_captured_anchor = true;
@@ -9991,7 +9996,8 @@ fn absorb_sheet_cuts(
     warning: &mut Option<String>,
 ) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
-    let letters = more::cut_letters(after, f);
+    // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
+    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(after, f) };
     // What takes material away that the sheet can't hold (a cut, a hole, a chamfer or fillet on
     // a face's edge) is refused; any other change (a join, a mirror into it, a modelled thread)
     // stays on the body, and marks the sheet (see `SurfaceSheet::altered_by`).
@@ -26804,6 +26810,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::FrameEndCap { .. } => crate::end_cap::evaluate(doc, vals, f, st),
+        FeatureKind::FrameEndPlate { .. } => crate::end_plate::evaluate(doc, vals, f, st, warning),
         FeatureKind::Dogbone { .. } => crate::dogbone::evaluate(doc, vals, f, st, warning),
         FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body } => {
             let d = val(vals, distance, Kind::Length)?;
