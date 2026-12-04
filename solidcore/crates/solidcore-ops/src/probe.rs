@@ -118,6 +118,31 @@ impl Probe<'_> {
         )
     }
 
+    /// Whether the record names face `face`.
+    #[must_use]
+    pub fn has_face(&self, face: usize) -> bool {
+        self.face(face).is_some()
+    }
+
+    /// The principal curvatures `(k1, k2)` (1/mm, `k1 >= k2`) of record face `face` where `p`
+    /// drops on its surface, signed convex positive against the face's outward normal
+    /// (`query::continuity::principal_curvatures_on_use` on its outer use): a solid cylinder's
+    /// side reads `(1/r, 0)`, a bore's `(0, -1/r)`, a plane `(0, 0)`. `None` for a face past the
+    /// record's, a face with material on both sides, a singular point or a query that fails.
+    pub fn principal_curvatures(&mut self, face: usize, p: [f64; 3]) -> Option<(f64, f64)> {
+        let f = self.face(face)?;
+        let outer = crate::measure::outer_faceuse(self.b, f).ok()?.ok()?;
+        let pr = solidcore::query::continuity::principal_curvatures_on_use(
+            self.k,
+            self.b,
+            f,
+            outer,
+            p3(p),
+        )
+        .ok()??;
+        Some((pr.k1, pr.k2))
+    }
+
     /// The body's point classifier ([`Classifier`]); while it lives, the probe asks nothing
     /// else.
     pub fn classifier(&mut self) -> Classifier<'_> {
