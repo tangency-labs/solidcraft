@@ -268,6 +268,17 @@ pub(crate) enum AreaFilter {
 }
 
 impl AreaFilter {
+    fn active(self, app: &SolveApp) -> bool {
+        let mode = crate::selection_mode::picks(app);
+        let on = |id: &str| !app.ui.pick_off.iter().any(|x| x == id);
+        match self {
+            Self::All => mode == solidcraft_engine::PickMode::Faces && app.ui.pick_off.is_empty(),
+            Self::Bodies => mode.whole(),
+            Self::Faces => mode == solidcraft_engine::PickMode::Faces && on("faces") && !on("edges"),
+            Self::Edges => mode == solidcraft_engine::PickMode::Faces && !on("faces") && on("edges"),
+        }
+    }
+
     fn apply(self, app: &mut SolveApp) {
         crate::selection_mode::set(app, if self == Self::Bodies { solidcraft_engine::PickMode::Bodies } else { solidcraft_engine::PickMode::Faces });
         for id in
@@ -299,7 +310,12 @@ pub(crate) fn area_accept(app: &SolveApp) -> Option<crate::selection::Accept> {
     } else if on("faces") && !on("edges") {
         FACES
     } else {
-        (if on("faces") || on("edges") { BODIES } else { 0 }) | if on("sketch") { PROFILES } else { 0 }
+        let accepted = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(BODIES | PROFILES, |input| input.accept);
+        let mut mask = if on("faces") || on("edges") { accepted } else { accepted & PROFILES };
+        if !on("sketch") {
+            mask &= !PROFILES;
+        }
+        mask
     })
 }
 
@@ -370,12 +386,7 @@ pub(crate) fn show_area_chips(app: &mut SolveApp, ctx: &egui::Context) {
                     (AreaFilter::Edges, tr!(app, "ui.area_filter_edges")),
                 ] {
                     let (r, _) = ui.allocate_exact_size(vec2(68.0, 44.0), Sense::hover());
-                    let active = match filter {
-                        AreaFilter::All => app.ui.pick_off.is_empty() && !crate::selection_mode::picks(app).whole(),
-                        AreaFilter::Bodies => crate::selection_mode::picks(app).whole(),
-                        AreaFilter::Faces => area_accept(app) == Some(crate::selection::FACES),
-                        AreaFilter::Edges => area_accept(app) == Some(crate::selection::EDGES),
-                    };
+                    let active = filter.active(app);
                     ui.painter().rect(
                         r,
                         t.radius_sm,

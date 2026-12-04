@@ -1779,6 +1779,17 @@ fn held_box_chips_route_through_the_toolbar_filters() {
     }
     h.app.viewport.select_other.area_chips = false;
     assert_eq!(super::area_accept(&h.app), None);
+
+    let mut model = Harness::new();
+    model.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    model.app.start("solid.fillet");
+    let accepted = model.app.dialog.as_ref().expect("Fillet asks for edges").active_input().unwrap().accept;
+    assert_ne!(accepted & EDGES, 0);
+    model.app.viewport.select_other.area_chips = true;
+    AreaFilter::All.apply(&mut model.app);
+    assert_eq!(super::area_accept(&model.app), Some(accepted), "All preserves the dialog's input types");
+    assert!(AreaFilter::All.active(&model.app));
+    assert!(!AreaFilter::Edges.active(&model.app), "an edge input is not an Edges-only toolbar filter");
 }
 
 #[test]
