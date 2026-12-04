@@ -449,7 +449,7 @@ impl Pointers {
                 active.retain(|key| *key != (event.source, event.id));
             }
         }
-        if frame.lost {
+        if frame.lost || frame.dropped != 0 {
             self.tool_tap = None;
             self.tool_tap_release = None;
         }
@@ -691,8 +691,8 @@ mod tests {
     }
 
     #[test]
-    fn tool_taps_reject_cancels_chords_and_coalesced_drags() {
-        for cause in 0..4 {
+    fn tool_taps_reject_cancels_chords_coalesced_drags_and_dropped_events() {
+        for cause in 0..6 {
             let mut pointers = Pointers::default();
             pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
             let mut event = pen(1, Phase::Move, P, 1, true);
@@ -700,10 +700,15 @@ mod tests {
                 0 => event.phase = Phase::Cancel,
                 1 => event.buttons = 3,
                 2 => event.coalesced.push(Sample { pos: P + vec2(40.0, 0.0), ..Default::default() }),
-                _ => event.on_canvas = false,
+                3 => event.on_canvas = false,
+                _ => {}
             }
-            pointers.begin_frame(frame(vec![event]), &[]);
-            pointers.begin_frame(frame(vec![pen(1, Phase::Up, P, 0, true)]), &[]);
+            let mut movement = frame(vec![event]);
+            movement.dropped = u32::from(cause == 4);
+            pointers.begin_frame(movement, &[]);
+            let mut lift = frame(vec![pen(1, Phase::Up, P, 0, true)]);
+            lift.dropped = u32::from(cause == 5);
+            pointers.begin_frame(lift, &[]);
             assert!(pointers.tool_tap().is_none(), "cause {cause}");
         }
     }
