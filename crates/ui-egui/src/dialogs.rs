@@ -7007,6 +7007,31 @@ pub(crate) fn confirm(app: &mut SolveApp) {
     }
 }
 
+/// Empty pen and finger taps use the same validation and application as OK.
+/// Keep this list explicit: drawing tools and tools that place points keep their clicks.
+pub(crate) fn finish_on_empty_tap(app: &mut SolveApp) -> bool {
+    use crate::sketch_modify_ui::Mod;
+    let supported = app.dialog.as_ref().is_some_and(|d| {
+        matches!(
+            d.kind,
+            Kind::Move { .. }
+                | Kind::Scale { .. }
+                | Kind::TransformFace { .. }
+                | Kind::PatternRect { .. }
+                | Kind::PatternCirc { .. }
+                | Kind::PathPattern { .. }
+                | Kind::SketchModify(
+                    Mod::Move { .. } | Mod::Transform { .. } | Mod::Scale { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
+                )
+        )
+    });
+    if !supported || app.applying.is_some() || app.tool.is_some() {
+        return false;
+    }
+    confirm(app);
+    true
+}
+
 /// A right-click in the viewport with a dialog open confirms its active input (#6159): it goes
 /// on to the next input that is still empty, and when there is none, runs OK as Enter does.
 /// An empty input the dialog can't make its feature without stays active, and the status line

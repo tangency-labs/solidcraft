@@ -3328,3 +3328,112 @@ fn escape_while_move_computes_cancels_the_operation_not_the_places() {
     assert!(h.app.dialog.is_none(), "and closes the dialog, as before");
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "nothing was applied");
 }
+
+#[test]
+fn pen_and_finger_taps_finish_move_only_on_empty_canvas() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for (source, pencil, empty) in [
+        (Source::Pen, false, true),
+        (Source::Touch, false, true),
+        (Source::Touch, true, true),
+        (Source::Mouse, false, true),
+        (Source::Pen, false, false),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = pencil;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("solid.move");
+        if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *x = "10 mm".into();
+        }
+        h.frames(4);
+        let rect = h.app.viewport.rect.unwrap();
+        let pos = if empty {
+            rect.left_top() + egui::vec2(40.0, 100.0)
+        } else {
+            let [x, y] = h.at(&json!({"world":[15,10,20]})).unwrap();
+            egui::pos2(x as f32, y as f32)
+        };
+        for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+            let pressed = phase == Phase::Down;
+            let mut event = PointerEvent::new(source, 1, phase, pos, time);
+            event.buttons = u16::from(pressed);
+            event.button = Some(0);
+            let mut input = PointerFrame::default();
+            input.push(event);
+            let mut events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ];
+            if source == Source::Touch {
+                events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    pos,
+                    force: None,
+                });
+                if !pressed {
+                    events.push(egui::Event::PointerGone);
+                }
+            }
+            h.frame_with_input(events, input);
+        }
+        h.frames_after_preview(4);
+        let finishes = source != Source::Mouse && empty;
+        assert_eq!(h.app.dialog.is_none(), finishes, "{source:?}, empty: {empty}");
+        if finishes {
+            assert!(h.app.session.doc.features.iter().any(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Move { .. })));
+            let count = h.app.session.doc.features.len();
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.features.len(), count - 1, "one undo removes the move");
+        }
+    }
+}
+
+#[test]
+fn empty_tap_keeps_an_invalid_move_open_like_ok() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.start("solid.move");
+    if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *x = "missing_parameter".into();
+    }
+    let before = h.app.session.doc.to_json();
+    assert!(crate::dialogs::finish_on_empty_tap(&mut h.app));
+    h.frames_after_preview(4);
+    assert!(h.app.dialog.is_some(), "invalid expressions keep the tool open");
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+#[test]
+fn empty_tap_finishes_only_transform_and_pattern_dialogs() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    for command in [
+        "solid.move",
+        "solid.scale",
+        "solid.transform_face",
+        "solid.pattern.rectangular",
+        "solid.pattern.circular",
+        "solid.pattern.path",
+        "sketch.move",
+        "sketch.transform",
+        "sketch.scale",
+        "sketch.pattern.rectangular",
+        "sketch.pattern.circular",
+        "solid.extrude",
+        "sketch.offset",
+    ] {
+        h.app.dialog = Dialog::for_command(&h.app, command);
+        assert!(h.app.dialog.is_some(), "{command}");
+        let expected = !matches!(command, "solid.extrude" | "sketch.offset");
+        assert_eq!(crate::dialogs::finish_on_empty_tap(&mut h.app), expected, "{command}");
+        assert_eq!(h.app.dialog.as_ref().unwrap().confirm, expected, "{command}");
+    }
+}
