@@ -304,17 +304,12 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
             return Some(WorldBody { own: b.definition_name().to_string(), component, path: first, frame });
         }
     }
-    if let Some(target_path) = path {
-        if let Some((component, placement)) = doc.path_placement(target_path)
-            && let Some(b) = state
-                .bodies
-                .iter()
-                .filter(|b| doc.model_body_component(b) == component)
-                .find(|b| b.definition_name() == name || doc.world_body_name(&state, &b.name, component, target_path) == name)
-        {
-            let frame = doc.model_body_offset(b).map(|o| solidcraft_doc::mat_mul(&placement, o)).unwrap_or(placement);
-            return Some(WorldBody { own: b.definition_name().to_string(), component, path: target_path.to_vec(), frame });
-        }
+    if let Some(target_path) = path
+        && let Some((component, placement)) = doc.path_placement(target_path)
+        && let Some(b) = state.bodies.iter().filter(|b| doc.model_body_component(b) == component).find(|b| b.definition_name() == name)
+    {
+        let frame = doc.model_body_offset(b).map(|o| solidcraft_doc::mat_mul(&placement, o)).unwrap_or(placement);
+        return Some(WorldBody { own: b.definition_name().to_string(), component, path: target_path.to_vec(), frame });
     }
     doc.body_frames_with_source(&state)
         .into_iter()
@@ -555,13 +550,9 @@ fn link_source_needs_params(src: &LinkSource) -> bool {
 /// do not need to be transformed into the sketch's frame.
 fn link_source_bodies_only(src: &LinkSource) -> bool {
     match src {
-        LinkSource::Edge { body, .. }
-        | LinkSource::Face { body, .. }
-        | LinkSource::Body { body }
-        | LinkSource::Vertex { body, .. }
-        | LinkSource::OnSurface { body, .. }
-        | LinkSource::Iso { body, .. }
-        | LinkSource::Spun { body, .. } => !body.is_empty(),
+        LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Body { body } | LinkSource::Vertex { body, .. } => {
+            !body.is_empty()
+        }
         LinkSource::Origin => true,
         _ => false,
     }

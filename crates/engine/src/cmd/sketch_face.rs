@@ -192,34 +192,24 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
             let inverse = mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
             let local_point = apply_point(&inverse, point);
             let tolerance = (body.body.size() * 1e-4).max(1e-5);
+            // The cost of asking a body for its bounds or faces grows with their number (a large
+            // body of B-spline faces is the slow case), so each body is charged by its faces.
+            work = work.saturating_add(body.body.face_count());
+            if work > 2_000_000 {
+                return Err(bad(cmd, "face capture work limit exceeded; use an exact body and face index"));
+            }
             // Skip bodies whose exact bounding box (grown by tolerance and edge tolerance) cannot
             // hold the point, without constructing solidcore-ops forms or querying their faces
-            // (#24011). Any transient SMLib form built while caching exact bounds is released
-            // right away so distant bodies do not stay live in memory.
-            let forms_before = body.body.kernel_forms_snapshot();
-            let bounds = body.body.exact_bounds();
-            body.body.release_kernel_forms_since(forms_before);
-            if let Ok(bb) = bounds
+            // (#24011).
+            if let Ok(bb) = body.body.exact_bounds()
                 && !bb.is_empty()
                 && bb.min.is_finite()
                 && bb.max.is_finite()
             {
                 let grow = tolerance + body.body.ray_tolerance().max(0.0) * 2.0;
-                if local_point.x < bb.min.x - grow
-                    || local_point.x > bb.max.x + grow
-                    || local_point.y < bb.min.y - grow
-                    || local_point.y > bb.max.y + grow
-                    || local_point.z < bb.min.z - grow
-                    || local_point.z > bb.max.z + grow
-                {
+                if !bb.inflated(grow).contains(local_point) {
                     continue;
                 }
-            }
-            // The cost of asking a body for its faces grows with their number (a large body of
-            // B-spline faces is the slow case), so each body is charged by its faces.
-            work = work.saturating_add(body.body.face_count());
-            if work > 2_000_000 {
-                return Err(bad(cmd, "face capture work limit exceeded; use an exact body and face index"));
             }
             // A face of a sheet metal body attaches as every body's does, by the model's name for
             // the face, in the frame the sheet gives it (a panel's: its flat pattern's, see

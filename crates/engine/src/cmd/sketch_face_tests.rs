@@ -1405,8 +1405,11 @@ fn face_capture_by_point_skips_distant_bodies_without_building_kernel_forms() {
     }
     run(&mut s, "solid.cylinder", json!({"base": [0, 80, 0], "radius": 10, "height": 20, "body_name": "Cyl"}));
 
-    // Simulate a freshly reopened design: no body holds an SMLib or solidcore-ops form yet.
+    // Cache exact bounds and then release all kernel forms: point-only face capture must use the
+    // cached bounds to skip distant bodies without rebuilding their kernel forms (SMLib or
+    // solidcore-ops).
     for body in &s.model.state().bodies {
+        let _ = body.body.exact_bounds().unwrap();
         body.body.release_kernel_form();
         assert!(!body.body.holds_kernel_form(), "{} still held a kernel form", body.name);
     }

@@ -25384,10 +25384,7 @@ fn eval_sketch(
                 solidcraft_sketch::LinkSource::Edge { body, .. }
                 | solidcraft_sketch::LinkSource::Face { body, .. }
                 | solidcraft_sketch::LinkSource::Body { body }
-                | solidcraft_sketch::LinkSource::Vertex { body, .. }
-                | solidcraft_sketch::LinkSource::OnSurface { body, .. }
-                | solidcraft_sketch::LinkSource::Iso { body, .. }
-                | solidcraft_sketch::LinkSource::Spun { body, .. } => !body.is_empty(),
+                | solidcraft_sketch::LinkSource::Vertex { body, .. } => !body.is_empty(),
                 solidcraft_sketch::LinkSource::Origin => true,
                 _ => false,
             }
@@ -26193,6 +26190,19 @@ pub fn state_in_frame_pinned_to<'a>(
     state_in_frame_pinned(doc, st, comp, doc.component_transform(comp), pins)
 }
 
+/// Relative transform placing `body` into `comp`'s frame `frame` (with precomputed inverse `inv`
+/// and optional pinned placements `pins`), including any body offset. Shared by
+/// [`state_in_frame_pinned`] and [`crate::anchor_frame::state_for_face_anchor_bodies`].
+pub(crate) fn body_frame_in(doc: &Document, comp: u64, frame: &Mat, inv: &Mat, pins: &[crate::PickedPlacement], body: &ModelBody) -> Mat {
+    let c = doc.model_body_component(body);
+    let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
+    let m = match pinned {
+        Some(p) => p.placement,
+        None => crate::mat_mul(inv, &if c == comp { *frame } else { doc.component_transform(c) }),
+    };
+    doc.model_body_offset(body).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
 fn state_in_frame_pinned<'a>(
     doc: &Document,
     st: &'a ModelState,
@@ -26206,26 +26216,15 @@ fn state_in_frame_pinned<'a>(
     }
     let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
     let comp_of_feature = |id: u64| doc.feature(id).map(|f| f.component).unwrap_or(0);
-    let rel = |c: u64, body: Option<&str>| {
+    let rel = |c: u64| {
         let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
-        let m = match pinned {
+        match pinned {
             Some(p) => p.placement,
             None => crate::mat_mul(&inv, &if c == comp { frame } else { doc.component_transform(c) }),
-        };
-        match body.and_then(|b| doc.body_offsets.get(b)) {
-            Some(o) => crate::mat_mul(&m, o),
-            None => m,
         }
     };
-    let body_m: Vec<Mat> = st
-        .bodies
-        .iter()
-        .map(|b| {
-            let m = rel(doc.model_body_component(b), None);
-            doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
-        })
-        .collect();
-    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature), None)).collect();
+    let body_m: Vec<Mat> = st.bodies.iter().map(|b| body_frame_in(doc, comp, &frame, &inv, pins, b)).collect();
+    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature))).collect();
     let world_wires_need_mapping = !crate::is_identity(&inv)
         && st.sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.space == solidcraft_sketch::WireSpace::World));
     if body_m.iter().chain(&sketch_m).all(crate::is_identity) && !world_wires_need_mapping {

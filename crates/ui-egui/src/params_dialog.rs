@@ -1723,15 +1723,16 @@ pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
     if ctx.memory(|m| m.focused().is_none()) {
         return;
     }
-    let typing = ctx.input(|i| {
-        i.raw.events.iter().any(|e| match e {
-            egui::Event::Text(t) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
-            egui::Event::Paste(_) => true,
-            egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
-            egui::Event::Key { key: egui::Key::ArrowDown | egui::Key::Backspace | egui::Key::Delete, pressed: true, .. } => true,
-            _ => false,
-        })
-    });
+    let typing = crate::expression_complete::explicit_open(ctx)
+        || ctx.input(|i| {
+            i.raw.events.iter().any(|e| match e {
+                egui::Event::Text(t) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
+                egui::Event::Paste(_) => true,
+                egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
+                egui::Event::Key { key: egui::Key::ArrowDown | egui::Key::Backspace | egui::Key::Delete, pressed: true, .. } => true,
+                _ => false,
+            })
+        });
     if typing {
         publish(app, ctx);
     }

@@ -138,6 +138,12 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
 }
 
+/// Whether [`begin_frame`] just asked the currently focused editor to open completions explicitly
+/// (`Ctrl+Space` or `ArrowDown` in an empty box), after consuming that key from raw input (#24011).
+pub(crate) fn explicit_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
+}
+
 /// Whether `editor`'s suggestions were drawn in the last frame.
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {

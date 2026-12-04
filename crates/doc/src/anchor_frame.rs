@@ -53,11 +53,7 @@ pub fn state_for_face_anchor_bodies<'a>(
             if moves.iter().any(|(existing, _)| *existing == idx) {
                 continue;
             }
-            let comp = doc.model_body_component(b);
-            let mut m = crate::mat_mul(&inv, &if comp == author { frame } else { doc.component_transform(comp) });
-            if let Some(offset) = doc.model_body_offset(b) {
-                m = crate::mat_mul(&m, offset);
-            }
+            let m = crate::eval::body_frame_in(doc, author, &frame, &inv, &[], b);
             if !crate::is_identity(&m) {
                 moves.push((idx, m));
             }
