@@ -88,10 +88,52 @@ fn running_command(app: &SolveApp) -> Option<String> {
     }
 }
 
-/// Whether the toolbar shows command `id` pressed: its tool or dialog is open, or it turned on
-/// the view analysis on now (one at a time, `Session::active_analysis`), its tool running or not.
+/// A window or panel with a place of its own, open beside the tool and the command dialog (one
+/// each): Parameters beside Extrude. While it is open the buttons of `commands`, which open it,
+/// show pressed, and one of them clicked again closes it as its close button does.
+struct OpenWindow {
+    commands: &'static [&'static str],
+    open: fn(&SolveApp) -> bool,
+    close: fn(&mut SolveApp),
+}
+
+/// The windows and panels a command opens in a place of its own. A panel that moves into the
+/// panel runtime keeps its row here, with the panel's visibility as `open`.
+const OPEN_WINDOWS: &[OpenWindow] = &[
+    OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
+    OpenWindow {
+        commands: &["document.metadata", "document.metadata.set"],
+        open: |app| app.design_properties.is_some(),
+        close: |app| app.design_properties = None,
+    },
+    OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
+    OpenWindow { commands: &["document.inspect"], open: |app| app.design_report.is_some(), close: |app| app.design_report = None },
+    OpenWindow { commands: &["view.parts_library"], open: |app| app.preferences.library_open, close: |app| app.preferences.library_open = false },
+    OpenWindow {
+        commands: &["view.shots_strip"],
+        open: |app| app.preferences.render_shots_strip,
+        close: |app| {
+            let _ = app.run("view.shots_strip", json!({"visible": false}));
+        },
+    },
+];
+
+/// The window of [`OPEN_WINDOWS`] that command `id` opened and that is open now.
+fn open_window(app: &SolveApp, id: &str) -> Option<&'static OpenWindow> {
+    OPEN_WINDOWS.iter().find(|w| w.commands.contains(&id) && (w.open)(app))
+}
+
+/// Whether command `id`'s tool, dialog or window is open now. Several can be: the tool or
+/// command dialog, and each window of [`OPEN_WINDOWS`] beside it.
+fn command_open(app: &SolveApp, id: &str) -> bool {
+    running_command(app).as_deref() == Some(id) || open_window(app, id).is_some()
+}
+
+/// Whether the toolbar shows command `id` pressed: its tool, dialog or window is open, or it
+/// turned on the view analysis on now (one at a time, `Session::active_analysis`), its tool
+/// running or not.
 pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
-    running_command(app).as_deref() == Some(id) || app.session.active_analysis() == Some(id)
+    command_open(app, id) || app.session.active_analysis() == Some(id)
 }
 
 /// [`shows_pressed`] for a ribbon button: a command with a persistent effect is pressed only while
@@ -1240,6 +1282,7 @@ const PERSISTENT_COMMANDS: &[&str] = &[
     "inspect.draft",
     "inspect.environment_map",
     "inspect.section",
+    "inspect.thickness",
     "inspect.zebra",
 ];
 
@@ -1765,9 +1808,7 @@ impl RibbonPanels {
                         icon: if selected.id == "sketch.finish" { "finish" } else { info.icon },
                         size,
                         enabled: can_start(app, selected),
-                        pressed: (ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed))
-                            || (selected.id == "view.shots_strip" && app.preferences.render_shots_strip)
-                            || (selected.id == "view.parts_library" && app.preferences.library_open),
+                        pressed: ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed),
                         // The buttons that leave the sketch or the edit never show pressed; a
                         // tool pinned into their group does.
                         exit: finish
@@ -1798,7 +1839,7 @@ impl RibbonPanels {
                         icon: info.icon,
                         size: ButtonSize { width: 0.0, min_width: 0.0 },
                         enabled: can_start(app, c),
-                        pressed: ribbon_shows_pressed(app, c.id) || (c.id == "view.parts_library" && app.preferences.library_open),
+                        pressed: ribbon_shows_pressed(app, c.id),
                         exit: false,
                         persistent: false,
                         disabled: info.disabled_reason,
@@ -2377,10 +2418,14 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 if let Some(revealed) = reveal.as_ref().filter(|revealed| revealed.preview) {
                     ui_kit::Menu::reveal(ui.ctx(), popup_id, &items, revealed.id);
                 }
-                let output = if open {
-                    ui_kit::Menu::popup(ui.ctx(), popup_id, ui_kit::MenuAnchor::Rect(lr), &items, opened)
-                } else {
-                    ui_kit::Menu::preview(ui.ctx(), popup_id, ui_kit::MenuAnchor::Rect(lr), &items)
+                // Large icons (#4739, #25167): the same items in a grid, with the same output.
+                let grid = app.preferences.ribbon_icon_grid && *panel != "SELECT";
+                let anchor = ui_kit::MenuAnchor::Rect(lr);
+                let output = match (open, grid) {
+                    (true, false) => ui_kit::Menu::popup(ui.ctx(), popup_id, anchor, &items, opened),
+                    (false, false) => ui_kit::Menu::preview(ui.ctx(), popup_id, anchor, &items),
+                    (true, true) => ui_kit::Menu::grid_popup(ui.ctx(), popup_id, anchor, &items, opened, &GRID_PIN),
+                    (false, true) => ui_kit::Menu::grid_preview(ui.ctx(), popup_id, anchor, &items, &GRID_PIN),
                 };
                 if let Some(rect) = output.rect {
                     popup_rect = Some(rect);
@@ -2394,7 +2439,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 if !sketch_create {
                     placed.retain(|(id, _)| crate::toolbar_custom::movable_in_menu(&tab, panel, id));
                     if let Some(layer) = output.rows.first().map(|(_, response)| response.layer_id)
-                        && let Some((id, before)) = menu_drop(ui, &placed, &|id| crate::toolbar_custom::group_index(&tab, panel, id), layer)
+                        && let Some((id, before)) = menu_drop(ui, &placed, grid, &|id| crate::toolbar_custom::group_index(&tab, panel, id), layer)
                     {
                         menu_move = Some((*panel, id, before));
                     }
@@ -2519,7 +2564,9 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
     let mark = crate::agent_chat::assistant_mark(app);
     let tip = crate::agent_chat::assistant_tip(app, mark);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &tip));
-    let state = assistant_state(app);
+    // Built once for the mark and the card.
+    let overview = crate::agent_chat::tab_status::assistant_overview(app);
+    let state = crate::agent_chat::overview::entry_state_of(app, &overview);
     app_bar::paint_item(
         ui,
         at,
@@ -2528,21 +2575,18 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
         app_bar::item_opacity(ui.ctx(), "assistant"),
         "assistant",
     );
-    if resp.backing_on_hover_text(tip).clicked() && !customizing {
+    // The overview card replaces the tooltip while it is shown.
+    let ctx = ui.ctx().clone();
+    let card = crate::agent_chat::overview::show(app, &ctx, at, &resp, customizing, &overview);
+    let clicked = if card { resp.clicked() } else { resp.backing_on_hover_text(tip).clicked() };
+    if clicked && !customizing {
         crate::agent_chat::toggle(app);
     }
 }
 
+/// The button's mark: the shown design's own, or what the other designs' Assistants add to it.
 pub(crate) fn assistant_state(app: &SolveApp) -> crate::ui_kit::AssistantEntryState {
-    use crate::agent_chat::AssistantMark;
-    match crate::agent_chat::assistant_mark(app) {
-        AssistantMark::Quiet => crate::ui_kit::AssistantEntryState::Quiet,
-        AssistantMark::Ready => crate::ui_kit::AssistantEntryState::Ready,
-        AssistantMark::Busy => crate::ui_kit::AssistantEntryState::Busy,
-        AssistantMark::NeedsAuth | AssistantMark::NoDesign => crate::ui_kit::AssistantEntryState::NeedsAuth,
-        AssistantMark::Stopped => crate::ui_kit::AssistantEntryState::Stopped,
-        AssistantMark::Waiting(count) => crate::ui_kit::AssistantEntryState::Waiting(count),
-    }
+    crate::agent_chat::overview::entry_state(app)
 }
 
 /// Command `c` as a menu row: its label, shortcut, check mark and hover text.
@@ -2744,9 +2788,16 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     }
 }
 
+/// The corner pin of a large-icon drop-down's icon stands for these context actions.
+const GRID_PIN: ui_kit::GridPin<'static> = ui_kit::GridPin { pin: "ui.toolbarPin", unpin: "ui.toolbarRemove", handle: "dropdown_pin:" };
+
+/// A command of this drop-down dragged over it (#5080): a marker shows where it would go, before
+/// or after the command under the pointer (the nearer side: across in the large-icon grid, up or
+/// down in the list), and on release it goes there.
 fn menu_drop(
     ui: &egui::Ui,
     placed: &[(&'static str, Rect)],
+    grid: bool,
     group_of: &dyn Fn(&str) -> usize,
     layer: egui::LayerId,
 ) -> Option<(&'static str, Option<&'static str>)> {
@@ -2754,7 +2805,7 @@ fn menu_drop(
     let dragged = placed.iter().map(|(id, _)| *id).find(|id| *id == payload.id)?;
     let pointer = ui.ctx().pointer_latest_pos()?;
     let (at, &(target, rect)) = placed.iter().enumerate().find(|(_, (_, r))| r.is_positive() && r.contains(pointer))?;
-    let mut after = pointer.y > rect.center().y;
+    let mut after = if grid { pointer.x > rect.center().x } else { pointer.y > rect.center().y };
     let mut at = at;
     let mut rect = rect;
     // A command stays within its group: over another group's command, the marker shows at its
@@ -2770,9 +2821,14 @@ fn menu_drop(
     let t = Tokens::get();
     let painter = ui.ctx().layer_painter(layer);
     let stroke = Stroke::new(2.0, t.accent);
-    let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
-    painter.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], stroke);
-    crate::scenario::publish_handle("menu_drop_marker", pos2(rect.left(), rect.center().y));
+    if grid {
+        let x = if after { rect.right() - 1.0 } else { rect.left() + 1.0 };
+        painter.line_segment([pos2(x, rect.top() + 4.0), pos2(x, rect.bottom() - 4.0)], stroke);
+    } else {
+        let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+        painter.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], stroke);
+    }
+    crate::scenario::publish_handle("menu_drop_marker", pos2(if grid { rect.center().x } else { rect.left() }, rect.center().y));
     if !ui.input(|i| i.pointer.any_released()) {
         return None;
     }
@@ -2954,8 +3010,9 @@ pub(crate) fn selection_filter(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Ends the active sketch tool or dialog when `id` is its command, as `Esc` does.
-/// Returns whether anything was closed.
+/// Ends the active sketch tool or dialog when `id` is its command, as `Esc` does, else closes the
+/// window `id` opened ([`OPEN_WINDOWS`]) as its close button does. Returns whether anything was
+/// closed.
 pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
     if persistent_available(app, id) {
         return false;
@@ -2969,13 +3026,18 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
         crate::dialogs::cancel(app);
         return true;
     }
+    if let Some(window) = open_window(app, id) {
+        (window.close)(app);
+        return true;
+    }
     false
 }
 
-/// A click on the lit button of the tool or dialog that is running ends it, as a toggle does,
-/// so clicks in the view select again (#10151). With Preferences › Sketch "Clicking the running
-/// tool's button ends it" off, the click starts the tool again, as it did before. Returns whether
-/// it was ended. A persistent analysis button already turns its analysis off its own way.
+/// A click on the lit button of the tool, dialog or window that is open ends it, as a toggle
+/// does, so clicks in the view select again (#10151). With Preferences › Sketch "Clicking the
+/// running tool's button ends it" off, the click starts the command again, as it did before.
+/// Returns whether it was ended. A persistent analysis button already turns its analysis off its
+/// own way.
 fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
     app.preferences.ribbon_click_ends_tool && end_running_command(app, id)
 }
@@ -3020,6 +3082,17 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         return false;
     }
     true
+}
+
+/// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
+/// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
+pub(crate) fn finish_tool(app: &mut SolveApp) {
+    // Bounded: a tool that keeps itself after Esc must not hang the frame.
+    for _ in 0..4 {
+        if app.tool.is_none() || !cancel_unfinished(app) {
+            break;
+        }
+    }
 }
 
 /// Global keyboard shortcuts (when no text field has focus).
@@ -5089,7 +5162,11 @@ mod dropdown_tests {
             let before = order(&mut h);
             let at_box = crate::scenario::handle_at("dropdown:solid.box").unwrap();
             // The near side of Box: its left in the grid, its top in the list.
-            let to = at_box - vec2(0.0, (Tokens::get().control_height + Tokens::get().space_2) / 4.0);
+            let to = if grid {
+                at_box - vec2(ui_kit::Menu::GRID_CELL / 4.0, 0.0)
+            } else {
+                at_box - vec2(0.0, (Tokens::get().control_height + Tokens::get().space_2) / 4.0)
+            };
             let from = crate::scenario::handle_at("dropdown:solid.sphere").unwrap();
             h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 30, "hold_end": 10}));
             h.frames(4);
@@ -5120,9 +5197,14 @@ mod dropdown_tests {
                 h.frames(4);
                 h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
                 h.frames(4);
-                assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
-                h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
-                h.frames(4);
+                if grid {
+                    // The grid shows every mode under the Chamfer heading, as it shows families.
+                    assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "{id} is an icon of the grid");
+                } else {
+                    assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
+                    h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
+                    h.frames(4);
+                }
                 h.step(&json!({"click":{"handle":format!("dropdown:{id}")}})).unwrap();
                 let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
                     crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
@@ -5149,6 +5231,28 @@ mod dropdown_tests {
             let at = usable.iter().position(|item| item.id == "sketch_chamfer_family").expect("Chamfer is a usable row");
             h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
             h.frames(4);
+            if grid {
+                // In the grid each mode is an icon: Right steps through the enabled icons in order.
+                let enabled: Vec<_> = items
+                    .iter()
+                    .flat_map(|item| if item.children.is_empty() { vec![item] } else { item.children.iter().collect() })
+                    .filter(|item| item.enabled && !item.is_sep() && !item.is_heading())
+                    .collect();
+                let at = enabled.iter().position(|item| item.id == SKETCH_CHAMFERS[0]).expect("the first mode is an icon");
+                for _ in 0..=at {
+                    h.step(&json!({"key":"ArrowRight"})).unwrap();
+                }
+                h.frames(2);
+                let hot: Vec<String> = crate::scenario::handles("dropdown_hot:").into_iter().map(|(id, _)| id).collect();
+                assert_eq!(hot, [format!("dropdown_hot:{}", SKETCH_CHAMFERS[0])], "Right reaches the first mode");
+                h.step(&json!({"key":"Enter"})).unwrap();
+                let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+                    crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
+                    _ => None,
+                });
+                assert_eq!(command, Some(SKETCH_CHAMFERS[0]), "Enter starts the focused icon's mode");
+                continue;
+            }
             h.step(&json!({"key":"Home"})).unwrap();
             for _ in 0..at {
                 h.step(&json!({"key":"ArrowDown"})).unwrap();
@@ -5390,31 +5494,147 @@ mod dropdown_tests {
         assert_eq!(group_heading_text("Edges"), "Edges", "written as named, not in capitals");
     }
 
-    /// With `ribbon_icon_grid` on, a panel's drop-down shows the same commands as its list, as
-    /// large icons in rows of at most five; arrow keys move across and down; a click starts the
-    /// command, and a drag pins it, as from the list (#4739).
+    /// With `ribbon_icon_grid` on, a panel's drop-down shows the same commands as its list as
+    /// large icons, at most three rows high; arrow keys move across and down; a click starts the
+    /// command and closes the drop-down (#4739, #25167).
     #[test]
-    fn the_legacy_grid_preference_uses_the_shared_command_list() {
+    fn the_icon_grid_shows_the_lists_commands_and_acts_like_it() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":1000}));
-        let mut previous = None;
-        for legacy in [false, true] {
-            h.app.preferences.ribbon_icon_grid = legacy;
+        let open = |h: &mut crate::scenario::Harness| {
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+            h.frames(6);
+            let menu = crate::scenario::rect_of("toolbar_dropdown").expect("the drop-down is open");
+            (menu, crate::scenario::handles("dropdown:"))
+        };
+        let (_, list) = open(&mut h);
+        let ys = list.iter().map(|(_, at)| at.y.round() as i32).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ys.len(), list.len(), "the list keeps one command per row");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(!h.app.preferences.ribbon_icon_grid, "the list stays the default");
+        h.call("ui.prefs", json!({"ribbon_icon_grid": true}));
+        assert!(h.app.preferences.ribbon_icon_grid);
+        let (menu, grid) = open(&mut h);
+        let ids = |rows: &[(String, egui::Pos2)]| {
+            let mut ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&grid), ids(&list), "the grid shows the list's commands");
+        assert!(grid.len() > ui_kit::Menu::GRID_COLUMNS * ui_kit::Menu::GRID_ROWS, "MODEL CREATE is a big menu: {grid:?}");
+        for (id, at) in &grid {
+            assert!(menu.contains(*at), "{id} at {at:?} is outside the drop-down {menu:?}");
+        }
+        let ys: std::collections::BTreeSet<i32> = grid.iter().map(|(_, at)| at.y.round() as i32).collect();
+        assert!(ys.len() <= ui_kit::Menu::GRID_ROWS, "at most {} rows, growing to the right: {ys:?}", ui_kit::Menu::GRID_ROWS);
+
+        let hot = |h: &mut crate::scenario::Harness, key: &str| {
+            h.step(&json!({"key": key})).unwrap();
+            h.frames(3);
+            let hot = crate::scenario::handles("dropdown_hot:");
+            let [(_, at)] = hot.as_slice() else { panic!("one highlighted icon after {key}: {hot:?}") };
+            *at
+        };
+        let first = hot(&mut h, "ArrowRight");
+        let second = hot(&mut h, "ArrowRight");
+        assert!(second.x > first.x && (second.y - first.y).abs() < 1.0, "Right moves along the row: {first:?} → {second:?}");
+        let below = hot(&mut h, "ArrowDown");
+        assert!(below.y > second.y, "Down moves to the row below: {second:?} → {below:?}");
+
+        h.step(&json!({"click":{"handle":"dropdown:solid.box"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
+        assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "and starts the command");
+    }
+
+    /// Every command of every MODEL drop-down is an icon the grid shows whole, including a menu
+    /// opened near the window's right edge (Construct), whose groups stack or move left to fit.
+    #[test]
+    fn every_icon_of_a_grid_drop_down_is_shown() {
+        for width in [1600, 1000] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":width,"height":1000}));
+            h.app.preferences.ribbon_icon_grid = true;
+            h.frames(4);
+            let specs = solidcraft_engine::command_specs();
+            for panel in ["CREATE", "MODIFY", "CONSTRUCT"] {
+                let Some(handle) = [format!("panel:MODEL:{panel}"), format!("collapsed:MODEL:{panel}")]
+                    .into_iter()
+                    .find(|handle| crate::scenario::handle_at(handle).is_some())
+                else {
+                    continue;
+                };
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(6);
+                let (commands, _) = crate::workspace::layout("MODEL", panel, &specs).unwrap();
+                let shown = crate::scenario::handles("dropdown:");
+                let menu = crate::scenario::rect_of("toolbar_dropdown").expect("the drop-down is open");
+                assert_eq!(shown.len(), commands.len(), "{width}: MODEL {panel}: every command is an icon: {shown:?}");
+                for (id, at) in &shown {
+                    assert!(menu.contains(*at), "{width}: {id} at {at:?} is inside the drop-down {menu:?}");
+                }
+                h.step(&json!({"key":"Escape"})).unwrap();
+                h.frames(3);
+            }
+        }
+    }
+
+    /// A quick click on a grid icon's corner, where its pin appears after a rest, starts the
+    /// command instead of pinning it; after the rest the pin pins it and the drop-down stays open.
+    #[test]
+    fn the_grid_pin_takes_clicks_only_after_a_rest() {
+        let open = |h: &mut crate::scenario::Harness| {
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.app.preferences.ribbon_icon_grid = true;
             h.frames(4);
             h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
             h.frames(4);
-            let rows = crate::scenario::handles("dropdown:");
-            assert!(!rows.is_empty());
-            let ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-            if let Some(previous) = &previous {
-                assert_eq!(&ids, previous);
-            }
-            previous = Some(ids);
-            let ys = rows.iter().map(|(_, at)| at.y.round() as i32).collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(ys.len(), rows.len(), "each shared command occupies its own row");
-            h.step(&json!({"key":"Escape"})).unwrap();
+        };
+        let mut h = crate::scenario::Harness::new();
+        open(&mut h);
+        let corner = vec2(ui_kit::Menu::GRID_CELL / 2.0 - 7.0, -ui_kit::Menu::GRID_CELL / 2.0 + 7.0);
+        let at = crate::scenario::handle_at("dropdown:solid.box").unwrap() + corner;
+        h.step(&json!({"click":[at.x, at.y]})).unwrap();
+        h.frames(3);
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_none(), "not pinned");
+        assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "the command starts");
+
+        let mut h = crate::scenario::Harness::new();
+        open(&mut h);
+        h.step(&json!({"move":{"handle":"dropdown:solid.box"}})).unwrap();
+        h.frames((ui_kit::Menu::GRID_PIN_DELAY * 60.0) as usize + 5);
+        h.step(&json!({"click":{"handle":"dropdown_pin:solid.box"}})).unwrap();
+        h.frames(3);
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_some(), "pinned from its corner");
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_some(), "the drop-down stays open");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "pinning does not run the command");
+    }
+
+    /// Sketch › Create in the grid shows every variant of each family (Line, Rectangle, …) as an
+    /// icon, where the list keeps its family submenus; a click starts the tool.
+    #[test]
+    fn sketch_create_in_the_grid_shows_every_variant() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        h.app.preferences.ribbon_icon_grid = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
+        h.frames(4);
+        let cells: Vec<String> = crate::scenario::handles("dropdown:").into_iter().map(|(id, _)| id).collect();
+        for id in ["sketch.line", "sketch.rectangle.center", "sketch.circle.three_point", "sketch.arc.tangent", "sketch.polygon.edge", "sketch.point"]
+        {
+            assert!(cells.iter().any(|c| *c == format!("dropdown:{id}")), "{id} is an icon of the grid: {cells:?}");
         }
+        h.step(&json!({"click":{"handle":"dropdown:sketch.rectangle.center"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"), "and starts the tool");
     }
 
     /// A right-click on a drop-down's command, in the list and in the grid, opens its menu:
@@ -5448,10 +5668,16 @@ mod dropdown_tests {
                 h.frames(4);
                 h.step(&json!({"move":{"handle":"dropdown:solid.box"}})).unwrap();
                 h.frames(3);
-                h.step(&json!({"click":{"handle":"dropdown_more:solid.box"}})).unwrap();
-                h.frames(3);
-                let item = if pinned { "Pin to Toolbar" } else { "Remove from Toolbar" };
-                h.step(&json!({"widget": item})).unwrap_or_else(|e| panic!("{item}: {e}"));
+                if grid {
+                    // The grid has no ⋯: its corner pin takes a click after a rest.
+                    h.frames((ui_kit::Menu::GRID_PIN_DELAY * 60.0) as usize + 5);
+                    h.step(&json!({"click":{"handle":"dropdown_pin:solid.box"}})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":"dropdown_more:solid.box"}})).unwrap();
+                    h.frames(3);
+                    let item = if pinned { "Pin to Toolbar" } else { "Remove from Toolbar" };
+                    h.step(&json!({"widget": item})).unwrap_or_else(|e| panic!("{item}: {e}"));
+                }
                 h.frames(3);
                 h.step(&json!({"key":"Escape"})).unwrap();
                 assert_eq!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_some(), pinned, "grid {grid}");
@@ -5496,9 +5722,7 @@ mod dropdown_tests {
         h.frames(4);
         h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
         h.frames(4);
-        h.step(&json!({"move":{"handle":"dropdown:solid.loft"}})).unwrap();
-        h.frames(3);
-        h.step(&json!({"click":{"handle":"dropdown_more:solid.loft"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dropdown:solid.loft"},"button":"right"})).unwrap();
         h.frames(3);
         h.step(&json!({"widget":"Pin to Toolbar"})).unwrap();
         h.frames(3);
@@ -5811,6 +6035,68 @@ mod dropdown_toggle_tests {
         h.frames(30);
         h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
         assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
+    }
+
+    /// Every window open lights the button of the command that opened it, not only the tool or
+    /// command dialog: Parameters open beside Extrude lights both. A second click on a lit
+    /// window's button closes it as its close button does; with the preference off, it opens
+    /// the command again.
+    #[test]
+    fn every_open_window_shows_its_button_pressed_and_a_second_click_closes_it() {
+        use super::{end_running_tool, shows_pressed};
+        use crate::SolveApp;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"w","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":"w","width":10,"height":10})).unwrap();
+        h.app.ui.tab = "SOLID".into();
+        h.settle();
+        let lit = |h: &Harness| ["parameters.change", "solid.extrude"].map(|id| shows_pressed(&h.app, id));
+        assert_eq!(lit(&h), [false, false]);
+        h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_some(), "the first click opens Parameters");
+        assert_eq!(lit(&h), [true, false], "Parameters' button lights while its window is open");
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+        h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
+        assert_eq!(lit(&h), [true, true], "Parameters beside Extrude: both buttons lit");
+        h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_none(), "the second click closes Parameters");
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"), "and leaves Extrude open");
+        assert_eq!(lit(&h), [false, true]);
+        h.step(&json!({"click": {"handle": "button:solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none());
+        // The old way, behind the preference: the click opens the window afresh.
+        h.app.preferences.ribbon_click_ends_tool = false;
+        for _ in 0..2 {
+            h.step(&json!({"click": {"handle": "button:parameters.change"}})).unwrap();
+            h.frames(3);
+            assert!(h.app.params.is_some(), "with the preference off, a click on the lit button keeps Parameters open");
+        }
+        h.app.preferences.ribbon_click_ends_tool = true;
+        // The other windows with a place of their own light and close the same way.
+        let open: [(&str, fn(&SolveApp) -> bool); 4] = [
+            ("document.metadata", |app| app.design_properties.is_some()),
+            ("document.inspect", |app| app.design_report.is_some()),
+            ("view.parts_library", |app| app.preferences.library_open),
+            ("sketch.inspect", |app| app.sketch_report.is_some()),
+        ];
+        for (id, is_open) in open {
+            if id == "sketch.inspect" {
+                h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+                h.settle();
+            }
+            h.app.start(id);
+            h.frames(3);
+            assert!(is_open(&h.app) && shows_pressed(&h.app, id), "{id}: open and lit");
+            assert!(end_running_tool(&mut h.app, id), "{id}: the second click closes it");
+            h.frames(3);
+            assert!(!is_open(&h.app) && !shows_pressed(&h.app, id), "{id}: closed and no longer lit");
+        }
     }
 
     /// A tool pinned into the Finish Sketch group, the one at the ribbon's right edge, shows
@@ -8528,7 +8814,7 @@ mod persistent_ribbon_tests {
     }
 
     #[test]
-    fn persistent_menu_tracks_all_six_analysis_replacements_queries_and_failed_activation() {
+    fn persistent_menu_tracks_every_analysis_replacement_queries_and_failed_activation() {
         let mut h = harness();
         h.app.session.execute("inspect.section", &json!({"plane":"YZ","at":3})).unwrap();
         let cut = h.app.session.section.clone();
@@ -8538,7 +8824,7 @@ mod persistent_ribbon_tests {
             h.app.session.execute("view.status_items", &json!({})).unwrap();
             assert!(h.app.session.execute("inspect.draft", &json!({"pull":[0,0,0]})).is_err());
             assert_eq!(h.app.session.status_items(), before);
-            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility") { "CHECK" } else { "SURFACE QUALITY" };
+            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility" | "inspect.thickness") { "CHECK" } else { "SURFACE QUALITY" };
             open_status_menu(&mut h, panel);
             assert_status_menu(&h, id, true, Some(egui::accesskit::Toggled::True));
             assert_eq!(h.app.session.section, cut, "analysis replacement leaves Section independent");

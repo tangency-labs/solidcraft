@@ -8316,6 +8316,9 @@ impl Model {
                         let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
                         let mut at = first;
                         loop {
+                            // A fast run's refusal is dropped for the certified run: it need not be
+                            // worded beyond its cause (kernel::rigor::CertifiedRetry).
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
@@ -8365,6 +8368,7 @@ impl Model {
                                     }
                                 })
                             });
+                            drop(retried);
                             let again =
                                 r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
                             match retry.as_ref().filter(|_| again) {
@@ -10795,13 +10799,13 @@ fn apply_traced_with(
         }
         for (k, t) in tools.into_iter().enumerate() {
             let name = new_name(state, f, name_slots.get(k).copied().unwrap_or(k));
-            // A pipe that is a body of its own, and a pattern's or mirror's copy of one, still
-            // answers to the numbered names it was saved under (#12485).
-            let pipe = |id: u64| {
+            // A standalone pipe or sphere, including a patterned or mirrored copy, still answers
+            // to the numbered names used before its faces had roles.
+            let was_numbered = |id: u64| {
                 let g = if id == f.id { Some(f) } else { doc.feature(id) };
-                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. }))
+                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. } | FeatureKind::Sphere { .. }))
             };
-            let t = t.with_numbered_names(f.id, pipe);
+            let t = t.with_numbered_names(f.id, was_numbered);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
         }
         return Ok(());
@@ -17354,7 +17358,10 @@ fn feature_tools_with_constructor(
                 .with_recipe(tool_recipe(doc, f, vals)),
             ])
         }
-        FeatureKind::Sphere { center, radius, .. } => Ok(unnamed(vec![kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?])),
+        FeatureKind::Sphere { center, radius, .. } => {
+            let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
+            Ok(vec![crate::lineage::sphere_tool(b)])
+        }
         FeatureKind::Torus { center, major, minor, .. } => {
             Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
@@ -26502,7 +26509,7 @@ fn eval_feature_kind(
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[])
         }
         FeatureKind::Torus { center, major, minor, operation } => {
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;

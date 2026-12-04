@@ -174,7 +174,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
+        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "path"]);
 }

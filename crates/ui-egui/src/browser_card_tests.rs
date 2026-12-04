@@ -987,6 +987,55 @@ fn ctrl_click_placement_eye_isolates_the_selected_copy() {
     assert!(!h.app.session.occurrence_hidden(&[a]) && !h.app.session.occurrence_hidden(&[b]));
 }
 
+/// #26012: Alt-clicking a group's eye shows everything in the group, the group inside it included.
+/// When all of it shows, the same click hides it all. Each click is one undo step, and a body
+/// outside the group keeps its state. A plain click still hides the group alone, and the group's
+/// menu offers the same toggle as the Alt-click.
+#[test]
+fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let outer =
+        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Parts"})).unwrap()["group"].as_u64().unwrap();
+    let inner = h.app.run("browser.group", json!({"component":0,"parent":outer,"items":["Two"],"name":"Inner"})).unwrap()["group"].as_u64().unwrap();
+    let (outer_key, inner_key) = (format!("c0/g{outer}"), format!("c0/g{inner}"));
+    h.app.run("browser.visibility", json!({"items":["One","Three"],"visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"tree_folders":[inner_key.clone()],"visible":false})).unwrap();
+    h.settle();
+    let menu_label = |h: &Harness| {
+        group_items(&h.app, outer, "c0").into_iter().find(|i| i.id == "ui.groupContentsVisible").map(|i| i.label.to_string()).unwrap_or_default()
+    };
+    assert_eq!(menu_label(&h), "Show Group Contents");
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Parts"},"alt":true})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "One") && !h.app.session.folder_hidden(&inner_key), "{:?}", h.app.session.visibility);
+    assert!(h.app.body_visible("One") && h.app.body_visible("Two"), "everything in the group shows");
+    assert!(body_hidden(&h, "Three"), "a body outside the group keeps its state");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(menu_label(&h), "Hide Group Contents");
+
+    h.step(&json!({"click":{"handle":"eye:Parts"},"alt":true})).unwrap();
+    h.settle();
+    assert!(body_hidden(&h, "One") && body_hidden(&h, "Two"), "all shows, so the same click hides it all");
+    assert!(h.app.session.folder_hidden(&outer_key) && h.app.session.folder_hidden(&inner_key));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.body_visible("One") && h.app.body_visible("Two"), "one undo shows it all again");
+
+    // A plain click hides the group alone; its items keep their own state.
+    h.step(&json!({"click":{"handle":"eye:Parts"}})).unwrap();
+    h.settle();
+    assert!(h.app.session.folder_hidden(&outer_key) && !h.app.session.folder_hidden(&inner_key));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Three"]);
+
+    // The menu entry shows the contents, the hidden group itself included.
+    let item = group_items(&h.app, outer, "c0").into_iter().find(|i| i.id == "ui.groupContentsVisible").unwrap();
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
+}
+
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's
 /// new state, and the whole drag is one undo step.
 #[test]
