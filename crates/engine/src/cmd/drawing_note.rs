@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::dimension::Reference;
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
@@ -16,6 +15,7 @@ use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::line::LineKind;
+use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
@@ -288,7 +288,7 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
     let size = d.sheets.get(at)?.sheet.size_mm().ok()?;
     let offset = match note.anchor.view() {
         Some(view) => d.view_centre(view).ok()?,
-        None => solidcore_record::Vec2::ZERO,
+        None => Vec2::ZERO,
     };
     let fonts = solidcraft_sketch::PaperFonts::new(&d.font, &d.language, false);
     let text_box = crate::drawing_note_paper::text_box(note, text, &fonts)?;
