@@ -2578,10 +2578,12 @@ fn choice_files_expand_with_independent_budgets_and_file_errors() {
     let options = json!([{"const":"pump","title":"Pump","x-solidcraft-image":"p/pump.png"}]);
     let mut bytes = serde_json::to_vec(&options).unwrap();
     bytes.resize(256 * 1024, b' ');
-    let load = |bytes: Vec<u8>| parse_manifest_with_layouts(&text, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
-        assert_eq!(file, "choices/parts.json");
-        Ok(bytes.clone())
-    });
+    let load = |bytes: Vec<u8>| {
+        parse_manifest_with_layouts(&text, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+            assert_eq!(file, "choices/parts.json");
+            Ok(bytes.clone())
+        })
+    };
     let loaded = load(bytes.clone()).unwrap();
     assert_eq!(loaded.runtime.unwrap().entries[0].input_schema["properties"]["part"]["oneOf"], options);
     bytes.push(b' ');
@@ -2591,9 +2593,12 @@ fn choice_files_expand_with_independent_budgets_and_file_errors() {
     }
     assert!(parse_manifest(&text, "sample").unwrap_err().to_string().contains("choices/parts.json"));
     value["runtime"]["entries"][0]["input_schema"]["properties"]["part"]["oneOf"]["file"] = json!("../parts.json");
-    assert!(parse_manifest_with_layouts(&serde_json::to_vec(&value).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
-        panic!("escaping paths must never reach the reader")
-    }).is_err());
+    assert!(
+        parse_manifest_with_layouts(&serde_json::to_vec(&value).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
+            panic!("escaping paths must never reach the reader")
+        })
+        .is_err()
+    );
 
     let properties = value["runtime"]["entries"][0]["input_schema"]["properties"].as_object_mut().unwrap();
     properties.clear();
@@ -2604,7 +2609,9 @@ fn choice_files_expand_with_independent_budgets_and_file_errors() {
         let mut bytes = b"[]".to_vec();
         bytes.resize(256 * 1024, b' ');
         Ok(bytes)
-    }).unwrap_err().to_string();
+    })
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("1 MiB"), "{error}");
 }
 

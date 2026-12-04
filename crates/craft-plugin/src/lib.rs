@@ -1490,7 +1490,9 @@ pub fn parse_manifest_for(text: &[u8], folder: &str, app: &str) -> Result<Manife
 /// [`parse_manifest_for`], using an explicit host semantic version. The minimum host version is
 /// checked before unknown fields, legacy API declarations or capability support.
 pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_version: &str) -> Result<Manifest> {
-    parse_manifest_with_layouts(text, folder, app, host_version, |file| Err(invalid(format!("package file {file}"), "a package file reader is required")))
+    parse_manifest_with_layouts(text, folder, app, host_version, |file| {
+        Err(invalid(format!("package file {file}"), "a package file reader is required"))
+    })
 }
 
 /// Parse a package manifest, resolving panel layout and choice files before validation. The reader must
