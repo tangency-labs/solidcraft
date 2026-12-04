@@ -301,32 +301,45 @@ impl Document {
         for (name, e, _) in self.all_param_exprs() {
             refs_map.insert(name, expr::references(&e));
         }
+        // For each name, the latest driven dimension it reaches: `(owner feature index, driven
+        // name, owner name)`. Found once for all names, from the latest sketch back, so a check
+        // is one lookup: walking the references again for every input of every feature took
+        // minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, refs) in &refs_map {
+            for r in refs {
+                readers.entry(r.as_str()).or_default().push(name.as_str());
+            }
+        }
+        let mut latest_first: Vec<(&str, usize, &str)> = driven_owner.iter().map(|(name, &(idx, owner))| (*name, idx, owner)).collect();
+        latest_first.sort_by_key(|&(_, idx, _)| std::cmp::Reverse(idx));
+        let mut reaches: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
+        for (driven, idx, owner) in latest_first {
+            let mut pending = vec![driven];
+            while let Some(cur) = pending.pop() {
+                if reaches.contains_key(cur) {
+                    continue;
+                }
+                reaches.insert(cur, (idx, driven, owner));
+                pending.extend(readers.get(cur).into_iter().flatten().copied());
+            }
+        }
         // `own`: a driven dimension of the feature itself is allowed (a sketch's planar
         // dimensions, #11138; `own_driven_problem` refuses the loops).
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
-            let mut stack: Vec<String> = start.to_vec();
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                if !seen.insert(cur.clone()) || seen.len() > 10_000 {
-                    continue;
+            start.iter().rev().find_map(|name| {
+                let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                    return None;
                 }
-                if let Some(&(owner_idx, owner_name)) = driven_owner.get(cur.as_str())
-                    && owner_idx >= feat_idx
-                    && !(own && owner_idx == feat_idx)
-                {
-                    return Some(if owner_idx == feat_idx {
-                        format!("circular reference: driven dimension `{cur}` cannot be used in the sketch `{owner_name}` that defines it")
-                    } else {
-                        format!(
-                            "forward reference: driven dimension `{cur}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
-                        )
-                    });
-                }
-                if let Some(next) = refs_map.get(&cur) {
-                    stack.extend(next.iter().cloned());
-                }
-            }
-            None
+                Some(if owner_idx == feat_idx {
+                    format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
+                } else {
+                    format!(
+                        "forward reference: driven dimension `{driven}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
+                    )
+                })
+            })
         };
         let first_bad = |start: &[String], feat_idx: usize| first_bad_in(start, feat_idx, false);
         let mut param_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -1966,22 +1979,68 @@ fn name_words(name: &str) -> Vec<Vec<char>> {
 
 /// Parameters whose definitions depend on each other in a loop.
 pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
-    let refs: BTreeMap<&str, Vec<String>> = list.iter().map(|(n, e, _)| (n.as_str(), expr::references(e))).collect();
-    let mut bad = BTreeSet::new();
-    for (start, _, _) in list {
-        // Depth-first from `start`; reaching it again is a cycle.
-        let mut stack: Vec<(String, usize)> = refs.get(start.as_str()).map(|r| r.iter().map(|x| (x.clone(), 1)).collect()).unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        while let Some((n, d)) = stack.pop() {
-            if &n == start {
-                bad.insert(start.clone());
-                break;
+    // The loops are the groups of parameters that reach each other, found in one pass over the
+    // references (Tarjan's algorithm, without recursion): a walk from every parameter took
+    // minutes on a long chain of them (#23823).
+    let ids: BTreeMap<&str, usize> = list.iter().enumerate().map(|(i, (n, _, _))| (n.as_str(), i)).collect();
+    let reads: Vec<Vec<usize>> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (n, e, _))| {
+            if ids.get(n.as_str()) == Some(&i) {
+                expr::references(e).iter().filter_map(|r| ids.get(r.as_str()).copied()).collect()
+            } else {
+                Vec::new()
             }
-            if d > 10_000 || !seen.insert(n.clone()) {
+        })
+        .collect();
+    const UNSEEN: usize = usize::MAX;
+    let mut order = vec![UNSEEN; list.len()];
+    let mut low = vec![0usize; list.len()];
+    let mut open = vec![false; list.len()];
+    let mut group: Vec<usize> = Vec::new();
+    let mut walk: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0usize;
+    let mut bad = BTreeSet::new();
+    for &root in ids.values() {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        walk.push((root, 0));
+        while let Some(&(node, at)) = walk.last() {
+            if at == 0 {
+                order[node] = next;
+                low[node] = next;
+                next += 1;
+                group.push(node);
+                open[node] = true;
+            }
+            if let Some(&to) = reads[node].get(at) {
+                if let Some(top) = walk.last_mut() {
+                    top.1 += 1;
+                }
+                if order[to] == UNSEEN {
+                    walk.push((to, 0));
+                } else if open[to] {
+                    low[node] = low[node].min(order[to]);
+                }
                 continue;
             }
-            if let Some(r) = refs.get(n.as_str()) {
-                stack.extend(r.iter().map(|x| (x.clone(), d + 1)));
+            walk.pop();
+            if let Some(&(parent, _)) = walk.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] != order[node] {
+                continue;
+            }
+            // `node` closes a group: a loop when it has several members or reads itself.
+            let from = group.iter().rposition(|&m| m == node).unwrap_or(0);
+            let looped = group.len() - from > 1 || reads[node].contains(&node);
+            for member in group.drain(from..) {
+                open[member] = false;
+                if looped && let Some((name, _, _)) = list.get(member) {
+                    bad.insert(name.clone());
+                }
             }
         }
     }
