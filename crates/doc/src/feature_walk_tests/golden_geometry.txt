@@ -36,6 +36,8 @@ fillet_spline
   moves: edges[0][0], edges[0][1], edges[0][2], style.start[0], style.start[1], style.start[2]
 chamfer
   moves: edges[0][0], edges[0][1], edges[0][2]
+vertex_chamfer
+  moves: vertices[0][0], vertices[0][1], vertices[0][2]
 box
   moves: corner[0], corner[1], corner[2]
   placement: box.x, box.y, box.z
@@ -54,6 +56,9 @@ torus
 cone
   moves: axis[0], axis[2], base[0], base[1], base[2]
   placement: cone.x, cone.y, cone.z
+cone_references
+  moves: axis[0], axis[2], base[0], base[1], base[2], references[0].edge[0], references[0].edge[1], references[0].edge[2], references[1].edge[0], references[1].edge[1], references[1].edge[2]
+  placement: 0, 0, 0
 combine
 finger_joint
 pattern_rectangular
@@ -165,6 +170,8 @@ cell_grid
   moves: anchor[0], anchor[1], anchor[2]
   profiles: 1 indices
   placement: cell_grid.x, cell_grid.y, cell_grid.z
+tab_slot
+  moves: tab_plates[0].near[0], tab_plates[0].near[1], tab_plates[0].near[2]
 sheet_base
   profiles: 1 all
 sheet_contour

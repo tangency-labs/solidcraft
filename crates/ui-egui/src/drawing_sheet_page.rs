@@ -272,7 +272,7 @@ pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool 
         .find(|(_, view)| view.id == id && view.kind == solidcraft_views::ViewKind::Sheet)
         .map(|(_, view)| view.clone());
     let Some(descriptor) = descriptor else {
-        message(ui, ui.max_rect(), app.tr("sheet_views.missing"), Tokens::get().error);
+        message(ui, ui.max_rect(), tr!(app, "sheet_views.missing"), Tokens::get().error);
         return true;
     };
     // New drawing… closed the drawing this focused Sheet shows: the setup page takes its place.
@@ -334,9 +334,9 @@ pub(crate) fn view_badge(app: &SolveApp, id: u64, ctx: &egui::Context) -> Option
     let page = if app.drawing_workspace.page_view == id { Some(&app.drawing_workspace.page) } else { app.drawing_workspace.pages.get(&id) };
     let state = match page {
         Some(page) if page.fitted_on.is_none() && page.fitted.is_some() => {
-            solidcraft_ui_text::format("sheet_views.zoom", &[("value", &shown_percent(page.scale / true_size_now(app, ctx)).to_string())])
+            tr!("sheet_views.zoom", value = &shown_percent(page.scale / true_size_now(app, ctx)).to_string())
         }
-        _ => app.tr("sheet_views.fit").to_owned(),
+        _ => tr!(app, "sheet_views.fit").to_owned(),
     };
     Some((paper, state))
 }
@@ -728,6 +728,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
     }
+    // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
+    let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
+    let gdt_clicks = gdt_open && crate::drawing_workspace::gdt_takes_clicks(app);
+    if gdt_open {
+        let clicked = gdt_clicks && response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::gdt::on_sheet(app, &placement_painter, at, sheet, on_paper, HOVER_BAND / at.scale, &view.objects, clicked);
+    }
     let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
     // A placed dimension's text, or a note, under the pointer comes before the tool's pick, as a
     // sketch dimension's text does: it lights up and drags, and nothing under it is picked. Not
@@ -757,7 +764,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -800,6 +807,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::Dimension => Some("dimension"),
             ObjectKind::Note => Some("note"),
             ObjectKind::PartsList => Some("parts_list"),
+            ObjectKind::FeatureFrame => Some("feature_frame"),
+            ObjectKind::DatumFeature => Some("datum_feature"),
             _ => None,
         };
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
@@ -836,7 +845,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
-        let text = solidcraft_ui_text::format("ui.sheet_page.working", &[("count", &waiting.max(1).to_string())]);
+        let text = tr!("ui.sheet_page.working", count = &waiting.max(1).to_string());
         hint(&painter, free_area(app, canvas), &text);
     }
     let area = free_area(app, canvas);
@@ -895,7 +904,7 @@ fn paint_offscreen_arrow(ui: &mut egui::Ui, painter: &egui::Painter, area: Rect,
     let Some((centre, direction)) = offscreen_arrow(area, sheet, diameter * 0.5 + t.space_8) else { return false };
     let rect = Rect::from_center_size(centre, egui::Vec2::splat(diameter));
     let response = ui.interact(rect, ui.make_persistent_id("sheet:offscreen_arrow"), Sense::click());
-    let label = solidcraft_ui_text::tr("ui.drawing_offscreen.recenter");
+    let label = tr!("ui.drawing_offscreen.recenter");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let clicked = response.clicked();
 
@@ -933,6 +942,8 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::SheetImage => "sheet_image",
         ObjectKind::SheetBorder => "sheet_border",
         ObjectKind::DrawingBorder => "drawing_border",
+        ObjectKind::FeatureFrame => "feature_frame",
+        ObjectKind::DatumFeature => "datum_feature",
     }
 }
 
@@ -1018,7 +1029,7 @@ fn waiting_views(
         let Ok(centre) = drawing.view_centre(*id) else { continue };
         // The words alone, on the chip the other states use: no outline round an empty place.
         let place = Rect::from_center_size(at.screen(centre), egui::Vec2::ZERO);
-        say(painter, place, solidcraft_ui_text::tr("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
+        say(painter, place, tr!("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
     }
     waiting
 }
@@ -1030,11 +1041,11 @@ pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
         Status::Drawn => {}
-        Status::Placeholder(why) => words.push(solidcraft_ui_text::format("ui.sheet_page.placeholder", &[("reason", &why.to_string())])),
-        Status::Failed(why) => words.push(solidcraft_ui_text::format("ui.sheet_page.failed", &[("reason", why)])),
+        Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
     }
     if out_of_date {
-        words.push(solidcraft_ui_text::tr("ui.sheet_page.needs_update").to_owned());
+        words.push(tr!("ui.sheet_page.needs_update").to_owned());
     }
     words
 }
@@ -1081,7 +1092,7 @@ impl SheetBackdrop {
 
 /// Preferences' Sheet colour choice.
 pub(crate) fn colour_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let labels: Vec<&str> = SheetColour::ALL.iter().map(|c| app.tr(c.label())).collect();
+    let labels: Vec<&str> = SheetColour::ALL.iter().map(|c| app.tr_by_id(c.label())).collect();
     let current = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::White);
     let mut selected = SheetColour::ALL.iter().position(|c| *c == current).unwrap_or(3);
     let response = ui_kit::dropdown(ui, "pref_drawing_sheet_colour", &mut selected, &labels);
@@ -1112,7 +1123,7 @@ pub(crate) fn calibration_bar(app: &SolveApp, ui: &mut egui::Ui) {
     painter.text(
         pos2(left + length, y + t.space_8),
         egui::Align2::RIGHT_TOP,
-        app.tr("ui.sheet_page.calibration_bar"),
+        tr!(app, "ui.sheet_page.calibration_bar"),
         egui::FontId::proportional(t.font_label),
         t.text_dim,
     );
@@ -1173,7 +1184,7 @@ impl Marks {
         for _ in 0..8 {
             match if detail { marks(scene, tol) } else { marks_owned_detail(scene, tol, false) } {
                 Ok((marks, owners, on_parent)) => {
-                    let error = (tol != tolerance).then(|| solidcraft_ui_text::tr("ui.sheet_page.coarse").to_owned());
+                    let error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
                     return Marks { generation, tolerance, detail, marks, owners, on_parent, error };
                 }
                 Err(Fault::TooMany) => tol *= 8.0,
@@ -1189,7 +1200,7 @@ impl Marks {
             marks: Vec::new(),
             owners: Vec::new(),
             on_parent: Vec::new(),
-            error: Some(solidcraft_ui_text::tr("ui.sheet_page.coarse").to_owned()),
+            error: Some(tr!("ui.sheet_page.coarse").to_owned()),
         }
     }
 
@@ -1309,7 +1320,7 @@ impl Marks {
                             // Can't be drawn: why, in words beside the frame (D26), not colour alone.
                             if let Some(why) = uploaded.and_then(|u| u.why.as_deref()) {
                                 let t = Tokens::get();
-                                let text = solidcraft_ui_text::format("ui.sheet_page.picture_failed", &[("reason", why)]);
+                                let text = tr!("ui.sheet_page.picture_failed", reason = why);
                                 let at = r.left_top() + vec2(t.space_4, t.space_4);
                                 painter.text(at, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), dim);
                             }
@@ -1336,7 +1347,7 @@ const SAME_POINT_PX: f64 = 1e-3;
 /// the ends of every run. A line that closes without a sharp turn is one loop with no ends.
 fn round_line(painter: &egui::Painter, points: &[Pos2], closed: bool, stroke: Stroke) {
     let points: Vec<[f64; 2]> = points.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
-    let runs = solidcraft_kernel::planar::stroke_runs(&points, closed, SAME_POINT_PX, SMOOTH_TURN_COS);
+    let runs = solidcraft_feature_drawing::ops::stroke_runs::runs(&points, closed, SAME_POINT_PX, SMOOTH_TURN_COS);
     let r = stroke.width / 2.0;
     let on_screen = |p: &[f64; 2]| pos2(p[0] as f32, p[1] as f32);
     for run in &runs {

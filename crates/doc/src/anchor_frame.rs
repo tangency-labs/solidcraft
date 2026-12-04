@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 pub fn state_in_face_anchor_frame<'a>(doc: &Document, state: &'a ModelState, anchor: &FaceAnchor, author: u64) -> Result<Cow<'a, ModelState>> {
     let frame = anchor.author_frame(doc, author)?;
-    let raw = state.body(&anchor.target.body).ok_or_else(|| DocError::Unknown(format!("anchored body `{}`", anchor.target.body)))?;
+    let raw = doc.anchored_body(state, &anchor.target).ok_or_else(|| DocError::Unknown(format!("anchored body `{}`", anchor.target.body)))?;
     let relative = anchor.source_to_author(doc, author, raw)?;
     let mut output = crate::state_in_frame_at(doc, state, author, frame)?.into_owned();
     // In place, the body is the model's own, display mesh included: a sketch projecting the
@@ -20,7 +20,7 @@ pub fn state_in_face_anchor_frame<'a>(doc: &Document, state: &'a ModelState, anc
 /// into `author`'s frame.
 pub(crate) fn state_for_face_anchor_only<'a>(doc: &Document, state: &'a ModelState, anchor: &FaceAnchor, author: u64) -> Result<Cow<'a, ModelState>> {
     let _frame = anchor.author_frame(doc, author)?;
-    let raw = state.body(&anchor.target.body).ok_or_else(|| DocError::Unknown(format!("anchored body `{}`", anchor.target.body)))?;
+    let raw = doc.anchored_body(state, &anchor.target).ok_or_else(|| DocError::Unknown(format!("anchored body `{}`", anchor.target.body)))?;
     let relative = anchor.source_to_author(doc, author, raw)?;
     if crate::is_identity(&relative) {
         return Ok(Cow::Borrowed(state));

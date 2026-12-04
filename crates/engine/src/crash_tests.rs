@@ -1,5 +1,6 @@
 use super::*;
 use crate::Session;
+use solidcraft_derive::json;
 
 fn fresh_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("solidcraft-crash-test-{name}-{}", std::process::id()));
@@ -867,6 +868,8 @@ fn a_lost_graphics_device_leaves_a_report_the_next_start_offers() {
 #[test]
 fn graphics_failures_are_told_apart_from_other_crashes() {
     assert!(graphics_failure(&json!({"kind": "device_lost"})));
+    // A device replaced in place still counts as a graphics failure, though nothing closed.
+    assert!(graphics_failure(&json!({"kind": "device_lost_recovered"})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "device creation"}})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\DriverStore\\igvk64.dll"}})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\nvoglv64.dll"}})));

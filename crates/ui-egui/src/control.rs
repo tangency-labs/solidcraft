@@ -25,9 +25,10 @@
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
 //! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?}`:
-//!   headless CPU render of the model with the current camera, in the window's theme, with the
-//!   section the viewport shows (no window needed); the ground grid and the origin's axes as the
-//!   window shows them, unless `grid` or `axes` says
+//!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
+//!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
+//!   which), in the window's theme, with the section the viewport shows (no window needed); the
+//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says
 //! - `ui.icon_audit {reset?, stop?}`: collect/drain requested icon names, resolved masters and placeholder flags;
 //! - `ui.panel_fixture {enabled?, preset?, translucency_percent?, reduced_motion?}`: opt-in synthetic content in the real panel host;
 //!   `{}` observes the current host, probe and Session without ticking or model commands
@@ -78,8 +79,29 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     // The opened and closed events go first: a connection woken by the publish sends what is
     // posted by then, so they come ahead of this frame's `design.changed`.
     post_open_close(app, watch);
+    publish_revision(app, watch);
+}
+
+/// Publish the active design's id and revision on `watch`, with its features' components and own
+/// fingerprints while a connection asked for the features that changed and the watch lacks this
+/// revision's (#25222). The revision.
+fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
-    watch.publish(&app.session.document_id, revision);
+    let id = &app.session.document_id;
+    if watch.wants_features(id, revision) {
+        let doc = &app.session.doc;
+        let fingerprints = app.session.model.own_fingerprints(doc);
+        let features = doc
+            .features
+            .iter()
+            .zip(fingerprints)
+            .map(|(f, (id, fingerprint))| solidcraft_control::KeptFeature { id, component: f.component, fingerprint })
+            .collect();
+        watch.publish_features(id, revision, features);
+    } else {
+        watch.publish(id, revision);
+    }
+    revision
 }
 
 /// Compares the open designs after one control request, so a design that one request opens and
@@ -118,6 +140,19 @@ fn post_open_close(app: &mut SolveApp, watch: &DocumentWatch) {
 /// Posts `design.saved` after a save of the design file finished on success. `document_id` is the
 /// saved design's; `previous` is the path it had before the save.
 pub(crate) fn post_design_saved(app: &mut SolveApp, document_id: &str, previous: Option<String>) {
+    let path = app.session.path.clone();
+    let disk = app.session.disk;
+    post_design_saved_for(app, document_id, path, disk, previous);
+}
+
+/// [`post_design_saved`] for a specific tab's saved `path` and `disk` stamp (active or background).
+pub(crate) fn post_design_saved_for(
+    app: &mut SolveApp,
+    document_id: &str,
+    path: Option<String>,
+    disk: Option<solidcraft_engine::io::design_lock::FileStamp>,
+    previous: Option<String>,
+) {
     let watch = app.design_watch;
     if !watch.subscribed() {
         return;
@@ -125,19 +160,22 @@ pub(crate) fn post_design_saved(app: &mut SolveApp, document_id: &str, previous:
     // A design opened since the last comparison is reported first, so its save never comes before
     // its `design.opened` (a script that starts a design and saves it, a save held behind a load).
     post_open_close(app, watch);
-    let path = app.session.path.clone();
     // The old file is named only when the design moved to another path.
     let previous_path = previous.filter(|old| match path.as_deref() {
         Some(new) => !crate::documents::same_path(old, new),
         None => true,
     });
-    let disk = app.session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
+    let disk = disk.map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
     watch.post("design.saved", json!({"document_id": document_id, "path": path, "previous_path": previous_path, "disk": disk}));
 }
 
 pub enum Outcome {
     Done(Value),
-    Screenshot { path: Option<String> },
+    Screenshot {
+        path: Option<String>,
+    },
+    /// Reply will be sent on a later frame (`assistant.wait`), without blocking the UI thread.
+    Deferred,
 }
 
 fn ok(v: Value) -> Outcome {
@@ -280,6 +318,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.ground_shadow"
             | "view.navigation_bar"
             | "view.browser"
+            | "view.timeline"
             | "view.parts_library"
             | "view.ribbon_tabs_only"
             | "view.toolbar_reset_all"
@@ -383,10 +422,10 @@ fn has_plugin_management_steps(steps: &[Value]) -> bool {
 /// to another design (send such steps one by one).
 pub(crate) fn batch_refusal(steps: &[Value]) -> Option<String> {
     if steps.iter().any(|step| batch_step_command(step).is_some_and(|id| id.eq_ignore_ascii_case("plugin.run"))) {
-        return Some(solidcraft_ui_text::tr("ui.plugin_standalone").into());
+        return Some(tr!("ui.plugin_standalone").into());
     }
     if has_plugin_management_steps(steps) {
-        return Some(solidcraft_ui_text::tr("ui.plugin_management_standalone").into());
+        return Some(tr!("ui.plugin_management_standalone").into());
     }
     if let Some((i, c)) = steps.iter().enumerate().find_map(|(i, step)| switches_design(step).map(|c| (i, c))) {
         return Some(format!("engine.batch unavailable: step {i} ({c}) switches to another design"));
@@ -443,6 +482,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         }
         // Explicit sequential mode has per-command atomicity and no document
         // checkpoint; previous application changes are truthfully retained.
+        let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)));
@@ -451,7 +491,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
                 Err(error) => return ok(solidcraft_engine::panels::commands::sequential_failure(i, command(step), error, results)),
             }
         }
-        return ok(json!({"completed":results.len(),"results":results,"undone":0}));
+        return ok(failing_before.add_to(&app.session, json!({"completed":results.len(),"results":results,"undone":0})));
     }
     // (With the agent cursor shown, the pointer has already acted out a short summary of the
     // batch: `agent_cursor::intercept`.)
@@ -468,6 +508,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
@@ -513,7 +554,12 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(json!({"completed": results.len(), "results": results, "undone": 0}), timed, rows, clock.ms()))
+    ok(with_timings(
+        failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
+        timed,
+        rows,
+        clock.ms(),
+    ))
 }
 
 /// `engine.script {commands}` (or the bare array): each step runs as `engine.execute` runs it, so
@@ -523,10 +569,10 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
 fn script(app: &mut SolveApp, p: &Value) -> Outcome {
     let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array));
     if steps.is_some_and(|steps| steps.iter().any(|step| batch_step_command(step).is_some_and(|id| id.eq_ignore_ascii_case("plugin.run")))) {
-        return err(solidcraft_ui_text::tr("ui.plugin_standalone"));
+        return err(tr!("ui.plugin_standalone"));
     }
     if steps.is_some_and(|steps| has_plugin_management_steps(steps)) {
-        return err(solidcraft_ui_text::tr("ui.plugin_management_standalone"));
+        return err(tr!("ui.plugin_management_standalone"));
     }
     let steps = match solidcraft_engine::script_steps(p) {
         Ok(steps) => steps,
@@ -644,7 +690,7 @@ pub(crate) fn view_scene_for(
     let mut scene = solidcraft_engine::view::scene_with_thread_markings(
         session,
         cam,
-        &session.section,
+        &session.section_cuts(),
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,
@@ -725,7 +771,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     let background = app.session.background_checks();
     app.session.set_background_checks(false);
     app.session.settle_feature_checks(true);
+    let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
+    // Links such a model brings into the design are read again later within its folders.
+    let brought_in = req.app_only.then(|| request_scope(app, &req.params).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
     let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
+    }
+    app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
     out
 }
@@ -759,8 +812,35 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
+    if req.method == "assistant.wait" {
+        let mut p = req.params.clone();
+        if let Some(o) = p.as_object_mut() {
+            o.remove("allow_paths");
+            o.remove("design_folders");
+            o.remove("param_check");
+        }
+        let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
+            let q: params::AssistantWait = match params::parse(&p) {
+                Ok(q) => q,
+                Err(e) => return err(e),
+            };
+            match crate::agent_chat::bridge::wait(app, ctx, req, q, stored) {
+                Ok(Some(v)) => ok(v),
+                Ok(None) => Outcome::Deferred,
+                Err(e) => err(e),
+            }
+        };
+        return match scope {
+            Some(scope) => {
+                let stored = scope.clone();
+                vfs::scoped(Some(scope), || run(app, Some(stored)))
+            }
+            None => run(app, None),
+        };
+    }
+    let in_chat_turn = req.chat_turn.is_some();
     if scope.is_none() && level.is_none() {
-        return dispatch(app, ctx, &req.method, &req.params);
+        return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
     }
     let mut p = req.params.clone();
     if let Some(o) = p.as_object_mut() {
@@ -769,8 +849,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         o.remove("param_check");
     }
     let run = |app: &mut SolveApp| match level {
-        Some(level) => dispatch_checked(app, ctx, &req.method, &p, level),
-        None => dispatch(app, ctx, &req.method, &p),
+        Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
+        None => dispatch(app, ctx, &req.method, &p, in_chat_turn),
     };
     match scope {
         Some(scope) => vfs::scoped(Some(scope), || run(app)),
@@ -794,13 +874,13 @@ pub(crate) fn request_param_check(method: &str, params: &Value) -> Result<Option
 /// `dispatch` of an `engine.execute`, `engine.batch` or `engine.script` with its commands checked
 /// at `level`, echoed in the reply as `param_check`, so a client can tell an app that checked
 /// from an older one that ignored the field. The session goes back to its own level afterwards.
-fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck) -> Outcome {
+fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck, in_chat_turn: bool) -> Outcome {
     let mut out = if switches_design(p).is_some() {
-        switch_checked(app, ctx, method, p, level)
+        switch_checked(app, ctx, method, p, level, in_chat_turn)
     } else {
         let own = app.session.param_check;
         app.session.param_check = level;
-        let out = dispatch(app, ctx, method, p);
+        let out = dispatch(app, ctx, method, p, in_chat_turn);
         app.session.param_check = own;
         out
     };
@@ -812,12 +892,12 @@ fn dispatch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &V
 
 /// A command that switches to another design, checked at `level` before it runs: it runs at the
 /// app's own level, since the session it leaves and the one it brings in each keep theirs.
-fn switch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck) -> Outcome {
+fn switch_checked(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, level: ParamCheck, in_chat_turn: bool) -> Outcome {
     let warnings = match contract_check_before_run(command(p).unwrap_or_default(), p.get("params").unwrap_or(&Value::Null), level) {
         Ok(warnings) => warnings,
         Err(e) => return err(e),
     };
-    let mut out = dispatch(app, ctx, method, p);
+    let mut out = dispatch(app, ctx, method, p, in_chat_turn);
     if let Outcome::Done(v) = &mut out {
         add_param_warnings(v, warnings);
     }
@@ -853,7 +933,25 @@ fn with<T: DeserializeOwned>(p: &Value, f: impl FnOnce(T) -> Outcome) -> Outcome
     }
 }
 
-fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) -> Outcome {
+/// Active viewport selection in `selection`, plus (for external callers only) any validated,
+/// referenced pills in the Assistant composer under `picked_context`.
+fn document_selection(app: &mut SolveApp, in_chat_turn: bool) -> Value {
+    let viewport = solidcraft_engine::selection_context::selection_reply(&mut app.session);
+    if in_chat_turn {
+        return json!({"selection": viewport});
+    }
+    let picked = crate::agent_chat::composer_context_json(app);
+    if picked.is_empty() {
+        json!({"selection": viewport})
+    } else {
+        json!({
+            "selection": viewport,
+            "picked_context": picked,
+        })
+    }
+}
+
+fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in_chat_turn: bool) -> Outcome {
     crate::render_workspace::sync_backend(app);
     match method {
         "ui.blur" => ui_blur(app, ctx, p),
@@ -865,6 +963,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
             wrap(result)
         }
         "ui.status_fixture" => wrap(crate::viewport_status_fixture::control(app, p)),
+        "ui.gpu_fixture" => ui_gpu_fixture(app, p),
         "ui.workspace" => with(p, |q| ui_workspace(app, q)),
         "ui.library" => match crate::parts_library::control(app, p) {
             Ok(v) => ok(v),
@@ -881,7 +980,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "document.inspect" => wrap(app.session.execute("document.inspect", p).map_err(|e| e.to_string())),
         "document.revision" => wrap(app.session.execute("document.revision", p).map_err(|e| e.to_string())),
         // What is selected, described for an agent (the MCP server adds it to every reply).
-        "document.selection" => ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(&mut app.session)})),
+        "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
         "document.export" => wrap(crate::documents::export(app)),
         "document.import" => wrap(crate::documents::import(app, p)),
@@ -890,9 +989,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         // The connection already counts as subscribed (`DocumentWatch::join`), and its events start
         // from this answer: published first, so no event repeats it and none older follows.
         "control.subscribe" => {
-            let revision = app.session.design_revision();
             let watch = app.design_watch;
-            watch.publish(&app.session.document_id, revision);
+            let revision = publish_revision(app, watch);
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
@@ -986,6 +1084,13 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         },
         "ui.prefs" => wrap(crate::prefs::control(app, p)),
         "ui.agent_chat" => wrap(crate::agent_chat::control(app, ctx, p)),
+        // The Assistant bridge for an external harness (#23624): the app's own methods, which the
+        // chat's gate never lets the Assistant itself call, and no engine command.
+        "assistant.list" => wrap(crate::agent_chat::bridge::list(app)),
+        "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, q))),
+        "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
+        "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
+        "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
         "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
@@ -1086,7 +1191,7 @@ fn ui_blur(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Outcome {
         ctx.request_repaint();
     }
     let availability = crate::prefs::blur_availability(app);
-    let reason = crate::prefs::theme_option_reason(availability).map(|reason| app.tr(reason));
+    let reason = crate::prefs::theme_option_reason(availability).map(|reason| app.tr_by_id(reason));
     ok(
         json!({"radius_px":app.blur.radius(), "max_radius_px":60, "capability":app.blur.capability_for(ctx.viewport_id()), "counters":app.blur.counters(),
             "available": availability == crate::theme_options::Availability::Available, "reason": reason,
@@ -1165,6 +1270,28 @@ fn ui_icon_audit(_app: &mut SolveApp, p: &Value) -> Outcome {
         crate::icon_svg::audit::stop();
     }
     ok(json!({"requested": requested}))
+}
+
+/// `ui.gpu_fixture {action}`, for tests of a lost graphics device: `lose_device` reports the
+/// window's device lost on the next frame, as its lost callback reports a driver reset; `state` says how many lost
+/// devices this session replaced, whether it now draws on the software renderer, and whether the
+/// 3D view's pipelines took the model scene.
+fn ui_gpu_fixture(app: &mut SolveApp, p: &Value) -> Outcome {
+    match p.get("action").and_then(Value::as_str) {
+        Some("lose_device") => {
+            app.graphics.lose_device = true;
+            ok(json!({"asked": true}))
+        }
+        Some("state") => ok(json!({
+            "replaced": app.graphics.replaced,
+            "software": app.graphics.software,
+            "losing": app.graphics.lose_device,
+            "preparing": app.viewport.gpu_preparing,
+            // The view built its model scene and the 3D view's pipelines took it to draw.
+            "drawing": app.viewport.key != 0 && app.viewport.slot.lock().is_ok_and(|slot| slot.is_none()),
+        })),
+        _ => err("ui.gpu_fixture: `action` is `lose_device` or `state`"),
+    }
 }
 
 /// `ui.triad`: screen points of a clicked drawn point's arrows (sketch_move_classic only).
@@ -1352,7 +1479,8 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
             && same_items(&a.locked_bodies, &b.locked_bodies)
-            && same_items(&a.hidden_folders, &b.hidden_folders))
+            && same_items(&a.hidden_folders, &b.hidden_folders)
+            && a.opacity == b.opacity)
 }
 
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
@@ -1514,7 +1642,12 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
     let preset = match (id, q.params) {
         (_, Value::Null) => None,
         ("joint.drive" | "motion.study", params) => Some(params),
-        _ => return err(format!("`{id}` takes no ui.start params yet (joint.drive takes joint, values; motion.study takes study)")),
+        ("solid.extrude" | "solid.revolve", params) => return start_on_sketch(app, id, &params),
+        _ => {
+            return err(format!(
+                "`{id}` takes no ui.start params yet (joint.drive takes joint, values; motion.study takes study; solid.extrude and solid.revolve take sketch)"
+            ));
+        }
     };
     app.start(id);
     let Some(params) = preset else { return ok(started(app)) };
@@ -1537,6 +1670,26 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
         crate::dialogs::cancel(app);
         return err(e);
     }
+    ok(started(app))
+}
+
+/// `ui.start {command: "solid.extrude" | "solid.revolve", params: {sketch}}`: what Extrude and
+/// Revolve on a sketch's menu in the history tree do (#6940). The sketch, by id or name, starts
+/// with its profiles picked and stays shown while the dialog is open, even when an earlier
+/// feature uses it.
+fn start_on_sketch(app: &mut SolveApp, id: &str, params: &Value) -> Outcome {
+    let Some(o) = params.as_object() else { return err("params must be an object: {sketch}") };
+    if let Some(key) = o.keys().find(|k| k.as_str() != "sketch") {
+        return err(format!("unknown param `{key}` ({id} takes sketch)"));
+    }
+    let key = match o.get("sketch") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(name)) => name.clone(),
+        _ => return err("`sketch` must be a sketch id or name"),
+    };
+    let sketch = app.session.doc.find_feature(&key).filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }));
+    let Some(sketch) = sketch.map(|f| f.id) else { return err(format!("no sketch `{key}`")) };
+    crate::dialogs::start_from_sketch(app, id, sketch);
     ok(started(app))
 }
 
@@ -1638,7 +1791,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
         }
         At::Axis(n) => {
-            let size = crate::selection::origin_size(app.cam.half_height());
+            let size = crate::viewport::origin_axis_size_at(app, solidcore_record::Vec3::ZERO);
             crate::viewport::origin_axes(app).into_iter().find(|(name, _)| *name == n).map(|(_, d)| d * (size * 0.8))
         }
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
@@ -1959,6 +2112,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) persist_design_present: bool,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
     pub(crate) active_document_id: String,
+    /// Whether the File / Start page covers the designs (`document.list`'s `start_page`).
+    pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
@@ -2007,9 +2162,14 @@ pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &
     }
 }
 
-/// Execute an admitted per-tab agent chat control request directly against a background `DocSlot`,
+/// Execute an admitted agent chat control request directly against a background `DocSlot`,
 /// never switching tabs or touching the foreground tab's session, camera, viewport, or undo stack.
-pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &mut BackgroundContext<'_>, req: &ControlRequest) -> Value {
+pub(crate) fn handle_background_slot(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    req: &ControlRequest,
+) -> Value {
     if chat_turn_cancelled(req.chat_turn.as_deref()) {
         return cancelled_chat_response();
     }
@@ -2017,13 +2177,14 @@ pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
+    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(agent_chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     });
-    agent_chat.clear_model_changes();
+    chat.clear_model_changes();
     session.set_background_checks(background);
     reply
 }
@@ -2081,6 +2242,7 @@ fn outcome_value(outcome: Outcome) -> Value {
     match outcome {
         Outcome::Done(v) => v,
         Outcome::Screenshot { .. } => background_screenshot_refusal(),
+        Outcome::Deferred => json!({"ok": false, "error": "deferred requests require the window thread"}),
     }
 }
 
@@ -2185,6 +2347,7 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "file.import"
                 | "file.insert_gerber"
                 | "file.revert_saved"
+                | "file.save_all"
                 | "file.send_to_slicer"
                 | "component.insert_design"
                 | "doc.recover"
@@ -2238,6 +2401,7 @@ fn execute_background(
         return serde_json::to_value(solidcraft_engine::schema::documents::DocumentListResult {
             active_document_id: bg.active_document_id.clone(),
             documents,
+            start_page: bg.start_page,
             param_warnings: Vec::new(),
         })
         .map_err(|e| format!("{id}: {e}"));
@@ -2273,6 +2437,7 @@ fn execute_background(
     crate::plugins::apply_policy(session, bg.preferences);
     session.set_validation(bg.preferences.validation);
     crate::print_face_ui::sync(session, bg.preferences);
+    crate::dialogs_library::sync(session, bg.preferences);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -2288,7 +2453,7 @@ fn execute_background(
         Ok(v) => {
             if v.get("continuous").and_then(Value::as_bool) != Some(true) {
                 let label = crate::agent_label::name_in(language, id);
-                session.echo(language.format("ui.command_done", &[("command", label.as_str())]));
+                session.echo(tr!(language, "ui.command_done", command = label.as_str()));
             }
             if id == "sketch.create"
                 && let Some(sketch) = v.get("sketch").and_then(Value::as_u64)
@@ -2388,6 +2553,7 @@ fn batch_background(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
     for run in batch_params::plan(steps, coalesce) {
@@ -2440,7 +2606,7 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(json!({"completed": results.len(), "results": results, "undone": 0}), timed, rows, clock.ms()))
+    ok(with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
 }
 
 fn script_background(
@@ -2453,10 +2619,10 @@ fn script_background(
 ) -> Outcome {
     let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array));
     if steps.is_some_and(|steps| steps.iter().any(|step| batch_step_command(step).is_some_and(|id| id.eq_ignore_ascii_case("plugin.run")))) {
-        return err(solidcraft_ui_text::tr("ui.plugin_standalone"));
+        return err(tr!("ui.plugin_standalone"));
     }
     if steps.is_some_and(|steps| has_plugin_management_steps(steps)) {
-        return err(solidcraft_ui_text::tr("ui.plugin_management_standalone"));
+        return err(tr!("ui.plugin_management_standalone"));
     }
     let steps = match solidcraft_engine::script_steps(p) {
         Ok(steps) => steps,
@@ -3246,7 +3412,7 @@ pub(crate) mod tests {
             assert_eq!(interactive.enabled, enabled);
             assert_eq!(row["enabled"], enabled);
             assert_eq!(row["disabled_reason"], json!(interactive.disabled_reason));
-            assert_eq!(row["disabled_reason"], json!(reason_key.map(|key| app.tr(key))), "each context reports its exact localized refusal");
+            assert_eq!(row["disabled_reason"], json!(reason_key.map(|key| app.tr_by_id(key))), "each context reports its exact localized refusal");
             assert_eq!(crate::panel_runtime::inspect_host_specimen(app).unwrap(), before);
             assert!(std::sync::Arc::ptr_eq(&document, &app.session.doc));
             assert!(std::sync::Arc::ptr_eq(&model, &app.session.model.state()));
@@ -3560,7 +3726,7 @@ pub(crate) mod tests {
         }
         let mut h = crate::scenario::Harness::new();
         h.step(&json!({"panel_fixture":{"preset":"docks"}})).unwrap();
-        let guard = h.app.tr("ui.panel_fixture.guard").to_string();
+        let guard = tr!(h.app, "ui.panel_fixture.guard").to_string();
         click_visible_guard(&mut h, &guard);
         let before = crate::panel_runtime::inspect_host_specimen(&mut h.app).unwrap();
         let editor = &before["runtime"]["probe"]["controllers"][0];
@@ -3889,6 +4055,52 @@ pub(crate) mod tests {
         assert!(revision > other_revision, "{revision} after {other_revision}");
     }
 
+    /// The Assistant bridge (#23624) answers on the control channel, reads as a read where it only
+    /// reads, refuses what it should, and has no method to approve for the person.
+    #[test]
+    fn the_assistant_bridge_is_routed_and_has_no_approval_method() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.ai_features = true;
+        let list = h.call("assistant.list", json!({}));
+        assert_eq!(list["ok"], true, "{list}");
+        assert_eq!(list["result"]["tabs"].as_array().map(Vec::len), Some(1), "{list}");
+        assert_eq!(list["result"]["tabs"][0]["active"], true, "{list}");
+        let read = h.call("assistant.read", json!({}));
+        assert_eq!(read["ok"], true, "{read}");
+        assert_eq!(read["result"]["items"], json!([]), "{read}");
+        let waited = h.call("assistant.wait", json!({}));
+        assert_eq!(waited["ok"], true, "{waited}");
+        assert_eq!(waited["result"]["timed_out"], false, "{waited}");
+        assert_eq!(waited["result"]["items"], json!([]), "{waited}");
+        assert_eq!(h.call("assistant.wait", json!({"timeout_ms": 120_001}))["ok"], false);
+        assert_eq!(h.call("assistant.wait", json!({"document": "a", "documents": ["a"]}))["ok"], false);
+        let reset = h.call("assistant.reset", json!({}));
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["result"]["reset"], true, "{reset}");
+        assert_eq!(h.call("assistant.reset", json!({"agent": "no-such-agent"}))["ok"], false);
+        assert_eq!(h.call("assistant.send", json!({"prompt": "  "}))["ok"], false);
+        assert_eq!(h.call("assistant.send", json!({}))["ok"], false, "a prompt is required");
+        assert_eq!(h.call("assistant.read", json!({"limit": -1}))["ok"], false);
+        assert_eq!(h.call("assistant.stop", json!({"document": "nothing"}))["ok"], false);
+        for method in ["assistant.approve", "assistant.permission"] {
+            let reply = h.call(method, json!({}));
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("unknown method")), "{method}: {reply}");
+        }
+        h.app.preferences.ai_features = false;
+        for (method, params) in [
+            ("assistant.list", json!({})),
+            ("assistant.read", json!({})),
+            ("assistant.send", json!({"prompt": "hello"})),
+            ("assistant.stop", json!({})),
+            ("assistant.reset", json!({})),
+            ("assistant.wait", json!({})),
+        ] {
+            let reply = h.call(method, params);
+            assert_eq!(reply["ok"], false, "{method}: {reply}");
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("turned off")), "{method}: {reply}");
+        }
+    }
+
     /// #6985: while a connection is subscribed, a frame publishes the active design as
     /// `document.revision` names it: the same after a selection, a new revision after an edit,
     /// another id on another tab; nothing while none is. `control.subscribe` answers what
@@ -3929,6 +4141,60 @@ pub(crate) mod tests {
         assert!(now().is_some_and(|(other, _)| other != id), "{:?}", now());
         drop(counted);
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25222: while a connection asked for the features that changed, each published revision
+    /// carries the features, and two revisions compare to what a person did between them. A box
+    /// whose width reads a parameter is changed when the parameter is; a cylinder after it, which
+    /// rebuilds but reads nothing that changed, is not. Each feature is named with its component:
+    /// the root, a component, a component inside it, and for a deleted feature the one it was in.
+    /// A feature moved to another component is changed, in its new component.
+    #[test]
+    fn subscribed_frames_name_the_features_created_changed_and_deleted() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let mut h = crate::scenario::Harness::new();
+        // The subscribe answer publishes on the app's watch: this test's.
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join_with(true);
+        let subscribed = h.call("control.subscribe", json!({"changes": true}));
+        let id = subscribed["result"]["document_id"].as_str().unwrap().to_string();
+        let mut seen = (id, subscribed["result"]["revision"].as_u64().unwrap());
+        let mut step = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            h.app.run(command, params).unwrap();
+            publish_design(&mut h.app, &WATCH);
+            let now = WATCH.current().unwrap();
+            let changes = WATCH.changes(&seen, &now).unwrap().to_json();
+            seen = now;
+            changes
+        };
+        let last = |h: &crate::scenario::Harness| h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        // Each feature as (id, component).
+        let named = |features: &[(u64, u64)]| features.iter().map(|&(id, component)| json!({"id": id, "component": component})).collect::<Vec<_>>();
+        let lists = |c: &[(u64, u64)], m: &[(u64, u64)], x: &[(u64, u64)]| json!({"created": named(c), "changed": named(m), "deleted": named(x)});
+
+        step(&mut h, "parameters.add", json!({"name": "w", "expression": "10", "unit": "mm"}));
+        let made = step(&mut h, "solid.box", json!({"length": 10, "width": "w", "height": 10}));
+        let block = last(&h);
+        assert_eq!(made, lists(&[(block, 0)], &[], &[]));
+        // A component, and a component inside it; each becomes the active one.
+        step(&mut h, "component.create", json!({"name": "Outer"}));
+        let outer = h.app.session.active_component;
+        let made = step(&mut h, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 5, "height": 10}));
+        let cylinder = last(&h);
+        assert_eq!(made, lists(&[(cylinder, outer)], &[], &[]));
+        step(&mut h, "component.create", json!({"name": "Inner"}));
+        let inner = h.app.session.active_component;
+        assert!(outer != 0 && h.app.session.doc.components.iter().any(|c| c.id == inner && c.parent == outer), "Inner is inside Outer");
+        let made = step(&mut h, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        let small = last(&h);
+        assert_eq!(made, lists(&[(small, inner)], &[], &[]));
+
+        assert_eq!(step(&mut h, "parameters.change", json!({"name": "w", "expression": "20"})), lists(&[], &[(block, 0)], &[]));
+        assert_eq!(step(&mut h, "timeline.delete", json!({"feature": small})), lists(&[], &[], &[(small, inner)]), "deleted from Inner");
+        assert_eq!(step(&mut h, "edit.undo", json!({})), lists(&[(small, inner)], &[], &[]), "undone: the box is back as it was");
+        let moved = step(&mut h, "component.move_features", json!({"features": [block], "component": outer}));
+        assert_eq!(moved, lists(&[], &[(block, outer)], &[]), "moved from the root to Outer");
+        drop(counted);
     }
 
     /// The control events `watch` holds from `cursor` on; `cursor` moves past them.
@@ -4221,7 +4487,7 @@ pub(crate) mod tests {
         let (req, _rx) = ControlRequest::new("ui.render", json!({"path": path.to_string_lossy(), "width": 200, "height": 140}));
         match handle(app, &crate::fonts::test_context(), &req) {
             Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
-            Outcome::Screenshot { .. } => panic!("ui.render took a screenshot"),
+            Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
         }
         std::fs::read(path).unwrap()
     }
@@ -4325,7 +4591,7 @@ pub(crate) mod tests {
                 assert_eq!(v["ok"], true, "{v}");
                 v["result"]["renderer"].as_str().or(v["renderer"].as_str()).unwrap_or("unknown").to_string()
             }
-            Outcome::Screenshot { .. } => panic!("ui.render took a screenshot"),
+            Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
         };
         (std::fs::read(path).unwrap(), renderer)
     }
@@ -4650,6 +4916,37 @@ pub(crate) mod tests {
         assert_eq!(after["undo"], before["undo"], "{after}");
         assert_eq!(after["bodies"], before["bodies"]);
         assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+    }
+
+    /// #24349: a batch whose steps all go through names the features it leaves failing that did
+    /// not fail before it (`failing`), so the MCP server can tell from its one request. A
+    /// parameter change makes the shell's wall thicker than the box.
+    #[test]
+    fn engine_batch_names_the_features_it_leaves_failing() {
+        let mut h = crate::scenario::Harness::new();
+        let shelled = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+                {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+                {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+            ]}),
+        );
+        assert!(shelled["result"]["completed"] == 3 && shelled["result"].get("failing").is_none(), "{shelled}");
+        let v = batch(&mut h, json!({"commands": [{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]}));
+        let r = &v["result"];
+        assert_eq!((&r["completed"], &r["failed"]), (&json!(1), &Value::Null), "every step went through: {v}");
+        let failing = r["failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "{v}");
+        assert_eq!(
+            (&failing[0]["name"], &failing[0]["type"], &failing[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{v}"
+        );
+        assert!(failing[0]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{v}");
+        // The shell already failed: a batch that leaves it so names nothing.
+        let v = batch(&mut h, json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+        assert!(v["result"]["completed"] == 1 && v["result"].get("failing").is_none(), "{v}");
     }
 
     #[test]
@@ -5094,6 +5391,7 @@ pub(crate) mod tests {
             match handle(&mut app, &crate::fonts::test_context(), &req) {
                 Outcome::Done(v) => v,
                 Outcome::Screenshot { path } => json!({"ok": true, "screenshot": path}),
+                Outcome::Deferred => Value::Null,
             }
         };
         let export = |p: String| json!({"command": "file.export", "params": {"path": p}});
@@ -5186,6 +5484,7 @@ pub(crate) mod tests {
             match handle(&mut app, &crate::fonts::test_context(), &req) {
                 Outcome::Done(v) => v,
                 Outcome::Screenshot { path } => json!({"ok": true, "screenshot": path}),
+                Outcome::Deferred => Value::Null,
             }
         };
         let designs = json!([proj.to_string_lossy()]);
@@ -5241,7 +5540,7 @@ pub(crate) mod tests {
             let (req, _rx) = ControlRequest::new(method, params);
             match handle(&mut h.app, &h.ctx, &req) {
                 Outcome::Done(v) => v,
-                Outcome::Screenshot { .. } => Value::Null,
+                Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
             }
         }
         raw(&mut h, "ui.view", json!({"view": "top", "animate": true}));
@@ -5355,11 +5654,15 @@ pub(crate) mod tests {
             assert_eq!(r["ok"], false, "{bad}: {r}");
             assert!(h.app.dialog.is_none(), "{bad}");
         }
-        for command in ["solid.extrude", "sketch.create", "inspect.zebra"] {
+        for command in ["solid.fillet", "sketch.create", "inspect.zebra"] {
             let r = h.call("ui.start", json!({"command": command, "params": {"distance": 5}}));
             assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("takes no ui.start params"), "{r}");
             assert!(h.app.dialog.is_none() && h.app.tool.is_none() && h.app.session.analysis.is_none(), "{command} started nothing");
         }
+        // Extrude takes a sketch (#6940) and nothing else: an unknown param is refused by name.
+        let r = h.call("ui.start", json!({"command": "solid.extrude", "params": {"distance": 5}}));
+        assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("unknown param `distance`"), "{r}");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "Extrude started nothing");
     }
 
     /// #9087: the dialog is reported as data (its command, inputs and what OK runs), not as the
@@ -5543,5 +5846,112 @@ pub(crate) mod tests {
         h.call("ui.view", json!({"view": "front"}));
         let reply = h.call("ui.view", json!({"view": "home"}));
         assert_eq!(reply["result"]["frame"], serde_json::to_value(h.app.session.doc.view_frame).unwrap(), "{reply}");
+    }
+
+    /// External `document.selection` calls expose validated, active composer context pills (even
+    /// when the 3D viewport selection is empty), omit removed pills, deduplicate in reading order,
+    /// and never leak unsent drafts to `chat_turn: Some(...)` callers.
+    #[test]
+    fn document_selection_exposes_active_composer_pills_to_external_callers_only() {
+        use solidcraft_engine::Sel;
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Body1"})).expect("a box");
+        let face = h.app.session.execute("model.faces", &json!({"body": "Body1"})).expect("faces")["faces"][0].clone();
+        let edge = h.app.session.execute("model.edges", &json!({"body": "Body1"})).expect("edges")["edges"][0].clone();
+        let face_name = face["name"].as_str().expect("face name").to_string();
+        let edge_name = edge["name"].as_str().expect("edge name").to_string();
+        let vec3 = |v: &Value| {
+            solidcraft_kernel::api::record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0))
+        };
+        let face_sel = Sel::Face { body: "Body1".into(), index: face["index"].as_u64().unwrap_or(0) as usize, point: vec3(&face["centroid"]) };
+        let edge_sel = Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: vec3(&edge["mid"]) };
+        let body_sel = Sel::Body { name: "Body1".into() };
+
+        // Empty 3D selection + validated Pick Context pill -> `selection` stays null, `picked_context` exposes the pill.
+        h.app.session.selection.clear();
+        crate::agent_chat::start_pick(&mut h.app, Some(0));
+        let mut d = h.app.dialog.take().expect("the picker is open");
+        d.active = 0;
+        d.pick(&h.app.session, face_sel.clone());
+        d.pick(&h.app.session, edge_sel.clone());
+        d.active = 2;
+        d.pick(&h.app.session, body_sel.clone());
+        crate::agent_chat::pick_done(&mut h.app, &d).expect("OK");
+        assert!(h.app.session.selection.is_empty());
+
+        let reply = h.call("document.selection", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let result = &reply["result"];
+        assert_eq!(result["selection"], Value::Null, "{result}");
+        let picked = result["picked_context"].as_array().expect("picked_context array");
+        assert_eq!(picked.len(), 1, "{result}");
+        assert_eq!(picked[0]["id"], 1);
+        assert_eq!(picked[0]["items"].as_array().map(Vec::len), Some(3));
+        assert_eq!(picked[0]["items"][0]["names"], json!([face_name]));
+        assert_eq!(picked[0]["items"][1]["names"], json!([edge_name]));
+        assert_eq!(picked[0]["items"][2]["label"], "Body1");
+
+        // Built-in Assistant mid-turn call (`chat_turn: Some(...)`) must ignore unsent composer draft pills.
+        let (mut turn_req, _rx) = ControlRequest::new("document.selection", json!({}));
+        turn_req.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let Outcome::Done(turn_reply) = handle(&mut h.app, &h.ctx, &turn_req) else {
+            panic!("expected synchronous outcome");
+        };
+        assert_eq!(turn_reply["ok"], true, "{turn_reply}");
+        assert_eq!(turn_reply["result"], json!({"selection": null}), "{turn_reply}");
+
+        // Viewport selection + active composer pill -> `selection` stays viewport-only and `picked_context` is exposed to external callers only.
+        h.app.session.selection = vec![face_sel.clone()];
+        let combined = h.call("document.selection", json!({}));
+        let combined_text = combined["result"]["selection"].as_str().expect("viewport selection");
+        assert!(combined_text.starts_with("[Selected in SolidCraft right now:"), "{combined_text}");
+        assert!(!combined_text.contains("Picked context in Assistant composer:"), "{combined_text}");
+        assert!(combined["result"].get("picked_context").is_some(), "{combined}");
+
+        let (mut turn_req2, _rx2) = ControlRequest::new("document.selection", json!({}));
+        turn_req2.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let Outcome::Done(turn_reply2) = handle(&mut h.app, &h.ctx, &turn_req2) else {
+            panic!("expected synchronous outcome");
+        };
+        let turn_text2 = turn_reply2["result"]["selection"].as_str().expect("viewport selection");
+        assert!(turn_text2.starts_with("[Selected in SolidCraft right now:"), "{turn_text2}");
+        assert!(!turn_text2.contains("Picked context in Assistant composer:"), "{turn_text2}");
+        assert!(turn_reply2["result"].get("picked_context").is_none(), "{turn_reply2}");
+        h.app.session.selection.clear();
+
+        // Deleting the pill marker from `chat.input` drops it immediately even if `chat.pills` still holds it.
+        h.app.agent_chat.input = "plain text without pill".into();
+        assert!(!h.app.agent_chat.pills.is_empty());
+        let cleared = h.call("document.selection", json!({}));
+        assert_eq!(cleared["result"], json!({"selection": null}), "{cleared}");
+        assert!(cleared["result"].get("picked_context").is_none(), "{cleared}");
+
+        // Multiple pills: renumbered 1..N in reading order, deduplicated on repeat, unknown markers ignored.
+        h.app.agent_chat.pills.clear();
+        h.app.agent_chat.input = "compare  with ".into();
+        crate::agent_chat::start_pick(&mut h.app, Some(14));
+        let mut d_body = h.app.dialog.take().expect("body picker");
+        d_body.active = 2;
+        d_body.pick(&h.app.session, body_sel);
+        crate::agent_chat::pick_done(&mut h.app, &d_body).expect("OK");
+        let body_id = h.app.agent_chat.pills.last().expect("body pill").id;
+
+        crate::agent_chat::start_pick(&mut h.app, Some(8));
+        let mut d_face = h.app.dialog.take().expect("face picker");
+        d_face.active = 0;
+        d_face.pick(&h.app.session, face_sel);
+        crate::agent_chat::pick_done(&mut h.app, &d_face).expect("OK");
+        let face_id = h.app.agent_chat.pills.last().expect("face pill").id;
+
+        // Repeat the face pill and prepend a stray unknown marker.
+        h.app.agent_chat.input = format!("«99: unknown» {} and «{face_id}: repeat»", h.app.agent_chat.input);
+        let multi = h.call("document.selection", json!({}));
+        let multi_picked = multi["result"]["picked_context"].as_array().expect("two pills");
+        assert_eq!(multi_picked.len(), 2, "{multi}");
+        assert_eq!(multi_picked[0]["id"], 1);
+        assert_eq!(multi_picked[0]["items"][0]["names"], json!([face_name]));
+        assert_eq!(multi_picked[1]["id"], 2);
+        assert_eq!(multi_picked[1]["items"][0]["label"], "Body1");
+        assert_ne!(face_id, body_id);
     }
 }

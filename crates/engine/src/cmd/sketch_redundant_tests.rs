@@ -3,8 +3,9 @@
 //! are kept (and reported as redundant) or not added at all; only constraints that conflict
 //! with the sketch are refused.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -358,6 +359,34 @@ fn a_radius_dimension_on_each_of_two_arcs_that_share_a_centre_is_driving() {
     let r1 = run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius"}));
     assert_ne!(r1["redundant"], true, "{r1}");
     assert_ne!(r1["driven"], true, "{r1}");
+    let rep = report(&s);
+    assert!(rep.ok(), "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+}
+
+/// #21119: two half circles that share a centre, with chords that are not perpendicular. The
+/// lifts of the arcs that use the centre add up, and the sum can be parallel to one of the
+/// chords: the centre would stay on that chord, where the radius of the arc over it is at a
+/// turning point again, and the radius dimension on it would be called redundant. The centre
+/// leaves every chord it lies on, and the radius dimension on the first arc drives.
+#[test]
+fn a_radius_dimension_on_an_arc_whose_shared_centre_lifts_onto_its_chord_is_driving() {
+    let mut s = new_sketch();
+    // The line of the first chord, and the half circle over it: the centre at the origin, the
+    // radius 8.
+    run(&mut s, "sketch.line", json!({"points": [[-8, 0], [8, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 0], "end": [-8, 0]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 16}));
+    // The half circle over the line from (-8, 6) to (8, -6), with the same centre: its radius
+    // is 10 and its chord is not perpendicular to the first one.
+    run(&mut s, "sketch.arc.center_point", json!({"center": "a1.center", "start": [-8, 6], "end": [8, -6]}));
+    // The second arc's radius first: both arcs are on their chord then, and the lift the
+    // analysis makes is the one of both.
+    run(&mut s, "sketch.dimension", json!({"entities": ["a2"], "type": "radius"}));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius"}));
+    assert_ne!(r["redundant"], true, "{r}");
+    assert_ne!(r["driven"], true, "{r}");
     let rep = report(&s);
     assert!(rep.ok(), "{rep:?}");
     assert!(rep.redundant.is_empty(), "{rep:?}");

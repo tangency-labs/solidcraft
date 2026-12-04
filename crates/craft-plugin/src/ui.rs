@@ -7,7 +7,12 @@ use serde_json::Value;
 
 use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plain, valid_command_name, valid_id};
 
-pub const UI_VERSION: u32 = 1;
+#[path = "ui_controls.rs"]
+mod controls;
+pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
+
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
+pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
@@ -39,7 +44,16 @@ pub struct PanelSpec {
     pub id: String,
     pub title: String,
     pub zones: Vec<DockZone>,
+    /// `false` keeps the panel out of the dock until the plugin calls `show-panel(id, true)`.
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub initially_visible: bool,
     pub layout: Layout,
+}
+fn shown() -> bool {
+    true
+}
+fn is_shown(value: &bool) -> bool {
+    *value
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -75,6 +89,8 @@ pub enum Widget {
     Text(String),
     Progress(String),
     EmptyState(String),
+    /// A tree of the app's own UI kit controls (UI version 2).
+    Controls(ControlsSpec),
     Unknown,
 }
 impl<'de> Deserialize<'de> for Widget {
@@ -100,6 +116,7 @@ impl<'de> Deserialize<'de> for Widget {
             "text" => serde_json::from_value(payload).map(Self::Text),
             "progress" => serde_json::from_value(payload).map(Self::Progress),
             "empty-state" => serde_json::from_value(payload).map(Self::EmptyState),
+            "controls" => serde_json::from_value(payload).map(Self::Controls),
             _ => Ok(Self::Unknown),
         };
         result.map_err(serde::de::Error::custom)
@@ -441,6 +458,14 @@ impl Declarations {
                 return Err(invalid("runtime.ui.panels.zones", "distinct dock zones required"));
             }
             panel.layout.validate(runtime)?;
+            let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();
+            if controls > 0 && self.ui_version < CONTROLS_SINCE {
+                return Err(invalid("runtime.ui.ui_version", "a controls widget needs ui_version 2"));
+            }
+            // Node ids, handles and events are per panel, so a panel has one tree.
+            if controls > 1 {
+                return Err(invalid("runtime.ui.controls", "at most one controls widget per panel"));
+            }
         }
         ids.clear();
         for workspace in &self.workspaces {
@@ -486,6 +511,7 @@ impl Declarations {
                 table.on_select.as_deref()
             }
             (Widget::Table(table), EventKind::Edit) if event.path == table.bind => table.on_edit.as_deref(),
+            (Widget::Controls(controls), _) => controls.entry_for(event),
             _ => None,
         }
         .ok_or_else(|| invalid("ui.event", "the widget has no declared action for this event"))?;
@@ -507,6 +533,8 @@ impl Layout {
                 Widget::Toolbar(buttons) => buttons.len(),
                 Widget::Form(form) => form.fields.len(),
                 Widget::Table(table) => table.columns.len(),
+                // serde_json's recursion limit bounds the walk before validation.
+                Widget::Controls(controls) => controls.count().saturating_sub(1),
                 _ => 0,
             })
         });
@@ -632,6 +660,7 @@ impl Layout {
                 return Err(invalid("runtime.ui.text", "at most 4096 printable bytes"));
             }
             Some(Widget::Progress(path)) => check_path(path)?,
+            Some(Widget::Controls(controls)) => controls.validate(runtime)?,
             Some(Widget::Tabs(tabs)) if tabs.iter().any(|tab| !plain(&tab.label, 240)) => {
                 return Err(invalid("runtime.ui.tabs", "printable labels required"));
             }

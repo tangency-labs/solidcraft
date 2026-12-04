@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod batch_report;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
@@ -40,8 +41,11 @@ pub use options::STRUCTURED_FLAG;
 pub use server::MAX_RESOURCE_SUBSCRIPTIONS;
 pub use server::NotificationSink;
 pub use server::Server;
+pub use skill_reference::skill_file;
+pub use skill_reference::skills;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use tools::ASSISTANT_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
 pub use tools::call_tool;

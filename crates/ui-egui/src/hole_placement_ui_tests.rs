@@ -8,12 +8,12 @@
 //! looks the face up once for every point near the cursor.
 
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, SPoint};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
@@ -30,6 +30,13 @@ fn personal_preset_harness() -> Harness {
     h.step(&json!({"click":{"handle":"dialog:section:hole_presets.title"}})).unwrap();
     h.frames(2);
     h
+}
+
+/// A preset rename or failed recall may update the preset picker and its message.
+fn hole_draft(h: &Harness) -> String {
+    let mut dialog = h.app.dialog.clone().unwrap();
+    dialog.personal_presets = None;
+    format!("{dialog:?}")
 }
 
 fn preset_name(h: &mut Harness, name: &str) {
@@ -196,13 +203,13 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     save_preset(&mut h, "Workshop");
     let bank = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
     let document = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     for action in ["Save new", "Rename"] {
         h.step(&json!({"widget":action})).unwrap();
         preset_name(&mut h, "Discard this");
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), bank);
-        assert_eq!(format!("{:?}", h.app.dialog), form);
+        assert_eq!(hole_draft(&h), form);
     }
     h.step(&json!({"widget":"Save new"})).unwrap();
     h.step(&json!({"key":"Escape"})).unwrap();
@@ -226,7 +233,7 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     assert!(h.app.dialog.is_some(), "Enter confirms the name, never applies the Hole");
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap()[0]["name"], "Renamed");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), document);
-    assert_eq!(format!("{:?}", h.app.dialog), form);
+    assert_eq!(hole_draft(&h), form);
 }
 
 #[test]
@@ -299,9 +306,9 @@ fn hole_presets_unknown_options_refuse_automatic_recall_without_changing_any_hol
         *diameter = "9 mm".into();
     }
     let before = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     choose_preset(&mut h, "Future");
-    assert_eq!(format!("{:?}", h.app.dialog), form, "unsupported options must not partially change the draft");
+    assert_eq!(hole_draft(&h), form, "unsupported options must not partially change the draft");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before);
     h.step(&json!({"expect":{"shown":"This preset uses thread options that this version cannot recall."}})).unwrap();
     h.step(&json!({"widget":"Rename"})).unwrap();
@@ -1022,9 +1029,9 @@ fn combined_recessed_point_presets_keep_partial_depth_across_units_and_legacy_de
         let mut future = stored;
         future[0]["thread_options"]["starts"] = json!(2);
         h.app.preferences.hole_presets = serde_json::from_value(future).unwrap();
-        let draft = format!("{:?}", h.app.dialog);
+        let draft = hole_draft(&h);
         choose_preset(&mut h, "Combined point");
-        assert_eq!(format!("{:?}", h.app.dialog), draft, "unknown options must refuse before changing any bottom/thread field");
+        assert_eq!(hole_draft(&h), draft, "unknown options must refuse before changing any bottom/thread field");
     }
 }
 

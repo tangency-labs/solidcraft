@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-io"
 description = "SolidCraft file formats: designs (JSON), STL, OBJ, STEP, IGES, 3MF and glTF, and FreeCAD/Rhino import"
 version.workspace = true
@@ -15,7 +17,8 @@ dxf-legacy-baseline-tests = []
 trust-unknown-source = []
 
 [dependencies]
-solidcore-record = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
@@ -39,10 +42,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 chardetng = { workspace = true }
 encoding_rs = { workspace = true }
-# FreeCAD and Rhino import (pure Rust, so the browser build has it too).
-cadmpeg-core = { workspace = true }
-cadmpeg-ir = { workspace = true }
-cadmpeg-registry = { workspace = true }
+# FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
+solidcraft-cadmpeg = { workspace = true }
 # Sheet PNGs (src/paper/png.rs).
 png = { workspace = true }
 tiny-skia = { workspace = true }

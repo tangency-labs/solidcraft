@@ -1579,6 +1579,139 @@ pub(super) fn surface_surface_rust(input: &SurfaceSurface) -> Result<Output, Har
 mod tests {
     use super::output;
 
+    #[test]
+    fn round_rail_stays_on_the_support_at_a_collapsed_end() {
+        use solidcore::math::Point3;
+        use solidcore::query::api_queries::edge_trim_gap_bound;
+        use solidcore::topology::brep::{p1, p2::is_manifold_solid};
+        use solidcore::topology::edge;
+        use solidcore::Kernel;
+
+        let case = crate::case::regression_case(
+            &super::super::Runner,
+            "stubs4-degenerate-brepForFillet2-e5-r0.5",
+        );
+        let inputs: super::super::Inputs = case.parse().expect("round inputs");
+        let input = inputs.real_solid.expect("real solid");
+        let mut k = Kernel::default();
+        let mut body = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &body, &input)
+            .ok()
+            .expect("selected edge");
+        super::apply(&mut k, &mut body, &edges, &input).expect("ordinary round");
+        assert!(is_manifold_solid(&body).unwrap());
+
+        let rail = p1::edges(&body, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                let record = body.edge(e).unwrap();
+                let Some(curve) = &record.curve else {
+                    return false;
+                };
+                let [start, end] = [record.interval.min(), record.interval.max()]
+                    .map(|u| curve.evaluate_point(&k, u).unwrap());
+                let at_corner = |p: Point3| p.distance(Point3::new(-4.0, 2.0, 22.0)) < 1e-5;
+                let at_other_end = |p: Point3| {
+                    (p.x - 12.0).abs() < 1e-5 && p.z.abs() < 1e-5 && (0.3..0.4).contains(&p.y)
+                };
+                (at_corner(start) && at_other_end(end)) || (at_corner(end) && at_other_end(start))
+            })
+            .expect("contact rail ending on the support boundary");
+        let tolerance = 4e-5;
+        let bound = edge_trim_gap_bound(&k, &body, rail, tolerance)
+            .expect("trim evaluation")
+            .expect("both trim curves meet the rail within the target tolerance");
+        assert!(bound <= tolerance, "trim gap {bound:e}");
+        assert!(edge::tolerance(&body, rail).unwrap() <= 2.0 * tolerance);
+    }
+
+    #[test]
+    fn round_holds_its_radius_on_the_extension_used_for_trimming() {
+        use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
+        use solidcore::blend::fillet_geom::p1::FilletSurfaceStorage;
+        use solidcore::surface::surface::SurfaceKind;
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        use solidcore::topology::brep::{p1, p2::is_manifold_solid};
+        use solidcore::Kernel;
+
+        let case = crate::case::regression_case(
+            &super::super::Runner,
+            "stubs4-degenerate-brepForFillet2-e7-r0.5",
+        );
+        let inputs: super::super::Inputs = case.parse().expect("round inputs");
+        let input = inputs.real_solid.expect("real solid");
+        let mut k = Kernel::default();
+        let mut body = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &body, &input)
+            .ok()
+            .expect("selected edge");
+        super::apply(&mut k, &mut body, &edges, &input).expect("ordinary round");
+        assert!(is_manifold_solid(&body).unwrap());
+        let lines = check_brep(&mut k, &mut body, CheckLevel::Level2)
+            .expect("check round")
+            .lines();
+        assert!(lines.is_empty(), "Level 2: {lines:?}");
+        let kept_end = body
+            .face(p1::faces(&body, None).unwrap()[7])
+            .unwrap()
+            .uv_domain
+            .max()
+            .x;
+
+        let mut source = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &source, &input)
+            .ok()
+            .expect("selected edge");
+        let mut session = FilletSession::new(&mut k, &mut source).unwrap();
+        session
+            .prepare_constant_radius_edges(
+                &mut k,
+                &edges,
+                input.radius,
+                input.xsect,
+                input.continuity,
+                input.thumbweight,
+            )
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.process_smooth_edge_sequences(&mut k).unwrap();
+        session.create_corner_vertices(&mut k).unwrap();
+        session.adjust_corner_topology(&mut k).unwrap();
+        session.calculate_solver_geometry(&mut k).unwrap();
+        let Some(FilletObject::Solver(id)) = session.executive().solvers.first().copied() else {
+            panic!("the round uses a solver");
+        };
+        let solver = session.solver(id).unwrap().base();
+        let geom = session.pseudo_brep().geom(solver.fillet_geoms[0]).unwrap();
+        let centre = geom.center_line_curve.as_ref().expect("traced spine");
+        let Some(FilletSurfaceStorage::Owned(skin)) = &geom.fillet_surface else {
+            panic!("the solver holds its untrimmed skin");
+        };
+        let SurfaceKind::BSpline(net) = skin.kind() else {
+            panic!("the round is a skinned spline");
+        };
+        let full = net.natural_uv_domain();
+        let extension = full.max().x - kept_end;
+        assert!(extension > 10.0, "trimmed away a substantial extension");
+        let radius_tolerance = 4e-5;
+        assert!(solver.approx_tol_3d <= radius_tolerance);
+        for i in 0..=96 {
+            let u = kept_end + extension * (f64::from(i) / 96.0);
+            let c = centre.evaluate_point(&k, u).unwrap();
+            for j in 0..=8 {
+                let v = full.evaluate(0.0, f64::from(j) / 8.0).y;
+                let uv = solidcore::math::Point2::new(u, v);
+                let p = skin.evaluate_point(&k, uv).unwrap();
+                let error = (p.distance(c) - input.radius).abs();
+                assert!(
+                    error <= radius_tolerance,
+                    "radius error {error:e} at ({u}, {v}), on the pre-trim extension"
+                );
+            }
+        }
+    }
+
     fn variable_input() -> super::RealSolid {
         serde_json::from_value(serde_json::json!({
             "dimensions": [10,20,30], "radius": 0.5, "radius_end": 2.0,
@@ -3541,11 +3674,9 @@ mod found_sphere_certificates {
     /// The rows of the classified trims (#20179): their result body holds five UV trims the
     /// file's read makes when it classifies on the cone face [`TRIM_FACE`] (the face has loop
     /// uses, so the read point-tests there and `CreateUVTrimCurves` makes its missing trims),
-    /// and the fillet keeps them.
-    const TRIM_ROWS: [&str; 6] = [
-        "stubs4-delete-edge-sphere_diff_3cylinders-e2-r0.1",
-        "stubs4-delete-edge-sphere_diff_3cylinders-e5-r0.1",
-        "stubs4-delete-edge-sphere_diff_3cylinders-e5-r0.5",
+    /// and the fillet keeps them. (The rim rounds `e2` and `e5` left these rows when the
+    /// fillet trace began to match its end point across the cone's seam, #17218: they build.)
+    const TRIM_ROWS: [&str; 3] = [
         "sweep4-native-crash-sphere_diff_3cylinders-e30-r0.1",
         "sweep4-sphere_diff_3cylinders-all-r0.1",
         "sweep5-sphere_diff_3cylinders-e29-r1.0",
@@ -4303,38 +4434,30 @@ mod wr459_sphere_rows {
         }
 
         shares_the_target_boundary(name, &target, &body);
-        // the target's own failures: the cone faces 4, 5 and 7 near their seams (edgeuse
-        // 142's trim failures went with the clamped-sliver drop rule, #21353, which leaves
-        // the trim's folded end span out on read)
+        // the target has no Level 2 failures now: edgeuse 142's trim failures went with the
+        // clamped-sliver drop rule (#21353), and the three false "Face Near missing Seam"
+        // reports on swapped-UV cone faces 4, 5 and 7 cleared when `ruling_frame` /
+        // `native_curve_in_strip` handled `swap_uv` and trimmed canonical seam lines
+        // (`cf933eb06a`)
         let target_failures = failures(&mut target.clone_standing_for_self().unwrap());
-        assert_eq!(
-            target_failures,
-            [(SEAM, Some((FACE, 4))), (SEAM, Some((FACE, 5))), (SEAM, Some((FACE, 7)))],
-            "{name}: the target's Level 2 failures"
+        assert!(
+            target_failures.is_empty(),
+            "{name}: the target's Level 2 failures: {target_failures:?}"
         );
 
-        // the kept boundary adds no failure: main's, less every seam near miss on a sphere
-        // face (the vertices above, now on the seam; on e4 main's sphere face 0 is one of
-        // the two patches), and no seam near miss on the added patch. On e4 the round's
-        // rail runs on the target's cone face 5 (face 9 here), whose B-spline seam lies
-        // 2^-20 off the sphere's: the target near-misses it, and with the rail's end vertex
-        // on the sphere's seam the result keeps that near miss of the target (on e1 it is
-        // the `cone` of `shared`, on main too); so the body near-misses no more faces than
-        // the target does
+        // the kept boundary adds no failure: main's, less every seam near miss (the sphere
+        // face vertices above, now on the seam per #21421, and the swapped-UV cone faces'
+        // false seam near misses cleared by `cf933eb06a`), leaving only main's "Bad Repeated
+        // CPts" entries on the round's rails
         let mut want: Vec<Failure> = row
             .main_failures
             .iter()
             .copied()
-            .filter(|&(label, key)| {
-                !(label == SEAM
-                    && key.is_some_and(|(space, i)| {
-                        space == FACE && is_sphere(&body, FaceId::from_index(i as u32))
-                    }))
-            })
+            .filter(|&(label, _)| label != SEAM)
             .collect();
         want.sort();
         let removed = row.main_failures.len() - want.len();
-        assert_eq!(removed, usize::from(name.contains("-e4-")), "{name}: main's sphere failures");
+        assert_eq!(removed, 3, "{name}: main's seam failures");
         if name.contains("-e4-") {
             let (cone, target_cone) = (FaceId::from_index(9), FaceId::from_index(5));
             assert_eq!(
@@ -4342,9 +4465,6 @@ mod wr459_sphere_rows {
                 geometry_text(&target, target_cone).replace("swap_uv: true", "swap_uv: false"),
                 "{name}: face 9 is not the target's face 5"
             );
-            assert!(target_failures.contains(&(SEAM, Some((FACE, 5)))), "{name}");
-            want.push((SEAM, Some((FACE, 9))));
-            want.sort();
         }
         let got = failures(&mut body);
         assert_eq!(got, want, "{name}: Level 2 failures");

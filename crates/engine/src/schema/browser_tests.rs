@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
@@ -94,7 +95,7 @@ fn find_strict_keeps_todays_errors() {
         ("browser.find", json!({"kinds": ["bodies"]})),
         ("browser.find", json!({"kinds": [1]})),
         ("browser.find", json!({"kinds": [null]})),
-        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body"]})),
+        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body"]})),
     ]);
 }
 
@@ -137,6 +138,30 @@ fn find_replies_match_the_output_schema() {
     bad = ok.clone();
     bad.as_object_mut().map(|o| o.remove("total"));
     assert!(!conforms(schema, schema, &bad), "{bad}");
+}
+
+#[test]
+fn find_canvas_replies_match_the_output_schema() {
+    let schema = output_schema_for::<FindResult>();
+    let schema = schema.as_value();
+    let mut s = Session::default();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(40u32.to_be_bytes());
+    png.extend(20u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data = crate::tests::image_file(&png);
+    s.execute("canvas.insert", &json!({"path": data, "plane": "XY", "width": 80, "name": "Blueprint"})).unwrap_or_else(|e| panic!("{e}"));
+    s.param_check = ParamCheck::Warn;
+    for p in [
+        json!({"kinds": ["canvas"]}),
+        json!({"text": "blue", "kinds": ["sketch", "body", "component", "construction", "joint", "canvas", "feature"]}),
+    ] {
+        let r = s.execute("browser.find", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["found"][0]["kind"], "canvas");
+    }
 }
 
 #[test]
@@ -317,6 +342,13 @@ fn the_visibility_reply_type_matches_the_design_s() {
         shown_dimensions: vec![8],
         locked_bodies: vec!["B".into()],
         hidden_folders: vec!["c0/bodies".into()],
+        opacity: {
+            let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
+            opacity.set_body("A", 40);
+            opacity.set_placement(&[1, 2], 0);
+            opacity.into()
+        },
+        disabled_occurrences: vec![vec![1, 9]],
         // Never saved, so the reply leaves it out too.
         before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
@@ -384,6 +416,23 @@ fn browser_commands_reply_with_their_schemas() {
         assert!(r["visibility"].is_object(), "{p}: {r}");
         assert_eq!(r.get("isolated").is_some(), p.get("isolate").is_some(), "{p}: {r}");
         assert_eq!(r.get("changed").is_some(), p.get("isolate").is_none(), "{p}: {r}");
+    }
+    let opaque = output_schema_for::<crate::schema::browser::BrowserOpacityResult>;
+    for (p, set) in
+        [(json!({"percent": 40, "bodies": ["A"], "paths": [[occ]]}), true), (json!({"percent": 100, "bodies": ["A"], "paths": [[occ]]}), false)]
+    {
+        let r = run("browser.opacity", p.clone(), opaque());
+        assert_eq!(r["opacity"].get("bodies").is_some(), set, "{p}: {r}");
+        assert_eq!(r["opacity"].get("placements").is_some(), set, "{p}: {r}");
+    }
+    // Enable/Disable, both ways (#23999).
+    for enabled in [false, true] {
+        let r = run(
+            "occurrence.enable",
+            json!({"paths": [[occ]], "enabled": enabled}),
+            output_schema_for::<crate::schema::browser::OccurrenceEnableResult>(),
+        );
+        assert_eq!(r["changed"], 1, "{r}");
     }
     let fold = output_schema_for::<BrowserFoldResult>;
     for (id, p, open) in [

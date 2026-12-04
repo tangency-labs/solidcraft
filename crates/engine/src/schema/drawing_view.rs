@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Seg2;
 use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Beside, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
@@ -637,6 +638,13 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "f64")]
     pub reference_shown_percent: Option<f64>,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise (#13044): any angle,
+    /// kept as 0 up to 360 to 0.01°; 0 turns it back. Its lines, dimensions, notes and balloons turn with
+    /// it, the way it looks doesn't, and a view lined up with it, or it with its parent, is placed apart
+    /// where it is.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "f64")]
+    pub rotation: Option<f64>,
     /// A base view's direction.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
@@ -653,6 +661,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "LabelSet")]
     pub label: Option<LabelSet>,
+    /// A pictorial view's axonometry.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "AxonometryParam")]
+    pub axonometry: Option<AxonometryParam>,
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).
@@ -859,6 +871,9 @@ pub struct InspectResult {
     /// The side of its parent an auxiliary view sits on: a unit `[dx, dy]` on the parent's paper.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toward: Option<[f64; 2]>,
+    /// A pictorial view's axonometry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axonometry: Option<AxonometryParam>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
@@ -873,6 +888,8 @@ pub struct InspectResult {
     /// now. Empty when the design places nothing it can read (`extents.provenance` says why).
     pub bodies: Vec<ViewBodyResult>,
     pub reference_shown_percent: f64,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise: 0 unturned.
+    pub rotation: f64,
     /// Where it sits on its sheet: its extents grown by `reference_shown_percent`, at its scale,
     /// with the model's middle on its centre; a placeholder 20 mm each way when there's nothing to measure.
     pub boundary_mm: BoxResult,
@@ -1115,6 +1132,20 @@ pub struct ProjectedParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
+    /// A pictorial view's axonometry (isometric when not given); refused with a side.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxonometryParam")]
+    pub axonometry: Option<AxonometryParam>,
+}
+
+/// How an auxiliary view looks at the edge or face it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxiliaryMode {
+    /// Folded from its parent, square to the edge or along an edge-on face's normal.
+    Folded,
+    /// Looking along the edge or the face's normal.
+    AlongReference,
 }
 
 /// What `drawing.view.auxiliary` takes: its parent, the edge or the face it looks square to (one of
@@ -1124,6 +1155,12 @@ pub struct ProjectedParams {
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
     pub parent: ViewIdParam,
+    /// `folded` (when not given): the view looks square to the edge or along the normal of an
+    /// edge-on face, as its parent folds. `along_reference`: the view looks along the edge (seen
+    /// end-on) or square onto the face (at its true shape), whichever way the parent sees it.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AuxiliaryMode")]
+    pub mode: Option<AuxiliaryMode>,
     /// A straight edge the parent shows as a line: the view looks square to it, so it shows at its
     /// true length.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1207,15 +1244,36 @@ impl JsonSchema for SideParam {
         let sides = ProjectedSide::ALL.map(Beside::Side).into_iter();
         let names: Vec<Value> = sides.chain(Diagonal::ALL.map(Beside::Diagonal)).filter_map(|s| serde_json::to_value(s).ok()).collect();
         json_schema!({
-            "description": "Where it sits by its parent: left, right, above or below for a projected view (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for an isometric (pictorial) view on that diagonal.",
+            "description": "Where it sits by its parent: left, right, above or below for a projected view (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for a pictorial view on that diagonal (isometric unless an axonometry is given).",
             "type": "string",
             "enum": names
         })
     }
 }
 
-/// What `drawing.view.projection_for` takes: the parent, and a point by its offset from the
-/// parent's centre.
+/// Which axonometry a pictorial view is (ISO 5456-3 §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct AxonometryParam(pub Axonometry);
+
+impl JsonSchema for AxonometryParam {
+    fn schema_name() -> Cow<'static, str> {
+        "Axonometry".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let scales = json!({"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 3, "maxItems": 3});
+        json_schema!({
+            "description": "A pictorial view's axonometry: isometric (the default: its parent's paper x, paper y and depth at one scale), dimetric (ISO 5456-3's: the depth at half, for a view of main importance), or {scales: [x, y, depth]}, any three scales in proportion (a trimetric view's; each squared at most the other two squared together).",
+            "oneOf": [
+                {"type": "string", "enum": ["isometric", "dimetric"]},
+                {"type": "object", "properties": {"scales": scales}, "required": ["scales"], "additionalProperties": false}
+            ]
+        })
+    }
+}
+
+/// What `drawing.view.projection_for` takes: the parent, a point by its offset from the parent's
+/// centre, and the axonometry of a pictorial view there.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -1224,12 +1282,17 @@ pub struct ProjectionForParams {
     /// The point, in paper millimetres from the parent's centre: `[dx, dy]`, each at most 10000
     /// either way.
     pub offset_mm: [f64; 2],
+    /// The axonometry of the pictorial view a diagonal gives (isometric when not given); a side's
+    /// view has none.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxonometryParam")]
+    pub axonometry: Option<AxonometryParam>,
 }
 
 /// What `drawing.view.projection_for` returns: the view `drawing.view.projected` would make there.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProjectionForResult {
-    /// `orthographic` (a projected view, lined up), `pictorial` (an isometric view, placed apart) or
+    /// `orthographic` (a projected view, lined up), `pictorial` (a pictorial view, placed apart) or
     /// `none`.
     pub kind: &'static str,
     /// Where it would sit, as `drawing.view.projected`'s `side` takes it.

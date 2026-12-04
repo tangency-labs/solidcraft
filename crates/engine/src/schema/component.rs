@@ -12,7 +12,7 @@ use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
-use super::types::{AngleExpr, IdOrName, LengthExpr, Point3, PointExpr3, not_blank_pattern, present};
+use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, not_blank_pattern, present};
 use crate::params;
 
 /// Edit a linked component's design in place. In the app window: open the design it links in a
@@ -239,8 +239,8 @@ impl<'de> Deserialize<'de> for AlignPlaneParam {
                 if let Some(origin) = o.get("origin") {
                     PointExpr3::deserialize(origin).map_err(|_| D::Error::custom("plane `origin` must be [x, y, z]"))?;
                 }
-                let has_xy = o.get("x_dir").and_then(params::vec3).is_some() && o.get("y_dir").and_then(params::vec3).is_some();
-                let has_n = o.get("normal").and_then(params::vec3).is_some();
+                let has_xy = o.get("x_dir").and_then(params::direction3).is_some() && o.get("y_dir").and_then(params::direction3).is_some();
+                let has_n = o.get("normal").and_then(params::direction3).is_some();
                 if has_xy || has_n { Ok(AlignPlaneParam(v)) } else { Err(D::Error::custom("plane needs x_dir and y_dir, or normal")) }
             }
             _ => Err(D::Error::custom("must be XY, XZ, YZ, a construction plane name or id, or {origin, normal}")),
@@ -253,7 +253,7 @@ impl JsonSchema for AlignPlaneParam {
         "AlignPlane".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let expr_point = generator.subschema_for::<PointExpr3>();
         json_schema!({
             "description": "XY, XZ, YZ, a construction plane name or feature id, or an explicit plane {origin?, normal} / {origin?, x_dir, y_dir}.",
@@ -262,12 +262,12 @@ impl JsonSchema for AlignPlaneParam {
                 {"type": "integer", "minimum": 0, "maximum": u64::MAX},
                 json!({
                     "type": "object",
-                    "properties": {"origin": expr_point.clone(), "normal": point.clone()},
+                    "properties": {"origin": expr_point.clone(), "normal": direction.clone()},
                     "required": ["normal"]
                 }),
                 json!({
                     "type": "object",
-                    "properties": {"origin": expr_point, "x_dir": point.clone(), "y_dir": point},
+                    "properties": {"origin": expr_point, "x_dir": direction.clone(), "y_dir": direction},
                     "required": ["x_dir", "y_dir"]
                 })
             ]
@@ -907,6 +907,10 @@ pub struct ComponentNode {
     pub occurrences: Vec<PlacementEntry>,
     /// The placements it holds.
     pub children: Vec<ChildEntry>,
+    /// The linked component that keeps this one for a component of its linked design (see
+    /// `component.links`): it is changed in that design, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u64>,
 }
 
 /// What `component.list` returns.
@@ -1019,6 +1023,16 @@ pub struct TotalProperties {
     pub first_moment_g_mm: Vec3,
     /// The inertia tensor about the centre of mass, in world axes (g·mm²); null when it is not known.
     pub inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    /// Present only when `inertia_g_mm2` is null because some closed bodies' meshes do not close
+    /// (`inertia_omitted_bodies` names them): the tensor of the closed bodies whose inertia is
+    /// known, in world axes (g·mm²), about the same point as `inertia_g_mm2` would be (the centre
+    /// of mass of ALL the closed bodies, the omitted ones included). The full tensor is this one
+    /// plus the omitted bodies' own terms about that point. Never a substitute for the inertia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    /// The closed bodies whose inertia is unknown; omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
     /// The principal moments, smallest first (g·mm²).
     pub principal_moments_g_mm2: Option<[f64; 3]>,
     /// The principal axes: unit vectors, right-handed.
@@ -1045,8 +1059,19 @@ pub struct PhysicalProperties {
     pub descendants: bool,
     pub placement_count: usize,
     pub body_count: usize,
+    /// The bodies measured. A body that could not be measured (a degenerate or zero-volume
+    /// body: "nonpositive mass or volume") is not listed: `unmeasured_bodies` and `warnings`
+    /// name it.
     pub bodies: Vec<BodyProperties>,
     pub total: TotalProperties,
+    /// What was left out and why, one line per body that could not be measured. Omitted when
+    /// every body measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The bodies left out of every figure because the kernel could not measure them (not
+    /// counted in `total.open_bodies_skipped`). Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_bodies: Vec<String>,
 }
 
 /// What `component.properties` returns.
@@ -1216,6 +1241,25 @@ pub struct CycleColorParams {
     pub component: Option<ComponentRef>,
 }
 
+/// Give a component a colour of its own, or put it back to the automatic one
+/// (`component.set_color`). The colour is shared by every instance of the component and is
+/// separate from its appearances. Unlike `component.cycle_color` this leaves the Component Colors
+/// switch as the user set it: the Browser marks a component that has a colour of its own whether
+/// or not the 3D view tints its bodies (#16677).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = component_required)]
+pub struct SetColorParams {
+    // Optional in the type and required in the schema (`component_required`).
+    /// The component, by id or name.
+    #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentRef")]
+    pub component: Option<ComponentRef>,
+    /// The colour of its own, `"#rrggbb"` or `[r, g, b]` (0–255). `null`, or left out, puts the
+    /// component back to the automatic colour of its place in the palette.
+    #[serde(default)]
+    pub color: Option<crate::schema::appearance::ColorParam>,
+}
+
 /// What both commands return: the component they changed and how its history sits now.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HistoryVisibilityResult {
@@ -1235,6 +1279,22 @@ pub struct CycleColorResult {
     pub component: u64,
     /// Its identification colour now, as red, green and blue.
     pub color: [u8; 3],
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `component.set_color` returns: the component it changed, the identification colour it
+/// shows now, and whether that colour is its own.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetColorResult {
+    /// The component, by id.
+    pub component: u64,
+    /// Its identification colour now, as red, green and blue.
+    pub color: [u8; 3],
+    /// Whether the colour is the component's own. False: the automatic colour of its place in
+    /// the palette.
+    pub own: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1305,14 +1365,14 @@ fn move_point_value<E: serde::de::Error>(value: Value, key: &str, coordinate: bo
 }
 
 macro_rules! move_point {
-    ($name:ident, $key:literal, $coordinate:literal) => {
-        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point3>, D::Error> {
-            move_point_key(d, $key, $coordinate)
+    ($name:ident, $key:literal, $coordinate:literal, $ty:ident) => {
+        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<$ty>, D::Error> {
+            move_point_key(d, $key, $coordinate).map(|p| p.map(|p| $ty(p.0)))
         }
     };
 }
 
-move_point!(translate_key, "translate", true);
+move_point!(translate_key, "translate", true, Move3);
 
 /// `occurrence.move`'s `translate`: three numbers, or three entries of which some are length
 /// expressions (#8192). Whether the expressions work out is the handler's to say.
@@ -1331,7 +1391,7 @@ fn move_translate_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MoveTran
     }
     move_point_value::<D::Error>(v, "translate", true).map(|p| p.map(MoveTranslate::Point))
 }
-move_point!(axis_key, "axis", false);
+move_point!(axis_key, "axis", false, Direction3);
 
 /// `occurrence.move`'s `origin`, as `translate`: three numbers or length expressions (#8192).
 fn move_origin_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MoveTranslate>, D::Error> {
@@ -1343,8 +1403,8 @@ fn move_origin_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MoveTransla
     }
     move_point_value::<D::Error>(v, "origin", true).map(|p| p.map(MoveTranslate::Point))
 }
-move_point!(at_key, "at", true);
-move_point!(point_key, "point", true);
+move_point!(at_key, "at", true, Point3);
+move_point!(point_key, "point", true, Point3);
 
 /// A placement path as `placing::parent_path` and `component.move_bodies` read `parent_path`,
 /// `component_path` and `from_path`: up to 64 occurrence ids (none is the design itself).
@@ -1651,7 +1711,7 @@ pub struct CapturedMoveParam {
     pub origin: Option<[LengthExpr; 3]>,
     /// Optional rotation axis `[x, y, z]` (default `[0, 0, 1]`).
     #[serde(default)]
-    pub rotate_axis: Option<Point3>,
+    pub rotate_axis: Option<Direction3>,
     /// Optional rotation angle (degrees if numeric, or angle expression like `"30 deg"`).
     #[serde(default)]
     pub angle: Option<AngleExpr>,
@@ -1804,8 +1864,8 @@ pub struct CopyKeys {
     pub parent: Option<ComponentRef>,
     /// Move the copy by this much, in mm (up to 1e9). Default: no move.
     #[serde(default, deserialize_with = "translate_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub translate: Option<Point3>,
+    #[schemars(with = "Move3")]
+    pub translate: Option<Move3>,
     /// `false`: the copy has the selected transform within its parent. `true`: it sits where the
     /// selected placement is in the world, and `translate` is along the world axes. Default:
     /// `false`.
@@ -1882,8 +1942,8 @@ pub struct PasteNewKeys {
     pub parent: Option<ComponentRef>,
     /// Move the copy by this much, in mm (up to 1e9). Default: no move.
     #[serde(default, deserialize_with = "translate_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub translate: Option<Point3>,
+    #[schemars(with = "Move3")]
+    pub translate: Option<Move3>,
     /// `false`: the copy has the source transform within its parent. `true`: it sits where the
     /// source placement is in the world, and `translate` is along the world axes. Default:
     /// `false`.
@@ -1968,8 +2028,8 @@ pub struct MoveKeys {
     pub translate: Option<MoveTranslate>,
     /// The axis to turn about, not zero when `angle` is. Default: Z. Not with `matrix`.
     #[serde(default, deserialize_with = "axis_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub axis: Option<Point3>,
+    #[schemars(with = "Direction3")]
+    pub axis: Option<Direction3>,
     /// The turn about `axis`: radians, or an angle expression. Default: 0. Not with `matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MoveAngle")]
@@ -2006,6 +2066,13 @@ pub struct MoveKeys {
     /// `true` moves a grounded occurrence, which stays grounded. Default: `false`, which refuses.
     #[serde(default)]
     pub move_grounded: Option<bool>,
+    /// `true` keeps the joints that hold the occurrence (#24112): its rigid joints are changed in
+    /// place (same names, same partners) to hold it where the move puts it, as `joint.edit`'s
+    /// `translate_world` would. A move by translation only; a joint that is not a plain rigid one
+    /// toward the fixed parts refuses the move (what the part carries follows it). One undo step.
+    /// Default: `false` (the joints put it back, `reverted`).
+    #[serde(default)]
+    pub keep_joints: Option<bool>,
     /// The transform the move starts from, in place of the occurrence's current one (what a drag
     /// in the Browser passes).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -2021,7 +2088,7 @@ pub struct MoveTo {
     pub position: Point3,
     /// The axis of its turn from the frame's axes. Default: Z.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    pub axis: Option<Point3>,
+    pub axis: Option<Direction3>,
     /// The turn about `axis`: radians, or an angle expression. Default: 0.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub angle: Option<MoveAngle>,

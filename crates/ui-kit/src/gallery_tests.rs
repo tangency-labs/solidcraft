@@ -1462,9 +1462,25 @@ pub const ELEMENTS: &[Element] = &[
     element!("grid", |ui, _| {
         Grid::new("gallery_grid").empty("Empty").show(ui, &mut GallerySheet);
     }),
+    element!("grid_compact", |ui, _| {
+        Grid::new("gallery_grid_compact").compact().empty("Empty").show(ui, &mut GallerySheet);
+    }),
     element!("table_custom", |ui, _| {
         table_custom(ui, "custom", &[Column::new("Name", 1.0)], "Empty", |ui, table| {
             table.headers(ui, |_, _| false);
+            table.add_prompt(ui, "Add parameter", "Add parameter");
+        });
+    }),
+    element!("table_compact", |ui, s| {
+        table_custom(ui, "compact_gallery", &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
+            table.compact();
+            table.headers(ui, |_, _| false);
+            table.row(ui, "width", true, |row| {
+                row.cell(|ui| text(ui, "Width", Text::Cell));
+                row.cell(|ui| {
+                    cell_editor(ui, ui.scope_id().with("compact_val"), &mut s.value, "Value", false);
+                });
+            });
             table.add_prompt(ui, "Add parameter", "Add parameter");
         });
     }),
@@ -1508,7 +1524,7 @@ pub const ELEMENTS: &[Element] = &[
     element!("table_groups", |ui, s| {
         table_custom(ui, "groups", &[Column::new("Name", 1.0).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
             table.headers(ui, |_, _| false);
-            if table.group(ui, "parameters", solidcraft_ui_text::tr("ui.table.gallery.parameters"), 2, &mut s.checked).clicked() {
+            if table.group(ui, "parameters", solidcraft_ui_text::tr_by_id("ui.table.gallery.parameters"), 2, &mut s.checked).clicked() {
                 ui.ctx().request_repaint();
             }
             if s.checked {
@@ -1521,7 +1537,7 @@ pub const ELEMENTS: &[Element] = &[
             }
             let key = ui.scope_id().with("gallery_collapsed_group");
             let mut open = ui.data_mut(|data| *data.get_temp_mut_or(key, false));
-            table.group(ui, "configurations", solidcraft_ui_text::tr("ui.table.gallery.configurations"), 1, &mut open);
+            table.group(ui, "configurations", solidcraft_ui_text::tr_by_id("ui.table.gallery.configurations"), 1, &mut open);
             ui.data_mut(|data| data.insert_temp(key, open));
             if open {
                 table.row(ui, "Default", false, |row| {
@@ -1695,6 +1711,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("name_cell_with_hint", "dialog:cell:Width", Some("dialog:cell:Width"), |ui, _| {
         name_cell_with_hint(ui, "Width", false, "Double-click to rename");
     }),
+    element!("value_cell_with_tooltip", "dialog:report:value_tip", Some("dialog:report:value_tip"), |ui, _| {
+        value_cell_with_tooltip(ui, "80.0000", "value_tip", false, "80.0000 mm");
+    }),
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
     }),
@@ -1859,11 +1878,12 @@ pub const ELEMENTS: &[Element] = &[
                     current: "One",
                     current_value: "one",
                     hint: "Search",
-                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None }],
+                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None, ..Default::default() }],
                     custom: true,
                     note: None,
                     open_group: None,
                     enabled: true,
+                    ..Default::default()
                 },
             );
         });
@@ -1961,6 +1981,11 @@ pub const ELEMENTS: &[Element] = &[
     element!("dropdown_picked", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             dropdown_picked(ui, "gallery_picked", &mut s.selected, &["One", "Two"]);
+        });
+    }),
+    element!("dropdown_grouped", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            dropdown_grouped(ui, "gallery_grouped", &mut s.selected, &["One", "Two"], &[(0, "Group")]);
         });
     }),
     element!("selection_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
@@ -2148,11 +2173,11 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("shortcut_binding", |ui, _| {
         ui.horizontal(|ui| {
-            shortcut_binding(ui, "Ctrl+Shift+PageDown", "Not assigned", true);
-            shortcut_binding(ui, "Option+Enter", "Not assigned", false);
-            shortcut_binding(ui, "Ctrl++", "Not assigned", true);
+            shortcut_binding(ui, "Ctrl+Shift+PageDown", "Add Shortcut", true);
+            shortcut_binding(ui, "Option+Enter", "Add Shortcut", false);
+            shortcut_binding(ui, "Ctrl++", "Add Shortcut", true);
         });
-        shortcut_binding(ui, "", "Not assigned", true);
+        shortcut_binding(ui, "", "Add Shortcut", true);
     }),
     element!("keyboard", |ui, _| {
         assert_eq!(keyboard(ui.ctx(), true), Action::None);
@@ -2659,6 +2684,7 @@ fn gallery_covers_every_inline_element() {
                         | "scrub_text"
                         | "scrubbed"
                         | "selection_ink"
+                        | "gradient_strip"
                 ) {
                     assert!(names.contains(name.as_str()), "{file}: {name} needs a gallery entry");
                 }
@@ -3046,4 +3072,154 @@ fn page_switch_honours_the_hosts_zero_animation_duration() {
     let target = solidcraft_ui_registry::rect_of("test:page:second").unwrap();
     assert_eq!(pill.x_range(), target.x_range());
     assert!(pill.left() > original.left());
+}
+
+#[test]
+fn shortcuts_hover_and_focus_outline_stays_inside_the_clipped_cell() {
+    let t = Tokens::get();
+    for chord in ["Ctrl+Shift+J", ""] {
+        let ctx = super::test_support::context();
+        let mut target = egui::Rect::NOTHING;
+        for pass in 0..4 {
+            let at = target.left_center() + vec2(t.space_2, 0.0);
+            let events = match pass {
+                0 => vec![],
+                1 => vec![egui::Event::PointerMoved(at)],
+                _ => vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: pass == 2,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            };
+            let mut clicked = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    let width = shortcut_binding_width(ui, chord, "Add Shortcut");
+                    let cell = egui::Rect::from_min_size(ui.next_widget_position(), vec2(width, t.control_height));
+                    ui.set_clip_rect(cell);
+                    let response = shortcut_binding(ui, chord, "Add Shortcut", true);
+                    target = response.rect;
+                    clicked = response.clicked();
+                });
+            });
+            output.textures_delta.clear();
+            if pass > 0 {
+                let rings: Vec<_> =
+                    output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == t.form_primary)).collect();
+                assert_eq!(rings.len(), 1, "{chord:?}, pass {pass}: hover/focus ring");
+                for ring in rings {
+                    let egui::Shape::Rect(shape) = &ring.shape else { unreachable!() };
+                    assert_eq!(shape.stroke_kind, egui::StrokeKind::Inside);
+                    assert!(target.contains_rect(ring.shape.visual_bounding_rect()), "the full stroke stays inside its own target");
+                    assert!(ring.clip_rect.contains_rect(ring.shape.visual_bounding_rect()), "no side is cut by the cell");
+                }
+            }
+            assert_eq!(clicked, pass == 3, "both a chord and Add Shortcut record on click");
+        }
+    }
+}
+
+#[test]
+fn shortcuts_bare_actions_never_paint_a_background_or_border() {
+    let ctx = super::test_support::context();
+    let t = Tokens::get();
+    let mut target = egui::Rect::NOTHING;
+    for hovered in [false, true] {
+        let events = if hovered { vec![egui::Event::PointerMoved(target.center())] } else { vec![] };
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            scope(ui, |ui| {
+                (target, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+                let response = bare_icon_button_at(ui, target, "undo", "Reset");
+                assert_eq!(response.hovered(), hovered);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == target && (r.fill != egui::Color32::TRANSPARENT || r.stroke.width > 0.0))));
+    }
+}
+
+/// Side-by-side regular vs compact `Grid` boards (text, editors, choice dropdowns, checks, add row)
+/// in both themes and at 100 % and 200 % UI scale, rendered on the CPU.
+/// Set `SOLIDCRAFT_COMPACT_TABLE_EVIDENCE` to a directory to keep the PNGs.
+#[test]
+fn compact_table_comparison_board_in_both_themes() {
+    use super::test_support::{raster, textures_update};
+    use std::collections::HashMap;
+    struct PinDemo;
+    impl GridSource for PinDemo {
+        fn columns(&self) -> Vec<GridColumn> {
+            vec![
+                GridColumn::new("pin", "Pin", 0.4, CellKind::ReadOnly),
+                GridColumn::new("name", "Name", 1.1, CellKind::Text).flex(),
+                GridColumn::new("dir", "Type", 1.1, CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()])).min_content_width(88.0),
+                GridColumn::new("inv", "Inv", 0.35, CellKind::Check),
+            ]
+        }
+        fn row_count(&self) -> usize {
+            20
+        }
+        fn row_key(&self, row: usize) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::Owned(format!("p{row}"))
+        }
+        fn text(&self, row: usize, col: usize) -> std::borrow::Cow<'_, str> {
+            match col {
+                0 => std::borrow::Cow::Owned((row + 1).to_string()),
+                1 => std::borrow::Cow::Owned(format!("PA{row}")),
+                2 => std::borrow::Cow::Borrowed(["Input", "Output", "Power"][row % 3]),
+                3 => std::borrow::Cow::Borrowed(if row.is_multiple_of(2) { "true" } else { "false" }),
+                _ => std::borrow::Cow::Borrowed(""),
+            }
+        }
+        fn add_row(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed("Add pin"))
+        }
+    }
+    let previous = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        for scale in [1.0_f32, 2.0_f32] {
+            let ctx = super::test_support::context();
+            ctx.set_pixels_per_point(scale);
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 440.0));
+            let mut textures = HashMap::new();
+            let mut image = None;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                    ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
+                    scope(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(12.0);
+                            for (label, id, density) in [
+                                ("Regular (36 pt rows)", "reg_board", TableDensity::Regular),
+                                ("Compact (28 pt rows)", "cmp_board", TableDensity::Compact),
+                            ] {
+                                ui.vertical(|ui| {
+                                    ui.set_width(456.0);
+                                    text(ui, label, Text::Heading(id));
+                                    egui::ScrollArea::vertical().id_salt(("board_scroll", id)).max_height(370.0).show(ui, |ui| {
+                                        Grid::new(id).density(density).show(ui, &mut PinDemo);
+                                    });
+                                });
+                                ui.add_space(16.0);
+                            }
+                        });
+                    });
+                });
+                textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+            }
+            let image = image.unwrap();
+            assert!(image.pixels().any(|p| p.0[3] != 0));
+            if let Some(dir) = std::env::var_os("SOLIDCRAFT_COMPACT_TABLE_EVIDENCE") {
+                std::fs::create_dir_all(&dir).unwrap();
+                let suffix = if scale > 1.0 { "@2x" } else { "" };
+                image.save(std::path::Path::new(&dir).join(format!("compact-table-{}{suffix}.png", if dark { "dark" } else { "light" }))).unwrap();
+            }
+        }
+    }
+    solidcraft_theme::set_dark(previous);
 }

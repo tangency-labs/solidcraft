@@ -194,7 +194,13 @@ pub fn describe(session: &Session) -> Vec<ImporterInfo> {
 pub fn import_file(session: &mut Session, importer: &Importer, path: &str, options: &Value) -> Result<ImportedDesign> {
     let consent = session.plugin_state.user.dialog_folders.take();
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-    convert(session, importer, path, options, consent.as_ref()).map_err(super::messages::named(&importer.name, Some(&file)))
+    let requested_limits = super::messages::format_limits(session, &importer.folder);
+    convert(session, importer, path, options, consent.as_ref()).map_err(super::messages::named_with_limits(
+        &importer.name,
+        Some(&file),
+        false,
+        requested_limits,
+    ))
 }
 
 /// All callers receive schema defaults for omitted options. User preferences belong to the
@@ -267,6 +273,7 @@ fn run_importer<R>(
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
+        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         let prompt = session.plugin_state.user.import_prompt.take();
         if runtime.permissions.input_folder
@@ -367,8 +374,9 @@ pub struct ImportedBytes {
 pub fn import_design_bytes(session: &mut Session, importer: &Importer, path: &str, options: &Value) -> Result<ImportedBytes> {
     let consent = session.plugin_state.user.dialog_folders.take();
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
+    let requested_limits = super::messages::format_limits(session, &importer.folder);
     let (imported, version, ()) = run_importer(session, importer, path, options, consent.as_ref(), |_, _| Ok(()))
-        .map_err(super::messages::named(&importer.name, Some(&file)))?;
+        .map_err(super::messages::named_with_limits(&importer.name, Some(&file), false, requested_limits))?;
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     let notes = {
         let report = &imported.report;
@@ -392,7 +400,7 @@ fn convert(
     let (imported, _, fresh) = run_importer(session, importer, path, options, consent, |session, imported| -> Result<Session> {
         #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            let mut doc = solidcraft_io::read_design(&imported.design)
+            let mut doc = solidcraft_io::read_imported_design(&imported.design)
                 .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("it wrote a design SolidCraft can't read: {e}") })?;
             if let Some(stem) = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned())
                 && doc.name.trim().is_empty()
@@ -452,10 +460,8 @@ pub fn file_facts(path: &str, format: &str, generation: u64) -> Result<dialog::F
     if !std::fs::symlink_metadata(path).map_err(|e| error(e.to_string()))?.is_file() {
         return Err(HostError::InvalidInput { field: "path".into(), reason: "choose a regular file, without a link".into() }.into());
     }
+    // No size limit: an importer streams the file the user chose, whatever its size.
     let size = solidcraft_io::vfs::len(path).map_err(|e| error(e.to_string()))?;
-    if size > craft_plugin::MAX_IMPORT_INPUT_BYTES {
-        return Err(HostError::LimitExceeded { limit: "source: the file is larger than 1 GiB".into() }.into());
-    }
     Ok(dialog::FileFacts { name, extension, size, format: format.into(), generation })
 }
 
@@ -503,6 +509,7 @@ pub fn import_dialog(
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
+        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());

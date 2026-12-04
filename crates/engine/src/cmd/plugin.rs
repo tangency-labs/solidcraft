@@ -38,6 +38,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.list", "List Plugins", checked!("plugin.list", list)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<ListParams>::new()).output(output_schema_for::<ListResult>)
         .params("List inspected and installed plugin manifests, namespaced entries, declared effects and input schemas; no plugin code runs"),
+    CommandSpec::new("plugin.precompile", "Precompile Plugin", checked!("plugin.precompile", precompile)).icon("import").noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::PrecompileParams>::new()).output(output_schema_for::<crate::schema::plugin::PrecompileResult>)
+        .params("plugin: name or id of an installed plugin; synchronously compile into the plugin cache without executing guest code"),
     CommandSpec::new("plugin.preview", "Plugin Preview", checked!("plugin.preview", preview)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<PreviewParams>::new()).output(output_schema_for::<PreviewResult>)
         .params("No parameters. For a plugin's own code: preview is true while a plugin dialog's live preview runs the entry on a scratch design that is thrown away, so the entry can leave out detail the preview does not need (small holes, fastener models); false in a run whose result is kept. Needs no command group"),
@@ -50,6 +53,15 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.run", "Run Plugin", checked!("plugin.run", run)).icon("play")
         .contract(&TypedContract::<RunParams>::new()).output(output_schema_for::<RunResult>)
         .params("path, approval: exact hash from plugin.inspect after reviewing permissions, entry, params?: JSON, ui_event?: explicit typed panel action, expected_design?: {document_id, revision} (refuse stale edits with both expected and actual tokens), named?: bool (refusals name the missing grant and how to approve it); explicit native Wasm component execution, one undo step; errors discard all edits"),
+    CommandSpec::new("plugin.screen", "Plugin Screen", checked!("plugin.screen", screen)).icon("appearance")
+        .contract(&TypedContract::<crate::schema::plugin::ScreenParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreenResult>)
+        .params("plugin: id of a live-screen plugin (screen@0.1); body?, point?: [x, y, z] in mm on a face of that body (omit both to clear) → {plugin, body?, face?}: marks the face the plugin's screen is drawn on, kept with the design by the face's persistent name so edits that keep the face keep the screen; one face per plugin, replacing the last; solid bodies only. The app shows the plugin's frames on it while the screen runs"),
+    CommandSpec::new("plugin.screen_run", "Run Plugin Screen", checked!("plugin.screen_run", screen_run)).icon("play").noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::ScreenRunParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreenRunResult>)
+        .params("plugin: id of a live-screen plugin (screen@0.1); action: play | pause | stop → {plugin, action}: the app runs the screen on the face plugin.screen marked and gives it the keys (play), takes the keys back and pauses it (pause), or stops it and forgets its face (stop); without the app it changes nothing"),
+    CommandSpec::new("plugin.screens", "List Plugin Screens", checked!("plugin.screens", screens)).icon("inspect").noundo().read_only()
+        .contract(&TypedContract::<crate::schema::plugin::ScreensParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreensResult>)
+        .params("No parameters → {screens: [{plugin, body, face, status: set | lost, problem?}]}: the faces live-screen plugins draw on (plugin.screen); lost: the face was cut away or its body removed. Read-only"),
     CommandSpec::new("plugin.tools", "List Plugin Tools", checked!("plugin.tools", tools)).icon("inspect").noundo().read_only().doc_only()
         .contract(&TypedContract::<ToolsParams>::new()).output(output_schema_for::<ToolsResult>)
         .params("name?: one tool, <plugin>.<entry>; every installed, enabled plugin's entries as tools for agents: name, kind (command, exporter or importer), the plugin's name, version and description, effect and strict input schema, and with name a command entry's approval hash; no plugin code runs"),
@@ -69,7 +81,17 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         .runtime
         .as_ref()
         .and_then(|r| if r.is_importer() { limits.check_importer(&r.limits) } else { limits.check(&r.limits) }.err())
-        .map(|error| plugin::PluginFailure { plugin: package.manifest.name.clone(), file: None, exporting: false, error }.text());
+        .map(|error| {
+            plugin::PluginFailure {
+                requested_limits: package.requested_limits.clone(),
+                fixed_budget: false,
+                plugin: package.manifest.name.clone(),
+                file: None,
+                exporting: false,
+                error,
+            }
+            .text()
+        });
     serde_json::to_value(InspectResult {
         granted_capabilities: package.manifest.granted_capabilities(),
         manifest: package.manifest,
@@ -465,6 +487,70 @@ fn revoke(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(RevokeResult { id: p.id, revoked, param_warnings: vec![] }).map_err(|e| bad("plugin.revoke", e.to_string()))
 }
 
+/// Mark or clear the face a live-screen plugin draws on.
+fn screen(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::plugin::{ScreenParams, ScreenResult};
+    let cmd = "plugin.screen";
+    let p: ScreenParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if !craft_plugin::valid_id(&p.plugin) {
+        return Err(bad(cmd, "`plugin` must be a plugin id: lowercase letters, digits and dashes"));
+    }
+    let (body, face) = match (p.body, p.point) {
+        (None, None) => {
+            s.doc_mut().plugin_screens.remove(&p.plugin);
+            (None, None)
+        }
+        (Some(name), Some(point)) => {
+            let world = s.world_state()?;
+            let body = world.body(&name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+            let index = solidcraft_doc::appearance::face_index_at(body, point.0).ok_or_else(|| bad(cmd, "no face of the body at `point`"))?;
+            if body.body.is_mesh() {
+                return Err(bad(cmd, "not supported yet: a screen on a mesh body"));
+            }
+            let target = s.doc.strong_face_target(body, index, point.0).map_err(|_| {
+                bad(cmd, "this face can't be a screen: the body's history no longer tells it apart from its other faces; pick a face of another body, or edit the feature that reshaped it")
+            })?;
+            let face = target.name.clone();
+            s.doc_mut().plugin_screens.insert(p.plugin.clone(), target);
+            (Some(name), Some(face))
+        }
+        _ => return Err(bad(cmd, "give both `body` and `point` to mark a face, or neither to clear")),
+    };
+    serde_json::to_value(ScreenResult { plugin: p.plugin, body, face, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Check a request to run a plugin's screen and echo it: the app runs the screen.
+fn screen_run(_s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::plugin::{ScreenRunParams, ScreenRunResult};
+    let cmd = "plugin.screen_run";
+    let p: ScreenRunParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if !craft_plugin::valid_id(&p.plugin) {
+        return Err(bad(cmd, "`plugin` must be a plugin id: lowercase letters, digits and dashes"));
+    }
+    serde_json::to_value(ScreenRunResult { plugin: p.plugin, action: p.action, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The faces live-screen plugins draw on, and whether each can still be found.
+fn screens(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::plugin::{ScreenFace, ScreenStatus, ScreensParams, ScreensResult};
+    let cmd = "plugin.screens";
+    let _: ScreensParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let world = s.world_state()?;
+    let screens = s
+        .doc
+        .plugin_screens
+        .iter()
+        .map(|(plugin, target)| {
+            let (status, problem) = match s.doc.plugin_screen(&world, plugin) {
+                Some(Err(e)) => (ScreenStatus::Lost, Some(e.to_string())),
+                _ => (ScreenStatus::Set, None),
+            };
+            ScreenFace { plugin: plugin.clone(), body: target.body.clone(), face: target.name.clone(), status, problem }
+        })
+        .collect();
+    serde_json::to_value(ScreensResult { screens, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+}
+
 fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
     let p: RemoveParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.remove", e.to_string()))?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -475,5 +561,44 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
     {
         let _ = p;
         Err(bad("plugin.remove", "plugin management is desktop only"))
+    }
+}
+
+fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::plugin::PrecompileParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.precompile", e.to_string()))?;
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let start = std::time::Instant::now();
+        let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.precompile", "no plugins folder configured"))?;
+        let folders = std::fs::read_dir(root).map_err(|_| bad("plugin.precompile", "unknown installed plugin"))?;
+        let mut found = None;
+        for folder in folders.flatten().take(1024) {
+            let path = folder.path().to_string_lossy().into_owned();
+            if !plugin::is_installed_folder(s, &path) {
+                continue;
+            }
+            if let Ok(package) = plugin::with_installed(s, &path, || plugin::read_package(&path))
+                && (package.manifest.id == p.plugin || package.manifest.name == p.plugin)
+            {
+                if found.is_some() {
+                    return Err(bad("plugin.precompile", "ambiguous plugin name; use its id"));
+                }
+                found = Some(package);
+            }
+        }
+        let package = found.ok_or_else(|| bad("plugin.precompile", "unknown installed plugin"))?;
+        let already = craft_plugin_wasm::precompile(&package.manifest, &package.component, craft_plugin_wasm::RuntimeOptions::default())?;
+        serde_json::to_value(crate::schema::plugin::PrecompileResult {
+            plugin: package.manifest.id,
+            version: package.manifest.version,
+            cached: if already { crate::schema::plugin::CacheStatus::Already } else { crate::schema::plugin::CacheStatus::Written },
+            seconds: start.elapsed().as_secs_f64(),
+        })
+        .map_err(|e| bad("plugin.precompile", e.to_string()))
+    }
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (s, p);
+        Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))
     }
 }
