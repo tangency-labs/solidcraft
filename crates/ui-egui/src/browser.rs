@@ -722,23 +722,30 @@ pub fn group_bodies(app: &SolveApp, id: u64) -> Vec<String> {
 pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
     let doc = &app.session.doc;
     let path = scope_path(scope);
+    let state = app.session.model.state();
+    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     doc.browser_groups
         .iter()
         .filter(|g| doc.group_within(g.id, id))
-        .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)) && g.item_keys().all(|key| group_item_shown(app, g, key, &path)))
+        .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)) && g.item_keys().all(|key| group_item_shown(app, g, key, placed)))
 }
 
 /// Whether a group's item shows itself (its own eye), by the key the group lists it under. In a
-/// placement (`path` not empty) a body is the one that placement shows, under its placed name.
-fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, key: &str, path: &[u64]) -> bool {
+/// placement (`placed`: the design's names and the placement's path) a body is the one that
+/// placement shows, under its placed name.
+fn group_item_shown(
+    app: &SolveApp,
+    g: &solidcraft_engine::doc::BrowserGroup,
+    key: &str,
+    placed: Option<(&solidcraft_engine::doc::WorldNames<'_>, &[u64])>,
+) -> bool {
     let v = &app.session.visibility;
-    match g.folder.as_str() {
-        "bodies" if !path.is_empty() => {
-            let placed = app.session.doc.world_body_name(&app.session.model.state(), key, g.component, path);
-            !v.hidden_bodies.contains(&placed)
-        }
-        "bodies" => !v.hidden_bodies.iter().any(|b| b == key),
-        "sketches" => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+    match (g.folder.as_str(), placed) {
+        ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
+        ("bodies", None) => !v.hidden_bodies.iter().any(|b| b == key),
+        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible(app, id)),
         _ => key.parse().ok().and_then(|id| app.session.doc.feature(id)).is_none_or(|f| !v.hidden_origin.contains(&f.name)),
     }
 }
