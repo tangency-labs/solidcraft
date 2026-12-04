@@ -3174,7 +3174,12 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let picks = edge_points(s, p, cmd)?;
+    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let picks = if p.get("edges").is_none() && !faces.is_empty() {
+        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string) }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3321,6 +3326,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         s,
         p,
         FeatureKind::Fillet {
+            faces: faces.into_iter().map(FacePick).collect(),
             edges: picks.points.into_iter().map(Position).collect(),
             radius,
             body: picks.body.map(BodyName::from),

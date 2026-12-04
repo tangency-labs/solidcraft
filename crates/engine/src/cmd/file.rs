@@ -5011,6 +5011,9 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for (t, _) in &targets {
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
+    if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
+        return Err(bad(cmd, "Save the URDF in Documents or give SolidCraft access to the export folder so it can write the meshes."));
+    }
     if folder != dir && !pkg.meshes.is_empty() {
         let at = folder.to_string_lossy();
         solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;

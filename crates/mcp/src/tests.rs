@@ -3012,7 +3012,54 @@ fn a_bridged_request_carries_the_agents_folders() {
     assert_eq!(got["allow_paths"], json!([dir.to_string_lossy()]), "{got}");
     assert_eq!(got["command"], "file.new");
     assert_eq!(got["sent_token"], "0123456789abcdef0123456789abcdef");
+    assert!(got.get("allow_open_design").is_none(), "PathScope::new confines active design: {got}");
     echo.join().unwrap();
+}
+
+/// #26031: only a bridged server started without any explicit `--allow-path` sets
+/// `allow_open_design: true`; passing `--allow-path` (even one that doesn't exist) keeps the
+/// session confined to its own folders on the app side.
+#[test]
+fn bridged_open_design_flag_follows_explicit_allow_paths() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use solidcraft_engine::io::vfs::scoped;
+    let base = std::env::temp_dir().join(format!("solidcraft-mcp-open-flag-{}", std::process::id()));
+    let existing = base.join("allowed");
+    std::fs::create_dir_all(&existing).unwrap();
+    let missing = base.join("does-not-exist");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let echo = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for _ in 0..3 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": req["id"], "ok": true, "result": req["params"]})).unwrap();
+        }
+    });
+    let mut b = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let call = |b: &mut crate::Remote, scope| {
+        scoped(Some(scope), || crate::Backend::call(b, "engine.execute", json!({"command": "parameters.list"}))).unwrap()
+    };
+
+    let without_flag = crate::agent_scope_with(None, []);
+    assert!(without_flag.follows_open_design());
+    assert_eq!(call(&mut b, without_flag)["allow_open_design"], json!(true));
+
+    let with_existing = crate::agent_scope_with(None, [existing.clone()]);
+    assert!(!with_existing.follows_open_design());
+    assert!(call(&mut b, with_existing).get("allow_open_design").is_none());
+
+    let with_missing = crate::agent_scope_with(None, [missing]);
+    assert!(!with_missing.follows_open_design());
+    assert!(call(&mut b, with_missing).get("allow_open_design").is_none());
+
+    echo.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A server started before its first tool call keeps no connection waiting (the app closes one

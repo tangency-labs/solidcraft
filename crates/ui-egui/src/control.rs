@@ -621,6 +621,41 @@ fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) 
     reply
 }
 
+/// Fixed path-hiding refusal when a confined caller targets an active design saved outside its
+/// allowed folders (#26031).
+pub(crate) const OUTSIDE_ACTIVE_DESIGN_ERR: &str = "the active design is outside the folders this caller may use; use document.list and document.activate to switch to a design in your folders, or doc.open / file.new with new_tab: true";
+
+/// Whether `req` is confined to explicit caller folders (not an in-app assistant turn and without
+/// `allow_open_design: true`), returning its parsed caller scope for deferred TOCTOU checks
+/// (pending screenshots and queued file-load operations, #26031).
+pub(crate) fn confined_request_scope(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<vfs::PathScope> {
+    if req.chat_turn.is_some()
+        || !req.params.get("allow_paths").is_some_and(Value::is_array)
+        || req.params.get("allow_open_design").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    request_scope_for_control(session, req).ok().flatten()
+}
+
+/// Whether a scoped caller whose folders exclude the active design may still send this request:
+/// only methods and commands that neither read nor change the active design, letting the caller
+/// inspect open tabs, switch to an allowed tab, or open a new tab of its own (#26031).
+fn allows_outside_active_design(method: &str, params: &Value) -> bool {
+    if matches!(method, "mcp.options" | "engine.commands") {
+        return true;
+    }
+    if !matches!(method, "engine.execute" | "command") {
+        return false;
+    }
+    let Some(id) = command(params).and_then(solidcraft_engine::find_command).map(|spec| spec.id) else {
+        return false;
+    };
+    let new_tab = params.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true);
+    matches!(id, "document.list" | "document.activate" | "engine.commands" | "doc.recovery_list")
+        || (new_tab && matches!(id, "file.new" | "doc.open"))
+}
+
 /// A request from an MCP server carries the folders its agent may use (`allow_paths`); every
 /// file the request reaches must lie inside them (docs/mcp.md). `None`: it names none.
 pub fn request_scope(app: &SolveApp, params: &Value) -> Result<Option<vfs::PathScope>, String> {
@@ -629,6 +664,24 @@ pub fn request_scope(app: &SolveApp, params: &Value) -> Result<Option<vfs::PathS
 
 /// [`request_scope`] against a specific design session (including a background tab).
 pub(crate) fn request_scope_for_session(session: &solidcraft_engine::Session, params: &Value) -> Result<Option<vfs::PathScope>, String> {
+    request_scope_for_request(session, "", params, true)
+}
+
+/// [`request_scope`] for a control request against `session`, enforcing that a caller confined
+/// to explicit folders (`allow_paths` without `allow_open_design: true` and outside an in-app
+/// assistant turn) cannot read, edit, export, or replace an active design whose saved file lies
+/// outside its folders (#26031).
+pub(crate) fn request_scope_for_control(session: &solidcraft_engine::Session, req: &ControlRequest) -> Result<Option<vfs::PathScope>, String> {
+    request_scope_for_request(session, &req.method, &req.params, req.chat_turn.is_some())
+}
+
+/// [`request_scope_for_control`] from unpacked request fields (for `Ahead::restart`).
+pub(crate) fn request_scope_for_request(
+    session: &solidcraft_engine::Session,
+    method: &str,
+    params: &Value,
+    in_chat_turn: bool,
+) -> Result<Option<vfs::PathScope>, String> {
     let Some(allowed) = params.get("allow_paths") else { return Ok(None) };
     let folders = |v: &Value| v.as_array().and_then(|a| a.iter().map(|r| r.as_str().map(std::path::PathBuf::from)).collect::<Option<Vec<_>>>());
     let Some(roots) = folders(allowed) else {
@@ -641,10 +694,27 @@ pub(crate) fn request_scope_for_session(session: &solidcraft_engine::Session, pa
             .filter(|d| d.len() <= vfs::MAX_DESIGN_FOLDERS)
             .ok_or_else(|| format!("`design_folders` must be a list of at most {} folders", vfs::MAX_DESIGN_FOLDERS))?,
     };
-    // Plus the app's own recovery folder and, when it is a safe one, the open design's folder.
+    let allow_open_design = match params.get("allow_open_design") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| "`allow_open_design` must be a boolean".to_string())?,
+    };
+    // Plus the app's own recovery folder.
     let roots = roots.into_iter().chain(solidcraft_engine::recovery::default_dir());
     let scope = designs.iter().fold(vfs::PathScope::new(roots), |s, d| s.with_design_folder(d));
-    Ok(Some(scope.with_design(session.path.as_deref())))
+    // An in-app assistant turn is attached to its tab, and a bridged MCP server without explicit
+    // `--allow-path` flags (`allow_open_design: true`) follows whichever design is open in the app.
+    if in_chat_turn || allow_open_design {
+        return Ok(Some(scope.with_design(session.path.as_deref())));
+    }
+    // A caller confined to explicit folders must not read, edit, or close another session's saved
+    // design; fixed message so the hidden path is not leaked (#26031).
+    if let Some(path) = session.path.as_deref()
+        && scope.check(path).is_err()
+        && !allows_outside_active_design(method, params)
+    {
+        return Err(OUTSIDE_ACTIVE_DESIGN_ERR.into());
+    }
+    Ok(Some(scope))
 }
 
 /// What a picture of the view shows: the model as the window shows it (theme and colour vision
@@ -773,7 +843,8 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     app.session.settle_feature_checks(true);
     let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
     // Links such a model brings into the design are read again later within its folders.
-    let brought_in = req.app_only.then(|| request_scope(app, &req.params).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
+    let brought_in =
+        req.app_only.then(|| request_scope_for_control(&app.session, req).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
     let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
     if let Some((before, scope)) = brought_in {
         crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
@@ -790,7 +861,7 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     }
     let Some(id) = save_command(&req.params) else { return false };
     let start = |app: &mut SolveApp| {
-        let scope = request_scope(app, &req.params)?;
+        let scope = request_scope_for_control(&app.session, req)?;
         let level = request_param_check(&req.method, &req.params)?;
         let execute: params::Execute = params::parse(&req.params)?;
         vfs::scoped(scope, || crate::save_job::start_host(app, id, execute.params(), Some(req.reply.clone()), level))
@@ -808,7 +879,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(level) => level,
         Err(e) => return err(e),
     };
-    let scope = match request_scope(app, &req.params) {
+    let scope = match request_scope_for_control(&app.session, req) {
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
@@ -817,6 +888,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         if let Some(o) = p.as_object_mut() {
             o.remove("allow_paths");
             o.remove("design_folders");
+            o.remove("allow_open_design");
             o.remove("param_check");
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
@@ -846,6 +918,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
     if let Some(o) = p.as_object_mut() {
         o.remove("allow_paths");
         o.remove("design_folders");
+        o.remove("allow_open_design");
         o.remove("param_check");
     }
     let run = |app: &mut SolveApp| match level {
@@ -2201,7 +2274,7 @@ fn handle_background_request(
         Ok(level) => level,
         Err(e) => return outcome_value(err(e)),
     };
-    let scope = match request_scope_for_session(session, &req.params) {
+    let scope = match request_scope_for_control(session, req) {
         Ok(scope) => scope,
         Err(e) => return outcome_value(err(e)),
     };
@@ -2213,6 +2286,7 @@ fn handle_background_request(
         if let Some(o) = p.as_object_mut() {
             o.remove("allow_paths");
             o.remove("design_folders");
+            o.remove("allow_open_design");
             o.remove("param_check");
         }
         p_owned = p;
@@ -5501,6 +5575,169 @@ pub(crate) mod tests {
             assert!(v["error"].as_str().is_some_and(|e| e.contains("design_folders")), "{v}");
         }
         assert!(!proj.join("b.step").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #26031: when two bridged callers have separate `allow_paths` (`dirA` and `dirB`) and
+    /// session B saves `dirB/b.sc` as the active design, session A's commands against the active
+    /// design are refused without leaking B's path, while `document.list`, `document.activate`,
+    /// and `new_tab: true` still let session A work on a design inside its own folders.
+    #[test]
+    fn scoped_caller_cannot_edit_or_read_active_design_outside_its_folders() {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        let ctx = crate::fonts::test_context();
+        let base = vfs::temp_dir().join(format!("solidcraft-control-two-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir_a, dir_b) = (base.join("dirA"), base.join("dirB"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("a.sc").to_string_lossy().to_string();
+        let file_b = dir_b.join("b.sc").to_string_lossy().to_string();
+
+        let call_as = |app: &mut SolveApp, allow: &std::path::Path, method: &str, mut params: Value| {
+            params["allow_paths"] = json!([allow.to_string_lossy()]);
+            let (req, _rx) = ControlRequest::new(method, params);
+            match handle(app, &ctx, &req) {
+                Outcome::Done(v) => v,
+                Outcome::Screenshot { path } => json!({"ok": true, "screenshot": path}),
+                Outcome::Deferred => Value::Null,
+            }
+        };
+
+        // Session A creates and saves `dirA/a.sc` in tab 0.
+        assert_eq!(
+            call_as(&mut app, &dir_a, "engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))["ok"],
+            true
+        );
+        assert_eq!(call_as(&mut app, &dir_a, "engine.execute", json!({"command": "file.save_as", "params": {"path": file_a}}))["ok"], true);
+        let id_a = app.session.document_id.clone();
+
+        // Session B opens a new tab and saves `dirB/b.sc`, making B's design active.
+        assert_eq!(call_as(&mut app, &dir_b, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}))["ok"], true);
+        assert_eq!(
+            call_as(&mut app, &dir_b, "engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}))["ok"],
+            true
+        );
+        assert_eq!(call_as(&mut app, &dir_b, "engine.execute", json!({"command": "file.save_as", "params": {"path": file_b}}))["ok"], true);
+        let id_b = app.session.document_id.clone();
+
+        // Session A's commands targeting the active design (`dirB/b.sc`) are refused and never leak its path.
+        for (method, params) in [
+            ("engine.execute", json!({"command": "parameters.add", "params": {"name": "p1", "expression": "3 mm"}})),
+            ("engine.execute", json!({"command": "file.export", "params": {"path": dir_b.join("leak.step").to_string_lossy()}})),
+            ("engine.execute", json!({"command": "file.new", "params": {}})),
+            ("engine.execute", json!({"command": "doc.open", "params": {"path": file_a}})),
+            ("engine.execute", json!({"command": "document.close", "params": {}})),
+            ("engine.batch", json!({"commands": [{"command": "parameters.add", "params": {"name": "p2", "expression": "4 mm"}}]})),
+            ("engine.script", json!({"commands": [{"command": "parameters.add", "params": {"name": "p3", "expression": "5 mm"}}]})),
+            ("document.inspect", json!({})),
+            ("document.selection", json!({})),
+            ("document.close", json!({})),
+            ("ui.render", json!({"path": dir_a.join("shot.png").to_string_lossy(), "width": 32, "height": 32})),
+            ("ui.screenshot", json!({"path": dir_a.join("shot.png").to_string_lossy()})),
+        ] {
+            let reply = call_as(&mut app, &dir_a, method, params);
+            let err_text = reply["error"].as_str().unwrap_or("");
+            assert_eq!(reply["ok"], false, "{method} should be refused: {reply}");
+            assert!(err_text.contains("outside the folders this caller may use"), "{method}: {reply}");
+            assert!(!err_text.contains("dirB") && !err_text.contains("b.sc"), "error must not leak hidden path: {reply}");
+        }
+        assert!(!dir_b.join("leak.step").exists());
+
+        // Session B's design was not modified by session A.
+        let b_params = call_as(&mut app, &dir_b, "engine.execute", json!({"command": "parameters.list", "params": {}}));
+        assert_eq!(b_params["ok"], true, "{b_params}");
+        let b_names: Vec<&str> = b_params["result"]["parameters"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert!(!b_names.iter().any(|n| matches!(*n, "p1" | "p2" | "p3")), "session A parameters must not land in B: {b_names:?}");
+
+        // Session A can still list tabs (with B's path hidden), cannot activate B's tab, and can
+        // switch back to its own tab (`dirA/a.sc`) or open a new tab.
+        let listed = call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.list", "params": {}}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        let docs = listed["result"]["documents"].as_array().unwrap();
+        let row_a = docs.iter().find(|d| d["document_id"] == id_a).unwrap();
+        let row_b = docs.iter().find(|d| d["document_id"] == id_b).unwrap();
+        assert_eq!(row_a["path"], json!(file_a));
+        assert!(row_b["path"].is_null(), "outside active design path must stay hidden: {listed}");
+
+        let act_b = call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_b}}));
+        assert_eq!(act_b["ok"], false, "activating B must stay refused: {act_b}");
+
+        let act_a = call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_a}}));
+        assert_eq!(act_a["ok"], true, "activating A must succeed: {act_a}");
+        let add_a = call_as(&mut app, &dir_a, "engine.execute", json!({"command": "parameters.add", "params": {"name": "p1", "expression": "3 mm"}}));
+        assert_eq!(add_a["ok"], true, "editing A after activating it must succeed: {add_a}");
+
+        // Switch back to B: an unconfined bridge (`allow_open_design: true`, i.e. `--connect` with
+        // no `--allow-path`) and an in-app assistant turn (`chat_turn`) still work on B, while a
+        // non-boolean `allow_open_design` is refused.
+        assert_eq!(call_as(&mut app, &dir_b, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_b}}))["ok"], true);
+        let (bad_flag_req, _) = ControlRequest::new(
+            "engine.execute",
+            json!({"command": "parameters.list", "params": {}, "allow_paths": [dir_a.to_string_lossy()], "allow_open_design": "yes"}),
+        );
+        let Outcome::Done(bad_flag) = handle(&mut app, &ctx, &bad_flag_req) else { panic!("expected immediate refusal") };
+        assert!(bad_flag["error"].as_str().is_some_and(|e| e.contains("allow_open_design")), "{bad_flag}");
+
+        let (open_req, _) = ControlRequest::new(
+            "engine.execute",
+            json!({"command": "parameters.list", "params": {}, "allow_paths": [dir_a.to_string_lossy()], "allow_open_design": true}),
+        );
+        let Outcome::Done(open_reply) = handle(&mut app, &ctx, &open_req) else { panic!("expected immediate reply") };
+        assert_eq!(open_reply["ok"], true, "allow_open_design: true keeps --connect without --allow-path working: {open_reply}");
+
+        let (mut chat_req, _) =
+            ControlRequest::new("engine.execute", json!({"command": "parameters.list", "params": {}, "allow_paths": [dir_a.to_string_lossy()]}));
+        chat_req.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let Outcome::Done(chat_reply) = handle(&mut app, &ctx, &chat_req) else { panic!("expected immediate reply") };
+        assert_eq!(chat_reply["ok"], true, "in-app assistant turn stays allowed on its tab: {chat_reply}");
+
+        // `file.new {new_tab: true}` from session A while B is active opens a fresh tab without touching B.
+        let new_tab = call_as(&mut app, &dir_a, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
+        assert_eq!(new_tab["ok"], true, "new_tab from A must succeed: {new_tab}");
+        assert_eq!(app.docs.count(), 3);
+
+        // Pending confined screenshot TOCTOU (#26031): accepted while A's design is active, then
+        // refused before capture/collection if B's design becomes active or A's tab is saved into B.
+        assert_eq!(call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_a}}))["ok"], true);
+        let shot_path = dir_a.join("toctou.png").to_string_lossy().to_string();
+        let (shot_req, shot_rx) = ControlRequest::new("ui.screenshot", json!({"path": shot_path, "allow_paths": [dir_a.to_string_lossy()]}));
+        app.run_control(&ctx, shot_req);
+        assert_eq!(app.shots.pending.len(), 1);
+        assert_eq!(call_as(&mut app, &dir_b, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_b}}))["ok"], true);
+        app.refuse_out_of_scope_shots();
+        let shot_reply = shot_rx.try_recv().expect("switched-tab screenshot must be refused");
+        assert_eq!(shot_reply["ok"], false, "{shot_reply}");
+        assert!(shot_reply["error"].as_str().is_some_and(|e| e.contains("outside the folders this caller may use")), "{shot_reply}");
+        assert!(app.shots.pending.is_empty() && app.shots.queued.is_empty());
+        assert!(!dir_a.join("toctou.png").exists());
+
+        // Queued `file_load` TOCTOU (#26031): a confined `drawing.export` queued while A's tab is
+        // active is refused in `file_load::start` if the active design moves under `dirB` before start.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(
+                call_as(&mut app, &dir_a, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_a}}))["ok"],
+                true
+            );
+            let export_path = dir_a.join("queued.pdf").to_string_lossy().to_string();
+            let (exp_tx, exp_rx) = std::sync::mpsc::channel();
+            let mut queued_req = crate::file_load::Request::new(&export_path, crate::file_load::Kind::ExportSheet);
+            queued_req.reply = Some(exp_tx);
+            queued_req.scope = Some(vfs::PathScope::new([dir_a.clone()]));
+            queued_req.confined_active_design = true;
+            app.file_load.queued.push_back(queued_req);
+            assert_eq!(
+                call_as(&mut app, &dir_b, "engine.execute", json!({"command": "document.activate", "params": {"document_id": id_b}}))["ok"],
+                true
+            );
+            crate::file_load::tick(&mut app, &ctx);
+            let exp_reply = exp_rx.try_recv().expect("queued out-of-scope export must be refused");
+            assert_eq!(exp_reply["ok"], false, "{exp_reply}");
+            assert!(exp_reply["error"].as_str().is_some_and(|e| e.contains("outside the folders this caller may use")), "{exp_reply}");
+            assert!(!dir_a.join("queued.pdf").exists());
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

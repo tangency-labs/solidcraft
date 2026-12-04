@@ -2055,6 +2055,42 @@ fn straddles(angles: [f64; 3], slack: f64) -> bool {
     low <= slack && high >= -slack && high - low < PI
 }
 
+/// The edges of `body` that meet at the vertex at `p` (in the body's own frame), read from the
+/// exact geometry: a vertex is there when its point, or the exact end of an edge it bounds, lies
+/// within `tol` of `p` or within the vertex's own tolerance. An imported vertex can sit off the
+/// ends of its edges' curves by up to that tolerance, so `p` can be any of them; every edge that
+/// uses the vertex is then at the corner, whichever end was given. Also says whether one of those
+/// points lies within `tol` itself, not only within a vertex's tolerance.
+fn edges_at_vertex(body: &solidcraft_kernel::Body, p: Vec3, tol: f64) -> (Vec<usize>, bool) {
+    let topology = body.topology();
+    let edges = body.edge_count();
+    let ends = |e: usize| -> Option<[(u32, Vec3); 2]> {
+        let [a, b] = topology.edge_vertices(e)?;
+        let curve = body.edge_curve(e)?;
+        let [t0, t1] = curve.interval();
+        let (s, t) = (curve.point(t0)?, curve.point(t1)?);
+        // Which curve end is which vertex: the nearer, so a reversed edge is read right too.
+        let (pa, pb) = (body.vertex_point(a as usize)?, body.vertex_point(b as usize)?);
+        Some(if s.dist(pa) + t.dist(pb) <= s.dist(pb) + t.dist(pa) { [(a, s), (b, t)] } else { [(a, t), (b, s)] })
+    };
+    let near = |v: u32, q: Vec3| q.dist(p) <= tol.max(body.vertex_tolerance(v as usize).unwrap_or(0.0));
+    let mut exact = false;
+    let mut here: Vec<u32> = Vec::new();
+    let points = (0..body.vertex_count())
+        .filter_map(|v| Some((u32::try_from(v).ok()?, body.vertex_point(v)?)))
+        .chain((0..edges).flat_map(|e| ends(e).into_iter().flatten()));
+    for (v, q) in points {
+        if near(v, q) {
+            exact |= q.dist(p) <= tol;
+            if !here.contains(&v) {
+                here.push(v);
+            }
+        }
+    }
+    let at = (0..edges).filter(|e| topology.edge_vertices(*e).is_some_and(|[a, b]| here.contains(&a) || here.contains(&b))).collect();
+    (at, exact)
+}
+
 /// One command's picks on the bodies placed through one occurrence path. Each body's edges are
 /// placed in the design's frame once, and only the body picked has its edge names worked out.
 struct Picker<'a> {
@@ -2160,15 +2196,24 @@ impl<'a> Picker<'a> {
 
     /// The corner at `p`: the body whose edges end there, and those edges.
     fn corner_at(&mut self, p: Vec3) -> Result<(usize, Vec<usize>)> {
-        let mut found: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut found: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         for i in 0..self.state.bodies.len() {
-            let Some(lines) = self.placed(i) else { continue };
-            let ends_here = |line: &Vec<Vec3>| [line.first(), line.last()].into_iter().flatten().any(|q| q.dist(p) <= point_tolerance(p));
-            let edges: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| ends_here(line)).map(|(e, _)| e).collect();
+            if self.placed(i).is_none() {
+                continue;
+            }
+            let Some(b) = self.state.bodies.get(i) else { continue };
+            let Some(back) = self.doc.body_frame_at(b, self.path).ok().and_then(|frame| mat_inverse(&frame)) else { continue };
+            let (edges, exact) = edges_at_vertex(&b.body, apply_point(&back, p), point_tolerance(p));
             if !edges.is_empty() {
-                found.push((i, edges));
+                found.push((i, edges, exact));
             }
         }
+        // A body whose corner is at `p` itself wins over one that reaches it only through an
+        // imported vertex's tolerance: a separate body can sit that close to it.
+        if found.iter().any(|(_, _, exact)| *exact) {
+            found.retain(|(_, _, exact)| *exact);
+        }
+        let mut found: Vec<(usize, Vec<usize>)> = found.into_iter().map(|(i, edges, _)| (i, edges)).collect();
         let corner = at(&EdgePick::Point(p));
         match found.pop() {
             Some(_) if !found.is_empty() => Err(DocError::Invalid(format!("{corner} is a corner of more than one body: give its edges"))),
