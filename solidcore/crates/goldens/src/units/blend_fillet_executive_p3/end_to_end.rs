@@ -3512,9 +3512,9 @@ mod wr664_near_knot_trims {
     ///
     /// Their other ends are checked with every other span in
     /// [`rail_spans_reach_the_zone_tolerance`]: there two knots of the rail lie 2^-20 apart
-    /// (the traced stations have no such span; the rails the round's surface rebuilds on
-    /// its stations do), the drop lies within the zone tolerance of both, and the trim goes
-    /// past both (#19075). The snap of an end is
+    /// (the traced stations have no such span; the rail has it when the round's surface
+    /// sets it), the drop lies within the zone tolerance of both, and the trim goes past
+    /// both (#19075). The snap of an end is
     /// `blend::fillet_geom::p5`'s `rail_end_snaps_to_a_knot_within_the_zone_tolerance` and
     /// `rail_end_snaps_past_every_knot_within_the_zone_tolerance`. The bottle's rails start in long
     /// spans on main too; its golden pins what the snap moves there.
@@ -3636,9 +3636,10 @@ mod wr664_near_knot_trims {
         loops_close(ROWS[4].0);
     }
 
-    /// #19075: no rail edge of `name`'s round has a knot span inside it shorter than the
+    /// #19075: no edge between a face of `name`'s round and a face it did not make (its
+    /// rails, and one-span ends of the blend) has a knot span inside it shorter than the
     /// B-rep's zone tolerance, at either end or between, and the Level 2 check reports no
-    /// internal coincident control points (`SmBSplineCurve` Test #15) on any of its curves.
+    /// internal coincident control points (`SmBSplineCurve` Test #15) on any curve.
     /// Each span is measured by the chord between its ends inside the edge's interval, a
     /// lower bound of its length. A span that short holds its control points within the
     /// zone tolerance of each other: an internal point singularity of the rail and of the
@@ -3671,7 +3672,6 @@ mod wr664_near_knot_trims {
                 let a = curve.evaluate_point(&k, pair[0]).unwrap();
                 let b = curve.evaluate_point(&k, pair[1]).unwrap();
                 let chord = a.distance(b);
-                println!("19075 {name}: rail edge {e:?} span [{}, {}] chord {chord:e}", pair[0], pair[1]);
                 if chord < zone {
                     short.push((e, pair[0], pair[1], chord));
                 }
@@ -4053,7 +4053,8 @@ mod found_sphere_certificates {
 /// row, that this is the only change: every face but the round's has a target face's
 /// surface, the round's surface is main's, and the Level 2 failures are main's (constants
 /// printed on main a2b7ec60e2 by a one-off probe of the same rows, not a recorder kept
-/// here) less its "Face Near missing Seam" on the sphere. On main a2b7ec60e2 the round
+/// here) less its "Face Near missing Seam" on the sphere and its "Bad Repeated CPts" on
+/// the round's rails, whose short end span the trim no longer leaves (#19075): none. On main a2b7ec60e2 the round
 /// placed a vertex a few nanometres off the sphere's seam, well inside that vertex's
 /// tolerance, which the kept boundary exposed as one more such failure; since #21421 a
 /// fillet's body vertex stays on the seam it is on, so main's near-seam vertices are
@@ -4078,6 +4079,7 @@ mod wr459_sphere_rows {
     type Failure = (&'static str, Option<(u64, u64)>);
 
     const SEAM: &str = "Face Near missing Seam";
+    const REPEATED: &str = "Bad Repeated CPts";
     const FACE: u64 = 16002;
     const EDGE: u64 = 20001;
     const EDGEUSE: u64 = 20003;
@@ -4524,7 +4526,6 @@ mod wr459_sphere_rows {
         // false seam near misses cleared by `cf933eb06a`) and less main's "Bad Repeated
         // CPts" entries on the round's rails, whose short end span the trim no longer
         // leaves (#19075, `rail_spans_reach_the_zone_tolerance`)
-        const REPEATED: &str = "Bad Repeated CPts";
         let mut want: Vec<Failure> = row
             .main_failures
             .iter()
