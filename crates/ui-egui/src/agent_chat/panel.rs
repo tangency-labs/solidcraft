@@ -1904,7 +1904,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             let list = chat.grouped_models();
             let open = chat.shown_provider().filter(|_| !providers.is_empty());
             let cur = list.iter().find(|(m, _, _, _)| m.id == chat.model).map_or_else(|| chat.model.clone(), |(_, name, _, _)| name.clone());
-            let width = if providers.is_empty() { t.form_label_width } else { picker_width(ui, &cur) };
+            let width = picker_width(ui, &cur);
             let choices: Vec<ui_kit::SearchChoice<'_>> = list
                 .iter()
                 .map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref(), ..Default::default() })
