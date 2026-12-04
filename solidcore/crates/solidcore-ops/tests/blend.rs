@@ -45,6 +45,67 @@ use solidcore_ops::{
     Order, SetBack, Turn, Unblendable,
 };
 
+/// The two rails cut a triangle from the meridian of the revolved 35-degree lip (#25319).
+/// Its area times the circumference at its centroid is the volume removed.
+#[test]
+fn an_unequal_chamfer_of_a_sharp_lip_cuts_the_triangle_of_its_feet() {
+    all_fixes();
+    let wedge = 35_f64.to_radians();
+    let (bore, height) = (4.0, 8.0);
+    let width = height * det::tan(wedge);
+    let a = [0.0, bore, 0.0];
+    let b = [0.0, bore, -height];
+    let c = [0.0, bore + width, -height];
+    let meridian = [(a, b), (b, c), (c, a)].map(|(start, end)| Curve::Line { start, end });
+    let uncut = PI * height * width * (bore + width / 3.0);
+
+    for (along_cone, second) in [
+        (0.5, ChamferSecond::Angle(60_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(55_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(45_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(30_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(15_f64.to_radians())),
+        (0.5, ChamferSecond::Distance(0.5)),
+        // At this ratio the centre is on one support, while the two feet stay distinct.
+        (0.5, ChamferSecond::Distance(0.5 * det::cos(wedge))),
+        (0.5 * det::cos(wedge), ChamferSecond::Distance(0.5)),
+        (0.5, ChamferSecond::Distance(0.2)),
+        (0.2, ChamferSecond::Distance(0.5)),
+    ] {
+        let body =
+            solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+                .unwrap();
+        assert!((volume(&body) - uncut).abs() < 1e-9);
+        let edge = edge_at(&body, [bore, 0.0, 0.0]);
+        let along_bore = match second {
+            ChamferSecond::Distance(d) => d,
+            ChamferSecond::Angle(theta) => along_cone * det::sin(theta) / det::sin(wedge + theta),
+        };
+        let cut_area = 0.5 * along_cone * along_bore * det::sin(wedge);
+        let centroid = bore + along_cone * det::sin(wedge) / 3.0;
+        let expected = uncut - 2.0 * PI * centroid * cut_area;
+        // Only the cone's outward normal has a positive Z component.
+        chamfer_sides_facing(&body, &[edge], along_cone, second, [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{along_cone} / {second:?}: {e}"));
+        let (record, _) = body.to_record().unwrap();
+        // A new kernel must read the stored geometry without the writer's cached certificates.
+        let reopened = built(|fresh| {
+            Ok(solidcore_convert::brep::to_kernel(fresh, &record, true)
+                .unwrap()
+                .0)
+        });
+        for result in [&body, &reopened] {
+            result.check_solid().unwrap();
+            assert!(result.check(CheckLevel::All).unwrap().is_valid());
+            let actual = volume(result);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{along_cone} / {second:?}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
 /// The block's top front edge, 30 long, between the top (z = 10) and the front (y = 0).
 fn top_front(b: &Body) -> usize {
     edge_at(b, [15.0, 0.0, 10.0])

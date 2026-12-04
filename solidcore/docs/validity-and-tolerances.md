@@ -290,8 +290,10 @@ make the UV trim curves (and adjust edge and vertex tolerances to the gaps they 
 2. The body's tolerance is that class's zone tolerance, raised where an edge this step
    re-measures would reach the pointer check's limit (1000 times the body's tolerance, §5.1) to
    hold that edge's enclosed gap: the largest certified bound of such an edge's edge/face gap, with
-   the formula's other terms, over 990, the check's 1% margin under the limit. The raise is taken
-   only when every edge at the limit has a certified bound (§8: a bound must be a bound), when it
+   the formula's other terms, over 990, the check's 1% margin under the limit. Under the raise,
+   every edge past the size class's limit holds its certified bound, step 4's, an edge the step
+   would keep at its read tolerance included. The raise is taken only when every such edge has
+   a certified bound under the raised limit (§8: a bound must be a bound), when it
    stays within §7.1's read clamp (1e-4 of the vertices' size), and when every vertex the raised
    body leaves at or past the size class's limit, the end vertices of a raised edge among them, is
    proved clear at the tolerance it gets (§8: a tube must stay clear of what it does not bound);
@@ -302,9 +304,10 @@ make the UV trim curves (and adjust edge and vertex tolerances to the gaps they 
    `bad_large_zone_tol_3d`, either direction past `EFF_ZERO`) is re-measured with the formula of
    §5.2, its faces' largest tolerance as the floor, and set without the only-grow guard: a stored
    tolerance larger than its gaps need shrinks. Where the formula's gain on the sampled gap would
-   take the edge to the pointer check's limit (1000 times the body's tolerance, §5.1), the edge
-   takes the certified bound of its edge/face gap instead (`curve_face_gap_bound`) when that
-   bound is under the limit; otherwise the formula stands and the check refuses the edge.
+   take the edge to the size class's limit (1000 times the size class's tolerance, §5.1, which a
+   raise in step 2 does not move), the edge takes the certified bound of its edge/face gap
+   instead (`curve_face_gap_bound`) when that bound is under the pointer check's limit (1000
+   times the body's tolerance); otherwise the formula stands and the check refuses the edge.
 5. Vertices the same way, the largest edge tolerance at each as the floor.
 
 The original tolerances are kept in the healer's properties (`orig_zone_tol_3d`) for the call, not
