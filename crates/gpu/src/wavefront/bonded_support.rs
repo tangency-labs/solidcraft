@@ -24,11 +24,16 @@ pub enum BondHit {
 pub struct BondedSupport {
     axis: usize,
     plane: f64,
+    high: bool,
     footprint: [P2; 4],
     glass_faces: Vec<(usize, [P2; 3])>,
 }
 
 impl BondedSupport {
+    pub(super) fn support_for_probe(&self) -> (usize,f64,bool) {
+        (self.axis,self.plane,self.high)
+    }
+
     pub fn bonded_glass_primitive_count(&self) -> usize {
         self.glass_faces.len()
     }
@@ -289,6 +294,7 @@ pub fn certify_bonded_support(
     Ok(BondedSupport {
         axis,
         plane,
+        high: glass_high,
         footprint,
         glass_faces,
     })

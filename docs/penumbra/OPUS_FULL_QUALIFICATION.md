@@ -491,6 +491,36 @@ cargo run -p solidcraft-gpu --example penumbra_crossing_contact -- NEW_OUTPUT_DI
 python tools/penumbra/checks/check_crossing_contact_native.py NEW_OUTPUT_DIRECTORY
 ```
 
+### Native closest-hit checks at the real shared face
+
+The new trace-only diagnostic uses the same native Wavefront packed
+triangles, BVH and intersection function as the image executor. It uses
+the original retained 6,728-triangle plate and 12-triangle carrier, with
+no inferred opacity, material, shading or produced image. Each test ray
+origin is checked independently by robust winding. All 100 strict
+original patch rays hit the certified original glass primitive in the
+glass-only native trial; 32 native control rays confirmed other original
+faces do not own the patch.
+
+With both bodies present, the unresolved ordinary closest-hit result is
+not a valid material decision: of the 100 patch rays, Radeon returned the
+carrier first for 39 and Vulkan software for 38. Both picked the same
+exact packed support point as the glass-only reference; the original
+primitive plus exact carrier-footprint certificate reconciles all 100
+geometric events, under both capture orders. This is diagnostic only;
+ordinary image transport does not yet invoke that reconstruction.
+The authored rough-metal material still needs an independently specified
+in-glass optical closure. No material was substituted, no original file
+was changed, and all 104 previous crossing and finite-light control
+exports reproduced byte-for-byte.
+
+[Actual retained native event evidence](../../tools/penumbra/evidence/opus-real-bond-native-hits.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_bonded_support -- --gpu GLASS.world32 CARRIER.world32
+cargo run -p solidcraft-gpu --example penumbra_bonded_support -- --gpu --synthetic
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

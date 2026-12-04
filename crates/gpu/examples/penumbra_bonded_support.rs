@@ -1,5 +1,5 @@
 //! Native Wavefront geometry-only proof for a retained glass support patch.
-use solidcraft_gpu::wavefront::{BondHit, certify_bonded_support};
+use solidcraft_gpu::wavefront::{BondHit, certify_bonded_support, probe_bonded_native_hits};
 use solidcraft_render::job::CancelToken;
 use std::{error::Error, fs, path::Path};
 
@@ -71,7 +71,8 @@ fn load(path: &Path) -> Result<Vec<Face>, Box<dyn Error>> {
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (a, b) = match args.as_slice() {
+    let gpu = args.first().is_some_and(|s| s == "--gpu");
+    let (a, b) = match if gpu { &args[1..] } else { args.as_slice() } {
         [op] if op == "--synthetic" => geometry(0., 0.),
         [a, b] => (load(Path::new(a))?, load(Path::new(b))?),
         _ => {
@@ -90,6 +91,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         bond.bonded_glass_primitive_count(),
         bond.count_verified_center_witnesses()
     );
+    if gpu {
+        let packed = |mesh: &[Face]| -> Result<Vec<[[f32; 3]; 3]>, Box<dyn Error>> {
+            mesh.iter()
+                .map(|t| {
+                    let v = t.map(|p| p.map(|x| x as f32));
+                    if v.map(|p| p.map(f64::from)) != *t {
+                        return Err(
+                            "GPU bond probe needs exactly representable retained Float32 input"
+                                .into(),
+                        );
+                    }
+                    Ok(v)
+                })
+                .collect()
+        };
+        println!(
+            "native_bond_hit_receipt: {:?}",
+            probe_bonded_native_hits(&packed(&a)?, &packed(&b)?, &CancelToken::default())?
+        );
+    }
     assert_eq!(bond.classify_hit(usize::MAX, [0.; 3]), BondHit::Outside);
     Ok(())
 }
