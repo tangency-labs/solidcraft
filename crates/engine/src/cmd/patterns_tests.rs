@@ -4403,8 +4403,9 @@ fn pattern_on_path_with_a_gap_is_still_refused() {
 /// #24969: a sketch picked with the features built from it is left out of a mirror or pattern,
 /// which copies those features, instead of failing with "Sketch cannot be patterned or mirrored
 /// yet". A pin of radius 3 and height 10 on a 100 x 40 x 10 plate is patterned 3 times 10 apart
-/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. A pick of the
-/// sketch alone still fails.
+/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. #26200: a pick of
+/// the sketch alone, in a mirror or a pattern, is refused saying what copies it instead, and
+/// leaves the timeline as it was.
 #[test]
 fn mirror_and_pattern_leave_out_a_picked_sketch() {
     let pin = std::f64::consts::PI * 9.0 * 10.0;
@@ -4419,8 +4420,17 @@ fn mirror_and_pattern_leave_out_a_picked_sketch() {
     assert!(r["error"].is_null(), "pattern: {r}");
     assert!(rel(volume(&mut s), 40000.0 + 3.0 * pin) < 1e-6, "pattern: {}", volume(&mut s));
     let plane = json!({"origin": [50, 0, 0], "normal": [1, 0, 0]});
-    let error = s.execute("solid.mirror", &json!({"features": ["Boss"], "plane": plane})).map(|_| ()).unwrap_err().to_string();
-    assert!(error.contains("Boss"), "{error}");
+    let features = s.doc.features.len();
+    let alone = [
+        ("solid.mirror", json!({"features": ["Boss"], "plane": plane})),
+        ("solid.mirror", json!({"features": ["Boss"], "plane": "XZ"})),
+        ("solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10})),
+    ];
+    for (cmd, p) in alone {
+        let error = s.execute(cmd, &p).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("Boss is a sketch") && error.contains("the sketch's own Mirror or Pattern"), "{cmd}: {error}");
+        assert_eq!(s.doc.features.len(), features, "{cmd}: the refused copy is not left in the timeline");
+    }
     let r = run(&mut s, "solid.mirror", json!({"features": ["Boss", "Pin", "Row"], "plane": plane}));
     assert!(r["error"].is_null(), "mirror: {r}");
     assert!(rel(volume(&mut s), 40000.0 + 6.0 * pin) < 1e-6, "mirror: {}", volume(&mut s));

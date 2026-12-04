@@ -194,6 +194,7 @@ impl Document {
         let valid = match &feature.kind {
             FeatureKind::Box { .. } => ["+x", "-x", "+y", "-y", "+z", "-z"].contains(&role),
             FeatureKind::Cylinder { .. } => ["top", "bottom", "side"].contains(&role),
+            FeatureKind::Sphere { .. } => role == "side",
             // Curved side lineage currently uses centroid/nearest-curve heuristics;
             // certify caps only until the naming layer supplies proven curve provenance.
             FeatureKind::Extrude { extent, .. } => {

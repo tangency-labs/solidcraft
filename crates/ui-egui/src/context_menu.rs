@@ -3227,6 +3227,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::browser::toggle_folder(app, key);
             }
         }
+        "ui.groupContentsVisible" => {
+            if let (Some(group), Some(scope)) = (id_of(&p, "group"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_group_contents(app, group, scope);
+            }
+        }
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));

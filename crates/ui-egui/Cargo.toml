@@ -6,6 +6,8 @@ description = "SolidCraft user interface (egui + wgpu): the swappable front end"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The integration tests are listed below ([[test]]): most share one binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -129,3 +131,23 @@ serde_json = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 # Deflates the tables of the message catalogs the app embeds (build.rs).
 flate2 = { workspace = true }
+
+# Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
+# a module: every test binary links this crate and everything below it, which took minutes and about
+# a gigabyte of disk a binary. `scenarios`, `icon_audit` and `broken_view_preview` stay on their
+# own: .config/nextest.toml and the docs name them (`binary(icon_audit)`, `--test scenarios`).
+[[test]]
+name = "scenarios"
+path = "tests/scenarios.rs"
+
+[[test]]
+name = "icon_audit"
+path = "tests/icon_audit.rs"
+
+[[test]]
+name = "broken_view_preview"
+path = "tests/broken_view_preview.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
