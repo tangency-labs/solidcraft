@@ -4,7 +4,8 @@
 //! documents a design ([`check`]). So it is saved and read as a drawing is, under the same caps
 //! and damage rules, and a new drawing is a copy of it with ids of its own ([`instantiate`]).
 //!
-//! A drawing saved as a template ([`from_drawing`]) keeps its format and leaves its model behind; a
+//! A drawing saved as a template ([`from_drawing`]) keeps its format and its symbols, with the ones
+//! placed on its sheets (a company mark in a corner, #13063), and leaves its model behind; a
 //! template file reads as a drawing does, then is held to the template rules ([`read`]).
 //!
 //! A template applied to a drawing ([`apply`]) gives each sheet its paper, drawing border and title
@@ -107,8 +108,8 @@ pub fn check(template: &Drawing) -> Result<()> {
 }
 
 /// A new drawing named `name` from `template`: a copy with the format this build writes, an id
-/// none of `taken` has (its design's drawings'), and each sheet an id of its own, all from
-/// `id_source`.
+/// none of `taken` has (its design's drawings'), and each sheet, symbol and placed symbol an id of
+/// its own, all from `id_source`. Each placement names its symbol's new id, and its sheet's.
 pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_source: &mut IdSource) -> Result<Drawing> {
     check(template)?;
     let mut in_use: BTreeSet<_> = template.object_ids().collect();
@@ -173,10 +174,19 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
         let symbol = Arc::make_mut(symbol);
         symbol.id = fresh(symbol.id)?;
     }
+    for placed in drawing.placed_symbols.iter_mut() {
+        let placed = Arc::make_mut(placed);
+        placed.id = fresh(placed.id)?;
+        placed.symbol = fresh(placed.symbol)?;
+        if let Anchor::Sheet(sheet) = &mut placed.anchor {
+            *sheet = fresh(*sheet)?;
+        }
+    }
     drawing.images.put_in_order();
     drawing.tables.put_in_order();
     drawing.notes.put_in_order();
     drawing.symbols.put_in_order();
+    drawing.placed_symbols.put_in_order();
     drawing.validate()?;
     Ok(drawing)
 }
@@ -191,6 +201,9 @@ pub fn from_drawing(drawing: &Drawing) -> Result<Drawing> {
     let mut template = drawing.clone();
     template.sources.clear();
     template.notes.retain(|note| matches!(note.anchor, Anchor::Sheet(_)));
+    // A symbol placed on a view, or on a view's model, goes with the view; one on a sheet stays, as a
+    // sheet's note does. The symbols themselves all stay.
+    template.placed_symbols.retain(|placed| placed.anchor.view().is_none());
     for table in template.tables.iter_mut() {
         let table = Arc::make_mut(table);
         // Overrides name rows from this specific bill of materials or revision record.
