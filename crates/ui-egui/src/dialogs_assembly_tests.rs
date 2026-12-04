@@ -3788,6 +3788,50 @@ fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Assembly(Asm::Constrain(_))));
 }
 
+/// A joint between two parts inside a flexible subassembly has both sides on the subassembly's
+/// occurrence: Drive Joints lists it and drives it, as `joint.drive` does (#26333).
+#[test]
+fn drive_lists_a_joint_inside_a_flexible_subassembly() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-drive-flexible-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (base, arm, hinge) = (dir.join("base.sc"), dir.join("arm.sc"), dir.join("hinge.sc"));
+    for (path, size) in [(&base, [40, 20, 5]), (&arm, [30, 4, 4])] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, 0]})).unwrap();
+        s.execute("file.save", &json!({"path": path})).unwrap();
+    }
+    let mut s = Session::default();
+    s.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
+    s.execute("component.insert_design", &json!({"path": arm, "translate": [0, 8, 5], "structure": true})).unwrap();
+    let at = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});
+    s.execute("joint.create", &json!({"type": "revolute", "name": "Hinge", "limits": [[-90, 90]], "a": at("base"), "b": at("arm")})).unwrap();
+    s.execute("file.save", &json!({"path": hinge})).unwrap();
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": hinge, "structure": true})).unwrap();
+    h.app.run("component.link_mode", json!({"component": "hinge", "flexible": true})).unwrap();
+    let joint = h.app.session.doc.assembly.joints.first().cloned().unwrap();
+    assert_eq!((joint.name.as_str(), joint.a.occurrence), ("Hinge", joint.b.occurrence), "both sides on the subassembly");
+    assert_ne!(joint.a.part(), joint.b.part());
+
+    assert_eq!(drivable(&h.app.session), [0]);
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    preset(&h.app.session, &mut k, &json!({"joint": "Hinge", "values": [45]})).unwrap();
+    h.app.start("joint.drive");
+    h.frames(4);
+    let d = h.app.dialog.clone().unwrap();
+    match &d.kind {
+        Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(*joint, 0),
+        k => panic!("{k:?}"),
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert!(commands.iter().any(|(id, _)| id == "joint.drive"), "{commands:?}");
+    let text = harness_text(&h);
+    assert!(!text.iter().any(|t| t.contains("fully constrained")), "{text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
 /// can be driven; when a suppressed joint is picked, it says it is suppressed.
 #[test]
@@ -4140,6 +4184,63 @@ fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_desi
     assert_eq!(overlaps, 1, "the shared volume, drawn in red");
     compute(&mut app, true);
     assert_eq!(state(&app), (None, 0, false), "a check of the design before the change is dropped");
+}
+
+/// Socket Reach (#21884) on the issue's example: Compute checks off the window thread, then the
+/// dialog lists the rib that blocks a 19 mm socket over a bolt head and shows the socket's space
+/// and the rib's part of it; without the rib the socket is clear and only its space is shown.
+#[test]
+fn socket_reach_lists_the_rib_in_the_sockets_way_and_shows_its_space() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [30, 30, 5], "radius": 6.5, "height": 5, "operation": "new", "body_name": "Head"})).unwrap();
+    s.execute("solid.box", &json!({"corner": [42, 0, 5], "length": 5, "width": 60, "height": 40, "operation": "new", "body_name": "Wall"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let check = |app: &mut SolveApp| -> (Value, usize) {
+        app.start("inspect.socket_reach");
+        let d = app.dialog.as_mut().expect("the dialog opens");
+        if let Some(input) = d.inputs.first_mut() {
+            input.items = vec![Sel::Edge { body: "Head".into(), index: 0, point: Vec3::new(36.5, 30.0, 10.0) }];
+        }
+        let c = socket_reach(app, app.dialog.as_ref().map_or(&[][..], |d| &d.inputs[..]), "19", "30", false);
+        if let Some(Kind::Assembly(Asm::SocketReach { diameter, length, flip, result, shown, asked, check, .. })) =
+            app.dialog.as_mut().map(|d| &mut d.kind)
+        {
+            (*result, *shown, *check) = (None, Vec::new(), Some(c));
+            *asked = (diameter.clone(), length.clone(), *flip);
+        }
+        for _ in 0..3000 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            match app.dialog.as_ref().map(|d| &d.kind) {
+                Some(Kind::Assembly(Asm::SocketReach { result: Some(r), shown, check: None, .. })) => return (r.clone(), shown.len()),
+                Some(Kind::Assembly(Asm::SocketReach { .. })) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                _ => panic!("the dialog stays open"),
+            }
+        }
+        panic!("the check never came back");
+    };
+    let (clear, shown) = check(&mut app);
+    assert_eq!(clear["clear"], json!(true), "{clear}");
+    assert_eq!(shown, 1, "the socket's space only");
+    // The result is for a 19 mm socket: a wider one makes it stale, and it goes with its shape.
+    if let Some(Kind::Assembly(Asm::SocketReach { diameter, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        *diameter = "40".into();
+    }
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    assert!(
+        matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::SocketReach { result: None, shown, .. })) if shown.is_empty()),
+        "a result for another diameter is dropped"
+    );
+    app.dialog = None;
+    app.run("solid.box", json!({"corner": [39, 26, 5], "length": 3, "width": 8, "height": 40, "operation": "new", "body_name": "Rib"})).unwrap();
+    let (blocked, shown) = check(&mut app);
+    assert_eq!(blocked["blocked"][0]["body"], json!("Rib"), "{blocked}");
+    assert_eq!(shown, 2, "the socket's space and the rib's part of it");
 }
 
 /// The Joint dialog over two boxes, Component 1 taking a pick, in the harness (a real viewport).

@@ -1,9 +1,11 @@
 //! Beads along a body's edges, one weld's as one body of its own ([`weld`]), and the reads a
 //! weld feature places and sizes them by: the edges at picked points ([`edges_at`]), the inside
-//! corners at an edge ([`corners`]) and the angle of one ([`angle`]). The part is only read.
+//! corners at an edge ([`corners`]) and the angle of one ([`angle`]). One weld can also run among
+//! separate parts, along their edges and between two parts' faces ([`weld_among`], the angle of a
+//! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{End, Run, Size};
+pub use solidcore_ops::bead::{Between, End, Placed, Run, Size};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -32,6 +34,19 @@ fn ops_of(b: &Body) -> Result<crate::body::OpsForm> {
 pub fn edges_at(body: &Body, points: &[[f64; 3]]) -> Result<Vec<usize>> {
     let picks: Vec<Vec3> = points.iter().map(|&p| Vec3::from(p)).collect();
     guard(WHAT, || crate::blend_smlib::picked_edges(body, &picks).map(|(edges, _)| edges))
+}
+
+/// The edge of `body` at `point`, picked as [`edges_at`] picks it, or `None` where no edge is
+/// near the point: for a caller looking a point up on several parts.
+///
+/// # Errors
+/// A mesh body, the kernel's other failures (only a pick near no edge is `None`).
+pub fn edge_near(body: &Body, point: [f64; 3]) -> Result<Option<usize>> {
+    match edges_at(body, &[point]) {
+        Ok(edges) => Ok(edges.first().copied()),
+        Err(KernelError::Invalid(m)) if m.starts_with(crate::blend_smlib::NO_EDGE_NEAR) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The inside corners a bead can lie in at record edge `edge` of `body`, as pairs of record
@@ -72,4 +87,36 @@ pub fn weld(body: &Body, runs: &[Run], sagitta: f64, spans: &[[f64; 2]], ends: [
     let bead = guard(WHAT, || solidcore_ops::bead::weld_body(ops, order, runs, sagitta, spans, ends).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Body::from_record(record)
+}
+
+/// The kernel forms of `parts`, in their order.
+fn forms_of(parts: &[&Body]) -> Result<Vec<crate::body::OpsForm>> {
+    parts.iter().map(|p| ops_of(p)).collect()
+}
+
+/// One weld's beads among the separate `parts`, as one body: edges of one part
+/// ([`Placed::Run`]) and joints between two parts' faces ([`Placed::Between`]), the parts named by
+/// their places in `parts` and faces and edges by their record indices; `sagitta`, `spans` and
+/// `ends` as [`weld`]'s. Every part is left as it was.
+///
+/// # Errors
+/// As [`weld`]'s, for each joint; a mesh part.
+pub fn weld_among(parts: &[&Body], joints: &[Placed], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    let bead = guard(WHAT, || solidcore_ops::bead::weld_among(&pairs, joints, sagitta, spans, ends).map_err(kernel_error))?;
+    let (record, _) = bead.to_record().map_err(kernel_error)?;
+    Body::from_record(record)
+}
+
+/// The angle (radians) between the two faces of the joint `between` among `parts`, at the middle
+/// of its line.
+///
+/// # Errors
+/// A line that does not lie on both faces, faces in no inside corner along it, an index past its
+/// record, a mesh part.
+pub fn angle_between(parts: &[&Body], between: &Between) -> Result<f64> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    guard(WHAT, || solidcore_ops::bead::between_angle(&pairs, between).map_err(kernel_error))
 }
