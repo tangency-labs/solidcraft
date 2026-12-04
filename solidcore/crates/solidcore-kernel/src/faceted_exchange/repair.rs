@@ -2652,10 +2652,11 @@ fn by_nesting(
     let mut work = 0u64;
     // Each shell's vote on the way it was given: every given facet counts once, + where it
     // runs as the shell runs now (outward after `orient`) over it, - where it runs against it.
-    // What lies over a given facet is a present facet in its plane, at one of its corners, whose
-    // centre lies within it: the facet itself, or one of its pieces where the passes split it,
-    // as every corner of a split facet is a corner of one of its pieces. One with no such
-    // facet left has no vote.
+    // What lies over a given facet is a present facet at one of its corners, whose corners lie
+    // on its plane (within twice the weld, [`SAME_CORNER`]: a split may put a corner that far
+    // off an edge) and whose centre lies within it: the facet itself, or one of its pieces where
+    // the passes split it, as every corner of a split facet is a corner of one of its pieces.
+    // One with no such facet left has no vote.
     let normal = |t: &Tri| {
         let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
             return [0.0; 3];
@@ -2676,14 +2677,13 @@ fn by_nesting(
     // A facet the passes left whole is found by its corners at once; only a split one is
     // looked for among the facets at its corners.
     let mut present: HashMap<Tri, (usize, bool)> = HashMap::new();
-    let mut by_corner: HashMap<u32, Vec<(usize, V3, V3)>> = HashMap::new();
+    let mut by_corner: HashMap<u32, Vec<(usize, Tri)>> = HashMap::new();
     for (me, (_, mine)) in shell_tris.iter().enumerate() {
         for t in mine {
             charge(&mut work, 1, cancelled)?;
             present.insert(sorted_tri(*t), (me, runs_forward(*t)));
-            let (n, o) = (normal(t), centre(t));
             for corner in t {
-                by_corner.entry(*corner).or_default().push((me, n, o));
+                by_corner.entry(*corner).or_default().push((me, *t));
             }
         }
     }
@@ -2707,12 +2707,25 @@ fn by_nesting(
                 .iter()
                 .all(|(u, v)| dot(cross(sub(*v, *u), sub(o, *u)), n) >= -1e-9 * size)
         };
+        // Whether a point lies on the given facet's plane, within twice the weld.
+        let on_plane = |x: &V3| {
+            let h = dot(sub(*x, p), n);
+            h * h <= 4.0 * SAME_CORNER * SAME_CORNER * size
+        };
         let mut found = None;
-        for (me, m, o) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
+        for (me, t) in g.iter().filter_map(|k| by_corner.get(k)).flatten() {
             charge(&mut work, 1, cancelled)?;
-            let c = cross(n, *m);
-            if size > 0.0 && dot(c, c) <= 1e-18 * size * dot(*m, *m) && within(*o) {
-                found = Some((*me, dot(n, *m)));
+            let m = normal(t);
+            let along = dot(n, m);
+            let corners_on = t
+                .iter()
+                .filter_map(|i| points.get(*i as usize))
+                .filter(|x| on_plane(x))
+                .count();
+            // Facing the plane's way or against it, not standing across it.
+            let facing = along * along >= 0.25 * size * dot(m, m);
+            if size > 0.0 && corners_on == 3 && facing && within(centre(t)) {
+                found = Some((*me, along));
                 break;
             }
         }
@@ -2723,7 +2736,13 @@ fn by_nesting(
             *slot += if along > 0.0 { 1 } else { -1 };
         }
     }
-    let grid = ShellGrid::new(&bounds);
+    // Every shell given looking out, as `orient` has turned it: none is turned, wherever it
+    // lies, so there is nothing to search for (as before this pass, which only searched for
+    // the owners of shells given inside out).
+    if given_votes.iter().all(|v| *v > 0) {
+        return Ok(work);
+    }
+    let grid = ShellGrid::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     for (me, ((k, mine), my_bounds)) in shell_tris.iter().zip(&bounds).enumerate() {
         let mut depth = 0;
@@ -2814,113 +2833,86 @@ fn charge(work: &mut u64, n: u64, cancelled: &dyn Fn() -> bool) -> Result<(), Re
 /// the large shells weighed for every point. A shell that holds another holds its lowest corner,
 /// so the shells listed in that corner's cell, and the large ones, are all that can hold it.
 /// A cell is, along each axis, as long as the shells typically are along it (their median
-/// extent), so parts in a row, a sheet or a block each cover a cell or a few; the cells are
-/// made longer alike when they would number more than [`ShellGrid::MOST_CELLS_A_SHELL`] a shell.
+/// extent), so parts in a row, a sheet or a block each cover a cell or a few. Only the cells a
+/// shell covers are kept, so a shell far from the rest makes no cell larger.
 struct ShellGrid {
     lo: V3,
     cell: V3,
-    sides: [usize; 3],
-    cells: HashMap<[usize; 3], Vec<usize>>,
+    cells: HashMap<[i64; 3], Vec<usize>>,
     large: Vec<usize>,
 }
 
 impl ShellGrid {
     /// How many cells a shell may be listed in before it counts as large.
-    const MOST_CELLS: usize = 64;
-    /// How many cells there may be for each shell.
-    const MOST_CELLS_A_SHELL: f64 = 8.0;
+    const MOST_CELLS: u64 = 64;
 
-    fn new(bounds: &[(V3, V3)]) -> Self {
+    /// The grid over `bounds`; each shell and each cell it is listed in is charged to `work`.
+    fn new(
+        bounds: &[(V3, V3)],
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, RepairError> {
         let mut lo = [f64::INFINITY; 3];
-        let mut hi = [f64::NEG_INFINITY; 3];
-        for (l, h) in bounds {
-            for i in 0..3 {
-                if let (Some(a), Some(b), Some(x), Some(y)) =
-                    (lo.get_mut(i), hi.get_mut(i), l.get(i), h.get(i))
-                {
-                    *a = a.min(*x);
-                    *b = b.max(*y);
-                }
+        for (l, _) in bounds {
+            charge(work, 1, cancelled)?;
+            for (a, x) in lo.iter_mut().zip(l) {
+                *a = a.min(*x);
             }
         }
-        let n = bounds.len().max(1) as f64;
-        let mut cell = [0, 1, 2].map(|i| {
-            let span = hi.get(i).copied().unwrap_or(0.0) - lo.get(i).copied().unwrap_or(0.0);
-            let mut extents: Vec<f64> = bounds
-                .iter()
-                .map(|(l, h)| h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0))
-                .collect();
+        let mut cell = [1.0; 3];
+        for (i, c) in cell.iter_mut().enumerate() {
+            let mut extents: Vec<f64> = Vec::new();
+            for (l, h) in bounds {
+                charge(work, 1, cancelled)?;
+                extents.push(h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0));
+            }
             extents.sort_by(f64::total_cmp);
             let typical = extents.get(extents.len() >> 1).copied().unwrap_or(0.0);
-            if !(span > 0.0 && span.is_finite()) {
-                1.0
-            } else if typical > 0.0 {
-                typical.min(span)
-            } else {
-                span / det::cbrt(n).ceil().max(1.0)
+            if typical > 0.0 && typical.is_finite() {
+                *c = typical;
             }
-        });
-        let count = |cell: &V3| {
-            [0, 1, 2].map(|i| {
-                let span = hi.get(i).copied().unwrap_or(0.0) - lo.get(i).copied().unwrap_or(0.0);
-                let c = cell.get(i).copied().unwrap_or(1.0);
-                if span > 0.0 && c > 0.0 {
-                    (span / c).ceil().max(1.0)
-                } else {
-                    1.0
-                }
-            })
-        };
-        let cells: f64 = count(&cell).iter().product();
-        let most = Self::MOST_CELLS_A_SHELL * n;
-        if cells > most {
-            let grow = det::cbrt(cells / most);
-            cell = cell.map(|c| c * grow);
         }
-        let sides = count(&cell).map(|k| k.clamp(1.0, 1e9) as usize);
         let mut grid = Self {
             lo,
             cell,
-            sides,
             cells: HashMap::new(),
             large: Vec::new(),
         };
         for (i, (l, h)) in bounds.iter().enumerate() {
-            let (a, b) = (grid.at(*l), grid.at(*h));
-            let count: usize = a
+            charge(work, 1, cancelled)?;
+            let ([ax, ay, az], [bx, by, bz]) = (grid.at(*l), grid.at(*h));
+            let count = [(ax, bx), (ay, by), (az, bz)]
                 .iter()
-                .zip(&b)
-                .map(|(x, y)| y.saturating_sub(*x) + 1)
-                .product();
+                .fold(1u64, |n, (a, b)| {
+                    n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
+                });
             if count > Self::MOST_CELLS {
                 grid.large.push(i);
                 continue;
             }
-            for x in a[0]..=b[0] {
-                for y in a[1]..=b[1] {
-                    for z in a[2]..=b[2] {
+            charge(work, count, cancelled)?;
+            for x in ax..=bx {
+                for y in ay..=by {
+                    for z in az..=bz {
                         grid.cells.entry([x, y, z]).or_default().push(i);
                     }
                 }
             }
         }
-        grid
+        Ok(grid)
     }
 
-    /// The cell a point lies in, held to the grid.
-    fn at(&self, p: V3) -> [usize; 3] {
+    /// The cell a point lies in.
+    fn at(&self, p: V3) -> [i64; 3] {
         [0, 1, 2].map(|i| {
-            let (Some(v), Some(lo), Some(cell), Some(side)) = (
-                p.get(i),
-                self.lo.get(i),
-                self.cell.get(i),
-                self.sides.get(i),
-            ) else {
+            let (Some(v), Some(lo), Some(cell)) = (p.get(i), self.lo.get(i), self.cell.get(i))
+            else {
                 return 0;
             };
             let k = ((v - lo) / cell).floor();
-            if k.is_finite() && k > 0.0 {
-                (k as usize).min(side.saturating_sub(1))
+            // A float to an integer saturates; one past the grid's reach is no cell of it.
+            if k.is_finite() {
+                k as i64
             } else {
                 0
             }

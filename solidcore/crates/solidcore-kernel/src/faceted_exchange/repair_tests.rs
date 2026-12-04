@@ -1539,13 +1539,18 @@ fn a_held_u_round_a_separate_box_keeps_looking_out() {
 
 #[test]
 fn a_separate_held_needle_given_inside_out_is_turned_out() {
-    // A needle given inside out, alone: it lies inside no other shell, so it is turned to
-    // look out.
-    let (points, mut triangles) = needle(0.005);
+    // A needle given inside out, alone: its short edge (0.5 µm) is within the weld, so the
+    // repair holds it as given and puts it back (`attempt` reports it lost), and as it lies
+    // inside no other shell it is turned to look out.
+    let (points, mut triangles) = needle(0.0005);
     let whole = volume(&points, &triangles);
     for t in &mut triangles {
         t.swap(1, 2);
     }
+    assert!(matches!(
+        attempt(&points, &triangles, NEVER),
+        Ok(Attempt::Lost(_))
+    ));
     let r = repaired(&points, &triangles);
     assert!(
         (r.mesh.volume_mm3() - whole).abs() < 1e-15,
@@ -1692,8 +1697,14 @@ fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
         }
     }
     // As given, or with two of its five facets given the other way (A-M-D and C-A-D): most of
-    // them still look out, so the tetrahedron stays a solid either way.
-    for reversed in [false, true] {
+    // them still look out, so the tetrahedron stays a solid either way. And with M half the
+    // weld off A-B (0.5 µm), which the repair still splits A-C-B at: its pieces then lean off
+    // its plane, and still count its vote.
+    for (reversed, lift) in [(false, 0.0), (true, 0.0), (true, 0.0005)] {
+        let mut points = points.clone();
+        if let Some(p) = points.get_mut(m as usize) {
+            p[2] += lift;
+        }
         let mut tetra = tetra.clone();
         if reversed {
             for t in tetra.iter_mut().skip(1).step_by(3) {
@@ -1703,8 +1714,94 @@ fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
         let mut all = triangles.clone();
         all.extend(tetra);
         let r = repaired(&points, &all);
-        assert_solid(&r, 1000.0 + 8.0 / 6.0, 1e-9);
+        // Lifting M changes the tetrahedron's volume by less than 1e-3 mm³; turned inward, it
+        // would take 4/3 mm³ away instead of adding it.
+        let within = if lift > 0.0 { 1e-3 } else { 1e-9 };
+        assert_solid(&r, 1000.0 + 8.0 / 6.0, within);
     }
+}
+
+#[test]
+fn a_far_part_makes_no_cell_larger() {
+    // 25,000 parts in a row and one part 10⁸ mm away, all given looking out: none is turned,
+    // so every facet stays as given, within the work limit. Then with a box holding a cavity
+    // given looking in, which makes the nesting search run: the far part does not crowd the
+    // near ones into one cell, and the cavity stays one. (Facets, not volumes, are compared:
+    // at 10⁸ mm a volume sum loses its digits.)
+    let tetra = |o: V3, points: &mut Vec<V3>, triangles: &mut Vec<Tri>| {
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + 1.0, o[1], o[2]],
+            [o[0], o[1] + 1.0, o[2]],
+            [o[0], o[1], o[2] + 1.0],
+        ]);
+        triangles
+            .extend([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t: Tri| t.map(|c| c + base)));
+    };
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    tetra([0.0; 3], &mut points, &mut triangles);
+    assert!(
+        (volume(&points, &triangles) - 1.0 / 6.0).abs() < 1e-12,
+        "looking out"
+    );
+    for i in 1..25_000u32 {
+        tetra([f64::from(i) * 3.0, 0.0, 0.0], &mut points, &mut triangles);
+    }
+    tetra([1e8, 1e8, 1e8], &mut points, &mut triangles);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    assert!(tris == triangles, "a part was turned");
+    let (box_points, box_triangles) = cuboid([-20.0, -20.0, -20.0], [-10.0, -10.0, -10.0]);
+    let (hole_points, hole_triangles) = cuboid([-17.0, -17.0, -17.0], [-13.0, -13.0, -13.0]);
+    let base = points.len() as u32;
+    points.extend(box_points);
+    triangles.extend(box_triangles.iter().map(|t| t.map(|c| c + base)));
+    let base = points.len() as u32;
+    points.extend(hole_points);
+    triangles.extend(
+        hole_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    assert!(tris == triangles, "a part or the cavity was turned");
+    assert!(work < 10_000_000, "{work}");
+}
+
+#[test]
+fn the_grid_is_polled_while_it_is_built() {
+    // 30,000 parts: building the grid charges every part and every cell, so a cancel asked
+    // for at the second poll stops it, before any containment search.
+    let bounds: Vec<(V3, V3)> = (0..30_000u32)
+        .map(|i| {
+            let o = [f64::from(i % 100) * 2.0, f64::from(i / 100) * 2.0, 0.0];
+            (o, [o[0] + 1.0, o[1] + 1.0, 1.0])
+        })
+        .collect();
+    let asked = std::cell::Cell::new(0);
+    let cancel_after_first = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let mut work = 0;
+    assert!(matches!(
+        ShellGrid::new(&bounds, &mut work, &cancel_after_first),
+        Err(RepairError::Cancelled)
+    ));
+    let mut work = 0;
+    let grid = ShellGrid::new(&bounds, &mut work, NEVER).unwrap();
+    assert!(grid.large.is_empty() && work > 4 * 30_000, "{work}");
+    // A shell whose bounds cover the whole sheet, and one past every cell (the count of its
+    // cells saturates rather than wraps): both are large, listed in no cell.
+    let mut more = bounds;
+    more.push(([0.0, 0.0, 0.0], [200.0, 600.0, 1.0]));
+    more.push(([0.0, 0.0, 0.0], [1e300, 1e300, 1e300]));
+    let mut work = 0;
+    let grid = ShellGrid::new(&more, &mut work, NEVER).unwrap();
+    assert_eq!(grid.large, [30_000, 30_001]);
 }
 
 #[test]
