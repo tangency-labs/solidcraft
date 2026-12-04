@@ -3,12 +3,12 @@
 //! the way the section looks, and the section's letter beyond each arrow. Sizes are fixed here until
 //! the drafting profile (#4896) gives them.
 
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_doc::drawing::cutting_line::ArrowSide;
 use solidcraft_geom::paper::annotate::Leader;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Group, Item};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::drawing_dimension_paper::ARROW;
 
