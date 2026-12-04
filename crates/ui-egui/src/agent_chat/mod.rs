@@ -35,6 +35,7 @@ pub mod gate;
 mod hole_review;
 mod markdown;
 mod markdown_view;
+pub(crate) mod overview;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod paste;
@@ -44,6 +45,7 @@ mod process;
 mod select_all;
 pub mod settings;
 pub mod summary;
+pub(crate) mod tab_status;
 mod times;
 
 use std::collections::{HashMap, HashSet};
@@ -68,6 +70,7 @@ pub(crate) use panel::prepare_shared;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::request_export;
 pub(crate) use panel::request_new_chat;
+pub use panel::reveal;
 pub(crate) use panel::shared_content;
 pub use panel::show;
 pub use panel::tip as panel_tip;
@@ -554,6 +557,26 @@ impl std::ops::DerefMut for OnByDefault {
     }
 }
 
+/// The agent's mode in which it only plans (Claude Code's, and OpenCode's): nothing in the design
+/// changes while it is in it (#19571).
+const PLAN_MODE: &str = "plan";
+
+/// What the agent is told when a design change is refused in its plan mode.
+const PLAN_MODE_REFUSAL: &str =
+    "the agent is in plan mode, in which nothing in the design changes: finish the plan and ask the user to approve it (ExitPlanMode)";
+
+/// The user approved the agent's plan with the answer that promises they approve each change
+/// (Claude Code's "Yes, manually approve edits", the plan question's one "allow once" answer):
+/// every design change then asks first, whatever SolidCraft's permission setting, until the
+/// agent's mode moves on from the one that answer put it in (#19571).
+#[derive(Debug)]
+struct ManualEdits {
+    /// The agent's mode when the user answered: its plan mode.
+    from: String,
+    /// The mode the answer put it in, once seen.
+    to: Option<String>,
+}
+
 #[derive(Default)]
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
@@ -634,8 +657,16 @@ pub struct AgentChat {
     ended: Option<String>,
     /// New chat while a message ran: its late end is not reported.
     discard_end: bool,
+    /// A turn ended normally and nobody has looked since: the tab's Done mark ([`tab_status`]). Cleared
+    /// by showing the tab, opening the panel on it, a new turn, New chat and disconnecting.
+    pub(crate) unread_done: bool,
     /// The mode to put back when the fresh session is ready.
     restore_mode: Option<String>,
+    /// The user approved the agent's plan with "manually approve edits" ([`ManualEdits`]).
+    manual_edits: Option<ManualEdits>,
+    /// The user approved the agent's plan, so its plan mode has ended even before the agent
+    /// reports its next mode.
+    plan_approved: bool,
     /// New chat is waiting for the user's yes (a message is running or queued).
     pub confirm_new: bool,
     /// The export dialog is open, with this choice for including tool details.
@@ -871,6 +902,7 @@ impl AgentChat {
 
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
+        self.unread_done = false;
         self.clear_config();
         self.usage = None;
         self.stop_backend(wait);
@@ -922,6 +954,7 @@ impl AgentChat {
         let mode = options.iter().find(|o| o.category == "mode");
         self.modes = mode.map(|o| o.options.iter().map(|x| (x.value.clone(), x.name.clone())).collect()).unwrap_or_default();
         self.mode = mode.map_or_else(String::new, |o| o.current_value.clone());
+        self.mode_reported();
     }
     /// Put a file on the next message with an id of its own; its name back.
     fn add_file(&mut self, file: attach::Attachment) -> String {
@@ -1136,16 +1169,61 @@ impl AgentChat {
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
     pub fn answer(&mut self, index: usize, option: Option<&str>) {
-        let Some(Item::Permission { key, options, answer, .. }) = self.items.get_mut(index) else { return };
+        let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
         if answer.is_some() {
             return;
         }
-        let label =
-            option.and_then(|o| options.iter().find(|x| x.id == o)).map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
+        let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
+        let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
         *answer = Some(label);
         let key = *key;
+        // A plan approved with its "allow once" answer, the one that promises the user approves
+        // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
+        // (auto-accept, auto mode) leaves it to the permission setting again.
+        // Only the plan of the message in progress: a card left from an earlier message can't
+        // approve the next plan.
+        if plan.is_some()
+            && self.turn.is_some()
+            && let Some(chosen) = chosen
+            && chosen.kind.starts_with("allow")
+        {
+            self.manual_edits = (chosen.kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
+            self.plan_approved = true;
+        }
         if let Some(b) = self.backend.as_mut() {
             b.answer_permission(key, option);
+        }
+    }
+
+    /// The agent is in its plan mode, whose promise is that nothing in the design changes, and
+    /// the user hasn't approved its plan yet.
+    fn plans_only(&self) -> bool {
+        self.mode.eq_ignore_ascii_case(PLAN_MODE) && !self.plan_approved
+    }
+
+    /// Design changes ask before they run because the user approved a plan with "manually
+    /// approve edits" ([`ManualEdits`]).
+    fn edits_ask(&self) -> bool {
+        self.manual_edits.is_some()
+    }
+
+    /// The agent's mode was reported (or picked). Out of plan mode, a later plan mode holds the
+    /// design again; manual approval follows the switch its answer asked for, and ends once the
+    /// mode moves on from that.
+    fn mode_reported(&mut self) {
+        if !self.mode.eq_ignore_ascii_case(PLAN_MODE) {
+            self.plan_approved = false;
+        }
+        let Some(manual) = self.manual_edits.as_mut() else { return };
+        // Still in the mode it was answered in (plan), until the agent makes the switch; a
+        // return to it afterwards is moving on.
+        if manual.to.is_none() && self.mode == manual.from {
+            return;
+        }
+        match &manual.to {
+            None => manual.to = Some(self.mode.clone()),
+            Some(to) if *to == self.mode => {}
+            Some(_) => self.manual_edits = None,
         }
     }
 
@@ -1192,6 +1270,7 @@ impl AgentChat {
                 {
                     b.set_mode(&m);
                     self.mode = m;
+                    self.mode_reported();
                 }
             }
             Event::Text { thought, text } => {
@@ -1264,6 +1343,7 @@ impl AgentChat {
                 }
                 if self.config_options.is_none() {
                     self.mode = current;
+                    self.mode_reported();
                 }
             }
             Event::Models { current, available } => {
@@ -1347,6 +1427,11 @@ impl AgentChat {
                 self.ended = Some(reason.clone());
                 if std::mem::take(&mut self.discard_end) {
                     return Some(Outcome::TurnEnd);
+                }
+                // A normal end, not Stop, a sign-in request or an error. `poll` clears this at once
+                // for the shown tab while its panel is open; any other tab keeps it until seen.
+                if !self.stopped && !matches!(reason.as_str(), "cancelled" | "error" | "auth") {
+                    self.unread_done = true;
                 }
                 // A turn the agent could not finish (the provider's usage limit, or any other
                 // error) keeps its task: the user can continue it when the agent can work again.
@@ -1480,8 +1565,9 @@ pub(crate) fn assistant_mark(app: &SolveApp) -> AssistantMark {
     if mark == AssistantMark::Ready && chat.without_design() { AssistantMark::NoDesign } else { mark }
 }
 
-pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
-    let state = match mark {
+/// The mark in words: the button's tooltip names it, the overview lists it for the shown tab.
+pub(crate) fn assistant_state_text(mark: AssistantMark) -> String {
+    match mark {
         AssistantMark::Quiet => tr!("ui.agent_chat_state_off").to_string(),
         AssistantMark::Ready => tr!("ui.agent_chat_state_ready").to_string(),
         AssistantMark::Busy => tr!("ui.agent_chat_state_busy").to_string(),
@@ -1489,7 +1575,11 @@ pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
         AssistantMark::Stopped => tr!("ui.agent_chat_state_exited").to_string(),
         AssistantMark::Waiting(count) => tr!("ui.assistant_waiting", count = &count.to_string()),
         AssistantMark::NoDesign => tr!("ui.agent_chat_state_no_design").to_string(),
-    };
+    }
+}
+
+pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
+    let state = assistant_state_text(mark);
     let name = match crate::keymap::display_for(app, "ui.assistant") {
         Some(key) => format!("{} ({key})", tr!("ui.assistant")),
         None => tr!("ui.assistant").to_string(),
@@ -1642,6 +1732,8 @@ pub(crate) fn connect_on(
             chat.running_id = entry.id.clone();
             chat.modes.clear();
             chat.mode.clear();
+            chat.manual_edits = None;
+            chat.plan_approved = false;
             chat.models.clear();
             chat.model.clear();
             chat.models_note = None;
@@ -2355,6 +2447,50 @@ fn place_pills(chat: &mut AgentChat, text: String) -> (String, Context) {
     (text, context)
 }
 
+/// Active composer pills currently referenced in `chat.input`, deduplicated in reading order and
+/// renumbered `1..N`. Pills whose marker was deleted from the input box are excluded.
+fn active_composer_pills(chat: &AgentChat) -> Vec<(u32, &Pill)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for span in pills::spans(&chat.input) {
+        if !seen.insert(span.id) {
+            continue;
+        }
+        if let Some(pill) = chat.pills.iter().find(|p| p.id == span.id && !p.context.is_empty()) {
+            let new_id = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+            out.push((new_id, pill));
+        }
+    }
+    out
+}
+
+/// Structured JSON entries for the validated, active composer context pills, renumbered `1..N` in
+/// reading order.
+pub(crate) fn composer_context_json(app: &SolveApp) -> Vec<Value> {
+    active_composer_pills(&app.agent_chat)
+        .into_iter()
+        .map(|(new_id, pill)| {
+            let items: Vec<Value> = pill
+                .context
+                .items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "label": i.label,
+                        "detail": i.detail,
+                        "names": i.names,
+                    })
+                })
+                .collect();
+            json!({
+                "id": new_id,
+                "label": pill.label,
+                "items": items,
+            })
+        })
+        .collect()
+}
+
 /// Insert a quoted excerpt from an Assistant reply at the start of the composer as a compact
 /// quote pill, clear any active label selection, and focus the composer so the user can type
 /// immediately after it.
@@ -2692,6 +2828,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.unread_done = false;
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
@@ -2707,6 +2844,8 @@ pub fn new_chat(app: &mut SolveApp) {
     }
     if matches!(chat.state(), State::Ready | State::Busy) {
         chat.restore_mode = Some(chat.mode.clone()).filter(|m| !m.is_empty());
+        chat.manual_edits = None;
+        chat.plan_approved = false;
         chat.state = Some(State::Starting);
         let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
@@ -2846,6 +2985,7 @@ fn start_turn_with_on(
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
+    chat.unread_done = false;
     chat.steering = false;
     chat.ended = None;
     if let Some(b) = chat.backend.as_mut() {
@@ -3000,6 +3140,12 @@ fn interrupt_on(chat: &mut AgentChat) {
     if let Some(b) = chat.backend.as_mut() {
         b.cancel();
     }
+    retire_permission_cards(chat);
+}
+
+/// The agent's own questions still unanswered when their message ends or stops can't be
+/// answered any more (a plan in one of them stays unapproved).
+fn retire_permission_cards(chat: &mut AgentChat) {
     for i in &mut chat.items {
         if let Item::Permission { answer: a @ None, .. } = i {
             *a = Some(tr!("ui.agent_chat_cancel").to_string());
@@ -3027,6 +3173,12 @@ fn decline_all_on(chat: &mut AgentChat, why: &str) {
 
 /// Allow or deny a held request.
 pub fn approve(app: &mut SolveApp, id: u64, allow: bool) {
+    // Held before the agent went into plan mode: allowing it now would change the design.
+    if allow && app.agent_chat.plans_only() {
+        app.agent_chat.gate_refused(PLAN_MODE_REFUSAL);
+        approve_with(app, id, false, PLAN_MODE_REFUSAL);
+        return;
+    }
     if allow && app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
         apply_hole_review(app, id);
         return;
@@ -3278,6 +3430,7 @@ fn end_turn(app: &mut SolveApp) {
 
 fn end_turn_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     decline_all_on(chat, "the message ended");
+    retire_permission_cards(chat);
     finish_turn(chat, session);
 }
 
@@ -3596,6 +3749,10 @@ fn pump_tools_for(
     // The organization's permissions, when its policy sets them (see `agents::mode_in_force`).
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
+        if req.method == "mcp.options" {
+            let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
+            continue;
+        }
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
@@ -3610,6 +3767,9 @@ fn pump_tools_for(
             gate::canonicalize(&req.method, &mut req.params);
         }
         let undo_len = session.undo.len();
+        // The agent's own mode (#19571): in plan mode nothing in the design changes; after a plan
+        // approved with "manually approve edits", each change asks.
+        let (plans_only, edits_ask) = (chat.plans_only(), chat.edits_ask());
         let Some(turn) = chat.turn.as_mut() else {
             refuse(req, "the agent chat has no message in progress".into());
             continue;
@@ -3638,6 +3798,11 @@ fn pump_tools_for(
         // Explicit review is a held, in-app-only action. It does not inherit the
         // permission setting or an Always allow answer for a normal Hole.
         if review {
+            if plans_only {
+                chat.gate_refused(PLAN_MODE_REFUSAL);
+                refuse(req, PLAN_MODE_REFUSAL.into());
+                continue;
+            }
             hold_hole_review(chat, session, req, foreground);
             continue;
         }
@@ -3667,6 +3832,12 @@ fn pump_tools_for(
             gate::Verdict::Run { change: true } if mode == agents::Mode::Ask && !always => {
                 gate::Verdict::Ask(gate::describe(&req.method, &req.params))
             }
+            v => v,
+        };
+        let verdict = match verdict {
+            // Neither Allow everything nor an earlier "always allow" overrides plan mode.
+            gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if plans_only => gate::Verdict::Refuse(PLAN_MODE_REFUSAL.into()),
+            gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(gate::describe(&req.method, &req.params)),
             v => v,
         };
         match verdict {
@@ -4048,6 +4219,10 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
+    // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
+    if app.agent_chat.open {
+        app.agent_chat.unread_done = false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         settings::poll_capabilities(app, ctx);
@@ -4322,6 +4497,9 @@ pub fn set_mode(app: &mut SolveApp, mode: &str) {
 }
 
 fn set_mode_on(chat: &mut AgentChat, mode: &str) {
+    // A mode the user picks replaces what a plan's answer chose.
+    chat.manual_edits = None;
+    chat.plan_approved = false;
     if let Some(options) = chat.config_options.as_ref() {
         let Some(option) = options.iter().find(|x| x.category == "mode") else {
             return;
@@ -4335,6 +4513,7 @@ fn set_mode_on(chat: &mut AgentChat, mode: &str) {
     {
         b.set_mode(mode);
         chat.mode = mode.to_string();
+        chat.mode_reported();
     }
 }
 

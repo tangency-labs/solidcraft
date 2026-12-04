@@ -154,7 +154,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_move")
         .key("G")
         .enabled(in_sketch)
-        .params("entities: [curve/point ids], factor?: number (scale), angle?: degrees (turn), center?: [x,y] or point ref (what scales and turns stay put; default [0,0]), translate?: [dx,dy] (applied last); scales, turns and moves in one step; a free point held only to the picked geometry (a rounded rectangle's centre) goes with it; returns `released`: the constraints tying the picked geometry to what stays that the change let go, as {id, kind}"),
+        .params("entities: [curve/point ids], factor?: number (scale), scale_x?, scale_y?: width and height factors apart, along the sketch's axes (default factor; a circle becomes an ellipse and an arc an exact rational spline; refused with texts, groups or driving dimensions in the selection), angle?: degrees (turn), center?: [x,y] or point ref (what scales and turns stay put; default [0,0]), translate?: [dx,dy] (applied last); scales, turns and moves in one step; a free point held only to the picked geometry (a rounded rectangle's centre) goes with it; returns `released`: the constraints tying the picked geometry to what stays that the change let go, as {id, kind}"),
     CommandSpec::new("sketch.move", "Move/Copy Sketch Entities", crate::checked!("sketch.move", move_copy))
         .in_sketch_part()
         .contract(&MOVE_CONTRACT)
@@ -3211,9 +3211,102 @@ fn kept_json(kept: Vec<CornerKept>) -> (Vec<String>, Vec<String>) {
     (vcs, moved)
 }
 
+/// Whole millimetres print without a decimal (`40 mm`); any other value drops trailing zeros.
+fn plain_millimetres(v: f64) -> String {
+    let whole = v.round();
+    if whole.is_finite() && whole.abs() < 1e15 && (v - whole).abs() <= 1e-6 {
+        return format!("{}", whole as i64);
+    }
+    let mut text = format!("{v:.6}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
+}
+
+/// Move a constraint that sets `from`'s direction onto `to`.
+fn retarget_line_direction(kind: &mut ConstraintKind, from: usize, to: usize) {
+    match kind {
+        ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } | ConstraintKind::LineAngle { l, .. } if *l == from => *l = to,
+        ConstraintKind::Parallel { a, b }
+        | ConstraintKind::Perpendicular { a, b }
+        | ConstraintKind::Collinear { a, b }
+        | ConstraintKind::Angle { a, b, .. }
+            if *a == from || *b == from =>
+        {
+            if *a == from {
+                *a = to;
+            }
+            if *b == from {
+                *b = to;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Construction copy of `line` on its own points, so a fillet arc can stay tangent to that
+/// direction after the stub is deleted. Direction constraints move onto the copy. It stays in the
+/// sketch: without it the arc is tangent only to the perpendicular side at its far end, which the
+/// solver satisfies equally well by the outside three-quarter arc.
+fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> {
+    let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "degenerate line"));
+    };
+    let support = sk.add_line_pts(a, b, None)?;
+    if let Some(c) = sk.curves.get_mut(support) {
+        c.construction = true;
+    }
+    for k in &mut sk.constraints {
+        retarget_line_direction(&mut k.kind, line, support);
+    }
+    Ok(support)
+}
+
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
 fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
+    // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
+    fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
+        match sk.curves.get(curve)?.kind {
+            CurveKind::Line { a, b } => (sk.point(b)? - sk.point(a)?).normalized(),
+            CurveKind::Arc { c, .. } | CurveKind::Circle { c, .. } => (sk.point(at)? - sk.point(c)?).perp().normalized(),
+            CurveKind::Conic { a, b, apex, .. } => {
+                let d = if at == a {
+                    sk.point(apex)? - sk.point(a)?
+                } else if at == b {
+                    sk.point(b)? - sk.point(apex)?
+                } else {
+                    return None;
+                };
+                d.normalized()
+            }
+            _ => None,
+        }
+    }
+    // A non-construction curve that already ends at `far` tangent to `line`.
+    fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
+        let dir = end_direction(sk, line, far)?;
+        (0..sk.curves.len()).find(|&i| {
+            if i == line {
+                return false;
+            }
+            let Some(cu) = sk.curves.get(i) else { return false };
+            if cu.construction {
+                return false;
+            }
+            let Some((a, b)) = cu.kind.ends() else { return false };
+            if a != far && b != far {
+                return false;
+            }
+            end_direction(sk, i, far).is_some_and(|t| dir.cross(t).abs() <= solidcraft_sketch::TANGENT_ANGLE_TOL)
+        })
+    }
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
@@ -3247,16 +3340,39 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     }
     let d = r / half.tan();
     let (len_a, len_b) = (pa.dist(pc), pb.dist(pc));
-    // A radius that needs all of a line (the second corner of a side filleted with half its
-    // length, #2500): the line goes, and the arc meets what was at its far end.
-    let tol = 1e-7 * (1.0 + len_a.max(len_b));
+    // The tangent point lands on a line's far end within the sketch's own end-join tolerance:
+    // that line leaves the profile. Any further and the radius does not fit.
+    let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
     if d > len_a + tol || d > len_b + tol {
-        return Err(bad(cmd, format!("the radius is too large for that corner (it needs {d:.3} mm of each line)")));
+        let largest = len_a.min(len_b) * half.tan();
+        return Err(bad(
+            cmd,
+            format!(
+                "the radius is too large for that corner (it needs {d:.3} mm of each line; the largest radius is {} mm)",
+                plain_millimetres(largest)
+            ),
+        ));
     }
-    let (spent_a, spent_b) = (d >= len_a - tol, d >= len_b - tol);
+    let (spent_a, spent_b) = (d + tol >= len_a, d + tol >= len_b);
     // A spent line is cut just short of its far end, and the stub is removed below.
     let short = |len: f64| len - (len * 1e-6).max(1e-6);
     let far_ids = [fa, fb].map(|i| sk.points.get(i).map(|p| p.id.clone()).unwrap_or_default());
+    // The arc stays tangent to a spent line's direction. A curve already tangent at the far end
+    // (the other fillet of that side) takes the tangency; a corner there does not, or the solve
+    // walks out to the exterior arc.
+    let mut follows: [Option<String>; 2] = [None, None];
+    let mut supports: [Option<String>; 2] = [None, None];
+    for (i, (line, far, spent)) in [(la, fa, spent_a), (lb, fb, spent_b)].into_iter().enumerate() {
+        if !spent {
+            continue;
+        }
+        if let Some(next) = tangent_continuation(sk, line, far) {
+            follows[i] = sk.curves.get(next).map(|c| c.id.clone());
+        } else {
+            let copy = spent_line_support(sk, line, cmd)?;
+            supports[i] = sk.curves.get(copy).map(|c| c.id.clone());
+        }
+    }
     let bis = (u + v).normalized().ok_or_else(|| bad(cmd, "the lines are parallel"))?;
     let center = pc + bis * (r / half.sin());
     let (da, db) = (if spent_a { short(len_a) } else { d }, if spent_b { short(len_b) } else { d });
@@ -3276,20 +3392,20 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     let arc_id = id(sk, arc);
     let mut cons = Vec::new();
     let mut stubs = Vec::new();
-    for ((line, t, spent), far_id) in [(la, ta, spent_a), (lb, tb, spent_b)].into_iter().zip(&far_ids) {
+    for (((line, t, spent), far_id), (follow, support)) in
+        [(la, ta, spent_a), (lb, tb, spent_b)].into_iter().zip(&far_ids).zip(follows.iter().zip(&supports))
+    {
         if !spent {
             cons.push(add_c(sk, ConstraintKind::Tangent { a: line, b: arc })?);
             continue;
         }
         let Some(far) = sk.point_index(far_id) else { return Err(bad(cmd, "the line's far end is gone")) };
-        // The arc ends where the line did, tangent to the curve that goes on from there.
+        // The arc ends where the line did. Tangent to the curve that already continues it, or to
+        // the construction copy of this line when the far end is a corner.
         if let Some(cu) = sk.curves.get_mut(arc) {
             cu.kind.map_points(&|i| if i == t { far } else { i });
         }
-        let next = (0..sk.curves.len()).find(|&i| {
-            i != line && i != arc && sk.curves.get(i).is_some_and(|cu| !cu.construction && cu.kind.ends().is_some_and(|(a, b)| a == far || b == far))
-        });
-        if let Some(n) = next {
+        if let Some(n) = follow.as_ref().or(support.as_ref()).and_then(|name| sk.curve_index(name)) {
             cons.push(add_c(sk, ConstraintKind::Tangent { a: n, b: arc })?);
         }
         stubs.push(id(sk, line));
@@ -5387,7 +5503,7 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
         groups.extend(with_groups(sk, &mut cs, &ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
-        let held = holding(sk, &involved_points(sk, &cs, &ps));
+        let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
@@ -5415,14 +5531,20 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, MoveResult { curves, released, added, sketch: info, created: None, param_warnings: Vec::new() })
 }
 
-/// Scale, turn and move the entities in one step: scaled about `center`, then turned about it,
-/// then moved by `translate`.
+/// Scale, turn and move the entities in one step: scaled about `center` (by `scale_x` and
+/// `scale_y` along the sketch's axes when they differ), then turned about it, then moved by
+/// `translate`.
 fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.transform";
-    let k = match p.get("factor") {
-        Some(v) => v.as_f64().filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, "`factor` must be a positive number"))?,
-        None => 1.0,
+    let factor = |key: &str, default: f64| match p.get(key) {
+        Some(v) => v.as_f64().filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, format!("`{key}` must be a positive number"))),
+        None => Ok(default),
     };
+    let k = factor("factor", 1.0)?;
+    let (sx, sy) = (factor("scale_x", k)?, factor("scale_y", k)?);
+    // Equal factors are an ordinary scale, whichever keys gave them.
+    let stretched = sx != sy;
+    let k = if stretched { 1.0 } else { sx };
     let ang = match p.get("angle") {
         Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
         None => 0.0,
@@ -5433,7 +5555,10 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;
         let c = if p.get("center").is_some() { point_or_ref(sk, p, "center", cmd)? } else { Vec2::ZERO };
         let rot = rotate(c, ang);
-        let f = move |q: Vec2| rot(c + (q - c) * k) + t;
+        let f = move |q: Vec2| {
+            let d = q - c;
+            rot(c + Vec2::new(d.x * sx, d.y * sy)) + t
+        };
         // A text's outline points follow its source: the text turns, scales and moves as a
         // unit, as Move turns it, instead of its points being refused as projected (#17315).
         let mut links = Vec::new();
@@ -5446,6 +5571,9 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         cs.retain(|&i| !sk.curves.get(i).and_then(|c| c.link.as_ref()).is_some_and(|link| links.contains(link)));
         ps.retain(|&i| !sk.points.get(i).and_then(|p| p.link.as_ref()).is_some_and(|link| links.contains(link)));
+        if stretched && !links.is_empty() {
+            return Err(bad(cmd, "a different width and height cannot keep a text; scale it evenly with `factor`"));
+        }
         let mut text_curves = Vec::new();
         for link in links {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, false)?);
@@ -5455,22 +5583,136 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         groups.extend(with_groups(sk, &mut cs, &ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
+        let (mut ellipses, mut centres) = (Vec::new(), Vec::new());
+        if stretched {
+            refuse_stretch(sk, &cs, &ps, &groups, cmd)?;
+            (ellipses, centres) = stretch_round_curves(sk, &cs, &mut released)?;
+            ps.extend(centres.iter().copied());
+        }
         // As Move does (#2980): what ties the picked geometry to what stays and no longer holds
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
-        let held = holding(sk, &involved_points(sk, &cs, &ps));
+        let held = holding(sk, &involved_points(sk, &cs, &ps), stretched);
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        place_stretched_ellipses(sk, &ellipses, &f);
         sk.scale_group_lengths(&groups, k)?;
         let moved = involved_points(sk, &cs, &ps);
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
         sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
-        released = release_broken(sk, &held);
+        released.extend(release_broken(sk, &held));
+        // An arc's centre that nothing uses any more goes with the arc it was the centre of.
+        if !centres.is_empty() {
+            let used: std::collections::BTreeSet<usize> =
+                sk.curves.iter().flat_map(|c| c.kind.point_ids()).chain(sk.constraints.iter().flat_map(|c| sk.constraint_points(&c.kind))).collect();
+            let lone: Vec<usize> = centres.into_iter().filter(|q| !used.contains(q)).collect();
+            sk.remove_points(&lone);
+        }
         cs.extend(text_curves);
         Ok(ids_of(sk, &cs))
     })?;
     s.doc_mut().prune_model_params();
     reply(cmd, TransformResult { curves: out, released, sketch: info, param_warnings: Vec::new() })
+}
+
+/// A different width and height cannot keep a group's captured shape or a driving dimension
+/// inside the selection: refused, naming which, before anything changes.
+fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], cmd: &str) -> Result<()> {
+    let moving = involved_points(sk, cs, ps);
+    let dimension = sk.constraints.iter().find(|c| {
+        let pts = sk.constraint_points(&c.kind);
+        !c.driven && c.kind.is_dimension() && !pts.is_empty() && pts.iter().all(|q| moving.contains(q))
+    });
+    let what = match (groups.first(), dimension) {
+        (Some(g), _) => format!("the group `{g}` its shape"),
+        (None, Some(c)) => format!("the dimension `{}`", c.id),
+        (None, None) => return Ok(()),
+    };
+    Err(bad(cmd, format!("a different width and height cannot keep {what}; scale it evenly with `factor`")))
+}
+
+/// Before a stretch (a different width and height): every arc of `cs` becomes the exact rational
+/// spline it is, which the stretch then keeps exact, and every circle an ellipse. Constraints
+/// naming those arcs or circles as curves (a tangency, an equal radius) are let go into
+/// `released`. Returns each ellipse with its centre and two conjugate half axes before the
+/// stretch (for [`place_stretched_ellipses`]), and the arcs' former centres.
+#[allow(clippy::type_complexity)]
+fn stretch_round_curves(sk: &mut Sketch, cs: &[usize], released: &mut Vec<Value>) -> Result<(Vec<(usize, Vec2, Vec2, Vec2)>, Vec<usize>)> {
+    let (mut ellipses, mut centres, mut changed) = (Vec::new(), Vec::new(), std::collections::BTreeSet::new());
+    for &i in cs {
+        let Some(kind) = sk.curves.get(i).map(|c| c.kind.clone()) else { continue };
+        let pos = |sk: &Sketch, q: usize| sk.point(q).unwrap_or_default();
+        match kind {
+            CurveKind::Arc { c, a, b } => {
+                let (control, nurbs) = solidcraft_sketch::arc_nurbs(pos(sk, c), pos(sk, a), pos(sk, b));
+                let last = control.len().saturating_sub(1);
+                let mut pts = Vec::with_capacity(control.len());
+                for (n, q) in control.into_iter().enumerate() {
+                    pts.push(match n {
+                        0 => a,
+                        n if n == last => b,
+                        _ => sk.add_point(q, None)?,
+                    });
+                }
+                if let Some(curve) = sk.curves.get_mut(i) {
+                    curve.kind = CurveKind::Spline { pts, control: true, degree: 2, periodic: false, nurbs: Some(nurbs), handles: Vec::new() };
+                }
+                centres.push(c);
+                changed.insert(i);
+            }
+            CurveKind::Circle { c, r } => {
+                let o = pos(sk, c);
+                let m = sk.add_point(o + Vec2::new(r, 0.0), None)?;
+                if let Some(curve) = sk.curves.get_mut(i) {
+                    curve.kind = CurveKind::Ellipse { c, m, r };
+                }
+                ellipses.push((i, o, Vec2::new(r, 0.0), Vec2::new(0.0, r)));
+                changed.insert(i);
+            }
+            // An ellipse stays one: its constraints keep their meaning.
+            CurveKind::Ellipse { c, m, r } => {
+                let major = pos(sk, m) - pos(sk, c);
+                let len = major.len().max(1e-12);
+                ellipses.push((i, pos(sk, c), major, Vec2::new(-major.y, major.x) * (r / len)));
+            }
+            _ => {}
+        }
+    }
+    sk.constraints.retain(|k| {
+        let names = k.kind.indices().1.iter().any(|l| changed.contains(l));
+        if names {
+            released.push(json!({"id": k.id, "kind": k.kind.name()}));
+        }
+        !names
+    });
+    Ok((ellipses, centres))
+}
+
+/// After a stretch: each ellipse of `ellipses` (centre and conjugate half axes before it) gets the
+/// major axis end and minor radius of its image through `f`, and its axis lines follow.
+fn place_stretched_ellipses(sk: &mut Sketch, ellipses: &[(usize, Vec2, Vec2, Vec2)], f: &dyn Fn(Vec2) -> Vec2) {
+    for &(i, o, u, v) in ellipses {
+        let c = f(o);
+        let axes = sk.ellipse_axis_lines(i);
+        let minor_line = axes.and_then(|(_, minor)| minor);
+        // Each end of the minor axis keeps its side.
+        let toward = minor_line.and_then(|(_, a, _)| sk.point(a)).map_or(Vec2::ZERO, |q| q - c);
+        let (major, minor) = solidcraft_sketch::ellipse_axes(f(o + u) - c, f(o + v) - c, toward);
+        let Some(CurveKind::Ellipse { m, r, .. }) = sk.curves.get_mut(i).map(|x| &mut x.kind) else { continue };
+        *r = minor.len();
+        let mut at = vec![(*m, c + major)];
+        if let Some((Some((_, other)), _)) = axes {
+            at.push((other, c - major));
+        }
+        if let Some((_, a, b)) = minor_line {
+            at.extend([(a, c + minor), (b, c - minor)]);
+        }
+        for (q, to) in at {
+            if let Some(x) = sk.points.get_mut(q) {
+                x.pos = to;
+            }
+        }
+    }
 }
 
 /// The driving lengths wholly inside a transformed selection scale with it. Keep formulas
@@ -5531,14 +5773,14 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
 /// The constraints that tie the points about to move to points that stay (a corner on the
 /// origin, a distance to a line left behind) and hold now: their ids and type names. Constraints
 /// among the moved points alone (a rectangle's sides, a line's typed angle) move with them and
-/// are kept.
-fn holding(sk: &Sketch, moved: &[usize]) -> Vec<(String, &'static str)> {
+/// are kept, unless `inside`: a stretch can break those too.
+fn holding(sk: &Sketch, moved: &[usize], inside: bool) -> Vec<(String, &'static str)> {
     sk.constraints
         .iter()
         .enumerate()
         .filter(|(_, c)| {
             let touched = sk.constraint_points(&c.kind);
-            touched.iter().any(|q| moved.contains(q)) && touched.iter().any(|q| !moved.contains(q))
+            touched.iter().any(|q| moved.contains(q)) && (inside || touched.iter().any(|q| !moved.contains(q)))
         })
         .filter(|(ci, c)| solidcraft_sketch::constraint_residual(sk, *ci).is_some_and(|r| r <= broken_at(sk, &c.kind)))
         .map(|(_, c)| (c.id.clone(), c.kind.name()))
@@ -5590,7 +5832,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
         // away from it, else the solve bends the profile back toward it (#16611).
-        let held = holding(sk, &involved_points(sk, &cs, &ps));
+        let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         sk.scale_group_lengths(&groups, k)?;
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).

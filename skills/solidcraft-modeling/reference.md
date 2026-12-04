@@ -136,6 +136,25 @@ Distances are unsigned. Draw the geometry on the correct side first, and the dim
 
 After `set_parameter L=120` the volume is 35335.2 mm³, and the holes stay in the corners.
 
+## Command scripts: the same commands from a shell
+
+Without an MCP session, put the commands in a file and run it with `solidcraft-cli`. The file has a batch's shape, `{"commands":[{"command":ID,"params":{...}}]}`: the worked example above is a whole script.
+
+```
+solidcraft-cli eval plate.json                                  # build and measure, write nothing
+solidcraft-cli run plate.json --out plate.step --save plate.sc  # build, then write the files
+solidcraft-cli run --in plate.sc --param L=120 --out long.step  # the saved design at another value
+solidcraft-cli commands --id solid.extrude                      # one command's parameters and schema
+```
+
+- **Check:** `eval` prints what `measure` returns. Compare `volume_mm3` and `faces` with your expected values before you write a file.
+- **Export:** `--out FILE` exports after the last step, in the format of its extension (`.step`, `.stl`, `.3mf`, `.obj`); repeat it for several files. `--save FILE.sc` keeps the design with its parameters. The script needs no `file.export` step.
+- **Failure:** a step that fails stops the run, names itself (`step 9 (solid.fillet): ...`) and writes nothing. Fix that step and run again.
+- **Bodies:** a body is `Body1`, `Body2`, ... unless the feature that makes it gives `body_name`. A feature's `name` names the feature, not the body.
+- **Other sizes:** change parameters on the saved design (`run --in plate.sc --param ...`). `--param` on the script itself replays every step with the new value, so a point written as coordinates (the fillet's `[40,25,3]`) no longer lies on its edge and the step fails.
+- **Colour:** `appearance.assign {"bodies":["Body1"],"color":"#2f6fb4"}`. `pbr` is optional, needs `color` or `appearance`, and takes all three of `{"metallic":0,"roughness":0.5,"dielectric_ior":1.5}` or none.
+- **Polylines:** `sketch.line {"points":[[0,0],[30,0],[30,10],[0,20]],"closed":true}` draws the whole outline in one step; `closed` joins the last point to the first.
+
 ## Reading `measure`
 
 - **Tolerance:** analytic and measured volumes agree to about 0.001-0.01%, so treat a gap that small as a match. Long shallow arcs measure worse, about 0.1% (R 1000 mm over 20 degrees).
@@ -161,11 +180,12 @@ After `set_parameter L=120` the volume is 35335.2 mm³, and the holes stay in th
 
 | Error text | Fix |
 |---|---|
-| `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first. |
+| `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first, or name the sketch in the command's `sketch` parameter. |
 | `unknown sketch entity 'p1'` | Use the ids from `created`. A circle's centre is `c1.center`. |
 | `the corner must join exactly two lines` | It is a `rectangle.center` corner. Use the `{a, b}` form. |
 | `` `cs_diameter` must be a number or an expression `` | Countersinks need `cs_diameter` and `cs_angle`, even with `clearance`. |
 | `unsupported dimension role for this creator` | Check the roles table above. |
 | `<Feature> cannot be patterned or mirrored yet` | Pattern the original feature, for example one 2x2 rectangular pattern. |
+| `<Sketch> is a sketch, which a mirror or pattern cannot copy` | Pick the features built from the sketch (its extrude), or mirror or pattern the curves inside the sketch with `sketch.mirror` or `sketch.pattern.*`. |
 | `an edge is a point [x,y,z], {point} or {body, index}` | An edge pick contained an expression. Use plain numbers. |
 | `boolean Cut: the operation failed ... planar faces only` | See "Primitive booleans" above. |

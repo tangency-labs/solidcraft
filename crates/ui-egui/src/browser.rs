@@ -669,6 +669,32 @@ pub fn group_bodies(app: &SolveApp, id: u64) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether a group, the groups inside it and every item in them all show. If they do, Alt-click
+/// on the group's eye and the group's menu hide them all. If not, they show them all (#26012).
+pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    doc.browser_groups
+        .iter()
+        .filter(|g| doc.group_within(g.id, id))
+        .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)) && g.item_keys().all(|key| group_item_shown(app, &g.folder, key)))
+}
+
+/// Whether a group's item shows itself (its own eye), by the key the group lists it under.
+fn group_item_shown(app: &SolveApp, folder: &str, key: &str) -> bool {
+    let v = &app.session.visibility;
+    match folder {
+        "bodies" => !v.hidden_bodies.iter().any(|b| b == key),
+        "sketches" => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+        _ => key.parse().ok().and_then(|id| app.session.doc.feature(id)).is_none_or(|f| !v.hidden_origin.contains(&f.name)),
+    }
+}
+
+/// Show everything in a group, or hide it all when all of it shows, as one undo step (#26012).
+pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
+    let show = !group_contents_shown(app, id, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: u64) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -718,6 +744,11 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
+    // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
+    let label = if group_contents_shown(app, id, scope) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
+    let mut contents = Item::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
+    contents.tip = Some(tr!("browser.group_contents_tip").into());
+    v.push(contents);
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &group_bodies(app, id)));
     }
@@ -1732,9 +1763,16 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
     ]
 }
 
-/// A row of the Browser panel's header or ⋯ menu: the search's magnifier, or one of
-/// [`menu_toggles`], which turns its setting over.
+/// The ⋯ menu's rows that fold the whole tree (#26235): (action id, label id, command).
+pub(crate) const MENU_FOLDS: [(&str, &str, &str); 2] =
+    [("expand-all", "cmd.browser_expand_all", "browser.expand_all"), ("collapse-all", "cmd.browser_collapse_all", "browser.collapse_all")];
+
+/// A row of the Browser panel's header or ⋯ menu: the search's magnifier, one of [`MENU_FOLDS`],
+/// or one of [`menu_toggles`], which turns its setting over.
 pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String> {
+    if let Some((_, _, command)) = MENU_FOLDS.iter().find(|(id, _, _)| *id == action) {
+        return app.run(command, json!({})).map(|_| ()).map_err(|e| e.to_string());
+    }
     let setting = match action {
         "hide-sketches-folder" => "browser_hide_sketches_folder",
         "hide-construction-folder" => "browser_hide_construction_folder",
@@ -1757,7 +1795,9 @@ pub(crate) fn holds_compact_history(app: &SolveApp) -> bool {
 }
 
 fn prepare_model(app: &mut SolveApp) {
-    if app.tree.model.as_ref().is_none_or(|model| !model.matches(&app.session)) {
+    if app.tree.model.as_ref().is_none_or(|model| !model.matches(&app.session))
+        && !app.tree.model.as_mut().is_some_and(|model| model.follow_body_rename(&app.session))
+    {
         app.tree.model = Some(model::Model::new(&app.session));
     }
 }
@@ -2086,7 +2126,7 @@ fn component_rows_inner(
     let active = app.session.active_component == id;
     let bodies = &cache.root_bodies;
     let visible = id == 0 || bodies.is_empty() || bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b));
-    let faded = app.session.active_component != 0 && !app.session.doc.component_within(id, app.session.active_component) && !active;
+    let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Component(id));
     let name = &root.name;
     let link = app.tree.links.get(id).cloned();
     let badges: &[&str] = if root.grounded { &["pin"] } else { &[] };
@@ -2278,7 +2318,7 @@ fn occurrence_rows_inner(
     let selected = on_screen
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
-    let faded = app.session.active_occurrence_path.as_ref().is_some_and(|p| !path.starts_with(p) && !p.starts_with(path));
+    let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     // A cut component has a dashed outline until Paste moves it.
     let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
@@ -3815,7 +3855,13 @@ fn folder_level(
         }
         inline_rename(app, rows.ui(), r.name_at(), &group.label);
         if r.eye {
-            toggle_folder(app, gkey);
+            // Alt-click (Option on macOS) shows or hides everything in the group (#26012).
+            // Ctrl-click stays Isolate, as on every other eye.
+            if rows.ui().input(|i| i.modifiers.alt) {
+                toggle_group_contents(app, id, prefix);
+            } else {
+                toggle_folder(app, gkey);
+            }
         }
         if r.hovered {
             acts.hover(group.entries().into_iter().flat_map(|e| &e.bodies));

@@ -1752,3 +1752,248 @@ fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
     assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
+
+/// Add a full-turn horizontal circle edge of `radius` at height `z` about the z axis, with its
+/// start/end vertex at angle `phase`.
+fn add_circle_edge(asm: &mut Assembly<'_>, id: u64, radius: f64, z: f64, phase: f64) -> (u32, bool) {
+    let (s, c) = det::sin_cos(phase);
+    let v = asm.add_vertex([radius * c, radius * s, z]).unwrap();
+    let circle = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, z], x_axis: [c, s, 0.0], y_axis: [-s, c, 0.0] }, radius };
+    asm.add_edge(id, circle, [0.0, std::f64::consts::TAU], [v, v]).unwrap()
+}
+
+/// #25900: a grooved shaft (r = 10, h = 20, groove rg = 6, g = 4 at z = 8..12) whose two outer
+/// cylindrical lands are written as ONE face with four full-turn circle loops (in scrambled order,
+/// and with shifted start angles on the upper land so `band_seam` splits a rim) splits into one
+/// face per band and closes with the exact analytic volume π·r²·(h − g) + π·rg²·g = 1744π.
+#[test]
+fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_splits_and_closes() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (r, rg) = (10.0, 6.0);
+    let (e0, a0) = add_circle_edge(&mut asm, 1, r, 0.0, 0.0);
+    let (e1, a1) = add_circle_edge(&mut asm, 2, r, 8.0, 0.0);
+    // Shifted vertex angle on the upper band exercises rim splitting on a split band face.
+    let (e2, a2) = add_circle_edge(&mut asm, 3, r, 12.0, 0.0);
+    let (e3, a3) = add_circle_edge(&mut asm, 4, r, 20.0, std::f64::consts::PI);
+    let (eg0, ag0) = add_circle_edge(&mut asm, 5, rg, 8.0, 0.0);
+    let (eg1, ag1) = add_circle_edge(&mut asm, 6, rg, 12.0, 0.0);
+
+    let plane = |z: f64| BSurface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let cyl = |rad: f64| BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: rad };
+
+    // Loops on the single outer cylinder face given out of z order.
+    let outer_loops = vec![Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e3, !a3)]), Bound::Edges(vec![(e1, !a1)])];
+    let f_bot = asm.add_face(10, plane(0.0), vec![Bound::Edges(vec![(e0, a0)])], Some(0), false).unwrap();
+    let f_top = asm.add_face(11, plane(20.0), vec![Bound::Edges(vec![(e3, a3)])], Some(0), true).unwrap();
+    let f_g_lo = asm.add_face(12, plane(8.0), vec![Bound::Edges(vec![(e1, a1)]), Bound::Edges(vec![(eg0, !ag0)])], Some(0), true).unwrap();
+    let f_g_hi = asm.add_face(13, plane(12.0), vec![Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(eg1, !ag1)])], Some(0), false).unwrap();
+    let f_g_fl = asm.add_face(14, cyl(rg), vec![Bound::Edges(vec![(eg0, ag0)]), Bound::Edges(vec![(eg1, !ag1)])], Some(0), true).unwrap();
+    let f_outer = asm.add_face(15, cyl(r), outer_loops, Some(0), true).unwrap();
+
+    let shell = vec![(f_bot, true), (f_top, true), (f_g_lo, true), (f_g_hi, true), (f_g_fl, true), (f_outer, true)];
+    let solid = asm.finish(0, "grooved_shaft".into(), vec![shell], Kind::Solid).unwrap();
+    assert!(!solid.sheet, "must close as a solid");
+    assert_eq!(solid.brep.faces.len(), 7, "6 input faces become 7 after splitting the 2-band cylinder");
+    assert_eq!(solid.face_origin.iter().filter(|&&o| o == 15).count(), 2, "both split bands keep face #15 origin");
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces on a periodic surface with several bands split")), "{:?}", solid.notes);
+    let expected = std::f64::consts::PI * (r * r * 16.0 + rg * rg * 4.0);
+    let vol = volume(&solid);
+    assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
+}
+
+/// #25900: a three-band cylinder face with a rectangular window cutout inside the middle band
+/// splits into three faces, assigns the window loop to the middle band alone, and adds a seam
+/// clear of the window.
+#[test]
+fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
+    let mut asm = Assembly::new(1e-6, None);
+    let r = 10.0;
+    let (e0, a0) = add_circle_edge(&mut asm, 1, r, 0.0, 0.0);
+    let (e1, a1) = add_circle_edge(&mut asm, 2, r, 4.0, 0.0);
+    let (e2, a2) = add_circle_edge(&mut asm, 3, r, 6.0, 0.0);
+    let (e3, a3) = add_circle_edge(&mut asm, 4, r, 10.0, 0.0);
+    let (e4, a4) = add_circle_edge(&mut asm, 5, r, 12.0, 0.0);
+    let (e5, a5) = add_circle_edge(&mut asm, 6, r, 16.0, 0.0);
+
+    // A window on the middle band (z = 7..9, angle 0.5..1.0 rad), clockwise about the outward normal.
+    let (t0, t1, z0, z1) = (0.5_f64, 1.0_f64, 7.0, 9.0);
+    let pt = |t: f64, z: f64| {
+        let (s, c) = det::sin_cos(t);
+        [r * c, r * s, z]
+    };
+    let v00 = asm.add_vertex(pt(t0, z0)).unwrap();
+    let v10 = asm.add_vertex(pt(t1, z0)).unwrap();
+    let v11 = asm.add_vertex(pt(t1, z1)).unwrap();
+    let v01 = asm.add_vertex(pt(t0, z1)).unwrap();
+    let arc = |z: f64| BCurve::Circle { frame: Frame { origin: [0.0, 0.0, z], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+    let (w_bot, ab) = asm.add_edge(20, arc(z0), [t0, t1], [v00, v10]).unwrap();
+    let (w_top, at) = asm.add_edge(21, arc(z1), [t0, t1], [v01, v11]).unwrap();
+    let (w_lo, al) = asm.add_edge(22, BCurve::Line { start: pt(t0, z0), end: pt(t0, z1) }, [0.0, 1.0], [v00, v01]).unwrap();
+    let (w_hi, ah) = asm.add_edge(23, BCurve::Line { start: pt(t1, z0), end: pt(t1, z1) }, [0.0, 1.0], [v10, v11]).unwrap();
+    // Clockwise in (u, v): (t0,z0) -> (t0,z1) -> (t1,z1) -> (t1,z0) -> (t0,z0).
+    let window = Bound::Edges(vec![(w_lo, al), (w_top, at), (w_hi, !ah), (w_bot, !ab)]);
+
+    let cyl = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+    let loops = vec![
+        Bound::Edges(vec![(e0, a0)]),
+        Bound::Edges(vec![(e1, !a1)]),
+        Bound::Edges(vec![(e2, a2)]),
+        Bound::Edges(vec![(e3, !a3)]),
+        Bound::Edges(vec![(e4, a4)]),
+        Bound::Edges(vec![(e5, !a5)]),
+        window,
+    ];
+    let f = asm.add_face(1, cyl, loops, Some(0), true).unwrap();
+    let solid = asm.finish(0, "three_bands".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 3, "three bands split into three faces");
+    let loop_counts: Vec<usize> = solid.brep.faces.iter().map(|face| face.loops.len()).collect();
+    assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
+}
+
+/// #25900: a cone with an apex vertex loop and a mid-height groove (apex cap + upper band in one
+/// conical face) splits into a pole cap and a band and closes with the exact analytic volume.
+#[test]
+fn a_grooved_cone_with_apex_cap_and_band_in_one_face_splits_and_closes() {
+    let mut asm = Assembly::new(1e-6, None);
+    // 45° cone opening along +z with apex at z = 0: radius(z) = z.
+    // Apex cap z = 0..4, cylindrical groove z = 4..6 at r = 2, upper band z = 6..10.
+    let rg = 2.0;
+    let apex = asm.add_vertex([0.0, 0.0, 0.0]).unwrap();
+    let (e4, a4) = add_circle_edge(&mut asm, 1, 4.0, 4.0, 0.0);
+    let (e6, a6) = add_circle_edge(&mut asm, 2, 6.0, 6.0, 0.0);
+    let (e10, a10) = add_circle_edge(&mut asm, 3, 10.0, 10.0, 0.0);
+    let (eg4, ag4) = add_circle_edge(&mut asm, 4, rg, 4.0, 0.0);
+    let (eg6, ag6) = add_circle_edge(&mut asm, 5, rg, 6.0, 0.0);
+
+    let plane = |z: f64| BSurface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let cyl = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: rg };
+    let cone = BSurface::Cone {
+        frame: Frame { origin: [0.0, 0.0, 4.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius_at_origin: 4.0,
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+
+    let cone_loops = vec![Bound::Vertex(apex), Bound::Edges(vec![(e4, !a4)]), Bound::Edges(vec![(e6, a6)]), Bound::Edges(vec![(e10, !a10)])];
+    let f_cone = asm.add_face(10, cone, cone_loops, Some(0), true).unwrap();
+    let f_g_lo = asm.add_face(11, plane(4.0), vec![Bound::Edges(vec![(e4, a4)]), Bound::Edges(vec![(eg4, !ag4)])], Some(0), true).unwrap();
+    let f_g_hi = asm.add_face(12, plane(6.0), vec![Bound::Edges(vec![(e6, a6)]), Bound::Edges(vec![(eg6, !ag6)])], Some(0), false).unwrap();
+    let f_g_fl = asm.add_face(13, cyl, vec![Bound::Edges(vec![(eg4, ag4)]), Bound::Edges(vec![(eg6, !ag6)])], Some(0), true).unwrap();
+    let f_top = asm.add_face(14, plane(10.0), vec![Bound::Edges(vec![(e10, a10)])], Some(0), true).unwrap();
+
+    let shell = vec![(f_cone, true), (f_g_lo, true), (f_g_hi, true), (f_g_fl, true), (f_top, true)];
+    let solid = asm.finish(0, "grooved_cone".into(), vec![shell], Kind::Solid).unwrap();
+    assert!(!solid.sheet, "must close as a solid");
+    assert_eq!(solid.brep.faces.len(), 6, "5 input faces become 6 after splitting the cone into cap + band");
+    // Volume = cone(0..4) + cylinder(r=2, h=2) + frustum(r=6..10, h=4).
+    let pi = std::f64::consts::PI;
+    let expected = (pi / 3.0) * (64.0 + 4.0 * (36.0 + 60.0 + 100.0)) + pi * rg * rg * 2.0;
+    let vol = volume(&solid);
+    assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
+}
+
+/// #25900: a torus face made of two bands around its axis — one of which wraps across v = 0 —
+/// splits cleanly around its periodic tube parameter into two faces.
+#[test]
+fn a_torus_with_two_bands_in_one_face_splits_across_periodic_v() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (major, minor) = (10.0, 3.0);
+    let torus = BSurface::Torus {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        major_radius: major,
+        minor_radius: minor,
+        tube_start: 0.0,
+    };
+    let ring = |asm: &mut Assembly<'_>, id: u64, v: f64| {
+        let (sv, cv) = det::sin_cos(v);
+        add_circle_edge(asm, id, major + minor * cv, minor * sv, 0.0)
+    };
+    let q = std::f64::consts::FRAC_PI_4;
+    // Band 0 wraps across v = 0: [-pi/4, +pi/4]. Band 1 is [3pi/4, 5pi/4].
+    let (e0, a0) = ring(&mut asm, 1, -q);
+    let (e1, a1) = ring(&mut asm, 2, q);
+    let (e2, a2) = ring(&mut asm, 3, 3.0 * q);
+    let (e3, a3) = ring(&mut asm, 4, 5.0 * q);
+    let loops = vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)])];
+    let f = asm.add_face(1, torus, loops, Some(0), true).unwrap();
+    let solid = asm.finish(0, "torus_two_bands".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 2, "two torus bands split into two faces");
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces on a periodic surface with several bands split")), "{:?}", solid.notes);
+}
+
+/// #25900: overlapping, unpaired, mis-ordered, or ambiguous multi-band loop layouts keep their
+/// typed `not supported yet: a face with several loops around its axis` refusal.
+#[test]
+fn invalid_multi_band_loop_layouts_are_refused() {
+    let cyl = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let run_circles = |spec: &[(f64, bool)]| -> R<Solid> {
+        let mut asm = Assembly::new(1e-6, None);
+        let mut loops = Vec::new();
+        for (i, &(z, up)) in spec.iter().enumerate() {
+            let (e, along) = add_circle_edge(&mut asm, i as u64 + 1, 10.0, z, 0.0);
+            loops.push(Bound::Edges(vec![(e, if up { along } else { !along })]));
+        }
+        let f = asm.add_face(1, cyl.clone(), loops, Some(0), true)?;
+        asm.finish(0, "bad".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true })
+    };
+    let check_refused = |label: &str, res: R<Solid>| {
+        let err = res.expect_err(label);
+        assert!(err.contains("not supported yet: a face with several loops around its axis"), "{label}: unexpected error: {err}");
+    };
+
+    // Unpaired (+, -, +) on an open cylinder with no upper pole.
+    check_refused("unpaired +-+", run_circles(&[(0.0, true), (4.0, false), (6.0, true)]));
+    // Mis-ordered (+, +, -, -).
+    check_refused("mis-ordered ++--", run_circles(&[(0.0, true), (4.0, true), (6.0, false), (10.0, false)]));
+    // Leading - on open cylinder (-, +, -, +).
+    check_refused("leading - on cylinder", run_circles(&[(0.0, false), (4.0, true), (6.0, false), (10.0, true)]));
+    // Two same-sign loops (+, +).
+    check_refused("two +u loops", run_circles(&[(0.0, true), (10.0, true)]));
+    // Coincident rims at the same z = 4.
+    check_refused("coincident rims", run_circles(&[(0.0, true), (4.0, false), (4.0, true), (10.0, false)]));
+
+    // Overlapping v intervals: slanted ellipse rim z in [3, 7] overlapping next circle at z = 6.
+    {
+        let mut asm = Assembly::new(1e-6, None);
+        let (e0, a0) = add_circle_edge(&mut asm, 1, 10.0, 0.0, 0.0);
+        // Plane z = 5 + 0.2 * x cuts cylinder r = 10 in an ellipse with z in [3, 7].
+        let s = det::sqrt(1.04_f64);
+        let ex = [1.0 / s, 0.0, 0.2 / s];
+        let ey = [0.0, 1.0, 0.0];
+        let v_ell = asm.add_vertex([10.0, 0.0, 7.0]).unwrap();
+        let ell = BCurve::Ellipse { frame: Frame { origin: [0.0, 0.0, 5.0], x_axis: ex, y_axis: ey }, radii: [10.0 * s, 10.0] };
+        let (e1, a1) = asm.add_edge(2, ell, [0.0, std::f64::consts::TAU], [v_ell, v_ell]).unwrap();
+        let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, 6.0, 0.0);
+        let (e3, a3) = add_circle_edge(&mut asm, 4, 10.0, 10.0, 0.0);
+        let loops = vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)])];
+        let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
+        check_refused("overlapping slanted rim", asm.finish(0, "overlap".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+
+    // Non-winding hole lying in the groove [4.5, 5.5] or straddling a rim [3.5, 4.5].
+    for (label, z0, z1) in [("hole in groove", 4.5, 5.5), ("hole straddling rim", 3.5, 4.5)] {
+        let mut asm = Assembly::new(1e-6, None);
+        let (e0, a0) = add_circle_edge(&mut asm, 1, 10.0, 0.0, 0.0);
+        let (e1, a1) = add_circle_edge(&mut asm, 2, 10.0, 4.0, 0.0);
+        let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, 6.0, 0.0);
+        let (e3, a3) = add_circle_edge(&mut asm, 4, 10.0, 10.0, 0.0);
+        let (t0, t1) = (0.5_f64, 1.0_f64);
+        let pt = |t: f64, z: f64| {
+            let (s, c) = det::sin_cos(t);
+            [10.0 * c, 10.0 * s, z]
+        };
+        let v00 = asm.add_vertex(pt(t0, z0)).unwrap();
+        let v10 = asm.add_vertex(pt(t1, z0)).unwrap();
+        let v11 = asm.add_vertex(pt(t1, z1)).unwrap();
+        let v01 = asm.add_vertex(pt(t0, z1)).unwrap();
+        let arc = |z: f64| BCurve::Circle { frame: Frame { origin: [0.0, 0.0, z], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+        let (wb, ab) = asm.add_edge(10, arc(z0), [t0, t1], [v00, v10]).unwrap();
+        let (wt, at) = asm.add_edge(11, arc(z1), [t0, t1], [v01, v11]).unwrap();
+        let (wl, al) = asm.add_edge(12, BCurve::Line { start: pt(t0, z0), end: pt(t0, z1) }, [0.0, 1.0], [v00, v01]).unwrap();
+        let (wh, ah) = asm.add_edge(13, BCurve::Line { start: pt(t1, z0), end: pt(t1, z1) }, [0.0, 1.0], [v10, v11]).unwrap();
+        let hole = Bound::Edges(vec![(wl, al), (wt, at), (wh, !ah), (wb, !ab)]);
+        let loops =
+            vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)]), hole];
+        let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
+        check_refused(label, asm.finish(0, "hole".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+}
