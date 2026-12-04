@@ -187,6 +187,17 @@ fn profile_fallback_notes_keep_neighbouring_warnings_and_names_with_markers() {
     assert_eq!(read.sketch, "Équerre");
     assert_eq!(read.curves, "`l1`");
 
+    // Consecutive structural clauses share a space; the last one is the real cut clause and the
+    // first is part of the sketch name.
+    let repeated_bounded = concat!(
+        "the profile of Plate bounded by bounded by `l1` is cut by another curve now; ",
+        "using the 2 pieces inside it (islands inside it stay holes)",
+    );
+    let read = read_back(repeated_bounded);
+    assert_eq!(read.kind, ProfileFallbackKind::CutByCurve);
+    assert_eq!(read.sketch, "Plate bounded by");
+    assert_eq!(read.curves, "`l1`");
+
     // A bounded phrase inside a quoted curve id must not beat the structural sided clause.
     let bounded_in_curve_id = concat!(
         "the profile of Bowl that lies inside `rim bounded by x` is cut by another curve now; ",

@@ -572,7 +572,10 @@ fn profile_fallback_clause_at(text: &str, needle: &str) -> Option<usize> {
             at += 1;
         } else if !quoted && &bytes[at..at + pat.len()] == pat {
             found = Some(at);
-            at += pat.len();
+            // Advance one byte, not `pat.len()`: consecutive needles can share a space
+            // (`Plate bounded by bounded by `), and the last one is the structural clause.
+            // Byte indexing never slices `str`, so stepping into a UTF-8 name is safe.
+            at += 1;
         } else {
             at += 1;
         }
