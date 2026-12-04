@@ -455,7 +455,10 @@ and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSU
 
 The Mac App Store flavour (issue #26091) is built by `.github/workflows/mas-build.yml`, by hand
 only (`gh workflow run mas-build.yml --ref main`), never on a push or a release.
-`packaging/macos/mas.sh` builds the app with the `mas` feature (no updater), signs it sandboxed with
+The workflow builds each architecture with `packaging/macos/mas.sh --build-only <target>` on its own
+runner, as the release workflow builds the DMG's halves, then joins them with
+`packaging/macos/mas.sh --skip-build`. `packaging/macos/mas.sh` builds the app with the `mas` feature
+(no updater), signs it sandboxed with
 `packaging/macos/mas-entitlements.plist` (the bundled CLI with `mas-helper-entitlements.plist`),
 embeds the provisioning profiles and wraps it in an installer package with `productbuild`. The
 `upload` input validates the package and uploads it to App Store Connect (TestFlight); the `adhoc`
