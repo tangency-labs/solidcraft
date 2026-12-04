@@ -7,7 +7,7 @@
 use cad_values::{Plane, Seg2, Vec2};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
+use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 
 use crate::Backend;
@@ -96,6 +96,20 @@ pub trait Curves: Backend {
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused>;
     /// The natural fit's Hermite pieces through `p`, keeping its chord-length parameters.
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused>;
+    /// Exact closest point on a non-rational planar B-spline, including active basis weights and
+    /// unit left normal; `None` for rational splines or invalid inputs.
+    fn bspline_closest(
+        &self,
+        ctrl: &[Vec2],
+        degree: u8,
+        periodic: bool,
+        knots: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        q: Vec2,
+    ) -> Option<PlanarBsplineClosest>;
+    /// Exact squared distance from `q` to the axis-aligned bounding box of `seg`'s control points
+    /// (a guaranteed lower bound on `min_t |q - seg(t)|^2` for convex-hull segments).
+    fn seg_ctrl_aabb_dist2(&self, seg: &Seg2, q: Vec2) -> f64;
     /// Whether `new` are `old` in order, each within `within`, spending at most `work` steps. False
     /// includes an ambiguous match and exhausted work; it never means the two are equal.
     fn ordered_nearby_points(&self, old: &[Vec2], new: &[Vec2], within: f64, work: usize) -> Result<bool, CurveRefused>;

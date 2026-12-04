@@ -924,3 +924,25 @@ fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
     let w = r["warning"].as_str().unwrap_or("");
     assert!(w.contains("takes a while") && w.contains("the cut removes no material"), "both warnings expected, got {r}");
 }
+
+/// #25863: Voronoi cells snapped to the outline keep sharp or tighter corners there; the grid
+/// says so instead of nothing.
+#[test]
+fn voronoi_corners_a_bit_of_the_corner_radius_cannot_cut_are_warned_of() {
+    let grid = |clip: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name":"Plate","corner":[0,0,0],"length":200,"width":120,"height":6,"operation":"new_body"}));
+        run(&mut s, "sketch.create", json!({"name":"Field","plane":"XY","offset":6}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0":[15,15],"p1":[185,105],"radius":8}));
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(
+            &mut s,
+            "solid.cell_grid",
+            json!({"sketch":"Field","size":25,"web":5,"through_all":true,"direction":"negative","targets":["Plate"],"shape":"voronoi","corner_radius":3.5,"clip":clip}),
+        );
+        r["warning"].as_str().unwrap_or("").to_string()
+    };
+    let snapped = grid("snap");
+    assert!(snapped.contains("corner radius of 3.5 mm"), "{snapped}");
+    assert!(!grid("whole").contains("corner radius"), "whole cells are all rounded as asked");
+}
