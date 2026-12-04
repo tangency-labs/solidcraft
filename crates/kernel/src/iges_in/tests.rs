@@ -612,6 +612,16 @@ fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
     assert!(rel(imported_area(&imp), 100.0) < 1e-6, "area {}", imported_area(&imp));
 }
 
+/// A B-spline that is only the base of an offset surface (140, SURFACE in parameter 5) is not a
+/// root: it is not imported as an untrimmed face of its own.
+#[test]
+fn a_surface_an_offset_surface_points_at_is_not_a_root() {
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (140, 0, "0,0,1,2,1".into())];
+    if let Ok(imp) = iges_import(&iges_file(&ents)) {
+        assert!(imported_area(&imp) < 1e-9, "the offset's base was imported: area {}", imported_area(&imp));
+    }
+}
+
 /// A root surface of a kind the reader cannot take on its own is named in a warning.
 #[test]
 fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {

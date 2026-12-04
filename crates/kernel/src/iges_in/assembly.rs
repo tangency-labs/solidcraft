@@ -13,12 +13,13 @@ const UNREAD_SURFACES: [i64; 11] = [108, 114, 118, 120, 122, 140, 190, 192, 194,
 
 /// The parameter index of the surface pointer of an entity that has one: SURF of a face (510),
 /// PTS of a trimmed surface (144), SPTR of a bounded surface (143) and of a curve on a surface
-/// (142), and SPTR of a boundary (141).
+/// (142), SPTR of a boundary (141), and SURFACE of an offset surface (140).
 fn surface_pointer(typ: i64) -> Option<usize> {
     match typ {
         144 | 510 => Some(1),
         143 | 142 => Some(2),
         141 => Some(3),
+        140 => Some(5),
         _ => None,
     }
 }
