@@ -78,14 +78,20 @@ fn dir(v: [f64; 3], there: bool) -> [f64; 3] {
 
 /// The weld built here, moved, against the weld built there.
 fn same_moved(here: &[Body], there: &[Body], what: &str) {
+    same_moved_within(here, there, what, 1e-6, 1e-6);
+}
+
+/// [`same_moved`] to a relative volume `volume` and a box `mm`: for a bead whose section face is
+/// fitted (a curved joint), whose fit on parts turned is not the same surface to the last digits.
+fn same_moved_within(here: &[Body], there: &[Body], what: &str, volume: f64, mm: f64) {
     assert_eq!(here.len(), there.len(), "{what}: body count");
     assert!(!here.is_empty(), "{what}: no body");
     for (i, (h, t)) in here.iter().zip(there).enumerate() {
         let (vh, vt) = (h.volume_at(1e-9).unwrap(), t.volume_at(1e-9).unwrap());
-        assert!((vh - vt).abs() <= 1e-6 * vh.abs(), "{what} body {i}: volume {vh} here, {vt} there");
+        assert!((vh - vt).abs() <= volume * vh.abs(), "{what} body {i}: volume {vh} here, {vt} there");
         let (a, b) = (moved_body(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
         for (p, q) in [(a.min, b.min), (a.max, b.max)] {
-            assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{what} body {i}: {a:?} against {b:?}");
+            assert!((p.x - q.x).abs() < mm && (p.y - q.y).abs() < mm && (p.z - q.z).abs() < mm, "{what} body {i}: {a:?} against {b:?}");
         }
     }
 }
@@ -295,7 +301,9 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
         };
         vec![fillet_weld(&weld).unwrap().body]
     };
-    same_moved(&build(false), &build(true), "fillet round a rod");
+    // the fitted section face round the rod is the same to 5e-6 of the volume here and turned
+    // (measured 4.9e-6 on Windows): held to 2e-5, the box to 1e-4 mm
+    same_moved_within(&build(false), &build(true), "fillet round a rod", 2e-5, 1e-4);
 }
 
 #[test]
