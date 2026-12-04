@@ -128,6 +128,10 @@ fn tokens(input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -> String)
     tokens_from(input, delim, rdelim, decode, None)
 }
 
+/// The most Global-section fields read: IGES 5.3 defines 26, so the rest of a longer section is
+/// ignored.
+const GLOBAL_FIELDS_MAX: usize = 64;
+
 /// [`tokens`]; with `warnings` (the Global section: its fields number from 3) a string that
 /// claims more characters than it has is ended at the next delimiter, and says so. A claim is
 /// believed (so a string may hold delimiters) when the count ends the string at a delimiter,
@@ -137,6 +141,11 @@ fn tokens_from(mut input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -
     let separator = |b: &u8| *b == delim || *b == rdelim;
     let mut out = Vec::new();
     while !input.is_empty() {
+        // The Global section has 26 fields (IGES 5.3); stopping well past that keeps a hostile
+        // section's scans, and its warnings, bounded.
+        if warnings.is_some() && out.len() >= GLOBAL_FIELDS_MAX {
+            break;
+        }
         let end = input.iter().position(separator).unwrap_or(input.len());
         let field = &input[..end];
         // Only the length prefix is syntax. A name can contain separators and span cards.

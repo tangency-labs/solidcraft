@@ -765,6 +765,19 @@ fn a_well_formed_global_hollerith_with_a_comma_keeps_its_count() {
     assert!(!w.iter().any(|w| w.contains("field 4")), "{w:?}");
 }
 
+/// A hostile Global section of many short counted strings ahead of a long blank run is read
+/// only as far as the fields IGES defines: its scans and its warnings stay bounded.
+#[test]
+fn a_global_section_of_endless_short_strings_stops_after_its_fields() {
+    let g = format!(",,{}{}X;", "200000Ha,".repeat(20_000), " ".repeat(200_000));
+    let mut warnings = Vec::new();
+    let started = std::time::Instant::now();
+    let (_, _, fields) = global_fields(g.as_bytes(), &utf8_field, &mut warnings);
+    assert!(fields.len() <= 64, "{} fields", fields.len());
+    assert!(warnings.len() <= 64, "{} warnings", warnings.len());
+    assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
+}
+
 #[test]
 fn a_blank_unit_flag_takes_a_known_label_with_a_warning() {
     for (label, mm) in [("2HMM", 1.0), ("1HM", 1000.0), ("2HIN", 25.4)] {
