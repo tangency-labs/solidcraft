@@ -894,6 +894,7 @@ pub const SECTIONS: &[Section] = &[
             "contact.check",
             "inspect.compare",
             "inspect.socket_reach",
+            "inspect.thickness",
         ],
     },
     Section {

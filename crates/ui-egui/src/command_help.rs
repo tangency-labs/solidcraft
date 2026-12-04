@@ -112,6 +112,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.overhang",
     "inspect.section",
     "inspect.socket_reach",
+    "inspect.thickness",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",

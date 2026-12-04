@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
@@ -591,6 +592,20 @@ impl Assembly<'_> {
             let Some(ax) = found else {
                 return Err(format!("face #{step}: {}", unsupported("a face winding around a surface with no seam frame")));
             };
+            if let ([a, b], []) | ([], [a, b]) = (up.as_slice(), down.as_slice())
+                && let Some([lower, upper]) = self.cone_band_rims(face, &ax, [*a, *b])
+            {
+                // The whole bounds each wind once. Between their disjoint height ranges the
+                // interior is above the lower rim and below the upper rim.
+                let reverse = if up.is_empty() { lower } else { upper };
+                let Some(Bound::Edges(rim)) = self.faces.get_mut(fi).and_then(|f| f.loops.get_mut(reverse)) else {
+                    return Err("loop reference".into());
+                };
+                super::reverse(rim);
+                self.inner_loops_turned += 1;
+                up = vec![lower];
+                down = vec![upper];
+            }
             // The face lies to the left of its loops in (u, v): above a loop running +u, and on
             // the side of lower u of a loop running +v.
             let (left_of_up, left_of_down) = if ax.kind.winds_in() == 1 { (ax.poles[0], ax.poles[1]) } else { (ax.poles[1], ax.poles[0]) };
@@ -609,6 +624,38 @@ impl Assembly<'_> {
             fi += 1;
         }
         Ok((added, split_faces))
+    }
+
+    /// Identify the lower and upper rims of one conical band. The winding walk has already
+    /// counted one turn over each complete bound. Only order the rims when their axial ranges
+    /// are disjoint, accounting for the whole span of every constituent edge and its tolerance.
+    fn cone_band_rims(&self, face: &super::FaceB, ax: &Axis, [a, b]: [usize; 2]) -> Option<[usize; 2]> {
+        if !matches!(face.surface, BSurface::Cone { .. }) || face.loops.len() != 2 {
+            return None;
+        }
+        let height = |i| {
+            let Bound::Edges(edges) = face.loops.get(i)? else { return None };
+            let mut height: Option<Ivl> = None;
+            for &(edge, _) in edges {
+                let edge = self.edges.get(edge as usize)?;
+                let range = crate::kernel::curve_axis_range(&edge.curve, edge.interval, ax.origin, ax.z)?;
+                let reach = self.tol.max(edge.tolerance).max(edge.pcurve_tolerance);
+                let range = range + Ivl::new(-reach, reach);
+                if !range.is_finite() {
+                    return None;
+                }
+                height = Some(height.map_or(range, |h| h.hull(range)));
+            }
+            height
+        };
+        let (a_height, b_height) = (height(a)?, height(b)?);
+        if a_height.hi < b_height.lo {
+            Some([a, b])
+        } else if b_height.hi < a_height.lo {
+            Some([b, a])
+        } else {
+            None
+        }
     }
 
     /// Split face `fi`, whose loops wind around its periodic surface more than once (e.g. both

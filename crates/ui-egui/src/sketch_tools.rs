@@ -345,8 +345,15 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         ("inspect.curvature_map", Some(A::Curvature { .. })) => Some(true),
         ("inspect.environment_map", Some(A::Environment)) => Some(true),
         ("inspect.accessibility", Some(A::Access { .. })) => Some(true),
+        ("inspect.thickness", Some(A::Thickness { .. })) => Some(true),
         (
-            "inspect.zebra" | "inspect.draft" | "inspect.overhang" | "inspect.curvature_map" | "inspect.environment_map" | "inspect.accessibility",
+            "inspect.zebra"
+            | "inspect.draft"
+            | "inspect.overhang"
+            | "inspect.curvature_map"
+            | "inspect.environment_map"
+            | "inspect.accessibility"
+            | "inspect.thickness",
             _,
         ) => Some(false),
         _ => None,
