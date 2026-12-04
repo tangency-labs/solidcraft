@@ -4,7 +4,7 @@
 
 use egui::{Align2, FontId, Pos2, Shape, Stroke, pos2};
 use serde_json::Value;
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;

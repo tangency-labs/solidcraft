@@ -13,14 +13,14 @@
 //! touch, as Extrude takes areas ([`sheet_areas`]).
 
 use serde_json::{Value, json};
-use solidcore_record::brep::Brep;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_feature_arrange::record::{
     ArrangeItem, ArrangeMethod, ArrangeOptions, COARSEN_BUDGET, FlatSide, Footprint, Hurry, IDENTITY, MAX_COPIES, MAX_IMPROVE, MAX_OBSTACLES,
     MAX_ROTATIONS, Placement2, Shadow, Shape2, apart, arrange_hurried, axis_angle, coarsen, flat_face_at, flat_sides, footprint, footprint_of,
     in_frame, margin_line, parallel, plane_frame, pointing_down, side_at, squared_up, turned_about,
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::Brep;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use solidcraft_doc::expr::Kind;
 
@@ -432,14 +432,14 @@ fn arrange_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // that close to coplanar is fragile, and real overhangs are far thicker.
     let floor = sheet_z + ztol.max(1e-6);
     let room = || {
-        let regions: Vec<solidcore_record::Region2> = sheet_list
+        let regions: Vec<solidcraft_kernel::api::record::Region2> = sheet_list
             .iter()
-            .map(|sh| solidcore_record::Region2 {
-                outer: solidcore_record::Loop2::polygon(&sh.outer),
-                holes: sh.holes.iter().map(|h| solidcore_record::Loop2::polygon(h)).collect(),
+            .map(|sh| solidcraft_kernel::api::record::Region2 {
+                outer: solidcraft_kernel::api::record::Loop2::polygon(&sh.outer),
+                holes: sh.holes.iter().map(|h| solidcraft_kernel::api::record::Loop2::polygon(h)).collect(),
             })
             .collect();
-        solidcraft_kernel::extrude_planar_regions(&solidcore_record::Plane::XY, &regions, floor, zhi).ok()
+        solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &regions, floor, zhi).ok()
     };
     let room = if avoid && !sheet_owners.is_empty() && zhi > floor { room() } else { None };
     // The other bodies shown on the sheets stand where they are (hidden ones are not in the way).
@@ -891,7 +891,7 @@ const MAX_AREAS: usize = 500;
 /// then all are joined where their outlines share an edge, and each piece apart is a sheet of
 /// its own.
 fn sheet_areas(s: &Session, list: &[Value], pieces: &[Piece], cmd: &str) -> Result<Sheets> {
-    use solidcore_record::{Loop2, Region2, Seg2};
+    use solidcraft_kernel::api::record::{Loop2, Region2, Seg2};
     if list.is_empty() || list.len() > MAX_AREAS {
         return Err(bad(cmd, format!("`sheet` must list 1 to {MAX_AREAS} faces and sketch areas")));
     }
