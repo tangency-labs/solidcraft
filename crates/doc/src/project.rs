@@ -4086,6 +4086,11 @@ fn extruded_along(rec: &solidcore_record::brep::Brep, f: usize, n: Vec3) -> bool
     dir.cross(n).len() <= 1e-9 && pairs.iter().all(|((p, wp), (q, wq))| ((*q - *p) - step).len() <= tol && (wp - wq).abs() <= 1e-12 * wp.max(*wq))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const OUTLINE_HLR_THREADS: usize = 0;
+#[cfg(target_arch = "wasm32")]
+const OUTLINE_HLR_THREADS: usize = 1;
+
 /// The outline of a solid seen along the sketch normal, from its exact faces and edges: the
 /// stretches of its edges between a face that faces the sketch and one that does not (and of an
 /// open sheet's border where its face faces the sketch; the kernel's
@@ -4163,7 +4168,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // The silhouettes of the curved faces, traced where they lie inside them.
     // Prepared once per body: every sketch that projects it, on any plane, shares it.
     let def = body.body.outline_prepared()?;
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: 1, ..hlr::Options::default() };
+    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
     // the sketch normal (the walls of an extruded letter or spline profile): seen edge-on all
     // over, its outline is its edges, which the stretches above already hold. Falling back to the
@@ -4233,7 +4238,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
         return geom;
     }
     let Some(def) = body.body.outline_prepared() else { return geom };
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: 1, ..hlr::Options::default() };
+    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return geom };
@@ -5970,5 +5975,57 @@ mod projection_cache_tests {
         assert_resolved_bit_identical(&named_face2, &uncached_updated.3);
         assert_resolved_bit_identical(&face_indices2, &uncached_updated.4);
         assert_resolved_bit_identical(&anchored2, &uncached_updated.5);
+    }
+
+    #[test]
+    fn curved_body_and_face_silhouette_projections_are_deterministic() {
+        let mut doc = Document::new("deterministic silhouette projections");
+        doc.add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::X),
+                radius: "5".into(),
+                height: "20".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Cyl1"),
+        )
+        .unwrap();
+        doc.add_feature(
+            crate::FeatureKind::Sphere {
+                center: crate::point_expr(Vec3::new(10.0, 0.0, 0.0)),
+                radius: "7".into(),
+                operation: crate::Operation::Join,
+            },
+            Some("BossSphere"),
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.body("Body1").unwrap();
+        let vals = BTreeMap::new();
+        let cyl_face_at = Vec3::new(1.0, 0.0, 5.0);
+        let body_src = LinkSource::Body { body: "Body1".into() };
+        let face_src = LinkSource::Face { body: "Body1".into(), at: cyl_face_at };
+
+        let first = cache_test_hooks::without_cache(|| {
+            (
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &body_src).unwrap(),
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &face_src).unwrap(),
+            )
+        });
+        let second = cache_test_hooks::without_cache(|| {
+            (
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &body_src).unwrap(),
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &face_src).unwrap(),
+            )
+        });
+        assert!(!first.0.geom.is_empty());
+        assert!(!first.1.geom.is_empty());
+        assert_resolved_bit_identical(&first.0, &second.0);
+        assert_resolved_bit_identical(&first.1, &second.1);
+        assert!(body.body.outline_prepared().is_some());
     }
 }

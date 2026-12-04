@@ -6298,6 +6298,32 @@ fn serial_and_parallel_work_draw_the_same_bits() {
 }
 
 #[test]
+fn silhouettes_serial_and_parallel_draw_the_same_bits() {
+    let view = View::new(Vec3::new(-1., -0.8, -0.6), Vec3::new(0., 0., 1.)).unwrap();
+    let placed = turned_about_z(0, 0.3, [0.; 3]);
+    let def = prepare(&torus(5., 1.5), &Options::default()).unwrap();
+    let run = |threads: usize| {
+        let sils = silhouettes_on(
+            &def,
+            &placed,
+            &view,
+            &Options {
+                threads,
+                ..Options::default()
+            },
+            &Threads,
+        )
+        .unwrap();
+        format!("{sils:?}")
+    };
+    let serial = run(1);
+    assert_ne!(serial, "[]");
+    for threads in [2, 4, 8, 0] {
+        assert_eq!(run(threads), serial, "{threads} threads differ from one");
+    }
+}
+
+#[test]
 fn placements_sharing_a_body_and_turn_draw_as_unshared_ones() {
     // The second placement shares the first one's silhouettes; with its own copy of the body
     // it traces them again. The drawings are the same.
@@ -6635,12 +6661,17 @@ fn long_items_poll_cancellation_inside_them() {
     )
     .unwrap();
     let ctx = context(&[], &[], &view, &o, &never).unwrap();
-    assert_eq!(body_silhouettes(&two, view.d, &o, &ctx).unwrap().len(), 2);
+    assert_eq!(
+        body_silhouettes(&two, view.d, &o, &ctx, false)
+            .unwrap()
+            .len(),
+        2
+    );
     let polls = AtomicUsize::new(0);
     let second = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let ctx = context(&[], &[], &view, &o, &second).unwrap();
     assert!(matches!(
-        body_silhouettes(&two, view.d, &o, &ctx),
+        body_silhouettes(&two, view.d, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One surface in two faces: it asks again before each face its curves are trimmed to, and
@@ -6653,7 +6684,9 @@ fn long_items_poll_cancellation_inside_them() {
     };
     let ctx = context(&[], &[], &view, &o, &counting).unwrap();
     assert_eq!(
-        body_silhouettes(&halves, view.d, &o, &ctx).unwrap().len(),
+        body_silhouettes(&halves, view.d, &o, &ctx, false)
+            .unwrap()
+            .len(),
         1
     );
     assert!(polls.load(Ordering::Relaxed) >= 3, "{polls:?} polls");
@@ -6661,7 +6694,7 @@ fn long_items_poll_cancellation_inside_them() {
     let once = || polls.fetch_add(1, Ordering::Relaxed) == 1;
     let ctx = context(&[], &[], &view, &o, &once).unwrap();
     assert!(matches!(
-        body_silhouettes(&halves, view.d, &o, &ctx),
+        body_silhouettes(&halves, view.d, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // Many faces: forming the sets asks too, before any surface is traced.
@@ -6675,7 +6708,7 @@ fn long_items_poll_cancellation_inside_them() {
     let boxes = prepare(&Brep { shells }, &o).unwrap();
     let ctx = context(&[], &[], &view, &o, &|| true).unwrap();
     assert!(matches!(
-        body_silhouettes(&boxes, view.d, &o, &ctx),
+        body_silhouettes(&boxes, view.d, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One chord across the boxes of many left-out faces: it asks every 1024 boxes.
