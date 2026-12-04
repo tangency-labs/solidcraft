@@ -1597,6 +1597,33 @@ fn a_cavity_of_the_rest_inside_a_held_plate_stays_a_cavity() {
 }
 
 #[test]
+fn a_thin_wide_cavity_close_to_its_box_stays_a_cavity() {
+    // A cavity 100 m wide and 10 µm thick, 5 µm from its box above and below. Its facets are so
+    // large that a point nudged into the cavity by a fixed share of a facet's size (0.1 mm)
+    // would cross the cavity and the box and read outside: the cavity would be turned out and
+    // counted as material.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [100_002.0, 100_002.0, 0.02]);
+    let (inner_points, mut inner_triangles) =
+        cuboid([1.0, 1.0, 0.005], [100_001.0, 100_001.0, 0.015]);
+    // Its wide facets first, so they are the ones weighed.
+    let area = |t: &Tri| {
+        let [a, b, c] = t.map(|i| inner_points[i as usize]);
+        let n = cross(sub(b, a), sub(c, a));
+        dot(n, n)
+    };
+    inner_triangles.sort_by(|x, y| area(y).total_cmp(&area(x)));
+    points.extend(inner_points);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|t| [t[0] + 8, t[2] + 8, t[1] + 8]),
+    );
+    let given = 100_002.0 * 100_002.0 * 0.02 - 100_000.0 * 100_000.0 * 0.01;
+    assert!((volume(&points, &triangles) - given).abs() < 1.0);
+    assert_solid(&repaired(&points, &triangles), given, 1.0);
+}
+
+#[test]
 fn the_way_a_facet_was_given_is_the_way_most_copies_run() {
     // Two copies one way and one the other: the way of the two, as `drop_doubles` keeps it,
     // whatever order they come in. As many each way: none, as `drop_doubles` keeps none.

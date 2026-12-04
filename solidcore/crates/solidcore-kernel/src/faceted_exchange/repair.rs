@@ -2684,36 +2684,42 @@ fn by_nesting(
             if other == me || !within(my_bounds, their_bounds) {
                 continue;
             }
-            // A facet centre of this shell, nudged a hair into its own material (it faces out
-            // after `orient`), so it lies on neither shell even where the shells touch or share
-            // a plane (a bore's caps in the outer caps' planes): on a facet's plane the solid
-            // angle reads 0, not a half, and would pass for outside. The nudge is a millionth of
-            // the facet's size, so it stays inside a piece even a few micrometres thin.
+            // A facet centre of this shell, weighed where it is: a point of a shell that lies
+            // apart from the other is inside it or not, however thin the gap. Where the shells
+            // touch or share a plane (a bore's caps in the outer caps' planes), a centre may lie
+            // on a facet of the other, where the solid angle reads 0, not a half, and the number
+            // comes out near a half: that facet says nothing, and the next is tried. Only when
+            // every centre is such is one nudged a hair into this shell's own material (it faces
+            // out after `orient`), a millionth of the facet's size.
             let mut inside = None;
-            for t in mine {
-                let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
-                    continue;
-                };
-                let n = cross(sub(*b, *a), sub(*c, *a));
-                let area2 = dot(n, n).sqrt();
-                let Some(n) = unit(n) else {
-                    continue;
-                };
-                let step = 1e-6 * area2.sqrt();
-                let at = [
-                    (a[0] + b[0] + c[0]) / 3.0 - step * n[0],
-                    (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
-                    (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
-                ];
-                charge(
-                    &mut work,
-                    u64::try_from(theirs.len()).unwrap_or(u64::MAX),
-                    cancelled,
-                )?;
-                let w = winding(points, theirs, at);
-                if (w - 0.5).abs() > 0.25 {
-                    inside = Some(w > 0.5);
-                    break;
+            'probe: for nudge in [0.0, 1e-6] {
+                for t in mine {
+                    let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
+                        continue;
+                    };
+                    let n = cross(sub(*b, *a), sub(*c, *a));
+                    let area2 = dot(n, n).sqrt();
+                    let Some(n) = unit(n) else {
+                        continue;
+                    };
+                    let step = nudge * area2.sqrt();
+                    let at = [
+                        (a[0] + b[0] + c[0]) / 3.0 - step * n[0],
+                        (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
+                        (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
+                    ];
+                    charge(
+                        &mut work,
+                        u64::try_from(theirs.len()).unwrap_or(u64::MAX),
+                        cancelled,
+                    )?;
+                    let Some(w) = winding(points, theirs, at) else {
+                        continue;
+                    };
+                    if (w - 0.5).abs() > 0.25 {
+                        inside = Some(w > 0.5);
+                        break 'probe;
+                    }
                 }
             }
             if inside == Some(true) {
@@ -2863,8 +2869,9 @@ const WINDING_POLL: u64 = 4096;
 /// How many times the closed, outward `triangles` over `points` wind round `at`: 1 inside the
 /// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
 /// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
-/// TBME 1983). A point in the plane of a facet gets nothing from it, not a half.
-fn winding(points: &[V3], triangles: &[Tri], at: V3) -> f64 {
+/// TBME 1983). A point in the plane of a facet but off it gets nothing from it; a point on a
+/// facet (or its edge) has no number, as it lies on the shell: `None`.
+fn winding(points: &[V3], triangles: &[Tri], at: V3) -> Option<f64> {
     let mut sum = 0.0;
     for t in triangles {
         let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
@@ -2874,9 +2881,14 @@ fn winding(points: &[V3], triangles: &[Tri], at: V3) -> f64 {
         let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
         let over = dot(a, cross(b, c));
         let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+        // On the facet: in its plane (no volume spanned) and within it (the corners seen
+        // round it a full half turn, so `under` is not positive).
+        if over.abs() <= 1e-12 * la * lb * lc && under <= 0.0 {
+            return None;
+        }
         sum += 2.0 * det::atan2(over, under);
     }
-    sum / (4.0 * std::f64::consts::PI)
+    Some(sum / (4.0 * std::f64::consts::PI))
 }
 
 #[cfg(test)]
