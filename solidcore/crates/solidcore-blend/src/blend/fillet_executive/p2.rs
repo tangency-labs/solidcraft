@@ -750,6 +750,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             FilletSurfaceGeneratorType::BlendCurve => Some(FilletSurfaceGenerator::GnSection(
                 GnSectionFsg::new(gn_order, params.thumbweight),
             )),
+            FilletSurfaceGeneratorType::Conic => Some(FilletSurfaceGenerator::Conic),
             FilletSurfaceGeneratorType::Unknown => None,
         };
 

@@ -549,6 +549,10 @@ answered within 60 seconds (3600 seconds for `engine.batch`) is replied to with
 `{"ok": false, "running": true, "error": "timeout: … is still running …"}`. The same 16 MiB line
 limit applies to the MCP server.
 
+A connection the app has no operating-system thread for (that process has reached its thread
+limit) is refused the same way, with `{"ok": false, "error": "no thread to serve this connection:
+try again"}`, its request unrun: send the call again later (#26214).
+
 A timed-out request has not failed: it is still running in the app, and a change still applies
 when it finishes (a long fillet, say), so don't simply send it again. The timeout's text says
 what it still does: a request that only reads (`ui.inspect`, `document.inspect`, an inspection
@@ -611,12 +615,19 @@ Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
 `dir`, `ui.render`, `ui.screenshot`) must then lie inside one of those folders after `..` and
 symlinks are resolved, or the request fails with `… outside the folders this agent may use …`.
-The app adds its own recovery folder and, when it lies safely inside the home folder and not in
-a hidden folder, the open design's folder (whose hidden files stay out of reach). With
-`allow_paths`, `design_folders: ["/abs/folder", …]` (at most 16) names folders the agent opened
-or saved a design in; each counts on the open design folder's terms. The bridged
-MCP server sends its folders this way on every request ([mcp.md](mcp.md)). Without
-`allow_paths` file paths are not limited: a client holding the token can do what the user can.
+The app adds its own recovery folder. With `allow_paths`, `design_folders: ["/abs/folder", …]`
+(at most 16) names folders the agent opened or saved a design in; each counts on the open design
+folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as a
+bridged MCP server started without any `--allow-path` does) or the request belongs to an in-app
+assistant turn, the app also adds the open design's folder when it lies safely inside the home or
+temporary folder and not in a hidden folder. Otherwise, while the active design's saved file lies
+outside the caller's folders, commands that read, edit, export, render, or replace the active
+design are refused (`… outside the folders this caller may use …`); `document.list`,
+`document.activate`, `mcp.options`, `engine.commands`, `doc.recovery_list`, and `doc.open` /
+`file.new` with `new_tab: true` remain available so the caller can switch to or open a design in
+its own folders. The bridged MCP server sends its folders this way on every request
+([mcp.md](mcp.md)). Without `allow_paths` file paths are not limited: a client holding the token
+can do what the user can.
 
 `engine.execute`, `engine.batch` and `engine.script` may carry `param_check: "off" | "warn" |
 "strict"` in their `params`: the commands of that request are checked against their typed
