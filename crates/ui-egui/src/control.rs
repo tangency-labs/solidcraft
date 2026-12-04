@@ -2030,7 +2030,7 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some()}))
+    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some() || app.docs.closing_busy.is_some()}))
 }
 
 /// `ui.camera`: the viewport's orbit camera (`target`, `yaw`, `pitch`, `roll` in radians,

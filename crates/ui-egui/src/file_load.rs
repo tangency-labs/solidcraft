@@ -2107,9 +2107,7 @@ fn quiet(app: &SolveApp, r: &Running) -> bool {
         && app.control_job.is_none()
         && app.chat_jobs.job.is_none()
         && !app.agent.busy()
-        && app.docs.closing.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.batch.is_none()
+        && !app.docs.save_prompt_busy()
 }
 
 fn landing(app: &SolveApp, r: &Running) -> Land {
@@ -2126,7 +2124,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     }
     // The tab list is being edited (a close prompt, a quit, Close Other/All Tabs): landing a
     // design behind would insert a slot and shift the indices those hold. Wait until it is over.
-    if app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.docs.save_prompt_busy() {
         return Land::Wait;
     }
     let opens_own_tab = r.request.opens_own_tab();
