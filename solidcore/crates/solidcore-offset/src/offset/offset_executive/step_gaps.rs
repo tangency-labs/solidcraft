@@ -1361,9 +1361,9 @@ impl OffsetExecutive {
     /// segment closes one face's loop along the other face's edge, which still runs on to
     /// the old vertex, and the edge beside it on the moved face's neighbour ends at the
     /// segment's far end. Split there, each part meets its own neighbour. A gap end is no
-    /// split point of an edge where it lies within an end vertex's tolerance of that vertex
-    /// (it is the vertex) or off the edge between its vertices, on its curve run past a
-    /// vertex that moved.
+    /// split point of an edge where it lies off the edge between its vertices, on its curve
+    /// run past a vertex that moved, or where the split takes it for an end of the edge
+    /// (along the edge, within that end vertex's tolerance): it is that vertex.
     ///
     /// # Errors
     ///
@@ -1400,9 +1400,7 @@ impl OffsetExecutive {
                 }
             }
         }
-        // each point, and whether it is a gap segment's end: one within an edge's end
-        // vertex's tolerance is that vertex, so no split there (a wall's corner keeps the
-        // fork's test, the edge's own tolerance)
+        // each point, and whether it is a gap segment's end
         let mut points: Vec<(Point3, bool)> = Vec::new();
         for v in corners {
             points.push((b.vertex(v)?.point, false));
@@ -1414,16 +1412,9 @@ impl OffsetExecutive {
                 let tol = 10.0 * max2(b.edge(e)?.tolerance, approx_tol);
                 let start = edge::start_vertex(b, e)?.ok_or_else(|| null("edge without vertex"))?;
                 let end = edge::end_vertex(b, e)?.ok_or_else(|| null("edge without vertex"))?;
-                let at_end = |v: VertexId| -> Result<bool> {
-                    let vertex = b.vertex(v)?;
-                    let reach = if gap_end {
-                        max2(tol, vertex.tolerance)
-                    } else {
-                        tol
-                    };
-                    Ok(vertex.point.distance(p) <= reach)
-                };
-                if at_end(start)? || at_end(end)? {
+                if b.vertex(start)?.point.distance(p) <= tol
+                    || b.vertex(end)?.point.distance(p) <= tol
+                {
                     continue;
                 }
                 let Some(cp) = closest_point(kernel, b, e, p)? else {
@@ -1449,6 +1440,11 @@ impl OffsetExecutive {
                     &mut state,
                     notifications.result_curve_ref,
                 )?;
+                if !output.split && gap_end {
+                    // the split takes the gap's end for an end of the edge (along the edge,
+                    // within that end vertex's tolerance): it is that vertex, nothing to split
+                    continue;
+                }
                 if !output.split {
                     // kept `tol` from the ends by distance, the point is within an end
                     // vertex's tolerance along the edge: two checks of the kernel's own edge
