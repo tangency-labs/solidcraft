@@ -394,6 +394,11 @@ pub struct ModelPoint {
     /// The centre of the circle or arc `edges` names, not a corner.
     #[serde(default, skip_serializing_if = "is_false")]
     pub centre: bool,
+    /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
+    /// whose vertices have no other edge): the end the first named edge runs to. Without it such a
+    /// corner reads ambiguous, as it did before it was saved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub end_of_first: bool,
     /// As [`ModelEdge::path`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,
@@ -575,6 +580,7 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
     } else {
         require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet"))?;
     }
+    require(!point.end_of_first || (!point.centre && point.edges.len() == 2), || "the end of the first edge is of a corner of two edges".into())?;
     point.edges.iter().try_for_each(|name| check_edge_name(name))
 }
 
@@ -971,7 +977,28 @@ impl Document {
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let (body, origin_feature, edges) = picker.names(body, &edges)?;
-        Ok(ModelPoint { body, origin_feature, edges, centre, path: path.to_vec() })
+        let point = ModelPoint { body, origin_feature, edges, centre, end_of_first: false, path: path.to_vec() };
+        Ok(match pick {
+            CornerPick::Point(at) => self.which_end(model, point, *at),
+            _ => point,
+        })
+    }
+
+    /// `point` as it names the corner at `at` (in the design's frame) when its two edges meet at
+    /// more than one end: the end its first edge runs to, its edges in the order that makes that
+    /// `at`. Unchanged when it finds one corner already, or when neither order finds `at`.
+    fn which_end(&self, model: &Model, point: ModelPoint, at: Vec3) -> ModelPoint {
+        let mut lookup = Lookup::new(self, model);
+        if point.edges.len() != 2 || !matches!(lookup.corner(&point), Err(Status::Ambiguous(_))) {
+            return point;
+        }
+        let mut swapped = point.clone();
+        swapped.edges.swap(0, 1);
+        [point.clone(), swapped]
+            .into_iter()
+            .map(|p| ModelPoint { end_of_first: true, ..p })
+            .find(|p| lookup.corner(p).is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)))
+            .unwrap_or(point)
     }
 
     /// Keeps what each dimension last read, by drawing and dimension id, in its record, as a
@@ -1545,6 +1572,8 @@ impl<'a> Lookup<'a> {
         let names = self.names(i)?;
         let mut exact = true;
         let mut ends: Vec<Vec<Vec3>> = Vec::with_capacity(point.edges.len());
+        // Where the first named edge runs to, when it is one whole edge.
+        let mut first_runs_to = None;
         for name in &point.edges {
             let (indices, whole) = match names.matching(name) {
                 Some(EdgeMatch::Edge(e)) => (vec![e], true),
@@ -1552,12 +1581,25 @@ impl<'a> Lookup<'a> {
                 None => return Err(self.lost_edge(i, name)),
             };
             exact &= whole && indices.iter().all(|e| names.verified(*e));
+            if ends.is_empty()
+                && let [e] = indices.as_slice()
+            {
+                first_runs_to = names.mesh.edges.get(*e).and_then(|line| line.last()).copied();
+            }
             let lines = indices.iter().filter_map(|e| names.mesh.edges.get(*e));
             ends.push(lines.flat_map(|line| [line.first(), line.last()]).flatten().copied().collect());
         }
-        match shared_ends(&ends).as_slice() {
+        let shared = shared_ends(&ends);
+        let chosen = |p: &&Vec3| first_runs_to.is_some_and(|q: Vec3| q.dist(**p) <= point_tolerance(**p));
+        match shared.as_slice() {
             [] => Err(Status::lost(format!("edges `{}` no longer meet", point.edges.join("`, `")))),
             [p] => Ok((apply_point(&frame, *p), exact)),
+            several
+                if point.end_of_first
+                    && let Some(p) = several.iter().find(chosen) =>
+            {
+                Ok((apply_point(&frame, *p), exact))
+            }
             several => Err(Status::Ambiguous(several.iter().take(MAX_CANDIDATES).map(|p| Candidate::Corner(apply_point(&frame, *p))).collect())),
         }
     }
