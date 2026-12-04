@@ -27773,7 +27773,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
     Ok(pts
         .iter()
         .map(|p| {
-            let hit = fst
+            let mut at: Vec<(f64, usize, usize)> = fst
                 .bodies
                 .iter()
                 .enumerate()
@@ -27782,8 +27782,25 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                     let (d, fi) = nearest_object_face(b, *p, normal)?;
                     (d <= (b.body.size() * 1e-3).max(1e-3)).then_some((d, bi, fi))
                 })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let Some((_, bi, fi)) = hit else { return String::new() };
+                .collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Faces of several bodies at the point (bodies made from one sketch, a cut that kept its
+            // tool) are all as near as rounding: which is nearest is chance (#26084). The face kept is
+            // the nearest whose name finds it again, as the feature looks it up when it is built; a
+            // name two of them carry (a kept tool's face and the face it cut) finds neither.
+            let found_again = |&&(_, bi, fi): &&(f64, usize, usize)| {
+                let Some(name) = fst.bodies.get(bi).and_then(|b| crate::naming::face_names(b).get(fi).cloned()).filter(|n| !n.is_empty()) else {
+                    return false;
+                };
+                let hit = if matches!(kind, FeatureKind::Extrude { .. }) {
+                    crate::name_lookup::locate_level_face_on_body(&fst, None, &name, *p)
+                } else {
+                    crate::name_lookup::locate_face_on_body(&fst, None, &name, *p)
+                };
+                hit.is_some_and(|hit| (hit.body, hit.face) == (bi, fi))
+            };
+            let hit = if at.len() > 1 { at.iter().find(found_again).or(at.first()) } else { at.first() };
+            let Some(&(_, bi, fi)) = hit else { return String::new() };
             // A vertex or an edge point names no face: the name would move the point onto one of
             // the faces that meet there when the design is rebuilt (#12968).
             if normal.is_some_and(|n| on_edge_without_cap(&fst, (bi, fi), *p, n)) {
