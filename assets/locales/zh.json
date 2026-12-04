@@ -9922,7 +9922,7 @@
   "↑ ↓ choose · Enter applies this value": "↑ ↓ 选择 · Enter 应用此值",
   "↑ ↓ choose · Enter applies what you typed · Esc dismiss": "↑ ↓ 选择 · Enter 按原样应用 · Esc 关闭",
   "⌘Enter continues on GitHub.": "按⌘Enter在GitHub中继续。",
-  "nav.arcball_orbit.label": "圆角轨迹球（FreeCAD）",
-  "nav.arcball_orbit.help": "环绕拖拽使用 FreeCAD 风格的圆角轨迹球：指针靠近屏幕角落时会滚转模型。",
-  "ui.arcball_sensitivity": "轨迹球灵敏度"
+  "nav.arcball_orbit.label": "圆角弧球（FreeCAD）",
+  "nav.arcball_orbit.help": "环绕拖拽使用 FreeCAD 风格的圆角弧球：指针靠近屏幕角落时会滚转模型。",
+  "ui.arcball_sensitivity": "弧球灵敏度"
 }
