@@ -220,6 +220,25 @@ pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> V
             let d = &it["direction"];
             lines.push(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])));
         }
+        Some("body") => {
+            if let Some(name) = it["name"].as_str() {
+                lines.push(format!("{}  {name}", tr_by_id("Body")));
+            }
+            if let Some(v) = it["volume_mm3"].as_f64() {
+                lines.push(format!("{}  {}", tr_by_id("Volume"), crate::prefs::show_measure(app, v, 3, dual)));
+            }
+        }
+        Some("occurrence") => {
+            if let Some(name) = it["name"].as_str() {
+                lines.push(format!("{}  {name}", tr_by_id("render.pick_component")));
+            }
+            if let Some(count) = it["body_count"].as_u64() {
+                lines.push(format!("{}  {count}", tr_by_id("Bodies")));
+            }
+            if let Some(v) = it["volume_mm3"].as_f64() {
+                lines.push(format!("{}  {}", tr_by_id("Volume"), crate::prefs::show_measure(app, v, 3, dual)));
+            }
+        }
         _ => {}
     }
     lines

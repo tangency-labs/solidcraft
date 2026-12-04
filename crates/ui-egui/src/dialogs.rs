@@ -1240,7 +1240,8 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } => false,
+        Sel::Occurrence { .. } => a & selection::OCCURRENCES != 0,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => false,
     }
 }
 
@@ -1341,9 +1342,32 @@ impl Dialog {
     }
 
     /// A component picked in the browser is not a body selection. A command that takes bodies,
-    /// Move/Copy included, still starts with that component's bodies.
+    /// Move/Copy included, still starts with that component's bodies. Measure keeps placed
+    /// components as occurrences.
     fn take_component_bodies(app: &SolveApp, d: &mut Dialog) {
         if app.tree.picked_components.is_empty() {
+            return;
+        }
+        if matches!(d.kind, Kind::Measure { .. }) {
+            let Some(inp) = d.inputs.first_mut() else { return };
+            for &id in &app.tree.picked_components {
+                if id == 0 {
+                    continue;
+                }
+                if let Some(occ) = app.session.doc.occurrence_of(id) {
+                    let sel = Sel::Occurrence { path: vec![occ.id] };
+                    if !inp.items.contains(&sel) {
+                        inp.items.push(sel);
+                    }
+                } else {
+                    for name in crate::browser::bodies_of_component(app, id) {
+                        let body = Sel::Body { name };
+                        if !inp.items.contains(&body) {
+                            inp.items.push(body);
+                        }
+                    }
+                }
+            }
             return;
         }
         let mut names = Vec::new();
@@ -1592,7 +1616,9 @@ impl Dialog {
                         | selection::CONSTRUCTION_POINTS
                         | selection::ORIGIN
                         | selection::SNAP_POINTS
-                        | selection::CLOUD_POINTS,
+                        | selection::CLOUD_POINTS
+                        | BODIES
+                        | selection::OCCURRENCES,
                     true,
                 )],
             ),
@@ -2339,6 +2365,13 @@ impl Dialog {
             && (matches!(self.kind, Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
                 || self.pattern_uses_components())
+    }
+
+    /// Does the active input accept component occurrences picked in the Browser?
+    /// Separate from [`Self::takes_components`] so Measure can accept occurrences from
+    /// preselection and the Browser without redirecting 3D viewport face/edge picks.
+    pub(crate) fn takes_occurrences(&self) -> bool {
+        self.takes_components() || self.active_input().is_some_and(|i| i.accept & selection::OCCURRENCES != 0)
     }
 
     /// Everything the inputs hold (for highlighting).

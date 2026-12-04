@@ -664,6 +664,8 @@ mod shared_geometry_baseline_tests {
             EXTERNAL_POINTS,
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
+            OCCURRENCES,
+            CLOUD_POINTS,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

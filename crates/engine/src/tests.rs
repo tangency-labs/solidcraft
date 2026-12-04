@@ -3041,6 +3041,66 @@ fn measure_closest_between_items_that_end() {
     }
 }
 
+#[test]
+fn measure_items_supports_occurrences_and_multibody_components() {
+    let mut s = Session::default();
+    let occ_a = run(&mut s, "component.create", json!({"name": "PartA"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "A1"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "A2", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let occ_b = run(&mut s, "component.create", json!({"name": "PartB"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "B1"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let sel_a = json!({"type": "occurrence", "path": [occ_a]});
+    let sel_b = json!({"type": "occurrence", "path": [occ_b]});
+
+    // Multi-body occurrence: sums visible closed body volumes and reports body_count.
+    let single = run(&mut s, "inspect.measure", json!({"items": [sel_a]}));
+    assert_eq!(single["items"][0]["type"], "occurrence");
+    assert_eq!(single["items"][0]["name"], "PartA:1");
+    assert_eq!(single["items"][0]["body_count"], 2);
+    assert_eq!(single["items"][0]["closed"], true);
+    assert!((single["items"][0]["volume_mm3"].as_f64().unwrap() - 6500.0).abs() < 1e-6, "{single}");
+
+    // Two occurrences: measures closest (A2 at x=25 to B1 at x=40 -> 15 mm) and farthest.
+    let pair = run(&mut s, "inspect.measure", json!({"items": [sel_a, sel_b]}));
+    assert!((pair["distance_mm"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{pair}");
+    assert!(pair["max"].as_f64().unwrap() > 50.0, "{pair}");
+
+    // Occurrence and a vertex: A2's corner (25, 0, 0) to (35, 0, 0) -> 10 mm.
+    let occ_vertex = run(&mut s, "inspect.measure", json!({"items": [sel_a, {"type": "vertex", "body": "B1", "point": [40, 0, 0]}]}));
+    assert!((occ_vertex["distance_mm"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{occ_vertex}");
+
+    // Occurrence and a face on B1 (x = 40 face).
+    let b1_name = s.occurrence_bodies(&[occ_b], true).unwrap()[0].clone();
+    let b1_mesh = s.world_state().unwrap().body(&b1_name).unwrap().mesh();
+    let x40_face = b1_mesh
+        .triangles
+        .iter()
+        .zip(&b1_mesh.tri_face)
+        .find_map(|(tri, face)| b1_mesh.tri(tri)?.iter().all(|p| (p.x - 40.0).abs() < 1e-6).then_some(*face as usize))
+        .unwrap();
+    let occ_face =
+        run(&mut s, "inspect.measure", json!({"items": [sel_a, {"type": "face", "body": b1_name, "index": x40_face, "point": [40, 5, 5]}]}));
+    assert!((occ_face["distance_mm"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{occ_face}");
+
+    // Hiding A2 excludes it from PartA's volume/body_count and increases distance to PartB.
+    let a_bodies = s.occurrence_bodies(&[occ_a], true).unwrap();
+    let a2_world = a_bodies.into_iter().find(|n| n.contains("A2")).unwrap();
+    run(&mut s, "browser.visibility", json!({"items": [a2_world], "visible": false}));
+    let visible_only = run(&mut s, "inspect.measure", json!({"items": [sel_a, sel_b]}));
+    assert_eq!(visible_only["items"][0]["body_count"], 1);
+    assert!((visible_only["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{visible_only}");
+    assert!((visible_only["distance_mm"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{visible_only}");
+
+    // An occurrence with zero visible bodies cannot be measured.
+    let b1_world = s.occurrence_bodies(&[occ_b], true).unwrap()[0].clone();
+    run(&mut s, "browser.visibility", json!({"items": [b1_world], "visible": false}));
+    assert!(s.execute("inspect.measure", &json!({"items": [sel_b]})).is_err());
+}
+
 /// The one plane of the session's section (origin, normal).
 fn only_cut(s: &Session) -> (Vec3, Vec3) {
     let [c] = s.section[..] else { panic!("one section plane: {:?}", s.section) };
