@@ -5321,13 +5321,17 @@ fn assert_clear_and_on_the_sheet(s: &mut Session, view: u64, case: &str) {
     assert!(findings.is_empty(), "{case}: {findings:?}");
 }
 
-/// A section view with no place given keeps clear of the views already on its sheet (B24). A
-/// 40 x 30 x 60 mm block drilled 10 mm through along z, its standard views at their fitted 1:1, and
-/// a full section of the top view across the hole: looking toward the front view, the section's own
-/// place beside the top view is the front view's (the section is the front view's 40 x 60 mm box,
-/// exactly on it), and looking the other way it is off the paper. In both projections and with the
-/// arrows either way, the section now shares no paper with another view and stays on the sheet,
-/// with no `overlapping_views` or `outside_sheet` finding.
+/// A section view with no place given keeps clear of the views already on its sheet where it can
+/// while it stays lined up with its parent square to the cut (B24). A 40 x 30 x 60 mm block drilled
+/// 10 mm through along z, its standard views at their fitted 1:1, and a full section of the top view
+/// across the hole: looking toward the front view, the section's own place beside the top view is
+/// the front view's (the section is the front view's 40 x 60 mm box, exactly on it), and looking the
+/// other way it is off the paper. Every section keeps the top view's x range, so it is never moved
+/// sideways off its projectors. In third angle with the arrows left it sits below the top view, on
+/// the front view, and is moved on down 20 mm past it, clear and on the ANSI B sheet. In the other
+/// three cases the way on along its side leaves the sheet (above the top view on ANSI B; above the
+/// front view and below the top view on A3), so it keeps its place and `drawing.check` lists it, as
+/// before.
 #[test]
 fn a_default_section_view_keeps_clear_of_the_views_on_its_sheet() {
     for projection in ["third", "first"] {
@@ -5349,25 +5353,39 @@ fn a_default_section_view_keeps_clear_of_the_views_on_its_sheet() {
             let y = along([20.0, 15.0, 60.0], "y");
             let line = json!({"kind": "full", "points": [[lo - 5.0, y], [hi + 5.0, y]], "arrows": arrows});
             let (made, section) = create(&mut s, SECTION, json!({"parent": ids::encode(top), "line": line}));
-            assert!(made.get("outside").is_none(), "{projection} {arrows}: {made}");
-            assert_clear_and_on_the_sheet(&mut s, section, &format!("{projection} angle, arrows {arrows}"));
+            let case = format!("{projection} angle, arrows {arrows}");
+            let (lo, hi) = (point(&made["boundary_mm"]["min"]), point(&made["boundary_mm"]["max"]));
+            let theirs = inspect_view(&mut s, top);
+            let (their_lo, their_hi) = (point(&theirs["boundary_mm"]["min"]), point(&theirs["boundary_mm"]["max"]));
+            assert!((lo.x - their_lo.x).abs() < EPS && (hi.x - their_hi.x).abs() < EPS, "{case}: lined up with the top view: {made} {theirs}");
+            if (projection, arrows) == ("third", "left") {
+                assert!(made.get("outside").is_none(), "{case}: {made}");
+                assert!(hi.y < their_lo.y, "{case}: below the top view: {made}");
+                assert_clear_and_on_the_sheet(&mut s, section, &case);
+            } else {
+                let sheet = saved(&s, section).sheet;
+                let check = run(&mut s, "drawing.check", json!({"sheet": ids::encode(sheet)}));
+                let listed = check["findings"].as_array().unwrap().iter().any(|f| {
+                    ["overlapping_views", "outside_sheet"].contains(&f["kind"].as_str().unwrap()) && f["object"]["id"] == json!(ids::encode(section))
+                });
+                assert!(listed, "{case}: kept and listed: {check}");
+            }
         }
     }
 }
 
-/// An auxiliary view with no place given keeps clear of the views already on its sheet where the
-/// sheet has room for it, and keeps its unfolded place where it hasn't (B24). A prism 60 x 30 x 40 mm
-/// along x, y and z with a 15 x 15 mm 45° chamfer on its top edge at x = 60, its standard views in
-/// third angle on ANSI B, and an auxiliary view of the front view square to the chamfer: it unfolds
-/// up and right, with its left side on the front view's right side and its foot on the top view's,
-/// so it takes the iso view's corner, which starts 20 mm right of the front view at the top view's
-/// foot. At 1:1 the sheet has room for it: it now shares no paper with another view and stays on the
-/// sheet. At the fitted 2:1 it is 142.4 mm square, and no place on the 431.8 x 279.4 mm sheet is 20 mm
-/// clear of the four views and inside the drawing space (right of the iso view, which ends at
-/// x = 277.28, is too narrow), so it keeps the place it unfolds to, on the iso view, for
-/// `drawing.check` to list as before.
+/// An auxiliary view with no place given is only ever moved along its side, away from its parent,
+/// never along its fold line, so it stays on its projectors; with no clear place that way it keeps
+/// its unfolded place (B24). A prism 60 x 30 x 40 mm along x, y and z with a 15 x 15 mm 45° chamfer
+/// on its top edge at x = 60, its standard views in third angle on ANSI B, and an auxiliary view of
+/// the front view square to the chamfer: it unfolds up and right, onto the iso view's corner. At 1:1,
+/// with the iso view moved out of the way, it takes its unfolded place, clear of every view. With the
+/// iso view where it was, by default or with toward [1, 1] given, the way on up and right leaves the
+/// sheet (20 mm past the iso view its top is at y = 295.6, past the 279.4 mm paper), so it keeps that
+/// same place, 0 mm off it along the fold line or along its side, and `drawing.check` lists it. At the
+/// fitted 2:1 it is 142.4 mm square and keeps the place it unfolds to, on the iso view, likewise.
 #[test]
-fn a_default_auxiliary_view_keeps_clear_of_the_views_on_its_sheet_where_there_is_room() {
+fn a_default_auxiliary_view_stays_on_its_projectors_and_keeps_its_place_without_room() {
     let prism = || {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 60, "width": 30, "height": 40, "body_name": "Block"}));
@@ -5375,14 +5393,41 @@ fn a_default_auxiliary_view_keeps_clear_of_the_views_on_its_sheet_where_there_is
         part
     };
     let chamfer = json!({"point": [52.5, 15.0, 32.5]});
-    // At 1:1, room: clear of every view and on the sheet.
-    let (mut s, _) = standard_drawing(prism(), "third");
-    run(&mut s, "edit.undo", json!({}));
-    let standard = run(&mut s, STANDARD, json!({"sheet": "Sheet 1", "scale": "1:1"}));
-    let front = id_of(&standard, "view");
-    let (made, aux) = create(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "face": chamfer}));
-    assert!(made.get("outside").is_none(), "{made}");
-    assert_clear_and_on_the_sheet(&mut s, aux, "third angle at 1:1");
+    for toward in [None, Some(json!([1.0, 1.0]))] {
+        let mut p = json!({"face": chamfer});
+        if let Some(toward) = &toward {
+            p["toward"] = toward.clone();
+        }
+        let (mut s, _) = standard_drawing(prism(), "third");
+        run(&mut s, "edit.undo", json!({}));
+        let standard = run(&mut s, STANDARD, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+        let (front, iso) = (id_of(&standard, "view"), id_of(&standard, "iso"));
+        p["parent"] = json!(ids::encode(front));
+        // With the iso view where it is, the auxiliary view's own place is taken.
+        let (made, aux) = create(&mut s, AUXILIARY, p.clone());
+        let ViewKind::Auxiliary { toward: unit, .. } = saved(&s, aux).kind else { panic!("{:?}", saved(&s, aux).kind) };
+        let unit = Vec2::new(unit[0], unit[1]);
+        assert!((unit.x - unit.y).abs() < 1e-9 && unit.x > 0.0, "up and right, square to the 45° fold line: {unit:?}");
+        let sheet = saved(&s, aux).sheet;
+        let check = run(&mut s, "drawing.check", json!({"sheet": ids::encode(sheet)}));
+        let overlapping = |view: u64| {
+            check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "overlapping_views" && f["object"]["id"] == json!(ids::encode(view)))
+        };
+        assert!(overlapping(aux) && overlapping(iso), "{toward:?}: listed: {check}");
+        // Its unfolded place, with the iso view moved out of the way: clear, so taken as it is.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, DRAG, json!({"view": ids::encode(iso), "to_mm": [60.0, 220.0]}));
+        let (unfolded, free) = create(&mut s, AUXILIARY, p);
+        assert_clear_and_on_the_sheet(&mut s, free, &format!("{toward:?}: with the iso view moved"));
+        let by = point(&made["boundary_mm"]["min"]) - point(&unfolded["boundary_mm"]["min"]);
+        let size = point(&made["boundary_mm"]["max"]) - point(&made["boundary_mm"]["min"]);
+        let unfolded_size = point(&unfolded["boundary_mm"]["max"]) - point(&unfolded["boundary_mm"]["min"]);
+        assert!((size - unfolded_size).len() < 1e-6, "{made} {unfolded}");
+        // Off its projectors (along the fold line) and on along its side, both 0 mm.
+        let (sideways, along) = (by.x * -unit.y + by.y * unit.x, by.x * unit.x + by.y * unit.y);
+        assert!(sideways.abs() < 1e-6, "{toward:?}: {sideways} mm along the fold line: {made} {unfolded}");
+        assert!(along.abs() < 1e-6, "{toward:?}: kept where it unfolds: {made} {unfolded}");
+    }
     // At the fitted 2:1, no room at the gap: unfolded onto the iso view, as before, and listed.
     let (mut s, standard) = standard_drawing(prism(), "third");
     assert_eq!(standard["scale"]["text"], "2:1", "{standard}");

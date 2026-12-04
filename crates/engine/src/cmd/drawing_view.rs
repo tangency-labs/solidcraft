@@ -281,7 +281,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "edge?: a straight edge the parent shows as a line, as drawing.dimension.add takes one (a point on it [x, y, z], {point} or {body, index}, with path?): the view looks square to it, so it shows at its true length; ",
             "face?: a flat face the parent shows edge-on, given as an edge is: the view looks along its normal, so it shows at its true shape (give one of edge and face); ",
             "toward?: [dx, dy], the side of the parent it sits on, a direction on the parent's paper (default: the side away from the middle of what the parent shows); ",
-            "place?: {at: [x, y]} (default: unfolded from its parent, so each point lines up with the parent across the fold line, and moved along its side until its boundary is 20 mm past the parent's; where that shares paper with another view on the sheet or leaves its drawing space, moved on along its side past the views in its way, 20 mm past each, or, when that leaves the sheet, beside the parent on another side, the sides nearest its own first; with no clear place on the sheet it stays where it unfolds, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?}. It saves only its side, not the edge or face; ",
+            "place?: {at: [x, y]} (default: unfolded from its parent, so each point lines up with the parent across the fold line, and moved along its side until its boundary is 20 mm past the parent's; where that shares paper with another view on the sheet or leaves its drawing space, moved on along its side, away from the parent and never along the fold line, past the views in its way, 20 mm past each; with no clear place that way it stays where it unfolds, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?}. It saves only its side, not the edge or face; ",
             "its scale and display settings follow its parent. Refused: an edge that isn't straight or that the parent shows end-on, a face that isn't flat or that the parent doesn't show edge-on (with its angle), a side along the fold line, a pictorial or flat pattern parent. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged.",
@@ -324,7 +324,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "parent: a saved view's id; ",
             "line: {kind: full|half|offset|aligned, points: 2 to 32 [x, y] on the parent's plane in model mm (full 2, half and aligned 3, offset an even number from 4), arrows: left|right, the side of the line walked from its first point that is kept and seen}; ",
-            "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; where that shares paper with another view on the sheet or leaves its drawing space, moved on along that side past the views in its way, 20 mm past each, or, when that leaves the sheet, beside the parent on the two sides square to it, then the side across; with no clear place on the sheet it stays at the first, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
+            "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; where that shares paper with another view on the sheet or leaves its drawing space, moved on along that side, away from the parent and still lined up with it, past the views in its way, 20 mm past each; with no clear place that way it stays at the first, for drawing.check to list) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Only full sections are supported so far; ",
             "half, offset, aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
             "there is no command yet to move the cut, so a changed cut is a new section view (delete the old one). One undo step; ",
@@ -1846,20 +1846,14 @@ fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: 
         q if q < 0.0 => (their_lo - DEFAULT_GAP_MM - hi) / q,
         _ => f64::INFINITY,
     };
-    // How far it moves from where it lines up to sit beside its parent on side `way`.
-    let beside = |way: Vec2| way * clears(way.x, lo.x, hi.x, their_lo.x, their_hi.x).min(clears(way.y, lo.y, hi.y, their_lo.y, their_hi.y));
-    let default = beside(toward);
+    let default = toward * clears(toward.x, lo.x, hi.x, their_lo.x, their_hi.x).min(clears(toward.y, lo.y, hi.y, their_lo.y, their_hi.y));
     let centre = staged.view_centre(id).map_err(|e| bad(AUXILIARY, e.to_string()))? + shift + default;
-    // Clear of the other views on its sheet and inside its room: along its side past the views in
-    // its way, then beside its parent on each axis's side, the nearest `toward` first, then on the
-    // side across from `toward`, the parent between ([`clear_of`]); with no clear place, the first.
+    // Clear of the other views on its sheet and inside its room: moved on along `toward` only, away
+    // from its parent, past the views in its way ([`clear_of`]), so it stays on the projectors square
+    // to its fold line and never slides along it; with no clear place that way, where it unfolds.
     let (others, room) = others_on_sheet(sessions, staged, id, AUXILIARY)?;
-    let mut sides = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, -1.0)];
-    sides.sort_by(|a, b| (b.x * toward.x + b.y * toward.y).total_cmp(&(a.x * toward.x + a.y * toward.y)));
-    let ways: Vec<(Vec2, Vec2)> =
-        std::iter::once(toward).chain(sides).chain(std::iter::once(-toward)).map(|way| (beside(way) - default, way)).collect();
     let at_default = Aabb2 { min: lo + default, max: hi + default };
-    let centre = centre + clear_of(at_default, &others, &room, &ways).unwrap_or(Vec2::ZERO);
+    let centre = centre + clear_of(at_default, &others, &room, &[(Vec2::ZERO, toward)]).unwrap_or(Vec2::ZERO);
     Ok([centre.x, centre.y])
 }
 
@@ -2196,9 +2190,9 @@ fn beside_centre(beside: Beside, theirs: Aabb2, ours: Aabb2, parent_centre: Vec2
 
 /// Where section view `id`, staged on its parent's centre in `staged`, goes with no place given: on
 /// `side` of its parent as [`place_beside`] puts it, while that place shares no paper with another
-/// view on its sheet and lies where its sheet's [`Room`] says. Otherwise it is moved along that side
-/// past each view in its way, then tried on the parent's two other sides square to it, then on the
-/// side across, each from beside the parent ([`clear_of`]); with no clear place, it keeps the first.
+/// view on its sheet and lies where its sheet's [`Room`] says. Otherwise it is moved on along that
+/// side only, away from its parent, past each view in its way ([`clear_of`]), so it stays lined up
+/// with its parent square to the cut; with no clear place that way, it keeps the first.
 fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: ProjectedSide) -> Result<Vec2> {
     let mut sessions = ViewSessions::new(s);
     let theirs = crate::drawing_view::on_sheet_from(&mut sessions, staged, parent, SECTION)?.boundary;
@@ -2208,15 +2202,7 @@ fn section_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, side: Pro
     let (others, room) = others_on_sheet(&mut sessions, staged, id, SECTION)?;
     let staged_centre = staged.view_centre(id).map_err(|e| bad(SECTION, e.to_string()))?;
     let at_default = shifted(ours, default - staged_centre);
-    let (across, square) = match side {
-        ProjectedSide::Left => (ProjectedSide::Right, [ProjectedSide::Above, ProjectedSide::Below]),
-        ProjectedSide::Right => (ProjectedSide::Left, [ProjectedSide::Above, ProjectedSide::Below]),
-        ProjectedSide::Above => (ProjectedSide::Below, [ProjectedSide::Right, ProjectedSide::Left]),
-        ProjectedSide::Below => (ProjectedSide::Above, [ProjectedSide::Right, ProjectedSide::Left]),
-    };
-    let ways =
-        [side, square[0], square[1], across].map(|way| (beside_centre(Beside::Side(way), theirs, ours, parent_centre) - default, side_unit(way)));
-    Ok(default + clear_of(at_default, &others, &room, &ways).unwrap_or(Vec2::ZERO))
+    Ok(default + clear_of(at_default, &others, &room, &[(Vec2::ZERO, side_unit(side))]).unwrap_or(Vec2::ZERO))
 }
 
 /// The unit direction on paper from a parent toward its `side`.
