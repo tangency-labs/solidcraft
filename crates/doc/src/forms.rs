@@ -457,8 +457,8 @@ mod tests {
     }
     #[test]
     fn stitched_cad_cells_follow_their_exact_sources_after_canonical_reordering() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::bspline::NurbsSurface;
+        use solidcraft_kernel::api::Vec3;
         let sheets = [0.0, 10.0, 1.0, 11.0].map(|x| {
             let surface = NurbsSurface::new(
                 [1, 1],
@@ -536,9 +536,9 @@ mod tests {
 
     #[test]
     fn rational_tiled_edge_restrictions_use_exact_parameter_positions() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::bspline::NurbsSurface;
         use solidcraft_geom::subdivision::fitting::{EdgeChart, PatchChart};
+        use solidcraft_kernel::api::Vec3;
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let surface = std::sync::Arc::new(
             NurbsSurface::new(
@@ -584,8 +584,8 @@ mod tests {
     }
     #[test]
     fn nested_t_junction_edge_targets_follow_independent_leaf_root_parameters() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::{Hierarchy, MAX_DEPTH};
+        use solidcraft_kernel::api::Vec3;
         let parameters = Parameters { dimensions: [10.0; 3], segments: [1; 3], ..Default::default() };
         let mut hierarchy = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 2]).unwrap().subdivide(&[6], [2, 2]).unwrap();
         let corners = hierarchy.leaf_corners().unwrap();
@@ -692,8 +692,8 @@ mod tests {
 
     #[test]
     fn pipe_sources_follow_sketch_and_named_cad_edges_until_the_cage_is_sculpted() {
-        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
         use solidcraft_geom::subdivision::pipe_network::PipeSettings;
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
         let mut state = crate::ModelState::default();
         let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
         state.bodies.push(crate::ModelBody::new("Support".into(), body, 1));
@@ -755,8 +755,8 @@ mod tests {
     }
     #[test]
     fn network_pipe_cages_fit_closed_cad_at_junctions_and_closed_paths() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::pipe_network::{Network, PathEdge, PipeSettings};
+        use solidcraft_kernel::api::Vec3;
         let mut paths =
             vec![vec![Vec3::X, -Vec3::X, Vec3::Y], vec![Vec3::X, Vec3::new(-0.5, 0.866025403784, 0.0), Vec3::new(-0.5, -0.866025403784, 0.0)]];
         for (id, directions) in paths.drain(..).enumerate() {
@@ -1205,8 +1205,8 @@ mod tests {
     #[test]
     fn native_surface_selection_frames_follow_directed_stations_and_owned_material() {
         use crate::kernel::{DisplayGuide, DisplayGuidePoint};
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::bspline::NurbsSurface;
+        use solidcraft_kernel::api::Vec3;
 
         let support = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 6.0, 2.0)).unwrap();
         let face = (0..support.face_count()).find(|&i| support.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
@@ -1363,8 +1363,9 @@ mod tests {
     }
 
     fn assert_surface_guides_are_triangle_edges(mesh: &solidcraft_geom::Mesh) {
-        let point_key =
-            |point: solidcraft_kernel::api::Vec3| [point.x, point.y, point.z].map(|coordinate| if coordinate == 0.0 { 0 } else { coordinate.to_bits() });
+        let point_key = |point: solidcraft_kernel::api::Vec3| {
+            [point.x, point.y, point.z].map(|coordinate| if coordinate == 0.0 { 0 } else { coordinate.to_bits() })
+        };
         let edge_key = |a, b| {
             let mut key = [point_key(a), point_key(b)];
             key.sort();
@@ -1630,7 +1631,9 @@ mod tests {
         ambiguous.edges[outer].origins.push(crate::kernel::history::EdgeOrigin::Edge { operand: 1, edge: 0 });
         assert!(map(&ambiguous).is_err(), "the known operation has exactly one operand");
         let mut rewritten = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         for knot in knots {
             *knot *= 2.0;
         }
@@ -1645,19 +1648,27 @@ mod tests {
         }
         assert!(!retained(source_edge, &rewritten), "the identical physical rim with rewritten parameters requires an explicit map");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous.reverse();
         assert!(!retained(source_edge, &changed), "reversed intrinsic orientation is refused");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous[3][2] += 1e-6;
         assert!(!retained(source_edge, &changed), "a change far below fit tolerance is still not coefficient roundoff");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous[3][2] = f64::NAN;
         assert!(!retained(source_edge, &changed));
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous[3][3] = f64::from_bits(homogeneous[3][3].to_bits() + 1);
         assert!(!retained(source_edge, &changed), "weights and rational basis remain exact");
         changed = patch_edge.clone();
@@ -2359,8 +2370,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Definition>(&serde_json::to_string(&definition).unwrap()).unwrap(), definition);
     }
     fn collapse_plane_fixture(detail: bool) -> Definition {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_kernel::api::Vec3;
         let parameters = Parameters { kind: "plane".into(), dimensions: [8., 8., 1.], segments: [1, 1, 1], ..Default::default() };
         let mut h = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 1]).unwrap();
         if detail {
@@ -2498,8 +2509,8 @@ mod tests {
 
     fn refined_weld_source(lower: bool) -> crate::FeatureKind {
         use crate::{FeatureKind, Operation};
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "box".into(), dimensions: [8.0, 8.0, 5.0], ..Default::default() };
         let mut points = Vec::new();
@@ -2670,8 +2681,8 @@ mod tests {
     }
 
     fn quad_cap_opening_fixture() -> (Definition, [usize; 2], [usize; 2]) {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [8.0, 8.0, 1.0], segments: [4, 4, 1], ..Default::default() };
         let original = Hierarchy::new(parameters.build().unwrap()).unwrap();
@@ -2761,8 +2772,8 @@ mod tests {
     }
     #[test]
     fn nonplanar_cap_on_original_rounded_rim_keeps_one_logical_owner() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [64.0, 64.0, 1.0], segments: [8, 8, 1], ..Default::default() };
         let cage = parameters.build().unwrap();
@@ -2928,8 +2939,8 @@ mod tests {
     }
     #[test]
     fn disjoint_quad_caps_replay_and_reshape_independently_with_stable_ids() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [64.0, 64.0, 1.0], segments: [8, 8, 1], ..Default::default() };
         let refined = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 2]).unwrap();
@@ -3077,8 +3088,8 @@ mod tests {
 
     #[test]
     fn refined_erase_and_fill_replaces_a_real_fine_sculpt_with_a_native_cap() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_kernel::api::Vec3;
         let parameters = Parameters { kind: "face".into(), dimensions: [8.0, 8.0, 1.0], segments: [4, 4, 1], ..Default::default() };
         let mut hierarchy = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[10], [4, 4]).unwrap();
         let selected: Vec<_> = hierarchy.leaves.iter().enumerate().filter_map(|(id, leaf)| (leaf.active && leaf.root == 10).then_some(id)).collect();

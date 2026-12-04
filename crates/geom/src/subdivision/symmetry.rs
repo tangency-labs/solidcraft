@@ -1,8 +1,8 @@
 //! Stable mirror partners are recorded when symmetry is enabled and survive sculpting.
 use super::{Cage, Result, bad, key as edge_key};
 use crate::prelude::*;
-use serde::{Deserialize, Serialize};
 use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PARTNER_TOLERANCE: f64 = 2e-6;

@@ -2,8 +2,8 @@
 use super::{Cage, Result, bad};
 #[cfg(test)]
 use crate::prelude::*;
-use serde::{Deserialize, Serialize};
 use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::f64::consts::TAU;
 

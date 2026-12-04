@@ -2294,8 +2294,8 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
-        use solidcraft_kernel::api::Vec3;
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
+        use solidcraft_kernel::api::Vec3;
         use std::collections::BTreeSet;
 
         for shape in ["base", "refined", "collapsed"] {

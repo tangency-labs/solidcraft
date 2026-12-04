@@ -637,11 +637,8 @@ mod tests {
     #[test]
     fn root_fits_keep_one_surface_per_face_and_validate_between_samples() {
         let c = super::super::primitive("box", 40.0, 2).unwrap();
-        for cage in [
-            c.clone(),
-            c.extrude_faces(&[0], cad_values::Vec3::Z * 8.0).unwrap(),
-            c.extrude_faces(&[0], cad_values::Vec3::X * 8.0).unwrap(),
-        ] {
+        for cage in [c.clone(), c.extrude_faces(&[0], cad_values::Vec3::Z * 8.0).unwrap(), c.extrude_faces(&[0], cad_values::Vec3::X * 8.0).unwrap()]
+        {
             let fit = cage.fit_root_patches(0.01).unwrap();
             assert_eq!(fit.patches.len(), cage.faces.len());
             assert!(fit.sampled_deviation <= 0.01);

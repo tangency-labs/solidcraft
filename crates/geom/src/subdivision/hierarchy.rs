@@ -2,8 +2,8 @@
 //! Logical T-junctions never become polygon faces in the subdivision evaluator.
 use super::{Cage, EdgeCrease, Result, SurfacePreview, VertexCrease, bad, key};
 use crate::prelude::*;
-use serde::{Deserialize, Serialize};
 use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod extrusion;
