@@ -3,8 +3,10 @@
 //!
 //! Separate from `drawing.check` (completeness and staleness); makes no engine command changes.
 
+mod remeasure;
 pub mod rules;
 pub mod scene;
+mod sufficiency;
 
 #[cfg(test)]
 mod tests;
@@ -30,12 +32,15 @@ inputs (choose one):
 
 options:
   --standard NAME       asme (default), asme_inch, or iso
+  --drawing ID_OR_NAME  saved drawing to open when a design contains several drawings
   --sheet NAME          sheet id or name to inspect in live mode (default: Sheet 1)
   --cli PATH            path to an already-built solidcraft-cli binary
   --pdf FILE            also validate an exported PDF file
   --svg FILE            also validate an exported SVG file
   --dxf FILE            also validate an exported DXF file
   --export-dir DIR      in live mode, export PDF/SVG/DXF into DIR and validate them
+  --sufficiency         also check dimension coverage and redundancy (offline bundle needs sufficiency data)
+  --remeasure           also compare paper values to the model (offline bundle needs remeasure data)
   --json                print the structured JSON report to stdout
   --json-out FILE       write the structured JSON report to FILE
   --no-fail             exit 0 even when findings are reported
@@ -50,12 +55,37 @@ pub struct Report {
     pub passed: bool,
     pub finding_count: usize,
     pub findings: Vec<Finding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remeasure: Option<remeasure::RemeasureReport>,
 }
 
 /// Evaluate a [`SheetBundle`] and optional exports into a [`Report`].
 pub fn check_bundle(bundle: &SheetBundle, standard: Standard, exports: &ExportFiles<'_>) -> Report {
-    let findings = evaluate(bundle, standard, exports);
-    Report { standard, sheet: bundle.sheet.clone(), passed: findings.is_empty(), finding_count: findings.len(), findings }
+    report(bundle, standard, evaluate(bundle, standard, exports))
+}
+
+fn report(bundle: &SheetBundle, standard: Standard, findings: Vec<Finding>) -> Report {
+    Report { standard, sheet: bundle.sheet.clone(), passed: findings.is_empty(), finding_count: findings.len(), findings, remeasure: None }
+}
+
+impl Report {
+    fn add_remeasure(&mut self, remeasured: remeasure::RemeasureReport) {
+        self.findings.extend(remeasured.results.iter().filter(|check| !check.passed).map(|check| {
+            let member = check.member.map_or_else(String::new, |index| format!(" (member {})", index + 1));
+            let reason = check.reason.as_deref().unwrap_or("the value differs from the model");
+            Finding {
+                rule_id: "remeasure.dimension".into(),
+                checklist: "38".into(),
+                clause: "Model measurement and displayed precision".into(),
+                object: Some(check.dimension.clone()),
+                message: format!("{} dimension{member}: {reason}", check.kind),
+                fix_hint: "Check the dimension references and the displayed value.".into(),
+            }
+        }));
+        self.remeasure = Some(remeasured);
+        self.finding_count = self.findings.len();
+        self.passed = self.findings.is_empty();
+    }
 }
 
 /// Format a [`Report`] as human-readable text with clause, object, message, and fix hint.
@@ -94,6 +124,7 @@ pub fn run(_root: &Path, rest: &[&str]) -> Result<(), String> {
     let design_path = arg("--design").map(PathBuf::from);
     let step_path = arg("--step").map(PathBuf::from);
     let sheet_name = arg("--sheet").unwrap_or("Sheet 1");
+    let drawing = arg("--drawing");
     let export_dir = arg("--export-dir").map(PathBuf::from);
     let pdf_arg = arg("--pdf").map(PathBuf::from);
     let svg_arg = arg("--svg").map(PathBuf::from);
@@ -101,6 +132,7 @@ pub fn run(_root: &Path, rest: &[&str]) -> Result<(), String> {
     let json_stdout = rest.contains(&"--json");
     let json_out = arg("--json-out").map(PathBuf::from);
     let no_fail = rest.contains(&"--no-fail");
+    let passes = Passes { sufficiency: rest.contains(&"--sufficiency"), remeasure: rest.contains(&"--remeasure") };
 
     let modes = usize::from(scene_path.is_some()) + usize::from(design_path.is_some()) + usize::from(step_path.is_some());
     if modes != 1 {
@@ -120,7 +152,7 @@ pub fn run(_root: &Path, rest: &[&str]) -> Result<(), String> {
         } else {
             return Err("missing input file".into());
         };
-        gather_live(&cli, source, standard, sheet_name, export_dir.as_deref())?
+        gather_live(&cli, source, standard, sheet_name, drawing, export_dir.as_deref(), passes)?
     };
 
     let pdf_path = pdf_arg.or(gathered.pdf);
@@ -128,7 +160,19 @@ pub fn run(_root: &Path, rest: &[&str]) -> Result<(), String> {
     let dxf_path = dxf_arg.or(gathered.dxf);
     let exports = ExportFiles { pdf: pdf_path.as_deref(), svg: svg_path.as_deref(), dxf: dxf_path.as_deref() };
 
-    let report = check_bundle(&gathered.bundle, standard, &exports);
+    let mut report = check_bundle(&gathered.bundle, standard, &exports);
+    if passes.sufficiency {
+        let input =
+            gathered.bundle.sufficiency.as_ref().ok_or("--sufficiency requires live model inspection or a scene bundle with a sufficiency field")?;
+        report.findings.extend(sufficiency::evaluate(&gathered.bundle, input, standard));
+    }
+    if passes.remeasure {
+        let input =
+            gathered.bundle.remeasure.as_ref().ok_or("--remeasure requires live model inspection or a scene bundle with a remeasure field")?;
+        report.add_remeasure(remeasure::check_bundle(input));
+    }
+    report.finding_count = report.findings.len();
+    report.passed = report.findings.is_empty();
     if let Some(path) = &json_out {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent()
@@ -166,6 +210,57 @@ fn resolve_cli(cli_arg: Option<&str>) -> Vec<String> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Passes {
+    sufficiency: bool,
+    remeasure: bool,
+}
+
+#[derive(Default)]
+struct ModelInspection {
+    replies: BTreeMap<(&'static str, String), Value>,
+    placements: Option<BTreeMap<(String, Vec<u64>), String>>,
+}
+
+impl ModelInspection {
+    fn read(&mut self, session: &mut McpSession, command: &'static str, body: &str) -> Result<Value, String> {
+        use std::collections::btree_map::Entry;
+        match self.replies.entry((command, body.to_string())) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => Ok(entry.insert(session.cmd(command, json!({"body": body}))?).clone()),
+        }
+    }
+
+    fn placed_name(&mut self, session: &mut McpSession, definition: &str, path: &[u64]) -> Result<Option<String>, String> {
+        if path.is_empty() {
+            return Ok(Some(definition.to_string()));
+        }
+        if self.placements.is_none() {
+            #[derive(serde::Deserialize)]
+            struct Browser {
+                found: Vec<Placement>,
+            }
+
+            #[derive(serde::Deserialize)]
+            struct Placement {
+                name: String,
+                path: Vec<u64>,
+                item: Option<BodyItem>,
+            }
+
+            #[derive(serde::Deserialize)]
+            struct BodyItem {
+                name: String,
+            }
+
+            let response = session.cmd("browser.find", json!({"kinds": ["body"]}))?;
+            let browser: Browser = serde_json::from_value(response).map_err(|error| format!("browser.find: {error}"))?;
+            self.placements = Some(browser.found.into_iter().filter_map(|body| Some(((body.name, body.path), body.item?.name))).collect());
+        }
+        Ok(self.placements.as_ref().and_then(|names| names.get(&(definition.to_string(), path.to_vec()))).cloned())
+    }
+}
+
 struct LiveGathered {
     bundle: SheetBundle,
     pdf: Option<PathBuf>,
@@ -175,11 +270,19 @@ struct LiveGathered {
 
 /// Drive `solidcraft-cli mcp --headless` to inspect a drawing sheet (creating one if needed for a
 /// STEP or part-only design) and optionally export PDF/SVG/DXF.
-fn gather_live(cli: &[String], input: LiveInput, standard: Standard, sheet_name: &str, export_dir: Option<&Path>) -> Result<LiveGathered, String> {
+fn gather_live(
+    cli: &[String],
+    input: LiveInput,
+    standard: Standard,
+    sheet_name: &str,
+    drawing: Option<&str>,
+    export_dir: Option<&Path>,
+    passes: Passes,
+) -> Result<LiveGathered, String> {
     let mut session = McpSession::spawn(cli)?;
     match &input {
         LiveInput::Design(path) => {
-            session.cmd("file.open", json!({ "path": path.display().to_string() }))?;
+            session.cmd("doc.open", json!({ "path": path.display().to_string() }))?;
         }
         LiveInput::Step(path) => {
             session.cmd("file.insert_step", json!({ "path": path.display().to_string() }))?;
@@ -189,25 +292,25 @@ fn gather_live(cli: &[String], input: LiveInput, standard: Standard, sheet_name:
     // Check whether a drawing is already open; if not, create one matching `standard` with standard views.
     let mut roles: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut sheet_scale: Option<String> = None;
-    let has_drawing = session.cmd_optional("drawing.inspect", json!({})).is_ok();
+    let has_drawing = open_saved_drawing(&mut session, drawing)?;
     if !has_drawing {
         let create_params = match standard {
             Standard::Asme => json!({
                 "projection": "third",
                 "units": "mm",
-                "first_sheet_paper": { "size": "ansi_b", "orientation": "landscape" },
+                "first_sheet_paper": { "size": {"standard": "ansi_b"}, "orientation": "landscape" },
                 "line_group": "0.7"
             }),
             Standard::AsmeInch => json!({
                 "projection": "third",
                 "units": "in",
-                "first_sheet_paper": { "size": "ansi_b", "orientation": "landscape" },
+                "first_sheet_paper": { "size": {"standard": "ansi_b"}, "orientation": "landscape" },
                 "line_group": "0.7"
             }),
             Standard::Iso => json!({
                 "projection": "first",
                 "units": "mm",
-                "first_sheet_paper": { "size": "a3", "orientation": "landscape" }
+                "first_sheet_paper": { "size": {"standard": "a3"}, "orientation": "landscape" }
             }),
         };
         session.cmd("drawing.create", create_params)?;
@@ -227,29 +330,54 @@ fn gather_live(cli: &[String], input: LiveInput, standard: Standard, sheet_name:
         bundle.scale = sheet_scale;
     }
 
+    let mut input = sufficiency::Input::default();
+    let mut models = ModelInspection::default();
+    let drawing_info = session.cmd_optional("drawing.inspect", json!({}));
     // Enrich with drawing.view.inspect for every view on the sheet.
+    let mut view_replies = BTreeMap::new();
     for v in &bundle.views {
-        if let Ok(info_val) = session.cmd_optional("drawing.view.inspect", json!({ "view": v.view }))
+        let reply = session.cmd_optional("drawing.view.inspect", json!({ "view": v.view }));
+        if passes.sufficiency || passes.remeasure {
+            view_replies.insert(v.view.clone(), reply.as_ref().map_err(Clone::clone)?.clone());
+        }
+        if let Ok(info_val) = reply
             && let Ok(vi) = serde_json::from_value::<ViewInfo>(info_val)
         {
             bundle.view_info.insert(v.view.clone(), vi);
         }
     }
 
-    // Enrich with drawing.inspect (sheet cells and revision table).
-    if let Ok(di_val) = session.cmd_optional("drawing.inspect", json!({}))
-        && let Ok(di) = serde_json::from_value::<DrawingInfo>(di_val)
+    if passes.sufficiency {
+        sufficiency::gather_model(&mut session, &mut models, drawing_info.as_ref().map_err(Clone::clone)?, &view_replies, &mut input)?;
+    }
+    if let Ok(di_val) = &drawing_info
+        && let Ok(di) = serde_json::from_value::<DrawingInfo>(di_val.clone())
     {
         bundle.drawing_info = Some(di);
     }
 
-    // Enrich dimension kinds from drawing.dimension.inspect.
+    // Reuse dimension inspection for all three passes.
+    let mut inspections = Vec::new();
     for d in &bundle.dimensions {
-        if let Ok(dim_val) = session.cmd_optional("drawing.dimension.inspect", json!({ "dimension": d.dimension }))
+        let reply = session.cmd_optional("drawing.dimension.inspect", json!({ "dimension": d.dimension }));
+        if passes.sufficiency && d.usable() && input.views.contains(&d.view) {
+            sufficiency::gather_dimension(&mut session, &d.dimension, reply.as_ref().map_err(Clone::clone)?, &mut input)?;
+        }
+        if passes.remeasure {
+            inspections.push(reply.as_ref().map_err(Clone::clone)?.clone());
+        }
+        if let Ok(dim_val) = reply
             && let Some(kind_name) = extract_dimension_kind(&dim_val)
         {
             bundle.dim_kinds.insert(d.dimension.clone(), kind_name);
         }
+    }
+    if passes.sufficiency {
+        bundle.sufficiency = Some(input);
+    }
+    if passes.remeasure {
+        bundle.remeasure =
+            Some(remeasure::gather(&mut session, &mut models, &bundle, drawing_info.as_ref().map_err(Clone::clone)?, &view_replies, inspections)?);
     }
 
     let mut pdf_out = None;
@@ -271,8 +399,29 @@ fn gather_live(cli: &[String], input: LiveInput, standard: Standard, sheet_name:
         }
     }
 
-    session.close();
     Ok(LiveGathered { bundle, pdf: pdf_out, svg: svg_out, dxf: dxf_out })
+}
+
+fn open_saved_drawing(session: &mut McpSession, drawing: Option<&str>) -> Result<bool, String> {
+    if let Some(name) = drawing {
+        session.cmd("drawing.open", json!({"drawing": name}))?;
+        return Ok(true);
+    }
+
+    let listed = session.cmd("drawing.list", json!({}))?;
+    let drawings = listed["drawings"].as_array().ok_or("drawing.list returned no list of drawings")?;
+    match drawings.as_slice() {
+        [] => Ok(false),
+        [drawing] => {
+            let id = drawing["id"].as_str().ok_or("drawing.list returned a drawing without an id")?;
+            if drawing["open"].as_bool() != Some(true) {
+                session.cmd("drawing.open", json!({"drawing": id}))?;
+            }
+            Ok(true)
+        }
+        _ if drawings.iter().any(|drawing| drawing["open"].as_bool() == Some(true)) => Ok(true),
+        _ => Err("the design has several drawings; select one with --drawing ID_OR_NAME".into()),
+    }
 }
 
 fn extract_dimension_kind(dim_val: &Value) -> Option<String> {
@@ -373,9 +522,11 @@ impl McpSession {
         }
         Ok(reply)
     }
+}
 
-    fn close(mut self) {
-        drop(self.stdin);
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
