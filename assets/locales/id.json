@@ -1374,7 +1374,6 @@
   "dialog.dimension_insert_hint": "Klik dimensi penggerak lain untuk menyisipkan namanya",
   "dialog.dimension_name": "Dimensi: {name}",
   "dialog.edit_title": "EDIT {title}",
-  "dialog.no_shown_body": "Tidak ada bodi yang ditampilkan untuk diubah: tampilkan satu, atau pilih Bodi Baru",
   "dialog.pattern_sketch_not_object": "Pilih bodi atau fitur: sketsa bukan keduanya. Ulangi kurvanya dengan Pola atau Cermin milik sketsa itu sendiri, atau ekstrusi dulu.",
   "dialog.right_click_pick": "Pilih {input} terlebih dahulu",
   "dialog.select": "↖ Pilih",
