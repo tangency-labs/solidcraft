@@ -202,8 +202,8 @@ pub fn part_of(doc: &Document, sheet: &SurfaceSheet, bodies: Vec<String>, flat_s
 const ZONE_CUT_TOLERANCE: f64 = 1e-9;
 
 /// How far each flange reaches from its bend: the flat cut at every bend's zone leaves its panels,
-/// and the kernel measures the least reach square to the bend across the panel on each side
-/// (`prism::flange_reach`). The reach is over the bend's length less one thickness at each end, so
+/// and the sheet metal crate measures the least reach square to the bend across the panel on each side
+/// (`flange::flange_reach`). The reach is over the bend's length less one thickness at each end, so
 /// a rounded or chamfered corner of the flange does not decide it.
 fn flanges_of(sk: &SurfaceSheet, part: &mut Part) {
     if sk.bends.is_empty() {
@@ -222,7 +222,7 @@ fn flanges_of(sk: &SurfaceSheet, part: &mut Part) {
     for (i, b) in sk.bends.iter().enumerate() {
         let at = [(b.start.x + b.end.x) / 2.0, (b.start.y + b.end.y) / 2.0];
         for (left, side) in [(true, "left"), (false, "right")] {
-            match solidcraft_kernel::affine::flange_reach(&panels, &b.zone, b.start, b.end, left, sk.thickness) {
+            match solidcraft_feature_sheet_metal::flange::flange_reach(&panels, &b.zone, b.start, b.end, left, sk.thickness) {
                 Some(r) => part.flanges.push(Flange { number: i + 1, side, radius: b.radius, from_start: r.from_edge, from_line: r.from_line, at }),
                 None => unmeasured += 1,
             }

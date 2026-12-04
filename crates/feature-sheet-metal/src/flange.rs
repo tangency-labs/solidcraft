@@ -1,6 +1,7 @@
-//! How far a flange reaches from its bend: in a flat pattern, the least distance, measured square
-//! to the bend line, from the edge of the bend's zone across a panel to the panel's far boundary,
-//! taken over the length of the bend (#20113).
+//! How far a flange reaches from its bend (#20113): in a flat pattern, the least distance,
+//! measured square to the bend line, from the edge of the bend's zone across a panel to the panel's
+//! far boundary, taken over the length of the bend. The sheet metal shop check holds it against a
+//! shop's shortest flange.
 //!
 //! A press brake cannot form a flange shorter than the shop's minimum, so the number a shop's rule
 //! is held against is the shortest of the reaches from every point of the bend: a ray from the
@@ -18,19 +19,15 @@
 //! A wall slanting in over the panel, or a rounded or chamfered corner, shortens the reaches near
 //! it to nothing, so `inset` leaves that much of each end of the bend out.
 //!
-//! Not upstream: SolidCraft's sheet metal shop check, in the kernel so the layers above compute no
-//! geometry (docs/layers.md §1). The panels (the flat less the bends' zones) are the planar
-//! boolean `solidcore-ops` makes.
-//!
-//! Deviations: none (no upstream counterpart). No recursion.
+//! The panels (the flat less the bends' zones) are the kernel's planar boolean; this is plain
+//! arithmetic on them.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
 use std::f64::consts::TAU;
 
-use super::profile::{Region2, Seg2};
-use crate::math::det;
-use crate::math::{Point2, Vec2};
+use solidcraft_math::prelude::*;
+use solidcraft_math::{Region2, Seg2, Vec2};
 
 /// How near a point is to the zone's edge line to lie on it (mm).
 const ON_EDGE: f64 = 1e-6;
@@ -52,7 +49,7 @@ pub struct FlangeReach {
 /// number). A caller that reads several panels needs the difference: a panel that is not there
 /// is skipped, one that cannot be measured leaves the answer incomplete.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Standing {
+pub(crate) enum Standing {
     /// The panel stands on the zone's edge; this is how far it reaches.
     Reach(FlangeReach),
     /// The panel does not stand on the zone's edge on that side.
@@ -64,7 +61,7 @@ pub enum Standing {
 /// The bend's frame: its centre line starts at `origin` and runs along `u`; `n` is the side the
 /// panel is on; `edge` is the distance from the centre line to the zone's edge on that side.
 struct Bend {
-    origin: Point2,
+    origin: Vec2,
     u: Vec2,
     n: Vec2,
     edge: f64,
@@ -72,12 +69,12 @@ struct Bend {
 
 impl Bend {
     /// Where along the bend `p` is.
-    fn along(&self, p: Point2) -> f64 {
+    fn along(&self, p: Vec2) -> f64 {
         (p - self.origin).dot(self.u)
     }
 
     /// How far `p` is above the zone's edge, toward the panel.
-    fn above(&self, p: Point2) -> f64 {
+    fn above(&self, p: Vec2) -> f64 {
         (p - self.origin).dot(self.n) - self.edge
     }
 }
@@ -85,8 +82,8 @@ impl Bend {
 /// The point of the unit circle about the origin at `theta` in the bend's frame, as an angle in the
 /// plane.
 fn plane_angle(b: &Bend, theta: f64) -> f64 {
-    let v = b.u * det::cos(theta) + b.n * det::sin(theta);
-    det::atan2(v.y, v.x)
+    let v = b.u * theta.cos() + b.n * theta.sin();
+    v.y.atan2(v.x)
 }
 
 fn on_arc(ang: f64, start: f64, sweep: f64) -> bool {
@@ -100,48 +97,57 @@ fn over(s: f64, ds: f64, x: f64, y: f64) -> bool {
     if s < x - ON_EDGE || s > y + ON_EDGE {
         return false;
     }
-    y - x <= ON_EDGE
-        || (s > x + ON_EDGE && s < y - ON_EDGE)
-        || (s <= x + ON_EDGE && ds > 0.0)
-        || (s >= y - ON_EDGE && ds < 0.0)
+    y - x <= ON_EDGE || (s > x + ON_EDGE && s < y - ON_EDGE) || (s <= x + ON_EDGE && ds > 0.0) || (s >= y - ON_EDGE && ds < 0.0)
+}
+
+/// How far the flange stands from a bend in a flat pattern: the least reach, square to the bend, from
+/// the edge of the bend's `zone` across a panel to the panel's far boundary, over the bend's centre
+/// line from `start` to `end` less `inset` at each end. `panels` are the flat's material less its
+/// bends' zones (the planar boolean of the flat and the zones); `left` is the side of the line (as it
+/// runs from `start` to `end`) the flange is on. A panel's holes do not stop the reach; a cut-out
+/// through to its edge does. Of the panels that stand on the zone's edge on that side, the least.
+///
+/// `None` when no panel stands there, or a panel that does stand there has a free-form boundary (no
+/// closed form), or an input is no length: a panel that cannot be measured leaves the reach unknown,
+/// however far the others reach.
+#[must_use]
+pub fn flange_reach(panels: &[Region2], zone: &Region2, start: Vec2, end: Vec2, left: bool, inset: f64) -> Option<FlangeReach> {
+    let mut least: Option<FlangeReach> = None;
+    for panel in panels {
+        match panel_standing(panel, zone, start, end, left, inset) {
+            Standing::Reach(reach) => {
+                if least.is_none_or(|l| reach.from_edge < l.from_edge) {
+                    least = Some(reach);
+                }
+            }
+            // Not against this bend: nothing to measure there.
+            Standing::Absent => {}
+            // Against it but not measurable: the least over the panels is unknown, and a
+            // measurable panel's reach must not stand for it.
+            Standing::Unmeasured => return None,
+        }
+    }
+    least
+}
+
+/// One panel's reach ([`panel_standing`]); `None` when it is absent or cannot be measured.
+#[cfg(test)]
+fn panel_reach(panel: &Region2, zone: &Region2, start: Vec2, end: Vec2, left: bool, inset: f64) -> Option<FlangeReach> {
+    match panel_standing(panel, zone, start, end, left, inset) {
+        Standing::Reach(r) => Some(r),
+        Standing::Absent | Standing::Unmeasured => None,
+    }
 }
 
 /// How far the flange that `panel` is reaches from the bend whose zone is `zone`, whose centre
 /// line runs from `start` to `end`, on its left (`left`) or its right, measured over the bend
 /// less `inset` at each end (the whole bend for 0; the middle point when the insets meet).
 ///
-/// `panel` is the panel's material (its outer loop counter-clockwise; its holes do not count) and
-/// lies against the zone's edge on that side; the zone is the bend's region in the flat.
-///
-/// `None` when it has no value: a bend with no length, a zone that has no extent on that side, a
-/// panel that does not stand on the zone's edge there, a boundary that is free-form, an `inset`
-/// that is no length, or an input that is no number.
-#[must_use]
-pub fn flange_reach(
-    panel: &Region2,
-    zone: &Region2,
-    start: Point2,
-    end: Point2,
-    left: bool,
-    inset: f64,
-) -> Option<FlangeReach> {
-    match flange_standing(panel, zone, start, end, left, inset) {
-        Standing::Reach(r) => Some(r),
-        Standing::Absent | Standing::Unmeasured => None,
-    }
-}
-
-/// [`flange_reach`], saying why there is no reach: the panel is not against the bend on that
-/// side ([`Standing::Absent`]), or it is and cannot be measured ([`Standing::Unmeasured`]).
-#[must_use]
-pub fn flange_standing(
-    panel: &Region2,
-    zone: &Region2,
-    start: Point2,
-    end: Point2,
-    left: bool,
-    inset: f64,
-) -> Standing {
+/// `panel` is the panel's material (its outer loop counter-clockwise; its holes do not count); the
+/// zone is the bend's region in the flat. [`Standing::Absent`]: the panel is not against the
+/// bend's zone on that side; [`Standing::Unmeasured`]: it is, or may be, but a boundary is
+/// free-form, the bend has no length, `inset` is no length, or an input is no number.
+fn panel_standing(panel: &Region2, zone: &Region2, start: Vec2, end: Vec2, left: bool, inset: f64) -> Standing {
     let span = end - start;
     let length = span.length();
     if !(length > 0.0 && length.is_finite() && inset.is_finite() && inset >= 0.0) {
@@ -153,21 +159,11 @@ pub fn flange_standing(
     let u = span * (1.0 / length);
     let perp = Vec2::new(-u.y, u.x);
     let (n, sign) = if left { (perp, 1.0) } else { (-perp, -1.0) };
-    let edge = zone
-        .outer
-        .segs
-        .iter()
-        .map(|g| (g.start() - start).dot(n))
-        .fold(f64::NEG_INFINITY, f64::max);
+    let edge = zone.outer.segs.iter().map(|g| (g.start() - start).dot(n)).fold(f64::NEG_INFINITY, f64::max);
     if !(edge > 0.0 && edge.is_finite()) {
         return Standing::Absent;
     }
-    let bend = Bend {
-        origin: start,
-        u,
-        n,
-        edge,
-    };
+    let bend = Bend { origin: start, u, n, edge };
     let (mut lo, mut hi) = (inset, length - inset);
     if lo > hi {
         lo = length / 2.0;
@@ -215,12 +211,7 @@ pub fn flange_standing(
                     }
                 }
             }
-            Seg2::Arc {
-                center,
-                radius,
-                start: from,
-                sweep,
-            } => {
+            Seg2::Arc { center, radius, start: from, sweep } => {
                 if !(radius > 0.0 && radius.is_finite() && sweep.is_finite() && from.is_finite()) {
                     return Standing::Unmeasured;
                 }
@@ -228,39 +219,35 @@ pub fn flange_standing(
                 // Where it can be lowest: its ends, its lowest point, and where it crosses each
                 // stretch's ends; each with the way the arc runs on from it when it is an end.
                 let into = |ang: f64, forward: bool| {
-                    let t = Vec2::new(-det::sin(ang), det::cos(ang))
-                        * (sweep.signum() * if forward { 1.0 } else { -1.0 });
+                    let t = Vec2::new(-ang.sin(), ang.cos()) * (sweep.signum() * if forward { 1.0 } else { -1.0 });
                     t.dot(u)
                 };
                 for (ang, forward) in [(from, true), (from + sweep, false)] {
-                    let p = center + Vec2::new(det::cos(ang), det::sin(ang)) * radius;
+                    let p = center + Vec2::new(ang.cos(), ang.sin()) * radius;
                     let (s, t) = (bend.along(p), bend.above(p));
                     for &(x, y) in &stands {
-                        if (t > ON_EDGE && s >= x - ON_EDGE && s <= y + ON_EDGE)
-                            || (t <= ON_EDGE && over(s, into(ang, forward), x, y))
-                        {
+                        if (t > ON_EDGE && s >= x - ON_EDGE && s <= y + ON_EDGE) || (t <= ON_EDGE && over(s, into(ang, forward), x, y)) {
                             take(t);
                         }
                     }
                 }
-                let mut angles = vec![det::atan2(-n.y, -n.x)];
+                let mut angles = vec![(-n.y).atan2(-n.x)];
                 for &(x, y) in &stands {
                     for s in [x, y] {
                         let cos = (s - cs) / radius;
                         if cos.abs() <= 1.0 {
                             let sin = (1.0 - cos * cos).sqrt();
-                            angles.push(plane_angle(&bend, det::atan2(sin, cos)));
-                            angles.push(plane_angle(&bend, det::atan2(-sin, cos)));
+                            angles.push(plane_angle(&bend, sin.atan2(cos)));
+                            angles.push(plane_angle(&bend, (-sin).atan2(cos)));
                         }
                     }
                 }
-                let ends = [from, from + sweep]
-                    .map(|a| center + Vec2::new(det::cos(a), det::sin(a)) * radius);
+                let ends = [from, from + sweep].map(|a| center + Vec2::new(a.cos(), a.sin()) * radius);
                 for ang in angles {
                     if !on_arc(ang, from, sweep) {
                         continue;
                     }
-                    let p = center + Vec2::new(det::cos(ang), det::sin(ang)) * radius;
+                    let p = center + Vec2::new(ang.cos(), ang.sin()) * radius;
                     // An end of the arc was read above, with the way the arc runs on from it:
                     // only an end that runs on over the stretch counts, not one that touches it
                     // from outside.
@@ -268,10 +255,7 @@ pub fn flange_standing(
                         continue;
                     }
                     let (s, t) = (bend.along(p), bend.above(p));
-                    if stands
-                        .iter()
-                        .any(|&(x, y)| s >= x - ON_EDGE && s <= y + ON_EDGE)
-                    {
+                    if stands.iter().any(|&(x, y)| s >= x - ON_EDGE && s <= y + ON_EDGE) {
                         take(t);
                     }
                 }
@@ -282,8 +266,9 @@ pub fn flange_standing(
     let Some(from_edge) = least else {
         return Standing::Absent;
     };
-    Standing::Reach(FlangeReach {
-        from_edge,
-        from_line: from_edge + edge,
-    })
+    Standing::Reach(FlangeReach { from_edge, from_line: from_edge + edge })
 }
+
+#[cfg(test)]
+#[path = "flange_tests.rs"]
+mod tests;
