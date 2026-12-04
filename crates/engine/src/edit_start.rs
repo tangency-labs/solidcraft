@@ -151,6 +151,22 @@ impl Session {
                 .get("items")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(|item| serde_json::from_value::<crate::Sel>(item.clone()).ok()).collect::<Vec<_>>());
+            // A mixed delete must consume the active sketch entities before its nested
+            // structural commands finish the edit. Finishing here would make the delete
+            // handler skip those entities as geometry outside an open sketch.
+            if self.active_sketch.is_some()
+                && selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::Sel::SketchCurve { .. }
+                            | crate::Sel::SketchPoint { .. }
+                            | crate::Sel::SketchMidpoint { .. }
+                            | crate::Sel::SketchConstraint { .. }
+                    ) || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
+                })
+            {
+                return false;
+            }
             return selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
                 matches!(item, crate::Sel::Body { .. } | crate::Sel::Feature { .. } | crate::Sel::Occurrence { .. } | crate::Sel::Drawing { .. })
             });
@@ -353,7 +369,8 @@ impl Session {
                 if self.command_starts_edit(spec, params) {
                     self.edit_entry_depth = self.edit_entry_depth.saturating_add(1);
                 }
-                let result = spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.into(), why)).and_then(|()| (spec.run)(self, params));
+                let result =
+                    spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.into(), why)).and_then(|()| (spec.run)(self, params));
                 self.edit_source_sketch = source;
                 result.map(|value| finished_reply(value, event.as_ref()))
             }

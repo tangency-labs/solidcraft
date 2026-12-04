@@ -144,9 +144,15 @@ impl ChordGrid {
                         .iter()
                         .take_while(|e| e.0 == k)
                         .any(|(_, i)| {
-                            chords
-                                .get(*i as usize)
-                                .is_some_and(|(a, b)| p.dist_to_segment(*a, *b) <= tol)
+                            chords.get(*i as usize).is_some_and(|(a, b)| {
+                                p.x >= a.x.min(b.x) - w
+                                    && p.x <= a.x.max(b.x) + w
+                                    && p.y >= a.y.min(b.y) - w
+                                    && p.y <= a.y.max(b.y) + w
+                                    && p.z >= a.z.min(b.z) - w
+                                    && p.z <= a.z.max(b.z) + w
+                                    && p.dist_to_segment(*a, *b) <= tol
+                            })
                         });
                     if close {
                         return Some(true);
@@ -158,14 +164,15 @@ impl ChordGrid {
     }
 }
 
-/// Segment copies shifted across periods near the inside point, the sorted crossings of the
-/// vertical line u = r.u, and v-buckets of the copies for the horizontal leg.
+/// The sorted crossings of the vertical line u = r.u, and v-buckets of the non-horizontal
+/// segments shifted across periods near the inside point.
 #[derive(Clone, Debug)]
 struct Index {
-    copies: Vec<([f64; 2], [f64; 2])>,
+    non_horizontal: Vec<([f64; 2], [f64; 2])>,
     vcross: Vec<f64>,
     buckets: Vec<Vec<u32>>,
     v0: f64,
+    v1: f64,
     dv: f64,
 }
 
@@ -188,41 +195,61 @@ fn index(segs: &[([f64; 2], [f64; 2])], period: [Option<f64>; 2], r: [f64; 2]) -
         let k1 = ((super::vec::at(r, k) + p - lo) / p).ceil() as i64;
         (k0.max(-8)..=k1.min(8)).map(|i| i as f64 * p).collect()
     };
-    let mut copies = Vec::new();
+    let mut vcross = Vec::new();
+    let mut non_horizontal = Vec::new();
+    let (mut v0, mut v1, mut span_sum) = (f64::MAX, f64::MIN, 0.0f64);
+    let v_shifts = shifts(1);
     for dx in shifts(0) {
-        for dy in shifts(1) {
-            copies.extend(
-                segs.iter()
-                    .map(|(a, b)| ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy])),
-            );
+        for &dy in &v_shifts {
+            for (a, b) in segs {
+                let a = [a[0] + dx, a[1] + dy];
+                let b = [b[0] + dx, b[1] + dy];
+                if spans(r[0], a[0], b[0]) {
+                    vcross.push(a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]));
+                }
+                // Horizontal rims still cross the vertical leg. Keep only their crossings,
+                // since they cannot cross the horizontal leg or appear in a v-bucket.
+                if a[1] != b[1] {
+                    v0 = v0.min(a[1]).min(b[1]);
+                    v1 = v1.max(a[1]).max(b[1]);
+                    span_sum += (b[1] - a[1]).abs();
+                    non_horizontal.push((a, b));
+                }
+            }
         }
     }
-    let mut vcross: Vec<f64> = copies
-        .iter()
-        .filter(|(a, b)| spans(r[0], a[0], b[0]))
-        .map(|(a, b)| a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]))
-        .collect();
     vcross.sort_by(f64::total_cmp);
-    let (v0, v1) = copies
-        .iter()
-        .fold((f64::MAX, f64::MIN), |(lo, hi), (a, b)| {
-            (lo.min(a[1]).min(b[1]), hi.max(a[1]).max(b[1]))
-        });
-    let n = ((copies.len() as f64).sqrt().ceil() as usize).clamp(1, 4096);
-    let dv = ((v1 - v0) / n as f64).max(1e-300);
-    let mut buckets = vec![Vec::new(); n];
-    for (i, (a, b)) in copies.iter().enumerate() {
-        let k0 = (((a[1].min(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
-        let k1 = (((a[1].max(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
-        for bucket in buckets.iter_mut().take(k1 + 1).skip(k0) {
-            bucket.push(i as u32);
+    let non_horiz = non_horizontal.len();
+    let (buckets, v0, v1, dv) = if non_horiz == 0 || !(v0 < v1) {
+        (Vec::new(), 0., 0., 1.)
+    } else {
+        // Choose bucket width near the mean vertical segment span so total bucket entries stay
+        // O(non_horiz) while keeping per-bucket scans small on dense circular boundaries.
+        let avg_span = span_sum / non_horiz as f64;
+        let by_span = if avg_span > 0. {
+            ((v1 - v0) / avg_span).ceil() as usize
+        } else {
+            1
+        };
+        let min_n = ((non_horiz as f64).sqrt().ceil() as usize).max(1);
+        let n = by_span.max(min_n).min(non_horiz).clamp(1, 4096);
+        let dv = ((v1 - v0) / n as f64).max(1e-300);
+        let mut buckets = vec![Vec::new(); n];
+        for (i, (a, b)) in non_horizontal.iter().enumerate() {
+            let k0 = (((a[1].min(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
+            let k1 = (((a[1].max(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
+            for bucket in buckets.iter_mut().take(k1 + 1).skip(k0) {
+                bucket.push(i as u32);
+            }
         }
-    }
+        (buckets, v0, v1, dv)
+    };
     Index {
-        copies,
+        non_horizontal,
         vcross,
         buckets,
         v0,
+        v1,
         dv,
     }
 }
@@ -473,6 +500,28 @@ fn point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 impl Trim {
+    /// An estimate of the heap the trim holds: its boundary in the chart and in space, and the
+    /// indexes over them. A circle alone is `trim_samples` chords per break.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let index = self.index.as_ref().map_or(0, |ix| {
+            ix.non_horizontal.capacity() * size_of::<([f64; 2], [f64; 2])>()
+                + ix.vcross.capacity() * size_of::<f64>()
+                + ix.buckets
+                    .iter()
+                    .map(|b| b.capacity() * size_of::<u32>() + size_of::<Vec<u32>>())
+                    .sum::<usize>()
+        });
+        let grid = self
+            .grid
+            .as_ref()
+            .map_or(0, |g| g.entries.capacity() * size_of::<(u32, u32)>());
+        self.segs.capacity() * size_of::<([f64; 2], [f64; 2])>()
+            + self.chords.capacity() * size_of::<(Vec3, Vec3)>()
+            + index
+            + grid
+    }
+
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
     /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r.
     pub fn contains(&self, uv: [f64; 2]) -> Option<bool> {
@@ -487,18 +536,21 @@ impl Trim {
             lift(uv[1], r[1], self.period[1]),
         ];
         let mut crossings = 0usize;
-        // Horizontal leg at v = q.v between q.u and r.u.
-        let (ulo, uhi) = (q[0].min(r[0]), q[0].max(r[0]));
-        let k = (((q[1] - ix.v0) / ix.dv).floor().max(0.) as usize)
-            .min(ix.buckets.len().saturating_sub(1));
-        for i in ix.buckets.get(k).map(Vec::as_slice).unwrap_or(&[]) {
-            let Some((a, b)) = ix.copies.get(*i as usize) else {
-                continue;
-            };
-            if spans(q[1], a[1], b[1]) {
-                let u = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
-                if u > ulo && u <= uhi {
-                    crossings += 1;
+        // Horizontal leg at v = q.v between q.u and r.u. Outside [v0, v1) no non-horizontal
+        // segment can span q.v.
+        if !ix.buckets.is_empty() && q[1] >= ix.v0 && q[1] < ix.v1 {
+            let (ulo, uhi) = (q[0].min(r[0]), q[0].max(r[0]));
+            let k = (((q[1] - ix.v0) / ix.dv).floor().max(0.) as usize)
+                .min(ix.buckets.len().saturating_sub(1));
+            for i in ix.buckets.get(k).map(Vec::as_slice).unwrap_or(&[]) {
+                let Some((a, b)) = ix.non_horizontal.get(*i as usize) else {
+                    continue;
+                };
+                if spans(q[1], a[1], b[1]) {
+                    let u = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
+                    if u > ulo && u <= uhi {
+                        crossings += 1;
+                    }
                 }
             }
         }
@@ -540,5 +592,20 @@ impl Trim {
                 .iter()
                 .any(|(a, b)| p.dist_to_segment(*a, *b) <= tol),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::index;
+
+    #[test]
+    fn horizontal_periodic_rims_keep_crossings_without_segment_copies() {
+        let turn = std::f64::consts::TAU;
+        let rims = [([0., 0.], [turn, 0.]), ([turn, 1.], [0., 1.])];
+        let index = index(&rims, [Some(turn), None], [1., 0.5]);
+        assert!(index.non_horizontal.is_empty());
+        assert!(index.buckets.is_empty());
+        assert_eq!(index.vcross, [0., 1.]);
     }
 }

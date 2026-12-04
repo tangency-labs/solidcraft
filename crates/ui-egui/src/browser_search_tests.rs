@@ -15,15 +15,15 @@ fn assembly() -> Harness {
     // Tall enough for the whole tree below the search bar: rows out of view are not drawn.
     h.call("ui.resize", json!({"width": 1600, "height": 1300}));
     let script = json!({"commands": [
-        {"command": "solid.box", "params": {"length": 420, "width": 120, "height": 10, "corner": [-60, -40, -10], "body_name": "Base plate"}},
+        {"command": "solid.box", "params": {"length": 420, "width": 120, "height": 10, "corner": [-60, -40, -10], "body_name": "Base plate", "name": "Shape A"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bolt holes"}},
         {"command": "sketch.circle.center", "params": {"center": [40, 20], "diameter": 22}},
         {"command": "sketch.finish", "params": {}},
         {"command": "construct.plane.offset", "params": {"base": "XY", "offset": 150, "name": "Bolt line"}},
         {"command": "component.create", "params": {"name": "Column"}},
-        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 300, "corner": [0, 0, 0], "body_name": "Column web"}},
+        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 300, "corner": [0, 0, 0], "body_name": "Column web", "name": "Shape B"}},
         {"command": "component.create", "params": {"name": "Bolt M20", "parent": "Column"}},
-        {"command": "solid.cylinder", "params": {"radius": 10, "height": 80, "base": [20, -20, 80], "axis": "Y", "body_name": "Bolt shank"}},
+        {"command": "solid.cylinder", "params": {"radius": 10, "height": 80, "base": [20, -20, 80], "axis": "Y", "body_name": "Bolt shank", "name": "Shape C"}},
         {"command": "sketch.create", "params": {"plane": "XZ", "name": "Thread profile"}},
         {"command": "sketch.circle.center", "params": {"center": [20, 80], "diameter": 20}},
         {"command": "sketch.finish", "params": {}},
@@ -34,7 +34,7 @@ fn assembly() -> Harness {
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "parent": "root", "translate": [150, 0, -60]}},
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "parent": "root", "translate": [190, 0, -60]}},
         {"command": "component.create", "params": {"name": "Washer M20"}},
-        {"command": "solid.cylinder", "params": {"radius": 18, "height": 3, "base": [20, -23, 80], "axis": "Y", "body_name": "Washer"}},
+        {"command": "solid.cylinder", "params": {"radius": 18, "height": 3, "base": [20, -23, 80], "axis": "Y", "body_name": "Washer", "name": "Shape D"}},
         {"command": "component.activate", "params": {"component": "root"}}
     ]});
     h.app.session.run_script(&script).unwrap();
@@ -215,7 +215,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     let mut h = assembly();
     open(&mut h);
     click(&mut h, "browser:search:kinds");
-    for kind in ["all", "component", "body", "sketch", "construction", "joint"] {
+    for kind in ["all", "component", "body", "sketch", "construction", "joint", "feature"] {
         assert!(handle_at(&format!("browser:search:kind:{kind}")).is_some(), "{kind}");
     }
     assert!(handle_at("browser:search:kinds:badge").is_none(), "no kind ticked yet");
@@ -232,7 +232,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     assert!(handle_at("browser:search:kinds:badge").is_some(), "the filter shows kinds are ticked");
     // Every kind is counted, ticked or not: the list's numbers.
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10]));
     click(&mut h, "browser:search:kind:body");
     assert_eq!(kinds(&h), [Kind::Sketch]);
     search(&mut h, "bolt");
@@ -706,8 +706,8 @@ fn a_found_sketch_keeps_its_patterns_folded() {
     assert!(handle_at(&row).is_some());
 }
 
-/// A found body shows none of the features that built it (#11945's Features under bodies): features
-/// aren't searched, so they would be rows the search didn't find. The fold opened by hand comes back
+/// A found body does not show unmatched features that built it (#11945's Features under bodies).
+/// Matching features have their own search folder. The fold opened by hand comes back
 /// when the search ends.
 #[test]
 fn a_found_body_keeps_its_features_folded() {
@@ -731,9 +731,10 @@ fn a_found_body_keeps_its_features_folded() {
 #[test]
 fn names_in_any_script_are_found() {
     let mut h = assembly();
-    for (name, text) in [("בורג", "בורג"), ("ボルト", "ボルト"), ("螺栓上", "螺栓"), ("볼트", "볼트"), ("Болт", "болт"), ("Écrou", "écrou")]
+    for (index, (name, text)) in
+        [("בורג", "בורג"), ("ボルト", "ボルト"), ("螺栓上", "螺栓"), ("볼트", "볼트"), ("Болт", "болт"), ("Écrou", "écrou")].into_iter().enumerate()
     {
-        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 200, 0], "body_name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 200, 0], "body_name": name, "name": format!("Unicode test shape {index}") })).unwrap();
         search(&mut h, text);
         assert_eq!((total(&h), count(name)), (1, 1), "{name}");
     }
@@ -839,7 +840,7 @@ fn a_pick_the_search_did_not_find_moves_no_row() {
 }
 
 /// Find in Browser on a face opens the Features folder at the face's feature, so it ends the search too. During a
-/// search that folder isn't listed: a search never looks for features.
+/// search that folder isn't listed unless a feature name matches.
 #[test]
 fn find_in_browser_on_a_face_ends_the_search_and_a_search_leaves_out_the_features_folder() {
     let mut h = assembly();
@@ -931,6 +932,11 @@ fn rows_do_not_drag_during_a_search() {
     h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
     h.frames(3);
     search(&mut h, "bo");
+    // The sample has a sketch and an extrusion named Boss, and another pair named Bore.
+    // Both kinds are legitimate results; filter to sketches before addressing their named rows.
+    assert_eq!((count("Boss"), count("Bore"), count("Base")), (2, 2, 0));
+    pick_kind(&mut h, "sketch");
+    assert_eq!(kinds(&h), [Kind::Sketch]);
     assert_eq!((count("Boss"), count("Bore"), count("Base")), (1, 1, 0));
     let order = h.app.session.doc.browser_order.clone();
     let (bore, boss) = (handle_at("row:Bore").unwrap(), handle_at("row:Boss").unwrap());
@@ -1161,7 +1167,7 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
         assert_eq!(count(gone), 0, "{gone} should be hidden when filtering by Canvases");
     }
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10]));
     click(&mut h, "browser:search:kinds");
 
     // Combining text with the Canvases filter narrows further.
@@ -1175,4 +1181,55 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     assert!(h.app.session.selection.is_empty());
     assert!(h.app.tree.picked_joints.is_empty());
     assert_eq!(h.app.tree.picked_canvases, [front, logo]);
+}
+
+#[test]
+fn a_feature_name_finds_and_selects_the_feature_in_both_browser_layouts() {
+    let mut h = assembly();
+    let id = h.app.session.doc.find_feature("Shape A").unwrap().id;
+    for compact in [false, true] {
+        h.app.preferences.history_in_browser = compact;
+        search(&mut h, "shape a");
+        assert_eq!((total(&h), count("Shape A")), (1, 1));
+        assert!(handle_at(&format!("row:browser-feature:c0:{id}")).is_some());
+        pick_kind(&mut h, "feature");
+        click(&mut h, "browser:search:select-all");
+        assert_eq!(h.app.session.selection, [Sel::Feature { id }]);
+        h.app.tree.search.clear();
+        h.frames(2);
+    }
+}
+
+/// The indexed path must retain a result for every occurrence and respect
+/// the independent search fold of each placement.
+#[test]
+fn feature_search_keeps_repeated_placement_rows_and_search_folds() {
+    let mut h = assembly();
+    search(&mut h, "shape c");
+    assert_eq!((total(&h), count("Shape C")), (6, 6));
+    let bolt = occurrence(&h, 0, "Bolt M20:3");
+    let key = format!("o:{bolt}/features");
+    assert!(crate::browser::is_open(&h.app, &key, false));
+    crate::browser::toggle(&mut h.app, &key, false);
+    h.frames(2);
+    assert_eq!((total(&h), count("Shape C")), (6, 5));
+    crate::browser::toggle(&mut h.app, &key, false);
+    h.frames(2);
+    assert_eq!((total(&h), count("Shape C")), (6, 6));
+}
+
+/// #26338: ticking another kind keeps the rows closed in the filtered tree; new text opens them.
+#[test]
+fn another_kind_keeps_the_rows_closed_in_the_filtered_tree() {
+    let mut h = assembly();
+    h.app.tree.search.show();
+    h.app.tree.search.kinds = [Kind::Body].into();
+    h.frames(2);
+    h.app.tree.search.toggle_closed("row");
+    h.app.tree.search.kinds = [Kind::Body, Kind::Sketch].into();
+    h.frames(2);
+    assert!(h.app.tree.search.closed("row"), "still closed with another kind ticked");
+    h.app.tree.search.text = "bolt".into();
+    h.frames(2);
+    assert!(!h.app.tree.search.closed("row"), "another text opens it again");
 }

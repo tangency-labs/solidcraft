@@ -366,9 +366,12 @@ pub fn classify_exact_blend(
         return Ok(blend);
     };
     let section = fsg.fillet_surface_generator_type();
-    if section != FilletSurfaceGeneratorType::Circular
-        && section != FilletSurfaceGeneratorType::Linear
-    {
+    if !matches!(
+        section,
+        FilletSurfaceGeneratorType::Circular
+            | FilletSurfaceGeneratorType::Linear
+            | FilletSurfaceGeneratorType::Conic
+    ) {
         return Ok(blend);
     }
 
@@ -2177,6 +2180,24 @@ fn exact_fillet_geom_of_class(
     let (Some(first), Some(last)) = (tsects.first(), tsects.last()) else {
         return Ok(false);
     };
+    let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
+    if conic {
+        // Setbacks along the faces and along their section rays coincide when
+        // both supports are straight in the section plane.
+        let supports = blend.faces.map(|face| face.kind);
+        let supported = matches!(
+            (blend.spine, supports),
+            (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
+                | (
+                    BlendSpine::Circle,
+                    [QuadricKind::Plane, QuadricKind::Cylinder]
+                        | [QuadricKind::Cylinder, QuadricKind::Plane]
+                )
+        );
+        if !supported {
+            return Ok(false);
+        }
+    }
     match blend.spine {
         BlendSpine::Line => {
             let generator = generator_type(ops).ok_or_else(|| {
@@ -2184,6 +2205,7 @@ fn exact_fillet_geom_of_class(
             })?;
             if generator != FilletSurfaceGeneratorType::Circular
                 && generator != FilletSurfaceGeneratorType::Linear
+                && !conic
             {
                 return Ok(false);
             }
@@ -2197,12 +2219,12 @@ fn exact_fillet_geom_of_class(
             if c[0].distance(c[1]) <= EFF_ZERO_SQRT * 1.0_f64.max(blend.radius) {
                 return Ok(false);
             }
-            if generator == FilletSurfaceGeneratorType::Linear {
-                // a chamfer on a straight spine: its rails are lines along the spine, so
+            if generator == FilletSurfaceGeneratorType::Linear || conic {
+                // a two-offset blend on a straight spine: its rails are lines along the spine, so
                 // the section from rail to rail sweeps a plane, built exactly from the
                 // stations at the trace's ends and run on as far as the round's cylinder
                 // (#22797: no trace, whose domains end short of a mitre past a short edge)
-                return FilletSolver::calc_line_spine_chamfer_geom(
+                return FilletSolver::calc_line_spine_two_offset_geom(
                     ops,
                     k,
                     b,

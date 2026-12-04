@@ -19,7 +19,14 @@ const BODY: &str = "Box";
 const FEATURE: u64 = 7;
 
 fn corner(edges: &[&str]) -> ModelPoint {
-    ModelPoint { body: BODY.into(), origin_feature: FEATURE, edges: edges.iter().map(|e| e.to_string()).collect(), centre: false, path: Vec::new() }
+    ModelPoint {
+        body: BODY.into(),
+        origin_feature: FEATURE,
+        edges: edges.iter().map(|e| e.to_string()).collect(),
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    }
 }
 
 fn edge(name: &str) -> ModelEdge {
@@ -1083,4 +1090,36 @@ fn a_free_edge_across_the_contour_is_refused_with_its_cause() {
     let got = contour_on(&b, &seen, &Sphere { center: Vec3::ZERO, radius: 6.0 }, &faces, &rim);
     let refused = |why: &str| why.contains("without exactly one face across it") && why.ends_with("give a radius another way");
     assert!(matches!(&got, Err(Status::Unmeasurable(why)) if refused(why)), "{got:?}");
+}
+
+/// A corner's `end_of_first` reads as `start` or `end`, and as the flag it was first saved as:
+/// `true` is the end the first edge runs to, `false` or nothing is no end. It is written back as
+/// the end it names, and not at all when there is none.
+#[test]
+fn a_corner_reads_its_saved_end_of_first_old_or_new() {
+    let corner = |end: Value| {
+        let mut saved = json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": []});
+        if !end.is_null() {
+            saved["end_of_first"] = end;
+        }
+        serde_json::from_value::<ModelPoint>(saved).unwrap()
+    };
+    for (saved, reads) in [
+        (json!("start"), Some(EdgeEnd::Start)),
+        (json!("end"), Some(EdgeEnd::End)),
+        (json!(true), Some(EdgeEnd::End)),
+        (json!(false), None),
+        (Value::Null, None),
+    ] {
+        let point = corner(saved.clone());
+        assert_eq!(point.end_of_first, reads, "{saved}");
+        let written = serde_json::to_value(&point).unwrap();
+        assert_eq!(written.get("end_of_first"), reads.map(|end| serde_json::to_value(end).unwrap()).as_ref(), "{saved}");
+    }
+    assert!(
+        serde_json::from_value::<ModelPoint>(
+            json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": [], "end_of_first": "middle"})
+        )
+        .is_err()
+    );
 }

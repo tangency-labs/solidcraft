@@ -6,7 +6,7 @@
 //! touches the top face at x = r and the continued wall at z = t - r, and the material above
 //! that arc goes. The 2 mm disc wall (R13 x 2, r 2.5) is the plate's section turned about the
 //! disc's axis, by Pappus. A round breaking into a hollow is refused, and one ending on a
-//! curved face is left to the cliff overflow, which refuses it.
+//! curved face is left to the cliff overflow, which cuts it by that face continued.
 
 #![allow(
     clippy::unwrap_used,
@@ -176,20 +176,31 @@ fn a_round_breaking_into_a_hollow_is_refused() {
 }
 
 /// A 10 x 20 x 30 block with a hole of radius 12 about (5, 30) cut into its far end, its top
-/// edge x = 10, z = 30 rounded past the 10 mm top. The round would end on the cylindrical
-/// end: the cliff overflow refuses it (`CliffEndFaceNotPlanar`).
+/// edge x = 10, z = 30 rounded past the 10 mm top. The round ends on the cylindrical end,
+/// which cuts it by its cylinder continued past the block (#26203): with SolidCraft's
+/// arguments it builds one sound solid (its volume, in closed form, is
+/// `issue_2401_refusal_sizes`' `an_overflow_past_a_cylindrical_end_is_cut_by_the_cylinder_continued`).
 #[test]
-fn a_round_ending_on_a_curved_face_is_refused() {
+fn a_round_ending_on_a_curved_face_is_cut_by_it_continued() {
     for r in [12.0, 10.01] {
         let mut k = kernel();
         let body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0, 30.0).unwrap();
         let c = create_cylinder(&mut k, Point3::new(5.0, 30.0, -1.0), 12.0, 32.0).unwrap();
-        let body = boolean_difference(&mut k, body, c).unwrap();
-        let mut body = body;
-        let err = round(&mut k, &mut body, [10.0, 9.0, 30.0], r).expect_err("refused");
-        let SolidError::FilletRefused { reason, .. } = err else {
-            panic!("r {r}: {err:?}");
-        };
-        assert_eq!(reason, Some(NoRoomReason::CliffEndFaceNotPlanar), "r {r}");
+        let mut body = boolean_difference(&mut k, body, c).unwrap();
+        round(&mut k, &mut body, [10.0, 9.0, 30.0], r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let infinite = body.infinite_region();
+        let lumps = regions(&body, None)
+            .unwrap()
+            .into_iter()
+            .filter(|g| Some(*g) != infinite)
+            .count();
+        assert_eq!(lumps, 1, "r {r}: one lump");
+        assert!(is_manifold_solid(&body).unwrap(), "r {r}: a manifold solid");
+        let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+        assert!(
+            check.lines().is_empty(),
+            "r {r}: check_brep: {:?}",
+            check.lines()
+        );
     }
 }
