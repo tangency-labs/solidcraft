@@ -2784,6 +2784,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // without rails.
         "loft-pairing-16528".hash(&mut h);
     }
+    if let FeatureKind::Loft { sections, .. } = &f.kind
+        && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
+    {
+        // Saved lofts through a section of another component, read in the loft's own frame
+        // before #26197, rebuild once.
+        "loft-section-frame-26197".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -6328,7 +6335,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         FeatureKind::FrameMember { path_sketch: Some(p), .. } => {
             read_mapped_sketch(&mut reads, p.0);
         }
-        FeatureKind::Loft { rails, centerline, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, .. } => {
+            for sec in sections {
+                read_mapped_sketch(&mut reads, sec.sketch.0);
+            }
             for sketch in rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
@@ -12428,8 +12438,11 @@ fn named_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
         }
         if let Ok(hit) = crate::name_lookup::locate_projected_edge(b, name, p) {
             hits.push((i, hit.on_point));
-        } else if crate::name_lookup::recover_split_closed_edge(b, name, p).is_some() {
-            hits.push((i, true));
+        } else if let Some(pieces) = crate::name_lookup::recover_split_edge(b, name, p) {
+            let on_point = pieces.iter().any(|hit| {
+                kernel::edge_distance(&b.body, hit.edge, p).ok().flatten().is_some_and(|distance| distance <= crate::name_lookup::pick_reach(b))
+            });
+            hits.push((i, on_point));
         }
     }
     match hits.as_slice() {
@@ -12686,10 +12699,9 @@ pub(crate) fn blend_edges_on(
         // not show the body unmoved where an earlier feature places it whole.
         let unmoved = moved_since == Some(false) && !placed;
         let Some(hit) = named.and_then(|n| crate::name_lookup::locate_projected_edge(mb, n, p).ok()) else {
-            // #21997: the saved whole closed edge can now exist as the pieces a whole-turn
-            // revolve join's turned seam split it into. Every piece is blended, as a pick made
-            // today stores one name per piece.
-            let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_closed_edge(mb, n, p)) else {
+            // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
+            // pieces. Every piece is blended, as a pick made today stores one name per piece.
+            let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_edge(mb, n, p)) else {
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
@@ -16882,10 +16894,14 @@ fn feature_tools_with_constructor(
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
             let (prof, pt) = if a.point.is_some() { (b, a) } else { (a, b) };
             let ss = st.sketch(prof.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", prof.sketch)))?;
+            let ss_framed = sketch_in_feature_frame(doc, ss, f.component)?;
+            let ss = &ss_framed;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &prof.profiles)?);
             let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
             refuse_loft_holes(r)?;
             let ps = st.sketch(pt.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", pt.sketch)))?;
+            let ps_framed = sketch_in_feature_frame(doc, ps, f.component)?;
+            let ps = &ps_framed;
             let id = pt.point.as_deref().unwrap_or_default();
             let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
             let apex = ps.plane.to_world(q.pos);
@@ -17113,10 +17129,16 @@ fn feature_tools_with_constructor(
             // Which segments come from the drawn curve of the segment before them, outline then
             // holes, section after section (#17014).
             let mut joins: Vec<bool> = Vec::new();
-            for sec in sections {
-                let ss = st
-                    .sketch(sec.sketch.0)
-                    .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
+            let mapped = sections
+                .iter()
+                .map(|sec| {
+                    let ss = st
+                        .sketch(sec.sketch.0)
+                        .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
+                    sketch_in_feature_frame(doc, ss, f.component)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (sec, ss) in sections.iter().zip(&mapped) {
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
                 for lp in std::iter::once(&r.outer).chain(&r.holes) {
