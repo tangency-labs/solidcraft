@@ -7715,11 +7715,21 @@ impl Model {
 
     /// Offer `kept` to the evaluations from now on, as [`Model::prime_also`] offers a model's
     /// results: a feature whose inputs are the ones it had there takes its result instead of being
-    /// evaluated again, and every other feature is evaluated as usual. Returns
+    /// evaluated again, and every other feature is evaluated as usual. Nothing is offered when
+    /// this model already holds every result `kept` has (a step that only moved a part): an
+    /// offer would only stop the evaluation from keeping the model as it is. Returns
     /// [`Model::primed_count`] before it, for [`Model::unprime_after`].
     pub fn offer(&mut self, kept: &KeptEvaluation) -> usize {
         let count = self.primed.len();
-        self.primed.push((*kept.0).clone());
+        let held: std::collections::HashMap<u64, &FeatureResult> = self.results.iter().map(|r| (r.id, r)).collect();
+        let lacks = kept
+            .0
+            .results
+            .values()
+            .any(|k| held.get(&k.id).is_none_or(|r| r.fingerprint != k.fingerprint || r.error != k.error || !Arc::ptr_eq(&r.state, &k.state)));
+        if lacks {
+            self.primed.push((*kept.0).clone());
+        }
         count
     }
 

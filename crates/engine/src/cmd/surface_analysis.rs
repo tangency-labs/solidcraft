@@ -1204,12 +1204,9 @@ mod tests {
         assert!(s.continuity_target_points(&seam.body, seam.edge).is_none());
         s.execute("edit.undo", &json!({})).unwrap();
         let restored_key = s.model.state().body(&seam.body).unwrap().geometry_key();
-        assert_ne!(
-            restored_key, seam.details.geometry_key,
-            "feature redefinition undo produces a new evaluated generation, despite restoring dimensions"
-        );
-        assert!(!s.continuity_details()[0].current);
-        assert!(s.continuity_target_points(&seam.body, seam.edge).is_none());
+        assert_eq!(restored_key, seam.details.geometry_key, "undoing the redefinition takes back the body the report measured");
+        assert!(s.continuity_details()[0].current, "restored matching geometry may be targeted again");
+        assert!(s.continuity_target_points(&seam.body, seam.edge).is_some());
         s.execute("inspect.continuity",&json!({"body":seam.body,"edges":[{"index":seam.edge}],"samples":seam.details.samples,
             "gap_tolerance_mm":seam.details.gap_tolerance_mm,"angle_tolerance_deg":seam.details.angle_tolerance_deg,"curvature_tolerance_per_mm":seam.details.curvature_tolerance_per_mm})).unwrap();
         assert!(s.continuity_details()[0].current, "a real fresh report validates the restored geometry generation");
