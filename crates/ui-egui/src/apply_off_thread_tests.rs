@@ -230,6 +230,33 @@ fn switching_tabs_cancels_the_transaction_without_changing_either_document() {
     assert!(std::sync::Arc::ptr_eq(&original, &h.app.session.doc));
 }
 
+/// With "Keep dialogs and tools open when switching designs", a switch while OK computes still
+/// cancels the feature, but Parameters and Design Properties stay with their design, with what
+/// was typed in them: they hold no part of the feature (#26352).
+#[test]
+fn switching_tabs_while_ok_computes_keeps_parameters_and_design_properties_with_the_preference() {
+    let mut h = square_on_a_block();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    crate::params_dialog::open(&mut h.app);
+    h.app.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+    crate::design_properties::open(&mut h.app);
+    *h.app.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert!(progress.is_cancelled(), "the feature still computing is cancelled");
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(h.app.params.is_none() && h.app.design_properties.is_none(), "both windows stay with the first design");
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.dialog.is_none(), "the cancelled feature's dialog does not come back");
+    let held = h.app.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+    assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+    let typed = h.app.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+    assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
+}
+
 /// #2929: the feature must not appear in the frame OK starts computing in. The window thread
 /// can be held up between starting the evaluation and the check that takes it up, and the
 /// feature then appears where the dialog says it is computing - which is what made
