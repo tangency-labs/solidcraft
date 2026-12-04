@@ -69,6 +69,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 mod envelopes;
+mod export_stamp;
 mod face;
 mod fastener_rationalize;
 mod features;
@@ -856,6 +857,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());
     v.extend(drawing_export::COMMANDS.iter());
+    v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());

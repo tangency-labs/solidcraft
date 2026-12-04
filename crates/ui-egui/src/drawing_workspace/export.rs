@@ -29,6 +29,17 @@ pub(crate) struct ExportForm {
     pub(crate) all_sheets: bool,
     /// A PDF whose text is glyph outlines, not real text.
     pub(crate) text_outlines: bool,
+    /// The provenance stamp, when chosen; none: the format's default (on for a PDF, off for an
+    /// SVG or PNG).
+    pub(crate) stamp: Option<bool>,
+}
+
+impl ExportForm {
+    /// Whether the export is stamped: the choice, or the format's default. Never for DXF.
+    pub(crate) fn stamped(self) -> bool {
+        let (_, format, _) = FORMATS[self.format.min(FORMATS.len() - 1)];
+        format != "dxf" && self.stamp.unwrap_or(format == "pdf")
+    }
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -45,6 +56,10 @@ pub(crate) fn params(form: ExportForm, sheet: Option<u64>) -> Value {
     };
     if format == "pdf" && form.text_outlines {
         params["text"] = json!("outlines");
+    }
+    // The format's own default (stamped PDF) is left to the command; a choice is passed.
+    if format != "dxf" && form.stamp.is_some() {
+        params["stamp"] = json!(form.stamped());
     }
     params
 }
@@ -126,6 +141,17 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             let note =
                 if FORMATS[form.format.min(FORMATS.len() - 1)].1 == "dxf" { "ui.drawing_export.dxf_note" } else { "ui.drawing_export.one_sheet" };
             ui_kit::text(ui, tr(note), ui_kit::Text::Note(note));
+        }
+        if FORMATS[form.format.min(FORMATS.len() - 1)].1 != "dxf" {
+            let shown = usize::from(form.stamped());
+            let mut stamp = shown;
+            let options = [tr!("ui.drawing_export.stamp_off"), tr!("ui.drawing_export.stamp_on")];
+            let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.stamp"), "drawing:export:stamp", &mut stamp, &options);
+            crate::scenario::publish_handle("drawing:export:stamp", r.rect.center());
+            if stamp != shown {
+                form.stamp = Some(stamp == 1);
+            }
+            ui_kit::text(ui, tr("ui.drawing_export.stamp_note"), ui_kit::Text::Note("ui.drawing_export.stamp_note"));
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -315,21 +341,33 @@ pub(super) mod tests {
     fn each_choice_names_its_sheets_and_format() {
         let sheet = Some(7);
         let id = ids::encode(7);
-        assert_eq!(params(ExportForm { format: 0, all_sheets: true, text_outlines: false }, sheet), json!({"format": "pdf"}));
-        assert_eq!(params(ExportForm { format: 0, all_sheets: false, text_outlines: false }, sheet), json!({"format": "pdf", "sheet": id}));
+        assert_eq!(params(ExportForm { format: 0, all_sheets: true, text_outlines: false, stamp: None }, sheet), json!({"format": "pdf"}));
         assert_eq!(
-            params(ExportForm { format: 1, all_sheets: true, text_outlines: false }, sheet),
+            params(ExportForm { format: 0, all_sheets: false, text_outlines: false, stamp: None }, sheet),
+            json!({"format": "pdf", "sheet": id})
+        );
+        assert_eq!(
+            params(ExportForm { format: 1, all_sheets: true, text_outlines: false, stamp: None }, sheet),
             json!({"format": "svg", "sheet": id}),
             "svg is one sheet"
         );
-        assert_eq!(params(ExportForm { format: 2, all_sheets: false, text_outlines: false }, sheet), json!({"format": "png", "sheet": id}));
         assert_eq!(
-            params(ExportForm { format: 3, all_sheets: true, text_outlines: false }, sheet),
+            params(ExportForm { format: 2, all_sheets: false, text_outlines: false, stamp: None }, sheet),
+            json!({"format": "png", "sheet": id})
+        );
+        assert_eq!(
+            params(ExportForm { format: 3, all_sheets: true, text_outlines: false, stamp: None }, sheet),
             json!({"format": "dxf", "sheet": id}),
             "dxf is one sheet"
         );
-        let outlines = ExportForm { format: 0, all_sheets: true, text_outlines: true };
+        let outlines = ExportForm { format: 0, all_sheets: true, text_outlines: true, stamp: None };
         assert_eq!(params(outlines, sheet), json!({"format": "pdf", "text": "outlines"}), "the old outline text, asked for");
         assert_eq!(params(ExportForm { format: 1, ..outlines }, sheet), json!({"format": "svg", "sheet": id}), "text is for pdf");
+        // The provenance stamp: the command's default unless chosen, and never for DXF.
+        let pdf = ExportForm { format: 0, all_sheets: true, text_outlines: false, stamp: None };
+        assert!(pdf.stamped() && !ExportForm { format: 1, ..pdf }.stamped() && !ExportForm { format: 3, stamp: Some(true), ..pdf }.stamped());
+        assert_eq!(params(ExportForm { stamp: Some(false), ..pdf }, sheet), json!({"format": "pdf", "stamp": false}));
+        assert_eq!(params(ExportForm { format: 1, stamp: Some(true), ..pdf }, sheet), json!({"format": "svg", "sheet": id, "stamp": true}));
+        assert_eq!(params(ExportForm { format: 3, stamp: Some(true), ..pdf }, sheet), json!({"format": "dxf", "sheet": id}));
     }
 }

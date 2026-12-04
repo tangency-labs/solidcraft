@@ -157,6 +157,33 @@ pub fn paper_pdf_pages(scenes: &[Prepared], options: &PdfOptions) -> Result<(Vec
 /// [`paper_pdf_pages`], each page's pictures drawn from its own source in `pictures`. The pictures'
 /// deflated pixels count against the same allowance as the pages' content.
 pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures: Option<PdfPictures<'_>>) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    paper_pdf_pages_with_metadata(scenes, options, pictures, None)
+}
+
+/// Document metadata beyond the Title and Producer: an XMP packet for the catalog's `Metadata`
+/// stream (ISO 32000-1 14.3.2, written uncompressed so any reader finds it) and extra Info
+/// dictionary entries, as an export's provenance stamp carries them
+/// ([`crate::export_stamp::ExportStamp`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PdfMetadata<'a> {
+    pub xmp: &'a [u8],
+    /// (key, text): each key a PDF name of letters only.
+    pub info: &'a [(String, String)],
+}
+
+/// [`paper_pdf_pages_with`] with `metadata`. Without it the bytes are exactly those of
+/// [`paper_pdf_pages_with`]: the metadata stream takes the object number after the layers'.
+pub fn paper_pdf_pages_with_metadata(
+    scenes: &[Prepared],
+    options: &PdfOptions,
+    pictures: Option<PdfPictures<'_>>,
+    metadata: Option<PdfMetadata<'_>>,
+) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    if let Some(metadata) = metadata {
+        if metadata.info.iter().any(|(key, _)| key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic())) {
+            return Err(IoError::Invalid("a sheet PDF's Info keys are letters only".into()));
+        }
+    }
     let title = options.title.as_deref().filter(|t| !t.is_empty());
     if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
         return Err(IoError::Invalid(format!("a sheet PDF's title is at most {MAX_TITLE_CHARS} characters")));
@@ -199,11 +226,18 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
     let info = refs.next()?;
     let painted_kinds = scenes.iter().flat_map(|scene| scene.groups()).filter(|group| painted(group, draws_pictures)).map(|group| group.kind);
     let layers = if options.layers { collect_layers(painted_kinds, &mut refs)? } else { Vec::new() };
+    let metadata_ref = match metadata {
+        Some(_) => Some(refs.next()?),
+        None => None,
+    };
 
     let mut pdf = Pdf::new();
     {
         let mut root = pdf.catalog(catalog);
         root.pages(tree);
+        if let Some(reference) = metadata_ref {
+            root.metadata(reference);
+        }
         if options.actual_size {
             // A drawing prints at its true size: a viewer that honours this starts its print
             // dialog at actual size, not shrunk to fit (ISO 32000-1, 12.2, table 150).
@@ -316,7 +350,15 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
     if let Some(date) = date {
         doc.creation_date(date).modified_date(date);
     }
+    if let Some(metadata) = metadata {
+        for (key, value) in metadata.info {
+            doc.pair(Name(key.as_bytes()), TextStr(value));
+        }
+    }
     drop(doc);
+    if let (Some(reference), Some(metadata)) = (metadata_ref, metadata) {
+        pdf.metadata(reference, metadata.xmp);
+    }
     book.write(&mut pdf, &mut refs)?;
     for layer in &layers {
         let mut group = pdf.indirect(layer.reference).dict();
