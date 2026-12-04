@@ -951,7 +951,7 @@ fn point_is_protected(sk: &Sketch, idx: usize) -> bool {
     if sk.curves.iter().enumerate().any(|(ci, c)| c.kind.uses(idx) && (sk.is_linked_curve(ci) || offset_curves.contains(c.id.as_str()))) {
         return true;
     }
-    sk.constraints.iter().any(|c| match c.kind {
+    sk.driving_constraints().any(|c| match c.kind {
         ConstraintKind::Fix { p } | ConstraintKind::Pierce { p, .. } => p == idx,
         ConstraintKind::PatternPoint { p, q, center, .. } => p == idx || q == idx || center == Some(idx),
         _ => false,
@@ -2200,7 +2200,7 @@ pub(super) fn coincident_points(sk: &Sketch) -> Vec<usize> {
         }
         i
     };
-    for c in &sk.constraints {
+    for c in sk.driving_constraints() {
         if let ConstraintKind::Coincident { p, q } = c.kind {
             let (rp, rq) = (root(&mut parent, p), root(&mut parent, q));
             if rp != rq
@@ -2222,7 +2222,7 @@ fn axis_implied(sk: &Sketch, l: usize, horizontal: bool, own: &str) -> bool {
     let groups = coincident_points(sk);
     let root = |i: usize| groups.get(i).copied().unwrap_or(i);
     let (ra, rb) = (root(a), root(b));
-    sk.constraints.iter().filter(|c| c.id != own).any(|c| {
+    sk.driving_constraints().filter(|c| c.id != own).any(|c| {
         let ends = match (&c.kind, horizontal) {
             (ConstraintKind::Horizontal { l: m }, true) | (ConstraintKind::Vertical { l: m }, false) if *m != l => {
                 match sk.curves.get(*m).map(|c| &c.kind) {
@@ -3822,7 +3822,7 @@ fn same_coincident_cluster(sk: &Sketch, a: usize, b: usize) -> bool {
 /// Fix constraint on it.
 fn point_free(sk: &Sketch, p: usize) -> bool {
     sk.points.get(p).is_some_and(|pt| !pt.fixed && pt.link.is_none() && pt.exprs.is_none())
-        && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p: q } if q == p))
+        && !sk.driving_constraints().any(|c| matches!(c.kind, ConstraintKind::Fix { p: q } if q == p))
 }
 
 /// Turn the line from `a` to `b` to horizontal (`horizontal`) or vertical, keeping its length and
@@ -4296,8 +4296,10 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = Vec::new();
         for &c in rest {
             equal_kinds(sk, (first, c), cmd)?;
-            let already =
-                sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
+            // A suppressed twin is not there: `add_c` makes it drive again.
+            let already = sk
+                .driving_constraints()
+                .any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
             if !already {
                 out.push(add_c(sk, ConstraintKind::Equal { a: first, b: c })?);
             }
@@ -4752,11 +4754,13 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
         for q in pts {
             let Some(pt) = sk.points.get(q).filter(|pt| q != 0 && pt.link.is_none()) else { continue };
             let own = pt.fixed;
-            let has = sk.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: q });
-            if fix && !own && !has {
+            // A suppressed Fix holds nothing, so fixing adds one (`add_c` makes it drive again);
+            // releasing removes every Fix on the point, suppressed ones too.
+            let has = |sk: &Sketch, driving: bool| sk.constraints.iter().any(|c| (c.drives() || !driving) && c.kind == ConstraintKind::Fix { p: q });
+            if fix && !own && !has(sk, true) {
                 add_c(sk, ConstraintKind::Fix { p: q })?;
                 n += 1;
-            } else if !fix && (own || has) {
+            } else if !fix && (own || has(sk, false)) {
                 // An equation curve's fit points are placed by its formulas at every solve.
                 if let Some(eq) =
                     sk.equations.iter().find(|e| sk.curve_index(&e.curve).and_then(|ci| sk.curves.get(ci)).is_some_and(|c| c.kind.uses(q)))

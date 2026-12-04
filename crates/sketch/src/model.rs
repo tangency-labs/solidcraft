@@ -1856,6 +1856,14 @@ impl Sketch {
         }
     }
 
+    /// The constraints that take part in solving: all but the suppressed ones (#26053). A
+    /// suppressed constraint is as if deleted for every solve and every decision, so anything
+    /// that asks what holds the sketch reads these; only what is about a constraint itself
+    /// (listing, deleting, remapping, restoring it) reads `constraints`.
+    pub fn driving_constraints(&self) -> impl Iterator<Item = &Constraint> {
+        self.constraints.iter().filter(|c| c.drives())
+    }
+
     /// Does something already fix a size of the sketch: a driving length dimension, a fix,
     /// pattern or pierce constraint, a pattern, a group of fixed scale, an offset or a 3D curve? Fixed and projected
     /// geometry is left to the callers, since a linked sketch axis gives no size.
@@ -2091,7 +2099,7 @@ impl Sketch {
         }
         let mut incidence = vec![Vec::new(); self.points.len()];
         let mut seen = std::collections::HashSet::new();
-        for constraint in &self.constraints {
+        for constraint in self.driving_constraints() {
             let ConstraintKind::PointOnCurve { p, c } = constraint.kind else { continue };
             if p == 0 || used.get(p).copied() != Some(false) || !self.point(p).is_some_and(|p| p.is_finite()) {
                 continue;
@@ -2846,7 +2854,7 @@ impl Sketch {
     /// its end there only through the line). Pairs already in one coincident group are left out.
     fn points_on_ends_of(&self, which: &[usize]) -> Vec<(usize, usize)> {
         let mut groups: Vec<usize> = (0..self.points.len()).collect();
-        for c in &self.constraints {
+        for c in self.driving_constraints() {
             if let ConstraintKind::Coincident { p, q } = c.kind
                 && p < groups.len()
                 && q < groups.len()
@@ -2855,7 +2863,7 @@ impl Sketch {
             }
         }
         let mut pairs = Vec::new();
-        for k in &self.constraints {
+        for k in self.driving_constraints() {
             let ConstraintKind::PointOnCurve { p, c } = k.kind else { continue };
             let Some((a, b)) = which.contains(&c).then(|| self.curves.get(c).and_then(|k| k.kind.ends())).flatten() else { continue };
             let Some(at) = self.point(p) else { continue };
@@ -2881,7 +2889,7 @@ impl Sketch {
         let n = self.points.len();
         // Coincident groups with every point, and with the points that stay only.
         let (mut all, mut kept): (Vec<usize>, Vec<usize>) = ((0..n).collect(), (0..n).collect());
-        for c in &self.constraints {
+        for c in self.driving_constraints() {
             if let ConstraintKind::Coincident { p, q } = c.kind {
                 union(&mut all, p, q);
                 if !gone.contains(&p) && !gone.contains(&q) {

@@ -190,7 +190,7 @@ fn refuse_line_relations(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()
         let measures = |k: &ConstraintKind| {
             matches!(*k, ConstraintKind::Equal { a, b } if a == c || b == c) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == c)
         };
-        if let Some(k) = sk.constraints.iter().find(|k| measures(&k.kind)) {
+        if let Some(k) = sk.driving_constraints().find(|k| measures(&k.kind)) {
             let id = id_of(sk, c);
             return Err(bad(
                 cmd,
@@ -204,7 +204,7 @@ fn refuse_line_relations(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()
 /// What holds point `p` besides the curves `own`: a constraint or dimension on it, a fixed or
 /// expression-driven position, or another curve using it. The cause, or None.
 fn held_by(sk: &Sketch, p: usize, own: &[usize]) -> Option<String> {
-    if let Some(k) = sk.constraints.iter().find(|k| k.kind.refers_to_point(p)) {
+    if let Some(k) = sk.driving_constraints().find(|k| k.kind.refers_to_point(p)) {
         return Some(format!("`{}` holds or measures to it", k.id));
     }
     if let Some((_, other)) = sk.curves.iter().enumerate().find(|(i, c)| !own.contains(i) && c.kind.uses(p)) {
@@ -228,7 +228,7 @@ fn refuse_kept_corner(sk: &Sketch, q: usize, own: [usize; 2], cmd: &str) -> Resu
         Some("it is the origin".to_string())
     } else {
         held_by(sk, q, &own).or_else(|| {
-            sk.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Length { l, .. } if own.contains(&l))).map(|k| {
+            sk.driving_constraints().find(|k| matches!(k.kind, ConstraintKind::Length { l, .. } if own.contains(&l))).map(|k| {
                 let line = match k.kind {
                     ConstraintKind::Length { l, .. } => id_of(sk, l),
                     _ => String::new(),

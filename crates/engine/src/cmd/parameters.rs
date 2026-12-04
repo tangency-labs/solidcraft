@@ -481,7 +481,7 @@ fn construction_offset_hold(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
 /// direct dimension. A construction offset is the expression match that does hold its reference.
 fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &str) -> Option<Vec<usize>> {
     let mut offset = None;
-    for c in sketch.constraints.iter().filter(|c| !c.driven) {
+    for c in sketch.driving_constraints().filter(|c| !c.driven) {
         let Some(param) = c.param.as_deref() else { continue };
         if param == name {
             let points = dimension_held_points(sketch, &c.kind);

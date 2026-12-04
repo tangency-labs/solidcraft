@@ -1269,13 +1269,18 @@ pub fn refine_snap(
 /// The constraints one glyph stands for. A point that is the midpoint of several lines (their
 /// midpoints meet) shows a single MidPoint glyph for all of them (the first driving one's, see
 /// `glyph_constraints`);
-/// any other constraint stands for itself.
+/// any other constraint stands for itself. A suppressed Midpoint is as if deleted (#26053): it
+/// joins a driving one's glyph only when none there drives, so deleting a driving glyph leaves
+/// it, and the point it names, alone.
 pub fn glyph_group(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<String> {
     use solidcraft_engine::sketch::ConstraintKind::Midpoint;
-    match sk.constraints.iter().find(|c| c.id == id).map(|c| (c.kind.clone(), c.driven)) {
-        Some((Midpoint { p, .. }, false)) => {
-            sk.constraints.iter().filter(|c| !c.driven && matches!(c.kind, Midpoint { p: q, .. } if q == p)).map(|c| c.id.clone()).collect()
-        }
+    match sk.constraints.iter().find(|c| c.id == id).map(|c| (c.kind.clone(), c.driven, c.drives())) {
+        Some((Midpoint { p, .. }, false, drives)) => sk
+            .constraints
+            .iter()
+            .filter(|c| !c.driven && c.drives() == drives && matches!(c.kind, Midpoint { p: q, .. } if q == p))
+            .map(|c| c.id.clone())
+            .collect(),
         _ => vec![id.to_string()],
     }
 }
@@ -1388,7 +1393,7 @@ fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usi
     }
     let users = sk.curves.iter().filter(|c| c.kind.uses(pi)).count();
     let has_coincident =
-        sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Coincident { p, q } if p == pi || q == pi));
+        sk.driving_constraints().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Coincident { p, q } if p == pi || q == pi));
     users > 1 || has_coincident || pi == 0
 }
 
@@ -3619,6 +3624,56 @@ mod glyph_zoom_tests {
         let shown: Vec<&str> = super::glyph_constraints(&sk).map(|c| c.id.as_str()).collect();
         assert_eq!(shown, ["first"], "with none driving, the first stands for the group");
         assert!(super::glyph_faded(&sk, &super::glyph_group(&sk, "first")), "all suppressed fades it");
+    }
+
+    /// Deleting the MidPoint glyph of a point that is the midpoint of two lines removes the
+    /// shared point too. A suppressed Midpoint is as if deleted (#26053): the driving one's glyph
+    /// stands for it alone, so deleting it removes that one constraint and keeps the point, which
+    /// the suppressed one still names.
+    #[test]
+    fn deleting_a_driving_midpoint_glyph_leaves_a_suppressed_one_and_its_point() {
+        use solidcraft_engine::Sel;
+        use solidcraft_engine::sketch::{Constraint, ConstraintKind, CurveKind, Sketch};
+        let mut sk = Sketch::new();
+        let a = sk.add_point(super::Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sk.add_point(super::Vec2::new(10.0, 0.0), None).unwrap();
+        let c = sk.add_point(super::Vec2::new(5.0, -5.0), None).unwrap();
+        let d = sk.add_point(super::Vec2::new(5.0, 5.0), None).unwrap();
+        let mid = sk.add_point(super::Vec2::new(5.0, 0.0), None).unwrap();
+        let line1 = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        let line2 = sk.add_curve(CurveKind::Line { a: c, b: d }, None).unwrap();
+        for (id, line) in [("first", line1), ("second", line2)] {
+            sk.constraints.push(Constraint {
+                id: id.into(),
+                kind: ConstraintKind::Midpoint { p: mid, l: line },
+                param: None,
+                driven: false,
+                driven_param: None,
+                suppressed: id == "first",
+                text: None,
+            });
+        }
+        let out = super::glyph_deletion(&sk, "second");
+        assert!(matches!(out.as_slice(), [Sel::SketchConstraint { id }] if id == "second"), "{out:?}");
+        // Both driving, the glyph stands for both and the point goes with them.
+        sk.constraints[0].suppressed = false;
+        assert_eq!(super::glyph_deletion(&sk, "second").len(), 3);
+    }
+
+    /// A line end is detachable when another curve or a Coincident shares it. A suppressed
+    /// Coincident shares nothing (#26053).
+    #[test]
+    fn a_suppressed_coincident_does_not_make_an_end_detachable() {
+        use solidcraft_engine::sketch::{ConstraintKind, CurveKind, Sketch};
+        let mut sk = Sketch::new();
+        let a = sk.add_point(super::Vec2::new(1.0, 0.0), None).unwrap();
+        let b = sk.add_point(super::Vec2::new(10.0, 0.0), None).unwrap();
+        let m = sk.add_point(super::Vec2::new(10.0, 0.0), None).unwrap();
+        let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Coincident { p: b, q: m }, None).unwrap();
+        assert!(super::point_is_detachable_for_curve(&sk, line, b));
+        sk.constraints[0].suppressed = true;
+        assert!(!super::point_is_detachable_for_curve(&sk, line, b));
     }
 
     #[test]

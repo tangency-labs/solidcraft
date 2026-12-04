@@ -5643,3 +5643,64 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
 }
+
+/// A virtual sharp corner is a point on no curve held on two or more lines. With one of its
+/// two holds suppressed it is held on one line only, as with that hold deleted, so it is none
+/// (#26053). The lines (0, 0)-(10, 0) and (20, 5)-(20, 20) extended meet at (20, 0).
+#[test]
+fn a_virtual_corner_needs_two_driving_holds() {
+    let mut sk = Sketch::new();
+    let a = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let b = sk.add_line(v(20.0, 5.0), v(20.0, 20.0), None, None, None).unwrap();
+    let p = sk.add_point(v(20.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: a }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: b }, None).unwrap();
+    assert_eq!(sk.virtual_corners().iter().map(|(q, _)| *q).collect::<Vec<_>>(), vec![p]);
+    let last = sk.constraints.len() - 1;
+    sk.constraints[last].suppressed = true;
+    assert!(sk.virtual_corners().is_empty());
+}
+
+/// Removing a curve ties a point held at its end to what else ends there, and keeps points tied
+/// through a point that goes tied to each other. A suppressed hold or tie is as if deleted
+/// (#26053): it makes no new driving Coincident when the curve goes.
+#[test]
+fn removing_a_curve_makes_no_tie_from_a_suppressed_constraint() {
+    // The removal renumbers points: they are named by id.
+    let joins = |sk: &Sketch, p: &str, q: &str| {
+        let (Some(p), Some(q)) = (sk.point_index(p), sk.point_index(q)) else { return false };
+        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x, y) == (p, q) || (x, y) == (q, p)))
+    };
+    // A point held at the end (10, 0) of the line that goes, where another line also ends.
+    let mut sk = Sketch::new();
+    let gone = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let (_, end) = sk.curves[gone].kind.ends().unwrap();
+    let up = sk.add_point(v(10.0, 10.0), None).unwrap();
+    sk.add_line_pts(end, up, None).unwrap();
+    let p = sk.add_point(v(10.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: gone }, None).unwrap();
+    let (p, end) = (sk.points[p].id.clone(), sk.points[end].id.clone());
+    let mut kept = sk.clone();
+    kept.remove_curves(&[gone]);
+    assert!(joins(&kept, &p, &end), "driving, the hold becomes a tie: {:?}", kept.constraints);
+    sk.constraints[0].suppressed = true;
+    sk.remove_curves(&[gone]);
+    assert!(!joins(&sk, &p, &end), "{:?}", sk.constraints);
+
+    // Two line ends each tied to the end (10, 0) of the line that goes, one tie suppressed.
+    let mut sk = Sketch::new();
+    let gone = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let (_, end) = sk.curves[gone].kind.ends().unwrap();
+    let first = sk.add_line(v(10.0, 0.0), v(10.0, 10.0), None, None, None).unwrap();
+    let second = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let (q1, q2) = (sk.curves[first].kind.ends().unwrap().0, sk.curves[second].kind.ends().unwrap().0);
+    sk.add_constraint(ConstraintKind::Coincident { p: end, q: q1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: end, q: q2 }, None).unwrap();
+    let (q1, q2) = (sk.points[q1].id.clone(), sk.points[q2].id.clone());
+    let mut kept = sk.clone();
+    kept.remove_curves(&[gone]);
+    assert!(joins(&kept, &q1, &q2), "driving, the two stay tied: {:?}", kept.constraints);
+    sk.constraints[1].suppressed = true;
+    sk.remove_curves(&[gone]);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { .. }) && c.drives()), "{:?}", sk.constraints);
+}

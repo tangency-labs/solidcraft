@@ -4702,3 +4702,90 @@ fn unlinking_a_curve_group_ignores_a_suppressed_equal() {
     assert!(!ids(&r["removed"]).contains(&tail), "{r}");
     assert!(suppressed(&s, &tail));
 }
+
+/// The id of the first constraint matching `kind`, suppressed.
+fn suppress_first(s: &mut Session, kind: impl Fn(&ConstraintKind) -> bool) -> String {
+    let id = sketch(s).constraints.iter().find(|c| kind(&c.kind)).map(|c| c.id.clone()).unwrap();
+    run(s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+    id
+}
+
+/// Extending a line whose end a suppressed Coincident ties to a bare point: the Coincident holds
+/// nothing (#26053), so, as with it deleted, the end is free and moves out to the stop at x = 20
+/// (the vertical line), taking no new point. A held end would be left at (10, 0) and the line
+/// given a new end point instead.
+#[test]
+fn extend_moves_an_end_a_suppressed_coincident_ties_to_a_bare_point() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, -10], [20, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1.end"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    let points = sketch(&s).points.len();
+    run(&mut s, "sketch.extend", json!({"curve": "l1", "at": [9, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), points, "the end itself moved: {:?}", sk.points);
+    assert_eq!(sk.curves.len(), 2);
+    assert!(at(&s, "l1.end").dist(Vec2::new(20.0, 0.0)) < 1e-6, "{:?}", at(&s, "l1.end"));
+    assert!(at(&s, "m").dist(Vec2::new(10.0, 0.0)) < 1e-9, "the bare point stays");
+}
+
+/// Coincident merges two line ends into one point unless one is fixed. A suppressed Fix fixes
+/// nothing (#26053), so the ends merge as with the Fix deleted.
+#[test]
+fn a_suppressed_fix_does_not_keep_two_ends_apart() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    let sk = sketch(&s);
+    assert_ne!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "two points to start with");
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Fix { .. }));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "{:?}", sk.constraints);
+}
+
+/// Horizontal on a vertical line turns it about its middle when both ends are free, about a
+/// fixed end otherwise. A suppressed Fix leaves the end free (#26053): the line (10, 10) to
+/// (10, 40) turns about its middle (10, 25), so both ends end at y = 25.
+#[test]
+fn a_line_turns_about_its_middle_past_a_suppressed_fix() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [10, 40]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Fix { .. }));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    let (a, b) = (at(&s, "l1.start"), at(&s, "l1.end"));
+    assert!(((a + b) * 0.5).dist(Vec2::new(10.0, 25.0)) < 1e-6, "{a:?} {b:?}");
+    assert!((a.y - 25.0).abs() < 1e-6 && (b.y - 25.0).abs() < 1e-6, "{a:?} {b:?}");
+}
+
+/// Fixing a point whose Fix is suppressed fixes it: the suppressed Fix holds nothing (#26053),
+/// so the command adds one, which brings the suppressed twin back to drive.
+#[test]
+fn fixing_a_point_with_a_suppressed_fix_fixes_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    let fix = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Fix { .. }));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end", "fixed": true}));
+    assert!(!suppressed(&s, &fix), "{:?}", sketch(&s).constraints);
+    let p = sketch(&s).resolve_point("l1.end").unwrap();
+    assert!(sketch(&s).point_locked(p));
+}
+
+/// Equal over a list of curves adds what is not there; a suppressed Equal is not there (#26053),
+/// so saying it again makes it drive.
+#[test]
+fn equal_over_curves_brings_back_a_suppressed_equal() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.equal", json!({"curves": ["l1", "l2"]}));
+    let equal = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Equal { .. }));
+    run(&mut s, "sketch.constraint.equal", json!({"curves": ["l1", "l2"]}));
+    assert!(!suppressed(&s, &equal), "{:?}", sketch(&s).constraints);
+    assert!((side_length(&s, "l1") - side_length(&s, "l2")).abs() < 1e-6);
+}

@@ -607,6 +607,47 @@ fn a_fillet_or_chamfer_brings_two_separate_lines_to_where_they_meet() {
     assert_eq!(sk(&s), before, "refusals change nothing");
 }
 
+/// A suppressed dimension or constraint holds nothing (#26053): a fillet of two lines that do
+/// not meet brings them together as with it deleted. The lines (0, 50)-(10, 50) and
+/// (20, 55)-(20, 70) meet at (20, 50); a radius 2 rounds that corner with its centre at
+/// (18, 52), so the first line ends at (18, 50) and the second starts at (20, 52).
+#[test]
+fn a_fillet_brings_lines_together_past_a_suppressed_length_or_hold() {
+    for hold in ["length", "midpoint", "equal", "point"] {
+        let mut s = new_sketch();
+        let da = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]], "connect": false})))[0].clone();
+        let db = curves(&run(&mut s, "sketch.line", json!({"points": [[20, 55], [20, 70]], "connect": false})))[0].clone();
+        match hold {
+            "length" => {
+                run(&mut s, "sketch.dimension", json!({"entities": [da], "value": 10}));
+            }
+            "midpoint" => {
+                run(&mut s, "sketch.point", json!({"point": [5, 50], "id": "m"}));
+                run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": da}));
+            }
+            "equal" => {
+                let other = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+                run(&mut s, "sketch.constraint.equal", json!({"a": da, "b": other}));
+            }
+            _ => {
+                // A bare point tied to the end that moves.
+                run(&mut s, "sketch.point", json!({"point": [10, 50], "id": "m"}));
+                run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": format!("{da}.end")}));
+            }
+        }
+        let ids: Vec<String> = sk(&s).constraints.iter().map(|c| c.id.clone()).collect();
+        run(&mut s, "sketch.suppress", json!({"constraints": ids, "suppressed": true}));
+        run(&mut s, "sketch.fillet", json!({"a": da, "b": db, "radius": 2}));
+        let k = sk(&s);
+        let end = |id: &str, first: bool| {
+            let CurveKind::Line { a, b } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+            k.point(if first { a } else { b }).unwrap()
+        };
+        assert!(end(&da, false).dist(Vec2::new(18.0, 50.0)) < 1e-6, "{hold}: {:?}", end(&da, false));
+        assert!(end(&db, true).dist(Vec2::new(20.0, 52.0)) < 1e-6, "{hold}: {:?}", end(&db, true));
+    }
+}
+
 /// #24878: two offset lines that do not meet are brought together and rounded. Each offset is
 /// released into a line held parallel to its source at the offset's distance, and that distance
 /// sits on one end of the line. When that end is the one that has to move to the corner, the

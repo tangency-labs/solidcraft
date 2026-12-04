@@ -1845,3 +1845,25 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     let fwd_err = err(&mut s, "parameters.change", json!({"name": "w", "expression": "late_dim"}));
     assert!(fwd_err.contains("forward reference"), "{fwd_err}");
 }
+
+/// A parameter edit holds the points of the dimension that takes the parameter. A suppressed
+/// dimension is as if deleted (#26053): with it the only one naming the parameter, and nothing
+/// mentioning it, nothing is held, where the suppressed length would have held its line's start.
+#[test]
+fn a_parameter_edit_holds_nothing_for_a_suppressed_dimension() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+    let name = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}))["param"].as_str().unwrap().to_string();
+    let id = s.active_sketch.unwrap();
+    let sketch = |s: &Session| s.model.state().sketch(id).unwrap().sketch.clone();
+    let dimension = sketch(&s).constraints.iter().find(|c| c.param.as_deref() == Some(name.as_str())).map(|c| c.id.clone()).unwrap();
+    assert!(super::held_for_parameter(&sketch(&s), &s.doc, &name).is_some(), "driving, it holds its line's start");
+    run(&mut s, "sketch.suppress", json!({"constraints": [dimension], "suppressed": true}));
+    assert_eq!(super::held_for_parameter(&sketch(&s), &s.doc, &name), None);
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "55 mm"}));
+    let sk = sketch(&s);
+    let l1 = sk.curve_index("l1").unwrap();
+    let (a, b) = sk.curves[l1].kind.ends().unwrap();
+    assert!((sk.point(a).unwrap().dist(sk.point(b).unwrap()) - 40.0).abs() < 1e-9, "the suppressed length moves nothing");
+}

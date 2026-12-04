@@ -217,11 +217,11 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
     // merged line. The pieces about to go let go of it first, or it would go with them.
     let used = |sk: &Sketch, p: usize| {
         sk.curves.iter().enumerate().any(|(i, c)| !in_run(i) && c.kind.point_ids().contains(&p))
-            || sk.constraints.iter().any(|k| k.kind.refers_to_point(p))
+            || sk.driving_constraints().any(|k| k.kind.refers_to_point(p))
     };
     let stay: Vec<usize> = joints.iter().map(|(rep, _)| *rep).filter(|&p| used(sk, p)).collect();
     for &p in &stay {
-        if !sk.constraints.iter().any(|k| k.kind == ConstraintKind::PointOnCurve { p, c: kept }) {
+        if !sk.driving_constraints().any(|k| k.kind == ConstraintKind::PointOnCurve { p, c: kept }) {
             add_c(sk, ConstraintKind::PointOnCurve { p, c: kept })?;
         }
         for &c in &gone {
@@ -235,7 +235,7 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
     let loose: Vec<usize> = joint_ids
         .iter()
         .filter_map(|id| sk.point_index(id))
-        .filter(|&p| !sk.curves.iter().any(|c| c.kind.point_ids().contains(&p)) && !sk.constraints.iter().any(|k| k.kind.refers_to_point(p)))
+        .filter(|&p| !sk.curves.iter().any(|c| c.kind.point_ids().contains(&p)) && !sk.driving_constraints().any(|k| k.kind.refers_to_point(p)))
         .collect();
     sk.remove_points(&loose);
     Ok((kept_id, gone_ids))

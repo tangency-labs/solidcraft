@@ -1208,7 +1208,7 @@ fn contact_through_coincident(sk: &Sketch, a: usize, b: usize, ea: &[usize], eb:
         if !free(c) {
             v.extend(on_curve.iter().filter(|(_, cc)| *cc == c).map(|(p, _)| *p));
             // The midpoint of a line lies on it.
-            v.extend(sk.constraints.iter().filter(|k| !k.driven).filter_map(|k| match k.kind {
+            v.extend(sk.constraints.iter().filter(|k| !k.driven && k.drives()).filter_map(|k| match k.kind {
                 ConstraintKind::Midpoint { p, l } if l == c => Some(p),
                 _ => None,
             }));
@@ -1221,7 +1221,7 @@ fn contact_through_coincident(sk: &Sketch, a: usize, b: usize, ea: &[usize], eb:
         return None;
     }
     let mut parent: Vec<usize> = (0..n).collect();
-    for c in sk.constraints.iter().filter(|c| !c.driven) {
+    for c in sk.constraints.iter().filter(|c| !c.driven && c.drives()) {
         if let ConstraintKind::Coincident { p, q } = c.kind
             && p != q
             && p < n
@@ -3409,7 +3409,7 @@ fn set_point(x: &mut [f64], v: usize, at: Vec2) {
 /// Exactly opposite directions sit on the wrapped angle's derivative discontinuity: nudge one
 /// free endpoint of each such line into a continuous branch before Newton iterations.
 fn nudge_line_angles(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
-    for constraint in &sk.constraints {
+    for constraint in sk.constraints.iter().filter(|c| c.drives()) {
         if constraint.driven {
             continue;
         }
@@ -3457,7 +3457,7 @@ impl ChordArc {
     /// one it measures now: the solver has to move the centre off the chord to reach it, and it
     /// has no direction to do it where the centre lies on the chord.
     fn wants_another_radius(&self, sk: &Sketch) -> bool {
-        sk.constraints.iter().filter(|k| !k.driven).any(|k| {
+        sk.constraints.iter().filter(|k| !k.driven && k.drives()).any(|k| {
             let want = match k.kind {
                 ConstraintKind::Radius { c, value } if c == self.arc => value,
                 ConstraintKind::Diameter { c, value } if c == self.arc => value / 2.0,
@@ -3484,7 +3484,7 @@ fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
     // The arcs a driving radius or diameter sizes, in one pass over the constraints: the scan
     // runs on every solve, and a sketch may hold tens of thousands of curves and constraints.
     let mut sized: Vec<usize> = Vec::new();
-    for k in sk.constraints.iter().filter(|k| !k.driven) {
+    for k in sk.constraints.iter().filter(|k| !k.driven && k.drives()) {
         match k.kind {
             ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => sized.push(c),
             _ => {}
@@ -4105,7 +4105,7 @@ fn senses(before: &State, now: &State, sub: &[(Block, Vec<usize>)], reach: f64) 
 fn given_points(sk: &Sketch) -> Vec<bool> {
     let n = sk.points.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    for c in &sk.constraints {
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let ConstraintKind::Coincident { p, q } = c.kind
             && p < n
             && q < n
@@ -4230,7 +4230,7 @@ fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
     let line = |i: usize| sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
     let on_curve = points_on_curves(sk);
     let mut out: Vec<ArcSense> = Vec::new();
-    for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven) {
+    for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven && c.drives()) {
         let ConstraintKind::Tangent { a, b } = c.kind else { continue };
         let Some(p) = touch_point(sk, &c.kind, &on_curve) else { continue };
         let (arc, line) = if arc(a) && line(b) {
@@ -4433,7 +4433,7 @@ fn solve_sensed(
         if !matches!(t, Turn::Swap) {
             continue;
         }
-        for (ci, c) in sk.constraints.iter().enumerate() {
+        for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| c.drives()) {
             if matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == *arc)
                 && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6)
                 && !folded.contains(&c.id)
@@ -4596,7 +4596,7 @@ fn solve_inner(
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);
     let mut orientation_before = Vec::new();
-    for constraint in &sk.constraints {
+    for constraint in sk.constraints.iter().filter(|c| c.drives()) {
         if !constraint.driven
             && let ConstraintKind::ArcSweep { c, value } = constraint.kind
             && value.is_finite()
