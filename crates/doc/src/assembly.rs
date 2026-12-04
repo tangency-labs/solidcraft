@@ -1022,6 +1022,39 @@ impl Document {
         crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
     }
 
+    /// The paths that place `component`, by walking up through its parents. The paths alone
+    /// suffice for naming a body's copies. An incomplete traversal leaves naming to the full
+    /// placement walk.
+    pub fn component_placement_paths(&self, component: u64) -> Option<Vec<Vec<u64>>> {
+        let mut parents: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+        for occurrence in self.active_occurrences() {
+            parents.entry(occurrence.component).or_default().push(occurrence);
+        }
+        let mut paths = Vec::new();
+        let mut pending = vec![(component, Vec::new())];
+        let mut visited = 0;
+        while let Some((owner, mut path)) = pending.pop() {
+            if owner == 0 {
+                path.reverse();
+                paths.push(path);
+                continue;
+            }
+            if path.len() > MAX_PLACEMENT_DEPTH {
+                return None;
+            }
+            for occurrence in parents.get(&owner).into_iter().flatten() {
+                visited += 1;
+                if visited > MAX_PLACEMENTS || path.contains(&occurrence.id) {
+                    return None;
+                }
+                let mut next = path.clone();
+                next.push(occurrence.id);
+                pending.push((occurrence.parent, next));
+            }
+        }
+        Some(paths)
+    }
+
     /// [`Self::placements`] with every occurrence where the design has it: without the poses
     /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
     /// that what a feature builds does not depend on where a joint stands.

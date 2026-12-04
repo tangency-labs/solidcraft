@@ -153,6 +153,9 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
+    /// as it was, and the dialog says so.
+    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// The reply of a previewed drive that stopped short of the asked values (the dialog says
     /// where and why, in the UI's language).
     pub stopped: Option<serde_json::Value>,
@@ -313,6 +316,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
+    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
@@ -478,6 +483,7 @@ impl PreviewState {
         self.placed = None;
         self.report = None;
         self.tapered.clear();
+        self.grown = None;
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.points.clear();
@@ -573,6 +579,7 @@ impl PreviewState {
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
+                self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
                 self.set_pose(b.joints);
@@ -619,6 +626,7 @@ impl PreviewState {
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
+                self.grown = None;
                 self.mirror_meets = None;
                 self.mirror_decided = None;
                 self.points.clear();
@@ -659,6 +667,7 @@ impl PreviewState {
             self.sketches.clear();
             self.error = None;
             self.warning = None;
+            self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
             self.placed = None;
@@ -819,9 +828,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
-            // A radius dragged or typed: each result shows while the next computes, rather than
-            // the preview holding still until the input stops changing.
-            "solid.fillet" => &["radius", "radius2", "mid"],
+            // Each size change can show its result while the next computes. A side
+            // swap has its own setup, so the previous side's result is discarded.
+            "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
@@ -1230,6 +1239,10 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
+                mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+                b.grown = Some(grown.clone());
+            }
             b.centrelines = crate::dialogs_frame::centrelines(&p);
             b.placed = combine_freedom(cmds, &p);
             if let Some((command, params)) = cmds.first() {
@@ -1413,6 +1426,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -1498,6 +1512,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -1904,6 +1919,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        grown: None,
         stopped: None,
         mirror_meets: None,
         points,
@@ -1916,6 +1932,14 @@ fn build_scene(
         plugin_view: None,
         centrelines: Vec::new(),
     }
+}
+
+/// The faces a Delete Face deletes beyond its pick, on the body as it was: drawn through the
+/// model in the colour of material a preview drops, apart from the picked faces' selection blue.
+fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine::doc::GrownFaces, c: Colors) {
+    let Some(body) = before.body(&grown.body) else { return };
+    let colour = sc.color(c.lost);
+    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(p, n, colour));
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
@@ -2420,6 +2444,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
+            grown: None,
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),

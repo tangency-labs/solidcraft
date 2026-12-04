@@ -388,10 +388,13 @@ impl eframe::App for App {
         self.dialog_folder.design(self.solve.session.path.as_deref());
         self.dialog_folder.settings(&self.solve.preferences.designs_folder, &self.solve.preferences.exports_folder);
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if !self.solve.file_picker_busy()
-            && let Some(space_mouse) = &mut self.space_mouse
-        {
-            space_mouse.tick(&mut self.solve, ctx);
+        if let Some(space_mouse) = &mut self.space_mouse {
+            // A file picker holds the 3D mouse, but smed's display still learns that the focus left.
+            if self.solve.file_picker_busy() {
+                space_mouse.show_display(&self.solve, ctx);
+            } else {
+                space_mouse.tick(&mut self.solve, ctx);
+            }
         }
         // Every frame, so switching the bridge off reaches the reader while a picker is open too.
         self.nav_bridge.tick(&mut self.solve, ctx);
@@ -990,6 +993,7 @@ impl DialogFolder {
     fn answer(&self, kind: DialogKind, picked: Option<rfd::FileHandle>) -> Option<String> {
         let picked = picked?;
         self.picked(kind, picked.path());
+        solidcraft_bookmarks::remember(picked.path());
         Some(picked.path().to_string_lossy().into_owned())
     }
 
@@ -999,6 +1003,7 @@ impl DialogFolder {
         if let Some(first) = picked.first() {
             self.chosen(first.path());
         }
+        picked.iter().for_each(|p| solidcraft_bookmarks::remember(p.path()));
         picked.iter().map(|p| p.path().to_string_lossy().into_owned()).collect()
     }
 
@@ -1018,6 +1023,7 @@ impl DialogFolder {
     fn answer_folder(&self, picked: Option<rfd::FileHandle>) -> Option<String> {
         let picked = picked?;
         self.chosen_folder(picked.path());
+        solidcraft_bookmarks::remember(picked.path());
         Some(picked.path().to_string_lossy().into_owned())
     }
 
@@ -1247,6 +1253,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 } else {
                     dialog.add_filter("SolidCraft container", &[io::DESIGN_EXT]).add_filter("Plain JSON design", &["json"])
                 }
+            } else if exts.is_empty() {
+                // A folder named by the user (an SDF model): no filter, so nothing is appended.
+                dialog
             } else {
                 dialog.add_filter("File", exts)
             };
@@ -1838,6 +1847,8 @@ fn main() -> eframe::Result {
     solidcraft_engine::timing::profile_from_env();
     // Validate before legacy adoption, crash markers or any user preference read.
     let settings = settings_dir().map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    // The Mac App Store build reopens files through bookmarks kept here; elsewhere a no-op.
+    solidcraft_bookmarks::init(settings.as_ref().map(|d| d.join("bookmarks")));
     if std::env::var_os("SOLIDCRAFT_SETTINGS_DIR").is_none() {
         adopt_legacy_settings();
     }
@@ -2314,6 +2325,7 @@ fn main() -> eframe::Result {
         created_in_app.store(true, std::sync::atomic::Ordering::SeqCst);
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
+        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::add_system_font_fallback(&cc.egui_ctx);

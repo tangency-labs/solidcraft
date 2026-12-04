@@ -422,6 +422,79 @@ fn model_parameters_respect_the_document_limit() {
     }
 }
 
+/// A design at the parameter limit whose parameters each read the next one: a change to the last
+/// reaches a feature that reads the first. Walking the whole list once per link took minutes
+/// here (#23823), so the limit could not be raised.
+#[test]
+fn a_chain_of_parameters_at_the_document_limit_finds_its_feature() {
+    let mut doc = Document::new("Chain");
+    doc.params = (0..MAX_PARAMS)
+        .map(|i| {
+            let expr = if i + 1 < MAX_PARAMS { format!("p{}", i + 1) } else { "1 mm".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    let kind = serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some("Plate")).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(doc.features_using_param(&format!("p{}", MAX_PARAMS - 1)), [id]);
+    assert_eq!(doc.features_using_param("p0"), [id]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// A design whose first feature reads `late_dim` (a driven dimension of a later sketch) through
+/// `links` parameters, each reading the next.
+fn forward_reference_through_a_chain(links: usize, readers: usize) -> Document {
+    let mut doc = Document::new("Forward");
+    for _ in 0..readers {
+        let kind =
+            serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+    }
+    let mut sketch = Sketch::new();
+    let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sketch.add_point(Vec2::new(25.0, 0.0), None).unwrap();
+    let l = sketch.add_line_pts(a, b, None).unwrap();
+    let length = sketch.add_constraint(ConstraintKind::Length { l, value: 25.0 }, None).unwrap();
+    sketch.constraints.iter_mut().find(|c| c.id == length).unwrap().driven = true;
+    let late = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.set_driven_dimension_param(late, &length, Some("late_dim")).unwrap();
+    doc.params = (0..links)
+        .map(|i| {
+            let expr = if i + 1 < links { format!("p{}", i + 1) } else { "late_dim".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    doc
+}
+
+/// A feature that reads a later sketch's driven dimension through more than 10,000 parameters
+/// is still refused: the walk used to stop looking after 10,000 names, which no design could
+/// hold before the limit rose (#23823).
+#[test]
+fn a_forward_reference_through_a_long_chain_of_parameters_is_still_found() {
+    let doc = forward_reference_through_a_chain(10_050, 1);
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+}
+
+/// The checks that walk the parameters' references stay fast at the limit: the forward-reference
+/// check for 1,000 features took 96 s here, and the search for loops 740 s (#23823).
+#[test]
+fn the_reference_walks_stay_fast_for_a_chain_at_the_document_limit() {
+    let mut doc = forward_reference_through_a_chain(MAX_PARAMS, 1000);
+    let started = std::time::Instant::now();
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+    assert!(crate::cycles(&doc.all_param_exprs()).is_empty());
+    // Closing the chain makes every parameter part of one loop.
+    doc.params[MAX_PARAMS - 1].expr = "p0".into();
+    let looped = crate::cycles(&doc.all_param_exprs());
+    assert_eq!(looped.len(), MAX_PARAMS);
+    assert!(looped.contains("p0") && looped.contains(&format!("p{}", MAX_PARAMS - 1)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
 /// 40 x 30 rectangle with its width and height driven by `width` / d2.
 fn plate_doc() -> (Document, u64) {
     let mut doc = Document::new("plate");
@@ -4198,7 +4271,9 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
         None,
     )
     .unwrap();
-    let conversion = doc.add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), repair: false }, None).unwrap();
+    let conversion = doc
+        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .unwrap();
     let mut expected = None;
     for obsolete in [
         serde_json::json!({}),
