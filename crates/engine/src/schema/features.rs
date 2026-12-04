@@ -2408,8 +2408,8 @@ pub struct ThreadFeatureResult {
     pub feature: u64,
     /// The new feature's name.
     pub name: String,
-    /// The cosmetic thread as `model.threads` lists it (the first face's, with `faces`), or `null`
-    /// for a modelled thread.
+    /// The cosmetic thread on the first face, if any, or `null` for a modelled thread (which is the
+    /// body's groove, not an annotation). `model.threads` lists both kinds.
     pub thread: Option<super::inspect::ModelThread>,
     /// With `faces`: each face's cosmetic thread, in the order given (empty for a modelled thread).
     /// Left out with `face`.

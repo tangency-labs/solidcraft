@@ -69,6 +69,31 @@ fn unified_shaft_threads_keep_their_series_size_and_class_after_reopen() {
     }
 }
 
+/// #26387: a modelled thread is the body's groove, not a cosmetic marking, and `model.threads`
+/// lists it beside the cosmetic ones, with its designation.
+#[test]
+fn a_modelled_thread_is_listed_by_model_threads_and_in_its_reply() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":10,"height":30,"base":[0,0,0],"body_name":"Bolt"}));
+    let reply = run(&mut s, "solid.thread", json!({"face":[5,0,15],"designation":"M10","modeled":true}));
+    // The reply's `thread` field is the cosmetic annotation, which a modelled thread does not have
+    // (see `modelled_external_threads_m3_to_m20`); the list below is where the thread is reported.
+    assert!(reply["thread"].is_null(), "a modelled thread has no cosmetic annotation to reply with: {reply}");
+    let listed = run(&mut s, "model.threads", json!({}));
+    assert!(
+        listed["threads"].as_array().into_iter().flatten().any(|t| t["designation"] == "M10" && t["body"] == "Bolt"),
+        "model.threads lists the modelled thread: {listed}"
+    );
+    // The model cache keeps the record, so opening the design again still lists it.
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+    let reopened = run(&mut s, "model.threads", json!({}));
+    assert!(
+        reopened["threads"].as_array().into_iter().flatten().any(|t| t["designation"] == "M10"),
+        "the modelled thread is listed after the model cache is adopted: {reopened}"
+    );
+}
+
 /// Before Unified support, an inch callout without a stored form was refused as metric.
 /// Opening it must not opt in; creating or explicitly editing that Thread records its series, UNC,
 /// which takes the place of the form.
