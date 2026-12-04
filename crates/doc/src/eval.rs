@@ -25364,7 +25364,7 @@ fn eval_sketch(
     lost_names: crate::project::LostNames,
 ) -> Result<()> {
     let anchor = crate::face_anchor::plane_face_anchor(plane);
-    let named: Vec<&str> = sketch.links.iter().filter(|l| !l.frozen).flat_map(|l| l.source.bodies()).collect();
+    let link_named: Vec<&str> = sketch.links.iter().filter(|l| !l.frozen).flat_map(|l| l.source.bodies()).collect();
     let link_bodies_known = |l: &solidcraft_sketch::Link| {
         link_reads_own_frames(l)
             || match &l.source {
@@ -25379,9 +25379,9 @@ fn eval_sketch(
     let anchor_bodies_only = !plane_outer_reads_geometry(plane)
         && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
         && sketch.links.iter().all(link_bodies_known)
-        && named.iter().all(|name| !name.is_empty() && st.body(name).is_some());
+        && link_named.iter().all(|name| !name.is_empty() && st.body(name).is_some());
     let fst = match anchor {
-        Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &named)?,
+        Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &link_named)?,
         Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
         // A sketch that reads no geometry (a fixed plane, no projections) needs no other
         // component's bodies moved into its frame: placing every body of a large
@@ -25395,7 +25395,8 @@ fn eval_sketch(
         }
         None => state_in_frame(doc, st, f.component)?,
     };
-    // A further placement a link reads is placed in its frame too (#9957).
+    // A further placement a link (or 3D wire constraint) reads is placed in its frame too (#9957).
+    let named = sketch.linked_bodies();
     let fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
         _ if named.is_empty() => fst,
         Some(Ok(frame)) => with_placed_copies(doc, st, fst, &frame, &named),

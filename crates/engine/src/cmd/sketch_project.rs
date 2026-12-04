@@ -801,7 +801,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let _ = doc.apply_text_values(&vals, sk);
     let raw = s.model.state_before(id);
     let attachment = attachment(&doc, id);
-    let named: Vec<&str> = sk.links.iter().flat_map(|l| l.source.bodies()).collect();
+    let named = sk.linked_bodies();
     let bodies_only = !pierces
         && sk.wires.is_empty()
         && sk.wire_constraints.is_empty()
