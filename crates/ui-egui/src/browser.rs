@@ -107,6 +107,54 @@ pub(crate) fn reveal_body(app: &mut SolveApp, body: &str) {
     find_in_tree(app, body);
 }
 
+/// Find in Browser for a component placement: show the Browser and open the rows down to it.
+pub(crate) fn reveal_occurrence(app: &mut SolveApp, path: &[u64]) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    find_occurrence_in_tree(app, path);
+}
+
+/// Find in Browser for a sketch: show the Browser and open the rows down to its Sketches folder.
+pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    if app.preferences.history_in_browser {
+        reveal_in_history(app, id);
+        return;
+    }
+    let Some(component) = app.session.doc.feature(id).map(|f| f.component) else { return };
+    let path = if component == 0 {
+        Vec::new()
+    } else {
+        app.session
+            .active_occurrence_path
+            .clone()
+            .filter(|_| app.session.active_component == component)
+            .unwrap_or_else(|| app.session.doc.first_path(component))
+    };
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    app.tree.reveal = None;
+    app.tree.reveal_source = None;
+    app.tree.reveal_occurrence = None;
+    app.tree.reveal_construction = None;
+    app.tree.reveal_feature = None;
+    app.tree.found = None;
+    open_found_item_rows(app, component, &path, "sketches", &id.to_string());
+}
+
+/// Show the Browser and open the root Joints folder.
+pub(crate) fn reveal_joints(app: &mut SolveApp) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    set_open(app, "c0", true, true);
+    set_open(app, "c0/joints", true, true);
+}
+
 /// What the last Find in Browser found.
 struct Found {
     /// The body, by its name in the world.
@@ -356,6 +404,8 @@ pub struct TreeState {
     pub picked_components: Vec<u64>,
     /// The last folder label clicked, for V; independent of the geometry selection.
     picked_folder: Option<FolderPick>,
+    /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
+    picked_view: Option<String>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<u64>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
@@ -501,6 +551,7 @@ impl TreeState {
 
     pub(crate) fn clear_folder_pick(&mut self) {
         self.picked_folder = None;
+        self.picked_view = None;
     }
 
     /// Open a row. A placement's row is noted open in `expanded` as well, because it starts
@@ -669,6 +720,45 @@ pub fn group_bodies(app: &SolveApp, id: u64) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether a group, the groups inside it and every item in them all show. If they do, Alt-click
+/// on the group's eye and the group's menu hide them all. If not, they show them all (#26012).
+pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    doc.browser_groups
+        .iter()
+        .filter(|g| doc.group_within(g.id, id))
+        .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)) && g.item_keys().all(|key| group_item_shown(app, g, key, placed)))
+}
+
+/// Whether a group's item shows itself (its own eye), by the key the group lists it under. In a
+/// placement (`placed`: the design's names and the placement's path) a body is the one that
+/// placement shows, under its placed name.
+fn group_item_shown(
+    app: &SolveApp,
+    g: &solidcraft_engine::doc::BrowserGroup,
+    key: &str,
+    placed: Option<(&solidcraft_engine::doc::WorldNames<'_>, &[u64])>,
+) -> bool {
+    let v = &app.session.visibility;
+    match (g.folder.as_str(), placed) {
+        ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
+        ("bodies", None) => !v.hidden_bodies.iter().any(|b| b == key),
+        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+        _ => key.parse().ok().and_then(|id| app.session.doc.feature(id)).is_none_or(|f| !v.hidden_origin.contains(&f.name)),
+    }
+}
+
+/// Show everything in a group, or hide it all when all of it shows, as one undo step (#26012).
+pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
+    let show = !group_contents_shown(app, id, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: u64) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -718,9 +808,19 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
+    // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
+    let label = if group_contents_shown(app, id, scope) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
+    let mut contents = Item::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
+    contents.tip = Some(tr!("browser.group_contents_tip").into());
+    v.push(contents);
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &group_bodies(app, id)));
     }
+    let path = scope_path(scope);
+    let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
+    v.push(Item::sep());
+    v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+    v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     v
 }
 
@@ -759,6 +859,14 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     v.push(Item::action("ui.showAll", "Show All", "eye"));
+    if matches!(folder, "bodies" | "sketches" | "construction") {
+        let path = scope_path(scope);
+        let fold_params =
+            if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
+        v.push(Item::sep());
+        v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+        v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
+    }
     v
 }
 
@@ -877,6 +985,21 @@ pub(crate) fn picked_group(app: &SolveApp) -> Option<u64> {
     find_group(app, id).map(|g| g.id)
 }
 
+/// The saved view whose row was clicked last, while that pick holds and the view exists: F2
+/// renames it.
+pub(crate) fn picked_view(app: &SolveApp) -> Option<String> {
+    let name = app.tree.picked_view.as_ref()?;
+    app.session.doc.named_views.iter().any(|v| v.name == *name).then(|| name.clone())
+}
+
+/// A saved view picked for F2 that was renamed from `old` to `new` stays picked under its new
+/// name, so F2 still renames it.
+pub(crate) fn follow_renamed_view(app: &mut SolveApp, old: &str, new: &str) {
+    if let Some(pick) = app.tree.picked_view.as_mut().filter(|pick| pick.as_str() == old) {
+        *pick = new.to_owned();
+    }
+}
+
 pub(crate) fn toggle_picked_folder(app: &mut SolveApp) -> bool {
     let Some(pick) = app.tree.picked_folder.as_ref().filter(|pick| pick.current(app)) else { return false };
     let key = pick.key.clone();
@@ -971,11 +1094,6 @@ pub(crate) fn publish_row_prefs(app: &SolveApp, ctx: &egui::Context) {
     });
 }
 
-/// With a dialog open a second click on a row picks again, so it never waits to rename.
-fn dialog_open(ui: &egui::Ui) -> bool {
-    ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_dialog_open"))).unwrap_or(false)
-}
-
 fn eye_left(ui: &egui::Ui) -> bool {
     ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_eye_left"))).unwrap_or(false)
 }
@@ -1065,7 +1183,7 @@ impl Hit {
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
 pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
     let Spec { key, item, drag, drops, accept } = spec;
-    let rename = if row.rename && !dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
+    let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
@@ -1360,8 +1478,12 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 /// They count as folded by hand: the next Find in Browser leaves them as they are.
 pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String]) {
     app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row));
+    let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
         set_open(app, key, false, open);
+        if !open && searching {
+            app.tree.search.close(key);
+        }
     }
 }
 
@@ -2095,7 +2217,7 @@ fn component_rows_inner(
     let active = app.session.active_component == id;
     let bodies = &cache.root_bodies;
     let visible = id == 0 || bodies.is_empty() || bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b));
-    let faded = app.session.active_component != 0 && !app.session.doc.component_within(id, app.session.active_component) && !active;
+    let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Component(id));
     let name = &root.name;
     let link = app.tree.links.get(id).cloned();
     let badges: &[&str] = if root.grounded { &["pin"] } else { &[] };
@@ -2206,6 +2328,7 @@ fn component_rows_inner(
         if !searching {
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
+            named_selection_rows(app, rows, d, acts);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -2287,7 +2410,7 @@ fn occurrence_rows_inner(
     let selected = on_screen
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
-    let faded = app.session.active_occurrence_path.as_ref().is_some_and(|p| !path.starts_with(p) && !p.starts_with(path));
+    let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     // A cut component has a dashed outline until Paste moves it.
     let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
@@ -2784,12 +2907,102 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
             start_inline_rename(app, crate::context_menu::RenameWhat::View(name.clone()), r.name_at());
         } else if r.double {
             restore_view(app, &name);
+        } else if r.clicked {
+            app.tree.picked_view = Some(name.clone());
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::NamedView { name }));
         }
     }
+}
+
+/// The Named Selections folder (#18716): each selection kept in the design, with buttons that
+/// select its items again and that replace them with the current selection. Drawn only while
+/// the design has one, so designs without any look as they did.
+fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if app.session.doc.named_selections.is_empty() {
+        return;
+    }
+    let key = "namedselections";
+    let open = is_open(app, key, true);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: solidcraft_ui_text::tr("ui.named_selections"), ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, true);
+    }
+    if !open {
+        return;
+    }
+    let select = solidcraft_ui_text::tr("ui.named_selection_select");
+    let update = solidcraft_ui_text::tr("ui.named_selection_update");
+    let names: Vec<String> = app.session.doc.named_selections.iter().map(|x| x.name.clone()).collect();
+    for (i, name) in names.into_iter().enumerate() {
+        let row_key = format!("namedselection:{i}");
+        let (select_target, update_target) = (format!("{row_key}:select"), format!("{row_key}:update"));
+        let actions = [
+            crate::ui_kit::TreeAction { icon: "select", hover_only: false, label: select, reason: None, target: &select_target },
+            crate::ui_kit::TreeAction { icon: "refresh", hover_only: false, label: update, reason: None, target: &update_target },
+        ];
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row { depth: depth + 1, icon: "select", label: &name, name: true, rename: true, actions: &actions, ..Default::default() },
+        );
+        if r.actions.contains(&select_target) || (r.double && !r.slow_rename) {
+            apply_named_selection(app, &name);
+        } else if r.actions.contains(&update_target) {
+            let _ = app.run("named_selection.update", json!({ "selection": name }));
+        } else if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Selection(name.clone()), r.name_at());
+        }
+        inline_rename(app, rows.ui(), r.name_at(), &name);
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::NamedSelection { name }));
+        }
+    }
+}
+
+/// Select a named selection's items again (#18716).
+pub fn apply_named_selection(app: &mut SolveApp, name: &str) {
+    let _ = app.run("named_selection.apply", json!({ "selection": name }));
+}
+
+/// Whether the menu of `target` offers Save Named Selection: the menu is the view's or a model
+/// item's, and something of the model is selected (not sketch geometry or a drawing's items).
+pub fn selection_savable(app: &SolveApp, target: &Target) -> bool {
+    // Only on the menu of the view or of a model item, not on folders, tools or the app bar.
+    matches!(
+        target,
+        Target::Viewport
+            | Target::Body { .. }
+            | Target::Sketch { .. }
+            | Target::Feature { .. }
+            | Target::Component { .. }
+            | Target::Occurrence { .. }
+            | Target::Group { .. }
+    ) && app
+        .session
+        .selection
+        .iter()
+        .any(|s| matches!(s, Sel::Occurrence { .. } | Sel::Body { .. } | Sel::Face { .. } | Sel::Edge { .. } | Sel::Feature { .. }))
+}
+
+/// The menu of a named selection.
+pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    let something = selection_savable(app, &Target::Viewport);
+    vec![
+        Item::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
+        Item::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
+            .with(json!({ "selection": name }))
+            .on_if(something),
+        Item::sep(),
+        Item::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
+        Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
+    ]
 }
 
 /// Turn the camera to a named view (a saved one or a standard one), animated.
@@ -2819,7 +3032,7 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
         Item::action("ui.restoreView", "Restore", "home").with(json!({ "view": name })),
         Item::action("ui.updateView", "Update to Current View", "perspective").with(json!({ "view": name })).on_if(saved),
         Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "view": name })).on_if(saved),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "view": name })).on_if(saved),
         Item::action("view.delete", "Delete", "delete").with(json!({ "view": name })).on_if(saved),
     ]
 }
@@ -3163,6 +3376,11 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
+    /// Trace Region: transient command values, synchronised with the shared interactive tolerance.
+    pub(crate) trace_tolerances: Vec<f64>,
+    /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
+    pub(crate) trace_active: Option<usize>,
+    pub(crate) trace_preview: std::sync::Arc<std::sync::Mutex<crate::browser_canvas::TracePreview>>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
     pub a: [f64; 2],
@@ -3197,6 +3415,9 @@ impl CanvasPanel {
             trace: false,
             points: Vec::new(),
             tolerance: 20.0,
+            trace_tolerances: Vec::new(),
+            trace_active: None,
+            trace_preview: Default::default(),
             depth: app.session.undo.len(),
             a,
             b,
@@ -3752,14 +3973,21 @@ fn folder_level(
             }
             cache::Row::Group(g) => g,
         };
-        if app.tree.search.hits().is_some_and(|h| !group.any_entry(&|e| h.row(at, fstatic, &e.key))) {
+        let (id, gkey) = (group.id, &group.key);
+        let group_matches = app.tree.search.hits().is_some_and(|h| h.group(at, fstatic, id));
+        let has_match_inside = app
+            .tree
+            .search
+            .hits()
+            .is_none_or(|h| group.any_entry(&|e| h.row(at, fstatic, &e.key)) || group.any_group(&|gid| h.group(at, fstatic, gid)));
+        if searching && !group_matches && !has_match_inside {
             continue;
         }
-        let (id, gkey) = (group.id, &group.key);
         let gopen = is_open(app, gkey, start_open);
         let gshown = !app.session.folder_hidden(gkey);
         let group_faded = faded || !gshown;
         let label = group.label.as_str();
+        let emphasis = app.tree.search.hits().filter(|_| group_matches).and_then(|h| h.span(label));
         // Keep the group's exact name in the label and show its item count in the muted
         // trailing count column, so a two-item group does not look like a duplicate "(2)" rename (#25301).
         let count = if render {
@@ -3790,14 +4018,15 @@ fn folder_level(
             },
             Row {
                 depth,
-                fold: Some(gopen),
+                fold: (!searching || has_match_inside).then_some(gopen),
                 eye: (!render || gopen).then_some(gshown),
                 icon: if render { "" } else { "folder" },
                 label,
                 name: true,
                 rename: true,
-                dim: group_faded || (render && !gopen) || searching,
+                dim: group_faded || (render && !gopen) || (searching && !group_matches),
                 count: &count,
+                emphasis,
                 mark: if acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None },
                 ..Default::default()
             },
@@ -3824,7 +4053,13 @@ fn folder_level(
         }
         inline_rename(app, rows.ui(), r.name_at(), &group.label);
         if r.eye {
-            toggle_folder(app, gkey);
+            // Alt-click (Option on macOS) shows or hides everything in the group (#26012).
+            // Ctrl-click stays Isolate, as on every other eye.
+            if rows.ui().input(|i| i.modifiers.alt) {
+                toggle_group_contents(app, id, prefix);
+            } else {
+                toggle_folder(app, gkey);
+            }
         }
         if r.hovered {
             acts.hover(group.entries().into_iter().flat_map(|e| &e.bodies));
@@ -3858,7 +4093,7 @@ fn folder_level(
                 },
             );
         }
-        if gopen {
+        if gopen && (!searching || has_match_inside) {
             folder_level(app, rows, comp, path, fstatic, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts);
         }
     }
@@ -3876,45 +4111,14 @@ fn order_before(top: &[BrowserEntry], dragged: &[BrowserEntry], before: Option<&
 
 pub(crate) fn start_inline_rename(app: &mut SolveApp, what: crate::context_menu::RenameWhat, row: NameAt) {
     if let Some(row_id) = row.row_id {
-        crate::context_menu::start_inline_rename(app, what, row.rect.map(|rect| rect.left_bottom()).unwrap_or_default(), row_id);
+        crate::row_rename::start(app, what, row_id, row.rect.map(|rect| rect.left_bottom()).unwrap_or_default());
     }
 }
 
-/// Edit a browser name in its row: Enter or leaving the box keeps the name, Escape cancels.
+/// Edit a browser name in its row ([`crate::row_rename::editor`]).
 pub(crate) fn inline_rename(app: &mut SolveApp, ui: &mut egui::Ui, row: NameAt, label: &str) {
-    let (Some(edit_rect), Some(row_id)) = (row.label_rect, row.row_id) else { return };
-    let editing = app.menu.rename.as_ref().is_some_and(|rename| rename.inline && rename.inline_id == Some(row_id));
-    if !editing {
-        return;
-    }
-    let Some(mut rename) = app.menu.rename.take() else { return };
-    ui.painter().rect_filled(edit_rect, 3.0, Tokens::get().field);
-    let id = ui.scope_id().with(("browser_rename", row_id));
-    let response = crate::ui_kit::inline_name(ui, edit_rect, id, &mut rename.text);
-    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-    crate::scenario::publish_handle(&format!("rename:{label}"), edit_rect.center());
-    let was_focused = rename.focused;
-    if !rename.focused {
-        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-            let end = rename.text.chars().count();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-            state.store(ui.ctx(), id);
-        }
-        response.request_focus();
-        rename.focused = true;
-    }
-    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let commit = ui.input(|i| i.key_pressed(egui::Key::Enter)) || (was_focused && response.lost_focus());
-    if escape {
-        // Dropping the state cancels the edit.
-    } else if commit {
-        // A refused name keeps the editor open, focused with the name selected.
-        if crate::context_menu::commit_rename(app, &rename).is_err() {
-            rename.focused = false;
-            app.menu.rename = Some(rename);
-        }
-    } else {
-        app.menu.rename = Some(rename);
+    if let (Some(edit_rect), Some(row_id)) = (row.label_rect, row.row_id) {
+        crate::row_rename::editor(app, ui, row_id, edit_rect, &format!("rename:{label}"));
     }
 }
 

@@ -3005,15 +3005,27 @@ fn net_moved_translation(
 ///
 /// `None`, and the cone used as it came, unless both are cones with apexes (not cylinders)
 /// without a procedural definition, the face's domain is inside `own`'s and not inside
-/// `new`'s, and the moved cone holds the face's domain and, at nine points of it, is `own`
-/// moved along its axis and lies on `new`'s own nappe, within `tolerance`.
+/// `new`'s, and the moved cone holds the face's domain and, over all of it, is `own`'s NURB
+/// moved by the shift at each parameter and lies within `tolerance` of `new`'s cone, on its own
+/// nappe, more than `tolerance` in radius from its apex. That is proved, nothing sampled
+/// (solidcore#3472): the moved cone against `own` at the same parameters by
+/// [`Cone::moved_parameter_gap`] (on the two NURBs, over `own`'s whole domain: the moved cone
+/// is built as a full turn, so on a cone that sweeps less, starts at another angle or was
+/// trimmed each parameter lands at another angle and it is not taken); its distance from
+/// `new`'s cone by [`implicit::off_surface_bound`] (the cone's equation in Bernstein form
+/// on its net cut to the face's domain), and `new`'s radius `r + t s` over that cut by
+/// [`implicit::cone_radius_floor`] (linear in the height, the cut in its control points'
+/// hull).
 ///
 /// [`Cone::create_offset_surface`]: crate::surface::cone::Cone::create_offset_surface
 /// [`Cone::moved_along_axis_to_apex`]: crate::surface::cone::Cone::moved_along_axis_to_apex
+/// [`Cone::moved_parameter_gap`]: crate::surface::cone::Cone::moved_parameter_gap
 ///
 /// # Errors
 ///
-/// Those of the apexes, the construction and the evaluations.
+/// Those of the apexes and the construction, of the moved cone's NURB form
+/// (`as_b_spline`) and of [`implicit::off_surface_bound`]'s and
+/// [`implicit::cone_radius_floor`]'s reading of its cut.
 fn moved_cone_past_its_apex(
     k: &Kernel,
     own: &Surface,
@@ -3021,7 +3033,8 @@ fn moved_cone_past_its_apex(
     face_domain: &crate::geom::extent2d::Extent2d,
     tolerance: f64,
 ) -> Result<Option<Surface>> {
-    use crate::geom::vector2d::Point2;
+    use crate::blend::fillet_section::station::as_b_spline;
+    use crate::boolean::topology_intersector::curved_strip::net_cut;
 
     if own.procedural_definition().is_some() || new.procedural_definition().is_some() {
         return Ok(None);
@@ -3041,43 +3054,44 @@ fn moved_cone_past_its_apex(
     if own_apex.is_cylinder || new_apex.is_cylinder {
         return Ok(None);
     }
-    let Some(implicit::Implicit::Cone {
-        origin,
-        axis,
-        radius,
-        tan_angle,
-    }) = AnalyticSupport::of(new).map(|label| label.implicit())
-    else {
+    let Some(equation) = AnalyticSupport::of(new).map(|label| label.implicit()) else {
         return Ok(None);
     };
+    if !matches!(equation, implicit::Implicit::Cone { .. }) {
+        return Ok(None);
+    }
     // `own` moved along its own axis by the distance between the apexes
     let own_axis = own_cone.rev.position.z_axis();
     let shift = (new_apex.point - own_apex.point).dot(own_axis);
     let Some(moved) = own_cone.moved_along_axis_to_apex(k, shift)? else {
         return Ok(None);
     };
+    // each of `own`'s parameters keeps its point, moved by the shift
+    if !own_cone
+        .moved_parameter_gap(&moved, shift)
+        .is_some_and(|gap| gap <= tolerance)
+    {
+        return Ok(None);
+    }
     let moved = Surface::from(moved);
     if !face_domain.is_contained_by(&moved.natural_uv_domain_with_nurb(k)?, EFF_ZERO) {
         return Ok(None);
     }
-    // it is: at nine points of the face's domain, `own`'s point moved by the shift, on
-    // `new`'s own nappe (where its radius `r + t X . a` is positive)
-    let (u, v) = (face_domain.u_interval(), face_domain.v_interval());
-    for s in [0.0, 0.5, 1.0] {
-        for t in [0.0, 0.5, 1.0] {
-            let uv = Point2::new(u.evaluate(s), v.evaluate(t));
-            let p = moved.evaluate_point(k, uv)?;
-            let from = own.evaluate_point(k, uv)? + shift * own_axis;
-            let x = p - origin;
-            let along = x.dot(axis);
-            let r = radius + tan_angle * along;
-            let off = (x - along * axis).length() - r;
-            if !(p.distance(from) <= tolerance && r > tolerance && off.abs() <= tolerance) {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(moved))
+    // it is, over the face's whole domain: the moved cone's net cut to it within
+    // `tolerance` of `new`'s cone, at heights where `new`'s radius `r + t X . a` is past
+    // `tolerance` (its own nappe)
+    let Some(form) = as_b_spline(k, &moved)? else {
+        return Ok(None);
+    };
+    let Some(cut) = net_cut(&form, face_domain) else {
+        return Ok(None);
+    };
+    // (borrowed: no knot fixup, the net certified is the cut itself)
+    let cut = BSplineSurface::from_nurb(cut, true);
+    let off = implicit::off_surface_bound(&cut, &equation, &form)?;
+    let least = implicit::cone_radius_floor(&cut, &equation, &form)?;
+    let holds = off.is_some_and(|d| d <= tolerance) && least.is_some_and(|r| r > tolerance);
+    Ok(holds.then_some(moved))
 }
 
 /// The face's own surface moved along its normal onto `given`'s plane, when `given` is a
@@ -5392,5 +5406,140 @@ mod tests {
                 "cut_z={cut_z}, distance={distance}: {lines:?}"
             );
         }
+    }
+
+    /// solidcore#3472: the cone a face is moved onto is taken as its own cone moved along
+    /// its axis to the apex only where that moved cone lies on it over the face's whole
+    /// domain, on its own nappe. A cone of radii 4 and 2 over a height of 2 (semi-angle 45°)
+    /// moved 2.9 toward its axis passes its apex (`2 − 2.9 cos 45° < 0`): its offset is
+    /// that moved cone, and is taken. The same offset turned by 1e-4 about the line through
+    /// its apex along the face's seam direction is not that cone: a point of the face a
+    /// quarter turn from the seam, about 4.2 from the apex along the cone (radius 3, 3
+    /// along the axis), lies about 4e-4 off it (more than 100 times the tolerance). At the
+    /// seam and half a turn from it the turn moves the cone along itself, so the points
+    /// there stay on it to about 1e-8, within the tolerance 1e-6, though the cone between
+    /// them does not.
+    #[test]
+    fn a_cone_turned_off_the_moved_cone_between_the_seam_and_its_opposite_is_not_taken() {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let tolerance = 1e-6;
+        let own =
+            Cone::create_canonical(&k, &Axis2Placement::IDENTITY, 4.0, 2.0, 2.0, false, false)
+                .unwrap();
+        let own = Surface::from(own);
+        let face_domain = own.natural_uv_domain_with_nurb(&k).unwrap();
+        let SurfaceKind::Cone(cone) = own.kind() else {
+            panic!("not a cone");
+        };
+        let offset = cone
+            .create_offset_surface(&k, -2.9, tolerance)
+            .unwrap()
+            .unwrap();
+        let apex = offset.apex(&k).unwrap().point;
+        let offset = Surface::from(offset);
+        assert!(
+            !face_domain
+                .is_contained_by(&offset.natural_uv_domain_with_nurb(&k).unwrap(), EFF_ZERO),
+            "the offset passes its apex inside the face"
+        );
+        assert!(
+            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+                .unwrap()
+                .is_some(),
+            "the offset is the moved cone"
+        );
+        // the seam's direction from the axis, the line the offset is turned about
+        let seam = own
+            .evaluate_point(&k, face_domain.evaluate(0.0, 0.5))
+            .unwrap();
+        let along = Vec3::new(seam.x, seam.y, 0.0).unitize().unwrap();
+        let (sin, cos) = (det::sin(1e-4), det::cos(1e-4));
+        // a turn by 1e-4 about `along`, through the apex: `x ↦ apex + R (x − apex)`
+        let turn = |v: Vec3| {
+            along * along.dot(v) + (v - along * along.dot(v)) * cos + along.cross(v) * sin
+        };
+        let origin = apex - turn(apex - Point3::ZERO);
+        let placement = Axis2Placement::new(origin, turn(Vec3::X), turn(Vec3::Y));
+        let mut turned = offset.clone();
+        turned.transform(&k, &placement, None).unwrap();
+        // how far the moved cone is from the turned one (all of it, not its truncated domain)
+        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+            .unwrap()
+            .unwrap();
+        let cone = AnalyticSupport::of(&turned).unwrap().implicit();
+        let off = |s: f64| {
+            cone.distance(
+                moved
+                    .evaluate_point(&k, face_domain.evaluate(s, 0.5))
+                    .unwrap(),
+            )
+        };
+        for s in [0.0, 0.5, 1.0] {
+            assert!(
+                off(s) <= tolerance,
+                "at the seam or opposite it ({s}): {}",
+                off(s)
+            );
+        }
+        let off = off(0.25);
+        assert!(off > 100.0 * tolerance, "a quarter turn on: {off}");
+        assert!(
+            moved_cone_past_its_apex(&k, &own, &turned, &face_domain, tolerance)
+                .unwrap()
+                .is_none(),
+            "the turned cone is taken as the moved one, {off} off it a quarter turn on"
+        );
+    }
+
+    /// solidcore#3472 (review): the moved cone is built as a full turn and reparameterised
+    /// onto the face's own NURB domain, so on a cone that sweeps less than a full turn (a
+    /// profile revolved by 90°) each parameter of the face lands at another angle: the moved
+    /// cone still lies on the given cone, but not at the face's points. Such a cone is taken
+    /// only where each of the face's parameters keeps its point, `own`'s point there moved by
+    /// the shift along the axis; here it does not (up to about 8 off), so the given cone is used as
+    /// it came, as before the bound.
+    #[test]
+    fn a_part_cone_moved_past_its_apex_is_taken_only_where_its_parameters_keep_their_points() {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let tolerance = 1e-6;
+        let mut cone = Cone::new_bounded(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            4.0,
+            2.0,
+            0.0,
+            90.0,
+            2.0,
+            false,
+            false,
+            false,
+        );
+        cone.make_nurb(&k).unwrap();
+        let axis = cone.rev.position.z_axis();
+        let own = Surface::from(cone.clone());
+        let face_domain = own.natural_uv_domain_with_nurb(&k).unwrap();
+        let offset = cone
+            .create_offset_surface(&k, -2.9, tolerance)
+            .unwrap()
+            .unwrap();
+        let shift = (offset.apex(&k).unwrap().point - cone.apex(&k).unwrap().point).dot(axis);
+        let offset = Surface::from(offset);
+        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance).unwrap();
+        if let Some(moved) = &moved {
+            for (s, t) in [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0), (1.0, 1.0)] {
+                let uv = face_domain.evaluate(s, t);
+                let at = moved.evaluate_point(&k, uv).unwrap();
+                let want = own.evaluate_point(&k, uv).unwrap() + shift * axis;
+                assert!(
+                    at.distance(want) <= tolerance,
+                    "at {uv:?} the moved cone is {} from the face's point moved by {shift}",
+                    at.distance(want)
+                );
+            }
+        }
+        assert!(moved.is_none(), "the part cone's moved cone is taken");
     }
 }

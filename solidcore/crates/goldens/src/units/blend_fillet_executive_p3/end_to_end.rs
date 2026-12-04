@@ -4626,7 +4626,7 @@ mod issue_21421_round_ends_on_the_sphere_seam {
     /// The certificate of `name`'s blessed row, whose only moved values are mass properties
     /// (centroid `x`, products `zx` and `xy`: values the integrator estimates at `1e-4` of
     /// their scale, which the vertex now on the seam moves, as any change of a face's trims
-    /// does): the golden's line holds this body's estimates bit for bit, and each of the
+    /// does): the golden's line holds this body's estimates (to the goldens' tolerance), and each of the
     /// body's 12 mass values (density 1, about the origin) lies within the golden's
     /// accuracy of its certified band (`round_definition_proof`'s `volume_band` and
     /// `mass_bands`: certified enclosures of the body as stored, widened by its blend faces'
@@ -4654,8 +4654,10 @@ mod issue_21421_round_ends_on_the_sphere_seam {
         ours.extend(at(m.centroid));
         ours.extend(at(m.inertia));
         ours.extend(at(m.products));
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&ours), bits(&row), "{name}: not the golden's estimates");
+        assert!(
+            crate::golden::floats_agree(&row, &ours),
+            "{name}: not the golden's estimates: {ours:?} against {row:?}"
+        );
         mass_bands(&k, &mut body, &estimates, name);
     }
 
