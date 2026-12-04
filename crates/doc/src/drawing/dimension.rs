@@ -391,6 +391,22 @@ pub enum EdgeEnd {
     End,
 }
 
+/// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
+/// version of it wrote, where `true` was the end the first edge runs to.
+fn end_of_first<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<EdgeEnd>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        End(EdgeEnd),
+        Runs(bool),
+    }
+    Ok(match Option::<Saved>::deserialize(d)? {
+        Some(Saved::End(end)) => Some(end),
+        Some(Saved::Runs(true)) => Some(EdgeEnd::End),
+        Some(Saved::Runs(false)) | None => None,
+    })
+}
+
 /// A point of a body: a corner, the end its named edges share, or with `centre` the centre of the
 /// circle or arc its one named edge is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -407,7 +423,7 @@ pub struct ModelPoint {
     /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
     /// whose vertices have no other edge): which end of the first named edge it is. Without it
     /// such a corner reads ambiguous, as it did before it was saved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
     pub end_of_first: Option<EdgeEnd>,
     /// As [`ModelEdge::path`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
