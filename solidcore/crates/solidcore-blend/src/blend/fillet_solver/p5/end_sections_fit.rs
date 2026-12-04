@@ -762,7 +762,8 @@ impl FilletSolver {
                             // exactly as itself (a cylinder, cone, sphere or torus) by its
                             // surface continued (not the fork's, which judges no end face
                             // that is not planar); any other is not judged
-                            let crossing = match plane_normal(k, target, g)? {
+                            let end_normal = plane_normal(k, target, g)?;
+                            let crossing = match end_normal {
                                 Some(normal) => {
                                     rail_at_end_plane(k, &curve, v_point, normal, approx_tol)?
                                 }
@@ -774,6 +775,15 @@ impl FilletSolver {
                             // offset of it (#15767)
                             let ball_slot = ball_over_face(target, solver.solver(), face)?;
                             for &(_, far) in &run {
+                                // a curved end face's run end where another blend of this
+                                // session ends (a corner's vertex) is where the two blends'
+                                // bands meet past their free ends: theirs to build in turns
+                                // (#22798, a sphere-trimmed block's top), not an open end the
+                                // end face's surface cuts (#26203)
+                                if end_normal.is_none() && context.corner_of_vertex(far)?.is_some()
+                                {
+                                    continue;
+                                }
                                 // #15767: a rail that leaves its face across a smooth edge
                                 // ending at P rolls on over that edge onto the face beyond
                                 // (`RailsFitTheirFaces`' rollover, `ProcessRollOver`): its
