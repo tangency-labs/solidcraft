@@ -83,17 +83,21 @@ impl Text {
     }
 }
 
-/// What a line of a dimension's layout is.
+/// What a line of a dimension's or a note's layout is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineRole {
     /// From near what it measures to past the dimension line.
     Extension,
     /// A dimension line or arc, from arrow tip to arrow tip, with any run-on to a text outside.
     Dimension,
+    /// A note's leader, from its arrow's tip through its elbow to its end by the text, its landing
+    /// included.
+    Leader,
 }
 
-/// Where a dimension's parts sit, centred on its view as its group is: its lines as laid out, before
-/// an arrowhead stops one at its base, a chain's shared extension line once.
+/// Where a dimension's or a note's parts sit, centred on its view as its group is (a note on a sheet,
+/// from the sheet's corner): its lines as laid out, before an arrowhead stops one at its base, a
+/// chain's shared extension line once.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub lines: Vec<(LineRole, Vec<Vec2>)>,
@@ -101,16 +105,18 @@ pub struct Layout {
     pub painted_dimension_lines: Vec<Vec<Vec2>>,
     /// Each arrowhead's tip and the unit direction it points in.
     pub arrows: Vec<(Vec2, Vec2)>,
-    /// Each set text's box: its cap height and measured width, as the arrows fit by, its corners
+    /// Each set text's box: its lines' height and measured width, as the arrows fit by, its corners
     /// in reading order: start and end on the line's side, then end and start on the far side. A
     /// text that isn't set has none.
     pub text_boxes: Vec<[Vec2; 4]>,
 }
 
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,
-/// and where they sit ([`Layout`]).
+/// and where they sit ([`Layout`]): laid out on its view's own axes, kept turned with the view.
 #[derive(Default)]
 struct Drawn {
+    /// Its view's turn, which what is laid out on the view's own axes is kept through.
+    turn: Turn,
     lines: Vec<Vec<Vec2>>,
     /// Each one's tip and the unit direction it points in.
     arrows: Vec<(Vec2, Vec2)>,
@@ -126,6 +132,7 @@ impl Drawn {
     /// layout as in the group. A chain's neighbours share an extension line, and a set's lines from
     /// its origin lie along each other.
     fn line(&mut self, role: LineRole, line: Vec<Vec2>) {
+        let line: Vec<Vec2> = line.into_iter().map(|p| self.turn.on(p)).collect();
         if !self.lines.iter().any(|other| covers(&line, other, SAME_POINT_MM)) {
             self.lines.retain(|other| !covers(other, &line, SAME_POINT_MM));
             self.laid.lines.retain(|(_, other)| !covers(other, &line, SAME_POINT_MM));
@@ -134,8 +141,10 @@ impl Drawn {
         }
     }
 
-    /// `text` centred on `centre`, running along `dir`, with its box when it is set.
+    /// `text` centred on `centre`, running along `dir`, with its box when it is set: placed again at
+    /// its turned spot, reading as it did ([`Turn::reading`]).
     fn text(&mut self, text: Text, centre: Vec2, dir: Vec2) {
+        let (centre, dir) = (self.turn.on(centre), self.turn.reading(dir));
         if !text.runs.is_empty() {
             self.laid.text_boxes.push(text_box(centre, dir, text.half));
         }
@@ -144,9 +153,15 @@ impl Drawn {
         self.why = self.why.take().or(text.why);
         self.pending |= text.pending;
     }
+
+    /// `arrows`, each its tip and the unit direction it points in.
+    fn arrows(&mut self, arrows: Vec<(Vec2, Vec2)>) {
+        let turn = self.turn;
+        self.arrows.extend(arrows.into_iter().map(|(tip, dir)| (turn.on(tip), turn.on(dir))));
+    }
 }
 
-/// A dimension on paper.
+/// A dimension or a note on paper.
 pub struct OnPaper {
     pub group: Group,
     /// The fonts its text uses, in no order, the same one perhaps more than once.
@@ -155,18 +170,28 @@ pub struct OnPaper {
     pub why: Option<String>,
     /// Whether its text isn't there only until the search for a font to fall back to answers.
     pub pending: bool,
-    /// Where its parts sit ([`Layout`]): a note's and a balloon's are empty.
+    /// Where its parts sit ([`Layout`]): a balloon's is empty.
     pub layout: Layout,
 }
 
-/// `dimension`, read as `resolved`, on the view through `frame` (centred on the view), its lines in
-/// `group` and its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to draw on the
-/// view: it wasn't found again, or it is a single point there.
-pub fn paper_group(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, group: LineGroup, lettering: &PaperFonts) -> Option<OnPaper> {
+/// `dimension`, read as `resolved`, on the view through `frame` (centred on the view, drawn turned by
+/// `rotation` degrees, [`solidcraft_doc::drawing::view::ResolvedView::drawn`]), its lines in `group` and
+/// its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
+/// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
+/// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
+pub fn paper_group(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    frame: &ViewFrame,
+    rotation: f64,
+    group: LineGroup,
+    lettering: &PaperFonts,
+) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| frame.to_paper(*p)).collect();
+    let turn = Turn::of(rotation);
+    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
     let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
-    let mut drawn = Drawn::default();
+    let mut drawn = Drawn { turn, ..Drawn::default() };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         ordinate(&on, *direction, dimension.offset_mm, resolved, &set, &mut drawn)?;
     } else {
@@ -176,10 +201,10 @@ pub fn paper_group(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
             }
-            drawn.arrows.extend(layout.arrows);
+            drawn.arrows(layout.arrows);
         }
     }
-    let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid } = drawn;
+    let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
     laid.arrows.clone_from(&arrows);
     for (tip, dir) in &arrows {
         lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
@@ -279,17 +304,25 @@ pub(crate) enum NotDragged {
 }
 
 /// The offset and text place that lay `dimension` out where `drag` puts it ([`pieces`] turned round),
-/// read as `resolved` on the view through `frame`, its text in the drawing's `lettering`: its text's
-/// centre at a [`Drag::Text`] point, its line through a [`Drag::Line`] one. A line drag keeps the
-/// text's place, but a radial one's text turns with its leader; an angle's offset keeps its sign.
+/// read as `resolved` on the view through `frame` (drawn turned by `rotation` degrees, as for
+/// [`paper_group`]), its text in the drawing's `lettering`: its text's centre at a [`Drag::Text`]
+/// point, its line through a [`Drag::Line`] one. A line drag keeps the text's place, but a radial
+/// one's text turns with its leader; an angle's offset keeps its sign. Worked out on the view's own
+/// axes, as its offset and text place are saved.
 pub(crate) fn dragged(
     dimension: &Dimension,
     resolved: &Resolved,
     frame: &ViewFrame,
+    rotation: f64,
     lettering: &PaperFonts,
     drag: Drag,
 ) -> Result<(f64, TextPlace), NotDragged> {
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| frame.to_paper(*p)).collect();
+    let turn = Turn::of(rotation);
+    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
+    let drag = match drag {
+        Drag::Text(p) => Drag::Text(turn.back(p)),
+        Drag::Line(p) => Drag::Line(turn.back(p)),
+    };
     let (offset, place) = (dimension.offset_mm, dimension.text);
     // The text's half size, which a linear one's lift above its line depends on.
     let half = || {
@@ -369,6 +402,50 @@ fn across_dragged(
         }
     }
     Err(NotDragged::BetweenEnds)
+}
+
+/// A view's turn on paper about its centre, as its picture is turned
+/// ([`solidcraft_doc::drawing::view::turn_sin_cos`]).
+#[derive(Clone, Copy)]
+struct Turn {
+    sin: f64,
+    cos: f64,
+}
+
+impl Default for Turn {
+    /// No turn.
+    fn default() -> Turn {
+        Turn::of(0.0)
+    }
+}
+
+impl Turn {
+    fn of(degrees: f64) -> Turn {
+        let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(degrees);
+        Turn { sin, cos }
+    }
+
+    /// A point or direction on the view's own axes, on paper.
+    fn on(self, p: Vec2) -> Vec2 {
+        if self.sin == 0.0 && self.cos == 1.0 {
+            return p;
+        }
+        Vec2::new(self.cos * p.x - self.sin * p.y, self.sin * p.x + self.cos * p.y)
+    }
+
+    /// A point on paper, on the view's own axes.
+    fn back(self, p: Vec2) -> Vec2 {
+        Turn { sin: -self.sin, ..self }.on(p)
+    }
+
+    /// A text's direction on paper: turned with the view, and reversed where the turn would leave it
+    /// reading backwards or upside down, so it still reads as it did. Its box keeps its centre.
+    fn reading(self, dir: Vec2) -> Vec2 {
+        let turned = self.on(dir);
+        // Whether a direction reads forward: the way [`LineCoords::forward`] turns a line to run.
+        let reads = |d: Vec2| LineCoords::forward(LinearDirection::Aligned, d).is_some_and(|line| line.along(d) > 0.0);
+        if reads(dir) && !reads(turned) { -turned } else { turned }
+    }
 }
 
 /// A line from `a` to `b` along `coords`, `across` from their middle. Its text is at its `place`, or

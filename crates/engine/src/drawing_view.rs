@@ -19,7 +19,6 @@ use std::sync::Arc;
 use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
-use solidcraft_doc::drawing::dimension::Dimension;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
@@ -828,7 +827,7 @@ pub fn measured<'a>(
         Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => Cow::Owned(sectioned(&set, cut)?),
         _ => set,
     };
-    let extents = measure(&set, &view.basis)?;
+    let extents = measure(&set, &view.drawn())?;
     Ok((set, extents))
 }
 
@@ -1026,11 +1025,12 @@ pub fn frame(basis: Plane, scale: Scale, model: &Aabb2, centre: Vec2, cmd: &str)
 
 /// The frame saved view `view` draws through, its middle at `centre` on paper: [`frame`]'s, the
 /// model's middle there, except a detail view's, whose boundary's centre is there, so the region
-/// it shows sits on its place whatever else the model holds.
+/// it shows sits on its place whatever else the model holds. Through its basis turned
+/// ([`ResolvedView::drawn`]); a detail view is never turned, nor drawn from a turned view.
 pub fn view_frame(view: &ResolvedView, model: &Aabb2, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
     match view.detail {
         Some(boundary) => ViewFrame::new(view.basis, view.scale.value, boundary.centre(), centre).map_err(|e| bad(cmd, e.to_string())),
-        None => frame(view.basis, view.scale.value, model, centre, cmd),
+        None => frame(view.drawn(), view.scale.value, model, centre, cmd),
     }
 }
 
@@ -1063,7 +1063,7 @@ pub fn on_sheet(s: &Session, drawing: &Drawing, id: u64, cmd: &str) -> Result<On
     on_sheet_from(&mut ViewSessions::new(s), drawing, id, cmd)
 }
 
-/// Where a saved view puts what it draws on its sheet ([`dimension_view_on_sheet`]).
+/// Where a saved view puts what it draws on its sheet ([`view_on_sheet`]).
 pub(crate) struct ViewOnSheet {
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
@@ -1073,23 +1073,25 @@ pub(crate) struct ViewOnSheet {
     pub size: Vec2,
     /// The line group its lines and records are drawn in.
     pub line_group: LineGroup,
+    /// Its turn on its sheet, in degrees anticlockwise: what is laid out on its own axes turns by it.
+    pub rotation: f64,
 }
 
-/// Where the view of `dimension` puts what it draws on its sheet, as the sheet draws it: its frame,
-/// centre, sheet size and line group, measured from where the design places its parts ([`on_sheet`];
-/// an occurrence move not captured yet is left out). A full section places what points at the model
+/// Where view `id` of `d` puts what it draws on its sheet, as the sheet draws it, for a dimension or a
+/// note on the view: its frame, centre, sheet size and line group, measured from where the design
+/// places its parts ([`on_sheet`]; an occurrence move not captured yet is left out). A full section places what points at the model
 /// as any view does; the edges its cut makes have no model references (#13046).
 /// A missing or unsupported view, or one with nothing to measure, returns
 /// [`crate::drawing_scene::NOT_DRAWN`]. A view that draws no model edges, a flat
 /// pattern view ([`no_model_edges`]), has no place for what points at the model
-/// ([`crate::drawing_scene::NO_PLACE`]).
-pub(crate) fn dimension_view_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, cmd: &str) -> std::result::Result<ViewOnSheet, &'static str> {
+/// ([`crate::drawing_scene::NO_PLACE`]). `points_at_model` says whether what asks does, as the
+/// sheet's rule reads it: a dimension always, a note when it has leaders.
+pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: bool, cmd: &str) -> std::result::Result<ViewOnSheet, &'static str> {
     use crate::drawing_scene::{NO_PLACE, NOT_DRAWN, designed};
-    let id = dimension.view;
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let view = d.resolve_view(id).map_err(|_| NOT_DRAWN)?;
-    if d.view(id).and_then(no_model_edges).is_some() {
+    if points_at_model && d.view(id).and_then(no_model_edges).is_some() {
         return Err(NO_PLACE);
     }
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {
@@ -1102,18 +1104,18 @@ pub(crate) fn dimension_view_on_sheet(s: &Session, d: &Drawing, dimension: &Dime
     else {
         return Err(NOT_DRAWN);
     };
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value })
+    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.
 pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cmd: &str) -> Result<OnSheet> {
     let view = drawn_view(sessions.placed, drawing, id).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(of) = &view.flat {
-        return flat_on_sheet(drawing, id, &flat(sessions.placed, of, cmd), cmd);
+        return flat_on_sheet(drawing, id, &flat(sessions.placed, of, view.rotation, cmd), cmd);
     }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
     let shown = shown_by(sessions, &view);
-    let measured = measured(&shown, &view).map(|(set, e)| (e, shows(&set, &view.basis, &e, view.reference_shown_percent)));
+    let measured = measured(&shown, &view).map(|(set, e)| (e, shows(&set, &view.drawn(), &e, view.reference_shown_percent)));
     placed(&view, measured, centre, cmd)
 }
 

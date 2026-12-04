@@ -24,8 +24,8 @@ const SAME_MOVE: f64 = 1e-7;
 /// display refinement ([`super::base_scene_key`]: a layer keeps the refinement it began with).
 #[derive(Clone)]
 pub(crate) struct SceneWorld {
-    world: Arc<ModelState>,
-    doc: Arc<Document>,
+    pub(super) world: Arc<ModelState>,
+    pub(super) doc: Arc<Document>,
     base: u64,
 }
 
@@ -418,7 +418,7 @@ mod tests {
         let base = app.session.doc.occurrences.iter().find(|o| o.id == dragged).map(|o| o.transform).unwrap();
         app.run("occurrence.move", json!({"occurrence": dragged, "base_transform": base, "translate": [4, 0, 0], "capture": false})).unwrap();
         assert!(drawable(&app), "a plain drag is drawn as a layer");
-        let at = solidcore_record::Vec3::new(2.5, 2.5, 5.0);
+        let at = solidcraft_kernel::api::record::Vec3::new(2.5, 2.5, 5.0);
         app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Stays".into(), at, count: 3 });
         assert!(!drawable(&app), "with isocurves shown the model is drawn whole");
     }

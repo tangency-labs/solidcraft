@@ -1692,6 +1692,7 @@ mod web {
                     canvas,
                     options,
                     Box::new(move |cc| {
+                        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
@@ -1865,6 +1866,9 @@ mod web {
 fn main() {
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
     // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
     // it answers the page's checks, previews and transforms, with no window, UI or GPU.
     if compute_worker::start() {

@@ -4,7 +4,7 @@
 //!
 //! The holes are read from the exact faces of the bodies as they are now, after mirrors,
 //! patterns and moves, whatever made them (a hole feature, a cut, a combine). Each body's round
-//! bores come from the kernel through [`solidcraft_kernel::hole_stacks`] (the same reading that
+//! bores come from the kernel through [`solidcraft_feature_holes::hole_stacks_route::hole_stacks`] (the same reading that
 //! finds the holes lining up through touching parts), one body at a time; here the bores that
 //! share an axis and meet end to end (a counterbore and the hole under it) are one hole, an end
 //! is open or closed by classifying points along the axis just past it (material within a
@@ -20,11 +20,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::persistent_name::FaceName;
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
+use solidcraft_feature_holes::hole_stacks_data::Options;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::hole_stacks::Options;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 
 use super::CommandSpec;
@@ -226,7 +226,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
 fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Result<Vec<Found>, String> {
     let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
-    let read = solidcraft_kernel::hole_stacks(&[b.body.record()], &options).map_err(|e| e.to_string())?;
+    let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[b.body.record()], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
     let bores: Vec<Bore> = read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth }).collect();
     if bores.is_empty() {

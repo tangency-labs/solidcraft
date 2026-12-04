@@ -32,6 +32,10 @@ pub(super) enum Tool {
     Edit(Option<u64>),
     Dimension(Option<u64>),
     Note(Option<u64>),
+    /// A feature control frame: the tool, or the editor of a placed one.
+    Gdt(Option<u64>),
+    /// A datum feature: the tool, or the editor of a placed one.
+    Datum(Option<u64>),
     PartsList(Option<u64>),
     Export,
     Detail,
@@ -42,7 +46,9 @@ impl Tool {
     pub(super) fn object(self) -> Option<u64> {
         match self {
             Self::Base | Self::Projected | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) => object,
+            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::Gdt(object) | Self::Datum(object) | Self::PartsList(object) => {
+                object
+            }
         }
     }
 
@@ -53,6 +59,8 @@ impl Tool {
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
             "drawing.note" => Some(Self::Note(None)),
+            "drawing.gdt" => Some(Self::Gdt(None)),
+            "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
@@ -67,6 +75,8 @@ impl Tool {
             Self::Edit(_) => tr!("ui.drawing_panel.edit"),
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
+            Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
+            Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
@@ -128,7 +138,9 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
     close
 }
 
-pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
+/// The tool's panel. A control that already works returns its command, which the caller runs
+/// (the panel only reads the app).
+pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option<(&'static str, serde_json::Value)> {
     let drawing = app.session.drawing("drawing.inspect").ok().map(|drawing| drawing.as_ref());
     let sheet = active_sheet(app);
     caption(ui, "ui.drawing_panel.planned");
@@ -137,9 +149,10 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Export | Tool::Detail => {}
-        Tool::PartsList(table) => parts_list(ui, drawing, sheet, table, &app.session.doc.name),
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail => {}
+        Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
+    None
 }
 
 fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
@@ -374,6 +387,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let Some((view, scale, style, from, inherited, flat, has_parent, exploded)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
+    // The press-in hardware holes a flat pattern view can have a callout of (#20112).
+    let holes = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
+        .unwrap_or_default();
+    let mut callout = None;
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
         view,
         scale: scale.to_string(),
@@ -447,6 +468,24 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 ui_kit::text(ui, tr!("ui.drawing_panel.too_many"), ui_kit::Text::Error("ui.drawing_panel.too_many"));
             }
         }
+        if !holes.is_empty() {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.press_in_hardware"));
+            // One button per callout: holes alike read the same ("2× FLUSH NUT M5") and a drawing calls out
+            // one of them, so a second button with the same words would only leave the user guessing which
+            // hole it is. `drawing.hardware_callout.add` still takes any hole by feature and copy.
+            let mut shown: Vec<&str> = Vec::new();
+            for (feature, copy, label) in &holes {
+                if shown.contains(&label.as_str()) {
+                    continue;
+                }
+                shown.push(label.as_str());
+                ui.push_id((feature, copy), |ui| {
+                    if ui_kit::button(ui, label.as_str(), Button::Normal).clicked() {
+                        callout = Some((*feature, *copy));
+                    }
+                });
+            }
+        }
         ui.separator();
         ui.horizontal(|ui| {
             let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
@@ -458,6 +497,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     });
     if cancel {
         return true;
+    }
+    if let Some((feature, copy)) = callout {
+        let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
+        if let Err(error) = app.run("drawing.hardware_callout.add", params) {
+            app.set_status(error, true);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
     }
     let mut settings = serde_json::Map::new();
     if let Ok(value) = edit.scale.trim().parse::<Scale>()
@@ -667,7 +714,14 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
     }
 }
 
-fn parts_list(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, selected: Option<u64>, source: &str) {
+/// A saved list's Press-in hardware box works now: ticking it returns `drawing.table.edit`.
+fn parts_list(
+    ui: &mut egui::Ui,
+    drawing: Option<&Drawing>,
+    sheet: Option<u64>,
+    selected: Option<u64>,
+    source: &str,
+) -> Option<(&'static str, serde_json::Value)> {
     let stored = drawing.and_then(|drawing| {
         drawing
             .tables
@@ -687,11 +741,16 @@ fn parts_list(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, 
                 fold: false,
                 purchased_contents: false,
                 mass: MassFormat::default(),
+                hardware: true,
             })
             .default_table(),
         )
     });
     let table = stored.map(|stored| &stored.table).or(fallback.as_ref());
+    // A list not drawn yet starts with its hardware rows; one saved says what it has.
+    let was = stored.is_none_or(|stored| matches!(&stored.kind, Kind::PartsList(list) if list.hardware));
+    let mut hardware = was;
+    let mut command = None;
     ui.add_enabled_ui(false, |ui| {
         choice(ui, tr!("ui.drawing_panel.model"), 0, &[source]);
         segments(
@@ -715,8 +774,19 @@ fn parts_list(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, 
             }
         }
     });
+    // Only a list that is drawn has a record to change; a new one starts with the rows.
+    ui.add_enabled_ui(stored.is_some(), |ui| {
+        ui_kit::checkbox(ui, tr!("ui.drawing_panel.press_in_hardware"), &mut hardware);
+    });
+    if let Some(stored) = stored.filter(|_| hardware != was) {
+        command = Some((
+            "drawing.table.edit",
+            serde_json::json!({"table": solidcraft_engine::doc::ids::encode(stored.id), "set": {"list": {"press_in_hardware": hardware}}}),
+        ));
+    }
     ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
     pending(ui, tr!("ui.drawing_panel.renumber"));
+    command
 }
 
 #[derive(Clone)]

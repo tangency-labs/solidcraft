@@ -108,8 +108,9 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     use crate::slicer_files;
     let Exported { bytes, ext, fell_back, bodies, laid } = export_bodies(s, r.cmd, &r.bodies, r.format)?;
     if let Some(copy) = &r.copy {
-        // The file the user keeps: named after the design, in their folder, and the slicer opens it.
-        let stem = slicer_files::copy_stem(&s.doc.name);
+        // The file the user keeps: named after the design (or the one body sent), in their folder,
+        // and the slicer opens it.
+        let stem = slicer_files::copy_stem(&s.doc.name, &bodies);
         let (file, numbered, version) = if copy.overwrite {
             let (file, numbered) =
                 slicer_files::write_copy(&copy.dir, &stem, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", copy.dir.display())))?;
