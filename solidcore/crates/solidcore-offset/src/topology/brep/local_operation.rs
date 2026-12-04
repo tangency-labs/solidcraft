@@ -702,21 +702,79 @@ pub fn local_operation(
     // (not upstream) a refusal or a failure leaves `b` as it came in, the caches its
     // surfaces had included (the operation runs on its copy), and the caller's
     // notification stores as they were; a panic puts them back too before it goes on, as
-    // `with_rollback_untouched` puts the body back
+    // `with_rollback_untouched` puts the body back.
+    //
+    // Try the input's own cone/cylinder seam parameterisations first, as `shell_brep_simple_reporting`
+    // tries `Clearance::Features` only after the unturned attempt is refused: a seam turned clear
+    // of a feature can meet another of the offset's limits where the input's seam did not, so
+    // every operation that already builds keeps its parameterisation and result unchanged.
+    let retry_surfaces = b
+        .face_list()
+        .iter()
+        .any(|&f| {
+            b.face(f)
+                .ok()
+                .and_then(|face| face.surface.as_ref())
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+        })
+        .then(|| surfaces.clone());
     let records = notifications.records.clone();
     let attributes = notifications.attributes.clone();
     let done = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications),
-            Result::is_ok,
+            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications, false),
+            |r| matches!(r, Ok(Some(()))),
         )
     }));
-    match done {
-        Ok(Ok(())) => Ok(()),
+    let refused = match done {
+        Ok(Ok(Some(()))) => return Ok(()),
+        Ok(Ok(None)) => {
+            *notifications.records = records;
+            *notifications.attributes = attributes;
+            return Err(broken(
+                "unturned local_operation_on returned None without cone-seam clearing",
+            ));
+        }
+        Ok(Err(e)) if e.is_unported_or_cancelled() => {
+            *notifications.records = records;
+            *notifications.attributes = attributes;
+            return Err(e);
+        }
+        Ok(Err(e)) => {
+            *notifications.records = records.clone();
+            *notifications.attributes = attributes.clone();
+            e
+        }
+        Err(panic) => {
+            *notifications.records = records;
+            *notifications.attributes = attributes;
+            resume_unwind(panic)
+        }
+    };
+    let Some(retry_surfaces) = retry_surfaces else {
+        return Err(refused);
+    };
+    let retry = catch_unwind(AssertUnwindSafe(|| {
+        b.with_rollback_untouched(
+            |b| local_operation_on(k, b, faces, retry_surfaces, &mut *notifications, true),
+            |r| matches!(r, Ok(Some(()))),
+        )
+    }));
+    match retry {
+        Ok(Ok(Some(()))) => Ok(()),
+        Ok(Ok(None)) => {
+            *notifications.records = records;
+            *notifications.attributes = attributes;
+            Err(refused)
+        }
         Ok(Err(e)) => {
             *notifications.records = records;
             *notifications.attributes = attributes;
-            Err(e)
+            if e.is_unported_or_cancelled() {
+                Err(e)
+            } else {
+                Err(refused)
+            }
         }
         Err(panic) => {
             *notifications.records = records;
@@ -726,14 +784,17 @@ pub fn local_operation(
     }
 }
 
-/// [`local_operation`] on the copy of `b` it edits.
+/// [`local_operation`] on the copy of `b` it edits. When `clear_cones` is `true`, turns
+/// periodic cone/cylinder seams clear first and returns `Ok(None)` without running the
+/// executive if no seam was turned.
 fn local_operation_on(
     k: &mut Kernel,
     b: &mut Brep,
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-) -> Result<()> {
+    clear_cones: bool,
+) -> Result<Option<()>> {
     // (not upstream) the input's standing, measured once before anything changes: the
     // final gate (`refuse_unsound`) holds the operation to what it adds
     let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
@@ -759,7 +820,9 @@ fn local_operation_on(
         }
     }
     clear_torus_tube_seams(k, b, &all_faces, &moving)?;
-    clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?;
+    if clear_cones && !clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)? {
+        return Ok(None);
+    }
     clear_sphere_poles(k, b, &all_faces, &moving, (faces, &given))?;
     // (not upstream) a sphere placed again can have a face split at its new seam: the list
     // is read again, so every face of the body has a surface below
@@ -967,7 +1030,8 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
-    refuse_unsound(k, b, &input)
+    refuse_unsound(k, b, &input)?;
+    Ok(Some(()))
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
@@ -1496,7 +1560,7 @@ fn clear_cone_seams(
     moving: &[FaceId],
     faces: &[FaceId],
     given: &mut [Option<Surface>],
-) -> Result<()> {
+) -> Result<bool> {
     use crate::geom::vector2d::Point2;
     use crate::math::{EFF_ZERO_DEG, PI};
     use crate::offset::shell_seams::{placement, turn_on_copy, Placement};
@@ -1507,6 +1571,8 @@ fn clear_cone_seams(
     const TURN: f64 = 2.0 * PI;
     const MIN_GAP_RAD: f64 = PI / 180.0;
     const CLEAR_EPS_RAD: f64 = 0.001 * TURN;
+
+    let mut turned_any = false;
 
     let make_uv = |ang: f64, lin: f64, swapped: bool| {
         if swapped {
@@ -1685,6 +1751,7 @@ fn clear_cone_seams(
                     None => None,
                 };
             if turn_on_copy(k, b, face, placed)?.is_none() {
+                turned_any = true;
                 if let (Some(idx), Some(turned_new)) = (given_index, replacement) {
                     if let Some(slot) = given.get_mut(idx) {
                         *slot = Some(turned_new);
@@ -1819,14 +1886,16 @@ fn clear_cone_seams(
             })();
             b.set_editing_enabled(editing);
             replaced?;
+            turned_any = true;
         }
         if let (Some(idx), Some(turned_new)) = (given_index, replacement) {
             if let Some(slot) = given.get_mut(idx) {
                 *slot = Some(turned_new);
+                turned_any = true;
             }
         }
     }
-    Ok(())
+    Ok(turned_any)
 }
 
 /// (not upstream, tangency-labs/solidcore#3478) Places the sphere of a kept face again, about

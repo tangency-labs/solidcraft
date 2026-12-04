@@ -5858,6 +5858,75 @@ mod drafts {
         }
     }
 
+    /// (solidcore#3476, solidcore#3477) A cylinder r 10 × 20 with a blind radial hole r 2 whose
+    /// mouth passes `1e-5` from the cylinder's `+x` seam builds both an outward offset (+0.5)
+    /// and a 3° draft about `z = 0`, matching the rotationally identical body whose hole sits
+    /// a quarter turn away from the seam (on `+y`) to within `1e-9` relative volume.
+    #[test]
+    fn hole_hair_off_seam_offset_and_draft_match_quarter_turn_away() {
+        all_fixes();
+        let make_part = |quarter_turn: bool| {
+            let cyl = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+            let off = 2.0 + 1e-5;
+            let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
+            let xf = if quarter_turn {
+                // Hole along +y from (-off, 6, 10): z -> +y, y -> -z, x -> +x (det +1).
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-off, 6.0, 10.0, 1.0],
+                ]
+            } else {
+                // Hole along +x from (6, off, 10): z -> +x, x -> -z, y -> +y (det +1).
+                [
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [6.0, off, 10.0, 1.0],
+                ]
+            };
+            hole.transform(&xf).unwrap();
+            crate::boolean::boolean(cyl, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let pick_outer = |b: &crate::Body| -> usize {
+            crate::pick::faces(b, &[[-10.0, 0.0, 10.0]], 1e-3)
+                .unwrap()
+                .unwrap()[0]
+        };
+        // Offset +0.5
+        let hair_off = make_part(false);
+        let ref_off = make_part(true);
+        let f_hair = pick_outer(&hair_off);
+        let f_ref = pick_outer(&ref_off);
+        crate::offset_faces(&hair_off, &order(&hair_off), &[f_hair], 0.5).unwrap();
+        crate::offset_faces(&ref_off, &order(&ref_off), &[f_ref], 0.5).unwrap();
+        assert!(hair_off.is_manifold_solid().unwrap());
+        assert_eq!(hair_off.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let (v_hair_off, v_ref_off) = (volume(&hair_off), volume(&ref_off));
+        assert!(
+            rel(v_hair_off, v_ref_off) < 1e-9,
+            "offset: {v_hair_off} vs {v_ref_off}"
+        );
+        // Draft 3 deg
+        let hair_dr = make_part(false);
+        let ref_dr = make_part(true);
+        let f_hair = pick_outer(&hair_dr);
+        let f_ref = pick_outer(&ref_dr);
+        let angle = 3.0 * PI / 180.0;
+        draft(&hair_dr, &order(&hair_dr), &[f_hair], [0.0; 3], Z, Z, angle).unwrap();
+        draft(&ref_dr, &order(&ref_dr), &[f_ref], [0.0; 3], Z, Z, angle).unwrap();
+        assert!(hair_dr.is_manifold_solid().unwrap());
+        assert_eq!(hair_dr.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let (v_hair_dr, v_ref_dr) = (volume(&hair_dr), volume(&ref_dr));
+        assert!(
+            rel(v_hair_dr, v_ref_dr) < 1e-9,
+            "draft: {v_hair_dr} vs {v_ref_dr}"
+        );
+    }
+
     /// A boss r 10 about (20, 20), z 10 to 20, drawn as two faces: a circle extruded as two
     /// half arcs, so its wall is split along the rulings through (10, 20) and (30, 20) and its
     /// top has a vertex on each, where the two wall faces and the top meet.
