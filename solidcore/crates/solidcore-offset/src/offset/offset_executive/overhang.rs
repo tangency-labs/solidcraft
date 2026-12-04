@@ -121,8 +121,8 @@ fn edge_on_plane(k: &Kernel, b: &Brep, e: EdgeId, on: Point3, n: Vec3, tol: f64)
 /// The first point of `b` where a feature standing on one of the `open` faces overhangs a face
 /// tangent to it (see the module notes): a vertex of an open face O on a plane where a face P
 /// on O's plane facing away from it meets a face N, beside P, whose normal there is O's; or,
-/// overhanging within the tolerance, where a face S beside O meets such a face N along an edge
-/// on O's plane. `None` where there is none.
+/// overhanging within the tolerance, where a face S beside O, not tangent to it there, meets
+/// such a face N along an edge on O's plane. `None` where there is none.
 ///
 /// # Errors
 ///
@@ -167,6 +167,8 @@ pub(super) fn overhang_on_opening(
             }
             // overhanging within the tolerance: S standing on O, its foot on N along an edge on
             // O's plane
+            // (a point or normal that cannot be evaluated, such as on a blend whose definition is
+            // not enclosed, is not taken as this shape: the shell goes on as without this check)
             for &s in &at {
                 if s == o || open.contains(&s) || !share_an_edge(b, s, o)? {
                     continue;
@@ -175,20 +177,26 @@ pub(super) fn overhang_on_opening(
                     if n == o || n == s || open.contains(&n) {
                         continue;
                     }
-                    let shared = shared_edges(b, s, n)?;
-                    if shared.is_empty() {
+                    let mut foot_on_plane = false;
+                    for e in shared_edges(b, s, n)? {
+                        if matches!(edge_on_plane(k, b, e, on_o, out_o, tol), Ok(true)) {
+                            foot_on_plane = true;
+                            break;
+                        }
+                    }
+                    if !foot_on_plane {
                         continue;
                     }
-                    let Some(out_n) = outward_normal_at(k, b, n, v)? else {
+                    // N tangent to O there, and S standing on O at an angle: a face tangent to
+                    // O there (a round of O's own edge, a blended corner's patch) is no feature
+                    // standing on it
+                    let (Ok(Some(out_s)), Ok(Some(out_n))) =
+                        (outward_normal_at(k, b, s, v), outward_normal_at(k, b, n, v))
+                    else {
                         continue;
                     };
-                    if out_n.dot(out_o) < parallel {
-                        continue;
-                    }
-                    for e in shared {
-                        if edge_on_plane(k, b, e, on_o, out_o, tol)? {
-                            return Ok(Some(b.vertex(v)?.point));
-                        }
+                    if out_n.dot(out_o) >= parallel && out_s.dot(out_o).abs() < parallel {
+                        return Ok(Some(b.vertex(v)?.point));
                     }
                 }
             }
