@@ -72,6 +72,8 @@ component.properties              component properties
 component.relink                  component links
 component.rename                  a component name
 component.replace_with_link       component links
+component.set_color               component colours: crates/engine/src/view_display_tests.rs and crates/engine/src/schema/component_tests.rs
+component.set_link_parameters     component links; tested in crates/engine/src/cmd/generator_tests.rs
 component.show_history            the History bar: which features it lists
 component.unlock                  component locking
 component.update_links            component links
@@ -134,6 +136,17 @@ drawing.fill.delete               a drawing fill: crates/engine/src/cmd/drawing_
 drawing.fill.edit                 a drawing fill: crates/engine/src/cmd/drawing_tests.rs
 drawing.fill.inspect              a drawing fill: crates/engine/src/cmd/drawing_tests.rs
 drawing.fill.profiles             drawing profile choices: crates/engine/src/cmd/drawing_tests.rs
+drawing.gdt.choices               a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.datum.add             a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.datum.edit            a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.datum.inspect         a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.datum.remove          a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.frame.add             a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.frame.edit            a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.frame.inspect         a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.frame.remove          a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.gdt.standard              a drawing: GD&T annotations, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+drawing.hardware_callout.add      a drawing: tested in crates/engine/src/cmd/drawing_hardware_callout_tests.rs
 drawing.hole_callout              a drawing: tested in crates/engine/src/cmd/hole_callout_tests.rs
 drawing.image.add                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.inspect                   a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -225,6 +238,7 @@ file.open_in_easyprint            hands the file to another program
 file.package                     one .sc with every linked design, with or without history: tested in crates/engine/src/cmd/component_extract.rs and crates/engine/src/cmd/edit_tests.rs
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
 file.save                         saving the design
+file.save_all                     saving every open design: tested in crates/engine/src/cmd/file.rs and crates/ui-egui/src/save_job.rs tests
 file.save_as                      saving the design
 file.save_mesh                    saving a display mesh
 file.send_to_slicer               hands the file to a slicer
@@ -279,6 +293,12 @@ frame.profile.properties          a profile's section properties from the librar
 frame.remove_member               removes a tube from a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.rotate_member               turns a member about its own axis; tested in crates/engine/src/cmd/frame_tests.rs
 frame.trim                        frame member ends; tested in crates/engine/src/cmd/frame_tests.rs
+generator.check                   runs a package's declared examples in scratch designs: crates/engine/src/cmd/generator_tests.rs
+generator.code                    prints parameters as an ordering code: crates/engine/src/cmd/generator_tests.rs
+generator.insert                  an ordering code inserted as a parametric part: crates/engine/src/cmd/generator_tests.rs
+generator.list                    lists installed generator packages: crates/engine/src/generator/tests.rs and crates/engine/src/cmd/generator_tests.rs
+generator.parse                   reads an ordering code against a package, no geometry: crates/engine/src/generator/tests.rs and crates/engine/src/cmd/generator_tests.rs
+generator.template                tries a field template alone: crates/engine/src/cmd/generator_tests.rs and crates/engine/src/generator/code_template_tests.rs
 inspect.accessibility             display analysis: shading
 inspect.analysis                  display analysis: which one is on
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
@@ -368,6 +388,7 @@ parameters.graph                  parameter bookkeeping; a value change that reb
 parameters.import                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.name_driven            parameter bookkeeping: names a driven dimension; tested in crates/engine/src/cmd/parameters_tests.rs
 parameters.rename                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parts.library                     a listing of the parts library
@@ -459,7 +480,8 @@ render.status                     rendering: images, cameras, stages
 render.surface.import             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.list               rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.remove             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
-scan.align                        rigid 3-2-1 scan placement; tested in crates/mesh-fit/src/scan_frame.rs, crates/mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
+route.check                       a motion analysis report: crates/engine/src/cmd/motion_tests.rs
+scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes
 select.clear                      the selection
@@ -467,6 +489,7 @@ select.edge_loop                  the selection; crates/engine/src/cmd/edit_test
 select.filter                     the selection
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
+select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
@@ -479,8 +502,8 @@ settings.profile.import           settings profiles: preferences saved, applied 
 settings.profile.list             settings profiles: preferences saved, applied and shared
 settings.profile.rename           settings profiles: preferences saved, applied and shared
 settings.profile.save             settings profiles: preferences saved, applied and shared
-shaft_spline.insert               crates/engine/src/cmd/shaft_spline_tests.rs (volumes and faces against hand-derived values) and the tooth outline tests in crates/features-shaft-spline/src/tests.rs
-sheet.bead                        formed beads pressed into a panel: crates/engine/src/cmd/sheet_surface_bead_tests.rs and crates/develop/src/flat/bead_tests.rs
+shaft_spline.insert               crates/engine/src/cmd/shaft_spline_tests.rs (volumes and faces against hand-derived values) and the tooth outline tests in crates/feature-shaft-spline/src/tests.rs
+sheet.bead                        formed beads pressed into a panel: crates/engine/src/cmd/sheet_surface_bead_tests.rs and crates/feature-sheet-metal/src/flat/bead_tests.rs
 sheet.convert                     every face a panel: crates/engine/src/cmd/sheet_surface_convert_tests.rs and sheet_convert_tests.rs (thin solids are sheet.recognize, which the convert-named cases here run)
 sheet.corner_join                 named flange sources, overlap modes and atomic refusal: crates/doc/src/sheet_surface_features.rs
 sheet.hardware                    a hole in a sheet's flat, no kernel operation of its own: crates/engine/src/cmd/sheet_surface_cut_tests.rs and crates/ui-egui/src/dialogs_sheet_tests.rs
@@ -555,6 +578,11 @@ sketch.fillet                     2D sketch only (the sketch solver and engine t
 sketch.finish_auto_constrain      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.freeze_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.glyphs                     2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.close                2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.make                 2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.open                 2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.properties           2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.group.ungroup              2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.infinite                   2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.insert_airfoil             2D sketch only; tested in crates/engine/src/cmd/sketch_import.rs (its file reader in crates/io/src/airfoil.rs, its bounds in solidcore-ops curve_fit)
 sketch.insert_dxf                 2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -609,8 +637,8 @@ sketch.trim                       2D sketch only (the sketch solver and engine t
 sketch.trim.path                  2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.unlink_curve_group         2D sketch only (crates/engine/src/cmd/sketch_constraints_tests.rs: unlink_curve_group_removes_one_curve_and_relinks_the_rest); no kernel operation
 sketch.update_references          projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
-solid.cam                         parametric radial lift cam; tested in crates/engine/src/cmd/cam_tests.rs (analytical volumes and kinematics) and crates/features-cam/src/lib.rs
-solid.cell_grid                   crates/engine/src/cmd/cell_grid_tests.rs (volumes against hand-derived values) and the planner tests in crates/features-cell-grid/src/tests.rs
+solid.cam                         parametric radial lift cam; tested in crates/engine/src/cmd/cam_tests.rs (analytical volumes and kinematics) and crates/feature-cam/src/lib.rs
+solid.cell_grid                   crates/engine/src/cmd/cell_grid_tests.rs (volumes against hand-derived values) and the planner tests in crates/feature-cell-grid/src/tests.rs
 solid.dogbone                     inside-corner reliefs; tested in crates/engine/src/cmd/dogbone_tests.rs (and solidcore's and solidcore-ops' dogbone unit tests)
 solid.finger_joint                finger-joint geometry and command behavior: crates/engine/src/cmd/finger_joint_tests.rs
 solid.loft.handles                read-only query of what the app draws to edit a loft's shape (crates/engine/src/cmd/features_more_tests.rs: the_square_to_circle_loft_shows_four_connectors_on_both_sections); builds no body

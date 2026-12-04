@@ -45,8 +45,10 @@ dialog opens. Type 20 and press Enter. Everything after it (shell, fillet, hole 
 rebuilds on the taller block. The Extrude window's **Name** row (the first one) shows what the
 feature is called, the name it will get while you make it: type another to name it yourself, or
 change it when editing (the rename is a step of its own to undo; a name another feature has is
-refused). Left blank it keeps the default name. Right-click › Rename (F2) on the timeline does
-the same for any feature.
+refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face and
+Mirror windows have a **Name** row while you make the feature too: leave it empty for the
+default. Editing, every feature window has one, and Right-click › Rename (F2) on the timeline
+does the same.
 
 <video src="../media/features/edit.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Double-clicking Extrude1 on the timeline, changing its distance to 20: the shell, fillet, hole and pattern rebuild"></video>
 
@@ -89,11 +91,22 @@ face), **New Body** when it would be a separate piece, and **Cut** when it goes 
 (Extrude) or lies inside one (Revolve and the Box, Cylinder, Sphere and Torus). The window finds
 out by running the Join on a copy of the design in the background, so its choice is what OK
 makes; it changes only when that check is in, and OK waits for it. An operation you pick stays,
-and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body. Only
-shown bodies take part: with some bodies hidden, the feature names the shown ones as its targets,
-so a hidden body is never joined or cut, and showing it again later changes nothing.
+and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body.
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
+
+**Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
+Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
+those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
+whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+the other features, leave it empty. Until you pick or remove a body there, the box follows your
+other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
+body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
+intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
+bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
+or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
+shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
+nothing.
 
 A Join you pick whose material touches none of its target bodies still joins it, to the first
 one as a separate piece, and the feature's warning says so: "`Body1` is now in 2 separate
@@ -137,6 +150,16 @@ existing picks. With the setting off, picks only add profiles.
 **To Object** and **From Object** also take a point that isn't on the model: hover a sketch line
 or an edge and click one of the points that light up, its ends or its middle (a hole's centre
 too), the way Move's points are picked. So an extrude can end where two sketch lines meet.
+
+A Join **To Object** joins the body it runs to only when that body is one of its **Target
+Bodies**. Picking the To Object puts that body in the box, so you can see it. Take it out of the
+box and it stays a separate body that only sets where the extrusion ends, as long as another body
+is still in the box: an empty box is All, which joins every body the extrusion touches, the To
+body too. A hidden body is not put
+in. With **Two Sides**, each side whose extent is To Object puts its own body in the box, and
+each can be taken out on its own. A Join To Object saved by an earlier release joins the bodies it
+runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
+which shows those bodies in **Target Bodies** too.
 
 Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
 `to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the
@@ -271,7 +294,8 @@ start **Cylinder**: it stands where you clicked, and the window has **Reference 
 **Reference 2**. Pick one or two straight edges of that face; each gets a **Distance**, measured
 from where you clicked, which you can also type in the window or in its box on the canvas. The
 cylinder's base centre then follows the edges when the part changes, and the distances are
-parameters like its radius. Edit Feature picks the edges again.
+parameters like its radius. Edit Feature picks the edges again. A **Cone** takes its face and
+reference edges in the same way, and so does its base centre.
 
 A **Hole** with **Single** placement drills where you pick a planar face. A pick on or near a
 point of a shown sketch that lies on that face, such as a circle's centre, places the hole
@@ -370,6 +394,11 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "type": "curvature"}}
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
+
+**Two distances** gives each adjacent face its own setback on straight edges between
+planes and circular rims between a cylinder and its cap. The conic is tangent to both
+faces and becomes circular when the distances are equal. Distance 1 starts on the
+more upward-facing face. **Flip sides** exchanges the two setbacks.
 
 To round several edges at different radii in one fillet (where rounding them one after another
 cannot meet at their shared corners), scripts give `edge_radii`: one radius per picked edge, in

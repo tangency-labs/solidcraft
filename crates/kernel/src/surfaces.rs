@@ -1949,8 +1949,9 @@ fn closed_sections(
                 .iter()
                 .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect())
                 .collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs, pieces }
         })
         .collect();
     Ok((out, reversed))
@@ -1998,8 +1999,9 @@ fn open_sections(
         .zip(runs)
         .map(|((plane, segs, _), runs)| {
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| segs.get(*i).map(|(_, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect() }
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: segs.into_iter().map(|(s, _)| s).collect(), pieces }
         })
         .collect())
 }
@@ -2287,8 +2289,9 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 Vec::new()
             };
             let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| sec.items.get(*i).map(|(_, _, k)| *k)).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
-            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs }
+            crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs, pieces }
         })
         .collect())
 }

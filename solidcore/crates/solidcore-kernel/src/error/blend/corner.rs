@@ -17,8 +17,6 @@ use crate::error::{ErrorKind, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CornerShape {
-    /// A corner of four edges whose two blended edges are next to each other round the vertex.
-    AdjacentBlendedEdges,
     /// A bevel corner (every edge blended, the blends not blending) of other than three edges.
     BevelNotOfThreeEdges,
     /// A blended edge use the walk round the vertex left out of the ring of the corner's
@@ -46,6 +44,10 @@ pub enum CornerShape {
     /// the ring keeps one use of each edge, so an edge that meets the vertex twice stands
     /// between edges that are not on one face.
     RingEdgesShareNoFace,
+    /// A corner of four edges, two next to each other blended, where one face lies between
+    /// more than one pair of the ring's edges: the vertex does not have the four faces the
+    /// mitre onto the end face reads (the shared face, each blend's other face, the end face).
+    RingFaceRepeated,
     /// A Roll-over's cap across the cliff's tangent seam whose end face cannot take the side
     /// face's extended surface (the other side edge does not lie on it): the cap is closed
     /// only by that end patch.
@@ -53,6 +55,9 @@ pub enum CornerShape {
     /// A Join whose one edge between the blends on a side does not meet the first blended
     /// edge in a loop of either of its faces.
     SideEdgeNotBesideBlend,
+    /// An end cap with more than three boundary edges whose end surface failed the
+    /// extension check; the three-sided default patch cannot close that boundary.
+    WideCapEndFaceNotExtended,
 }
 
 impl CornerShape {
@@ -65,7 +70,6 @@ impl CornerShape {
     )]
     pub const fn upstream_status(self) -> i32 {
         match self {
-            Self::AdjacentBlendedEdges => SM_ERR,
             Self::BevelNotOfThreeEdges => SM_ERR,
             Self::BlendedEdgeOffRing => SM_ERR,
             Self::EdgeNotBetweenTwoFaces => SM_ERR,
@@ -75,8 +79,10 @@ impl CornerShape {
             Self::NoConvexSideEdge => SM_ERR_NULL_POINTER,
             Self::RingEdgeOffClosedBlendFaces => SM_ERR,
             Self::RingEdgesShareNoFace => SM_ERR_NULL_POINTER,
+            Self::RingFaceRepeated => SM_ERR,
             Self::SeamCapEndFaceNotExtended => SM_ERR,
             Self::SideEdgeNotBesideBlend => SM_ERR_NULL_POINTER,
+            Self::WideCapEndFaceNotExtended => SM_ERR,
         }
     }
 }
@@ -307,6 +313,44 @@ pub enum CornerStep {
     /// A centre of the ball an End's rail is sized by does not drop onto the fillet's
     /// other face. Not found.
     EndCentreOffOtherFace,
+    /// The three-surface solve from the vertex found no common point of the two rounds'
+    /// surfaces and the surface of the face between their other faces (a foot not found, a
+    /// solve that did not converge, or a point farther than the tolerance from a surface):
+    /// where the crease of the mitre at a vertex of four edges ends is not known. Not found.
+    EndFaceMitreCreaseEndNotFound,
+    /// The common point found for the two rounds' surfaces and the surface of the face
+    /// between their other faces, at a vertex of four edges, is not inside that face, strictly
+    /// inside both rounds' surfaces and on the vertex's side of the rails' crossing; no other
+    /// common point is looked for. Unsupported.
+    EndFaceMitreCreaseEndOffEndFace,
+    /// A round's rail on its other face crosses the other round's surface, at their crossing
+    /// nearest the vertex, inside that face, short of the face between the rounds' other
+    /// faces: the crease of the two rounds at a vertex of four edges leaves that round across
+    /// its rail before it reaches that face. Unsupported.
+    EndFaceMitreCreaseLeavesRound,
+    /// As [`Self::EndFaceMitreRailsDoNotCrossAhead`], where the two rounded edges leave the
+    /// vertex along one tangent, within the blend's tangency tolerance: the face the rounds
+    /// share closes to a cusp there. Unsupported.
+    EndFaceMitreEdgesTurnBack,
+    /// A round mitred at a vertex of four edges has a rail whose end was not found on the
+    /// edge between its other face and the face the mitre ends on, within that edge's own
+    /// span: the rail's solve found no crossing (which includes one that did not converge),
+    /// or placed the end past the edge's end or on the next edge between the same two faces.
+    /// Unsupported.
+    EndFaceMitreRailMissesSideEdge,
+    /// The rails of two rounds at a vertex of four edges, to second order at the vertex, have
+    /// no crossing on the face the rounds share ahead of the vertex along both rounded
+    /// edges (the edges not tangent there): no crossing to mitre on. Unsupported.
+    EndFaceMitreRailsDoNotCrossAhead,
+    /// As [`Self::EndFaceMitreRailsDoNotCrossAhead`], where the two rounded edges run on into
+    /// each other at the vertex (their tangents leave it in opposite senses, parallel within
+    /// the blend's tangency tolerance): the two rounds would meet in a step on the face
+    /// between their other faces, which is not built. Unsupported.
+    EndFaceMitreRailsRunOn,
+    /// Two rounds sharing a face at a vertex of four edges where a side edge is not of the
+    /// rounds' convexity: of the other, or smooth (the test is of the sign alone).
+    /// Unsupported.
+    EndFaceMitreSideEdgeOtherConvexity,
     /// The side edge's far end does not drop onto the base surface of the fillet's offset
     /// on the side face, where the End's ball is sized. Not found.
     EndPointOffBaseSurface,
@@ -451,6 +495,14 @@ impl CornerStep {
             Self::ChamferSurfaceOffEdgeLine => ErrorKind::Unsupported,
             Self::CommonFaceNotPlanar => ErrorKind::NotWithinTolerance,
             Self::EndCentreOffOtherFace => ErrorKind::NotFound,
+            Self::EndFaceMitreCreaseEndNotFound => ErrorKind::NotFound,
+            Self::EndFaceMitreCreaseEndOffEndFace => ErrorKind::Unsupported,
+            Self::EndFaceMitreCreaseLeavesRound => ErrorKind::Unsupported,
+            Self::EndFaceMitreEdgesTurnBack => ErrorKind::Unsupported,
+            Self::EndFaceMitreRailMissesSideEdge => ErrorKind::Unsupported,
+            Self::EndFaceMitreRailsDoNotCrossAhead => ErrorKind::Unsupported,
+            Self::EndFaceMitreRailsRunOn => ErrorKind::Unsupported,
+            Self::EndFaceMitreSideEdgeOtherConvexity => ErrorKind::Unsupported,
             Self::EndPointOffBaseSurface => ErrorKind::NotFound,
             Self::EndRailNotPastSideEdge => ErrorKind::NotWithinTolerance,
             Self::EndSideEdgeChainBroken => ErrorKind::NotFound,
@@ -511,6 +563,14 @@ impl CornerStep {
             Self::ChamferSurfaceOffEdgeLine => "a chamfer's surface does not hold a corner edge's exact line within the corner's tolerance",
             Self::CommonFaceNotPlanar => "the Mixed corner's common face is not planar to the corner's tolerance",
             Self::EndCentreOffOtherFace => "a centre of the End's sizing ball does not drop onto the fillet's other face",
+            Self::EndFaceMitreCreaseEndNotFound => "where the crease of two rounds mitred at a vertex of four edges ends was not found: the solve for the common point of the two rounds' surfaces and the face between their other faces, started from the vertex, found none (this says nothing of the rounds' sizes)",
+            Self::EndFaceMitreCreaseEndOffEndFace => "the two rounds mitred at a vertex of four edges and the face between their other faces have the common point found for them not inside that face, on the edge of a round's surface, or not on the vertex's side of the rails' crossing (from the crossing, it is not towards the vertex): it is not taken as the end of the rounds' crease on that face, and no other was looked for (no size is named: none was solved for)",
+            Self::EndFaceMitreCreaseLeavesRound => "at a vertex of four edges, a round's rail on its other face crosses the surface of the round beside it, at their crossing nearest the vertex, inside that other face and so short of the face between the two rounds' other faces: the rounds' crease leaves that round before it reaches that face, and the rounds are not mitred onto it (no size is named: the limit depends on both rounds' sizes and their faces' angles together)",
+            Self::EndFaceMitreEdgesTurnBack => "rounds on two edges that leave a vertex of four edges along one tangent, within the blend's tangency tolerance (the face they share closes to a point there): their rails on that face do not cross beside the vertex ahead of it along both edges, so there is no mitre (no size is named: the rails of exactly tangent edges run side by side or coincide at every size)",
+            Self::EndFaceMitreRailMissesSideEdge => "a round mitred with the round beside it at a vertex of four edges has a rail whose end was not found on the edge between its other face and the face between the rounds' other faces, within that edge's own span from the vertex: no crossing of the rail with that edge was found, or the one found lies past the edge's end or on a further piece of the edge between those two faces, which this mitre does not build yet (no size is named: the rail's reach along the edge was not solved for)",
+            Self::EndFaceMitreRailsDoNotCrossAhead => "the rails of two rounds at a vertex of four edges do not cross on the face the rounds share beside the vertex, ahead of it along both rounded edges (each rail taken as its edge's circle of curvature at the vertex, moved in by its round): there is no crossing there to mitre the rounds on (no size is named: whether other sizes would cross there is not decided)",
+            Self::EndFaceMitreRailsRunOn => "two rounds side by side round a vertex of four edges would meet in a step there, a corner that is not built yet; round only one of the two edges",
+            Self::EndFaceMitreSideEdgeOtherConvexity => "two rounds sharing a face at a vertex of four edges where a side edge is not of the rounds' convexity (it is of the other, or smooth): the mitre that ends on the face between the side edges is built only where the four edges are of one convexity (at any size)",
             Self::EndPointOffBaseSurface => "the side edge's far end does not drop onto the fillet's base surface on the side face",
             Self::EndRailNotPastSideEdge => "the End's rail at the round's radius does not run past its side edge's far end",
             Self::EndSideEdgeChainBroken => "the End's side edge chain has no continuation towards the corner's vertex",

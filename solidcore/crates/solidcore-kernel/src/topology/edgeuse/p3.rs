@@ -617,7 +617,8 @@ fn uv_drop_key(
 /// The edge-side prefix of a [`FitGapMemo`] digest: kernel state, `xsect_tol`, edge
 /// interval, and edge curve. `None` when the memo is off or the curve has no digest.
 fn fit_gap_edge_digest(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Digest>> {
-    let Some(kernel) = crate::curve::curve::p5::CurveMemoKey::of_kernel(k) else {
+    // (not the Boolean flag: no evaluation or drop the gap sample makes reads it)
+    let Some(kernel) = crate::curve::curve::p5::CurveMemoKey::of_kernel_outside_boolean(k) else {
         return Ok(None);
     };
     let edge = b.edge(e)?;
@@ -3550,6 +3551,26 @@ fn edge_face_gap_bound(
     let Some(curve) = rec.curve.as_ref() else {
         return Ok(None);
     };
+    curve_face_gap_bound(k, b, (curve, &rec.interval), f, fit, [within, over])
+}
+
+/// [`edge_face_gap_bound`] for `curve` over `interval`, which need not be an edge's own: a
+/// proved bound on their distance to the surface of face `f`, with a line's evaluation
+/// slack; `None` where it is not enclosed or the curve is not a B-spline, an ellipse or a
+/// line. Not upstream (#21898: [`crate::topology::vertex::carry_far_edge_ends`] bounds the
+/// span an edit adds before it sets it).
+///
+/// # Errors
+///
+/// Those of `curve_face_gap_bound_within`.
+pub(crate) fn curve_face_gap_bound(
+    k: &Kernel,
+    b: &Brep,
+    (curve, interval): (&Curve, &Extent1d),
+    f: FaceId,
+    fit: f64,
+    [within, over]: [f64; 2],
+) -> Result<Option<f64>> {
     let line;
     let (bs, slack) = match curve.kind() {
         CurveKind::BSpline(bs) => (bs, 0.0),
@@ -3564,7 +3585,7 @@ fn edge_face_gap_bound(
         }
         _ => return Ok(None),
     };
-    let ivl = rec.interval;
+    let ivl = *interval;
     // (the caller only asks whether the bound is within `within`)
     let enough = within / (1.0 + 4.0 * f64::EPSILON) - slack;
     let gap = crate::query::curve_surface_gap::curve_face_gap_bound_within(
@@ -6056,5 +6077,14 @@ mod tests {
         let fit_child = fit_tolerance(&k_child, &mut b, e).unwrap();
         assert_eq!(k_child.work_counters.fit_gap_calcs(), 0);
         assert_eq!(fit_child.to_bits(), fit_exact.to_bits());
+
+        // A kernel inside a Boolean (tangency-labs/solidcore#3521) finds the gaps its operand's
+        // check measured: the gap sample never reads the Boolean flag.
+        let mut k_boolean = Kernel::default();
+        k_boolean.caches.fit_gap_memo = std::sync::Arc::clone(&k.caches.fit_gap_memo);
+        k_boolean.context.set_doing_boolean(true);
+        let fit_boolean = fit_tolerance(&k_boolean, &mut b, e).unwrap();
+        assert_eq!(k_boolean.work_counters.fit_gap_calcs(), 0);
+        assert_eq!(fit_boolean.to_bits(), fit_exact.to_bits());
     }
 }

@@ -46,6 +46,7 @@ cylinder_references
 sphere
 torus
 cone
+cone_references
 combine
   remap_bodies: target, tools[0]
 finger_joint
