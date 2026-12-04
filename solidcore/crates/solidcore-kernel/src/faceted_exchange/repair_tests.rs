@@ -1725,6 +1725,76 @@ fn a_facet_split_on_all_three_sides_still_counts_its_way() {
 }
 
 #[test]
+fn a_pyramid_whose_apex_a_needle_collapse_moves_keeps_its_way() {
+    // A square pyramid inside a box. Its apex is given twice: D in side A-B-D, and E, 5.7 µm
+    // from D on the line D-B, in sides E-B-C, E-C-F and E-F-A, closed by a needle D-B-E (0 µm
+    // high, under `SLIVER`) and a facet A-D-E. The repair collapses the needle's short edge, E
+    // into D, so E-C-F and E-F-A then lie 4.2 µm off the planes they were given in. As given,
+    // the base looks out, A-B-D and E-B-C look in, E-C-F and E-F-A look out: four out of six.
+    // Followed through the collapse, the pyramid stays a solid; without E-C-F and E-F-A the
+    // vote would tie and its nesting would turn it inward.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, f, d, e) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+    let apex = [5.0, 5.0, 6.0];
+    let toward_b = [1.0, -1.0, -2.0].map(|x: f64| x * 0.0057 / 6.0_f64.sqrt());
+    points.extend([
+        [4.0, 4.0, 4.0],
+        [6.0, 4.0, 4.0],
+        [6.0, 6.0, 4.0],
+        [4.0, 6.0, 4.0],
+        apex,
+        [
+            apex[0] + toward_b[0],
+            apex[1] + toward_b[1],
+            apex[2] + toward_b[2],
+        ],
+    ]);
+    // The pyramid closed over D, looking out, to set the way of every facet.
+    let mut closed = vec![
+        [a, c, b],
+        [a, f, c],
+        [a, b, d],
+        [b, c, d],
+        [c, f, d],
+        [f, a, d],
+    ];
+    if volume(&points, &closed) < 0.0 {
+        for t in &mut closed {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &closed);
+    let to_e = |t: Tri| t.map(|x| if x == d { e } else { x });
+    let (ab, bc, cf, fa) = (closed[2], to_e(closed[3]), to_e(closed[4]), to_e(closed[5]));
+    // The needle and A-D-E close the seam between D and E the way the sides run.
+    let seam_db = if ab.contains(&b) && sides(ab).contains(&(b, d)) {
+        [d, b, e]
+    } else {
+        [b, d, e]
+    };
+    let seam_ad = if sides(ab).contains(&(d, a)) {
+        [a, d, e]
+    } else {
+        [d, a, e]
+    };
+    let flip = |t: Tri| [t[0], t[2], t[1]];
+    triangles.extend([
+        closed[0],
+        closed[1],
+        flip(ab),
+        flip(bc),
+        cf,
+        fa,
+        seam_db,
+        seam_ad,
+    ]);
+    let r = repaired(&points, &triangles);
+    assert!(r.report.slivers_removed > 0, "{:?}", r.report);
+    assert_solid(&r, 1000.0 + solid, 1e-6);
+}
+
+#[test]
 fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
     // A tetrahedron inside a box, as the passes leave it, and its facets as given: two of them
     // named corner E, 5.7 µm from D, which a collapse made D (`names`). Moved to D they lie up
