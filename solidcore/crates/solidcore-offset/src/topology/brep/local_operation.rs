@@ -2584,14 +2584,17 @@ fn net_moved_translation(
 /// cone's equation in Bernstein form on the cut), and `new`'s radius `r + t s` over it by
 /// [`implicit::cone_radius_floor`] (linear in the height, the cut in its control points'
 /// hull). That the moved cone is `own` moved by the shift at each of the face's parameters
-/// is its construction's, not a property of `new`.
+/// is its construction's, not a property of `new`: [`Cone::moved_along_axis_to_apex`] gives
+/// none where the reparameterisation that keeps them failed.
 ///
 /// [`Cone::create_offset_surface`]: crate::surface::cone::Cone::create_offset_surface
 /// [`Cone::moved_along_axis_to_apex`]: crate::surface::cone::Cone::moved_along_axis_to_apex
 ///
 /// # Errors
 ///
-/// Those of the apexes, the construction and the evaluations.
+/// Those of the apexes and the construction, of the moved cone's NURB form
+/// (`as_b_spline`) and of [`implicit::off_surface_bound`]'s and
+/// [`implicit::cone_radius_floor`]'s reading of its cut.
 fn moved_cone_past_its_apex(
     k: &Kernel,
     own: &Surface,
@@ -4973,7 +4976,8 @@ mod tests {
     /// moved 2.9 toward its axis passes its apex (`2 − 2.9 cos 45° < 0`): its offset is
     /// that moved cone, and is taken. The same offset turned by 1e-4 about the line through
     /// its apex along the face's seam direction is not that cone: a point of the face a
-    /// quarter turn from the seam, about 3 from the apex, lies about 3e-4 off it. At the
+    /// quarter turn from the seam, about 4.2 from the apex along the cone (radius 3, 3
+    /// along the axis), lies about 4e-4 off it (more than 100 times the tolerance). At the
     /// seam and half a turn from it the turn moves the cone along itself, so the points
     /// there stay on it to about 1e-8, within the tolerance 1e-6, though the cone between
     /// them does not.
@@ -5012,7 +5016,7 @@ mod tests {
             .evaluate_point(&k, face_domain.evaluate(0.0, 0.5))
             .unwrap();
         let along = Vec3::new(seam.x, seam.y, 0.0).unitize().unwrap();
-        let (sin, cos) = (1e-4_f64.sin(), 1e-4_f64.cos());
+        let (sin, cos) = (crate::math::det::sin(1e-4), crate::math::det::cos(1e-4));
         // a turn by 1e-4 about `along`, through the apex: `x ↦ apex + R (x − apex)`
         let turn = |v: Vec3| {
             along * along.dot(v) + (v - along * along.dot(v)) * cos + along.cross(v) * sin

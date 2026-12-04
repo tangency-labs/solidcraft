@@ -4361,6 +4361,79 @@ mod tests {
         assert_eq!(off_surface_bound(&form, &sphere, &form).unwrap(), None);
     }
 
+    /// solidcore#3472: [`cone_radius_floor`] of the frustum r 50 at z 0 to r 30 at z 100
+    /// against its own equation is its least radius 30, less only its roundings (PROVEN:
+    /// at most 30, the floor encloses it). Cut at half the generator's span (`net_cut`),
+    /// each half's floor is its own least radius, 40 below and 30 above (whichever end the
+    /// generator starts at). Against the same cone narrowed by 40 (radii 10 to −10) the
+    /// frustum runs through the apex onto the other nappe, and the floor is negative,
+    /// about −10. A sphere's equation is not a cone (`None`).
+    #[test]
+    fn a_cone_radius_floor_is_the_least_radius_over_the_net() {
+        use crate::boolean::topology_intersector::curved_strip::net_cut;
+        let k = Kernel::default();
+        let s =
+            Surface::from(ap::create_cone_surface(&k, Point3::ZERO, 50.0, 30.0, 100.0).unwrap());
+        let (form, own) = form_and_equation(&k, &s);
+        let near = |got: f64, want: f64| want - 1e-9 <= got && got <= want;
+        let whole = cone_radius_floor(&form, &own, &form).unwrap().unwrap();
+        assert!(near(whole, 30.0), "{whole}");
+        // the generator runs along v unless the parameters are swapped: cut its span in two
+        // and find the halves' floors 40 and 30 in some order
+        let dom = form.natural_uv_domain();
+        let halves = [(0.0, 0.5), (0.5, 1.0)].map(|(a, b)| {
+            [
+                Extent2d::from_bounds(
+                    dom.min().x,
+                    dom.v_interval().evaluate(a),
+                    dom.max().x,
+                    dom.v_interval().evaluate(b),
+                ),
+                Extent2d::from_bounds(
+                    dom.u_interval().evaluate(a),
+                    dom.min().y,
+                    dom.u_interval().evaluate(b),
+                    dom.max().y,
+                ),
+            ]
+        });
+        let floors = |i: usize| {
+            let mut got = halves.map(|h| {
+                let cut = BSplineSurface::from_nurb(net_cut(&form, &h[i]).unwrap(), true);
+                cone_radius_floor(&cut, &own, &form).unwrap().unwrap()
+            });
+            got.sort_by(f64::total_cmp);
+            got
+        };
+        let [low, high] = [floors(0), floors(1)]
+            .into_iter()
+            .find(|f| f[1] > 35.0)
+            .unwrap();
+        assert!(near(low, 30.0) && near(high, 40.0), "{low} {high}");
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = own
+        else {
+            panic!("{own:?}");
+        };
+        let narrowed = Implicit::Cone {
+            origin,
+            axis,
+            radius: radius - 40.0,
+            tan_angle,
+        };
+        let through = cone_radius_floor(&form, &narrowed, &form).unwrap().unwrap();
+        assert!(near(through, -10.0), "{through}");
+        let sphere = Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius: 50.0,
+        };
+        assert_eq!(cone_radius_floor(&form, &sphere, &form).unwrap(), None);
+    }
+
     /// A homogeneous point and the length of the longest chain of
     /// [`CPoint::combine2`](crate::nurbs::math::CPoint::combine2) levels behind it.
     type Tracked = (crate::nurbs::math::CPoint, usize);

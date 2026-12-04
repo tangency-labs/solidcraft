@@ -778,7 +778,9 @@ impl Cone {
     /// the span, more than all of it where the cone runs on past this one's end to its apex),
     /// anchored at the end that survives, the generator's NURB interval set to match and the
     /// polar converter rebuilt: every point of the kept cone keeps its parameter, at the
-    /// surviving end's radius plus the radii's change.
+    /// surviving end's radius plus the radii's change. With it whether those three steps
+    /// succeeded: their status is ignored as upstream ignores it, and where one failed the
+    /// kept cone's points need not keep their parameters.
     ///
     /// # Errors
     ///
@@ -792,7 +794,7 @@ impl Cone {
         mut new_bot_radius: f64,
         mut new_top_radius: f64,
         off_z_dist: f64,
-    ) -> Result<Self> {
+    ) -> Result<(Self, bool)> {
         let origin = self.rev.position.origin();
         let x_axis = self.rev.position.x_axis();
         let y_axis = self.rev.position.y_axis();
@@ -873,7 +875,7 @@ impl Cone {
         };
 
         // update the pOffCone NurbDomain (status ignored)
-        ignore_status(off_cone.reparameterize(k, &tgt_nurb_domain))?;
+        let domain_set = ignored(off_cone.reparameterize(k, &tgt_nurb_domain))?.is_some();
 
         // adjust the GenCurve Nurb domain to be a properly trimmed subset of the
         // input NurbDomain (status ignored)
@@ -893,12 +895,12 @@ impl Cone {
             .with_status(SM_ERR_NULL_POINTER)
             .into_error()
         })?;
-        ignore_status(gen.edit_parameterization(k, &tgt_gen_nurb_ivl))?;
+        let generator_set = ignored(gen.edit_parameterization(k, &tgt_gen_nurb_ivl))?.is_some();
 
         // rebuild the PolarCurve to make sure all is coordinated (status ignored)
-        ignore_status(off_cone.rebuild_cone_polar_converter(k))?;
+        let polar_set = ignored(off_cone.rebuild_cone_polar_converter(k))?.is_some();
 
-        Ok(off_cone)
+        Ok((off_cone, domain_set && generator_set && polar_set))
     }
 
     /// Not upstream (#21188): this cone moved `shift` along its axis and run on to its apex
@@ -907,7 +909,8 @@ impl Cone {
     /// one's, and more toward the apex. The offset of a cone moved toward its axis is such a
     /// cone, moved by the offset over the sine of the semi-angle; a face whose edges the
     /// offset's parameters put past its apex lies whole on this one. `None` for a cylinder
-    /// (no apex) or radii that do not narrow toward one end.
+    /// (no apex), radii that do not narrow toward one end, or where the reparameterisation
+    /// that keeps the parameters failed (solidcore#3472: the caller relies on it, unchecked).
     ///
     /// # Errors
     ///
@@ -925,8 +928,9 @@ impl Cone {
         // the apex lies past the narrower end: past the bottom where it is narrower
         let collapsed_at_base = bot < top;
         let height = self.height(k)?;
-        self.truncated_at_apex(k, height, collapsed_at_base, bot, top, shift)
-            .map(Some)
+        let (moved, kept) =
+            self.truncated_at_apex(k, height, collapsed_at_base, bot, top, shift)?;
+        Ok(kept.then_some(moved))
     }
 
     /// Not upstream (`SmSurface::OffsetCollapses`, WR-464): whether the offset by
@@ -1017,7 +1021,7 @@ impl Cone {
                     new_top_radius,
                     off_z_dist,
                 )
-                .map(Some);
+                .map(|(cone, _)| Some(cone));
         }
 
         // copy the cone
@@ -3649,12 +3653,13 @@ mod tests {
     #[test]
     fn a_cone_moved_along_its_axis_to_its_apex_keeps_its_parameters() {
         let k = kernel();
-        for inside in [false, true] {
+        for (swap, inside) in [(false, false), (false, true), (true, false), (true, true)] {
             for (bot, top) in [(4.0, 2.0), (2.0, 4.0), (1.0, 2.0)] {
-                let cone = canonical(&k, bot, top, 2.0, false, inside);
+                let cone = canonical(&k, bot, top, 2.0, swap, inside);
                 let dom0 = cone.rev().base().natural_uv_domain();
                 for shift in [-4.2, 1.5] {
-                    let at = format!("bot {bot} top {top} inside {inside} shift {shift}");
+                    let at =
+                        format!("bot {bot} top {top} swap {swap} inside {inside} shift {shift}");
                     let moved = cone.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
                     assert!(
                         moved.bot_radius().abs() < 1e-12 || moved.top_radius().abs() < 1e-12,
@@ -3667,11 +3672,14 @@ mod tests {
                         dom0.is_contained_by(&dom, 1e-12),
                         "{at}: {dom0:?} in {dom:?}"
                     );
-                    let want = dom0.v_interval().length() * f64::max(bot, top) / (bot - top).abs();
+                    // the generator runs along u where the parameters are swapped
+                    let generator =
+                        |d: &Extent2d| if swap { d.u_interval() } else { d.v_interval() };
+                    let want = generator(&dom0).length() * f64::max(bot, top) / (bot - top).abs();
                     assert!(
-                        (dom.v_interval().length() - want).abs() < 1e-9,
+                        (generator(&dom).length() - want).abs() < 1e-9,
                         "{at}: span {:?}, to the apex {want}",
-                        dom.v_interval()
+                        generator(&dom)
                     );
                     for (s, t) in [(0.37, 0.0), (0.37, 0.5), (0.9, 1.0)] {
                         let uv = dom0.evaluate(s, t);
