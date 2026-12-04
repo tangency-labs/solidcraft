@@ -1583,7 +1583,7 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
     let aging = if o.aging.active() { o.aging.gpu_layers([c.target.x,c.target.y,c.target.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
-    for value in [shadow_slots[1],0,0,0] { b.extend_from_slice(&value.to_le_bytes()); }
+    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),0,0] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 
