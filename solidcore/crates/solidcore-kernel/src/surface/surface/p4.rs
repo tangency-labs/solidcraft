@@ -1924,6 +1924,21 @@ impl Surface {
             }
         }
 
+        // Not upstream: an intersection with a cone or cylinder whose whole unbounded surface
+        // the point lies farther from than the tolerance, by a closed-form lower bound on that
+        // distance ([`super::super::cone::Cone::misses_by`]), has no solution, and is answered
+        // at once. The solvers below accept only a surface point within the tolerance
+        // (`SurfPtGlobalSolver::solve`'s `loose_tol`), and every point they evaluate is on
+        // that surface, so they could only find none; on a classification near a cone face
+        // (a chamfer's section, a boolean's point) they searched the face's grid for it.
+        if op == SolverOperation::Intersect && opt_target_distance.is_none() {
+            if let SurfaceKind::Cone(cone) = self.kind() {
+                if cone.misses_by(test_point, src_zone_tol_3d) {
+                    return Ok(EmptyAnswer::Unproved);
+                }
+            }
+        }
+
         // arrive here when DropPointFast wasn't appropriate or didn't work.
         // m_bUseNewPointSolvers is always TRUE; the new solvers are not used for
         // MAXIMIZE, but always for DIRECTED.

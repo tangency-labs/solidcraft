@@ -164,6 +164,20 @@ struct Kept {
     system: String,
     preprocessor: String,
     description: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    organization: String,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    organizations: Vec<String>,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    time_stamp: String,
+    #[serde(default)]
+    authorization: String,
 }
 
 /// What an import's check found, and the parts it healed (their B-reps follow the bodies').
@@ -299,6 +313,13 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         system: read.system.clone(),
         preprocessor: read.preprocessor.clone(),
         description: read.description.clone(),
+        author: read.author.clone(),
+        organization: read.organization.clone(),
+        authors: read.authors.clone(),
+        organizations: read.organizations.clone(),
+        file_name: read.file_name.clone(),
+        time_stamp: read.time_stamp.clone(),
+        authorization: read.authorization.clone(),
     };
     let record = serde_json::to_vec(&kept).map_err(invalid)?;
     let mut out = Vec::with_capacity(16 + record.len() + breps.iter().map(Vec::len).sum::<usize>());
@@ -400,5 +421,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         system: kept.system,
         preprocessor: kept.preprocessor,
         description: kept.description,
+        author: kept.author,
+        organization: kept.organization,
+        authors: kept.authors,
+        organizations: kept.organizations,
+        file_name: kept.file_name,
+        time_stamp: kept.time_stamp,
+        authorization: kept.authorization,
     })
 }

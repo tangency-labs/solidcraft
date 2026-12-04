@@ -180,7 +180,7 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 
 | Error text | Fix |
 |---|---|
-| `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first. |
+| `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first, or name the sketch in the command's `sketch` parameter. |
 | `unknown sketch entity 'p1'` | Use the ids from `created`. A circle's centre is `c1.center`. |
 | `the corner must join exactly two lines` | It is a `rectangle.center` corner. Use the `{a, b}` form. |
 | `` `cs_diameter` must be a number or an expression `` | Countersinks need `cs_diameter` and `cs_angle`, even with `clearance`. |
