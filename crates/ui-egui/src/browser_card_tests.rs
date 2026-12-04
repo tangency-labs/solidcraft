@@ -1036,6 +1036,30 @@ fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
 }
 
+/// In a placed copy of a component, Alt-click on a group's eye goes by that copy's bodies
+/// (`KB (K:2)`): with the copy's body hidden, the first click shows it, even while the first
+/// placement's body shows; the first placement's body keeps its state.
+#[test]
+fn group_contents_in_a_placed_copy_go_by_that_copys_bodies() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name":"K"})).unwrap();
+    let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
+    let group = h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap()["group"].as_u64().unwrap();
+    let copy = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
+    h.app.run("browser.visibility", json!({"items":[copy.clone()],"visible":false})).unwrap();
+    h.settle();
+    let (first_scope, copy_scope) = (format!("o:{first}"), format!("o:{second}"));
+    assert!(group_contents_shown(&h.app, group, &first_scope), "the first placement's body shows");
+    assert!(!group_contents_shown(&h.app, group, &copy_scope), "the copy's body is hidden");
+
+    crate::browser::toggle_group_contents(&mut h.app, group, &copy_scope);
+    assert!(h.app.body_visible(&copy) && h.app.body_visible("KB"), "{:?}", h.app.session.visibility.hidden_bodies);
+    crate::browser::toggle_group_contents(&mut h.app, group, &copy_scope);
+    assert!(!h.app.body_visible(&copy) && h.app.body_visible("KB"), "{:?}", h.app.session.visibility.hidden_bodies);
+}
+
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's
 /// new state, and the whole drag is one undo step.
 #[test]
