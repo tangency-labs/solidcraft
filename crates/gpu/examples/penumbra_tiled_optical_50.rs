@@ -191,7 +191,7 @@ fn main() -> R<()> {
         scene(50, true, false, false, true, false)?,
         &r,
         o,
-        "rejects touching or overlapping surfaces",
+        "rejects touching or overlapping surfaces (render.scene indices: optical body 48, other body 49)",
     )?;
     let mut finite = serde_json::to_value(o)?;
     finite["lighting"] = json!({"environment":[0,0,0],"area_lights":[{"center":[0,0,90],

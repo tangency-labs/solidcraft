@@ -726,6 +726,29 @@ image was rendered and the archived design remains unchanged.
 
 [Native opaque precision evidence and exact Opus preflight outcome](../../tools/penumbra/evidence/opus-tiled-opaque-cyclic-precision.json).
 
+### Whole saved scene with the private M2 connectivity candidate
+
+The connectivity-only M2 candidate was applied to a **separate private
+copy of the complete saved scene**, not to the authored asset. The copy
+retains all vertex coordinates and all 50 filter triangles. Exactly 25
+index rows changed; all but two archive members were byte-identical.
+Outside the single changed content-addressed mesh reference, the
+document metadata was byte-identical, including geometry assignments,
+camera, lights, materials, and all 511 body identities.
+
+Both native backends reopened the original and the copy using the saved
+4K setup. The original still refused the internal glass cross. The
+private copy moved past it and then refused an actual transverse
+intersection between the glass toroid and its opaque support, in
+agreement with the independent earlier geometry audit. The contact
+validator now gives both zero-based render.scene body indices in its
+error without changing optical admission, cancellation or resource
+limits. A synthetic overlapping pair checks those indices, and all 32
+prior native 50-glass PNG/EXRs were byte-identical. Neither full scene
+rendered. No source/copy archive or private mesh data is published.
+
+[Whole-scene comparison evidence](../../tools/penumbra/evidence/opus-m2-whole-copy-preflight.json).
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.
