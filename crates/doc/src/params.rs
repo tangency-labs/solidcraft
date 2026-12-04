@@ -571,7 +571,7 @@ impl Document {
                 return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
             }
         };
-        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 15.0) as usize;
+        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };

@@ -345,7 +345,7 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
 
 #[test]
 fn auto_constrain_dimensions_keep_the_measured_values() {
-    for units in ["mm", "in", "m"] {
+    for units in ["mm", "in", "m", "km"] {
         let mut s = new_sketch();
         s.doc_mut().units = units.into();
         let id = s.active_sketch.unwrap();
