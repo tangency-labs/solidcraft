@@ -367,14 +367,14 @@ fn finger_joint_count_row(host: &mut impl ToolBody, app: &SolveApp, value: &mut 
 }
 
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
-/// pick, its Distance Type, the values that type takes (Quantity, Spacing, Extent, Spacing List,
+/// pick, its Distance Type, the values that type takes (Quantity, Pitch, Extent, Spacing List,
 /// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's
 /// settings sit together (#9634, #8523).
 fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, index: usize) -> bool {
     let (key, title, quantity_label, spacing_label) = if index == 0 {
-        ("pattern_direction1", "Direction 1", "Quantity", "Spacing")
+        ("pattern_direction1", "Direction 1", "Quantity", "ui.pattern_pitch")
     } else {
-        ("pattern_direction2", "Direction 2", "Quantity 2", "Spacing 2")
+        ("pattern_direction2", "Direction 2", "Quantity 2", "ui.pattern_pitch_2")
     };
     let (type_label, extent_label, end_label, type_key, end_key) = if index == 0 {
         ("ui.pattern_distance_type", "ui.pattern_extent", "ui.pattern_copy_at_end", "distance1", "copy_at_end1")
@@ -1548,6 +1548,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let enter = render(host, fields);
+        // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
+        if matches!(d.kind, Kind::DeleteFaces { .. })
+            && let Some(grown) = &app.preview.grown
+        {
+            let notice = crate::i18n::tr_diagnostic(&grown.notice());
+            render(host, [Field::warning("delete_face_grown", &notice)]);
+        }
         // Pipe: Target Bodies under its Operation, the last field.
         target_bodies_row(host, d, &app.session);
         return enter;

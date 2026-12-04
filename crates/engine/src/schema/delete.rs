@@ -258,6 +258,9 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: ids of placed images that went, when any were selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// For each Delete Face it made that deleted faces beyond its pick, which (`GrownFaces::notice`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
