@@ -1675,6 +1675,45 @@ pub fn pair_angle(
     Ok(det::atan2(a.cross(b).length(), a.dot(b)))
 }
 
+/// The joints between face `f` of `a` and face `g` of `b`, two parts it only reads: each edge of
+/// one face that lies on the other face in an inside corner, as the edge's curve over the edge's
+/// own interval ([`crate::blend::foot_blend::FootBlend::of_faces`] takes it as a joint), the first
+/// face's edges first and, where none of them is a joint, the second's. A rod or a tube standing on
+/// a plate meets it along its foot's circle; a web on a base along its foot's line. (not upstream,
+/// #15130: a joint between two parts, curved or straight, found from the parts rather than passed
+/// in.)
+///
+/// # Errors
+///
+/// Those of reading the faces' edges and the edges' intervals; an edge with no curve, one whose
+/// curve does not trim to its interval and one that is not a joint are skipped.
+pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> Result<Vec<Curve>> {
+    use crate::blend::foot_blend::FootBlend;
+    use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+    for (on, face) in [(a, f), (b, g)] {
+        let mut found = Vec::new();
+        for e in crate::topology::face::p4::edges(on, face, None, false, None)? {
+            k.check_cancelled(OP)?;
+            let Some(mut curve) = on.edge(e)?.curve.clone() else {
+                continue;
+            };
+            let mut interval = edge::interval(on, e)?;
+            if curve.natural_interval() != interval
+                && curve.trim(k, &mut interval, TrimMode::Silent).is_err()
+            {
+                continue;
+            }
+            if FootBlend::of_faces(k, a, f, b, g, &curve).is_ok() {
+                found.push(curve);
+            }
+        }
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// The inside corners at `edge_id` of `target` a bead can lie in: every two different faces of the edge that bound an inside corner
 /// with no other face of the edge standing in it ([`bead_pair`] at the middle of the edge), each pair in the order of the faces in
 /// `target`'s face list, the corners in the order of their first face, then their second. An edge between two faces gives one corner

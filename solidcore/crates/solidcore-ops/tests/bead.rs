@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore_ops::bead::{
-    beads, between_angle, inside_corners, pair_angle, weld_among, weld_body, Between, End, Joint,
-    Placed, Run, Size,
+    beads, between_angle, inside_corners, meet_angle, pair_angle, weld_among, weld_body, Between,
+    End, Joint, Meet, Placed, Run, Size,
 };
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::measure::PointClass;
@@ -733,6 +733,23 @@ fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
                 "{name} {size:?}"
             );
         }
+        // found from the parts ([`Meet`]): the web's foot on the base's top, the same bead
+        let meet = Meet {
+            parts: [0, 1],
+            faces: [side, top],
+            size: Size::Legs([LEG, LEG]),
+        };
+        let angle = meet_angle(&parts, &meet)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .unwrap_or_else(|| panic!("{name}: no joint found"));
+        assert!(
+            (angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-9,
+            "{name}: {angle}"
+        );
+        let bead = weld_among(&parts, &[Placed::Meet(meet)], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|e| panic!("{name} meet: {e:?}"));
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - triangle * LENGTH).abs() <= 1e-5, "{name} meet: {v}");
         // the line lifted off the base's top lies on the web's side only
         let off = [at([45.0, 0.0, 20.0]), at([45.0, LENGTH, 20.0])];
         let got = weld_among(
@@ -761,5 +778,75 @@ fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
     for parts in [vec![(&web, &order), (&web, &order)], vec![(&web, &order)]] {
         let got = weld_among(&parts, &[joint], 0.0, &[], [End::Square; 2]);
         assert!(matches!(got, Err(Error::Argument)), "{got:?}");
+    }
+}
+
+/// A joint between two parts found from the parts ([`Meet`], T289): a rod of radius 15 standing on
+/// a plate, its side and the plate's top meeting round its foot's circle, in place and turned by
+/// 37 degrees about (1, 2, 3) and moved, both read back from their records (T216). The bead is the
+/// triangle of legs 6 swept round the rod: Pappus, the triangle's area 18 times the path of its
+/// centroid at radius 17, to the fitted face's deviation (well within 1e-3 of it here); the faces
+/// meet at 90 degrees; neither part changes. The rod's top and the plate's top meet nowhere.
+#[test]
+fn a_weld_round_a_rod_on_a_plate_is_found_from_the_parts_turned_and_read_back() {
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let pappus = 18.0 * std::f64::consts::TAU * 17.0;
+    for (name, a, shift) in [
+        ("in place", none, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let moved = |b: Body| {
+            let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+            b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                .unwrap();
+            let (record, _) = b.to_record().unwrap();
+            Body::from_record(&record, false).unwrap().0
+        };
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let rod = moved(solidcore_ops::make_cylinder([50.0, 50.0, 10.0], 15.0, 50.0).unwrap());
+        let plate = moved(make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap());
+        let before = [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()];
+        let (side, rod_order) = record_face_at(&rod, at([65.0, 50.0, 35.0]));
+        let (top, plate_order) = record_face_at(&plate, at([30.0, 50.0, 10.0]));
+        let parts = [(&rod, &rod_order), (&plate, &plate_order)];
+        let meet = Meet {
+            parts: [0, 1],
+            faces: [side, top],
+            size: Size::Legs([LEG, LEG]),
+        };
+        let angle = meet_angle(&parts, &meet)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .unwrap_or_else(|| panic!("{name}: no joint found"));
+        assert!(
+            (angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-6,
+            "{name}: {angle}"
+        );
+        let bead = weld_among(&parts, &[Placed::Meet(meet)], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-9).unwrap();
+        assert!(
+            (v - pappus).abs() <= 1e-3 * pappus,
+            "{name}: {v} against {pappus}"
+        );
+        let (rod_top, _) = record_face_at(&rod, at([50.0, 50.0, 60.0]));
+        let apart = Meet {
+            parts: [0, 1],
+            faces: [rod_top, top],
+            size: Size::Legs([LEG, LEG]),
+        };
+        assert_eq!(meet_angle(&parts, &apart).unwrap(), None, "{name}");
+        assert_eq!(
+            [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
     }
 }

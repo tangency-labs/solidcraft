@@ -273,6 +273,31 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
     same_moved(&build(false), &build(true), "fillet between parts");
 }
 
+/// T289: a fillet weld round a rod standing on a plate (two parts, a curved joint found from the
+/// parts), both turned and moved, then read back from their records, is the weld here moved.
+#[test]
+fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let rod = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 8.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 30.0).unwrap();
+        let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+        let [rod, plate] = if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [rod, plate] };
+        let weld = FilletWeld {
+            part: &rod,
+            others: vec![&plate],
+            picks: vec![FilletPick::Faces([at([10.0, 0.0, 20.0], there), at([20.0, 0.0, 8.0], there)])],
+            size: FilletSize::Legs([4.0, 4.0]),
+            face: FilletFace::Flat,
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet round a rod");
+}
+
 #[test]
 fn a_fillet_weld_follows_its_part() {
     let build = |there: bool| -> Vec<Body> {

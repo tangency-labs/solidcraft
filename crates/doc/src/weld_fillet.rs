@@ -14,16 +14,16 @@
 //!   5817 or AWS D1.1 allow for the weld's size still builds, with a notice.
 //! - Spans and end shapes as the kernel lays them (Q280).
 //! - Among separate parts ([`FilletWeld::others`]): an edge or a face point is looked up on the
-//!   weld's part, then on the others in order. Two faces of different parts are welded along the
-//!   inside corner where they meet ([`find_joints`] between the two parts, touching: straight
-//!   joints between planar faces, as joint finding reads them today), with the same size, face,
-//!   spans, ends and notices; all the beads are one body, joined where their ends meet.
+//!   weld's part, then on the others in order. Two faces of different parts are welded along
+//!   every edge of one that lies on the other in an inside corner, straight or curved (a web on a
+//!   base along its foot's line, a rod or a tube standing on a plate round its foot's circle),
+//!   with the same size, face, spans, ends and notices; all the beads are one body, joined where
+//!   their ends meet.
 
 pub use solidcraft_kernel::bead::End;
-use solidcraft_kernel::bead::{self, Between, Placed, Run, Size};
+use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
 use solidcraft_kernel::{Body, KernelError, profiles};
 
-use crate::weld_joints::{JointKind, find_joints};
 use crate::weld_tolerance::{Family, Level};
 
 /// The default height of a convex or concave fillet face when none was used before (Q282).
@@ -282,23 +282,12 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                     }
                     continue;
                 }
-                // the inside corners where the two parts touch, along the two faces picked
-                let found: Vec<[[f64; 3]; 2]> = find_joints([parts[a], parts[b]], reach)?
-                    .into_iter()
-                    .filter(|j| j.kind == JointKind::InsideCorner)
-                    .filter(|j| {
-                        let mut on: Vec<(usize, usize)> = j.faces.iter().map(|pf| (pf.part, pf.face)).collect();
-                        on.sort_unstable();
-                        on == [(0, f), (1, g)]
-                    })
-                    .map(|j| j.path)
-                    .collect();
-                if found.is_empty() {
+                // along every edge of one face lying on the other, straight or curved
+                let meet = Meet { parts: [a, b], faces: [f, g], size };
+                if bead::meet_angle(&parts, &meet)?.is_none() {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
-                for line in found {
-                    placed.push((Placed::Between(Between { parts: [a, b], faces: [f, g], line, size }), joint));
-                }
+                placed.push((Placed::Meet(meet), joint));
             }
         }
     }
@@ -306,7 +295,10 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
         for (joint_placed, joint) in &placed {
             let angle = match joint_placed {
                 Placed::Run { part, run } => bead::angle(parts[*part], run.edge, run.faces)?,
-                Placed::Between(between) => bead::angle_between(&parts, between)?,
+                Placed::Meet(meet) => match bead::meet_angle(&parts, meet)? {
+                    Some(angle) => angle,
+                    None => continue,
+                },
                 _ => continue,
             };
             convexity(weld, size, sagitta, angle, *joint, &mut notices);
@@ -563,6 +555,23 @@ mod tests {
         let mut off = weld(&web, vec![FilletPick::Faces([[45.0, 50.0, 30.0], [45.0, 50.0, 500.0]])], legs, FilletFace::Flat);
         off.others = vec![&base];
         assert_eq!(fillet_weld(&off).unwrap_err(), FilletRefusal::NoFace { joint: 1 });
+    }
+
+    /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and
+    /// the plate's top picked, the bead runs round the rod's foot; Pappus, the triangle of legs 6
+    /// (area 18) round its centroid's circle at radius 17, to the fitted face's deviation.
+    #[test]
+    fn a_fillet_weld_round_a_rod_on_a_plate_follows_its_foot() {
+        let rod = solidcraft_kernel::cylinder(Vec3::new(50.0, 50.0, 10.0), Vec3::new(0.0, 0.0, 1.0), 15.0, 50.0).unwrap();
+        let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let before = (rod.record().clone(), plate.record().clone());
+        let mut w = weld(&rod, vec![FilletPick::Faces([[65.0, 50.0, 35.0], [30.0, 50.0, 10.0]])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        w.others = vec![&plate];
+        let got = fillet_weld(&w).unwrap();
+        let pappus = 18.0 * std::f64::consts::TAU * 17.0;
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((v - pappus).abs() <= 1e-3 * pappus, "{v} against {pappus}");
+        assert!(rod.record() == &before.0 && plate.record() == &before.1, "a part changed");
     }
 
     /// AWS D1.1's convexity bands by face width W: 1/16 in up to and at 5/16 in (8 mm), 1/8 in
