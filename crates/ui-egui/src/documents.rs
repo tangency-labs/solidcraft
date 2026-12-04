@@ -2234,7 +2234,7 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
 /// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
-fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
+pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
     if !active_is_blank(app) {
         return false;
     }
