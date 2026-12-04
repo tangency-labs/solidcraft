@@ -542,6 +542,15 @@ targets, passed with `-D warnings`; the unchanged vendored egui dependency still
 existing `std::f32::EPSILON` deprecation warning. The final normal Simulator bundle builds,
 passes strict ad-hoc signature validation and launches with existing development data intact.
 
+The mini API-dialog check exposed a keyboard feedback loop: keyboard insets clipped the
+focused URL field, its missing IME output dismissed the keyboard, and the dialog reflowed
+again. The ordinary dimension-keyboard control passed on the same fresh mini. iOS edits
+now retain IME through clipping and reveal the caret when clip bounds change. Manual
+scrolling is not undone; hidden, disabled, noninteractive, read-only and blurred fields
+still release IME. The regression failed before the fix, then all eight native TextEdit
+checks and all seven desktop controls passed. Final UIKit outcomes are retained alongside
+each local release candidate, separately from these programmatic tests.
+
 The API/Files beta preparation passed all 15 native tests (eight API/Keychain and seven
 file tests), plus both native document-bridge tests. The Keychain regression first failed
 with missing entitlements, then passed after the Simulator linker/signature fix. The TLS

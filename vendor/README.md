@@ -78,6 +78,12 @@ crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
 SolidCraft changes to egui and eframe:
+- `crates/egui/src/widgets/text_edit/{builder.rs,state.rs}`: on iOS, retain IME for a
+  focused, enabled, editable field when keyboard insets briefly clip it. Reveal the caret
+  when the clip bounds change, without snapping back after intentional scrolling. The
+  clip cache is transient and iOS-only; desktop clipping behaviour stays unchanged.
+  This prevents the iPad mini API dialog from repeatedly dismissing its own keyboard.
+  Regression and negative controls live in `crates/egui/tests/text_edit_centering.rs`.
 - `crates/egui/src/context.rs`, `crates/epaint/src/mutex.rs`: a `Context` read taken on a thread
   that already holds a read of the same context goes ahead of a waiting writer
   (`RwLock::read_recursive`). parking_lot holds new readers back behind a waiting writer, so a
