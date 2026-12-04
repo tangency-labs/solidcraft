@@ -576,6 +576,35 @@ fn a_whole_spline_boundary_with_nonzero_reach_is_not_certified_at_zero_reach() {
 }
 
 #[test]
+fn an_iso_line_refuses_nonfinite_knots_outside_the_active_range() {
+    // At v = 0, de Boor can use the remaining knots without reading v's first knot.
+    let s = EvalSurface::nurbs(
+        [2, 2],
+        [
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![f64::NEG_INFINITY, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ],
+        [3, 3],
+        vec![[0.0, 0.0, 0.0, 1.0]; 9],
+    );
+    let result = iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 0.0);
+    assert!(matches!(result, Err(EvalError::Invalid(_))), "{result:?}");
+}
+
+#[test]
+fn an_iso_line_refuses_a_range_with_one_nan_endpoint() {
+    let plane = EvalSurface::Plane {
+        origin: Vec3::ZERO,
+        du: Vec3::new(1.0, 0.0, 0.0),
+        dv: Vec3::new(0.0, 1.0, 0.0),
+    };
+    for range in [(f64::NAN, 0.0), (0.0, f64::NAN)] {
+        let result = iso_within(&plane, [0.0, 0.0], 0, range, Vec3::ZERO, 0.0);
+        assert!(matches!(result, Err(EvalError::Invalid(_))), "{result:?}");
+    }
+}
+
+#[test]
 fn a_whole_spline_boundary_refuses_invalid_knots_in_either_direction() {
     let clamped = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     for bad in [
