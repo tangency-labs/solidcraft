@@ -175,7 +175,7 @@ mod browser {
                     m.display_only_edges = display_only_edges;
                     m.smooth_edges = smooth_edges;
                     m.sharp_edges = sharp_edges;
-                    context::Entry { name, index: None, mesh, color, exact: None, detached_companion: false }
+                    context::Entry { name, index: None, mesh, color, exact: None, detached_companion: false, mesh_reference: false }
                 })
                 .collect();
             Preview { replaced: self.replaced, entries }
@@ -271,7 +271,15 @@ fn compute(mut scratch: Session, params: &serde_json::Value, (max_triangles, max
         if triangles > max_triangles || edges > max_edges {
             return Err(DISPLAY_BUDGET.into());
         }
-        entries.push(context::Entry { name: Some(body.name), index: None, mesh, color: body.body.color(), exact: None, detached_companion: false });
+        entries.push(context::Entry {
+            name: Some(body.name),
+            index: None,
+            mesh,
+            color: body.body.color(),
+            exact: None,
+            detached_companion: false,
+            mesh_reference: false,
+        });
     }
     Ok(Preview { replaced, entries })
 }
@@ -485,6 +493,7 @@ mod tests {
             color: None,
             exact: None,
             detached_companion: false,
+            mesh_reference: false,
         }];
         assert!(
             context::occludes(&app, origin, direction, depth),

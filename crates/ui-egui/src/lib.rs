@@ -5826,6 +5826,16 @@ impl SolveApp {
             panel_runtime::hide_app_host(self);
             dim_view::set_model_drawn(Vec::new());
             ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Viewport).central().show(ui, |ui| forms_prototype::show(self, ui));
+            semantic_content::finalize(self, ui.ctx());
+            if self.dialog.as_ref().is_some_and(|dialog| matches!(dialog.kind, dialogs::Kind::Section { .. })) {
+                dialogs::show(self, ui.ctx());
+            }
+            if matches!(
+                self.menu.target,
+                context_menu::Target::Analysis | context_menu::Target::Section { .. } | context_menu::Target::SavedSection { .. }
+            ) {
+                context_menu::show(self, ui.ctx());
+            }
             messages::show(self, ui.ctx());
             prefs::show(self, ui.ctx());
             shortcut_box::show(self, ui.ctx());

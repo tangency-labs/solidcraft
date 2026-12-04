@@ -18,8 +18,19 @@ impl Element {
         }
     }
 }
+pub(super) fn visible_hit(app: &SolveApp, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex, o: Vec3, d: Vec3) -> Option<(f64, Option<u32>)> {
+    let ([lo, hi], _) = crate::view_pick::section_ray(&app.forms_prototype.section, o, d)?;
+    let start = lo.max(0.0);
+    let (t, face) = index.face_hit(mesh, o + d * start, d)?;
+    let depth = t + start;
+    (depth <= hi).then_some((depth, face))
+}
+
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(form) = &app.session.forms_prototype else { return false };
+    if !crate::view_pick::section_keeps(&app.forms_prototype.section, point) {
+        return false;
+    }
     let Some(p) = proj.to_screen(point) else { return false };
     let (o, d) = proj.ray(p);
     // The CAD tessellation and exact limit samples differ by their display/fit tolerances.
@@ -30,9 +41,9 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
         return false;
     };
     let hit = if let Some((mesh, index)) = live_cad::occlusion(app) {
-        index.face_hit(mesh, o, d)
+        visible_hit(app, mesh, index, o, d)
     } else {
-        form.surface.index.face_hit(&form.surface.mesh, o, d)
+        visible_hit(app, &form.surface.mesh, &form.surface.index, o, d)
     };
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
@@ -108,7 +119,7 @@ pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -
         } else {
             (&form.surface.mesh, &form.surface.index)
         };
-        let (depth, owner) = index.face_hit(mesh, o, d)?;
+        let (depth, owner) = visible_hit(app, mesh, index, o, d)?;
         if context::occludes(app, o, d, depth) {
             return None;
         }

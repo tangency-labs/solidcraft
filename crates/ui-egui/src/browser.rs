@@ -1142,18 +1142,30 @@ impl Hit {
 
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
-pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
+pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) -> Hit {
     let Spec { key, item, drag, drops, accept } = spec;
+    // The form already owns a modelling edit. Its reference tree can expand
+    // and show objects, and edit analyses, without starting a second edit.
+    let reference = rows.ui().stack().iter().any(|node| node.tags().contains("forms_reference_browser"))
+        && !(key == "analysis" || key.starts_with("section_plane:") || key.starts_with("saved_section:"));
+    let pick_plane = reference && row.icon == "plane" && dialog_open(rows.ui());
+    let foldable = row.fold.is_some();
+    if reference {
+        row.rename = false;
+        row.radio = None;
+        row.action = None;
+        row.actions = &[];
+    }
     let rename = if row.rename && !dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
         row,
-        select: if item { Selectable::Yes(0) } else { Selectable::No },
+        select: if item && !reference { Selectable::Yes(0) } else { Selectable::No },
         rename,
-        drag,
-        drops,
-        menu: panel::NodeMenu::Host,
+        drag: if reference { None } else { drag },
+        drops: if reference { Default::default() } else { drops },
+        menu: if reference { panel::NodeMenu::None } else { panel::NodeMenu::Host },
         accept,
         ..Default::default()
     });
@@ -1172,6 +1184,14 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit
         ..Default::default()
     };
     for event in out.events {
+        if reference && matches!(event, panel::Event::Click(_) | panel::Event::Open(_) | panel::Event::Select { .. }) {
+            if pick_plane {
+                hit.clicked = true;
+            } else {
+                hit.fold |= foldable;
+            }
+            continue;
+        }
         match event {
             panel::Event::Select { how, .. } => {
                 hit.clicked = true;
