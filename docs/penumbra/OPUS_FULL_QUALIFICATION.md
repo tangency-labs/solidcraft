@@ -67,6 +67,32 @@ General nested-media support, compatibility shadows, optical slot/budget
 growth and full render acceptance remain separate. No runtime scene
 admission was relaxed.
 
+### Copy-only repair witness for the crossed filter
+
+The small mesh contains two identical five-point rims separated by 0.5 mm.
+Its outer triangles go from the second-lowest plane back to the lowest
+plane before rising, folding one strip over another. A narrowly validated
+diagnostic produced two **separate copies** using the original 50 triangles
+and preserving all rim coordinates and the bounding envelope:
+
+| Candidate | Changed vertex positions | Result |
+|---|---:|---|
+| Reorder the two rims, retain the original underside center | 0 | Certified Float32 shell; no forbidden Float64 pair |
+| Reorder the two rims, flatten the underside | 1 center vertex, 0.5 mm | Certified Float32 shell; no forbidden Float64 pair |
+
+The first is the minimum-coordinate-change baseline, not a judgment that
+the modeled underside is intended. Both were explicitly rendered in a small
+native comparison using the same original IOR, extinction and closed-mesh
+shadow request under the directional-only compatibility fixture. The original
+crossed mesh was still refused. At 384×248 and 48 spp, both Vulkan backends
+preserved identical coverage between the alternatives while their raw RGB
+differed. This is not a render of the full Opus shot. No repair was applied
+to the asset and no mode silently rewrites meshes.
+
+![Actual Radeon renders of the two repair copies](gallery/opus-m2-filter-repair.jpg)
+
+[Repair and native evidence](../../tools/penumbra/evidence/opus-m2-filter-repair.json)
+
 [Aggregate audit evidence](../../tools/penumbra/evidence/opus-optical-shell-audit.json)
 
 ```sh
