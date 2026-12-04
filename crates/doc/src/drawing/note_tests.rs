@@ -121,7 +121,8 @@ fn edge_branch() -> Value {
 fn a_notes_branches_save_by_name_and_read_back() {
     let (mut d, [_, on_view, on_edge]) = noted();
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let point = ModelPoint { body: "Bolt".into(), origin_feature: 4, edges: vec!["a".into(), "b".into()], centre: false, path: vec![] };
+    let point =
+        ModelPoint { body: "Bolt".into(), origin_feature: 4, edges: vec!["a".into(), "b".into()], centre: false, end_of_first: false, path: vec![] };
     let at = d.notes.index_of(on_edge).unwrap();
     Arc::make_mut(d.notes.get_mut(at).unwrap()).branches = vec![Branch::Corner(point), Branch::Edge(edge)];
     d.validate().unwrap();
