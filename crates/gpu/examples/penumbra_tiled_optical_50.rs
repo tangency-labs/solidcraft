@@ -119,6 +119,25 @@ fn scene(
     Ok(ProductScene { meshes, bounds })
 }
 
+/// Controlled similarity transform: positions and pinhole/ortho camera
+/// distance scale together, while Beer coefficients scale inversely.
+fn dispersed(scale: f64, modified: bool, reverse: bool) -> R<ProductScene> {
+    let mut scene = scene(50, true, modified, reverse, false, false)?;
+    let mut bounds = Aabb3::EMPTY;
+    for mesh in &mut scene.meshes {
+        for p in &mut Arc::make_mut(&mut mesh.mesh).positions {
+            *p = *p * scale;
+        }
+        if let Some(t) = mesh.transmission {
+            mesh.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.52)?);
+            mesh.transmission = Some(Transmission::new(t.extinction() * scale.recip(), None)?);
+        }
+        bounds = bounds.union(&mesh.mesh.bounds());
+    }
+    scene.bounds = bounds;
+    Ok(scene)
+}
+
 fn render(
     h: &ImageHost,
     out: &Path,
@@ -235,6 +254,31 @@ fn main() -> R<()> {
         }
         render(&host, out, name, id, scene, &angled, longer)?;
     }
+    let mut far = angled.clone();
+    far.camera.distance *= 16.;
+    for (id, name, scale, changed, reverse, request) in [
+        (9, "distributed-control", 1., false, false, &angled),
+        (10, "distributed-50", 16., false, false, &far),
+        (11, "distributed-50-reversed", 16., false, true, &far),
+        (12, "distributed-50-last-tint", 16., true, false, &far),
+    ] {
+        render(
+            &host,
+            out,
+            name,
+            id,
+            dispersed(scale, changed, reverse)?,
+            request,
+            longer,
+        )?;
+    }
+    refuse(
+        &host,
+        dispersed(64., false, false)?,
+        &far,
+        longer,
+        "bounded camera-relative shell",
+    )?;
     println!(
         "50 disjoint optical bodies, analytic event range, high-only mask, and guarded negatives completed"
     );
