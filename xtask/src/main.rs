@@ -8,6 +8,7 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod drawing_remeasure;
 mod external_corpus;
 mod fast;
 mod features;
@@ -129,6 +130,10 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
+  drawing-remeasure (--bundle FILE | --design FILE) [--sheet NAME] [--cli PATH] [--json] [--json-out FILE] [--no-fail]
+                  independently re-measure every dimension on a drawing sheet against SolidCraft's exact
+                  kernel geometry (model.faces and model.edges) and fail if the paper value differs
+                  beyond its displayed precision
   external-corpus [--bless WHY] [--only NAME] [--cli PATH]
                   import the real-world STEP files listed in tests/external-corpus.toml and
                   check body counts, total volumes and areas within tolerances and time and
@@ -248,6 +253,7 @@ fn main() -> ExitCode {
             cmd_action_matrix(rest.contains(&"--bless"), arg("--results"), arg("--from"))
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
+        Some("drawing-remeasure") => drawing_remeasure::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
         Some("symbols") => symbols::run(&root(), &rest),
