@@ -1697,6 +1697,116 @@ pub fn side_edgeuse_across_rolled_edge(
     Ok(None)
 }
 
+/// Not the fork's (#23834): the side edge of `eu` continued across its end `at` where the end
+/// face runs on tangentially past it ([`end_face_runs_on_past_side_edge`]'s vertex): `eu`'s
+/// edge E lies between the rail's face F (`eu`'s face) and the end face G, the edge N at `at`
+/// between F and a face H, and the third edge between G and H, whose faces meet tangentially at
+/// `at`. G and H are one smooth surface there, so a rail that runs past E's end along F ends on
+/// N, as a rail continues across a seam's vertex ([`side_edgeuse_across_seam_vertex`]) or
+/// across a rolled-over edge ([`side_edgeuse_across_rolled_edge`]): a rib's top round whose
+/// rail passes the ends of the fillets at the rib's foot ends on those fillets' rims on the
+/// top. `rail_face` is F, one of E's faces. Returns N's edge use on F. `None` otherwise, and for
+/// a closed edge or an `at` that is not E's end.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+pub fn side_edgeuse_across_end_face_run_on(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    at: VertexId,
+    rail_face: FaceId,
+    ang_tol_deg: f64,
+) -> Result<Option<EdgeuseId>> {
+    let Some(radial) = eu1::radial(target, eu)? else {
+        return Ok(None);
+    };
+    let Some(e) = eu1::edge(target, eu)? else {
+        return Ok(None);
+    };
+    if edge::is_closed(target, e)?
+        || (edge::start_vertex(target, e)? != Some(at) && edge::end_vertex(target, e)? != Some(at))
+    {
+        return Ok(None);
+    }
+    let (Some(a), Some(b)) = (eu1::face(target, eu)?, eu1::face(target, radial)?) else {
+        return Ok(None);
+    };
+    // F the rail's face, G the end face: E's two faces
+    let (f, g) = if a == rail_face {
+        (a, b)
+    } else if b == rail_face {
+        (b, a)
+    } else {
+        return Ok(None);
+    };
+    if f == g {
+        return Ok(None);
+    }
+    let edges = vertex::edges(target, at, None)?;
+    if edges.len() != 3 {
+        return Ok(None);
+    }
+    // N between F and H, the third edge between G and the same H
+    let (mut on_f, mut on_g) = (None, None);
+    for &x in &edges {
+        if x == e {
+            continue;
+        }
+        let faces = edge::faces(target, x, None)?;
+        let [a, b] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let other = |of: FaceId| {
+            if *a == of {
+                Some(*b)
+            } else if *b == of {
+                Some(*a)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = other(f).filter(|&h| h != g) {
+            on_f = Some((x, h));
+        } else if let Some(h) = other(g).filter(|&h| h != f) {
+            on_g = Some((x, h));
+        }
+    }
+    let (Some((n, h)), Some((t, h_g))) = (on_f, on_g) else {
+        return Ok(None);
+    };
+    if h != h_g || h == f || h == g || edge::is_closed(target, n)? {
+        return Ok(None);
+    }
+    // F meets H at a sharp edge N: where N is tangent too, the rail's face runs on into H
+    // and the rail rolls over N ([`side_edgeuse_across_rolled_edge`]), which is not this end
+    let n_eu = eu1::primary_edgeuse(target, n)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    if check_tangential_edgeuse_at_vertex(k, target, n_eu, at, ang_tol_deg)? {
+        return Ok(None);
+    }
+    // G runs on into H tangentially: within the kernel's angle tolerance, not the corner's
+    // tangency tolerance (#5181: a 220 mm chamfer's end face meets an 8° taper, inside the
+    // corner's 10°, and its rail runs on past the side edge onto the taper's line as before)
+    let t_eu = eu1::primary_edgeuse(target, t)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    let run_on_tol_deg = ang_tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
+    if !check_tangential_edgeuse_at_vertex(k, target, t_eu, at, run_on_tol_deg)? {
+        return Ok(None);
+    }
+    for x in edge::edgeuses(target, n, None, None)? {
+        if eu1::face(target, x)? != Some(f) {
+            continue;
+        }
+        if let Some(r) = eu1::radial(target, x)? {
+            if eu1::face(target, r)? == Some(h) {
+                return Ok(Some(x));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The fork's `SmBlendCorner::SideEdgeChainTo` (63c7962): the side edge at the corner's
 /// vertex continued across seams' vertices ([`side_edgeuse_across_seam_vertex`]) up to
 /// `last`, the side edge use the rail's end was last looked for on: its edge uses in order
@@ -3437,6 +3547,32 @@ pub fn calc_end_edge_geom(
         miss_fv = Some(if misses[0] { start_fv } else { end_fv });
     }
     let both_miss = cliff_overflow && misses[0] && misses[1];
+    // Not the fork's (#23834): a rail whose end lies on the edge beyond its side edge, across
+    // the side edge's far end where the end face G runs on tangentially into a face H
+    // ([`side_edgeuse_across_end_face_run_on`]), ends where the round meets G and H, which
+    // are one smooth surface there: no single end face holds the End's rib. The end rib is
+    // deleted and the global merge cuts the round on G and H, as where the end face runs on
+    // past a side edge the rail runs past (below). Only where the rail's search took that
+    // step (`FilletVertex::end_face_run_on`): a rail end reached on such an edge another way
+    // (a half-arc rim's halves across their seam) keeps its End.
+    if !cliff_overflow && miss_fv.is_none() && end_rib.is_some() {
+        for fv in [start_fv, end_fv] {
+            let record = pseudo.fillet_vertex(fv)?;
+            let on = match record.point_class_object() {
+                Some(EntityRef::Edgeuse(on)) => Some(on),
+                _ => None,
+            };
+            if record.point_class() == PointClassType::Edgeuse
+                && on.is_some()
+                && record.end_face_run_on() == on
+            {
+                let rib = rib_of(end_rib)?;
+                pseudo.delete_wire_fillet_edge(k, rib)?;
+                corner.edges.clear();
+                return Ok(EndEdges::GlobalMerge);
+            }
+        }
+    }
     let Some(miss_fv) = miss_fv else {
         return Ok(EndEdges::Built);
     };
