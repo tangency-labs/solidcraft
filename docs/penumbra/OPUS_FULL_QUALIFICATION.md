@@ -270,6 +270,39 @@ This is not an end-to-end rendering of the full Opus scene.
 [Combined optical evidence](../../tools/penumbra/evidence/opus-combined-optics-native.json).
 Run the previous example with the same private inputs and append `--combined`.
 
+### Exact contact types at the three blocked interfaces
+
+The three confirmed glass/opaque cases require two different policies.
+Enumerating all exact candidate contacts (rather than stopping at the first)
+found two body pairs with genuine transverse surface intersections: 68 and
+38 strict triangle-pair witnesses. The third pair has a positive-area
+coincident face on an exact common support plane, with the two bodies on
+opposite sides of that plane and no interior interpenetration. It has 174
+coplanar positive-area witnesses and 233 other boundary contacts; the latter
+do not by themselves prove either an interior crossing or a common area.
+Both source Float64 and camera-relative retained Float32 agreed on every
+aggregate count, with both body orders checked and source hashes unchanged.
+
+For a transverse cut, the reference selects the first opaque boundary an
+interior light path reaches, attenuating only the distance traveled in glass.
+For a certified bonded face, the analytic reference selects one glass-to-opaque
+interface, with no fictitious air gap; it refuses an uncertified tie, a
+sub-clearance event, or a third near-coincident event. The bonded input is an
+explicit oracle condition, not a reconstructed GPU hit certificate. Neither
+reference implements a BRDF or grants production admission. The synthetic
+2 mm control gives the same three Beer–Lambert weights in each valid case.
+The renderer still refuses these real source contacts. No original data were
+repaired or edited.
+
+[Aggregate contact evidence](../../tools/penumbra/evidence/opus-optical-contact-classes.json).
+Use the same private mesh pair staging as above:
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --classify-contact-f32 GLASS.world32 OPAQUE.world32
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --classify-contact-f64 GLASS.world64 OPAQUE.world64
+cargo run -p solidcraft-gpu --example penumbra_optical_shell_audit -- --opaque-contact-reference
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.
