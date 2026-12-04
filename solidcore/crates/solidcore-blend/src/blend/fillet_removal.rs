@@ -1412,8 +1412,19 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.side_curve_replaced = true;
             }
 
-            // Curve was long enough: just update the Edge's domain.
-            new_side_edge_domain.add_value(new_side_edge_param);
+            // Curve was long enough: move this end of the Edge's domain to the new corner
+            // (growing when the side edge extends, shrinking when an oblique end face
+            // shortens it back to the sharp corner).
+            let (t0, t1) = if high_end {
+                (new_side_edge_domain.min(), new_side_edge_param)
+            } else {
+                (new_side_edge_param, new_side_edge_domain.max())
+            };
+            if t0.is_finite() && t1.is_finite() && t0 < t1 {
+                new_side_edge_domain.set_min_max(t0, t1)?;
+            } else {
+                new_side_edge_domain.add_value(new_side_edge_param);
+            }
             edge::set_interval(b, side_edge, &new_side_edge_domain)?;
 
             // And the two uv curves: in End face, and Tangent face. (Upstream reads the

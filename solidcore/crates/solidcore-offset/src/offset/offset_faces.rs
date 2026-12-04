@@ -1175,6 +1175,7 @@ fn passed_features(
     b: &Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
+    excluded: &[FaceId],
     tol: f64,
 ) -> Result<Vec<Vec<FaceId>>> {
     use crate::offset::offset_executive::reach;
@@ -1186,7 +1187,7 @@ fn passed_features(
         };
         let mut beyond = Vec::new();
         for &f in &all {
-            if faces.contains(&f) || found.iter().any(|c| c.contains(&f)) {
+            if faces.contains(&f) || excluded.contains(&f) || found.iter().any(|c| c.contains(&f)) {
                 continue;
             }
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
@@ -2129,8 +2130,18 @@ impl OffsetFacesExecutive {
         }
         let tol = b.tolerance();
         // (not in the fork, #18252) a feature the move passes whole (a notch through a drafted
-        // side's rim, past which the side leans in): off first, for good
-        let passed = passed_features(k, b, faces, &surfaces, tol)?;
+        // side's rim, past which the side leans in): off first, for good. Tangent blends that
+        // follow the moved faces (such as concave root rounds, which lie on the outward side of
+        // an inward-leaning draft face) are never passed features (#26102).
+        let followed_blends: Vec<FaceId> = match self.collect(k, b, faces, tol) {
+            Ok(blends) => blends.into_iter().filter_map(|rb| rb.blend).collect(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        let passed = passed_features(k, b, faces, &surfaces, &followed_blends, tol)?;
         if let Some(feature) = passed.first() {
             let tried = b.with_rollback(
                 |b| self.move_onto_past(k, b, faces, &surfaces, feature),

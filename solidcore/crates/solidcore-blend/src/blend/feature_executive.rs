@@ -117,6 +117,7 @@ use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
 
 mod annular;
+mod trim_neighbours;
 
 const OP: &str = "blend::feature_executive";
 
@@ -765,8 +766,19 @@ impl<'a> FeatureExecutive<'a> {
                 continue;
             }
             // Partition cuts the selected faces out even when no patch can be built.
-            // Only a batch with a joint patch needs the original arena ids put back here.
-            let before = if batch_has_annular_closure {
+            // Keep a pre-partition snapshot when either a batch annular closure needs it or a
+            // single-loop ExtendSurface feature may need whole-neighbour fallback trimming.
+            let can_trim_neighbours = feature.loops.len() == 1
+                && feature
+                    .loops
+                    .first()
+                    .is_some_and(|l| l.base_rb_type == RebuildBrepType::ExtendSurface);
+            let orig_feature_faces = if can_trim_neighbours {
+                feature.faces.clone()
+            } else {
+                Vec::new()
+            };
+            let mut before = if batch_has_annular_closure || can_trim_neighbours {
                 Some(self.base.snapshot()?)
             } else {
                 None
@@ -795,6 +807,25 @@ impl<'a> FeatureExecutive<'a> {
                 if feature.base_rebuilt {
                     off += 1;
                     continue;
+                }
+            }
+            if can_trim_neighbours && !feature.base_rebuilt {
+                if let Some(pre) = before.take() {
+                    let after_failed = self.base.snapshot()?;
+                    self.base.restore(pre);
+                    let rebuilt =
+                        trim_neighbours::try_remove(k, self.base, &orig_feature_faces, feature)?;
+                    if rebuilt {
+                        off += 1;
+                        continue;
+                    }
+                    let pre_again = if batch_has_annular_closure {
+                        Some(self.base.snapshot()?)
+                    } else {
+                        None
+                    };
+                    self.base.restore(after_failed);
+                    before = pre_again;
                 }
             }
             // Its unfilled hole stays open until RestoreFeature puts it back below.
