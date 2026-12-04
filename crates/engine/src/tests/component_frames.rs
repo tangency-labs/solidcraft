@@ -78,6 +78,28 @@ fn extrude_in_a_moved_component_from_a_root_sketch() {
     assert!(rel(v, 4000.0 + 200.0) < 1e-6, "{v}");
 }
 
+/// A loft in a moved component through a section of another component (#26197): that section
+/// stays where its own component shows it, and only the loft's own section moves with the loft's
+/// component.
+#[test]
+fn loft_in_a_moved_component_keeps_a_section_of_another_component_in_place() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Circ"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "B", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 100, "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [30, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B", "translate": [-25, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Rect"}, {"sketch": "Circ"}], "body_name": "Duct"}));
+    let b = s.world_state().unwrap().body("Duct").unwrap().mesh().bounds();
+    let near = |a: f64, e: f64| (a - e).abs() < 1e-6;
+    assert!(near(b.min.x, 0.0) && near(b.max.x, 75.0), "the circle stays at x 0, the rectangle moves to x 75: {b:?}");
+}
+
 /// To Object in a moved component: the picked face is a world point, kept in the feature's own
 /// component like its other picks, so the extrude ends at that face (here the jaw's top, 10 mm
 /// above the sketch) wherever the component is placed.
