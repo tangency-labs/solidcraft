@@ -4452,18 +4452,24 @@ fn seams_onto_iso_curves(
             replacement.curve,
             notifications,
         )?;
-        let key_of = notifications.key_of;
-        for (v, point) in replacement.vertices {
-            vertex::set_point(
-                brep,
-                v,
-                point,
-                notifications.records,
-                notifications.attributes,
-                None,
-                key_of(EntityRef::Vertex(v)),
-                &|vu| key_of(EntityRef::Vertexuse(vu)),
-            )?;
+        if !replacement.vertices.is_empty() {
+            // the moves go to the same notification context as the curve replacement
+            NotifyState::from_kernel_stores(notifications).with_kernel_env(kernel, |_, env| {
+                let key_of = env.key_of;
+                for (v, point) in replacement.vertices {
+                    vertex::set_point(
+                        brep,
+                        v,
+                        point,
+                        &mut *env.records,
+                        &mut *env.attributes,
+                        env.context.as_deref_mut(),
+                        key_of(EntityRef::Vertex(v)),
+                        &|vu| key_of(EntityRef::Vertexuse(vu)),
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         replaced = true;
     }
@@ -4707,8 +4713,8 @@ fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
 ///
 /// # Errors
 ///
-/// Those of the topology queries and of the trim's iso curve's extraction and evaluation,
-/// and cancellation.
+/// Those of the topology queries, of the closed-rim planner's evaluations and gap bounds, and
+/// of the trim's iso curve's extraction and evaluation, and cancellation.
 fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<Option<SeamCurve>> {
     let Some(surface) = face::surface(brep, f)? else {
         return Ok(None);
@@ -4732,11 +4738,11 @@ fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<
     let tolerance = edge::tolerance(brep, e)?;
     let domain = surface.natural_uv_domain_with_nurb(kernel)?;
     let ends = [start, end];
-    // A rim move that cannot be certified, for whatever reason, leaves the seam to its trim.
-    match seam_with_rim_moves(kernel, brep, f, e, surface, &domain, tolerance, ends) {
-        Ok(Some(seam)) => return Ok(Some(seam)),
-        Err(err) if err.is_cancelled() => return Err(err),
-        Ok(None) | Err(_) => {}
+    // A rim move that is not eligible or not proved (`None`) leaves the seam to its trim; an
+    // error of the planner's queries is passed on (docs/failure-codes-and-reproduction.md §6).
+    if let Some(seam) = seam_with_rim_moves(kernel, brep, f, e, surface, &domain, tolerance, ends)?
+    {
+        return Ok(Some(seam));
     }
     let ends = ends.map(|v| (v, None));
     let curve = iso_between_vertices(kernel, brep, surface, &domain, uv_curve, tolerance, ends)?;
