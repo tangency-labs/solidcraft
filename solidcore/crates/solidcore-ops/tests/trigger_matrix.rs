@@ -85,8 +85,6 @@ const TRIGGERS: [&str; 7] = [
 ///   own start, 10 degrees (about 1.745) past its end.
 /// - `hole_hair_off_seam`: shell invalid (solidcore#3475); the same hole a quarter turn from the
 ///   seam passes every one.
-/// - `tangent_chain_to_pole`: Offset Face and draft `ReachUncertified` (solidcore#3480), poles or
-///   not.
 const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "notch_at_seam",
@@ -123,14 +121,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "tangent_chain_to_pole",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "refused:OffsetRefused",
-            "n/a",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "n/a",
         ],
     ),
     (

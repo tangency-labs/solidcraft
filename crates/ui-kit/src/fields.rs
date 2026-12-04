@@ -854,13 +854,26 @@ const SEARCH_NOTE_SHOWN: usize = 200;
 /// Rows a `search_picker` makes room for when it opens with none.
 const SEARCH_ROWS_AWAITED: usize = 6;
 
-/// One row of a `search_picker`. The value, label and tip are searched; `tip` also shows on hover,
-/// and a change of `group` between rows draws a heading.
+/// Paints a `search_picker` row's symbol in the square it is given, in the ink it is given.
+pub type SearchIcon<'a> = &'a dyn Fn(&egui::Painter, egui::Rect, egui::Color32);
+
+/// One row of a `search_picker`. The value, label, tip and aliases are searched; `tip` also shows
+/// on hover, and a change of `group` between rows draws a heading.
+#[derive(Default)]
 pub struct SearchChoice<'a> {
     pub value: &'a str,
     pub label: &'a str,
     pub tip: &'a str,
     pub group: Option<&'a str>,
+    /// Other words the row is found by, as its label is: "pos" for Position, "mmc" for a maximum
+    /// material modifier.
+    pub aliases: &'a [&'a str],
+    /// The row's symbol, drawn in a square before its label. Once any row has one, every label
+    /// starts after that square, so the list stays aligned.
+    pub icon: Option<SearchIcon<'a>>,
+    /// Why the row can't be picked now: it stays listed, greyed, with this on hover, and neither a
+    /// click nor Enter picks it.
+    pub disabled: Option<&'a str>,
 }
 
 /// What a `search_picker` shows.
@@ -885,6 +898,29 @@ pub struct SearchPicker<'a> {
     /// with a match opens once something is typed; a fold made by hand stays until the popup closes.
     pub open_group: Option<&'a str>,
     pub enabled: bool,
+    /// The heading over the listed rows; none: "Available models", as the agent chat's pickers say.
+    pub heading: Option<&'a str>,
+    /// The current choice's symbol, drawn before its text on the closed control.
+    pub current_icon: Option<SearchIcon<'a>>,
+}
+
+impl Default for SearchPicker<'_> {
+    fn default() -> Self {
+        Self {
+            id: "",
+            handles: "",
+            current: "",
+            current_value: "",
+            hint: "",
+            choices: &[],
+            custom: false,
+            note: None,
+            open_group: None,
+            enabled: true,
+            heading: None,
+            current_icon: None,
+        }
+    }
 }
 
 /// A `search_picker` choice: a listed value, or one typed into the box.
@@ -911,16 +947,24 @@ pub fn search_picker(ui: &mut Ui, p: SearchPicker<'_>) -> egui::InnerResponse<Op
     let mut picked = None;
     let response = ui
         .add_enabled_ui(p.enabled, |ui| {
-            let combo = egui::ComboBox::from_id_salt(p.id)
-                .width(dimension(ui.available_width()))
-                .height(Tokens::get().space_24 * 20.0)
-                .selected_text(p.current)
-                .icon(dropdown_arrow)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let side = search_icon_side();
+            let combo = egui::ComboBox::from_id_salt(p.id).width(dimension(ui.available_width())).height(Tokens::get().space_24 * 20.0);
+            let combo = match p.current_icon {
+                // The square the icon is painted in once the control is laid out.
+                Some(_) => combo.selected_text((egui::Atom::custom(egui::IdSalt::new("search_picker_icon"), vec2(side, side)), p.current)),
+                None => combo.selected_text(p.current),
+            };
+            let combo = combo.icon(dropdown_arrow).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let response = super::container::show_combo(ui, ui.make_persistent_id(egui::IdSalt::new(p.id)), combo, |ui| {
                 picked = search_picker_popup(ui, &p, state)
             })
             .response;
+            if let Some(icon) = p.current_icon {
+                let left = response.rect.left() + ui.spacing().button_padding.x;
+                let square = egui::Rect::from_center_size(egui::pos2(left + side / 2.0, response.rect.center().y), vec2(side, side));
+                let ink = if ui.is_enabled() { ui.visuals().text_color() } else { Tokens::get().text_dim };
+                icon(ui.painter(), square, ink);
+            }
             // Closed: the next opening starts with an empty box that has the focus.
             if !egui::ComboBox::is_open(ui.ctx(), response.id) {
                 ui.data_mut(|data| {
@@ -982,7 +1026,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
     let mut searched = String::new();
     let mut hit = |choice: &SearchChoice<'_>| {
         searched.clear();
-        for text in [choice.value, choice.label, choice.tip] {
+        for text in [choice.value, choice.label, choice.tip].into_iter().chain(choice.aliases.iter().copied()) {
             searched.extend(text.chars().take(SEARCH_TEXT_CAP).flat_map(char::to_lowercase));
             searched.push('\n');
         }
@@ -1004,8 +1048,11 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
     let custom = (p.custom && !typed.is_empty() && !p.choices.iter().any(|c| c.value == typed)).then_some(typed);
     let mut picked = None;
     let mut toggled: Option<(String, bool)> = None;
+    // Every label starts after the icons' column once any row has an icon.
+    let icons = p.choices.iter().any(|c| c.icon.is_some());
     if search.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-        let found = visible.iter().find(|c| c.value == typed).or_else(|| shown.first());
+        // A greyed row is never the one Enter takes.
+        let found = visible.iter().find(|c| c.value == typed && c.disabled.is_none()).or_else(|| shown.iter().find(|c| c.disabled.is_none()));
         picked = match (typed.is_empty(), found, custom) {
             // Nothing asked for: the choice stands.
             (true, ..) => {
@@ -1054,7 +1101,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
             }
         }
         if !visible.is_empty() {
-            search_heading(ui, solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading"), t.space_16);
+            search_heading(ui, p.heading.unwrap_or_else(|| solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading")), t.space_16);
             // Rows of one height, group headings too: only those in view are laid out.
             let list = (ui.available_height() - note_height).max(row_height);
             egui::ScrollArea::vertical()
@@ -1074,14 +1121,20 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
                                 }
                             }
                             SearchRow::Choice(choice) => {
-                                let response = search_row(ui, &compact(choice.label, SEARCH_LABEL_CAP), choice.value == p.current_value);
-                                solidcraft_ui_registry::publish_target(&format!("{}:{}", p.handles, choice.value), response.rect);
-                                let response = if choice.tip.is_empty() {
-                                    response
+                                let label = compact(choice.label, SEARCH_LABEL_CAP);
+                                let selected = choice.value == p.current_value;
+                                let response = if icons || choice.disabled.is_some() {
+                                    search_row_drawn(ui, &label, selected, choice, icons)
                                 } else {
-                                    response.backing_on_hover_text(compact(choice.tip, SEARCH_NOTE_CAP))
+                                    search_row(ui, &label, selected)
                                 };
-                                if response.clicked() {
+                                solidcraft_ui_registry::publish_target(&format!("{}:{}", p.handles, choice.value), response.rect);
+                                let tip = choice.disabled.unwrap_or(choice.tip);
+                                let response = if tip.is_empty() { response } else { response.backing_on_hover_text(compact(tip, SEARCH_NOTE_CAP)) };
+                                if response.clicked() && choice.disabled.is_some() {
+                                    // Typing and Enter go on in the box.
+                                    search.request_focus();
+                                } else if response.clicked() {
                                     picked = Some(Picked::Listed(choice.value.to_owned()));
                                 }
                             }
@@ -1205,6 +1258,40 @@ fn search_row(ui: &mut Ui, text: &str, selected: bool) -> Response {
     ui.add_sized(vec2(dimension(ui.available_width()), row_height()), egui::Button::selectable(selected, (text, egui::Atom::grow())))
 }
 
+/// The side of the square a `search_picker` symbol is drawn in.
+fn search_icon_side() -> f32 {
+    row_height() - Tokens::get().space_8
+}
+
+/// A `search_picker` row drawn by hand, for a list with symbols or a greyed row: a symbol's square
+/// (when `icons`), then the label, in the dim ink and taking no clicks when the row is `disabled`.
+fn search_row_drawn(ui: &mut Ui, text: &str, selected: bool, choice: &SearchChoice<'_>, icons: bool) -> Response {
+    let t = Tokens::get();
+    let disabled = choice.disabled.is_some();
+    // A greyed row takes its click only to give the search box its focus back (the caller does).
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, !disabled, selected, text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || (!disabled && (response.hovered() || response.has_focus())) {
+        ui.painter().rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    let ink = if disabled { t.text_dim } else { visuals.text_color() };
+    let mut left = rect.left() + ui.spacing().button_padding.x;
+    if icons {
+        let side = search_icon_side();
+        if let Some(icon) = choice.icon {
+            icon(ui.painter(), egui::Rect::from_center_size(egui::pos2(left + side / 2.0, rect.center().y), vec2(side, side)), ink);
+        }
+        left += side + t.space_8;
+    }
+    let text_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(rect.right() - ui.spacing().button_padding.x, rect.bottom()));
+    paint_text(ui, text_rect, text, egui::TextStyle::Button.resolve(ui.style()), ink, false);
+    response
+}
+
 /// A dim one-line heading in a `search_picker`'s popup.
 fn search_heading(ui: &mut Ui, text: &str, height: f32) {
     let t = Tokens::get();
@@ -1228,7 +1315,8 @@ fn search_popup_width(ui: &Ui, p: &SearchPicker<'_>) -> f32 {
     let t = Tokens::get();
     let longest = p.choices.iter().map(|c| c.label).max_by_key(|label| label.chars().take(SEARCH_LABEL_CAP + 1).count()).unwrap_or("");
     let text = ui.painter().layout_no_wrap(compact(longest, SEARCH_LABEL_CAP), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
-    let wanted = text + ui.spacing().button_padding.x * 2.0 + ui.spacing().scroll.bar_width + t.space_8;
+    let icons = if p.choices.iter().any(|c| c.icon.is_some()) { search_icon_side() + t.space_8 } else { 0.0 };
+    let wanted = text + icons + ui.spacing().button_padding.x * 2.0 + ui.spacing().scroll.bar_width + t.space_8;
     let most = (ui.ctx().content_rect().width() - t.space_24 * 2.0).max(0.0);
     dimension(wanted.max(ui.available_width()).max(t.form_card_width).min(most))
 }

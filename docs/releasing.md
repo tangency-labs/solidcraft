@@ -444,6 +444,30 @@ Signing currently uses a maintainer's **personal** Developer ID, so downloads sh
 name, not an organisation's. Moving to an organisation account means replacing the certificate
 and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`).
 
+## Mac App Store build
+
+The Mac App Store flavour (issue #26091) is built by `.github/workflows/mas-build.yml`, by hand
+only (`gh workflow run mas-build.yml --ref main`), never on a push or a release.
+`packaging/macos/mas.sh` builds the app with the `mas` feature (no updater), signs it sandboxed with
+`packaging/macos/mas-entitlements.plist` (the bundled CLI with `mas-helper-entitlements.plist`),
+embeds the provisioning profiles and wraps it in an installer package with `productbuild`. The
+`upload` input validates the package and uploads it to App Store Connect (TestFlight); the `adhoc`
+input builds an ad-hoc signed sandboxed app to try on a Mac without the store certificates. The DMG
+is not affected.
+
+| Secret | Content |
+| --- | --- |
+| `MAS_APP_CERT_PEM` | the **Mac App Distribution** certificate and its private key, as PEM text |
+| `MAS_INSTALLER_CERT_PEM` | the **Mac Installer Distribution** certificate and its private key, as PEM text |
+| `MAS_API_KEY_ID` | an App Store Connect API key with the App Manager role |
+| `MAS_API_KEY_P8` | the text of that key's `AuthKey_<id>.p8` |
+
+`APPLE_API_ISSUER` and `APPLE_TEAM_ID` are shared with the DMG's signing. Without the four secrets
+the workflow skips and says so. `packaging/macos/mas-signing.sh --setup` downloads the active Mac
+App Store provisioning profiles of `io.tangencylabs.solidcraft` and its two Quick Look extensions
+through the API, so they never go into a secret. Every upload gets the run number as
+`CFBundleVersion`, which App Store Connect requires to grow.
+
 ## Windows signing (SignPath Foundation)
 
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release

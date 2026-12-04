@@ -1537,7 +1537,7 @@
   "cmd.drawing.dimension.from_model.planned": "Model Dimensions",
   "cmd.drawing.dimension.suggest": "Suggest",
   "cmd.drawing.dimension.tidy": "Tidy",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Feature Control Frame",
   "cmd.drawing.hatch": "Hatch",
   "cmd.drawing.note.chamfer": "Chamfer Note",
   "cmd.drawing.parts_list.renumber": "Renumber",

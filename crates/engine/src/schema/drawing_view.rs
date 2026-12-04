@@ -1138,6 +1138,16 @@ pub struct ProjectedParams {
     pub axonometry: Option<AxonometryParam>,
 }
 
+/// How an auxiliary view looks at the edge or face it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxiliaryMode {
+    /// Folded from its parent, square to the edge or along an edge-on face's normal.
+    Folded,
+    /// Looking along the edge or the face's normal.
+    AlongReference,
+}
+
 /// What `drawing.view.auxiliary` takes: its parent, the edge or the face it looks square to (one of
 /// them), the side of its parent it sits on, and where.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1145,6 +1155,12 @@ pub struct ProjectedParams {
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
     pub parent: ViewIdParam,
+    /// `folded` (when not given): the view looks square to the edge or along the normal of an
+    /// edge-on face, as its parent folds. `along_reference`: the view looks along the edge (seen
+    /// end-on) or square onto the face (at its true shape), whichever way the parent sees it.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AuxiliaryMode")]
+    pub mode: Option<AuxiliaryMode>,
     /// A straight edge the parent shows as a line: the view looks square to it, so it shows at its
     /// true length.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
