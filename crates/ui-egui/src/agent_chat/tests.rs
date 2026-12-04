@@ -1324,11 +1324,11 @@ fn always_allowing_one_batch_does_not_allow_a_later_batchs_file_steps() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The agent's own questions: SolidCraft's tools are allowed (its gate checks them), an earlier
-/// "Always allow" answers by itself, and both leave a note; anything else is asked.
+/// The agent's own questions: SolidCraft's tools are allowed (its gate checks them) and an earlier
+/// "Always allow" answers by itself, neither with a line in the chat; anything else is asked.
 #[test]
 fn the_agents_own_questions_are_answered_by_the_mode_or_asked() {
-    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    let (mut app, script, _ctx) = app_with_script();
     app.agent_chat.running_id = "claude".into();
     let opts = || {
         vec![
@@ -1337,15 +1337,51 @@ fn the_agents_own_questions_are_answered_by_the_mode_or_asked() {
             PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
         ]
     };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, question(1, "mcp__solidcraft-app__batch".into(), Some("other"), opts(), None));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, .. }) if text.contains("mcp__solidcraft-app__batch")));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"));
+    assert_eq!(app.agent_chat.items.len(), before, "SolidCraft's own tool leaves nothing in the chat");
     on_permission(&mut app, question(2, "Run ls".into(), None, opts(), None));
     assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { answer: None, .. })));
     let n = app.agent_chat.items.len() - 1;
     answer_permission(&mut app, n, Some("always"));
     assert!(agents::always_allowed(&app.preferences, "claude", "Run ls"));
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, question(3, "Run ls".into(), None, opts(), None));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { .. })), "remembered");
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"always\")"), "remembered");
+    assert_eq!(app.agent_chat.items.len(), before, "a remembered answer leaves nothing in the chat");
+}
+
+/// An automatic answer never leaves an "Auto-allowed" line in the chat, whatever answered it:
+/// SolidCraft's own tool, a remembered "Always allow" or Allow everything. A question nothing
+/// answers still goes to the user, and a declined read still says so.
+#[test]
+fn automatic_answers_leave_nothing_in_the_chat() {
+    let (mut app, script, _ctx) = app_with_script();
+    app.agent_chat.running_id = "codex".into();
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "always".into(), name: "Always".into(), kind: "allow_always".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let before = app.agent_chat.items.len();
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    on_permission(&mut app, question(1, "mcp__solidcraft-app__find_commands".into(), Some("other"), opts(), None));
+    assert_eq!(answer(1).as_deref(), Some("permission: 1 Some(\"allow\")"), "SolidCraft's own tool");
+    agents::remember(&mut app.preferences, "codex", "Run make");
+    on_permission(&mut app, question(2, "Run make".into(), Some("execute"), opts(), None));
+    assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"always\")"), "remembered");
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::All);
+    on_permission(&mut app, question(3, "Run ls".into(), Some("execute"), opts(), None));
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "Allow everything");
+    assert_eq!(app.agent_chat.items.len(), before, "no line for any of them: {:?}", app.agent_chat.items.len());
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    on_permission(&mut app, question(4, "Run rm".into(), Some("execute"), opts(), None));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { key: 4, answer: None, .. })), "still asked");
 }
 
 /// A file whose line the message's cap cut off was never named to the agent, so it doesn't count
@@ -1398,15 +1434,13 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     let secret = outside.join("secret.txt");
     on_permission(&mut app, question(1, "Read photos/a.jpg".into(), Some("read"), opts(), Some(&photo)));
     assert!(declined(1), "nothing was sent by path yet: {:?}", script.calls());
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("Read photos/a.jpg")));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("Read photos/a.jpg")));
     attach_path(&mut app, &photos.to_string_lossy()).unwrap();
     send(&mut app, &ctx, "look at these".into());
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, question(2, "Read photos/a.jpg".into(), Some("read"), opts(), Some(&photo)));
     assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"));
-    assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("Read photos/a.jpg") && text.contains("attached")),
-        "answered at once"
-    );
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once, with nothing in the chat");
     on_permission(&mut app, question(3, "Find photos".into(), Some("search"), opts(), Some(&photos)));
     assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "the folder itself");
     agents::remember(&mut app.preferences, "claude-test", "Read secret.txt");
@@ -1481,7 +1515,7 @@ fn a_claude_adapter_started_another_way_reads_nothing_unsent() {
     script.report(Event::Unasked { tool: "Read".into() });
     poll(&mut app, &ctx);
     assert!(script.calls().iter().any(|c| c == "cancel"), "the message stops: {:?}", script.calls());
-    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.contains("Read"))));
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains("Read"))));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1535,9 +1569,10 @@ fn claude_code_writes_only_its_plan() {
     on_permission(&mut app, write(1, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 1).as_deref(), Some("permission: 1 Some(\"no\")"), "no plan folder before the agent starts");
     app.agent_chat.plans = Some(plans.clone());
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, write(2, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 2).as_deref(), Some("permission: 2 Some(\"allow\")"));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("plan-a.md") && text.contains("plan")));
+    assert_eq!(app.agent_chat.items.len(), before, "allowed with nothing in the chat");
     std::fs::write(plans.join("plan-a.md"), "# Plan").unwrap();
     on_permission(&mut app, write(3, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 3).as_deref(), Some("permission: 3 Some(\"allow\")"), "a plan being revised");
@@ -1552,9 +1587,10 @@ fn claude_code_writes_only_its_plan() {
         plan: None,
         claude_tool: None,
     };
+    let before = app.agent_chat.items.len();
     on_permission(&mut app, read(4, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 4).as_deref(), Some("permission: 4 Some(\"allow\")"), "reading its plan back");
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("plan-a.md") && text.contains("plan")));
+    assert_eq!(app.agent_chat.items.len(), before, "read back with nothing in the chat");
     std::fs::write(d.join("notes.md"), "x").unwrap();
     on_permission(&mut app, read(5, d.join("notes.md")));
     assert_eq!(answered(&script, 5).as_deref(), Some("permission: 5 Some(\"no\")"), "any other read");
@@ -1572,7 +1608,7 @@ fn claude_code_writes_only_its_plan() {
         let key = 10 + n as u64;
         on_permission(&mut app, write(key, path.clone()));
         assert_eq!(answered(&script, key), Some(format!("permission: {key} Some(\"no\")")), "{}", path.display());
-        assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains(&*path.to_string_lossy())));
+        assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains(&*path.to_string_lossy())));
     }
     #[cfg(unix)]
     {
@@ -1790,8 +1826,9 @@ fn old_plans_are_deleted_when_the_agent_starts() {
 /// everything the user is asked, and the mode still answers when it says to.
 #[test]
 fn a_title_that_mentions_solidcraft_goes_through_the_users_mode() {
-    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    let (mut app, script, _ctx) = app_with_script();
     app.agent_chat.running_id = "codex".into();
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
     let opts = || vec![PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() }];
     let titles = [
         ("run solidcraft-cli; ls", Some("execute")),
@@ -1809,12 +1846,13 @@ fn a_title_that_mentions_solidcraft_goes_through_the_users_mode() {
         }
         // The chat's own tool stays a single question, the gate's.
         on_permission(&mut app, question(2, "mcp__solidcraft-app__batch".into(), Some("other"), opts(), None));
-        assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { .. })), "{mode:?}");
-        app.agent_chat.items.clear();
+        assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"), "{mode:?}");
+        assert!(app.agent_chat.items.is_empty(), "{mode:?}");
+        script.calls.lock().unwrap().clear();
     }
     app.preferences.agent_permissions.insert("codex".into(), agents::Mode::All);
     on_permission(&mut app, question(3, titles[0].0.into(), titles[0].1, opts(), None));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { .. })), "Allow everything answers it");
+    assert_eq!(answer(3).as_deref(), Some("permission: 3 Some(\"allow\")"), "Allow everything answers it");
 }
 
 // ---- Messages typed while the agent works ----
@@ -3604,7 +3642,7 @@ fn a_typed_model_is_sent_to_a_modern_agent_and_a_rejection_keeps_the_old_one() {
         app.agent_chat
             .items
             .iter()
-            .any(|i| matches!(i, Item::Notice { text, error: true } if text.contains("claude-x") && text.contains("no such model"))),
+            .any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains("claude-x") && text.contains("no such model"))),
         "the notice names the model and the reason"
     );
     assert!(!app.preferences.agent_models.contains_key("modern"));
@@ -3640,7 +3678,7 @@ fn a_typed_model_is_sent_to_a_legacy_agent_and_a_rejection_reverts_it() {
         app.agent_chat
             .items
             .iter()
-            .any(|i| matches!(i, Item::Notice { text, error: true } if text.contains("zzz") && text.contains("no such model"))),
+            .any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains("zzz") && text.contains("no such model"))),
         "the notice names the model and the reason"
     );
 
@@ -4471,7 +4509,7 @@ done
     app.agent_chat.running_id = "fake".into();
     let ctx = crate::fonts::test_context();
     let errors = |app: &SolveApp| -> Vec<String> {
-        app.agent_chat.items.iter().filter_map(|i| if let Item::Notice { text, error: true } = i { Some(text.clone()) } else { None }).collect()
+        app.agent_chat.items.iter().filter_map(|i| if let Item::Notice { text, error: true, .. } = i { Some(text.clone()) } else { None }).collect()
     };
     let t = std::time::Instant::now();
     while !(app.agent_chat.state() == State::Ready && models_shown(&app)) {
@@ -4593,7 +4631,7 @@ fn pictures_are_read_off_the_window_thread() {
     }
     settle_files(&mut app, &ctx);
     assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true }) if text == "fake.png: 読み込めない画像です"),
+        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true, .. }) if text == "fake.png: 読み込めない画像です"),
         "a refused picture says why, in the language it was attached in"
     );
     assert!(app.agent_chat.attachments.is_empty());
@@ -5184,7 +5222,7 @@ fn the_plus_button_attaches_a_chosen_file_or_a_pasted_picture() {
     attach_rgba(&mut h.app, 4, 3, &[200; 47]).unwrap();
     settle_chat(&mut h);
     assert!(
-        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.starts_with("pasted picture 2.png:"))),
+        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.starts_with("pasted picture 2.png:"))),
         "not a picture: it says so once it has been read"
     );
     assert_eq!(status(&h.app)["attachments"], json!(["brief.md", "pasted picture 1.png"]));
@@ -5261,7 +5299,7 @@ fn a_cad_file_joins_the_message_once_its_import_is_in() {
     h.call("ui.agent_chat", json!({"attach": at(&d, "broken.stl")}));
     settle_chat(&mut h);
     assert!(
-        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.starts_with("broken.stl:"))),
+        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.starts_with("broken.stl:"))),
         "a failed import says why"
     );
     assert_eq!(status(&h.app)["attachments"], json!(["block.stl"]), "and is not on the message");
@@ -5690,7 +5728,7 @@ fn a_connection_that_never_gets_ready_says_connection_failed_and_offers_retry() 
     poll(&mut app, &ctx);
     assert_eq!(app.agent_chat.state(), State::Failed);
     assert!(app.agent_chat.backend.is_none() && app.agent_chat.agent_id.is_none());
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true }) if text.contains("claude")));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true, .. }) if text.contains("claude")));
     assert!(!State::Failed.running(), "the Connect button reads Retry, not Stop");
     assert_eq!(status(&app)["state"], "failed");
 
@@ -5721,7 +5759,7 @@ fn a_connection_that_never_gets_ready_says_connection_failed_and_offers_retry() 
     assert!(entry.detail().contains(reason), "{}", entry.detail());
     connect(&mut app, &ctx);
     assert_eq!(app.agent_chat.state(), State::Failed);
-    let told = |needle: &str| app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.contains(needle)));
+    let told = |needle: &str| app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains(needle)));
     assert!(told(reason) && told("npm install -g opencode-ai") && told("OpenCode"), "{:?}", app.agent_chat.items);
     assert_eq!(status(&app)["agents"][0]["problem"], reason);
     // One that answered has nothing to say.
@@ -6867,7 +6905,7 @@ fn no_tool_turn_reports_empty_reply_and_unperformed_edit() {
         app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
         end_turn(&mut app);
         let expected = tr_by_id("ui.agent_chat_no_tool_call");
-        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: false } if text == expected)), "{prompt}");
+        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: false, .. } if text == expected)), "{prompt}");
         assert_eq!(status(&app)["turnWarning"], expected);
         assert!(app.session.undo.is_empty());
         start_turn(&mut app, "What is a fillet?".into(), false, None, vec![]);
@@ -6935,7 +6973,7 @@ fn a_cut_off_or_declined_reply_says_so_instead_of_blaming_tools() {
             .agent_chat
             .items
             .iter()
-            .filter_map(|i| if let Item::Notice { text, error: false } = i { Some(text.as_str()) } else { None })
+            .filter_map(|i| if let Item::Notice { text, error: false, .. } = i { Some(text.as_str()) } else { None })
             .collect();
         assert_eq!(notices, [tr_by_id(said)], "{reason}");
     }
@@ -7092,6 +7130,9 @@ fn a_tool_card_shows_its_summary_and_keeps_the_json_behind_details() {
         output: None,
     });
     h.frames(3);
+    let group = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group header");
+    h.call("ui.click", json!({"x": group.x, "y": group.y}));
+    h.frames(3);
     assert!(h.widget("Extrude Sketch1 by 10 mm").is_some(), "the summary is the card's title");
     assert!(h.widget("execute: solid.extrude").is_none(), "the raw title is not shown");
     assert!(h.widget("mcp__github__create_issue").is_some(), "a call with no words keeps its title");
@@ -7194,6 +7235,156 @@ fn a_screenshot_card_hides_the_path_until_details() {
     h.call("ui.click", json!({"x": card.x, "y": card.y}));
     h.frames(3);
     assert!(h.widget("Result").is_some() && h.widget(path).is_some(), "Details holds the full path");
+}
+
+/// A single standalone `Item::Tool` stays flat without a group toggle header.
+#[test]
+fn a_single_tool_call_stays_flat_without_a_group_header() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "solo".into(),
+        title: "execute: solid.extrude".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
+        output: None,
+    });
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tools:{n}")).is_none(), "single tool call has no group toggle");
+    assert!(h.widget("1 command").is_none(), "single tool call shows no group count header");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_some(), "the standalone card is shown");
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
+}
+
+/// A run of two or more consecutive `Item::Tool` calls starts collapsed by default with a group
+/// header showing the live count, failure badge, and active command hint, keeps its collapsed state
+/// as more streamed tools arrive, expands on a single click, and re-collapses on click.
+#[test]
+fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t1".into(),
+        title: "execute: solid.extrude".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
+        output: None,
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t2".into(),
+        title: "save".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Failed),
+        input: Some(json!({"path": "/home/me/block.solidcraft"})),
+        output: None,
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t3".into(),
+        title: "mcp__github__create_issue".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+    });
+    h.frames(3);
+
+    // Default collapsed: header shows total count, failure badge, and active command hint; failed cards stay visible while routine cards stay hidden.
+    let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group toggle handle");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "routine completed cards start collapsed by default");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "failed tool card stays visible when collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_none());
+    assert!(h.widget("Save block.solidcraft").is_some());
+    assert!(h.widget("3 commands").is_some(), "collapsed header keeps total command count");
+    assert!(h.widget("1 failed").is_some(), "collapsed header keeps failure badge");
+    assert!(h.widget("mcp__github__create_issue").is_some(), "collapsed header shows active command hint");
+
+    // Streaming another tool item at the end of the run preserves the collapsed state and updates live.
+    if let Item::Tool { status, .. } = &mut h.app.agent_chat.items[n + 2] {
+        *status = Some(ToolStatus::Completed);
+    }
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t4".into(),
+        title: "execute: solid.fillet".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::InProgress),
+        input: Some(json!({"command": "solid.fillet", "params": {"edges": [[0, 0, 0]], "radius": 2}})),
+        output: None,
+    });
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "collapsed state survives streamed tool additions");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "failed card stays visible across updates");
+    assert!(h.widget("mcp__github__create_issue").is_none(), "finished tool leaves active hint");
+    assert!(h.widget("4 commands").is_some(), "live command count updates");
+    assert!(h.widget("1 failed").is_some(), "failure count remains");
+    assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some(), "new active tool summary appears in collapsed header");
+
+    // Clicking the header summary text expands all tool cards.
+    let header_label = h.widget("4 commands").expect("clickable header count label");
+    h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 3)).is_some());
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
+    assert!(h.widget("Save block.solidcraft").is_some());
+    assert!(h.widget("mcp__github__create_issue").is_some());
+    assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
+
+    // Single click on the disclosure toggle re-collapses routine cards while keeping the failed card and header hints visible.
+    h.call("ui.click", json!({"x": toggle.x, "y": toggle.y}));
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "routine cards hide when re-collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "failed card stays visible when re-collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 3)).is_none());
+    assert!(h.widget("4 commands").is_some());
+    assert!(h.widget("1 failed").is_some());
+    assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
+}
+
+/// Tool calls waiting for approval (`ToolStatus::Pending`) stay visible even when their run is collapsed.
+#[test]
+fn pending_tool_call_stays_visible_when_run_is_collapsed() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "done".into(),
+        title: "execute: solid.extrude".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
+        output: None,
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "wait".into(),
+        title: "save".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Pending),
+        input: Some(json!({"path": "/home/me/block.solidcraft"})),
+        output: None,
+    });
+    h.frames(3);
+
+    assert!(handle_at(&format!("agent_chat:tools:{n}")).is_some(), "collapsed header exists");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "completed card stays hidden when collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "pending card stays visible when collapsed");
+    assert!(h.widget("Save block.solidcraft").is_some());
 }
 
 /// The composer's input box fills its parent composer area on all four sides, in every layout:
@@ -9850,6 +10041,200 @@ fn per_tab_mode_refuses_view_tab_cycling_without_stranding_assistant() {
     );
     ended(&script, "");
     poll(&mut app, &ctx);
+}
+
+fn entity_link_pos(h: &crate::scenario::Harness, sentence_substring: &str, target: &str) -> egui::Pos2 {
+    let mut at = None;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape
+                && text.galley.text().contains(sentence_substring)
+                && let Some(byte_start) = text.galley.text().find(target)
+            {
+                let char_start = text.galley.text()[..byte_start].chars().count();
+                let char_mid = char_start + target.chars().count() / 2;
+                let rect = text.galley.pos_from_cursor(egui::text::CCursor::new(char_mid));
+                at = Some(text.pos + rect.center().to_vec2());
+            }
+        });
+    }
+    at.expect("entity link text is visible")
+}
+
+#[test]
+fn assistant_clickable_body_link_hovers_selects_reveals_frames_and_ignores_drag_select() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 20, 0], "body_name": "BracketPlate"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.ui.show_browser = false;
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Check `BracketPlate` next.".into() });
+    h.frames(4);
+
+    let at = entity_link_pos(&h, "Check BracketPlate", "BracketPlate");
+
+    // Hovering populates viewport preview highlight and moving away clears it.
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(h.app.viewport.hover_bodies, vec!["BracketPlate".to_string()]);
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    assert!(h.app.viewport.hover_bodies.is_empty());
+
+    // Drag-selecting across the link selects text without navigating.
+    let drag_end = at + egui::vec2(45.0, 0.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frame_with(vec![egui::Event::PointerMoved(drag_end)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: drag_end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection());
+    assert!(h.app.session.selection.is_empty(), "drag-select must not navigate");
+
+    // Clear text selection, then single-click the link to select, reveal, and frame.
+    h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+    h.frames(2);
+    let cam_before = h.app.cam;
+    transcript_click(&mut h, at);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "BracketPlate".into() }]);
+    assert!(h.app.ui.show_browser);
+    assert_eq!(h.app.tree.reveal.as_deref(), Some("BracketPlate"));
+    assert!(h.app.cam != cam_before || h.app.cam_anim.is_some(), "clicking body link frames bounds");
+}
+
+#[test]
+fn assistant_clickable_occurrence_link_hovers_selects_reveals_and_frames() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    let occ = h.app.run("component.create", json!({"name": "Cartridge"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [80, 0, 0], "body_name": "Shell"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.ui.show_browser = false;
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Inspect Cartridge for clearance.".into() });
+    h.frames(4);
+
+    let at = entity_link_pos(&h, "Inspect Cartridge", "Cartridge");
+
+    // Hovering an occurrence lights all of its bodies in the viewport.
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(h.app.viewport.hover_bodies, vec!["Shell".to_string()]);
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    assert!(h.app.viewport.hover_bodies.is_empty());
+
+    let cam_before = h.app.cam;
+    transcript_click(&mut h, at);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Occurrence { path: vec![occ] }]);
+    assert!(h.app.ui.show_browser);
+    assert_eq!(h.app.tree.reveal_occurrence, Some(vec![occ]));
+    assert!(h.app.cam != cam_before || h.app.cam_anim.is_some(), "clicking occurrence link frames bounds");
+}
+
+#[test]
+fn assistant_clickable_open_tab_fallback_activates_target_tab() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.session.doc_mut().name = "MainDesign".into();
+    crate::documents::new_tab(&mut h.app);
+    h.app.session.doc_mut().name = "SpareWheel".into();
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 0));
+
+    h.app.agent_chat.open = true;
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Compare against `SpareWheel`.".into() });
+    h.frames(4);
+
+    let at = entity_link_pos(&h, "Compare against SpareWheel", "SpareWheel");
+    transcript_click(&mut h, at);
+    assert_eq!(h.app.docs.active, 1);
+    assert_eq!(h.app.session.doc.name, "SpareWheel");
+}
+
+#[test]
+fn assistant_ignores_untitled_background_tabs_for_entity_links() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.session.doc_mut().name = "MainDesign".into();
+    crate::documents::new_tab(&mut h.app);
+    assert_eq!(h.app.session.doc.name, "Untitled");
+    crate::documents::new_tab(&mut h.app);
+    h.app.session.doc_mut().name = "SpareWheel".into();
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (3, 0));
+
+    let index = super::entity_links::EntityIndex::from_app(&h.app);
+    assert!(index.exact("Untitled").is_none());
+    assert!(index.exact("SpareWheel").is_some());
+    let spans = index.find_in_prose("Check Untitled and SpareWheel.");
+    assert!(spans.iter().all(|(_, _, entry)| entry.name != "Untitled"));
+    assert!(spans.iter().any(|(_, _, entry)| entry.name == "SpareWheel"));
+
+    h.app.preferences.language = "fr".into();
+    let fr_index = super::entity_links::EntityIndex::from_app(&h.app);
+    assert!(fr_index.exact("Untitled").is_none());
+    assert!(fr_index.exact("Sans titre").is_none());
+    assert!(fr_index.exact("SpareWheel").is_some());
+}
+
+#[test]
+fn assistant_clickable_link_navigates_with_small_pointer_jitter_and_existing_selection() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 30, 0], "body_name": "JitterPart"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Check JitterPart carefully.".into() });
+    h.frames(4);
+
+    // First make an existing text selection elsewhere in the reply.
+    let start = entity_link_pos(&h, "Check JitterPart", "Check");
+    let end = start + egui::vec2(25.0, 0.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frame_with(vec![egui::Event::PointerMoved(end)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection());
+
+    // Now click the link with a 3px micro-jitter between press and release: must clear selection and navigate.
+    let at = entity_link_pos(&h, "Check JitterPart", "JitterPart");
+    let cam_before = h.app.cam;
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    let jittered = at + egui::vec2(3.0, 1.0);
+    h.frame_with(vec![egui::Event::PointerMoved(jittered)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: jittered,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frames(1);
+
+    assert!(!h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "entity link click clears stale text selection");
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "JitterPart".into() }]);
+    assert!(h.app.cam != cam_before || h.app.cam_anim.is_some(), "jittered click still frames camera");
 }
 
 // ---- Assistant reply quote selection ----

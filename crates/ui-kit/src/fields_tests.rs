@@ -2258,3 +2258,67 @@ fn an_arrow_key_step_back_to_the_shown_text_is_kept() {
     let (stepped, changed) = edit_number(0.123456789, add, "dialog:fraction:Value", &["<up>", "<down>"]);
     assert!((stepped - 0.12).abs() < 1e-12 && changed, "{stepped}");
 }
+
+/// The number pad edits a value as typing would: a key replaces the selection, Delete takes the
+/// selection or the character before the caret, Clear empties it, and offsets are characters.
+#[test]
+fn number_pad_keys_edit_at_the_caret_like_typing() {
+    let key = |text: &str, sel, k| apply_pad_key(text, sel, k);
+    // The whole value selected, as the dimension box opens: a digit replaces it.
+    assert_eq!(key("25", (0, 2), PadKey::Insert("7")), Some(("7".into(), 1)));
+    assert_eq!(key("10", (2, 2), PadKey::Insert(" mm")), Some(("10 mm".into(), 5)));
+    assert_eq!(key("2*", (2, 0), PadKey::Insert("3")), Some(("3".into(), 1)), "either order");
+    assert_eq!(key("12", (1, 1), PadKey::Backspace), Some(("2".into(), 0)));
+    assert_eq!(key("12", (0, 0), PadKey::Backspace), Some(("12".into(), 0)), "nothing before the caret");
+    assert_eq!(key("123", (0, 2), PadKey::Backspace), Some(("3".into(), 0)));
+    assert_eq!(key("45°", (3, 3), PadKey::Backspace), Some(("45".into(), 2)), "characters, not bytes");
+    assert_eq!(key("5", (9, 9), PadKey::Insert("0")), Some(("50".into(), 2)), "a stale caret stays in the text");
+    assert_eq!(key("12 mm", (1, 1), PadKey::Clear), Some((String::new(), 0)));
+    for k in [PadKey::Enter, PadKey::Cancel, PadKey::Keyboard] {
+        assert_eq!(key("1", (1, 1), k), None);
+    }
+}
+
+/// The pad's keys are big enough for a fingertip at the dimension box's width, and a tap on one
+/// reports its key.
+#[test]
+fn number_pad_keys_are_finger_sized_and_report_their_key() {
+    let ctx = context();
+    let frame = |events: Vec<egui::Event>| {
+        let mut out = (None, egui::Rect::NOTHING);
+        let _ = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.set_max_width(212.0);
+            out = number_pad(ui);
+        });
+        out
+    };
+    let pad = frame(vec![]).1;
+    assert!(pad.width() >= 200.0 && pad.height() >= 7.0 * 44.0, "{pad:?}");
+    // "8" is the second key of the top row.
+    let eight = pad.min + egui::vec2(pad.width() * 3.0 / 8.0, 22.0);
+    let _ = frame(pointer(eight, true));
+    assert_eq!(frame(pointer(eight, false)).0, Some(PadKey::Insert("8")));
+}
+
+/// A value box holding the keyboard is a value field the number pad can type into; a plain text
+/// cell holding it is not.
+#[test]
+fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
+    let ctx = context();
+    let (value_id, text_id) = (egui::Id::unique("pad_value_box"), egui::Id::unique("pad_text_cell"));
+    let focused = |id: egui::Id| {
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (mut value, mut text) = ("10".to_owned(), "Bracket".to_owned());
+        let mut seen = None;
+        for _ in 0..2 {
+            let _ = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                canvas_value_field(ui, value_id, &mut value, false, "");
+                cell_editor(ui, text_id, &mut text, "", false);
+                seen = focused_value_field(ui.ctx());
+            });
+        }
+        seen
+    };
+    assert_eq!(focused(value_id), Some(value_id));
+    assert_eq!(focused(text_id), None);
+}
