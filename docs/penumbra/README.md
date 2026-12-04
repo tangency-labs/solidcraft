@@ -15,6 +15,7 @@ For the full development story, see the [milestone history](HISTORY.md) and the 
 Explore the [editable five-finish material library workflow](MATERIAL_LIBRARY.md) for a single scene and exact CAD-target assignment. Read the [scanned wood preparation](WOOD_MATERIALS.md) and [denoising qualification gate](DENOISE_QUALIFICATION.md) for separate end-grain maps and reversible image-quality checks.
 
 See the [full original Opus IV qualification gates](OPUS_FULL_QUALIFICATION.md) for what still prevents the untouched master from rendering.
+The [tiled final film](TILED_FINAL_FILM.md) is a separate native path for UHD EXR and true supersampling.
 
 ### Preview gallery
 

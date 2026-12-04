@@ -12,6 +12,7 @@ struct Camera {
     dims: vec4<u32>, // width, height, seed, ordinal
     optical_meta: vec4<u32>, // count, dispersion, number of mesh shells, straight-shadow slot mask
     optical: array<OpticalVolume, 4>,
+    film_window: vec4<u32>, // full sampled width/height, tile x/y
 };
 struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
@@ -627,11 +628,13 @@ fn camera_band(i: u32) -> u32 {
 @compute @workgroup_size(64)
 fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}
-    var rng=i^camera.dims.z^(camera.dims.w*0x9e3779b9u);
+    let xy=vec2(i%camera.dims.x,i/camera.dims.x)+camera.film_window.zw;
+    let global_pixel=xy.y*camera.film_window.x+xy.x;
+    var rng=global_pixel^camera.dims.z^(camera.dims.w*0x9e3779b9u);
     var offsets=vec2<f32>(random(&rng),random(&rng));
-    if camera.right.w>0.0 {offsets=camera_sobol(camera.dims.z,i,camera.dims.w);}
-    let uv=vec2<f32>((f32(i%camera.dims.x)+offsets.x)/f32(camera.dims.x)*2.0-1.0,
-                    1.0-(f32(i/camera.dims.x)+offsets.y)/f32(camera.dims.y)*2.0);
+    if camera.right.w>0.0 {offsets=camera_sobol(camera.dims.z,global_pixel,camera.dims.w);}
+    let uv=vec2<f32>((f32(xy.x)+offsets.x)/f32(camera.film_window.x)*2.0-1.0,
+                    1.0-(f32(xy.y)+offsets.y)/f32(camera.film_window.y)*2.0);
     let offset=camera.right.xyz*uv.x+camera.up.xyz*uv.y;
     var o=camera.eye.xyz+offset;
     var d=-camera.back.xyz;
@@ -641,7 +644,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
         d=normalize(pinhole);
         let radius=camera.sun_rgb.w;
         if radius>0.0 {
-            var lens_rng=hash32(i^hash32(camera.dims.z)^hash32(camera.dims.w^0x4c454e53u));
+            var lens_rng=hash32(global_pixel^hash32(camera.dims.z)^hash32(camera.dims.w^0x4c454e53u));
             let disk=pupil_disk(vec2(random(&lens_rng),random(&lens_rng)))*radius;
             let aperture=normalize(camera.right.xyz)*disk.x+normalize(camera.up.xyz)*disk.y;
             o+=aperture;
@@ -650,7 +653,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var initial=vec4(1.0);
     if dispersive() {
-        let lane=camera_band(i);
+        let lane=camera_band(global_pixel);
         initial=vec4(0.0,0.0,0.0,1.0);
         initial[lane]=3.0;
     }

@@ -643,7 +643,7 @@ impl Run {
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
-        let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC);
+        let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
         let auxiliary = caustic_data.as_ref().map(|data| init("fixture caustic irradiance", data, B::STORAGE))
@@ -696,6 +696,21 @@ impl Run {
         }
         Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
     }
+    // Keep shader pipelines, scene buffers and flight scratch across all tiles.
+    pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
+        self.gpu.ensure_available()?;
+        if self.adaptive.is_some() || pixels == 0 || u64::from(pixels)*16 > self.film_bytes
+            || camera.len() as u64 != self.params.size() {
+            return Err("invalid wavefront tile reset".into());
+        }
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&self.film, 0, None);
+        self.gpu.queue.write_buffer(&self.params, 0, camera);
+        self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+        self.pixels = pixels;
+        self.sample = 0;
+        Ok(())
+    }
     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
         if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
             self.gpu.healthy.store(false, Ordering::Release);
@@ -734,9 +749,10 @@ impl Run {
             return Err("wavefront film contains no completed pass".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, self.film_bytes);
+        let read_bytes = u64::from(self.pixels)*16;
+        encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
         let index = self.gpu.queue.submit([encoder.finish()]);
-        let slice = self.readback.slice(..);
+        let slice = self.readback.slice(..read_bytes);
         let (send, recv) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = send.send(r);

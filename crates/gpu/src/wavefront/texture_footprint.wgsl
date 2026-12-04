@@ -1,7 +1,7 @@
 fn unit(v:vec3<f32>)->vec3<f32> {return normalize(v);}
 fn wavefront_texture_gradients(record:u32,n:vec3<f32>,d:vec3<f32>,distance:f32,primary:bool)->TextureGradients {
-    let camera_dx=2.0*camera.right.xyz/f32(camera.dims.x);
-    let camera_dy=-2.0*camera.up.xyz/f32(camera.dims.y);
+    let camera_dx=2.0*camera.right.xyz/f32(camera.film_window.x);
+    let camera_dy=-2.0*camera.up.xyz/f32(camera.film_window.y);
     let inverse_u=texture_vector(record+4u);
     let inverse_v=texture_vector(record+8u);
     let sign_v=select(1.0,-1.0,(texture_words[record+19u]&1u)!=0u);
