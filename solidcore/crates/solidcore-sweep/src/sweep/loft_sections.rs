@@ -5300,14 +5300,18 @@ mod tests {
         let given: Vec<LoftSection> = (0..8)
             .map(|s| {
                 let n = if s % 2 == 0 { 9 } else { 6 };
-                let (rx, ry, turn) = (20.0 + s as f64, 10.0 + 0.5 * s as f64, 0.07 * s as f64);
+                let (rx, ry, turn) = (
+                    20.0 + f64::from(s),
+                    10.0 + 0.5 * f64::from(s),
+                    0.07 * f64::from(s),
+                );
                 let fit: Vec<Vec2> = (0..n)
                     .map(|i| {
-                        let a = turn + std::f64::consts::TAU * i as f64 / n as f64;
-                        p(rx * a.cos(), ry * a.sin())
+                        let a = turn + std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                        p(rx * det::cos(a), ry * det::sin(a))
                     })
                     .collect();
-                at(10.0 * s as f64, catmull_rom(&fit, true))
+                at(10.0 * f64::from(s), catmull_rom(&fit, true))
             })
             .collect();
         let joins: Vec<Vec<bool>> = given.iter().map(|g| vec![true; g.segs.len()]).collect();
@@ -5328,11 +5332,11 @@ mod tests {
         let given: Vec<LoftSection> = (0..10)
             .map(|s| {
                 let n = if s % 2 == 0 { 12 } else { 8 };
-                let (r, h) = (19.0 + s as f64, 5.0 + 0.4 * s as f64);
+                let (r, h) = (19.0 + f64::from(s), 5.0 + 0.4 * f64::from(s));
                 let fit: Vec<Vec2> = (0..=n)
                     .map(|i| {
-                        let x = r - 2.0 * r * i as f64 / n as f64;
-                        p(x, -1.0 + (h + 1.0) * (1.0 - (x / r).powi(2)))
+                        let x = r - 2.0 * r * f64::from(i) / f64::from(n);
+                        p(x, -1.0 + (h + 1.0) * (1.0 - (x / r) * (x / r)))
                     })
                     .collect();
                 let mut segs = catmull_rom(&fit, false);
@@ -5341,7 +5345,7 @@ mod tests {
                         .into_iter()
                         .take(3),
                 );
-                at(13.0 * s as f64, segs)
+                at(13.0 * f64::from(s), segs)
             })
             .collect();
         let joins: Vec<Vec<bool>> = given

@@ -1920,7 +1920,10 @@ mod tests {
         ];
         let chords = |pts: &[[f64; 3]]| -> Vec<f64> {
             pts.windows(2)
-                .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+                .map(|w| {
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    (dx * dx + dy * dy).sqrt()
+                })
                 .collect()
         };
         let (ca, cb) = (chords(&a), chords(&b));
