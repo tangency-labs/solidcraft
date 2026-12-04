@@ -2677,12 +2677,35 @@ fn by_nesting(
         .iter()
         .map(|(k, m)| (*k, m.iter().filter_map(|i| tris.get(*i).copied()).collect()))
         .collect();
+    // Each shell's bounds: a shell can lie inside another only within its bounds, so most pairs
+    // (the separate parts of a multi-part file) are told apart without a winding number.
+    let bounds: Vec<(V3, V3)> = shell_tris
+        .iter()
+        .map(|(_, mine)| {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in mine
+                .iter()
+                .flatten()
+                .filter_map(|i| points.get(*i as usize))
+            {
+                for ((l, h), v) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
+                    *l = l.min(*v);
+                    *h = h.max(*v);
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let within = |a: &(V3, V3), b: &(V3, V3)| {
+        a.0.iter().zip(&b.0).all(|(x, lo)| lo <= x) && a.1.iter().zip(&b.1).all(|(x, hi)| x <= hi)
+    };
     let mut checks = 0u64;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
-    for (k, mine) in &shell_tris {
+    for ((k, mine), my_bounds) in shell_tris.iter().zip(&bounds) {
         let mut depth = 0;
-        for (other, theirs) in &shell_tris {
-            if other == k {
+        for ((other, theirs), their_bounds) in shell_tris.iter().zip(&bounds) {
+            if other == k || !within(my_bounds, their_bounds) {
                 continue;
             }
             // A facet centre of this shell, nudged a hair into its own material (it faces out
