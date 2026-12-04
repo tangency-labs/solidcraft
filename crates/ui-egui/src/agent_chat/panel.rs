@@ -2820,8 +2820,9 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 }
                 ui_kit::assistant_tool_frame(ui, false, |ui| {
                     ui.spacing_mut().item_spacing.y = Tokens::get().space_2;
+                    let has_collapsible = run.iter().any(|item| !tool_pinned_visible(item));
                     let mut open = true;
-                    if tool_count >= 2 || run.len() >= 2 {
+                    if (tool_count >= 2 || run.len() >= 2) && has_collapsible {
                         let id = Id::unique(("agent_chat_tools", n));
                         open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                         if tool_group_header(ui, n, id, open, run, units) {
@@ -2829,30 +2830,30 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                             ui.data_mut(|d| d.insert_temp(id, open));
                         }
                     }
-                    if open {
-                        for (offset, next) in run.iter().enumerate() {
-                            match next {
-                                Item::Tool { title, kind, status, input, output, .. } => {
-                                    let words =
-                                        summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
-                                    let call = ToolCall {
-                                        title,
-                                        summary: words.as_deref(),
-                                        kind,
-                                        status: *status,
-                                        input: input.as_ref(),
-                                        output: output.as_deref(),
-                                        stamp: chat.stamp(n + offset),
-                                        now,
-                                        live: busy,
-                                    };
-                                    tool_card(ui, n + offset, &call);
-                                }
-                                Item::Notice { text, .. } => {
-                                    ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(t.font_small)).wrap());
-                                }
-                                _ => {}
+                    for (offset, next) in run.iter().enumerate() {
+                        if !open && !tool_pinned_visible(next) {
+                            continue;
+                        }
+                        match next {
+                            Item::Tool { title, kind, status, input, output, .. } => {
+                                let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
+                                let call = ToolCall {
+                                    title,
+                                    summary: words.as_deref(),
+                                    kind,
+                                    status: *status,
+                                    input: input.as_ref(),
+                                    output: output.as_deref(),
+                                    stamp: chat.stamp(n + offset),
+                                    now,
+                                    live: busy,
+                                };
+                                tool_card(ui, n + offset, &call);
                             }
+                            Item::Notice { text, .. } => {
+                                ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(t.font_small)).wrap());
+                            }
+                            _ => {}
                         }
                     }
                 });
@@ -3770,6 +3771,12 @@ fn header_click_label(ui: &mut egui::Ui, text: RichText, truncate: bool) -> egui
 #[cfg(not(target_arch = "wasm32"))]
 fn is_tool_run_item(item: &Item) -> bool {
     matches!(item, Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. })
+}
+
+/// Failed tool calls and tool calls waiting for approval stay visible even when their run is collapsed.
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_pinned_visible(item: &Item) -> bool {
+    matches!(item, Item::Tool { status: Some(ToolStatus::Failed | ToolStatus::Pending), .. })
 }
 
 /// Single-click header for a run of two or more consecutive tool calls; returns whether it toggled.

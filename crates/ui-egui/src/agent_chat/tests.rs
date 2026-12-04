@@ -7096,6 +7096,9 @@ fn a_tool_card_shows_its_summary_and_keeps_the_json_behind_details() {
         output: None,
     });
     h.frames(3);
+    let group = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group header");
+    h.call("ui.click", json!({"x": group.x, "y": group.y}));
+    h.frames(3);
     assert!(h.widget("Extrude Sketch1 by 10 mm").is_some(), "the summary is the card's title");
     assert!(h.widget("execute: solid.extrude").is_none(), "the raw title is not shown");
     assert!(h.widget("mcp__github__create_issue").is_some(), "a call with no words keeps its title");
@@ -7261,13 +7264,13 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     });
     h.frames(3);
 
-    // Default collapsed: header shows total count, failure badge, and active command hint while cards stay hidden.
+    // Default collapsed: header shows total count, failure badge, and active command hint; failed cards stay visible while routine cards stay hidden.
     let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group toggle handle");
-    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "cards start collapsed by default");
-    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_none());
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "routine completed cards start collapsed by default");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "failed tool card stays visible when collapsed");
     assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
     assert!(h.widget("Extrude Sketch1 by 10 mm").is_none());
-    assert!(h.widget("Save block.solidcraft").is_none());
+    assert!(h.widget("Save block.solidcraft").is_some());
     assert!(h.widget("3 commands").is_some(), "collapsed header keeps total command count");
     assert!(h.widget("1 failed").is_some(), "collapsed header keeps failure badge");
     assert!(h.widget("mcp__github__create_issue").is_some(), "collapsed header shows active command hint");
@@ -7286,6 +7289,7 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     });
     h.frames(3);
     assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "collapsed state survives streamed tool additions");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "failed card stays visible across updates");
     assert!(h.widget("mcp__github__create_issue").is_none(), "finished tool leaves active hint");
     assert!(h.widget("4 commands").is_some(), "live command count updates");
     assert!(h.widget("1 failed").is_some(), "failure count remains");
@@ -7304,11 +7308,11 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     assert!(h.widget("mcp__github__create_issue").is_some());
     assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
 
-    // Single click on the disclosure toggle re-collapses the card list while preserving header hints.
+    // Single click on the disclosure toggle re-collapses routine cards while keeping the failed card and header hints visible.
     h.call("ui.click", json!({"x": toggle.x, "y": toggle.y}));
     h.frames(3);
-    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "cards hide when re-collapsed");
-    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_none());
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "routine cards hide when re-collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "failed card stays visible when re-collapsed");
     assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
     assert!(handle_at(&format!("agent_chat:tool:{}", n + 3)).is_none());
     assert!(h.widget("4 commands").is_some());
@@ -7373,6 +7377,39 @@ fn interleaved_auto_allowed_notices_fold_inside_tool_group_without_inflating_cou
         assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_none());
     }
     assert!(h.widget("Trailing non-auto notice stays outside").is_some());
+}
+
+/// Tool calls waiting for approval (`ToolStatus::Pending`) stay visible even when their run is collapsed.
+#[test]
+fn pending_tool_call_stays_visible_when_run_is_collapsed() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "done".into(),
+        title: "execute: solid.extrude".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
+        output: None,
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "wait".into(),
+        title: "save".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Pending),
+        input: Some(json!({"path": "/home/me/block.solidcraft"})),
+        output: None,
+    });
+    h.frames(3);
+
+    assert!(handle_at(&format!("agent_chat:tools:{n}")).is_some(), "collapsed header exists");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "completed card stays hidden when collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some(), "pending card stays visible when collapsed");
+    assert!(h.widget("Save block.solidcraft").is_some());
 }
 
 /// The composer's input box fills its parent composer area on all four sides, in every layout:
