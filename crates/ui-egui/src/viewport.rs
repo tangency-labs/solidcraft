@@ -13919,6 +13919,25 @@ mod tests {
         assert!(h.app.session.active_sketch.is_some(), "a double-tap on the top face sketches on it");
     }
 
+    /// Pencil mode: a finger double-tap on a curved face selects it and zooms to it; there is no
+    /// plane there to sketch on.
+    #[test]
+    fn pencil_mode_finger_double_tap_on_a_curved_face_zooms_to_it() {
+        let mut h = pencil_box();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [100, 0, 0], "operation": "new"})).unwrap();
+        h.app.animate_fit_all();
+        h.frames(30);
+        let target = h.app.cam.target;
+        let side = screen(&mut h, [100.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, -5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0]);
+        finger_tap(&mut h, side, 1);
+        finger_tap(&mut h, side, 2);
+        h.frames(30);
+        assert!(h.app.session.active_sketch.is_none(), "no sketch on a curved face");
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
+        assert!(h.app.cam.target.x > target.x + 20.0, "the view framed the cylinder: {:?} from {:?}", h.app.cam.target, target);
+    }
+
     /// Pencil mode: a pen double-tap selects the whole body under it, and keeps what was
     /// selected before; on the sketch being edited it selects every curve of the sketch.
     #[test]

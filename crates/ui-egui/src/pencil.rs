@@ -9,8 +9,8 @@
 //!   for it is taken out of the frame ([`filter`]), and the touch itself is left for navigation
 //!   (touchscreen orbit, pan and pinch read the touch events, not the press). A finger on a
 //!   panel, a window, a button over the view or the view's axes still clicks as usual;
-//! - a finger double-tap on a planar face selects the face and starts a sketch on it
-//!   ([`finger_double_tap`]);
+//! - a finger double-tap on a planar face selects the face and starts a sketch on it, and one on
+//!   a curved face selects it and zooms to it ([`finger_double_tap`]);
 //! - a palm, one touch that lands while the pen tip is down, neither clicks nor moves the view
 //!   until it lifts; a second touch landing beside it makes both fingers of one gesture, which
 //!   still pans and zooms the view while the pen is down (`palm`).
@@ -397,8 +397,9 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
 }
 
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on
-/// it (the view turns to face it as New Sketch does). Only with nothing else under way: no tool,
-/// window or open sketch. Returns whether a sketch started.
+/// it (the view turns to face it as New Sketch does); on a curved face, select it and zoom to it
+/// (Zoom to Selection). Only with nothing else under way: no tool, window or open sketch. Returns
+/// whether a sketch started.
 pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     if app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() {
         return false;
@@ -409,6 +410,12 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
     });
     let Some(face) = face else { return false };
     if app.run("select.set", json!({ "items": [face.clone()] })).is_err() {
+        return false;
+    }
+    if let Sel::Face { body, index, .. } = &face
+        && crate::dialogs::planar_face(&app.session, body, *index).is_none()
+    {
+        app.animate_view("fit");
         return false;
     }
     match crate::dialogs::start_sketch(app, &face) {
