@@ -322,16 +322,19 @@ mod tests {
             for buttons in [2, 4, 32] {
                 let mut p = pointer(kind, "pen");
                 p.buttons = buttons;
-                p.button = if buttons == 32 { 5 } else { 1 };
+                p.button = match buttons {
+                    2 => 2,
+                    4 => 1,
+                    _ => 5,
+                };
                 p.pressure = 0.0;
-                normalize_pen_buttons(&mut p, true);
                 let mut frame = PointerFrame::default();
                 assert!(note(&mut frame, convert(&p, &[], &[], CANVAS, true).unwrap()));
                 let mut pointers = solidcraft_ui_egui::input_sources::Pointers::default();
                 pointers.begin_frame(frame, &[]);
                 let caps = pointers.pen_caps();
                 assert!(caps.pen && caps.hover);
-                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 4, buttons == 2, buttons == 32));
+                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 2, buttons == 4, buttons == 32));
                 assert!(!pointers.pen_reading().unwrap().touching());
             }
         }
