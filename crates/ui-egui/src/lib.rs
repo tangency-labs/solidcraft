@@ -2895,6 +2895,10 @@ impl SolveApp {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 dialogs_insert_design::open(app, &path, None);
+            } else if matches!(solidcraft_engine::plugin::importer_for(&app.session, &path, None), Ok(Some(_)))
+                && !solidcraft_engine::io::is_step_path(&path)
+            {
+                app.insert_design_async(&path, None, &[]);
             } else {
                 app.insert_path_async(&path);
             }
@@ -6326,11 +6330,9 @@ impl egui::Plugin for LogicPassInput {
     fn output_hook(&mut self, ctx: &egui::Context, _output: &mut egui::FullOutput) {
         let id = self.stack.pop().unwrap_or_else(|| ctx.viewport_id());
         self.fresh.remove(&id);
-        // Clear processed events and dropped files once the pass finishes, but leave `i.raw.events`
-        // intact so post-pass callers inspecting the raw frame input (e.g. pen/touch filters) see
-        // what the pass received; `fresh_input` already gates every logic-only pass consumer.
         ctx.input_mut_for(id, |i| {
             i.events.clear();
+            i.raw.events.clear();
             i.raw.dropped_files.clear();
         });
     }

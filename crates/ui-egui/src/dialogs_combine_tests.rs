@@ -235,3 +235,64 @@ fn undo_takes_back_the_last_body_picked_before_the_design() {
     key(&mut h, "Z");
     assert_eq!(h.app.session.undo.len(), depth - 1, "no pick left: the design's Undo, as before");
 }
+
+/// Pick the body `name` in the input labelled `label`.
+fn pick_body(app: &mut SolveApp, label: &str, name: &str) {
+    let mut d = app.dialog.take().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("no {label} input"));
+    d.pick(&app.session, Sel::Body { name: name.into() });
+    app.dialog = Some(d);
+}
+
+/// A Cut's Target Body pick asks for the Tool Bodies next: the optional Offset field must not take
+/// the keyboard while a required pick is missing (#25925). Once the tools are in, it may.
+#[test]
+fn a_target_pick_asks_for_the_tool_bodies_before_any_value_field() {
+    let mut app = plate_and_pin();
+    app.start("solid.combine");
+    if let Some(Kind::Combine { operation, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    pick_body(&mut app, "Target Body", "Plate");
+    let d = app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.get(d.active).map(|i| i.label), Some("Tool Bodies"));
+    assert!(d.awaits_required_pick(), "Tool Bodies is still empty: no value field takes the keyboard");
+    pick_body(&mut app, "Tool Bodies", "Pin");
+    assert!(!app.dialog.as_ref().unwrap().awaits_required_pick(), "both picks are in");
+}
+
+/// The same, clicked in the view frame by frame: the press of the Target Body click asked to give
+/// the keyboard back to a value field, and once the pointer was idle the Offset field took it, so
+/// a typed 7 went there (#25925). Only after the Tool Bodies pick may a value field take it.
+#[test]
+fn a_clicked_target_pick_leaves_the_keyboard_for_the_tool_bodies() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    for (name, size) in [("Body1", [40, 40, 20]), ("Body2", [20, 20, 40])] {
+        h.app.run("solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "body_name": name})).unwrap();
+    }
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    h.step(&json!({"start": "solid.combine"})).unwrap();
+    if let Some(Kind::Combine { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.frames(4);
+    let focused = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.focused());
+    assert_eq!(focused(&h), None, "nothing picked yet: no field has the keyboard");
+    // Body1's top, clear of Body2.
+    h.step(&json!({"click": {"world": [35, 10, 20]}})).unwrap();
+    h.frames(6);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.first().map(|i| i.items.clone()), Some(vec![Sel::Body { name: "Body1".into() }]));
+    assert_eq!(d.inputs.get(d.active).map(|i| i.label), Some("Tool Bodies"));
+    assert_eq!(focused(&h), None, "the Tool Bodies pick is still missing: no value field has the keyboard");
+    // Body2's top.
+    h.step(&json!({"click": {"world": [10, 10, 40]}})).unwrap();
+    h.frames(6);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.get(1).map(|i| i.items.clone()), Some(vec![Sel::Body { name: "Body2".into() }]));
+    assert!(focused(&h).is_some(), "both picks are in: a value field may take the keyboard");
+}

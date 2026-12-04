@@ -1135,6 +1135,35 @@ mod tests {
         super::set_aside(again, None);
     }
 
+    /// #25444: exercise the runner callback, not just the input constructor. Before #24651's
+    /// fix, a non-root viewport without a window panicked in RawInput::viewport before its UI
+    /// ran. No design or GPU is needed to reproduce that backend invariant violation.
+    #[test]
+    fn a_windowless_immediate_callback_has_current_viewport_input() {
+        let ctx = egui::Context::default();
+        let id = egui::ViewportId::from_hash_of("design view before window creation");
+        // Repeated passes also cover the period while a native window is still pending.
+        for _ in 0..3 {
+            let mut ran = false;
+            super::run_without_window(
+                &ctx,
+                egui::ImmediateViewport {
+                    ids: egui::ViewportIdPair::from_self_and_parent(id, egui::ViewportId::ROOT),
+                    builder: egui::ViewportBuilder::default(),
+                    viewport_ui_cb: Box::new(|ui| {
+                        ui.input(|input| {
+                            assert_eq!(input.raw.viewport_id, id);
+                            assert!(input.raw.viewports.contains_key(&id));
+                            assert!(!input.viewport().close_requested());
+                        });
+                        ran = true;
+                    }),
+                },
+            );
+            assert!(ran, "the runner must execute the immediate callback before a window exists");
+        }
+    }
+
     /// #24069: after a lost device is replaced, a pop-out window the new device gives no
     /// surface is opened again; the main window without one means no new device.
     #[test]
