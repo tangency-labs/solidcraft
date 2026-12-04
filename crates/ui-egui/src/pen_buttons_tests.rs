@@ -369,3 +369,17 @@ fn a_chord_with_the_tip_ends_with_the_right_button_up() {
     assert_eq!(presses(&all, PointerButton::Primary), [true, false]);
     assert!(h.app.pen_buttons.held.iter().all(Option::is_none));
 }
+
+#[test]
+fn a_shared_descriptor_does_not_remove_the_observed_buttons_automatic_right_click() {
+    for (bits, which) in [(2, PenButton::Barrel), (4, PenButton::Side)] {
+        let mut h = Harness::new();
+        h.app.pointers.note_pen_descriptor(crate::pen_detection::Capabilities { barrel: true, secondary_barrel: true, ..Default::default() });
+        let down = run(&mut h, vec![pen(Phase::Down, AT, bits)], vec![button(PointerButton::Middle, true)]);
+        assert!(h.app.pointers.pen_caps().barrel && h.app.pointers.pen_caps().side);
+        assert!(matches!(job(&h.app, which), Some(PenJob::RightClick)));
+        assert_eq!(presses(&down, PointerButton::Secondary), [true]);
+        let up = run(&mut h, vec![pen(Phase::Up, AT, 0)], vec![button(PointerButton::Middle, false)]);
+        assert_eq!(presses(&up, PointerButton::Secondary), [false]);
+    }
+}

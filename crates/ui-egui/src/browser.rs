@@ -107,6 +107,54 @@ pub(crate) fn reveal_body(app: &mut SolveApp, body: &str) {
     find_in_tree(app, body);
 }
 
+/// Find in Browser for a component placement: show the Browser and open the rows down to it.
+pub(crate) fn reveal_occurrence(app: &mut SolveApp, path: &[u64]) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    find_occurrence_in_tree(app, path);
+}
+
+/// Find in Browser for a sketch: show the Browser and open the rows down to its Sketches folder.
+pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    if app.preferences.history_in_browser {
+        reveal_in_history(app, id);
+        return;
+    }
+    let Some(component) = app.session.doc.feature(id).map(|f| f.component) else { return };
+    let path = if component == 0 {
+        Vec::new()
+    } else {
+        app.session
+            .active_occurrence_path
+            .clone()
+            .filter(|_| app.session.active_component == component)
+            .unwrap_or_else(|| app.session.doc.first_path(component))
+    };
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    app.tree.reveal = None;
+    app.tree.reveal_source = None;
+    app.tree.reveal_occurrence = None;
+    app.tree.reveal_construction = None;
+    app.tree.reveal_feature = None;
+    app.tree.found = None;
+    open_found_item_rows(app, component, &path, "sketches", &id.to_string());
+}
+
+/// Show the Browser and open the root Joints folder.
+pub(crate) fn reveal_joints(app: &mut SolveApp) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    set_open(app, "c0", true, true);
+    set_open(app, "c0/joints", true, true);
+}
+
 /// What the last Find in Browser found.
 struct Found {
     /// The body, by its name in the world.
@@ -2126,7 +2174,7 @@ fn component_rows_inner(
     let active = app.session.active_component == id;
     let bodies = &cache.root_bodies;
     let visible = id == 0 || bodies.is_empty() || bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b));
-    let faded = app.session.active_component != 0 && !app.session.doc.component_within(id, app.session.active_component) && !active;
+    let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Component(id));
     let name = &root.name;
     let link = app.tree.links.get(id).cloned();
     let badges: &[&str] = if root.grounded { &["pin"] } else { &[] };
@@ -2237,6 +2285,7 @@ fn component_rows_inner(
         if !searching {
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
+            named_selection_rows(app, rows, d, acts);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -2318,7 +2367,7 @@ fn occurrence_rows_inner(
     let selected = on_screen
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
-    let faded = app.session.active_occurrence_path.as_ref().is_some_and(|p| !path.starts_with(p) && !p.starts_with(path));
+    let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     // A cut component has a dashed outline until Paste moves it.
     let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
@@ -2823,6 +2872,94 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
     }
 }
 
+/// The Named Selections folder (#18716): each selection kept in the design, with buttons that
+/// select its items again and that replace them with the current selection. Drawn only while
+/// the design has one, so designs without any look as they did.
+fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if app.session.doc.named_selections.is_empty() {
+        return;
+    }
+    let key = "namedselections";
+    let open = is_open(app, key, true);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: solidcraft_ui_text::tr("ui.named_selections"), ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, true);
+    }
+    if !open {
+        return;
+    }
+    let select = solidcraft_ui_text::tr("ui.named_selection_select");
+    let update = solidcraft_ui_text::tr("ui.named_selection_update");
+    let names: Vec<String> = app.session.doc.named_selections.iter().map(|x| x.name.clone()).collect();
+    for (i, name) in names.into_iter().enumerate() {
+        let row_key = format!("namedselection:{i}");
+        let (select_target, update_target) = (format!("{row_key}:select"), format!("{row_key}:update"));
+        let actions = [
+            crate::ui_kit::TreeAction { icon: "select", hover_only: false, label: select, reason: None, target: &select_target },
+            crate::ui_kit::TreeAction { icon: "refresh", hover_only: false, label: update, reason: None, target: &update_target },
+        ];
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row { depth: depth + 1, icon: "select", label: &name, name: true, rename: true, actions: &actions, ..Default::default() },
+        );
+        if r.actions.contains(&select_target) || (r.double && !r.slow_rename) {
+            apply_named_selection(app, &name);
+        } else if r.actions.contains(&update_target) {
+            let _ = app.run("named_selection.update", json!({ "selection": name }));
+        } else if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Selection(name.clone()), r.name_at());
+        }
+        inline_rename(app, rows.ui(), r.name_at(), &name);
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::NamedSelection { name }));
+        }
+    }
+}
+
+/// Select a named selection's items again (#18716).
+pub fn apply_named_selection(app: &mut SolveApp, name: &str) {
+    let _ = app.run("named_selection.apply", json!({ "selection": name }));
+}
+
+/// Whether the menu of `target` offers Save Named Selection: the menu is the view's or a model
+/// item's, and something of the model is selected (not sketch geometry or a drawing's items).
+pub fn selection_savable(app: &SolveApp, target: &Target) -> bool {
+    // Only on the menu of the view or of a model item, not on folders, tools or the app bar.
+    matches!(
+        target,
+        Target::Viewport
+            | Target::Body { .. }
+            | Target::Sketch { .. }
+            | Target::Feature { .. }
+            | Target::Component { .. }
+            | Target::Occurrence { .. }
+            | Target::Group { .. }
+    ) && app
+        .session
+        .selection
+        .iter()
+        .any(|s| matches!(s, Sel::Occurrence { .. } | Sel::Body { .. } | Sel::Face { .. } | Sel::Edge { .. } | Sel::Feature { .. }))
+}
+
+/// The menu of a named selection.
+pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    let something = selection_savable(app, &Target::Viewport);
+    vec![
+        Item::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
+        Item::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
+            .with(json!({ "selection": name }))
+            .on_if(something),
+        Item::sep(),
+        Item::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
+        Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
+    ]
+}
+
 /// Turn the camera to a named view (a saved one or a standard one), animated.
 pub fn restore_view(app: &mut SolveApp, name: &str) {
     if let Some((_, v)) = STANDARD_VIEWS.iter().find(|(l, _)| *l == name) {
@@ -3194,6 +3331,10 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
+    /// Trace Region: transient command values, synchronised with the shared interactive tolerance.
+    pub(crate) trace_tolerances: Vec<f64>,
+    /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
+    pub(crate) trace_active: Option<usize>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
     pub a: [f64; 2],
@@ -3228,6 +3369,8 @@ impl CanvasPanel {
             trace: false,
             points: Vec::new(),
             tolerance: 20.0,
+            trace_tolerances: Vec::new(),
+            trace_active: None,
             depth: app.session.undo.len(),
             a,
             b,

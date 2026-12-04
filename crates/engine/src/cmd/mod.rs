@@ -170,6 +170,7 @@ pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
 pub use file::use_step_import_store;
 pub use frame::member_section_view;
+pub use frame_end_plate::{end_plate_refusal, end_plate_refusals};
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
@@ -230,6 +231,7 @@ mod file_locks;
 mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
+mod frame_end_plate;
 mod frame_gusset;
 mod frame_rotate_member;
 mod free_occurrences;
@@ -254,6 +256,7 @@ mod metadata;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
+mod named_selection;
 mod notes;
 mod parts;
 mod plugin;
@@ -625,6 +628,21 @@ impl CommandSpec {
             _ => (self.enabled)(s),
         }
     }
+    /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
+    /// a sketch works on that sketch with none open, and leaves the editing state as it was
+    /// (#25959). Listing the command, with no call, still asks for an open sketch.
+    pub fn allowed_for(&self, s: &Session, p: &Value) -> std::result::Result<(), String> {
+        let names_sketch = p.get("sketch").is_some_and(|v| !v.is_null());
+        if names_sketch
+            && self.part != Part::Drawing
+            && !s.sheet_sketching()
+            && std::ptr::fn_addr_eq(self.enabled, in_sketch as Enabled)
+            && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
+        {
+            return Ok(());
+        }
+        self.allowed(s)
+    }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
     pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
@@ -764,6 +782,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame::COMMANDS.iter());
     v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
+    v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
@@ -799,6 +818,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
+    v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
     v.extend(sketch_clipboard::COMMANDS.iter());
     v.extend(script::COMMANDS.iter());

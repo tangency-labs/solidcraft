@@ -4690,7 +4690,7 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
     solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
 }
 
-fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: {e}")),
         solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("{what}: {message}")),
