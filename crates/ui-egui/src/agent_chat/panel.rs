@@ -1904,7 +1904,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             let list = chat.grouped_models();
             let open = chat.shown_provider().filter(|_| !providers.is_empty());
             let cur = list.iter().find(|(m, _, _, _)| m.id == chat.model).map_or_else(|| chat.model.clone(), |(_, name, _, _)| name.clone());
-            let width = if providers.is_empty() { t.form_label_width } else { picker_width(ui, &cur) };
+            let width = picker_width(ui, &cur);
             let choices: Vec<ui_kit::SearchChoice<'_>> = list
                 .iter()
                 .map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref(), ..Default::default() })
@@ -4352,6 +4352,41 @@ mod tests {
                 assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "picker overlap: {a:?} {b:?}");
             }
         }
+    }
+
+    /// Models from one provider: the closed model picker is as wide as the current model's name,
+    /// not cut down to `gpt-` (#11265).
+    #[test]
+    fn assistant_model_picker_shows_a_single_provider_model_name_whole() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.agent_id = Some("fixture".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "fixture".into(),
+            name: "Endpoint".into(),
+            command: "fixture".into(),
+            ..Default::default()
+        });
+        app.agent_chat.models =
+            ["gpt-5.4-mini", "gpt-5.4"].into_iter().map(|id| acp::ModelInfo { id: id.into(), name: id.into(), description: String::new() }).collect();
+        app.agent_chat.model = "gpt-5.4-mini".into();
+        assert!(app.agent_chat.model_providers().is_empty(), "one provider");
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(456.0, 720.0))), ..Default::default() };
+        solidcraft_ui_registry::clear_handles();
+        let view = PanelView::of(&mut app, &ctx);
+        let mut name = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(440.0);
+            let t = Tokens::get();
+            name = ui.painter().layout_no_wrap("gpt-5.4-mini".into(), egui::FontId::proportional(t.font_label), t.text).size().x;
+            ui_kit::scope(ui, |ui| switcher(&mut app.agent_chat, &view, ui));
+        });
+        output.textures_delta.clear();
+        let model = solidcraft_ui_registry::rect_of("agent_chat:model").expect("model picker drawn");
+        assert!(model.width() >= name + 20.0, "the picker ({:.1}) holds the name ({name:.1}) and its arrow: {model:?}", model.width());
+        assert!(model.right() <= 456.0, "inside the panel: {model:?}");
     }
 
     /// Draws a new chat with one agent in a panel of `size`, a few frames as the app does, and
