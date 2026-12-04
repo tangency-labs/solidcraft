@@ -238,6 +238,7 @@ file.open_in_easyprint            hands the file to another program
 file.package                     one .sc with every linked design, with or without history: tested in crates/engine/src/cmd/component_extract.rs and crates/engine/src/cmd/edit_tests.rs
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
 file.save                         saving the design
+file.save_all                     saving every open design: tested in crates/engine/src/cmd/file.rs and crates/ui-egui/src/save_job.rs tests
 file.save_as                      saving the design
 file.save_mesh                    saving a display mesh
 file.send_to_slicer               hands the file to a slicer
@@ -389,6 +390,7 @@ parameters.graph                  parameter bookkeeping; a value change that reb
 parameters.import                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.name_driven            parameter bookkeeping: names a driven dimension; tested in crates/engine/src/cmd/parameters_tests.rs
 parameters.rename                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parts.library                     a listing of the parts library
@@ -480,6 +482,7 @@ render.status                     rendering: images, cameras, stages
 render.surface.import             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.list               rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.remove             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
+route.check                       a motion analysis report: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes

@@ -5496,7 +5496,7 @@ fn mesh_conversion_direct_and_dialog_commands_use_source_bound_names() {
     let preview = crate::dialogs::preview_commands(&dialog.app, dialog.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands, preview);
     assert_eq!(commands[0].0, "mesh.convert");
-    assert_eq!(commands[0].1, json!({"body":"Mesh","tolerance":"0.05 mm"}));
+    assert_eq!(commands[0].1, json!({"body":"Mesh","tolerance":"0.05 mm","method":"standard"}));
     dialog.step(&json!({"key":"Enter"})).unwrap();
     until_conversion_applied(&mut dialog);
     assert!(dialog.app.dialog.is_none());

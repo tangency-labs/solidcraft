@@ -1053,6 +1053,32 @@ fn an_extrude_to_a_tube_face_follows_the_tube_when_the_frame_is_resized() {
     assert!(rel(grown, tubes + 200.0 * 20.0 * 22.1) < 1e-3, "{grown} vs {}", tubes + 200.0 * 20.0 * 22.1);
 }
 
+/// The saved-baseline workflow of #23812: reopen before changing the frame dimensions.
+#[test]
+fn a_saved_extrude_to_a_tube_face_survives_reopening_and_resizing() {
+    let mut s = Session::default();
+    resizable_frame(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Panel"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, -10], "p1": [300, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Panel", "to": [957.9, 200, 0], "operation": "join", "name": "Panel"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    let v = total_volume(&mut s);
+    // CLI eval opens the saved baseline before changing its parameters. Face naming and
+    // the extrusion's end reference must survive that round trip together.
+    let saved = s.doc.to_json();
+    let mut s = Session::new(solidcraft_doc::format::read(&saved).unwrap());
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    assert!(rel(total_volume(&mut s), v) < 1e-9);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "1000 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "490 mm"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // The panel, 200 × 20 in section, now runs 22.1 further, to the right tube's inner side at x = 980.
+    let grown = total_volume(&mut s) - v;
+    let tubes = tube_area() * 2.0 * (22.1 + 20.1);
+    assert!(rel(grown, tubes + 200.0 * 20.0 * 22.1) < 1e-3, "{grown} vs {}", tubes + 200.0 * 20.0 * 22.1);
+}
+
 /// #23812, the issue's shape: a sketch on a tube's outer side, extruded (Join) to the same tube's inner side. The
 /// top tube moves 20.1 when the frame is resized; the sketch stays on its face and the extrude stops at its face.
 #[test]

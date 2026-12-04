@@ -549,6 +549,10 @@ answered within 60 seconds (3600 seconds for `engine.batch`) is replied to with
 `{"ok": false, "running": true, "error": "timeout: … is still running …"}`. The same 16 MiB line
 limit applies to the MCP server.
 
+A connection the app has no operating-system thread for (that process has reached its thread
+limit) is refused the same way, with `{"ok": false, "error": "no thread to serve this connection:
+try again"}`, its request unrun: send the call again later (#26214).
+
 A timed-out request has not failed: it is still running in the app, and a change still applies
 when it finishes (a long fillet, say), so don't simply send it again. The timeout's text says
 what it still does: a request that only reads (`ui.inspect`, `document.inspect`, an inspection
