@@ -23,7 +23,7 @@ use crate::backend::{Backend, DesignState};
 use crate::options::Options;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::call_tool_with;
-use crate::tools::{CallContext, call_tool_with_context, tool_definitions_with};
+use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -129,6 +129,38 @@ Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` 
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
 A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.";
 
+/// [`INSTRUCTIONS`] for the core tool listing ([`Options::core_tools`]): the same guidance, with
+/// commands found by `find_commands` and run by `call_command`, and only tools the listing has.
+/// `tests::core_instructions_name_only_listed_tools` checks the names.
+const CORE_INSTRUCTIONS: &str = "SolidCraft is an independent parametric 3D CAD app, and these tools drive it: when its window is \
+open the user watches the model appear, otherwise a headless session builds it. When asked to design or build a part, do it \
+with these tools straight away. Units are millimetres and degrees in expressions, Z is up.\n\n\
+Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
+ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
+`inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
+Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
+will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+`save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
+gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
+Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
+`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
+Fillet outside edges before shelling, build inside features after the shell, then the holes and cuts through walls. Give a blind \
+hole or a hole through one wall of a hollow part its depth.\n\n\
+Parametric: a size or position that must follow a parameter is an expression in a feature field (`\"L/2 - 10\"`), a sketch \
+dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
+dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
+or face and follows it when parameters change.\n\n\
+Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
+that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
+`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. To check that the design follows its parameters, change them in one `batch` with \
+`coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
+Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
+(`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
+The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
+A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.\n\n\
+These are the core tools: every other SolidCraft action is a command, found with `find_commands` and run with `call_command` or \
+as a `batch` step.";
+
 /// The design files a call opens or saves (#7181): `open` and `save`, and the commands they run
 /// (`doc.open`, `file.save`, `file.save_as`) through `execute` or as `batch` steps. Each reads or
 /// writes the file it names through the agent's scope.
@@ -137,6 +169,7 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
         let params = match command {
             "open" | "save" | "doc.open" | "file.save" | "file.save_as" => params,
             "execute" if matches!(params["command"].as_str(), Some("doc.open" | "file.save" | "file.save_as")) => &params["params"],
+            "call_command" if matches!(params["id"].as_str(), Some("doc.open" | "file.save" | "file.save_as")) => &params["params"],
             _ => return None,
         };
         params["path"].as_str().map(str::to_owned)
@@ -152,28 +185,41 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
     }
 }
 
-/// The id of a `tools/call` of `running` (no arguments), the one call answered apart from the
-/// call in progress (#14007); `None` for anything else, which waits its turn.
+/// Read-only status/inspection `tools/call` answered apart from any in-flight tool call (#14007,
+/// #25) so `running` and `document.list` never stall behind a long or wedged `doc.open`.
 #[cfg(not(target_arch = "wasm32"))]
-fn running_call(line: &str) -> Option<Value> {
+fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?;
+    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    if msg["method"] != "tools/call" {
+        return None;
+    }
     let params = msg.get("params")?;
-    let no_arguments = match params.get("arguments") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(a)) => a.is_empty(),
-        Some(_) => false,
+    let tool = params.get("name").and_then(Value::as_str)?;
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => return None,
     };
-    (msg["method"] == "tools/call" && params["name"] == "running" && no_arguments).then(|| id.clone())
+    let allow = match tool {
+        "running" => args.as_object().is_some_and(|m| m.is_empty()),
+        "execute" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")),
+        "documents" => args.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        _ => false,
+    };
+    allow.then(|| (id, tool.to_string(), args))
 }
 
-/// A fresh bridge to the app for a `running` call while another call is in progress, with the
-/// options tools run with; `None` when the backend is not bridged to an app.
+/// A fresh bridge to the app for answering a side call while another call is in progress, with the
+/// options and folder scope tools run with now; `None` when the backend is not bridged to an app.
 #[cfg(not(target_arch = "wasm32"))]
-fn side_probe(side: &Mutex<Option<(Remote, Options)>>) -> Option<(Remote, Options)> {
+fn side_probe(side: &Mutex<Option<(Remote, Options, Option<PathScope>)>>) -> Option<(Remote, Options, Option<PathScope>)> {
     let side = side.lock().ok()?;
-    let (template, options) = side.as_ref()?;
-    Some((template.side_channel()?, *options))
+    let (template, options, scope) = side.as_ref()?;
+    Some((template.side_channel()?, *options, scope.clone()))
 }
 
 /// Cap queued cancellations tracked ahead of execution so hostile input cannot grow memory.
@@ -408,12 +454,17 @@ pub(crate) fn structure(result: &mut Value) {
 
 impl Tools for Agent {
     fn instructions(&self) -> String {
-        format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe())
+        let instructions = if self.options.core_tools { CORE_INSTRUCTIONS } else { INSTRUCTIONS };
+        format!("{instructions} Backend: {}.", self.backend.describe())
     }
 
     fn list(&mut self) -> Vec<Value> {
         self.listed = self.options();
         let mut tools = tool_definitions_with(self.listed);
+        if self.listed.core_tools {
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+        }
         // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
         // since the last listing is gone from this one.
         tools.extend(crate::plugin_tools::definitions(self.backend.as_mut()));
@@ -488,6 +539,7 @@ impl Tools for Agent {
     fn resources(&self) -> Vec<Value> {
         vec![
             json!({"uri": "solidcraft://design", "name": "Active design", "description": "document.inspect with measurements", "mimeType": "application/json"}),
+            json!({"uri": "solidcraft://selection", "name": "Active selection", "description": "Active selection and picked context", "mimeType": "application/json"}),
             json!({"uri": "solidcraft://commands", "name": "Command catalog", "description": "every command with its parameter docs", "mimeType": "application/json"}),
         ]
     }
@@ -499,6 +551,7 @@ impl Tools for Agent {
     fn read_resource(&mut self, uri: &str) -> Option<Result<Contents, String>> {
         match uri {
             "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
+            "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
             "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
         }
@@ -659,7 +712,7 @@ impl Server {
         // How to reach the app apart from the call in progress, and the options its tools run with:
         // known before the first message, and refreshed as each one is taken (the backend may
         // bridge to an app that started since).
-        let side: Mutex<Option<(Remote, Options)>> = Mutex::new(self.side());
+        let side: Mutex<Option<(Remote, Options, Option<PathScope>)>> = Mutex::new(self.side());
         let (out_tx, out_rx) = mpsc::channel::<String>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
@@ -687,7 +740,7 @@ impl Server {
                         if let Incoming::Line(line) = &incoming {
                             if let Some(cancelled) = cancelled_notification(line) {
                                 let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
-                                if cancel_remote && let Some((mut remote, _)) = side_probe(side) {
+                                if cancel_remote && let Some((mut remote, _, _)) = side_probe(side) {
                                     scope.spawn(move || {
                                         let _ = remote.cancel_side_channel();
                                     });
@@ -695,12 +748,15 @@ impl Server {
                                 continue;
                             }
                             if in_flight.load(Ordering::SeqCst) > 0
-                                && let Some(id) = running_call(line)
-                                && let Some((mut remote, options)) = side_probe(side)
+                                && let Some((id, tool_name, args)) = side_call(line)
+                                && let Some((mut remote, options, scope_paths)) = side_probe(side)
                             {
                                 let side_out = reader_out.clone();
                                 scope.spawn(move || {
-                                    let result = call_tool_with(&mut remote, "running", &json!({}), options);
+                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, &args, options));
+                                    if options.structured {
+                                        structure(&mut result);
+                                    }
                                     // The client may be gone; the main loop sees that on its own write.
                                     let _ = side_out.send(response(id, result).to_string());
                                 });
@@ -796,12 +852,15 @@ impl Server {
         }
         true
     }
-    /// A fresh bridge to the app for answering `running` apart from the call in progress, with
-    /// the options tools run with now; `None` when the backend is not bridged to an app.
+    /// A fresh bridge to the app for answering `running` or read-only inspection apart from the
+    /// call in progress, with the options and folder scope tools run with now; `None` when the
+    /// backend is not bridged to an app.
     #[cfg(not(target_arch = "wasm32"))]
-    fn side(&mut self) -> Option<(Remote, Options)> {
-        let options = self.inner.tools().listed;
-        self.inner.tools().backend.side_channel().map(|r| (r, options))
+    fn side(&mut self) -> Option<(Remote, Options, Option<PathScope>)> {
+        let agent = self.inner.tools();
+        let options = agent.listed;
+        let scope = agent.scope.clone();
+        agent.backend.side_channel().map(|r| (r, options, scope))
     }
     /// One line in, at most one line out (notifications get no reply).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {

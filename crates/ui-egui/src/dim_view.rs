@@ -31,6 +31,7 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+mod gap;
 pub(crate) mod window;
 
 /// A dimension as drawn this frame (screen space), for hit testing.
@@ -38,6 +39,8 @@ pub(crate) mod window;
 struct Drawn {
     id: String,
     param: Option<String>,
+    /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
+    driven: Option<String>,
     text: Rect,
     segs: Vec<[Pos2; 2]>,
     /// Text centre in sketch coordinates.
@@ -241,6 +244,7 @@ pub fn cancel() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     CONSUMED_OUTSIDE_PRESS.set(false);
+    PAD_AT.set(None);
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
 }
@@ -328,8 +332,13 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
+        let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
         app.run("sketch.dimension", params)?;
-        app.set_status(solidcraft_ui_text::tr("sketch.dimension_added_driven"), false);
+        if on_text {
+            app.set_status(tr!("sketch.dimension_added_driven_text"), false);
+        } else {
+            app.set_status(tr!("sketch.dimension_added_driven"), false);
+        }
         return Ok(());
     }
     EDIT.with(|edit| {
@@ -459,6 +468,18 @@ fn reevaluate(app: &SolveApp, draft: &mut DimensionDraft, expr: &str) {
         }
         Err(error) => draft.error = Some(error),
     }
+}
+
+/// Whether `entity` is a point or a curve of a text in sketch `sketch`. A text's letters are
+/// fixed: the text is placed by its start point in Edit Text, so a dimension on them can only
+/// measure them (#22117).
+fn is_text_entity(app: &SolveApp, sketch: u64, entity: &str) -> bool {
+    let Ok(sk) = app.session.doc.sketch(sketch) else { return false };
+    let link = match sk.curve_index(entity) {
+        Some(c) => sk.curves.get(c).and_then(|c| c.link.as_deref()),
+        None => sk.resolve_point(entity).and_then(|q| sk.points.get(q)).and_then(|p| p.link.as_deref()),
+    };
+    link.and_then(|l| sk.link(l)).is_some_and(|l| l.kind == solidcraft_engine::sketch::LinkKind::Text)
 }
 
 /// The entities a dimension measures, as the command takes them: a sketch entity by its id, a
@@ -591,6 +612,15 @@ thread_local! {
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
+    static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The tooltip of the sketch dimension under the pointer this frame: its parameter's name and
+/// expression (#25276).
+#[cfg(test)]
+pub(crate) fn hover_tip() -> Option<String> {
+    HOVER_TIP.with(|t| t.borrow().clone())
 }
 
 /// Where the value of the dimension being placed or typed was drawn this frame.
@@ -604,6 +634,8 @@ pub(crate) struct ModelDim {
     pub sketch: u64,
     pub id: String,
     pub param: Option<String>,
+    /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
+    pub driven: Option<String>,
     pub text: Rect,
 }
 
@@ -642,7 +674,7 @@ pub fn model_double_click(app: &mut SolveApp, pos: Pos2) -> bool {
 /// Open a finished sketch's shown dimension in the inline editor (true: always).
 fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     let Some(param) = d.param else {
-        app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+        app.set_status(tr!("ui.dim_view.driven_no_value"), false);
         return true;
     };
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
@@ -740,6 +772,16 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     let Some(d) = id.and_then(|id| DRAWN.with(|d| d.borrow().iter().find(|x| x.id == id).cloned())) else {
         return false;
     };
+    // A dimension a closed group holds changes only with Edit Group Contents.
+    let holder = app
+        .session
+        .active_sketch
+        .and_then(|s| app.session.doc.sketch(s).ok())
+        .and_then(|sk| sk.groups.iter().find(|b| b.held.contains(&d.id)).map(crate::sketch_group_tree::label));
+    if let Some(name) = holder {
+        app.set_status(solidcraft_ui_text::format("ui.group_held_dimension", &[("name", &name)]), false);
+        return true;
+    }
     let (param, expr, driven) = match d.param {
         Some(param) => {
             let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
@@ -748,7 +790,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
         None => match freed(app, &d.id) {
             Some((param, expr)) => (param, expr, Some(d.id.clone())),
             None => {
-                app.set_status("A driven dimension measures the sketch; it has no value to edit", false);
+                app.set_status(tr!("ui.dim_view.driven_no_value"), false);
                 return true;
             }
         },
@@ -977,7 +1019,7 @@ fn variable_offer(app: &SolveApp, e: &Edit, error: &str) -> Option<VariableOffer
 /// Same explicit action for the inline and floating window editors.
 fn create_variable_button(ui: &mut egui::Ui, offer: Option<&VariableOffer>) -> bool {
     let Some(offer) = offer else { return false };
-    let label = solidcraft_ui_text::format("dialog.dimension_create_variable", &[("name", &offer.name)]);
+    let label = tr!("dialog.dimension_create_variable", name = &offer.name);
     let response = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
     crate::scenario::publish_target("dim:create_variable", response.rect);
     response.clicked()
@@ -1132,9 +1174,27 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     if driven { format!("({text})") } else { text }
 }
 
+/// Remove only the current design unit from a displayed length dimension. The editor
+/// retains its units; angle labels keep their degree symbol. Driven labels end in a
+/// closing parenthesis, so the unit is removed from just before that mark (#16315).
+pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: bool) -> String {
+    if !hide_design_unit {
+        return label;
+    }
+    let unit = format!(" {design_unit}");
+    if let Some(number) = label.strip_suffix(&unit) {
+        return number.to_string();
+    }
+    if let Some(number) = label.strip_suffix(')').and_then(|text| text.strip_suffix(&unit)) {
+        return format!("{number})");
+    }
+    label
+}
+
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
+    HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
@@ -1143,6 +1203,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         let e = edit.as_mut()?;
         let current = e.draft.as_ref()?.at;
+        let on_pad =
+            PAD_AT.get().is_some_and(|(at, rect)| at == e.opened && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p))));
         if let Some(live) = e.live.as_mut() {
             // The text follows the pointer once it leaves the pick.
             let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p));
@@ -1150,7 +1212,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 live.moved = true;
             }
             let hover = app.tool.as_ref().and_then(|t| t.hover.as_ref()).map(|h| h.0);
+            // Pad taps edit the value; hovering a pen outside it still places the text.
             if live.moved
+                && !on_pad
                 && let Some(at) = hover
                 && current != Some(at)
             {
@@ -1208,8 +1272,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
     }
     let tk = Tokens::get();
+    let curves = gap::Curves::new(curve_lines(app, ss, typed.is_some(), proj));
     let is_sel = |id: &str| app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { id: x } if x == id));
-    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(hit);
+    let hover =
+        ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)).and_then(hit);
     let font = FontId::monospace(tk.font_body * crate::prefs::dimension_text_scale(&app.preferences));
     let centres = chain_centres(sk);
     let draft_sketch = draft.as_ref().and_then(|(_, d)| d.preview.sketch(d.sketch));
@@ -1227,8 +1293,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     // Text boxes already drawn this frame, in draw order: a later dimension that would land
     // on one of them steps clear of it (#44).
     let mut placed: Vec<Rect> = Vec::new();
+    let held = crate::sketch_group_canvas::held_set(&ss.sketch);
+    let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
     for (source, c, is_draft) in constraints {
-        if ss.sketch.view.hide_dimensions && !is_draft {
+        if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
             continue;
         }
         let sk = &source.sketch;
@@ -1252,11 +1320,18 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
             tk.accent
+        } else if !is_draft && held.contains(c.id.as_str()) {
+            // A group holds it: kept, not solved, until the group is ungrouped.
+            crate::prefs::dimension_colour(&app.preferences, c.driven).gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
             crate::prefs::dimension_colour(&app.preferences, c.driven)
         };
         let galley = painter.layout_no_wrap(
-            frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+            canvas_label(
+                frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+                &app.session.doc.units,
+                app.ui.dimension_hide_design_unit,
+            ),
             font.clone(),
             col,
         );
@@ -1291,10 +1366,13 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             for w in pts.windows(2) {
                 segs.push([w[0], w[1]]);
             }
-            if let Some(rim) = rim {
-                crate::icons::markers::rounded_rim_line(painter, &pts, 3.0, rim);
+            // The lines stop short of the sketch's curves, so no edge looks broken (#25124).
+            for run in curves.clear_runs(&pts) {
+                if let Some(rim) = rim {
+                    crate::icons::markers::rounded_rim_line(painter, &run, 3.0, rim);
+                }
+                painter.add(Shape::line(run, stroke));
             }
-            painter.add(Shape::line(pts, stroke));
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
@@ -1327,12 +1405,55 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 }
             });
         } else if !is_draft {
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), text: r, segs, at: lay.text });
+            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
         }
+    }
+    // #25276: the hovered dimension names its parameter and expression, so it can be reused
+    // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
+    let tip = hover.as_deref().and_then(|id| {
+        let (rect, param) = drawn.iter().find(|d| d.id == id).and_then(|d| Some((d.text, d.param.as_deref()?)))?;
+        let expr = app.session.doc.param(param)?.expr.as_str();
+        Some((rect, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)))
+    });
+    HOVER_TIP.with(|t| *t.borrow_mut() = tip.as_ref().map(|(_, text)| text.clone()));
+    if let (Some((rect, text)), Some(at)) = (tip, ui.input(|i| i.pointer.hover_pos())) {
+        let g = painter.layout(text, FontId::proportional(tk.font_small), tk.text, crate::sketch_tools::glyph_label_wrap_width(proj.rect));
+        let chip = crate::sketch_tools::glyph_label_rect(at, rect, g.size() + vec2(6.0, 6.0), proj.rect);
+        crate::scenario::publish_rect("sketch:dimension_tip", chip);
+        painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
+        painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + vec2(3.0, 3.0), g, tk.text);
     }
     DRAWN.with(|d| *d.borrow_mut() = drawn);
     window::paint(app, painter, proj);
     edit_box(app, ui.ctx());
+}
+
+/// The open sketch's curves on screen, as the viewport draws them: from the display cache, or
+/// sampled from `ss` while a typed value redraws the sketch.
+fn curve_lines(app: &SolveApp, ss: &solidcraft_engine::doc::SolvedSketch, typed: bool, proj: &Proj) -> Vec<Vec<Pos2>> {
+    let Some(sid) = app.session.active_sketch else { return Vec::new() };
+    let ppp = app.viewport.pixels_per_point();
+    let mut budget = solidcraft_engine::render::SamplingBudget::new(4096, 65_536);
+    let mut lines = Vec::new();
+    for index in 0..ss.sketch.curves.len() {
+        let sampled = if typed {
+            Arc::new(crate::sketch_display::curve_with_budget(&ss.sketch, index, &ss.plane, proj, ppp, &mut budget))
+        } else {
+            crate::sketch_display::curve_sample(app, sid, index, &ss.plane, proj)
+        };
+        for part in &sampled.parts {
+            let mut run = Vec::new();
+            for p in part {
+                match proj.to_screen(*p) {
+                    Some(q) => run.push(q),
+                    None => lines.push(std::mem::take(&mut run)),
+                }
+            }
+            lines.push(run);
+        }
+    }
+    lines
 }
 
 /// Millimetres per pixel at the sketch point `at`, along whichever of the sketch's x and y
@@ -1456,10 +1577,10 @@ pub(super) enum Hit {
 pub(super) fn hit_while_editing_active(pos: Pos2, active_param: &str, sketch: bool) -> Option<Hit> {
     let (param, model, id) = if sketch {
         let d = model_hit(pos)?;
-        (d.param.clone(), Some(d), None)
+        (d.param.clone().or_else(|| d.driven.clone()), Some(d), None)
     } else {
         let id = hit(pos)?;
-        let param = DRAWN.with(|d| d.borrow().iter().find(|d| d.id == id).and_then(|d| d.param.clone()));
+        let param = DRAWN.with(|d| d.borrow().iter().find(|d| d.id == id).and_then(|d| d.param.clone().or_else(|| d.driven.clone())));
         (param, None, Some(id))
     };
     if param.as_deref() == Some(active_param) { Some(Hit::Own) } else { Some(Hit::Other { param, model, id }) }
@@ -1505,7 +1626,8 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
     EDIT.with(|editor| {
         let mut editor = editor.borrow_mut();
         let Some(edit) = editor.as_mut() else { return };
-        // Driven dimensions have no parameter to name.
+        // A driven dimension gives its read-only name when it has one (#9913); without one it has
+        // nothing to insert.
         if let Some(name) = param {
             let selection = edit
                 .caret
@@ -1706,12 +1828,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         if e.sheet.is_some() {
                             crate::ui_kit::text(ui, &e.param, crate::ui_kit::Text::Inline)
                         } else {
-                            crate::ui_kit::text(
-                                ui,
-                                &solidcraft_ui_text::format("dialog.dimension_name", &[("name", &e.param)]),
-                                crate::ui_kit::Text::Inline,
-                            )
-                            .backing_on_hover_text(solidcraft_ui_text::tr("dialog.dimension_insert_hint"))
+                            crate::ui_kit::text(ui, &tr!("dialog.dimension_name", name = &e.param), crate::ui_kit::Text::Inline)
+                                .backing_on_hover_text(tr!("dialog.dimension_insert_hint"))
                         }
                     };
                     let held = if e.live.is_none() {
@@ -1775,7 +1893,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
                     let create = create_variable_button(ui, e.create_variable.as_ref());
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
                     let on_popup = r.hovered() || pointer_pos.is_some_and(|p| ui.min_rect().expand(4.0).contains(p));
                     let in_viewport =
@@ -1785,9 +1904,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         && pointer_pos.is_some_and(|p| hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
                     let lost_or_outside_press =
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
-                    if r.lost_focus() && enter {
+                    if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
-                    } else if e.fresh > 0 || (lost_or_outside_press && press_on_reference) {
+                    } else if e.fresh > 0 || on_pad || (lost_or_outside_press && press_on_reference) {
                         if !r.has_focus() {
                             r.request_focus();
                         }
@@ -1799,7 +1918,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if r.lost_focus() {
                         done = Some(false);
                     }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) || pad_key == Some(crate::ui_kit::PadKey::Cancel) {
                         done = Some(false);
                         // Esc cancels the whole dimension, picks included.
                         escaped = true;
@@ -1821,10 +1940,76 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     settle(app, e, done, escaped);
 }
 
+thread_local! {
+    /// The opening (`Edit::opened`) whose number pad gave way to the system keyboard.
+    static PAD_OFF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Where the number pad was drawn last while it shows, and for which opening of the box.
+    static PAD_AT: std::cell::Cell<Option<(u64, Rect)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A tap at `pos` is on the number pad: it types, so the Dimension tool doesn't take it.
+pub(crate) fn on_pad(pos: Pos2) -> bool {
+    pad_shown() && PAD_AT.get().is_some_and(|(_, r)| r.contains(pos))
+}
+
+/// The pad was drawn for the box open now (not one an earlier edit left behind).
+fn pad_shown() -> bool {
+    let opened = EDIT.with(|e| e.borrow().as_ref().map(|e| e.opened));
+    opened.is_some() && PAD_AT.get().map(|(at, _)| at) == opened
+}
+
+/// The number pad under the value while the box was last reached by a finger or a pen (#24022):
+/// its keys edit the value as typing does, and while it shows the frame asks for no system
+/// keyboard. The key tapped, and whether a press landed on the pad (the field keeps the keyboard).
+fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id) -> (Option<crate::ui_kit::PadKey>, bool) {
+    use crate::input_sources::Source;
+    let by_hand = matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
+    // A sheet's text is words, not a value.
+    if e.sheet.is_some() || !by_hand || PAD_OFF.get() == e.opened {
+        PAD_AT.set(None);
+        return (None, false);
+    }
+    ui.ctx().output_mut(|o| o.ime = None);
+    let (key, rect) = crate::ui_kit::number_pad(ui);
+    PAD_AT.set(Some((e.opened, rect)));
+    // From the press to its release: the field gives up the keyboard when the press lands.
+    let on_pad = ui.input(|i| {
+        (i.pointer.any_down() || i.pointer.any_released())
+            && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| rect.contains(*p))
+    });
+    if key == Some(crate::ui_kit::PadKey::Keyboard) {
+        PAD_OFF.set(e.opened);
+        crate::touch_keyboard::allow(ui.ctx(), id);
+    }
+    let len = e.expr.chars().count();
+    let selection = e.selection.map_or((len, len), |r| (r.primary.index.0, r.secondary.index.0));
+    if let Some((expr, caret)) = key.and_then(|k| crate::ui_kit::apply_pad_key(&e.expr, selection, k)) {
+        e.expr = expr;
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+        e.selection = state.cursor.char_range();
+        state.store(ui.ctx(), id);
+        e.owned = true;
+        e.typed = true;
+        e.create_variable = None;
+        if let Some(live) = e.live.as_mut() {
+            live.typed = true;
+        }
+        if let Some(draft) = e.draft.as_mut() {
+            let expr = e.expr.clone();
+            reevaluate(app, draft, &expr);
+        }
+    }
+    (key, on_pad)
+}
+
 /// Apply or drop the edit as the box or the window answered (`done`: Some(true) applies, Some(false)
 /// drops it, and `escaped` the Dimension tool's picks with it), or keep it open.
 fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     e.fresh = e.fresh.saturating_sub(1);
+    if done.is_some() {
+        PAD_AT.set(None);
+    }
     match done {
         Some(true) => {
             // The first attempt submits exactly what was typed. Only the explicit
@@ -1861,11 +2046,18 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // The sentence comes from the catalog, so it reads in the interface language (#8863).
                     let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
                     let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
-                        (Some(name), _) => solidcraft_ui_text::format("sketch.dimension_applied_defined", &[("name", name)]),
-                        (None, Some(name)) => solidcraft_ui_text::format("sketch.dimension_applied_renamed", &[("name", name)]),
-                        (None, None) => solidcraft_ui_text::tr("sketch.dimension_applied").to_string(),
+                        (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
+                        (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
+                        (None, None) => tr!("sketch.dimension_applied").to_string(),
                     };
-                    app.set_status(status, false);
+                    // A tool that stays on asks for its next picks again, as the other sketch tools
+                    // do once they finish; the confirmation alone read as the tool having ended,
+                    // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
+                    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                        app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
+                    } else {
+                        app.set_status(status, false);
+                    }
                 }
             }
         }
@@ -2269,6 +2461,60 @@ mod tests {
         let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
         let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
         assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("radius"));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    /// A dimension box reached by a finger shows the number pad: its keys type the value, the
+    /// frame asks for no system keyboard, and its Enter applies. With a mouse the box asks for
+    /// the keyboard as before (#24022).
+    #[test]
+    fn a_finger_types_a_dimension_on_the_number_pad_without_the_system_keyboard() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        assert!(editing(), "{:?}", h.app.status);
+        h.frames(2);
+        let key = |label: &str| {
+            let suffix = format!(":{label}");
+            solidcraft_ui_registry::handles("dialog:button:").into_iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, at)| [at.x, at.y])
+        };
+        assert!(key("8").is_none(), "no pad for a mouse");
+        assert!(h.output.ime.is_some(), "the box asks for the keyboard");
+        let mut finger = PointerFrame::default();
+        for phase in [Phase::Down, Phase::Up] {
+            finger.push(PointerEvent::new(Source::Touch, 1, phase, egui::pos2(4.0, 4.0), 0.0));
+        }
+        h.frame_with_input(vec![], finger);
+        h.frames(2);
+        assert!(editing() && h.output.ime.is_none(), "the pad keeps the system keyboard closed");
+        let text_at = || EDIT.with(|edit| edit.borrow().as_ref().and_then(|e| e.draft.as_ref()).and_then(|d| d.at));
+        let before = text_at();
+        for label in ["4", "2"] {
+            let at = key(label).unwrap_or_else(|| panic!("the pad's {label} key"));
+            h.step(&json!({"click": at})).unwrap();
+            assert_eq!(text_at(), before, "a finger tapping {label} types without moving the dimension text");
+        }
+        let at = h.at(&json!({"sketch":[25,25]})).unwrap();
+        let p = egui::pos2(at[0] as f32, at[1] as f32);
+        assert!(!PAD_AT.get().unwrap().1.contains(p), "the pen hovers outside the pad");
+        let mut pen = PointerFrame::default();
+        pen.push(PointerEvent::new(Source::Pen, 1, Phase::Move, p, 0.0));
+        h.frame_with_input(vec![egui::Event::PointerMoved(p)], pen);
+        h.frames(2);
+        assert!(pad_shown(), "pen hover keeps the pad open");
+        assert_ne!(text_at(), before, "pen hover outside the pad still places the dimension text");
+        let at = key("Enter").expect("the pad's Enter key");
+        h.step(&json!({"click":at})).unwrap();
+        assert!(!editing(), "{:?}", h.app.status);
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
+        assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         h.step(&json!({"key":"Escape"})).unwrap();
         cancel();
     }
@@ -2686,6 +2932,22 @@ mod tests {
         // #18231: the label follows the Angle decimals preference.
         assert_eq!(label(&angle, Some("45 deg"), false, "in", 2, 3), "45.000°");
         assert_eq!(label(&angle, Some("45 deg"), false, "in", 2, 0), "45°");
+    }
+
+    /// Display labels can omit just the design's length unit. Inputs and the existing
+    /// unmodified label helper still retain their unit; angular dimensions keep degrees.
+    #[test]
+    fn canvas_labels_hide_only_the_design_length_unit_when_requested() {
+        let length = ConstraintKind::Length { l: 0, value: 25.4 };
+        let text = label(&length, Some("25.4 mm"), false, "mm", 2, 1);
+        assert_eq!(canvas_label(text.clone(), "mm", false), "25.40 mm");
+        assert_eq!(canvas_label(text, "mm", true), "25.40");
+        assert_eq!(canvas_label(label(&length, None, true, "in", 2, 1), "in", true), "(1.000)");
+        let radius = ConstraintKind::Radius { c: 0, value: 5.0 };
+        assert_eq!(canvas_label(label(&radius, Some("width / 2"), true, "mm", 2, 1), "mm", true), "(fx: R5.00)");
+        let angle = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_4, flip: false };
+        assert_eq!(canvas_label(label(&angle, None, false, "mm", 2, 1), "mm", true), "45.0°");
+        assert_eq!(canvas_label("1.00 mm".into(), "in", true), "1.00 mm", "different units stay explicit");
     }
 
     #[test]

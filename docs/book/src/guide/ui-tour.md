@@ -38,7 +38,8 @@ view.
   `Bracket — SolidCraft`. Unsaved changes add an asterisk: `Bracket * — SolidCraft`.
   Taskbars and window switchers use this title; the application bar itself is unchanged.
   With no design open, the title is `SolidCraft`.
-- **Toolbar.** The workspace switcher (DESIGN) sits on the left. The tabs (MODEL, SURFACE,
+- **Toolbar.** The workspace switcher (DESIGN) sits on the left: click it to change workspace,
+  or right-click it to pick, save or reset the workspace's panel layout. The tabs (MODEL, SURFACE,
   ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW and SHEET METAL) hold sections of commands. SKETCH appears while
   editing a sketch; SHEET METAL is always there and is highlighted for the active sheet body. Both select automatically
   when entered, and the other tabs remain available. Click a
@@ -56,12 +57,13 @@ view.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
-  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step), a component's radio button makes it the active component,
+  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. A component's radio button makes it the active component,
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
-  **Organize → Expand All** opens everything; on a component, **Expand Below** and **Collapse
-  Below** open or close only the rows under it. Components start closed, so a large assembly opens as a
+  **Organize → Expand All** opens everything; on a component, folder or group, **Expand Below** and **Collapse
+  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`) and **Collapse All** (`Alt+Shift+C`) for the whole
+  tree are also in the Browser panel's **⋯** menu and can be rebound in **Preferences › Keyboard Shortcuts**. Browser search (`Ctrl+F`) matches group names too. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
   start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
@@ -84,12 +86,15 @@ view.
   with Select Other** in Preferences › Sketch & selection to restore the original visible-only
   list under the pointer. Picking a hidden object leaves its
   visibility unchanged, so an Extrude profile can be chosen through a covering body.
+  Hold over a closed cavity to list the faces the pointer crosses inside the solid, nearest first
+  within that body. Hover a face row to see its shape through the wall. With Extrude open, click
+  the row for a flat end of the cavity to use it as the profile.
   The sketch being edited comes first. Hovering a row lights it up; clicking it
   selects it (Shift or Ctrl adds), and in a command's dialog it goes to the active selection box.
   Esc or a click elsewhere closes the list. Clicking again on the same spot, with nothing changed
   in between, cycles through visible candidates at that point. The
-  wheel zooms at the cursor, the middle button pans and right-drag orbits freely (the mouse
-  preset in Preferences switches to Right-drag orbit, SolidWorks, Inventor, Alias, Maya, Blender, Tinkercad, OpenSCAD, HFSS or Touchpad style). On a
+  wheel zooms at the cursor, the middle button pans, and right-drag orbits freely. Choose another
+  preset in **Preferences › Navigation › Mouse mapping** to change the gestures. On a
   trackpad, pinch zooms and two-finger scroll pans (Navigation › Two-finger scroll pans;
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
@@ -100,13 +105,13 @@ view.
   the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
   starts a sketch on it. Buttons and panels take finger taps as usual.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
-  With the **Fusion** preset and two-finger pan enabled, hold **Shift** while scrolling with
-  two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
+  With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
+  while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
   to panning, even during the same gesture. Shift does not snap this gesture to standard views;
   orbit gestures do nothing on flat 2D pages. Other presets keep their existing scroll behaviour.
-  Shift+middle orbits freely
-  in the default and Inventor presets. In every preset, Ctrl+left drag (Cmd on macOS) that starts
-  on empty space orbits; a Ctrl+click still adds to the selection. Shift+right-drag snaps to the nearest standard or
+  Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
+  In every preset, Ctrl+left drag (Cmd on macOS) that starts on empty space orbits. A Ctrl+click still
+  adds to the selection. Shift+right-drag snaps to the nearest standard or
   diagonal view; Shift does not request snapping when the preset already requires it to orbit.
   (In the web app in Firefox, Shift+right-click opens Firefox's menu instead; see
   [Shift+right-click in Firefox](getting-started.md#shiftright-click-in-firefox).)
@@ -120,18 +125,19 @@ view.
   Under it, **Turn around the vertical axis** makes sideways mouse drags spin the model around the
   world's vertical axis instead of the screen's, while up and down drags still tilt over the top
   without a limit. Both default to off for every mouse
-  preset. With SolidWorks navigation, right-click a planar face and choose **Normal to Selection**
-  to use Look At (also Ctrl+8); repeat to flip the side, preserving scale and projection.
+  preset. With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face and choose
+  **Normal to Selection** to use Look At (also Ctrl+8); repeat to flip the side, preserving scale and projection.
 
   **Right drag orbits** (Preferences › Navigation, on by default) is shown where the mouse
-  preset orbits on a right drag. Off, a right drag leaves the camera alone and the right button
-  only opens the context menu. Picking the SolidWorks preset turns it off and sets Middle
-  double-click to Fit; both can be changed back afterwards.
-  Picking **Right-drag orbit** turns **Right drag orbits** on, including after another preset turned it off.
+  preset orbits on a right drag. Turning it off skips that orbit gesture. Right-click can still
+  open the context menu. Picking **SolidWorks (Middle orbit, Shift zoom)** turns it off and sets
+  Middle double-click to Fit. Both can be changed back afterwards.
+  Picking **Onshape (Right-drag orbit)** turns **Right drag orbits** on, including after another
+  preset turned it off.
   With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
   pans, and the wheel zooms. **Free orbit** remains a separate preference.
 
-  **Mouse gestures** (Preferences › Navigation, off by default) work with the SolidWorks mouse preset
+  **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer
   orbits: hold it and move the pointer 4 pt to open a ring of tools (280 pt inside, 350 pt outside), even
   while a tool is active, and touch a tool's zone to take it. A right-click that does not move still
@@ -556,19 +562,21 @@ malformed values are refused with the overlay's one-based position. An overlay m
 `colors`, `radii`, `borders` and `icon_palette`; all their existing key and value checks apply.
 Overlays only select literal tables: there are no scripts, expressions or interpolation.
 
-The optional boolean `accepts_accent` (default `false`) lets the Accent preference apply over the
-theme. Under the themes, **Accent** then puts another accent colour over it: the theme's own (the
-default), one of eight presets, or any colour from the colour picker. It recolours the accent, the
-selected row, the primary buttons, the selection in the view and the File view's primary action;
-the Sketch, Surface and other tabs keep their own colours. A theme without the field shows the
-row disabled, with the reason "This theme keeps its own accent", and ignores a saved accent, which
-is kept for a theme that accepts one. The built-in Light and Dark accept an accent, as do the
-built-in themes Akari, Blueprint, Catppuccin Mocha, Clay, Clay Dark, Cupertino, Graphite, Gruvbox
-Dark and Light, Nord, Nosferatu, Okibi, One Dark, Onyx and Tokyo Night. The others keep their own
-accent: the 1-bit themes, CGA, High Contrast, the green and amber phosphor themes, Platinum 9,
-SolidCraft 95 and the Solarized themes, whose colours are the theme's identity or a fixed standard.
+Every theme has an **Accent** option among its theme options. Its colour buttons are the theme's own
+accent (first, and the default), a neutral, four hues and **Custom**, whose popover has a hue strip and a
+vividness slider. The theme sets the lightness, so every choice keeps text on the accent and on the selected
+row at 4.5:1 and the accent itself at 3:1 on the panel; error, warning, axis and tab colours are never
+touched. A choice recolours the accent, the selected row, the primary buttons, the selection and manipulators
+in the view, the icons' base colour and the File view's primary action. A theme opts out with
+`{"id": "accent", "type": "none"}` in `options`, or overrides any part with
+`{"id": "accent", "type": "accent", ...}`: `swatches` (up to 8: `"own"`, `"#rrggbb"`, `{"hue", "vividness"}`
+or `{"colour", "colors", "icon_palette"}` with overlays for that swatch), `custom` (`false`, or limits
+`hue`, `vividness`, `lightness` and `default`), `default`, `reach` (`controls`, `selection`, `viewport`,
+`logo`, `icons`, `file`), `recipe`, `pin` and `floors` (raise only). The saved value is a swatch position or
+`{"hue", "vividness"}`. The 1-bit themes, CGA and the phosphor themes opt out; High Contrast, Platinum 9,
+SolidCraft 95 and Onyx override.
 
-The optional integer `requires` defaults to 1; this app supports levels through 2. A larger level
+The optional integer `requires` defaults to 1; this app supports levels through 3. A larger level
 loads the authored base value tables, disables options and overlays, and exposes a
 `needs_newer` flag through the theme API for future UI. The theme-definition API can export
 options and overlays intact; the existing token snapshot export keeps its previous shape.

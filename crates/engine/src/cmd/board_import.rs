@@ -22,9 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_io::{Drills, Geom2, GerberSet, MAX_DRAWING_BYTES, SetRole};
+use solidcraft_kernel::api::record::Vec2;
 
 use super::CommandSpec;
 use super::board_layers::{self, Finish, Layer};
@@ -58,6 +58,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.insert_gerber", "
 fn read_set(cmd: &str, path: &str) -> Result<GerberSet> {
     if path.trim().is_empty() || path.len() >= 4096 {
         return Err(bad(cmd, "a file path must be a path"));
+    }
+    // A KiCad board would otherwise stand for its folder, read as a set with no outline (#26309).
+    if path.to_ascii_lowercase().ends_with(".kicad_pcb") {
+        return Err(bad(cmd, format!("{path} is a KiCad board, not a fabrication file: open it with File → Open (`doc.open`)")));
     }
     solidcraft_io::read_gerber_set(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }

@@ -1,5 +1,6 @@
 //! Move enters a body edit by committing the current sketch first.
 use super::*;
+use solidcraft_derive::json;
 
 fn cube(s: &mut Session) {
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();

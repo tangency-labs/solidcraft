@@ -1,8 +1,9 @@
 //! The 2D arithmetic of a sketch's arc snaps, on plain `[f64; 2]` points and directions: the
 //! circle through three points, the arc a typed radius or sweep gives, the tangent arc, the
-//! perpendicular bisector's centre and the direction a curve leaves a point in, and the side of a
-//! sketch curve a profile lies on. The numbers are the kernel's (`solidcore::math`, `*_2d`); ops
-//! passes them on, so an application computes none.
+//! perpendicular bisector's centre and the direction a curve leaves a point in, the side of a
+//! sketch curve a profile lies on, and the circle a curve drawn as short lines lies on. The
+//! numbers are the kernel's (`solidcore::math`, `*_2d`); ops passes them on, so an application
+//! computes none.
 
 use solidcore::math;
 
@@ -91,6 +92,15 @@ pub fn on_line(p: [f64; 2], origin: [f64; 2], dir: [f64; 2], tol: f64) -> bool {
 #[must_use]
 pub fn circumcentre(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]> {
     math::circumcentre_2d(a, b, c)
+}
+
+/// The circle the short lines `lines` (each its two ends) all lie on, as a curve drawn as its
+/// chords does: its centre and radius. `None` unless there are at least three lines, every end
+/// lies on one circle within `tol` times one more than the lines' span, and no line is longer
+/// than the radius, so that a few lines meeting at corners on one circle are no arc.
+#[must_use]
+pub fn lines_on_circle(lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)> {
+    math::lines_on_circle_2d(lines, tol)
 }
 
 /// The circle through `s`, `e` and `t`: its centre, radius and the sweep (radians) of the arc

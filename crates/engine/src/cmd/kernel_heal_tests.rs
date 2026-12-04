@@ -1,6 +1,7 @@
 //! Delete Face and shells/offsets on cones and spheres, through the engine.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
