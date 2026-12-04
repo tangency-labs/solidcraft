@@ -11266,7 +11266,8 @@ mod tests {
     /// a later failure of a fillet with no unsupported corner reports exactly the error
     /// info it reports without the stale note. The case's failure is not a no-room
     /// refusal, so the snapshot of the note (not the no-room guard) is what keeps the
-    /// stale note out.
+    /// stale note out: a constant-distance blend, which rolls no ball, so a trace with no
+    /// point to start from is not judged as a round off its faces (#18506).
     #[test]
     fn do_fillet_does_not_keep_a_stale_missing_corner_note() {
         let run = |stale: bool| {
@@ -11277,7 +11278,14 @@ mod tests {
             let edge = crate::topology::brep::p1::edges(&body, None).unwrap()[0];
             let mut session = FilletSession::new(&mut k, &mut body).unwrap();
             session
-                .prepare_constant_radius_edges(&mut k, &[edge], STALE_CASE_RADIUS, 1, 1, 1.0)
+                .prepare_per_edge_constant_distance(
+                    &mut k,
+                    &[edge],
+                    &[STALE_CASE_RADIUS],
+                    &[FilletSurfaceGeneratorType::Circular],
+                    1,
+                    1.0,
+                )
                 .unwrap();
             if stale {
                 session.executive.error.code = FilletErrorType::CornerUnsupported as i32;
@@ -11296,10 +11304,66 @@ mod tests {
         assert_eq!(run(true), baseline);
     }
 
-    /// The radius of [`do_fillet_does_not_keep_a_stale_missing_corner_note`]'s round on one
+    /// The distance of [`do_fillet_does_not_keep_a_stale_missing_corner_note`]'s blend on one
     /// edge of the unit cube: five times the faces, so the fillet surface fails (code 4,
     /// not a no-room refusal) and the edge has no corner to note.
     const STALE_CASE_RADIUS: f64 = 5.0;
+
+    /// A round on an edge of a box larger than both faces beside it: the edge along x at
+    /// y = z = 0 of a 4 x `w` x `h` box, between the face `w` wide and the face `h` tall. In
+    /// each section square to the edge the ball of radius r touches each face at distance r
+    /// from the edge, so at r 5 both contacts lie off both faces all along the edge, its trace
+    /// finds no point to start from, and the round is refused as larger than its faces. A ball
+    /// still touching a face at a point of its side edges touches it at most `w` (or `h`) from
+    /// the edge: r = 1 on the 1 wide face, r = 2 on the 2 tall one, so no size above the lesser,
+    /// less the fit margin (1000 x the edge's tolerance), may be named, whichever face is the
+    /// narrow one (#18506). (Here the side edges lie in the box's end faces, so each such ball
+    /// is centred at an end of the edge, which [`super::fit_size::ball_through`] does not count:
+    /// the refusal may name no size.)
+    #[test]
+    fn a_round_off_both_its_faces_names_no_more_than_the_narrower_face_allows() {
+        for (w, h) in [(1.0, 2.0), (2.0, 1.0)] {
+            let mut k = Kernel::default();
+            let mut body =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 4.0, w, h)
+                    .unwrap();
+            let on_x_axis = |v: Option<VertexId>| {
+                v.is_some_and(|v| {
+                    let p = crate::topology::vertex::point(&body, v).unwrap();
+                    p.y == 0.0 && p.z == 0.0
+                })
+            };
+            let edge = crate::topology::brep::p1::edges(&body, None)
+                .unwrap()
+                .into_iter()
+                .find(|e| {
+                    crate::topology::edge::vertices(&body, *e, None)
+                        .unwrap()
+                        .iter()
+                        .all(|&v| on_x_axis(v))
+                })
+                .unwrap();
+            let margin = 1000.0 * crate::topology::edge::tolerance(&body, edge).unwrap();
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &[edge], 5.0, 1, 1, 1.0)
+                .unwrap();
+            let result = session.do_fillet(&mut k);
+            assert!(result.is_err(), "{w} x {h}: {result:?}");
+            let e = session.error_info();
+            assert_eq!(e.code, FilletErrorType::NoRoom as i32, "{w} x {h}: {e:?}");
+            assert_eq!(
+                e.no_room,
+                Some(crate::blend::fillet_executive::NoRoomReason::RailLeavesFace),
+                "{w} x {h}"
+            );
+            let fit = session.fit_size().map(|f| f.size);
+            assert!(
+                fit.is_none_or(|f| f > 0.0 && f <= 1.0 - margin + 1e-9),
+                "{w} x {h}: {fit:?}, margin {margin}"
+            );
+        }
+    }
 
     /// What a fillet of the three edges at the unit cube's corner at the origin, rounded by
     /// 0.2, reports when `spoil` is done to its session once it is prepared: the returned
