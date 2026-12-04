@@ -444,6 +444,8 @@ pub struct ViewportState {
     pub(crate) button_nav: Option<ButtonNav>,
     /// What a click would pick now (after the active command's filter).
     pub hover: Option<Hit>,
+    /// The dialog's pick prefers the profile behind the face under the pointer.
+    hover_profile_behind: bool,
     /// The centre of the circle or arc of the sketch being edited whose edge was hovered last
     /// (sketch, point id): it is drawn, and it takes the pointer from further away
     /// ([`WOKEN_CENTRE_PX`]), until another curve or point is hovered, until the pointer moves
@@ -5589,12 +5591,23 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.viewport.woken_centre.hash(&mut h);
     crate::sketch3d::drawing(app).hash(&mut h);
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
+    let coplanar_profiles = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(d.active));
+    coplanar_profiles.is_some().hash(&mut h);
+    if let Some(input) = coplanar_profiles {
+        if let Some(item) = input.items.first() {
+            hash_sel(item, &mut h);
+        }
+        app.session.visibility.hidden_profiles.hash(&mut h);
+    }
     crate::snap_wake::pivot_face(app).is_some().hash(&mut h);
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
+    app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.shown_sketches.hash(&mut h);
+    app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
@@ -6581,6 +6594,37 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         surf.push((t - slack, h));
     }
     let front = bestf.as_ref().map(|(t, _)| *t);
+    // Ordinary profile picks can reach a trimmed planar face behind a cover. Select Other
+    // already gets its exact hidden face hits from the centre ray.
+    if !all
+        && let Some((depth, Hit::Face { body, index, .. })) = &bestf
+        && let Some(plane) = face_profile_plane(app)
+        && let Some(point) = plane.intersect_ray(o, d)
+        && let Some(cover) = st.body(body)
+    {
+        let t = (point - o).dot(d);
+        let front_depth = cover.body.planar_face(*index).and_then(|p| p.intersect_ray(o, d)).map_or(*depth, |p| (p - o).dot(d));
+        if t > front_depth + cover.body.tolerance() && kept(point) && cap.is_none_or(|c| t <= c) {
+            let contains = |bb: &solidcraft_engine::geom::Aabb3| bb.inflated(bb.diagonal() * 1e-6 + 1e-9).contains(point);
+            for i in body_tree(app, &bounds).candidates(&bounds, contains) {
+                let Some(b) = st.bodies.get(i) else { continue };
+                if bounds.get(i).is_some_and(|(_, bb)| !bb.is_empty() && !contains(bb))
+                    || !body_shown(app, &b.name)
+                    || s.body_disabled(&b.name)
+                    || frame_ghosted(app, b)
+                    || wire_ghost(app, b)
+                {
+                    continue;
+                }
+                if let Ok(Some(index)) = b.body.face_at_point(point)
+                    && b.body.planar_face(index).is_some_and(|face| solidcraft_kernel::planar::same_plane(&plane, &face))
+                {
+                    surf.push((t, Hit::Face { body: b.name.clone(), index, point }));
+                    break;
+                }
+            }
+        }
+    }
     if all {
         surf.extend(faces.sorted());
     } else if let Some(f) = bestf {
@@ -7370,6 +7414,7 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
 fn list_hover(app: &mut SolveApp) {
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         app.viewport.hover = sel_hit(app, item);
+        app.viewport.hover_profile_behind = false;
     }
 }
 
@@ -7435,15 +7480,44 @@ pub(crate) fn sketch_group_glyph_at(app: &SolveApp, pos: Pos2, hit: Option<&Hit>
 /// What a click would pick: the first hit the open dialog's active input accepts, or with no
 /// dialog the first hit (sketch entities only belong to the active sketch).
 pub fn candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
+    candidate_with_profile_behind(app, hits).0
+}
+
+/// The first profile establishes the plane. Before that, a visible sketch can
+/// establish it if all the shown profile planes agree.
+fn face_profile_plane(app: &SolveApp) -> Option<Plane> {
+    let dialog = app.dialog.as_ref()?;
+    let input = dialog.coplanar_face_profiles(dialog.active)?;
+    if let Some(first) = input.items.first() {
+        return crate::dialogs::profile_plane(&app.session, first);
+    }
+    let st = interaction_state(app);
+    let mut planes = st
+        .sketches
+        .iter()
+        .filter(|ss| {
+            !ss.profiles.is_empty()
+                && !ss.sketch.view.hide_profile
+                && !app.session.visibility.hidden_profiles.contains(&ss.feature)
+                && solidcraft_engine::view::sketch_shown(&app.session, ss.feature)
+        })
+        .map(|ss| ss.plane);
+    let plane = planes.next()?;
+    planes.all(|p| solidcraft_kernel::planar::same_plane(&plane, &p)).then_some(plane)
+}
+
+/// Also report when the dialog's profile pick is behind a face under the pointer.
+fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit]) -> (Option<(Hit, Sel)>, bool) {
     if let Some(d) = app.dialog.as_ref().filter(|d| d.wants_picks()) {
         // In a sketch modify dialog, any hit accepted by the active input (e.g. a straight sketch
         // line or origin axis for Direction / Mirror line) must beat an earlier hit that only the
         // Entities fallback accepts (such as a sketch point, an adjacent arc, or a profile) (#25647).
         if matches!(d.kind, crate::dialogs::Kind::SketchModify(_)) {
-            return hits
+            let pick = hits
                 .iter()
                 .find_map(|h| crate::sketch_modify_ui::candidate(d, &app.session, h).map(|s| (h.clone(), s)))
                 .or_else(|| hits.iter().find_map(|h| crate::sketch_modify_ui::entities_candidate(d, &app.session, h).map(|s| (h.clone(), s))));
+            return (pick, false);
         }
         let snap = d.face_snap(&app.session, hits);
         let snaps = crate::dialogs_assembly::takes_snaps(d);
@@ -7455,15 +7529,38 @@ pub fn candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
         // A profile a body's face hides is still the profiles input's pick (`Dialog::profile_behind`),
         // when its fill is shown: a profile with Show Profile off is not taken through the face.
         let shown_profile = |h: &Hit| matches!(h, Hit::Profile { sketch, .. } if profile_fill_shown(app, *sketch));
-        if let Some((face, picked)) = &first
-            && d.profile_behind(&app.session, face, picked)
+        if let Some((face @ Hit::Face { .. }, Sel::Face { .. })) = &first
             && let Some(profile) = hits.iter().filter(|h| shown_profile(h)).find_map(take).filter(|(_, s)| matches!(s, Sel::Profile { .. }))
+            && d.profile_behind(&app.session, face, &profile.1)
         {
-            return Some(profile);
+            return (Some(profile), true);
         }
-        return first;
+        if let Some((front @ Hit::Face { .. }, Sel::Face { .. })) = &first
+            && hits.iter().filter(|h| matches!(h, Hit::Face { .. })).nth(1).is_some()
+            && let Some(plane) = face_profile_plane(app)
+        {
+            let st = interaction_state(app);
+            let on_plane = hits.iter().find(|h| {
+                matches!(h, Hit::Face { body, index, .. }
+                if st.body(body).and_then(|b| b.body.planar_face(*index)).is_some_and(|p| solidcraft_kernel::planar::same_plane(&plane, &p)))
+            });
+            if let Some(pick) = on_plane.and_then(take)
+                && !same_target(front, &pick.0)
+                && d.profile_behind(&app.session, front, &pick.1)
+            {
+                return (Some(pick), true);
+            }
+        }
+        // An input that takes profiles or curves skips faces when choosing its first hit.
+        // A raw face hit ahead of that profile still covers it in the viewport.
+        let behind = first.as_ref().is_some_and(|(hit, sel)| {
+            (matches!((hit, sel), (Hit::Profile { .. }, Sel::Profile { .. }))
+                || matches!((hit, sel), (Hit::Face { .. }, Sel::Face { .. })) && d.coplanar_face_profiles(d.active).is_some())
+                && hits.iter().take_while(|h| *h != hit).any(|h| matches!(h, Hit::Face { .. }))
+        });
+        return (first, behind);
     }
-    hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).find_map(|h| hit_candidate(app, h))
+    (hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).find_map(|h| hit_candidate(app, h)), false)
 }
 
 /// Whether the view fills the profiles of `sketch`, as the sketch scene decides it: not when the
@@ -8132,6 +8229,12 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !brush_face_hover(app) {
         hover_drawn(&app.viewport.hover).hash(&mut h);
     }
+    app.viewport.hover_profile_behind.hash(&mut h);
+    if let Some(input) = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(0)) {
+        for item in input.items.iter().filter(|item| matches!(item, Sel::Face { .. })) {
+            hash_sel(item, &mut h);
+        }
+    }
     hover_drawn(&crate::snap_wake::lit_face(app)).hash(&mut h);
     hovered_body(app).hash(&mut h);
     app.preferences.show_selected_hidden_edges.hash(&mut h);
@@ -8766,7 +8869,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         }
     }
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
-    if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
+    let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
+    if let Some(item) = list_hover {
         let lit = displayed_selection(app, item);
         sel.retain(|x| !lit.iter().any(|y| crate::selection::same_item(x, y)));
     }
@@ -8961,15 +9065,48 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             }
         }
     }
-    // A face indicated by an explicit through-pick must be visible even behind an opaque wall.
-    if let Some((name, face)) = crate::select_other::hovered_face(app)
+    // The hovered row or profile face stays visible through the covering body.
+    let through_face = crate::select_other::hovered_face(app).or(match hover {
+        Some(Hit::Face { body, index, .. }) if app.viewport.hover_profile_behind && app.ui.visual_style != 2 => Some((body.as_str(), *index)),
+        _ => None,
+    });
+    if let Some((name, face)) = through_face
         && let Some(body) = st.body(name)
     {
         let fill = sc.color(c4(t.hover_profile));
         mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
     }
+    // Through-body triangles share the same always-visible pass as Select Other.
+    // The cached opaque feedback block only carries depth-tested triangles and lines.
+    if let Some(input) = app.dialog.as_ref().filter(|_| app.ui.visual_style != 2).and_then(|d| d.coplanar_face_profiles(0)) {
+        let mut faces = std::collections::HashMap::<&str, std::collections::HashSet<usize>>::new();
+        for item in &input.items {
+            if let Sel::Face { body, index, .. } = item
+                && through_face != Some((body.as_str(), *index))
+                && body_shown(app, body)
+            {
+                faces.entry(body).or_default().insert(*index);
+            }
+        }
+        let fill = sc.color(c4(t.sel_profile));
+        let hot = sc.color(c4(t.hover_profile));
+        for (name, indices) in faces {
+            if let Some(body) = st.body(name) {
+                let mesh = shown(body);
+                let row = list_hover.and_then(|s| match s {
+                    Sel::Face { body, index, .. } if body == name => Some(*index),
+                    _ => None,
+                });
+                mesh_faces(&mesh, |i| indices.contains(&(i as usize)) && row != Some(i as usize), |p, n| sc.xray_tri(p, n, fill));
+                if let Some(index) = row.filter(|i| indices.contains(i)) {
+                    mesh_faces(&mesh, |i| i as usize == index, |p, n| sc.xray_tri(p, n, hot));
+                }
+            }
+        }
+    }
     // So must a sketch profile Select Other lists behind a body (#24280).
-    if let Some((sketch, index)) = crate::select_other::hovered_profile(app) {
+    let select_other_profile = crate::select_other::hovered_profile(app);
+    if let Some((sketch, index)) = select_other_profile {
         profile_fill_through(&mut sc, app, sketch, index, t.hover_profile, t.hover_profile_edge, true);
     }
     // Reference widgets follow zoom; the often much larger world-space feedback does not.
@@ -9094,6 +9231,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     multi_sel_faces.retain(|_, faces| faces.len() > 1);
     let mut emitted_sel_face_bodies: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(multi_sel_faces.len());
     let (unit, proj) = (grid_step(app.cam.half_height()).0, display_proj(app));
+    // Keep a picked profile visible through a body, including when Select Other closes.
+    let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
+    let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
@@ -9225,7 +9365,13 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             Sel::Profile { sketch, index }
                 if crate::dim_view::previewed_sketch(app) != Some(*sketch) && solidcraft_engine::view::sketch_shown(&app.session, *sketch) =>
             {
-                profile_fill(&mut feedback, app, *sketch, *index, t.sel_profile, t.sel_profile_edge)
+                let profile = (*sketch, *index);
+                let through = profiles_can_be_covered && profile_fill_shown(app, *sketch);
+                if !through {
+                    profile_fill(&mut feedback, app, *sketch, *index, t.sel_profile, t.sel_profile_edge);
+                } else if select_other_profile != Some(profile) {
+                    profile_fill_through(&mut feedback, app, *sketch, *index, t.sel_profile, t.sel_profile_edge, true);
+                }
             }
             // A 3D sketch curve, in the sketch it names, or whichever sketch has it.
             Sel::SketchCurve { id, sketch } if st.sketches.iter().any(|ss| ss.sketch.wire_index(id).is_some()) => {
@@ -9572,7 +9718,12 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             if !sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && i2 == index))
                 && crate::dim_view::previewed_sketch(app) != Some(*sketch) =>
         {
-            profile_fill(&mut feedback, app, *sketch, *index, t.hover_profile, t.hover_profile_edge);
+            let picked_row = profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && i == index);
+            let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
+                && app.ui.visual_style != 2
+                && profile_fill_shown(app, *sketch)
+                && solidcraft_engine::view::sketch_shown(&app.session, *sketch);
+            profile_fill_through(&mut feedback, app, *sketch, *index, t.hover_profile, t.hover_profile_edge, through);
         }
         _ => {}
     }
@@ -9591,6 +9742,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     if projected {
         sc.tris.append(&mut feedback.tris);
         sc.trans.append(&mut feedback.trans);
+        sc.xray.append(&mut feedback.xray);
         sc.lines.append(&mut feedback.lines);
         sc.hidden.append(&mut feedback.hidden);
         sc.overlay.append(&mut feedback.overlay);
@@ -10120,7 +10272,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // corner drawn from the origin is the fixed origin, which ends no two curves.
     let corner = hover.filter(|_| inside && !navigating).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
     let corner_hovered = corner.is_some();
-    let cand = if brush_pointer {
+    let (cand, profile_behind) = if brush_pointer {
         let point = hover.filter(|p| inside && !navigating && !joint_handle_pointer && ui.input(|i| i.focused) && !crate::shell::covered(app, *p));
         let point = if primary_pressed && point.is_some() {
             ui.input(|i| i.pointer.press_origin()).or(point).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p))
@@ -10128,18 +10280,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             point
         };
         let hit = crate::brush_3d::depth_hover(app, &proj, point, ui.ctx());
-        hit.filter(|_| !primary_down || ink_color_pick || crate::brush_3d::tracks_hover_during_drag(app)).map(|h| (h, None))
+        (hit.filter(|_| !primary_down || ink_color_pick || crate::brush_3d::tracks_hover_during_drag(app)).map(|h| (h, None)), false)
+    } else if let Some(hit) = hits.first().filter(|h| matches!(h, Hit::PatternOpening { .. })) {
+        (Some((hit.clone(), None)), false)
+    } else if app.tool.is_some() {
+        (tool_hover(app, &hits).map(|h| (h, None)), false)
+    } else if let Some((hit, sel)) = corner {
+        (Some((hit, Some(sel))), false)
+    } else if let Some(hit) = crate::dialogs_frame::tube_hover(app, &hits) {
+        // A centreline of the Frame Member being made lights up for Remove Tube (#15705).
+        (Some((hit, None)), false)
     } else {
-        if let Some(hit) = hits.first().filter(|h| matches!(h, Hit::PatternOpening { .. })) {
-            Some((hit.clone(), None))
-        } else if app.tool.is_some() {
-            tool_hover(app, &hits).map(|h| (h, None))
-        } else if let Some((hit, sel)) = corner {
-            Some((hit, Some(sel)))
-        } else {
-            // A centreline of the Frame Member being made lights up for Remove Tube (#15705).
-            crate::dialogs_frame::tube_hover(app, &hits).map(|h| (h, None)).or_else(|| candidate(app, &hits).map(|(h, s)| (h, Some(s))))
-        }
+        let (pick, behind) = candidate_with_profile_behind(app, &hits);
+        (pick.map(|(h, s)| (h, Some(s))), behind)
     };
     let cand = stable_alignment_hover(app, &proj, hover.filter(|_| inside && !navigating), cand);
     // A joint glyph under the pointer takes the hover from the face, edge or vertex its glyph
@@ -10153,6 +10306,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // was on instead of going off (#2130). It is picked again when the gesture ends.
     if brush_pointer || picking_pivot || !(hover_frozen && inside) {
         app.viewport.hover = cand.as_ref().map(|c| c.0.clone());
+        app.viewport.hover_profile_behind = profile_behind && matches!(app.viewport.hover, Some(Hit::Profile { .. } | Hit::Face { .. }));
     }
     wake_centre(app, &hits, hover, &proj);
 
@@ -10171,6 +10325,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
     let held =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
+    if crate::select_other::is_open(app) {
+        app.viewport.hover_profile_behind = false;
+    }
     crate::select_other::hover_override(app);
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
@@ -12929,6 +13086,7 @@ pub fn follow_pointer_without_frame(app: &mut SolveApp, ctx: &egui::Context, pos
         return false;
     }
     app.viewport.hover = hover;
+    app.viewport.hover_profile_behind = false;
     // A glyph under the pointer is never part of this path: it needs the frame its tooltip
     // and its hover light are drawn in.
     app.viewport.hover_glyph = None;

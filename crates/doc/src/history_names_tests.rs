@@ -725,3 +725,19 @@ fn qualifier_status_tracks_surviving_and_missing_context_for_whole_and_split_fac
     assert_eq!(split_with_bare_sibling.faces[1], "side");
     assert_eq!(crate::name_lookup::unique_resuffixed_on_body(&split_with_bare_sibling, "side#[bevel,hole1,hole2,hole3]"), Some(0));
 }
+
+#[test]
+fn profile_and_cap_origins_count_as_unnamed_new_faces_when_base_face_survives() {
+    use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
+
+    let empty: Vec<OperandNames> = Vec::new();
+    let cap = FaceProv { origins: vec![FaceOrigin::Cap { end: true }], change: Change::Generated };
+    let wall = FaceProv { origins: vec![FaceOrigin::Profile { segment: 0 }], change: Change::Generated };
+    let kept = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: Change::Kept };
+    let mixed = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }, FaceOrigin::Cap { end: true }], change: Change::Modified };
+
+    assert!(built_by_unnamed_tool(&cap, &empty));
+    assert!(built_by_unnamed_tool(&wall, &empty));
+    assert!(!built_by_unnamed_tool(&kept, &empty));
+    assert!(!built_by_unnamed_tool(&mixed, &empty));
+}

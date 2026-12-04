@@ -3551,6 +3551,26 @@ fn edge_face_gap_bound(
     let Some(curve) = rec.curve.as_ref() else {
         return Ok(None);
     };
+    curve_face_gap_bound(k, b, (curve, &rec.interval), f, fit, [within, over])
+}
+
+/// [`edge_face_gap_bound`] for `curve` over `interval`, which need not be an edge's own: a
+/// proved bound on their distance to the surface of face `f`, with a line's evaluation
+/// slack; `None` where it is not enclosed or the curve is not a B-spline, an ellipse or a
+/// line. Not upstream (#21898: [`crate::topology::vertex::carry_far_edge_ends`] bounds the
+/// span an edit adds before it sets it).
+///
+/// # Errors
+///
+/// Those of `curve_face_gap_bound_within`.
+pub(crate) fn curve_face_gap_bound(
+    k: &Kernel,
+    b: &Brep,
+    (curve, interval): (&Curve, &Extent1d),
+    f: FaceId,
+    fit: f64,
+    [within, over]: [f64; 2],
+) -> Result<Option<f64>> {
     let line;
     let (bs, slack) = match curve.kind() {
         CurveKind::BSpline(bs) => (bs, 0.0),
@@ -3565,7 +3585,7 @@ fn edge_face_gap_bound(
         }
         _ => return Ok(None),
     };
-    let ivl = rec.interval;
+    let ivl = *interval;
     // (the caller only asks whether the bound is within `within`)
     let enough = within / (1.0 + 4.0 * f64::EPSILON) - slack;
     let gap = crate::query::curve_surface_gap::curve_face_gap_bound_within(

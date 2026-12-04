@@ -153,6 +153,14 @@ fn pen_job_entry(app: &SolveApp, job: Option<&crate::pen_buttons::PenJob>) -> (S
     }
 }
 
+/// A pen button's jobs in its picker's order, with each job's (value, label); without "as
+/// reported" for a button that `has_default`.
+fn pen_job_entries(app: &SolveApp, has_default: bool) -> (Vec<Option<crate::pen_buttons::PenJob>>, Vec<(String, String)>) {
+    let jobs: Vec<_> = pen_jobs().into_iter().filter(|job| job.is_some() || !has_default).collect();
+    let entries = distinct_job_labels(app, jobs.iter().map(|job| pen_job_entry(app, job.as_ref())).collect());
+    (jobs, entries)
+}
+
 /// A pen button's job, picked in the kit's searchable dropdown. `Some` with the new job when one
 /// is picked.
 fn pen_job_picker(
@@ -164,13 +172,14 @@ fn pen_job_picker(
     // A pen's only side button is a right-click until another job is set: "as reported" would be
     // the same choice under another name, so it isn't offered.
     let has_default = crate::pen_buttons::only_side_button(app.pointers.pen_caps()) == Some(button);
-    let jobs: Vec<_> = pen_jobs().into_iter().filter(|job| job.is_some() || !has_default).collect();
-    let entries: Vec<(String, String)> = jobs.iter().map(|job| pen_job_entry(app, job.as_ref())).collect();
+    let (jobs, entries) = pen_job_entries(app, has_default);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_pen_button_filter", button));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = format!("sc_pen_button_{button:?}");
-    let chosen = ui_kit::searchable_dropdown(ui, &id, &pen_job_entry(app, current).1, &mut filter, &options, None, None);
+    let (current_value, fallback) = pen_job_entry(app, current);
+    let shown = picked_label(&entries, &current_value, || fallback);
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
     jobs.into_iter().zip(entries).find_map(|(job, (value, _))| (value == chosen).then_some(job))
@@ -245,6 +254,17 @@ fn button_bits(buttons: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The pen buttons' picker tells the sketch and the solid Fillet apart, as the 3D mouse's does
+    /// (#25978).
+    #[test]
+    fn the_pen_job_picker_tells_commands_with_the_same_label_apart() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = super::pen_job_entries(&app, false);
+        let label = |value: &str| entries.iter().find(|(v, _)| v == value).map(|(_, label)| label.as_str());
+        assert_eq!(label("cmd:sketch.fillet"), Some("Fillet (SKETCH › MODIFY)"));
+        assert_eq!(label("cmd:solid.fillet"), Some("Fillet (MODEL › MODIFY)"));
+    }
+
     #[test]
     fn mouse_pointer_leaves_readings_under_last_pen_sample() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
