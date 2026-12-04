@@ -257,9 +257,18 @@ mod tests {
     fn blender_buttons_route_picked_paths_through_real_workers_without_publishing_or_changing_exported_source() {
         use std::{cell::Cell, rc::Rc, task::Poll};
 
+        // Fit and curve preparation each change the height of the status rows above Interchange.
+        // Settle both for the current cage before locating a button and sending its pointer events.
+        let prepare_panel = |h: &mut crate::scenario::Harness| {
+            live_cad::install_for_test(&mut h.app);
+            let curves = solidcraft_engine::forms_prototype::insertion_curves(&h.app.session, controls::tolerance(&h.app).unwrap(), &[]).unwrap();
+            curves::install_for_test(&mut h.app, Ok(curves));
+            h.frame();
+        };
         let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
         h.app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1]})).unwrap();
-        h.frames(3);
+        prepare_panel(&mut h);
         let original = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let document = h.app.session.execute("document.revision", &json!({})).unwrap();
         let input = h.dir.join("picked-input.blend");
@@ -304,13 +313,7 @@ mod tests {
                 Box::pin(std::future::poll_fn(move |_| if answer.get() { Poll::Ready(Some(path.clone())) } else { Poll::Pending }))
             }
         }));
-        let section = crate::scenario::handle_at("forms.prototype.interchange").unwrap();
-        h.call("ui.scroll", json!({"x":section.x,"y":500,"delta":-1200,"unit":"point"}));
-        crate::test_support::play(&mut h);
         crate::test_support::click(&mut h, "forms.prototype.interchange");
-        // Expanding the last section adds content below the current scroll limit.
-        h.call("ui.scroll", json!({"x":section.x,"y":500,"delta":-1200,"unit":"point"}));
-        crate::test_support::play(&mut h);
         crate::test_support::click(&mut h, "forms_blend_import");
         assert_eq!(open_calls.get(), 1);
         assert!(h.app.file_picker_busy());
@@ -351,9 +354,7 @@ mod tests {
                 Box::pin(std::future::poll_fn(move |_| if answer.get() { Poll::Ready(Some(path.clone())) } else { Poll::Pending }))
             }
         }));
-        h.frames(3);
-        h.call("ui.scroll", json!({"x":section.x,"y":500,"delta":-1200,"unit":"point"}));
-        crate::test_support::play(&mut h);
+        prepare_panel(&mut h);
         crate::test_support::click(&mut h, "forms_blend_export");
         assert_eq!(save_calls.get(), 1);
         assert!(h.app.file_picker_busy());
