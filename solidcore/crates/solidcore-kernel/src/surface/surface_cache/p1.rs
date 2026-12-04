@@ -1850,8 +1850,9 @@ impl PolarMemo {
         Self(shared)
     }
 
-    /// The box kept for `key` under `inputs`.
-    fn get(&self, inputs: &LazyPolarInputs, key: &PolarMemoKey) -> Option<Option<PolarBox>> {
+    /// The box kept for `key` under `inputs` (only built boxes are kept: a build that
+    /// gives none is done again each time).
+    fn get(&self, inputs: &LazyPolarInputs, key: &PolarMemoKey) -> Option<PolarBox> {
         let slot = self.0.get()?;
         let kept = slot
             .lock()
@@ -1859,7 +1860,7 @@ impl PolarMemo {
         kept.iter()
             .find(|(i, _)| i == inputs)
             .and_then(|(_, boxes)| boxes.get(key))
-            .map(|b| Some(*b))
+            .copied()
     }
 
     /// Keeps `b`, the box built for `key` under `inputs`.
@@ -3188,7 +3189,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             .as_ref()
             .and_then(|(inputs, at)| surface.polar_memo().get(inputs, at))
         {
-            return Ok(hit);
+            return Ok(Some(hit));
         }
         POLAR_BOXES_BUILT.with(|n| n.set(n.get().saturating_add(1)));
         let boxes = ignored(calculate_bounding_box(k, surface, &domain, &req))?;
