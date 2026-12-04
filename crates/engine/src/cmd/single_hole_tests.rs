@@ -253,3 +253,51 @@ fn a_countersink_beside_a_wall_stays_below_the_face() {
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-3, "volume {got}, want {want}");
 }
+
+/// A countersink's cone meets its bore on one circle edge, as a revolved cut of the same profile
+/// does: its seam and the bore's start at the same angle, so that circle has one vertex, not two
+/// (#14424). Drilled down, drilled up, drilled sideways and off-centre; the counterbore and the
+/// plain hole keep their own counts.
+#[test]
+fn a_countersink_meets_its_bore_on_one_circle_edge() {
+    // (box length, width, height), position, direction, diameter, countersink diameter
+    let cases = [
+        ((20.0, 20.0, 10.0), [10.0, 10.0, 10.0], [0.0, 0.0, -1.0], 5.0, 12.0),
+        ((20.0, 20.0, 10.0), [10.0, 10.0, 0.0], [0.0, 0.0, 1.0], 5.0, 12.0),
+        ((20.0, 20.0, 10.0), [20.0, 10.0, 5.0], [-1.0, 0.0, 0.0], 4.0, 8.0),
+        ((50.0, 30.0, 8.0), [12.0, 7.0, 8.0], [0.0, 0.0, -1.0], 4.0, 10.0),
+    ];
+    for ((l, w, h), position, direction, diameter, cs_diameter) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "A"}));
+        let before = volume(&mut s);
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": position, "direction": direction, "diameter": diameter, "type": "countersink", "cs_diameter": cs_diameter, "cs_angle": 90, "targets": ["A"]}),
+        );
+        // Through: the bore over the whole height, and the cone's frustum above where it meets it.
+        let (r, rc) = (diameter / 2.0, cs_diameter / 2.0);
+        let length = if direction[0] != 0.0 { l } else { h };
+        let d = rc - r;
+        let removed = PI * r * r * length + PI * d / 3.0 * (rc * rc + rc * r + r * r) - PI * r * r * d;
+        let got = volume(&mut s);
+        assert!((before - got - removed).abs() < 1e-3 * removed, "{position:?}: removed {} vs {removed}", before - got);
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (8, 17, 11), "{position:?} {direction:?}");
+        assert!(body.validity().is_empty(), "{position:?}: {:?}", body.validity());
+    }
+    for (kind, fev) in [(json!({"type": "counterbore", "cb_diameter": 12, "cb_depth": 3.5}), (9, 18, 12)), (json!({"type": "simple"}), (7, 15, 10))] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "A"}));
+        let mut p = json!({"position": [10, 10, 10], "diameter": 5, "targets": ["A"]});
+        for (k, v) in kind.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        run(&mut s, "solid.hole", p);
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), fev, "{kind}");
+    }
+}

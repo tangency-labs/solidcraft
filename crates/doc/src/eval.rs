@@ -15105,6 +15105,11 @@ fn hole_tools_reaching(
                     .into_iter()
                     .map(|tool| (crate::lineage::part_tool(tool, "csink"), None)),
             );
+            // The cone's seam is where its profile was revolved from (`rp`'s x axis). The bore's
+            // circle starts there too, so where the cone meets the bore is one circle edge with
+            // one vertex, not two at different angles (#14424). `disc` adds its step first.
+            let cone_seam = plane.to_local(*position + rp.x);
+            seam.set(cone_seam.y.atan2(cone_seam.x) - 0.613);
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
