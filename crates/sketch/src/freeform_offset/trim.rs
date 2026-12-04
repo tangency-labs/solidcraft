@@ -1012,7 +1012,8 @@ impl Sketch {
     /// Offset a free-form curve. A curve whose plain offset is smooth and simple gets a
     /// linked offset ([`Sketch::add_freeform_offset`]). Where the plain offset folds over
     /// a bend tighter than the distance, or crosses itself, its loops are trimmed away and
-    /// the result is open splines meeting at sharp corners, not linked to the source.
+    /// the result is open splines meeting at sharp corners, not linked to the source. A curve
+    /// with a corner of its own is offset the same way, its outer corners rounded.
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         let plain = match self.add_freeform_offset(source, forward, distance) {
             Ok(output) => return Ok(FreeformOffsetOutput::Linked(output)),
@@ -1022,8 +1023,8 @@ impl Sketch {
             return Err(plain);
         };
         let us = samples(&raw);
-        // A corner of the curve itself (at a closed spline's seam, #26196) has no linked offset on
-        // either side: like a chain's corner, it is rounded where it is outer, with nothing to trim.
+        // A corner of the curve itself (a closed spline's seam, #26196, or an interior kink) has no
+        // linked offset on either side: like a chain's corner, it is rounded where it is outer.
         let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
         match self.add_trimmed_offset(&raw, &us, !cornered) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
