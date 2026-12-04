@@ -177,7 +177,7 @@ pub struct HoleAt {
 }
 
 /// The ends of a hole's slot centreline, `slot` apart (the same point twice for a round hole).
-fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
+pub(crate) fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
     let half = if h.vertical { Vec2::new(0.0, slot / 2.0) } else { Vec2::new(slot / 2.0, 0.0) };
     let c = Vec2::new(h.x, h.y);
     (c - half, c + half)
@@ -420,7 +420,7 @@ pub struct EndFrame {
 
 /// How far `p` lies from `origin` along `dir` (a unit `dir`; a longer one scales it): the
 /// kernel's [`kernel::affine::distance_along`].
-fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+pub(crate) fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
     kernel::affine::distance_along(origin.into(), dir.into(), p.into())
 }
 
@@ -908,7 +908,7 @@ fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[
 }
 
 /// The distance between segments `a`–`b` and `c`–`d`.
-fn seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+pub(crate) fn seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     let to3 = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
     let (m, n) = solidcraft_geom::mesh_distance::closest_on_segments(to3(a), to3(b), to3(c), to3(d));
     m.dist(n)
@@ -926,13 +926,13 @@ fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
     use cad_geom::det::DetMath;
     use solidcraft_kernel::api::{Plane, Vec3};
 
-    fn e(s: &str) -> Expr {
+    pub(crate) fn e(s: &str) -> Expr {
         Expr::from(s)
     }
 
@@ -1346,7 +1346,7 @@ mod tests {
     }
 
     /// A sketch on XY of `lines`, each from its first point to its second.
-    fn lines_sketch(lines: &[[[f64; 2]; 2]]) -> FeatureKind {
+    pub(crate) fn lines_sketch(lines: &[[[f64; 2]; 2]]) -> FeatureKind {
         let mut sk = solidcraft_sketch::Sketch::new();
         for [a, b] in lines {
             let a = sk.add_point(Vec2::new(a[0], a[1]), None).unwrap();
@@ -1357,7 +1357,7 @@ mod tests {
     }
 
     /// A Frame Member named `name` along each of `lines`, in `profile`, with `extra` fields.
-    fn member_kind(sketch: u64, profile: serde_json::Value, name: &str, extra: serde_json::Value) -> FeatureKind {
+    pub(crate) fn member_kind(sketch: u64, profile: serde_json::Value, name: &str, extra: serde_json::Value) -> FeatureKind {
         let mut p = serde_json::json!({"type": "frame_member", "path_sketch": sketch, "body_name": name,
             "profile": {"source": "library", "profile": profile}});
         for (k, v) in extra.as_object().into_iter().flatten() {
@@ -1366,22 +1366,22 @@ mod tests {
         serde_json::from_value(p).unwrap()
     }
 
-    fn tube() -> serde_json::Value {
+    pub(crate) fn tube() -> serde_json::Value {
         serde_json::json!({"kind": "rect_tube", "width": "40", "height": "40", "wall": "3"})
     }
 
-    fn beam(height: &str) -> serde_json::Value {
+    pub(crate) fn beam(height: &str) -> serde_json::Value {
         serde_json::json!({"kind": "i_beam", "height": height, "width": "100", "web": "6", "flange": "8"})
     }
 
     /// Adds one member along `line` and returns the Frame Member's id.
-    fn add_member(doc: &mut Document, line: [[f64; 2]; 2], profile: serde_json::Value, name: &str, extra: serde_json::Value) -> u64 {
+    pub(crate) fn add_member(doc: &mut Document, line: [[f64; 2]; 2], profile: serde_json::Value, name: &str, extra: serde_json::Value) -> u64 {
         let sketch = doc.add_feature(lines_sketch(&[line]), None).unwrap();
         doc.add_feature(member_kind(sketch, profile, name, extra), None).unwrap()
     }
 
     /// The end of body `name` whose face lies on the plane `p·dir = at` (normal along `dir`).
-    fn end_at(doc: &Document, st: &ModelState, name: &str, dir: Vec3, at: f64, number: u32) -> End {
+    pub(crate) fn end_at(doc: &Document, st: &ModelState, name: &str, dir: Vec3, at: f64, number: u32) -> End {
         let b = st.body(name).unwrap_or_else(|| panic!("no body {name}: {:?}", st.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()));
         let i = (0..b.body.face_count())
             .find(|i| b.body.planar_face(*i).is_some_and(|f| f.normal().dot(dir).abs() > 1.0 - 1e-9 && (f.origin.dot(dir) - at).abs() < 1e-6))
@@ -1393,7 +1393,7 @@ mod tests {
         End { plane, member, number }
     }
 
-    fn rect(x0: f64, x1: f64, y0: f64, y1: f64, t: f64) -> Plate {
+    pub(crate) fn rect(x0: f64, x1: f64, y0: f64, y1: f64, t: f64) -> Plate {
         let z = || e("0");
         Plate {
             x0: e(&x0.to_string()),
@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     /// An Endplate Connector `EP-1` on `ends`, of the first end's variant, with M16 bolts.
-    fn connector(
+    pub(crate) fn connector(
         doc: &Document,
         st: &ModelState,
         ends: Vec<End>,
@@ -1422,7 +1422,7 @@ mod tests {
     }
 
     /// Evaluates `doc`; the end plate feature `fid` must not fail. Its warning and the state.
-    fn run(doc: &Document, fid: u64) -> (Option<String>, std::sync::Arc<ModelState>) {
+    pub(crate) fn run(doc: &Document, fid: u64) -> (Option<String>, std::sync::Arc<ModelState>) {
         let mut model = crate::Model::new();
         model.evaluate(doc);
         let r = model.results.iter().find(|r| r.id == fid).unwrap();
@@ -1430,12 +1430,12 @@ mod tests {
         (r.warning.clone(), model.state())
     }
 
-    fn bounds(st: &ModelState, name: &str) -> solidcraft_geom::Aabb3 {
+    pub(crate) fn bounds(st: &ModelState, name: &str) -> solidcraft_geom::Aabb3 {
         st.body(name).unwrap_or_else(|| panic!("no body {name}")).body.exact_bounds().unwrap()
     }
 
     /// A 600 tube `T` along X from the origin, evaluated.
-    fn tube_doc() -> (Document, std::sync::Arc<ModelState>) {
+    pub(crate) fn tube_doc() -> (Document, std::sync::Arc<ModelState>) {
         let mut doc = Document::new("end plates");
         add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], tube(), "T", serde_json::json!({}));
         let mut model = crate::Model::new();
@@ -1821,7 +1821,7 @@ mod tests {
         assert!(err.contains("isn't flat"), "{err}");
     }
 
-    fn mating() -> Mating {
+    pub(crate) fn mating() -> Mating {
         Mating { hole: Some(e("18")), slot: e("6"), hole_top: e("1"), hole_bottom: e("0.5") }
     }
 
