@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3, Surface};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -175,7 +175,7 @@ fn solid_of(
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
     let t = f.t;
-    let mut cells = cells(pieces.geometry.to_vec(), pieces.origins, work)?;
+    let mut cells = cells(f, pieces.geometry.to_vec(), pieces.origins, work)?;
     for form in forms {
         let centre = form.centre;
         let mine = |c: &Cell| {
@@ -341,7 +341,7 @@ fn attach_perforations(cells: &mut [Cell], holes: &[ModelledHole], work: &mut Fl
 /// Until the kernel (solidcore, #1597) sews edges that share only part of their length: keep
 /// every edge whole. That split is the kernel's limit, not the sheet's: it makes one edge of the
 /// flat two edges of the solid.
-fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
+fn cells(f: &Folded<'_>, pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
     let origins =
         if charge_sources(work, origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 3, false) { origins } else { &[] };
     let clean = |l: Loop2, tags: &[Option<Vec<ConvertedEdge>>]| {
@@ -388,7 +388,27 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
     let edges = raw.iter().map(|c| c.loops().map(Vec::len).sum::<usize>()).sum::<usize>();
     work.charge(edges.saturating_mul(edges).saturating_mul(4))?;
     let corners: Vec<Vec2> = raw.iter().flat_map(|c| c.loops().flatten().map(Seg2::start)).collect();
-    let mut split = |segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
+    // Match each surviving zone edge to the tangent line on the panel it joins. A panel may
+    // run past the zone end, with its edge rounded away from the tangent line by less than
+    // the model's resolution. Split that panel at the bend's endpoints to expose the seam.
+    let mut bend_seams = std::collections::HashMap::<usize, Vec<(Piece, [Vec2; 2])>>::new();
+    for cell in &raw {
+        let Piece::Zone(z) = cell.piece else { continue };
+        let Some(zone) = f.dev.zones.get(z) else { continue };
+        for (panel, [a, b]) in zone.panels.into_iter().zip([zone.near, zone.far]) {
+            if !matches!(f.fold.and_then(|fold| fold.surface(panel)), Some(Surface::Plane)) {
+                continue;
+            }
+            let tangent = Seg2::Line { a, b };
+            for edge in cell.loops().flatten() {
+                let Seg2::Line { a, b } = *edge else { continue };
+                if [a, b].into_iter().all(|p| p.dist(tangent.point_at(tangent.closest_param(p).clamp(0.0, 1.0))) < LINEAR_TOL) {
+                    bend_seams.entry(panel).or_default().push((cell.piece, [a, b]));
+                }
+            }
+        }
+    }
+    let mut split = |piece: Piece, segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
         let mut v = Vec::with_capacity(segs.len());
         let mut tags = Vec::new();
         for (k, e) in segs.iter().enumerate() {
@@ -401,13 +421,44 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
             let d = b - a;
             let (l2, l) = (d.len2(), d.len());
             // Not within the model's tolerance of an end or of each other.
+            let inside = |t: f64| t * l > LINEAR_TOL && (1.0 - t) * l > LINEAR_TOL;
             let mut ts: Vec<f64> = corners
                 .iter()
                 .filter_map(|p| {
                     let t = (*p - a).dot(d) / l2.max(1e-30);
-                    (t * l > LINEAR_TOL && (1.0 - t) * l > LINEAR_TOL && (a + d * t).dist(*p) < 1e-7).then_some(t)
+                    (inside(t) && (a + d * t).dist(*p) < 1e-7).then_some(t)
                 })
                 .collect();
+            if let Piece::Panel(panel) = piece
+                && let Some(seams) = bend_seams.get(&panel)
+            {
+                for &(zone, [p, q]) in seams {
+                    if (q - p).dot(d) >= 0.0 {
+                        continue;
+                    }
+                    let params = [p, q].map(|x| (x - a).dot(d) / l2);
+                    let needs_split = |t: f64| inside(t) && ts.iter().all(|old| (old - t).abs() * l >= LINEAR_TOL);
+                    if !params.into_iter().any(needs_split) {
+                        continue;
+                    }
+                    // The entire bend edge must have a mate on this panel edge, on both skins.
+                    let mates = [p, q].into_iter().zip(params).all(|(corner, t)| {
+                        let at = a + d * t.clamp(0.0, 1.0);
+                        at.dist(corner) < LINEAR_TOL
+                            && [0.0, f.t].into_iter().all(|depth| match (f.at(piece, at, depth), f.at(zone, corner, depth)) {
+                                (Ok(panel), Ok(bend)) => panel.dist(bend) < LINEAR_TOL,
+                                _ => false,
+                            })
+                    });
+                    if mates {
+                        for t in params.into_iter().filter(|&t| inside(t)) {
+                            if ts.iter().all(|old| (old - t).abs() * l >= LINEAR_TOL) {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+            }
             ts.sort_by(|x, y| x.total_cmp(y));
             ts.dedup_by(|x, y| (*x - *y).abs() * l < LINEAR_TOL);
             if !ts.is_empty() {
@@ -428,9 +479,9 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
     Ok(raw
         .iter()
         .map(|c| {
-            let (outer, outer_tags) = split(&c.outer, &c.origins.outer);
+            let (outer, outer_tags) = split(c.piece, &c.outer, &c.origins.outer);
             let (holes, hole_tags) =
-                c.holes.iter().enumerate().map(|(hi, h)| split(h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
+                c.holes.iter().enumerate().map(|(hi, h)| split(c.piece, h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
             Cell {
                 piece: c.piece,
                 outer,

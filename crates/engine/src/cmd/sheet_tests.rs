@@ -13145,3 +13145,73 @@ fn edge_flange_targets_active_component_and_ignores_hidden_or_inactive_coinciden
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "RootSheet").unwrap().sheet.panels.len(), 1);
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "SubSheet").unwrap().sheet.panels.len(), 2);
 }
+
+/// A cross-shaped blank with two adjacent flared walls. The drafted bend lines are rounded by
+/// 0.14 nm, below the 1 nm resolution used to weld the relief's corner.
+#[test]
+fn exact_relief_between_adjacent_leaning_folds() {
+    let (a, wall, shoulder, flare, thickness, radius, k) = (32.0, 27.0, 0.7, 4.0, 2.0, 2.0, 0.4);
+    let angle = 78.0_f64.to_radians();
+    let width = (radius + k * thickness) * angle;
+    let (b, d) = (a + width, a + width + wall);
+    let outline = json!([
+        [-a, -a],
+        [-a, -b],
+        [-a - shoulder, -b],
+        [-a - flare, -d],
+        [a + flare, -d],
+        [a + shoulder, -b],
+        [a, -b],
+        [a, -a],
+        [b, -a],
+        [b, -a - shoulder],
+        [d, -a - flare],
+        [d, a + flare],
+        [b, a + shoulder],
+        [b, a],
+        [a, a],
+        [a, b],
+        [a + shoulder, b],
+        [a + flare, d],
+        [-a - flare, d],
+        [-a - shoulder, b],
+        [-a, b],
+        [-a, a],
+        [-b, a],
+        [-b, a + shoulder],
+        [-d, a + flare],
+        [-d, -a - flare],
+        [-b, -a - shoulder],
+        [-b, -a]
+    ]);
+    let flat_area = 4.0 * a * a + 4.0 * (2.0 * a * width + (2.0 * a + shoulder + flare) * wall);
+    // Each formed bend replaces a flat strip with an annular sector. The other walls stay flat.
+    let delta_per_bend = 2.0 * a * thickness * ((radius + thickness / 2.0) * angle - width);
+    let expected = thickness * flat_area + 2.0 * delta_per_bend;
+    for offset in [0.0, 0.14e-6] {
+        let m = a + width / 2.0 + offset;
+        let folds = [
+            json!({"points": [[-a, -m, 0], [a, -m, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
+            json!({"points": [[m, -a, 0], [m, a, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "sheet.manage_rules",
+                json!({"name": "Steel 2", "thickness": thickness, "bend_radius": radius, "k_factor": k, "active": true}),
+            );
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+            for i in order {
+                run(&mut s, "sheet.fold", folds[i].clone());
+            }
+
+            assert_eq!(flat(&mut s)["bends"].as_array().unwrap().len(), 2);
+            assert!(one_valid_shell(&s));
+            assert!((volume(&mut s) - expected).abs() < 1e-3, "expected {expected}, got {}", volume(&mut s));
+        }
+    }
+}
