@@ -696,11 +696,7 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     font_files_checked(dirs, check_font_file, Path::is_file)
 }
 
-fn font_files_checked(
-    dirs: &[PathBuf],
-    check: impl Fn(&Path) -> std::result::Result<(), String>,
-    is_file: impl Fn(&Path) -> bool,
-) -> Vec<PathBuf> {
+fn font_files_checked(dirs: &[PathBuf], check: impl Fn(&Path) -> std::result::Result<(), String>, is_file: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut todo: Vec<(PathBuf, usize)> = dirs.iter().rev().map(|d| (d.clone(), 0)).collect();
