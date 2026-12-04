@@ -47,9 +47,9 @@ fn stl_bounds(bytes: &[u8]) -> ([f32; 3], [f32; 3]) {
     (lo, hi)
 }
 
-/// A 40 x 30 x 10 mm box with an 8 x 4 mm decal centred on its top face: the folder holds the
-/// box's STL in metres, the decal's image and its quad 0.2 mm above and below the face, and
-/// `model.config` and `model.sdf` naming them. An image placed as a canvas is written the same
+/// A 40 x 30 x 10 mm box with an 8 x 4 mm decal centred on its top face: the folder holds
+/// `model.config` and `model.sdf`, `meshes/` the box's STL in metres and the decal's OBJ quad
+/// 0.2 mm above and below the face, and `textures/` the decal's image. An image placed as a canvas is written the same
 /// way; a hidden one is not.
 #[test]
 fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
@@ -71,21 +71,23 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
     let folder = d.join("Panel");
     assert_eq!(files_in(&d), ["Panel"], "{r}");
     let stl = format!("{}.stl", body.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_"));
-    let mut want =
-        vec!["Aruco.dae".to_string(), "Aruco.png".into(), "Tag.dae".into(), "Tag.png".into(), stl.clone(), "model.config".into(), "model.sdf".into()];
-    want.sort();
-    assert_eq!(files_in(&folder), want, "{r}");
+    // The model files at the top, every mesh in `meshes/` and every image in `textures/`.
+    assert_eq!(files_in(&folder), ["meshes", "model.config", "model.sdf", "textures"], "{r}");
+    let mut want_meshes = vec!["Aruco.obj".to_string(), "Tag.obj".into(), stl.clone()];
+    want_meshes.sort();
+    assert_eq!(files_in(&folder.join("meshes")), want_meshes, "{r}");
+    assert_eq!(files_in(&folder.join("textures")), ["Aruco.png", "Tag.png"], "{r}");
     assert_eq!(
         (r["format"].as_str(), r["name"].as_str(), r["bodies"].as_u64(), r["decals"].as_u64()),
         (Some("Sdf"), Some("Panel"), Some(1), Some(2)),
         "{r}"
     );
-    assert!(std::fs::read_to_string(folder.join("model.sdf")).unwrap().contains("<albedo_map>Tag.png</albedo_map>"), "the canvas's texture");
+    assert!(std::fs::read_to_string(folder.join("model.sdf")).unwrap().contains("<albedo_map>textures/Tag.png</albedo_map>"), "the canvas's texture");
     assert!(r["files"].as_array().unwrap().last().unwrap().as_str().unwrap().ends_with("model.sdf"), "model.sdf last: {r}");
-    assert_eq!(std::fs::read(folder.join("Aruco.png")).unwrap(), png, "the image as it is");
+    assert_eq!(std::fs::read(folder.join("textures").join("Aruco.png")).unwrap(), png, "the image as it is");
 
     // The box in metres.
-    let (lo, hi) = stl_bounds(&std::fs::read(folder.join(&stl)).unwrap());
+    let (lo, hi) = stl_bounds(&std::fs::read(folder.join("meshes").join(&stl)).unwrap());
     for (got, want) in lo.iter().chain(&hi).zip([0.0, 0.0, 0.0, 0.04, 0.03, 0.01]) {
         assert!((got - want).abs() < 1e-6, "{lo:?} {hi:?}");
     }
@@ -96,9 +98,9 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
     for part in [
         "<model name=\"Panel\">",
         "<static>true</static>",
-        &format!("<geometry><mesh><uri>{stl}</uri></mesh></geometry>"),
-        "<uri>Aruco.dae</uri>",
-        "<albedo_map>Aruco.png</albedo_map>",
+        &format!("<geometry><mesh><uri>meshes/{stl}</uri></mesh></geometry>"),
+        "<uri>meshes/Aruco.obj</uri>",
+        "<albedo_map>textures/Aruco.png</albedo_map>",
     ] {
         assert!(sdf.contains(part), "no {part}: {sdf}");
     }
@@ -106,15 +108,10 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
 
     // The decal's front quad: 8 x 4 mm about (20, 15), along the face's axes either way round,
     // 0.2 mm above the top face; the back quad 0.2 mm below it.
-    let dae = std::fs::read_to_string(folder.join("Aruco.dae")).unwrap();
-    assert!(dae.contains("<init_from>Aruco.png</init_from>"), "{dae}");
-    let positions: Vec<f64> = dae
-        .split(r#"<float_array id="decal-positions-array" count="24">"#)
-        .nth(1)
-        .and_then(|x| x.split('<').next())
-        .map(|x| x.split_whitespace().filter_map(|v| v.parse().ok()).collect())
-        .unwrap_or_default();
-    assert_eq!(positions.len(), 24);
+    let obj = std::fs::read_to_string(folder.join("meshes").join("Aruco.obj")).unwrap();
+    let positions: Vec<f64> =
+        obj.lines().filter_map(|l| l.strip_prefix("v ")).flat_map(|l| l.split_whitespace().filter_map(|v| v.parse().ok())).collect();
+    assert_eq!(positions.len(), 24, "{obj}");
     let corners: Vec<[f64; 3]> = positions.chunks(3).map(|p| [p[0] * 1e3, p[1] * 1e3, p[2] * 1e3]).collect();
     let mut front: Vec<(i64, i64)> = corners[..4].iter().map(|p| ((p[0] * 1e3).round() as i64, (p[1] * 1e3).round() as i64)).collect();
     front.sort();
@@ -126,7 +123,10 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
     // Again into the same folder, named through the model path, and not static.
     let r = run(&mut s, "file.export_sdf", json!({"path": folder.to_string_lossy(), "model_uris": true, "static": false}));
     let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
-    assert!(sdf.contains("<albedo_map>model://Panel/Aruco.png</albedo_map>") && sdf.contains("<uri>model://Panel/Aruco.dae</uri>"), "{sdf}");
+    assert!(
+        sdf.contains("<albedo_map>model://Panel/textures/Aruco.png</albedo_map>") && sdf.contains("<uri>model://Panel/meshes/Aruco.obj</uri>"),
+        "{sdf}"
+    );
     // Not static: a mass, its centre in the middle of the box, (20, 15, 5) mm.
     assert!(sdf.contains("<static>false</static>") && sdf.contains("<mass>"), "{r}: {sdf}");
     let pose: Vec<f64> = sdf
@@ -140,7 +140,8 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
     for (got, want) in pose.iter().zip([0.02, 0.015, 0.005, 0.0, 0.0, 0.0]) {
         assert!((got - want).abs() < 1e-9, "{pose:?}");
     }
-    assert_eq!(files_in(&folder), want, "the same files, replaced");
+    assert_eq!(files_in(&folder.join("meshes")), want_meshes, "the same files, replaced");
+    assert_eq!(files_in(&folder), ["meshes", "model.config", "model.sdf", "textures"]);
 
     // A file where the folder goes is refused, and nothing is written.
     let file = d.join("Taken");

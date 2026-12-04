@@ -54,6 +54,7 @@ mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
 mod drawing_fill;
+pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_model_dimensions;
@@ -220,6 +221,7 @@ mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
@@ -625,6 +627,21 @@ impl CommandSpec {
             _ => (self.enabled)(s),
         }
     }
+    /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
+    /// a sketch works on that sketch with none open, and leaves the editing state as it was
+    /// (#25959). Listing the command, with no call, still asks for an open sketch.
+    pub fn allowed_for(&self, s: &Session, p: &Value) -> std::result::Result<(), String> {
+        let names_sketch = p.get("sketch").is_some_and(|v| !v.is_null());
+        if names_sketch
+            && self.part != Part::Drawing
+            && !s.sheet_sketching()
+            && std::ptr::fn_addr_eq(self.enabled, in_sketch as Enabled)
+            && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
+        {
+            return Ok(());
+        }
+        self.allowed(s)
+    }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
     pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
@@ -834,6 +851,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());

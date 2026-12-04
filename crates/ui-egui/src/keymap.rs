@@ -3143,6 +3143,10 @@ mod tests {
 mod sketch_shortcut_tests;
 
 #[cfg(test)]
+#[path = "keyboard_profile_blender_tests.rs"]
+mod keyboard_profile_blender_tests;
+
+#[cfg(test)]
 mod card_tests {
     use super::*;
     use crate::scenario::{self, Harness};

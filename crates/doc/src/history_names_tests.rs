@@ -27,6 +27,21 @@ fn named(names: &[&str]) -> Vec<Named> {
 }
 
 #[test]
+fn sphere_pieces_keep_their_bounds_without_renaming_their_neighbours() {
+    let mut faces = named(&["F1:top", "F1:top", "F2:side", "F2:side", "F1:bottom", "F3:side"]);
+    for sphere in &mut faces[2..4] {
+        sphere.synonyms.push("F2:sphere".into());
+    }
+    // One top piece touches the sphere, the other a cylinder, also named "side".
+    let names = qualify(faces, &[(0, 2), (1, 5), (3, 4)]);
+    assert_eq!(names.faces[0], "F1:top");
+    assert_eq!(names.faces[1], "F1:top#[F3:side]");
+    assert_eq!(names.faces[2], "F2:side#[F1:top]");
+    assert_eq!(names.faces[3], "F2:side#[F1:bottom]");
+    assert!(names.verified(2) && names.verified(3));
+}
+
+#[test]
 fn pieces_are_told_apart_by_the_faces_only_they_touch() {
     // A top face cut in two by a slot: each piece touches the front and back walls (common),
     // its own end wall and its own slot wall.
@@ -724,4 +739,20 @@ fn qualifier_status_tracks_surviving_and_missing_context_for_whole_and_split_fac
     assert_eq!(split_with_bare_sibling.faces[0], "side#[hole1,hole2,hole3]");
     assert_eq!(split_with_bare_sibling.faces[1], "side");
     assert_eq!(crate::name_lookup::unique_resuffixed_on_body(&split_with_bare_sibling, "side#[bevel,hole1,hole2,hole3]"), Some(0));
+}
+
+#[test]
+fn profile_and_cap_origins_count_as_unnamed_new_faces_when_base_face_survives() {
+    use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
+
+    let empty: Vec<OperandNames> = Vec::new();
+    let cap = FaceProv { origins: vec![FaceOrigin::Cap { end: true }], change: Change::Generated };
+    let wall = FaceProv { origins: vec![FaceOrigin::Profile { segment: 0 }], change: Change::Generated };
+    let kept = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: Change::Kept };
+    let mixed = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }, FaceOrigin::Cap { end: true }], change: Change::Modified };
+
+    assert!(built_by_unnamed_tool(&cap, &empty));
+    assert!(built_by_unnamed_tool(&wall, &empty));
+    assert!(!built_by_unnamed_tool(&kept, &empty));
+    assert!(!built_by_unnamed_tool(&mixed, &empty));
 }

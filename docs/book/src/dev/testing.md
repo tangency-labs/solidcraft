@@ -2,7 +2,13 @@
 
 `cargo xtask ci` runs everything a pull request must pass: fmt, `xtask assets`,
 `xtask licences --check`, `xtask layers`, clippy with `-D warnings`, the tests with the `ci`
-profile and the wasm build check.
+profile and the wasm build check. Like a pull request, it leaves the heavy tests and the action
+matrix sample to the merge queue (`SOLIDCRAFT_TEST_HEAVY=1` runs them), and it builds each
+shared crate on its own only when the change can affect it, without running its tests there
+(the workspace's test run runs them; `cargo xtask shared` runs them on their own).
+
+Clippy builds in a target directory of its own (`target/clippy`), so it and the test build don't
+rebuild each other's crates.
 
 `cargo xtask fast` is the check before a commit and a push: it checks only what your change
 touches. It compares your branch with `origin/main` (`--base REF` for another), counting
@@ -10,11 +16,13 @@ committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
-  mesh-decisions; `shared`, `licences --check` and `icons` only when the change can affect them);
+  mesh-decisions, and `shared`, `licences --check` and `icons` for what the change can affect);
 - runs `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, the same build as
   `cargo xtask ci`, so a change that breaks another crate still fails;
 - tests only the packages whose files changed, as `scripts/ci/affected.py --owners` maps them,
-  with nextest's `ci` profile (no heavy tests);
+  with nextest's `local-ci` profile (it inherits `ci`: no heavy tests), from the same test build
+  as `cargo xtask ci`,
+  and grades the results against `tests/KNOWN_FAILING_TESTS` as CI does;
 - when code in `solidcore/` changed, checks its own workspace as solidcore/AGENTS.md §4 asks:
   `cargo clippy --workspace --all-targets -- -D warnings`; the tests of every solidcore crate
   except `goldens` and `solidcore-ops`, which are tested only when the change touches them (a
@@ -109,30 +117,23 @@ share the machine instead of each defaulting to one worker per CPU. Setting
 
 ## Test-level scheduling for full local CI
 
-Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/), then set
-`SOLIDCRAFT_TEST_RUNNER=nextest` when running `cargo xtask ci`. For example, on PowerShell:
+With [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) installed,
+`cargo xtask ci` builds the workspace tests once, then runs each test in a process of its own
+with the `local-ci` nextest profile, which inherits `ci`: the default filter leaves out the heavy
+tests, `-E` the action matrix sample, and the longest tests start first. `SOLIDCRAFT_TEST_HEAVY=1`
+runs both too (the action matrix then starts first, with its CPU slots reserved). It does not
+stop after a test failure and does not retry failures, and grades the results against
+`tests/KNOWN_FAILING_TESTS` as CI does. Tests marked `#[ignore]` remain ignored.
+It runs a test per CPU; `NEXTEST_TEST_THREADS` overrides that. The action matrix's child workers
+default to the smaller of that budget and the host CPU count; `ACTION_MATRIX_JOBS` explicitly
+overrides this worker count. On Windows, the `solidcraft-gpu` and app packages, plus UI
+offscreen/GPU tests, use a serial group. The Wasm check and doc tests still run alongside, and
+the web-offline gate still follows a successful native/Wasm/doc run.
 
-```powershell
-$env:SOLIDCRAFT_TEST_RUNNER = 'nextest'
-cargo xtask ci
-```
-
-This optional backend builds the workspace tests once, then schedules individual tests using
-the `local-ci` nextest profile, which inherits `ci`. The action matrix runs first, then the longest geometry
-cases start before the other costly tests, so the ordinary queue does not stall behind an
-all-slot reservation. It **ignores the default filter**,
-so the heavy tests below still run, does not stop after a test failure, and does not retry failures.
-Tests marked `#[ignore]` remain ignored, as with the ordinary full local CI.
-The default concurrency is at most four tests; `NEXTEST_TEST_THREADS` overrides it. The action
-matrix's child workers default to the smaller of that budget and the host CPU count;
-`ACTION_MATRIX_JOBS` explicitly overrides this worker count. The local profile reserves CPU
-slots for the matrix and keeps its scheduling changes separate from GitHub CI. On Windows,
-the `solidcraft-gpu` and app packages, plus UI offscreen/GPU tests, use a serial group. The Wasm check and doc tests still run alongside,
-and the web-offline gate still follows a successful native/Wasm/doc run.
-
-The backend keeps Cargo and binary metadata under `target/xtask-nextest/` and reuses it for the
+The runner keeps Cargo and binary metadata under `target/xtask-nextest/` and reuses it for the
 native run, freeing Cargo to run the side gates. Nextest prints each test's result and duration
-as it finishes. `SOLIDCRAFT_TEST_RUNNER=libtest` (or leaving it unset) retains the original runner;
+as it finishes. Without nextest, or with `SOLIDCRAFT_TEST_RUNNER=libtest`, `cargo xtask ci` runs
+each test binary with libtest as `cargo xtask test` does, heavy tests included;
 `cargo xtask test` and its Cargo/libtest argument forwarding are unchanged. Unknown runner names
 fail explicitly.
 
@@ -142,7 +143,8 @@ On GitHub, one job builds the tests into a [cargo-nextest](https://nexte.st/) ar
 jobs run a quarter of the tests each (two halves on a pull request; `--partition slice:N/4`,
 settings in `.config/nextest.toml`), the slowest tests first; doc tests run in their own job.
 Pull requests skip a few heavy tests (each takes one to twelve minutes); they run on every push to
-`main`, nightly, and in `cargo xtask test`:
+`main`, nightly, and in `cargo xtask test` (and in `cargo xtask ci` with `SOLIDCRAFT_TEST_HEAVY=1`,
+or without nextest):
 
 - `solidcraft-engine`: `tests::hostile_params_never_panic`, everything in `tests::robustness`,
   `pattern_suppress_tests::enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen`,

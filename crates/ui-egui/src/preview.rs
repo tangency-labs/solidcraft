@@ -828,9 +828,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
-            // A radius dragged or typed: each result shows while the next computes, rather than
-            // the preview holding still until the input stops changing.
-            "solid.fillet" => &["radius", "radius2", "mid"],
+            // Each size change can show its result while the next computes. A side
+            // swap has its own setup, so the previous side's result is discarded.
+            "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is

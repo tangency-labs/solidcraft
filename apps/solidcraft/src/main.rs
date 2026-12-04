@@ -388,10 +388,13 @@ impl eframe::App for App {
         self.dialog_folder.design(self.solve.session.path.as_deref());
         self.dialog_folder.settings(&self.solve.preferences.designs_folder, &self.solve.preferences.exports_folder);
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if !self.solve.file_picker_busy()
-            && let Some(space_mouse) = &mut self.space_mouse
-        {
-            space_mouse.tick(&mut self.solve, ctx);
+        if let Some(space_mouse) = &mut self.space_mouse {
+            // A file picker holds the 3D mouse, but smed's display still learns that the focus left.
+            if self.solve.file_picker_busy() {
+                space_mouse.show_display(&self.solve, ctx);
+            } else {
+                space_mouse.tick(&mut self.solve, ctx);
+            }
         }
         // Every frame, so switching the bridge off reaches the reader while a picker is open too.
         self.nav_bridge.tick(&mut self.solve, ctx);
@@ -1250,6 +1253,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 } else {
                     dialog.add_filter("SolidCraft container", &[io::DESIGN_EXT]).add_filter("Plain JSON design", &["json"])
                 }
+            } else if exts.is_empty() {
+                // A folder named by the user (an SDF model): no filter, so nothing is appended.
+                dialog
             } else {
                 dialog.add_filter("File", exts)
             };

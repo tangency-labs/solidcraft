@@ -345,9 +345,10 @@ impl From<&solidcraft_io::urdf::RobotReport> for RobotExportReport {
     }
 }
 
-/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, an STL
-/// mesh for each body and, for each shown decal, its image and a textured COLLADA quad, which
-/// `model.sdf` names as the visual's mesh and its albedo map.
+/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, a
+/// `meshes/` folder with an STL mesh for each body and, for each shown decal, an OBJ quad with
+/// texture coordinates, and a `textures/` folder with each decal's image, which `model.sdf` names
+/// as the visual's mesh and its albedo map.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportSdfParams {
@@ -361,8 +362,8 @@ pub struct ExportSdfParams {
     /// Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
-    /// True names each file as `model://<name>/<file>`; false relative to `model.sdf`. Default:
-    /// false.
+    /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
+    /// `model.sdf`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
     /// The bodies to export, by name. Default: every body.
@@ -1137,7 +1138,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             ],
             "description": "KiCad board only: the board substrate's colour, \"#rrggbb\" or [r, g, b] with values 0-255",
         },
-        "representation": {"type": "string", "description": "KiCad board only: mesh (the board as a mesh body). A B-rep board is not supported yet and is refused"},
+        "representation": {"type": "string", "description": "KiCad board only: brep (the default: the board as a solid whose faces and edges can be picked) or mesh (the board as a mesh body)"},
     }) else {
         return Map::new();
     };
