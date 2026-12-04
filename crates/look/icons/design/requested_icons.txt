@@ -159,6 +159,7 @@ emboss	false
 end_cap	false
 end_cap_inward	false
 end_cap_outward	false
+end_plate	false
 environment_map	false
 equation_curve	false
 eraser	false

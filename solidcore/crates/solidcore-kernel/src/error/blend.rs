@@ -5324,6 +5324,7 @@ mod tests {
     fn the_kept_feature_and_crease_trim_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
         for (stop, class) in [
+            (KeepStop::BossOnCurvedFace, ErrorKind::Unsupported),
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),
