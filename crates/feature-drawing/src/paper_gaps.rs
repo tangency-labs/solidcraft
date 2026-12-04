@@ -27,7 +27,7 @@ pub struct Piece {
     pub distance: f64,
 }
 
-pub(super) fn valid(p: [f64; 2]) -> bool {
+fn valid(p: [f64; 2]) -> bool {
     p.into_iter().all(|x| x.is_finite() && x.abs() <= LIMIT)
 }
 fn bad() -> Refused {
