@@ -645,8 +645,11 @@ fn fully_valid_saved_record_restores_without_a_notice() {
     assert!(restored.status.is_none(), "nothing was reset, so nothing is reported");
 }
 
+/// A saved production layout restored in a window too small for its panels is applied as it was
+/// saved: the small window hides the panels that have no room, so nothing fails, nothing waits for
+/// a retry and nothing is reported. In a large window afterwards the layout is the saved one.
 #[test]
-fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
+fn saved_production_layout_starts_in_a_small_window_without_a_recovery_notice() {
     for keep_status in [false, true] {
         let mut h = crate::scenario::Harness::new();
         let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
@@ -657,8 +660,8 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
         let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
         h.frame();
         let runtime = h.app.panel_runtime.as_ref().unwrap();
-        assert_eq!(runtime.last_error().unwrap().rule, Rule::NoSpace);
-        assert!(runtime.preferences.as_ref().unwrap().pending.is_some());
+        assert!(runtime.last_error().is_none(), "{:?}", runtime.last_error());
+        assert!(runtime.preferences.as_ref().unwrap().pending.is_none(), "nothing waits for a larger window");
         if keep_status {
             h.app.set_status("An unrelated message", false);
         }
@@ -14843,6 +14846,11 @@ fn plugin_panels_failed_open_does_not_starve_a_later_close() {
         }]))
         .unwrap();
     h.call("ui.resize", serde_json::json!({"width":350,"height":800}));
+    // The window's size hides the Browser. Its button shows it again, and then the Browser takes
+    // the room the blocked panel would need.
+    h.frames(2);
+    h.step(&serde_json::json!({"click":{"handle":"small_window:browser"}})).unwrap();
+    h.frames(2);
     let mut blocked = closing;
     blocked.panel.zones = vec![solidcraft_engine::plugin::ui::DockZone::Right];
     blocked.visibility_revision = 1;
@@ -15390,7 +15398,13 @@ fn production_sole_content_tracks_real_tree_folds_and_stops_at_column_capacity()
     assert!(folded < original_height - 20.0, "folding real content releases the unused space");
     let point = h.call("ui.at", serde_json::json!({"chevron":root}));
     h.call("ui.click", serde_json::json!({"x":point["result"][0],"y":point["result"][1]}));
-    h.call("ui.resize", serde_json::json!({"width":1600,"height":350}));
+    // Short, yet tall enough to keep the History along the bottom (below about 361 it goes); the
+    // ribbon folds to its tabs there, so a dozen more sketches keep the tree longer than its room.
+    for n in 0..12 {
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY","name":format!("More {n}")})).unwrap();
+        h.app.run("sketch.finish", serde_json::json!({})).unwrap();
+    }
+    h.call("ui.resize", serde_json::json!({"width":1600,"height":400}));
     h.frames(6);
     let frame = h.app.universal_panel_frame().unwrap();
     let browser = frame.layout.sections.iter().find(|card| card.instance == id("browser")).unwrap();
