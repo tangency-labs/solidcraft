@@ -21,6 +21,6 @@
     "ui.dim_view.driven_no_value": "Ein gesteuertes Maß misst die Skizze; es hat keinen bearbeitbaren Wert"
   },
   "ko": {
-    "ui.dim_view.driven_no_value": "구동 치수는 스케치를 측정합니다. 편집할 값이 없습니다"
+    "ui.dim_view.driven_no_value": "참조 치수는 스케치를 측정합니다. 편집할 값이 없습니다"
   }
 }
