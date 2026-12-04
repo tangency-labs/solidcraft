@@ -5781,6 +5781,9 @@ impl SolveApp {
                 return;
             }
         }
+        // Populate expression completions before dialogs/editors draw only when a focused box is
+        // actively receiving identifier-editing input (#24011).
+        params_dialog::publish_if_typing(self, ui.ctx());
         self.universal_workspace_ui(ui);
         semantic_content::finalize(self, ui.ctx());
         browser::editors(self, ui);

@@ -1715,6 +1715,28 @@ pub(crate) fn request_completions(ctx: &egui::Context) {
     }
 }
 
+/// Populate the completion cache before dialogs and inline editors run when a focused text box
+/// receives identifier-editing input (`Text`, `Paste`, `Ctrl+Space`, `ArrowDown`, `Backspace`,
+/// `Delete`), so a cold cache still opens its popup on that very frame and never misses a
+/// next-frame `Tab` or `Enter` completion (#24011).
+pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
+    if ctx.memory(|m| m.focused().is_none()) {
+        return;
+    }
+    let typing = ctx.input(|i| {
+        i.raw.events.iter().any(|e| match e {
+            egui::Event::Text(t) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
+            egui::Event::Paste(_) => true,
+            egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
+            egui::Event::Key { key: egui::Key::ArrowDown | egui::Key::Backspace | egui::Key::Delete, pressed: true, .. } => true,
+            _ => false,
+        })
+    });
+    if typing {
+        publish(app, ctx);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod publish_count {
     use std::cell::Cell;
@@ -4454,11 +4476,18 @@ mod tests {
         h.frames(3);
         assert_eq!(publish_count::take(), 0, "focusing a default numeric+unit Radius box (`2 mm`) must not rebuild parameter completions");
 
-        // Typing a letter into Radius still builds completions once and offers `wall`.
+        // Typing a prefix into a cold-cache Radius box and pressing Tab on the very next frame
+        // must still complete `wall` (no dropped first completion on cold cache, #24011).
         h.step(&json!({"text": "wa"})).unwrap();
-        h.frames(3);
         assert_eq!(publish_count::take(), 1, "typing an identifier builds completions once");
         assert!(suggestions(&h.ctx, "wa").iter().any(|s| s.text == "wall"));
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let radius = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.as_str()),
+            _ => None,
+        });
+        assert_eq!(radius, Some("wall"), "next-frame Tab must accept the first completion even from a cold cache");
 
         // Bumping session.revision via active component / visibility changes must keep the cached list.
         h.app.run("component.activate", json!({"component": "Sub"})).unwrap();

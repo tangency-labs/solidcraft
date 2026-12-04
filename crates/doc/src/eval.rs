@@ -25394,7 +25394,8 @@ fn eval_sketch(
     };
     let anchor_bodies_only = !plane_outer_reads_geometry(plane)
         && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
-        && sketch.links.iter().all(link_bodies_known);
+        && sketch.links.iter().all(link_bodies_known)
+        && named.iter().all(|name| !name.is_empty() && st.body(name).is_some());
     let fst = match anchor {
         Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &named)?,
         Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,

@@ -290,21 +290,22 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
     let doc = s.placed_document();
     // Fast path for a body's first placement (the common case when naming an existing body):
     // avoids expanding world names and transforms for every body in the assembly (#24011).
+    // Uses `path_transform` / `path_placement` so posed flexible subassemblies keep their
+    // displayed frame, matching `body_frames_with_source`.
     if path.is_none()
         && let Some(b) = state.body(name)
     {
         let component = doc.model_body_component(b);
         let first = doc.first_path(component);
         if doc.world_body_name(&state, &b.name, component, &first) == name
-            && let Ok(placement) = solidcraft_doc::EmbossFace::component_frame(&doc, component, &first)
+            && let Some(placement) = doc.path_transform(component, &first)
         {
             let frame = doc.model_body_offset(b).map(|o| solidcraft_doc::mat_mul(&placement, o)).unwrap_or(placement);
             return Some(WorldBody { own: b.definition_name().to_string(), component, path: first, frame });
         }
     }
     if let Some(target_path) = path {
-        let component = target_path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.component).unwrap_or(0);
-        if let Ok(placement) = solidcraft_doc::EmbossFace::component_frame(&doc, component, target_path)
+        if let Some((component, placement)) = doc.path_placement(target_path)
             && let Some(b) = state
                 .bodies
                 .iter()
@@ -600,7 +601,7 @@ fn state_for_sketch_scoped<'a>(
         _ => (None, false),
     };
     let (framed, frame) = match attachment {
-        Some(anchor) if bodies_only && pure_anchor && named.iter().all(|n| !n.is_empty()) => {
+        Some(anchor) if bodies_only && pure_anchor && named.iter().all(|n| !n.is_empty() && st.body(n).is_some()) => {
             (solidcraft_doc::state_for_face_anchor_bodies(doc, st, anchor, comp, named)?, anchor.author_frame(doc, comp)?)
         }
         Some(anchor) => (solidcraft_doc::state_in_face_anchor_frame(doc, st, anchor, comp)?, anchor.author_frame(doc, comp)?),

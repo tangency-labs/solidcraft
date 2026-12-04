@@ -11522,6 +11522,11 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
     use solidcraft_sketch::{LinkKind, LinkSource};
 
     let mut doc = Document::new("sketch and project cost");
+    // Place Base in its own component at a non-identity transform so selective framing must
+    // actually move Base into the sketch's frame to project its edge at the right coordinates.
+    let base_comp = doc.add_component(Some("BaseComp"), 0).unwrap();
+    let base_occ = doc.occurrences.iter_mut().find(|o| o.component == base_comp).unwrap();
+    base_occ.transform = rigid(Vec3::new(10.0, 20.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
     let base = doc
         .add_feature(
             serde_json::from_value(serde_json::json!({
@@ -11531,7 +11536,7 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
             Some("Base"),
         )
         .unwrap();
-    doc.feature_mut(base).unwrap().component = 0;
+    doc.feature_mut(base).unwrap().component = base_comp;
     doc.feature_mut(base).unwrap().body_names = vec!["Base".into()];
 
     let motor_comp = doc.add_component(Some("Motor"), 0).unwrap();
@@ -11595,13 +11600,25 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
     assert_eq!(first.kept_before_scanned, 0, "appending a sketch must not scan every historical state: {first:?}");
     assert!(first.moved <= 1, "sketch on a face must move only its anchored body: {first:?}");
 
-    // 2. Project an edge of Base (a named body in another component): must not move the 10 unrelated bodies.
-    let edge_src = LinkSource::Edge { body: "Base".into(), at: Vec3::new(20.0, 0.0, 10.0) };
+    // 2. Project an edge of Base (at a non-identity placement in another component): must move
+    // Base into the sketch's frame without moving the 10 unrelated placed components.
+    let edge_src = LinkSource::Edge { body: "Base".into(), at: Vec3::new(30.0, 20.0, 10.0) };
     let edge_res = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &edge_src).unwrap();
-    doc.sketch_mut(sk_id).unwrap().add_link(LinkKind::Project, edge_src, &edge_res.geom).unwrap();
+    let edge_link = doc.sketch_mut(sk_id).unwrap().add_link(LinkKind::Project, edge_src, &edge_res.geom).unwrap();
 
     let second = counted(|| model.evaluate(&doc));
     assert!(model.result(sk_id).unwrap().error.is_none(), "{:?}", model.result(sk_id).unwrap().error);
     assert_eq!(second.kept_before_scanned, 0, "projecting an edge must not scan every historical state: {second:?}");
     assert!(second.moved <= 2, "projecting an edge of Base must not move the 10 unrelated placed components: {second:?}");
+    // Verify the projected edge lands at Base's placed world coordinates (x in [10, 50], y = 20),
+    // not Base's unplaced local coordinates (x in [0, 40], y = 0).
+    let solved = model.state();
+    let sk = solved.sketch(sk_id).unwrap();
+    let pts: Vec<Vec3> =
+        sk.sketch.link_points(&edge_link).into_iter().filter_map(|idx| sk.sketch.points.get(idx)).map(|pt| sk.plane.to_world(pt.pos)).collect();
+    assert_eq!(pts.len(), 2, "projected edge must produce 2 endpoints: {pts:?}");
+    for p in &pts {
+        assert!((p.y - 20.0).abs() < 1e-6, "projected edge must use Base's placed y=20, got {p:?}");
+        assert!((p.x - 10.0).abs() < 1e-6 || (p.x - 50.0).abs() < 1e-6, "projected edge must use Base's placed x in {{10, 50}}, got {p:?}");
+    }
 }
