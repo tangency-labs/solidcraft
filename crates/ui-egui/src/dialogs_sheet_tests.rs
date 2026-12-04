@@ -1370,12 +1370,84 @@ fn edge_reference_cards_keep_overrides_with_their_rims_and_corner_actions_in_one
     }
 }
 
+/// Resizing the actual Flange editor preserves the rim and its overrides while its
+/// range endpoints reflow. Keyboard edits still reach the same segment.
+#[test]
+fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
+    fn evidence(h: &mut crate::scenario::Harness, name: &str) {
+        let Some(dir) = std::env::var_os("SOLIDCRAFT_FLANGE_RESPONSIVE_EVIDENCE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let screen = h.ctx.content_rect();
+        crate::icons::clear_texture_cache(&h.ctx);
+        let frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        let mut textures = std::collections::HashMap::from([(egui::TextureId::default(), h.ctx.fonts(|fonts| fonts.image()))]);
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        crate::ui_kit::test_raster(&h.ctx, frame.shapes, frame.pixels_per_point, screen, &textures)
+            .save(dir.join(format!("flange-split-{name}.png")))
+            .unwrap();
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let feature = two_stretch_flange(&mut h);
+    h.app.edit_feature(feature);
+    let dialog = h.app.dialog.as_mut().unwrap();
+    let source = edge_point_list(&dialog.inputs)[0];
+    let Kind::Sheet(Sm::Flange { own, .. }) = &mut dialog.kind else { panic!("expected edge flange") };
+    let slot = own_slot(own, source);
+    own[slot].2 = "24 mm".into();
+    let commands = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let expected = commands(&h);
+    assert_eq!(expected[0].1["params"]["edges"][0]["height"], "24 mm");
+    let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}"));
+    let mut previous_focus = None;
+    let [(from, to), (narrow_from, narrow_to)] = [(1280, "regular"), (240, "compact")].map(|(width, name)| {
+        h.call("ui.resize", json!({"width":width,"height":720}));
+        h.frames(5);
+        if previous_focus.is_some() {
+            assert_eq!(h.ctx.memory(|m| m.focused()), previous_focus, "resizing keeps the active endpoint");
+        }
+        h.step(&json!({"widget":"Segment 1 from"})).unwrap();
+        let body = rect("dialog:body:viewport");
+        let edge_to_end = rect("dialog:flange:edge:1").union(rect("dialog:widget:Segment 1 to"));
+        h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":body.center().y - edge_to_end.center().y,"unit":"point"}));
+        for _ in 0..120 {
+            if !h.ctx.input(|input| input.is_scrolling()) {
+                break;
+            }
+            h.frame();
+        }
+        let from = rect("dialog:widget:Segment 1 from");
+        let to = rect("dialog:widget:Segment 1 to");
+        assert!(body.contains_rect(from.union(to)), "{name}: both endpoints must be visible after scrolling: {from:?}, {to:?}, {body:?}");
+        assert!(rect("dialog:flange:edge:1").top() < rect("dialog:Edge 1 height").top());
+        assert!(rect("dialog:Edge 1 height").bottom() <= rect("dialog:heading:Segment 1").top());
+        assert!(rect("dialog:heading:Segment 1").bottom() <= from.top());
+        assert!(to.bottom() <= rect("dialog:widget:Segment 1 angle").top());
+        let focused = h.ctx.memory(|m| m.focused()).expect("the selected range editor");
+        assert_eq!(*previous_focus.get_or_insert(focused), focused, "the same endpoint keeps its editor ID");
+        assert_eq!(commands(&h), expected);
+        evidence(&mut h, name);
+        (from, to)
+    });
+    h.run(&json!([{"key":"A","cmd":true},{"text":"0.00"}])).unwrap();
+    assert_eq!(restored_stretches(&h)[0][0], ("0.00".to_owned(), "0.3".to_owned()));
+    assert_eq!(commands(&h), expected);
+    assert_eq!(from.center().y, to.center().y, "regular: {from:?}, {to:?}");
+    assert!(from.right() < to.left());
+    assert!(narrow_from.bottom() <= narrow_to.top(), "compact: {narrow_from:?}, {narrow_to:?}");
+    assert_eq!(narrow_from.left(), narrow_to.left());
+}
+
 /// A second host can discover collapsed children, edit a nested action, and reorder picks
 /// without an egui context. Reference keys continue to identify the same authored geometry.
 #[test]
 fn flange_body_exposes_reference_edits_to_a_headless_host() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Accessory, Control, Element, Field};
+    use solidcraft_panel_layout::form::{Control, Element, Field};
 
     #[derive(Default)]
     struct Host {
@@ -1395,13 +1467,16 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
                 self.paths.push(path.clone());
                 match field.element {
                     Element::Section { children, .. } => self.walk(&path, children),
-                    Element::ReferenceCard { children, .. } => {
+                    Element::Reference { children, .. } => {
                         self.reference_cards.push((parent.into(), path.clone()));
                         self.walk(&path, children);
                     }
-                    Element::Accessory(Accessory::RemovableHeading { removed, .. }) if activate => {
-                        *removed = true;
-                        self.activations += 1;
+                    Element::Group { children, delete, .. } => {
+                        if activate {
+                            *delete.clicked = true;
+                            self.activations += 1;
+                        }
+                        self.walk(&path, children);
                     }
                     Element::Control(Control::Icons { leading: Some(action), .. }) if activate && action.visible => {
                         *action.clicked = true;
@@ -1498,11 +1573,18 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         add_segment(rows);
         rows.last_mut().unwrap().height = height.into();
     }
-    let heading = |id| format!("{}/stretch_{id}_heading", edges[0]);
+    let heading = |id| format!("{}/stretch_{id}", edges[0]);
     let first = heading(rows[0].id);
     let middle = heading(rows[1].id);
     let last = heading(rows[2].id);
     let before = params(&app, &dialog);
+    host.activate.clear();
+    host.inspect(&mut app, &mut dialog);
+    for group in [&first, &middle, &last] {
+        for child in ["range", "angle", "height", "way"] {
+            assert!(host.paths.contains(&format!("{group}/{child}")), "{group}/{child}");
+        }
+    }
     host.activate = middle.clone();
     host.inspect(&mut app, &mut dialog);
     host.activate.clear();

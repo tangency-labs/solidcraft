@@ -234,7 +234,7 @@ fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
     let mut cards = [card, Field::reference_card("rim:B", "Corner", "corner", false, vec![Field::value("kind", "Corner type", "Butt")])];
     assert!(validate(&cards).is_ok());
     cards.swap(0, 1);
-    let Element::ReferenceCard { children, hovered: Some(on_hover), .. } = &mut cards[1].element else { panic!("missing card") };
+    let Element::Reference { children, hovered: Some(on_hover), .. } = &mut cards[1].element else { panic!("missing reference") };
     let Element::Control(Control::Icons { leading: Some(action), .. }) = &mut children[0].element else { panic!("missing action") };
     *action.clicked = true;
     **on_hover = true;
