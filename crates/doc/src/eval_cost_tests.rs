@@ -11858,7 +11858,11 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
         repair: None,
         lost_projections: None,
         ms: 1.0,
-        state: Change::Import(ImportChange { bodies: Arc::from(Vec::new()), threads: Arc::from(Vec::new()), blocked: Arc::from(vec![format!("b{n}")]) }),
+        state: Change::Import(ImportChange {
+            bodies: Arc::from(Vec::new()),
+            threads: Arc::from(Vec::new()),
+            blocked: Arc::from(vec![format!("b{n}")]),
+        }),
     };
     let mut c = EvalCache::default();
     c.changes.budget = 1;
@@ -11920,6 +11924,7 @@ fn an_edit_before_large_imports_does_not_read_them_again() {
                 height: "h".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Plate"),
         )
