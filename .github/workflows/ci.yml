@@ -73,9 +73,6 @@ on:
   # only (other labels are skipped, see the top of this file).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
-    # The kernel-smlib branch (ADR 0002) runs no CI for now (owner, 2026-10-21). Drop this
-    # line before the branch merges back into main.
-    branches-ignore: [kernel-smlib]
   # The merge queue: each queued group runs the full suite before it lands on main.
   merge_group:
   push:
@@ -2005,30 +2002,21 @@ jobs:
       - name: Format
         if: matrix.check == 'fmt and clippy'
         run: cargo fmt --all --check
-      # scripts/ci/check-frozen-archives.sh reads HEAD:<path> from the repository root, which here
-      # is SolidCraft's, so the same check runs on the solidcore/ paths.
-      - name: No new entries in frozen archives (one file per finding / upstream issue)
-        if: matrix.check == 'fmt and clippy'
-        run: |
-          fail=0
-          for f in plan/findings.md plan/upstream-issues.md crates/goldens/known_mismatches.toml; do
-            if git cat-file -e "HEAD:solidcore/$f" 2>/dev/null; then
-              echo "::error file=solidcore/$f::solidcore/$f is retired and must not come back (see scripts/ci/check-frozen-archives.sh)."
-              fail=1
-            fi
-          done
-          exit $fail
       - name: CI script tests
         if: matrix.check == 'fmt and clippy'
         run: |
           python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
           scripts/ci/test-wasm-digest.sh
-          python3 -I scripts/ci/check_record_ids.py
       - name: Clippy
         if: matrix.check == 'fmt and clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Panic-prone calls the deny lints don't see, compared with plan/panic-sites.tsv, which may
-      # only shrink. The checker reads <base>:plan/panic-sites.tsv from the repository root, so it
+      # The crate layers of layers.toml, the kernel's upward references against
+      # scripts/ci/layer-violations.tsv (which may only shrink), and the facade holding no code.
+      - name: Layers
+        if: matrix.check == 'fmt and clippy'
+        run: cargo xtask layers
+      # Panic-prone calls the deny lints don't see, compared with scripts/ci/panic-sites.tsv, which
+      # may only shrink. The checker reads <base>:scripts/ci/panic-sites.tsv from the repository root, so it
       # gets a commit whose tree is the base's solidcore/ (none before solidcore/ existed: the
       # ratchet then starts with this list, as the checker reports).
       - name: Panic-site inventory
@@ -2105,7 +2093,7 @@ jobs:
       # The packaging check SolidCore's release workflow runs before publishing (no secrets).
       - name: Publish dry run
         if: matrix.check == 'publish dry run'
-        run: cargo publish -p solidcore --locked --dry-run
+        run: cargo publish -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of
@@ -2260,15 +2248,6 @@ jobs:
           rc=$?
           set -e
           [ "$rc" -le 1 ] && test -s reports/solids/solids.json
-      # main's solids report, for SolidCore's site (solidcore-pages.yml, scripts/fetch-solids.sh).
-      - name: Upload solids report
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: solids-report
-          path: solidcore/reports/solids/solids.json
-          if-no-files-found: error
-          retention-days: 90
 
   solidcore-tests:
     name: SolidCore checks (tests)

@@ -35,6 +35,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
+use super::hardware_callout::{self, HardwareRef};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -91,6 +92,21 @@ impl Anchor {
     /// The occurrence path of the model reference its leader points at, if it points at one.
     pub fn path(&self) -> Option<&[u64]> {
         self.reference().map(Reference::path)
+    }
+
+    /// Whether it is on sheet `sheet` or in one of `views` (listed by id): it goes with them.
+    pub fn within(&self, sheet: Option<u64>, views: &[u64]) -> bool {
+        sheet.is_some_and(|sheet| *self == Anchor::Sheet(sheet)) || self.view().is_some_and(|v| views.binary_search(&v).is_ok())
+    }
+
+    /// Where its leader stands with the model now: a sheet or a view alone reads no model
+    /// ([`End::NONE`]). A note's and anything else placed as one is.
+    pub(super) fn end(&self, lookup: &mut Lookup<'_>) -> End {
+        match self {
+            Anchor::Sheet(_) | Anchor::View(_) => End::NONE,
+            Anchor::Edge { edge, along, .. } => End::edge(lookup, edge, *along),
+            Anchor::Corner { point, .. } => End::corner(lookup, point),
+        }
     }
 
     /// The same anchor on view `view`, when it is on one.
@@ -167,6 +183,11 @@ pub struct Note {
     /// Its leaders beside its anchor's, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
+    /// The press-in hardware hole it reads (#20112): its text is then the hardware record's now
+    /// ([`super::hardware_callout`]), and `content` is the text it last had, kept for when the hole is lost.
+    /// A flat pattern view's leader ends on that hole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareRef>,
 }
 
 impl Note {
@@ -214,8 +235,10 @@ impl Drawing {
         self.sheets.iter().position(|one| one.id == sheet)
     }
 
-    fn check_note(&self, n: &Note) -> Result<()> {
-        match &n.anchor {
+    /// An anchor's rules, for a note and for anything else placed as one is: its sheet or view is
+    /// one of the drawing's, and an edge or a corner keeps a dimension's reference rules.
+    pub(super) fn check_anchor(&self, anchor: &Anchor) -> Result<()> {
+        match anchor {
             Anchor::Sheet(sheet) => {
                 require(self.sheets.iter().any(|s| s.id == *sheet), || {
                     format!("it is on sheet {}, which the drawing doesn't have", ids::encode(*sheet))
@@ -230,9 +253,14 @@ impl Drawing {
             }
             Anchor::Corner { point, .. } => check_point(point)?,
         }
-        if let Some(view) = n.anchor.view() {
-            require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view)))?;
+        match anchor.view() {
+            Some(view) => require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view))),
+            None => Ok(()),
         }
+    }
+
+    fn check_note(&self, n: &Note) -> Result<()> {
+        self.check_anchor(&n.anchor)?;
         if let Some(why) = leaders_refused(n.anchor.view().is_some(), n.branches.len(), n.paths().count()) {
             return Err(DocError::Invalid(why));
         }
@@ -241,6 +269,10 @@ impl Drawing {
                 Branch::Edge(edge) => check_edge(edge)?,
                 Branch::Corner(point) => check_point(point)?,
             }
+        }
+        if let Some(hole) = &n.hardware {
+            hole.validate()?;
+            require(n.anchor.view().is_some(), || "a hardware callout is on a view".into())?;
         }
         require(!n.content.0.is_empty(), || "it has some text".into())?;
         n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
@@ -252,7 +284,7 @@ impl Drawing {
     }
 }
 
-/// Where one leader of a note stands with the model now.
+/// Where one leader of a note, or of anything placed as one is, stands with the model now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct End {
     pub status: Status,
@@ -295,19 +327,23 @@ impl Document {
     /// doesn't have.
     pub fn resolve_notes(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
+        let state = model.state();
         wanted
             .iter()
             .map(|id| {
                 let n = drawing.notes.by_id(*id).ok_or_else(|| DocError::Unknown(format!("note {}", ids::encode(*id))))?;
-                let anchor = match &n.anchor {
-                    Anchor::Sheet(_) | Anchor::View(_) => End::NONE,
-                    Anchor::Edge { edge, along, .. } => End::edge(&mut lookup, edge, *along),
-                    Anchor::Corner { point, .. } => End::corner(&mut lookup, point),
-                };
+                let anchor = n.anchor.end(&mut lookup);
                 let mut branch = |branch: &Branch| match branch {
                     Branch::Edge(edge) => End::edge(&mut lookup, edge, None),
                     Branch::Corner(point) => End::corner(&mut lookup, point),
                 };
+                let mut anchor = anchor;
+                if let Some(hole) = &n.hardware
+                    && let Err(why) = hardware_callout::read(&state.surface_sheets, hole)
+                {
+                    anchor.status = Status::lost(why);
+                    anchor.point = None;
+                }
                 Ok(Resolved { anchor, branches: n.branches.iter().map(&mut branch).collect() })
             })
             .collect()

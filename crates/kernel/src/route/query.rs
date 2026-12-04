@@ -41,6 +41,16 @@ impl<'a> Query<'a> {
         Query { record, form: kernel().query(record) }
     }
 
+    /// `body` made ready: the record of the form the kernel answering queries holds it in
+    /// (solidcore's own form, also behind a body the loopback holds). A body another kernel holds
+    /// has its record made, and that read counted where this is asked from
+    /// ([`crate::record_reads`]), until that kernel answers these queries itself.
+    #[must_use]
+    #[track_caller]
+    pub fn of(body: &'a crate::Body) -> Query<'a> {
+        Query::new(body.kernel_record())
+    }
+
     /// The record it reads.
     #[must_use]
     pub fn record(&self) -> &'a Brep {
@@ -178,6 +188,14 @@ impl FaceSurface {
     pub fn closest_point(&self, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
         kernel().face_surface_closest(&self.form, p, guess)
     }
+}
+
+/// Whether face `face` of `record` has a NURBS form that turns its normal against the face's own
+/// (a shell's side is then read `forward != turns`). `Some(false)` without a form; `None` where
+/// the form does not evaluate or the record has no such face.
+#[must_use]
+pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
+    kernel().face_form_turns(record.faces.get(face)?)
 }
 
 #[cfg(test)]

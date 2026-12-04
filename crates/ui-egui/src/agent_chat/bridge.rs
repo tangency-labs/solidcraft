@@ -471,16 +471,23 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 
 /// Put `text` in the conversation as `plan` says, as the person's own message would go, but with
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
-fn place(chat: &mut AgentChat, session: &Session, plan: &Plan, text: String) -> Option<usize> {
+fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
-        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new() });
+        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
         return None;
     }
-    chat.push(Item::User { text: text.clone(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+    chat.push(Item::User {
+        text: text.clone(),
+        image: false,
+        pictures: Vec::new(),
+        context: Chips::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     if matches!(plan, Plan::Start) {
-        start_turn_with_on(chat, session, text, false, at, Vec::new(), None, None);
+        start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None);
     } else {
         chat.queued = Some((text, false, at, Vec::new()));
     }
@@ -568,7 +575,8 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
         Plan::Connect => "connecting",
     };
     let connect = matches!(planned, Plan::Connect);
-    let at = with_chat(app, tab, |chat, session| place(chat, session, &planned, prompt)).ok_or_else(gone)?;
+    let target_tab = tab.active.then_some(tab.tab_id);
+    let at = with_chat(app, tab, |chat, session| place(chat, session, target_tab, &planned, prompt)).ok_or_else(gone)?;
     if connect {
         if tab.active {
             connect_active(app, ctx);
@@ -732,8 +740,11 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         }
         decline_all(app, "the chat was reset");
         end_turn(app);
-        if !shared {
-            app.chat_jobs.cancel_all();
+        app.chat_jobs.cancel_all();
+        if shared {
+            for slot in app.docs.background_mut() {
+                slot.jobs.chat_jobs.cancel_all();
+            }
         }
         clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
     } else {
@@ -1081,7 +1092,13 @@ mod tests {
         let (mut app, _probe, _ctx) = fixture();
         app.session.doc_mut().name = "Shown".into();
         let _behind = tab_behind(&mut app, "Behind", None);
-        behind(&mut app).pending.push(Pending { text: "later".into(), image: false, context: Chips::default(), files: Vec::new() });
+        behind(&mut app).pending.push(Pending {
+            text: "later".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         let listed = list(&mut app).expect("the tabs list");
         let tabs = listed["tabs"].as_array().expect("a list of tabs");
         assert_eq!(tabs.len(), 2, "{listed}");
@@ -1246,7 +1263,7 @@ mod tests {
     #[test]
     fn send_does_not_mix_with_the_persons_waiting_messages_or_a_sign_in() {
         let (mut app, probe, ctx) = fixture();
-        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new() });
+        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
         let error = send_to(&mut app, &ctx, None, "harness").expect_err("refused");
         assert!(error.contains("left messages waiting"), "{error}");
         assert_eq!(app.agent_chat.pending.len(), 1);
@@ -1358,7 +1375,14 @@ mod tests {
         broken.error = Some("Fillet failed: the radius is too large".into());
         let broken_id = broken.id;
         let chat = &mut app.agent_chat;
-        chat.push(Item::User { text: "Fillet it".into(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+        chat.push(Item::User {
+            text: "Fillet it".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         chat.push(Item::Tool {
             id: "t1".into(),
             title: "solid.fillet".into(),
@@ -1736,7 +1760,14 @@ mod tests {
         let broken_id = broken.id;
 
         let chat = &mut app.agent_chat;
-        chat.push(Item::User { text: "Build housing".into(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+        chat.push(Item::User {
+            text: "Build housing".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         chat.push(Item::Agent { thought: true, text: "thinking...".into() });
         chat.push(Item::Tool {
             id: "t1".into(),
@@ -1807,7 +1838,13 @@ mod tests {
 
         send_to(&mut app, &ctx, None, "First task").expect("started");
         app.agent_chat.evicted_items = 200;
-        app.agent_chat.pending.push(Pending { text: "queued".into(), image: false, context: Chips::default(), files: Vec::new() });
+        app.agent_chat.pending.push(Pending {
+            text: "queued".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
 
         // Unknown agent is refused atomically, listing available agents, without clearing state.
         let err = reset(&mut app, AssistantReset { document: None, agent: Some("missing-agent".into()) }).expect_err("unknown agent refused");

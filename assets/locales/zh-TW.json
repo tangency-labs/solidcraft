@@ -2005,7 +2005,6 @@
   "dialog.dimension_step_up": "增加 {step}",
   "dialog.edit_title": "編輯 {title}",
   "dialog.hole_held_off_its_line": "參考邊將此孔固定在一條直線上，該直線在所選點之前就離開了該面。請在直線經過該面的位置選取，或移除該邊以自由移動孔。",
-  "dialog.no_shown_body": "沒有可更改的顯示實體：請顯示一個實體，或選擇新建實體",
   "dialog.pattern_sketch_not_object": "請選擇實體或特徵：草圖兩者都不是。請用草圖自身的陣列或鏡像重複其曲線，或先將其拉伸。",
   "dialog.primitive_point_tip": "填入 X、Y、Z 的點：先單擊此處，再單擊模型的頂點、邊或面、草圖中的點，或原點。",
   "dialog.reference_edge_tip": "所選面上的一條直邊，下方的距離從它量起：先單擊此處，再單擊該邊。",
