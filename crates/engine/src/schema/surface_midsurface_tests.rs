@@ -537,3 +537,41 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     let slivers = 4.0 * 22.0 * (1.5 + k);
     assert!((area - (14400.0 - slivers)).abs() < 1e-3, "{area} against {}", 14400.0 - slivers);
 }
+
+/// The R2 corners of this ribbed floor contain sphere patches whose blocking cannot yet be
+/// tested exactly. They must not downgrade the distant, opposite rib faces, 3 mm apart.
+#[test]
+fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
+    let mut s = Session::default();
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"length": 100, "width": 100, "height": 4, "corner": [-50, -50, 0], "body_name": "Part"}},
+        {"command": "solid.box", "params": {"length": 100, "width": 3, "height": 20, "corner": [-50, -1.5, 4], "body_name": "RibX"}},
+        {"command": "solid.box", "params": {"length": 3, "width": 100, "height": 20, "corner": [-1.5, -50, 4], "body_name": "RibY"}},
+        {"command": "solid.combine", "params": {"target": "Part", "tools": ["RibX", "RibY"], "operation": "join"}},
+        {"command": "solid.fillet", "params": {"body": "Part", "radius": 2, "edges": [[1.5, 1.5, 14], [-1.5, 1.5, 14], [1.5, -1.5, 14], [-1.5, -1.5, 14], [25, 1.5, 4], [25, -1.5, 4], [-25, 1.5, 4], [-25, -1.5, 4], [1.5, 25, 4], [-1.5, 25, 4], [1.5, -25, 4], [-1.5, -25, 4]]}},
+    ]});
+    s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("ribbed-floor analysis: {analysis}");
+    let pairs = analysis.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{analysis}"));
+    // The crossing splits each rib into two walls: four pairs, between x = +/-1.5 or
+    // y = +/-1.5. The floor is 4 thick, so the 3 mm pairs identify just these rib walls.
+    let ribs: Vec<&Value> = pairs
+        .iter()
+        .filter(|p| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 3.0).abs() < 1e-9))
+        .collect();
+    assert_eq!(ribs.len(), 4, "{analysis}");
+    for rib in ribs {
+        assert_eq!(rib.get("confidence").and_then(Value::as_str), Some("high"), "{analysis}");
+    }
+    // No pairs remain review in this reproduction (the four floor pairs are high too).
+    // Sphere patches 30..33 remain uncovered, not paired: they are neither planes nor
+    // cylinders. Only blocking rays reaching their parameter-net neighbourhood can need
+    // review; these walls' rays do not. That local uncertainty must not stop the rib sheets.
+    let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("ribbed-floor build: {built}");
+    let bodies = built.get("created_bodies").and_then(Value::as_array).unwrap_or_else(|| panic!("{built}"));
+    assert!(!bodies.is_empty(), "{built}");
+    let state = s.model.state();
+    assert!(bodies.iter().all(|n| n.as_str().and_then(|n| state.body(n)).is_some_and(|b| b.body.is_surface())), "{built}");
+}
