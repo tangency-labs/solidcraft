@@ -200,6 +200,9 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
             {
                 let (pin, name, _) = pins.remove(i);
                 d.said(format!("deleted pin {pin} ({name})"));
+                if i < selected {
+                    selected = selected.saturating_sub(1);
+                }
                 if !pins.is_empty() {
                     selected = selected.min(pins.len() - 1);
                 }
