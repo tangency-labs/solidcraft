@@ -117,6 +117,41 @@ fn scene(n: usize, mesh: bool, modified: bool, reverse: bool, overlap: bool) -> 
         .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
     Ok(ProductScene { meshes, bounds })
 }
+fn diagonal_scene(offset: f64, optical_subject: bool, reverse: bool) -> R<ProductScene> {
+    let source = [
+        Vec3::ZERO,
+        Vec3::new(8., 0., 0.),
+        Vec3::new(0., 8., 0.),
+        Vec3::new(0., 0., 8.),
+    ];
+    let mut scene = scene(0, true, false, false, false)?;
+    for (i, (offset, scale)) in [(0., 1.), (offset, 0.1)].into_iter().enumerate() {
+        let v = source.map(|p| p * scale + Vec3::new(offset, offset, offset));
+        let mut m = Mesh::default();
+        for f in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+            let [a, b, c] = f.map(|j| v[j]);
+            let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+            for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                tri(&mut m, t);
+            }
+        }
+        let mut shape = body(i, true, false, false)?;
+        shape.mesh = Arc::new(m);
+        if i == 1 && !optical_subject {
+            shape.transmission = None;
+            shape.surface = None;
+        }
+        scene.meshes.push(shape);
+    }
+    if reverse {
+        scene.meshes.reverse();
+    }
+    scene.bounds = scene
+        .meshes
+        .iter()
+        .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
+    Ok(scene)
+}
 fn render(
     host: &ImageHost,
     out: &Path,
@@ -193,6 +228,84 @@ fn main() -> R<()> {
         o,
         "touching or overlapping",
     )?;
+    reject(
+        &wavefront::host()?,
+        diagonal_scene(3.0, false, false)?,
+        &r,
+        o,
+        "touching or overlapping",
+    )?;
+    reject(
+        &host,
+        diagonal_scene(2.4, false, false)?,
+        &r,
+        o,
+        "touching or overlapping",
+    )?;
+    reject(
+        &host,
+        diagonal_scene(8.0 / 3.0 + 0.0001, false, false)?,
+        &r,
+        o,
+        "cannot certify sufficient optical clearance",
+    )?;
+    for optical in [false, true] {
+        reject(
+            &host,
+            diagonal_scene(1.0, optical, false)?,
+            &r,
+            o,
+            "exterior-only components",
+        )?;
+    }
+    let cut = render(
+        &host,
+        out,
+        6,
+        "diagonal-opaque",
+        diagonal_scene(3.0, false, false)?,
+        &r,
+        o,
+    )?;
+    let cut_rev = render(
+        &host,
+        out,
+        7,
+        "diagonal-opaque-reordered",
+        diagonal_scene(3.0, false, true)?,
+        &r,
+        o,
+    )?;
+    assert_eq!(
+        cut, cut_rev,
+        "opaque diagonal witness changed with capture order"
+    );
+    let pair = render(
+        &host,
+        out,
+        8,
+        "diagonal-glass",
+        diagonal_scene(3.0, true, false)?,
+        &r,
+        o,
+    )?;
+    let pair_rev = render(
+        &host,
+        out,
+        9,
+        "diagonal-glass-reordered",
+        diagonal_scene(3.0, true, true)?,
+        &r,
+        o,
+    )?;
+    assert_eq!(
+        pair, pair_rev,
+        "optical diagonal witness changed with capture order"
+    );
+    assert_ne!(
+        cut, pair,
+        "opaque and optical witness must be visibly distinct"
+    );
     let a = render(
         &host,
         out,
