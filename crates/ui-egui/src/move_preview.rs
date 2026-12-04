@@ -181,7 +181,7 @@ impl Cached {
         let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, self.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint {
+            if !copy && colors.cut_tint && !colors.wireframe {
                 ghost(&mut still, mesh, removed);
             }
         }
@@ -335,7 +335,11 @@ impl MovePreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            report: None,
             tapered: Vec::new(),
+            grown: None,
+            flange_corners: Vec::new(),
+            flange_faces: Vec::new(),
             replaced,
             outlines: Vec::new(),
             error: None,
@@ -366,7 +370,7 @@ impl MovePreview {
         let mut bounds = Aabb3::EMPTY;
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
             draw(&mut scene, mesh, look, m, colors, cache.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint {
+            if !copy && colors.cut_tint && !colors.wireframe {
                 ghost(&mut scene, mesh, removed);
             }
         }
@@ -396,20 +400,29 @@ type Look = ([u8; 4], Vec<[u8; 4]>);
 fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, hidden_edges: bool, bounds: &mut Aabb3) {
     let body = scene.color(look.0);
     let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
+    // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
+    // vanishes: the view's silhouettes are only those of the bodies that stand.
+    let wireframe = colors.wireframe && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
     for (ti, t) in mesh.triangles.iter().enumerate() {
+        // Wireframe draws no faces; the extent below is still the moved body's.
         let colour = mesh.tri_face.get(ti).and_then(|f| faces.get(*f as usize)).copied().unwrap_or(body);
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (mesh.positions.get(i), mesh.normals.get(i)) {
                 let p = apply_point(m, *p);
                 bounds.add(p);
-                scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                if !wireframe {
+                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                }
             }
         }
     }
-    let edge = scene.color(colors.edge);
+    // In wireframe, the view's own wireframe line colour. The outline below covers a B-rep edge;
+    // a mesh's outline, which is not picked, shows in it.
+    let edge = scene.color(if wireframe { crate::viewport::c4(solidcraft_theme::Tokens::get().text) } else { colors.edge });
     for (ei, e) in mesh.edges.iter().enumerate() {
-        if !mesh.shaded_edge_visible(ei) {
+        // Wireframe shows the smooth edges too, as it does where the body stands.
+        if !(if wireframe { mesh.edge_visible(ei) } else { mesh.shaded_edge_visible(ei) }) {
             continue;
         }
         for w in e.windows(2) {
@@ -793,6 +806,41 @@ mod tests {
         let layer = MovePreview::default().compute(&gpu, &cmds, plain).expect("taken here").expect("built").layer.expect("a layer");
         let (_, moving) = layer.scenes.expect("its scenes");
         check(moving.palette.entries(), "a layer");
+    }
+
+    /// In wireframe what moves is drawn by its edges alone, with no faces and no ghost, built
+    /// where it lands and as a layer alike, and its extent is the same.
+    #[test]
+    fn a_move_in_wireframe_is_previewed_by_edges_alone() {
+        let cmds = turn_and_move();
+        let shaded = MovePreview::default().compute(&plate_and_pin(), &cmds, colors(&plate_and_pin())).unwrap().unwrap();
+        let mut app = plate_and_pin();
+        app.ui.visual_style = 2;
+        let wire = crate::preview::colors(&app);
+        let built = MovePreview::default().compute(&app, &cmds, wire).unwrap().unwrap();
+        assert!(built.scene.tris.is_empty() && built.scene.ghost.is_empty() && !built.scene.lines.is_empty());
+        assert!(near(built.bounds.min, shaded.bounds.min) && near(built.bounds.max, shaded.bounds.max));
+        let wired = MovePreview::default().compute(&on_gpu(app), &cmds, wire).unwrap().unwrap();
+        assert!(near(wired.bounds.min, shaded.bounds.min) && near(wired.bounds.max, shaded.bounds.max));
+        let (still, moving) = wired.layer.expect("a layer").scenes.expect("its scenes");
+        assert!(moving.tris.is_empty() && still.ghost.is_empty() && !moving.lines.is_empty());
+    }
+
+    /// A sphere has no edge to draw: in wireframe it keeps its faces while it moves, so it never
+    /// vanishes, built where it lands and as a layer alike.
+    #[test]
+    fn a_moved_sphere_shows_in_wireframe() {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius": 8, "body_name": "Ball"})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.ui.visual_style = 2;
+        let wire = crate::preview::colors(&app);
+        let cmds = [("solid.move".to_string(), json!({"bodies": ["Ball"], "translate": ["12 mm", "0 mm", "0 mm"]}))];
+        let built = MovePreview::default().compute(&app, &cmds, wire).unwrap().unwrap();
+        assert!(!built.scene.tris.is_empty() && built.scene.ghost.is_empty());
+        let layer = MovePreview::default().compute(&on_gpu(app), &cmds, wire).unwrap().unwrap().layer.expect("a layer");
+        let (still, moving) = layer.scenes.expect("its scenes");
+        assert!(!moving.tris.is_empty() && still.ghost.is_empty());
     }
 
     /// The outline of what moves shows its hidden edges dimmed only with Preferences' Show

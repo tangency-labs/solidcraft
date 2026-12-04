@@ -6,6 +6,8 @@
 //! Trim/Extend (`frame.trim`): members picked in the view trimmed or extended to other members
 //! (butt joints), planar faces or planes, with the end that moves and a weld gap.
 
+use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
+use crate::tool_form::Field;
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec2;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -17,12 +19,11 @@ use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, check, curves_sketch, form_row, input_rows_range, profile_indices, put, shown_expr};
+use crate::dialogs::{Dialog, Kind, curves_sketch, profile_indices, put, shown_expr};
 use crate::selection::{
-    BODIES, CONSTRUCTION_POINTS, EXTERNAL_POINTS, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
     SelectionExt as _, VERTICES, is_point,
 };
-use crate::ui_kit::{Button, button, choice_row, expr_row, hint_row, row_height, sized_row, text_row};
 use crate::viewport::Hit;
 
 /// The anchors as `frame.member` names them, and their labels, in `frame::Anchor::ALL` order
@@ -105,6 +106,7 @@ const SAME_LOCATE: f64 = 1e-5;
 /// A group of lines and how its members sit on them, while another group is shown.
 #[derive(Clone, Debug, Default)]
 pub struct Group {
+    card: crate::tool_form::draft_id::DraftId,
     pub lines: Vec<Sel>,
     pub anchor: usize,
     /// The located profile point (`frame.member`'s `locate`), shown as Offset A and B while the
@@ -562,16 +564,16 @@ impl Member {
             .unzip()
     }
     /// The shown group as it stands, its lines from the Lines input.
-    fn shown(&self, inputs: &[SelInput]) -> Group {
+    fn shown(&self, inputs: &[SelInput], card: crate::tool_form::draft_id::DraftId) -> Group {
         let lines = crate::selection::items(inputs, 0).to_vec();
-        Group { lines, anchor: self.anchor, locate: self.locate, angle: self.angle.clone(), mirror: self.mirror, name: self.name.clone() }
+        Group { card, lines, anchor: self.anchor, locate: self.locate, angle: self.angle.clone(), mirror: self.mirror, name: self.name.clone() }
     }
 
     /// Every group as it stands, the shown one included (none is while `current` is past the end).
     pub fn all_groups(&self, inputs: &[SelInput]) -> Vec<Group> {
         let mut groups = self.groups.clone();
         if let Some(g) = groups.get_mut(self.current) {
-            *g = self.shown(inputs);
+            *g = self.shown(inputs, g.card);
         }
         groups
     }
@@ -633,7 +635,7 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if id == "frame.trim" {
         return Some((
             Kind::FrameTrim(Trim::default()),
-            vec![SelInput::new("Members", BODIES, true), SelInput::new("ui.frame_trim.to", BODIES | PLANAR_FACES | PLANES, true)],
+            vec![SelInput::new("Members", BODIES, true), SelInput::new("ui.frame_trim.to", TRIM_TO, true)],
         ));
     }
     (id == "frame.member").then(|| {
@@ -658,54 +660,82 @@ pub fn pairs_of(items: &[Sel]) -> Result<(Vec<Sel>, Vec<(Sel, Sel)>, Option<Sel>
     Ok((lines.into_iter().filter_map(at).collect(), pairs.into_iter().filter_map(|(a, b)| at(a).zip(at(b))).collect(), waiting.and_then(at)))
 }
 
-/// [`pairs_of`] as indices into `items`.
-fn pair_indices(items: &[Sel]) -> Result<(Vec<usize>, Vec<(usize, usize)>, Option<usize>), String> {
-    let (mut lines, mut pairs, mut waiting) = (Vec::new(), Vec::new(), None);
+/// One displayed path row. Paired points expose their tube number in path order.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PathRow {
+    Line(usize),
+    Pair { first: usize, second: usize, number: usize },
+}
+
+impl PathRow {
+    pub(super) fn first(self) -> usize {
+        match self {
+            Self::Line(i) => i,
+            Self::Pair { first, .. } => first,
+        }
+    }
+    pub(super) fn label(self, label: impl Fn(usize) -> String) -> String {
+        match self {
+            Self::Line(i) => label(i),
+            Self::Pair { first, second, number } => tr!("frame.path_pair_row", n = &number.to_string(), a = &label(first), b = &label(second)),
+        }
+    }
+}
+
+/// A line cannot interrupt a point awaiting its partner. A trailing point is not a displayed row.
+fn visit_path_rows(items: &[Sel], mut visit: impl FnMut(PathRow)) -> Result<Option<usize>, ()> {
+    let (mut waiting, mut number) = (None, 0);
     for (i, item) in items.iter().enumerate() {
         if is_point(item) {
-            match waiting.take() {
-                Some(a) => pairs.push((a, i)),
-                None => waiting = Some(i),
+            if let Some(first) = waiting.take() {
+                number += 1;
+                visit(PathRow::Pair { first, second: i, number });
+            } else {
+                waiting = Some(i);
             }
         } else if matches!(item, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }) {
             if waiting.is_some() {
-                return Err(NEEDS_PARTNER.into());
+                return Err(());
             }
-            lines.push(i);
+            visit(PathRow::Line(i));
         }
     }
+    Ok(waiting)
+}
+
+fn pair_indices(items: &[Sel]) -> Result<(Vec<usize>, Vec<(usize, usize)>, Option<usize>), String> {
+    let (mut lines, mut pairs) = (Vec::new(), Vec::new());
+    let waiting = visit_path_rows(items, |row| match row {
+        PathRow::Line(i) => lines.push(i),
+        PathRow::Pair { first, second, .. } => pairs.push((first, second)),
+    })
+    .map_err(|()| NEEDS_PARTNER.to_owned())?;
     Ok((lines, pairs, waiting))
 }
 
-/// The Path list's rows (Goal 6), in path order, each the path entries it stands for: a line one
-/// row, a pair of points one row, and a point waiting for its partner none. A path the pairing
-/// refuses lists each entry alone.
-pub(crate) fn path_rows(items: &[Sel]) -> Vec<Vec<usize>> {
-    let Ok((lines, pairs, _)) = pair_indices(items) else { return (0..items.len()).map(|i| vec![i]).collect() };
-    let mut rows: Vec<Vec<usize>> = lines.into_iter().map(|i| vec![i]).chain(pairs.into_iter().map(|(a, b)| vec![a, b])).collect();
-    rows.sort_by_key(|r| r.first().copied());
+pub(super) fn path_count(items: &[Sel]) -> usize {
+    let mut count = 0;
+    visit_path_rows(items, |_| count += 1).map_or(items.len(), |_| count)
+}
+
+pub(super) fn path_entries(items: &[Sel]) -> Vec<PathRow> {
+    let mut rows = Vec::new();
+    if visit_path_rows(items, |row| rows.push(row)).is_err() {
+        rows.clear();
+        rows.extend((0..items.len()).map(PathRow::Line));
+    }
     rows
 }
 
-/// [`path_rows`] when input `i` of `d` is Frame Member's Path: its list's rows, which its chip counts.
-pub(crate) fn listed_rows(d: &Dialog, i: usize) -> Option<Vec<Vec<usize>>> {
-    (matches!(d.kind, Kind::Frame(_)) && i == 0).then(|| path_rows(crate::selection::items(&d.inputs, 0)))
-}
-
-/// What each of [`listed_rows`] reads: a line as it is picked, a pair as its tube ("Tube n: a → b").
-pub(crate) fn row_labels(s: &Session, names: crate::prefs::OriginPlaneNames, d: &Dialog, i: usize) -> Option<Vec<String>> {
-    let rows = listed_rows(d, i)?;
-    let inp = d.inputs.get(i)?;
-    let label = |k: &usize| inp.items.get(*k).map(|x| crate::dialogs::selection_label(s, names, d, inp, x)).unwrap_or_default();
-    let mut n = 0;
-    let labels = rows.iter().map(|r| match r.as_slice() {
-        [a, b] => {
-            n += 1;
-            solidcraft_ui_text::format("frame.path_pair_row", &[("n", &n.to_string()), ("a", &label(a)), ("b", &label(b))])
-        }
-        r => r.first().map(label).unwrap_or_default(),
-    });
-    Some(labels.collect())
+/// Entry indices used when removing a line or an entire pair from a Frame Member path.
+pub(crate) fn path_rows(items: &[Sel]) -> Vec<Vec<usize>> {
+    path_entries(items)
+        .into_iter()
+        .map(|row| match row {
+            PathRow::Line(i) => vec![i],
+            PathRow::Pair { first, second, .. } => vec![first, second],
+        })
+        .collect()
 }
 
 /// A pick of `sel` as [`pick_hit`] takes it, from no particular hit.
@@ -716,6 +746,15 @@ pub(crate) fn pick(app: &SolveApp, d: &mut Dialog, sel: Sel) {
 
 /// [`pick_hit`], a new point taking `given` as its lasting reference when there is one.
 fn pick_as(app: &SolveApp, d: &mut Dialog, sel: Sel, given: Option<Value>) {
+    // A Trim/Extend point target's reference is fixed as it is taken, as a path point's is.
+    if let Kind::FrameTrim(t) = &mut d.kind
+        && d.active == 1
+        && is_point(&sel)
+        && !t.point_refs.iter().any(|(s, _)| *s == sel)
+        && let Some(r) = given.clone().or_else(|| point_ref(app, &sel).ok())
+    {
+        t.point_refs.push((sel.clone(), r));
+    }
     let mut before = (matches!(d.kind, Kind::Frame(_)) && d.active == 0).then(|| crate::selection::items(&d.inputs, 0).to_vec());
     // What is kept for each entry goes back with the entries when the pick is refused.
     let back: Option<Back> = match (&before, &d.kind) {
@@ -778,7 +817,7 @@ fn take_back(d: &mut Dialog, (items, path, refs, pair_ids): Back, why: &str) {
     if let Kind::Frame(m) = &mut d.kind {
         (m.path, m.refs, m.pair_ids) = (path, refs, pair_ids);
     }
-    d.error = Some(solidcraft_ui_text::format("frame.pick_refused", &[("reason", tr(why))]));
+    d.error = Some(tr!("frame.pick_refused", reason = tr(why)));
 }
 
 /// After the live preview is updated: the pick that completed a tube ([`refusal`]) is taken back
@@ -919,7 +958,7 @@ pub(crate) fn take_out(app: &mut SolveApp, sel: &Sel) -> bool {
 
 /// Is this the dialog's word that it took a pick back? Guidance, not a failure to report.
 pub(crate) fn refused_pick(error: &str) -> bool {
-    error.starts_with(&solidcraft_ui_text::format("frame.pick_refused", &[("reason", "")]))
+    error.starts_with(&tr!("frame.pick_refused", reason = ""))
 }
 
 /// After the path changed: a last point waiting for its partner asks for it.
@@ -972,31 +1011,33 @@ fn tr(text: &str) -> &str {
 /// The dialog's own rows (after the Lines and Section inputs), then under a separator the corner
 /// settings with Corner Overrides and a row for each overridden corner; true when Enter was
 /// pressed in a value.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
-    let mut enter = member_rows(app, ui, m, &mut d.inputs, &d.extra);
-    ui.separator();
+    let mut enter = member_rows(app, host, m, &mut d.inputs, &d.extra);
+    host.separator();
     let labels = CORNER_TYPES.map(|c| c.1);
-    choice_row(ui, "Corner Type", "frame_corner", &mut m.corner, &labels);
+    render(host, [Field::choice("frame_corner", "Corner Type", &mut m.corner, &labels)]);
     if flips(m.corner) {
-        form_row(ui, "Flip", |ui| check(ui, &mut m.flip));
+        render(host, [Field::toggle("flip", "Flip", &mut m.flip)]);
     }
     // Fit Ends to Earlier Frames, and Coped to the right of its box; the weld Gap under them (a row of its own: beside
     // Coped the card has no room for it). None fits, copes and welds nothing: no Fit Ends, and Coped and Gap greyed.
     let none = m.corner == NONE;
-    form_row(ui, if none { "" } else { "Fit Ends to Earlier Frames" }, |ui| {
-        if !none {
-            check(ui, &mut m.fit_ends);
-        }
-        ui.add_enabled_ui(!none, |ui| {
-            let mut on = m.coped && !none;
-            crate::ui_kit::checkbox(ui, tr("Coped"), &mut on);
-            if !none {
-                m.coped = on;
-            }
-        });
-    });
-    enter |= ui.add_enabled_ui(!none, |ui| hint_row(ui, "Gap", &mut m.gap, "0 mm")).inner;
+    let mut coped = m.coped && !none;
+    let mut items = Vec::new();
+    if !none {
+        items.push(("", &mut m.fit_ends));
+    }
+    items.push((solidcraft_ui_text::tr_label("Coped"), &mut coped));
+    render(
+        host,
+        [Field::accessory("fit_ends", crate::tool_form::Accessory::CheckRow { label: if none { "" } else { "Fit Ends to Earlier Frames" }, items })
+            .enabled(!none)],
+    );
+    if !none {
+        m.coped = coped;
+    }
+    enter |= render(host, [Field::expr("gap", "Gap", &mut m.gap, "0 mm").enabled(!none)]);
     // The overridden corner under the pointer in the view lights its row, or the Corner Overrides
     // line while the rows are folded.
     let hovered = match &app.viewport.hover {
@@ -1005,25 +1046,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     };
     let lit = hovered.and_then(|h| crate::selection::items(&d.inputs, 2).iter().position(|p| *p == h));
     let folded = matches!(&d.kind, Kind::Frame(m) if !m.overrides_open);
-    lit_rows(ui, "Corner Overrides", lit.is_some() && folded, |ui| {
-        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 2..3);
-    });
+    let layout = if lit.is_some() && folded { PickLayout::Highlighted("Corner Overrides") } else { PickLayout::Inline };
+    picks_range(host, d, &app.session, 2..3, layout);
     let mut crossings: Vec<bool> = crate::selection::items(&d.inputs, 2).iter().map(|p| crossing(&app.session, &d.kind, &d.inputs, p)).collect();
     crossings.extend(kept_crossings(&app.session, d));
-    enter | corner_rows(ui, d, lit, &crossings)
-}
-
-/// `add`'s rows, lit as a hovered row is when `lit` (rect `dialog:lit:{name}`).
-fn lit_rows(ui: &mut egui::Ui, name: &str, lit: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let behind = ui.painter().add(egui::Shape::Noop);
-    let top = ui.cursor().top();
-    add(ui);
-    if lit {
-        let t = solidcraft_theme::Tokens::get();
-        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-        ui.painter().set(behind, egui::Shape::rect_filled(rect, t.radius_sm, t.hover));
-        crate::scenario::publish_rect(&format!("dialog:lit:{name}"), rect);
-    }
+    enter | corner_rows(host, d, lit, &crossings)
 }
 
 /// Whether input `input` of the dialog folds rows of its own (Frame Member's Corner Overrides)
@@ -1067,17 +1094,12 @@ fn read_override(o: &Value) -> Option<frame::CornerOverride> {
 }
 
 fn corner_label(n: usize) -> String {
-    solidcraft_ui_text::format("ui.frame_corner_number", &[("n", &n.to_string())])
+    tr!("ui.frame_corner_number", n = &n.to_string())
 }
 
-/// Under Corner Overrides, one row for each picked corner, "Corner n" in pick order: its type (as it
-/// builds on this frame, [`override_type`]) or for a crossing "Crossing" (its Flip keeps the other
-/// tube whole), its Flip (greyed for None and Mitre, so the rows line up) and a bin, with a Gap row under it (empty:
-/// the frame's, shown as the hint); then one for each saved override whose lines no longer meet, kept until it is
-/// removed (as it was saved: no Gap). Folded, none show. `lit`: the picked corner under the pointer in the view, whose row is lit.
-/// `crossings`: which picks are crossings ([`crossing`]), then which kept overrides are ([`kept_crossings`]). True
-/// when Enter was pressed in a Gap.
-fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings: &[bool]) -> bool {
+/// Each picked corner owns its treatment, flip and gap. Viewport hover highlights the same
+/// corner in the panel. Unmatched saved overrides remain listed until removed.
+fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, crossings: &[bool]) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
     let picks = crate::selection::items(&d.inputs, 2).to_vec();
     // A corner taken out forgets its own type and flip: picked again, it starts afresh.
@@ -1104,52 +1126,42 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
         let Some(Override { corner, flip, gap, .. }) = m.overrides.iter_mut().find(|o| o.pick == *pick) else { continue };
         let label = corner_label(n + 1);
         let crossed = crossings.get(n).copied().unwrap_or(false);
-        // A scope of its own keeps each row's ids apart.
-        ui.scope_builder(egui::UiBuilder::new().id_salt(("frame_corner", n)), |ui| {
-            lit_rows(ui, &label, lit == Some(n), |ui| {
-                form_row(ui, &label, |ui| {
-                    // What is left beside Flip (box, gap, label) and the bin.
-                    let t = solidcraft_theme::Tokens::get();
-                    let beside = t.space_14 + t.space_6 + crate::ui_kit::ContentWidth::label(ui, tr("Flip")) + t.control_height;
-                    let room = ui.available_width() - beside - 2.0 * ui.spacing().item_spacing.x;
-                    // The type takes the width its longest label needs (never what Flip and the bin need).
-                    let translated: Vec<&str> = labels.iter().map(|l| solidcraft_ui_text::tr_label(l)).collect();
-                    let width = crate::ui_kit::ContentWidth::dropdown(ui, &translated).min(room);
-                    if crossed {
-                        // A crossing has no type to choose, only which tube stays whole.
-                        crate::ui_kit::settings_control_width(ui, width, |ui| {
-                            ui.label(tr("Crossing"));
-                            ui.add_space(ui.available_width());
-                        });
-                    } else {
-                        // An Auto override on a frame of another type shows as that type, and
-                        // stays Auto until a type is chosen for it.
-                        let mut shown = override_type(*corner, frame).saturating_sub(skip);
-                        let before = shown;
-                        crate::ui_kit::settings_control_width(ui, width, |ui| {
-                            crate::ui_kit::dropdown(ui, &format!("frame_corner_{n}"), &mut shown, &labels)
-                        });
-                        if shown != before {
-                            *corner = shown + skip;
-                        }
-                    }
-                    let enabled = crossed || override_flips(override_type(*corner, frame));
-                    ui.add_enabled_ui(enabled, |ui| {
-                        let mut on = *flip && enabled;
-                        crate::ui_kit::checkbox(ui, tr("Flip"), &mut on);
-                        if enabled {
-                            *flip = on;
-                        }
-                    });
-                    // The bin sits at the right edge of the value column.
-                    ui.add_space((ui.available_width() - t.control_height).max(0.0));
-                    if crate::ui_kit::bin_button(ui, tr("Remove this corner")).clicked() {
-                        drop = Some(pick.clone());
-                    }
-                });
-                enter |= hint_row(ui, "Gap", gap, &frame_gap);
-            });
-        });
+        let Sel::ExternalSketchPoint { sketch, id } = pick else { continue };
+        let card = format!("frame_corner:{sketch}:{id}");
+        let before = override_type(*corner, frame).saturating_sub(skip);
+        let mut shown = before;
+        let enabled = crossed || override_flips(override_type(*corner, frame));
+        let mut shown_flip = *flip && enabled;
+        let mut remove = false;
+        let remove_tip = solidcraft_ui_text::tr_label("Remove this corner");
+        let remove_target = format!("dialog:button:{label}:×");
+        let fields = vec![
+            if crossed {
+                Field::value("type", "Corner Type", solidcraft_ui_text::tr_label("Crossing"))
+            } else {
+                Field::choice("type", "Corner Type", &mut shown, &labels)
+            },
+            Field::toggle("flip", "Flip", &mut shown_flip).enabled(enabled),
+            Field::expr("gap", "Gap", gap, &frame_gap),
+        ];
+        enter |= host.highlighted(
+            &label,
+            lit == Some(n),
+            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_panel_layout::form::CardDelete {
+                tooltip: remove_tip,
+                target: &remove_target,
+                clicked: &mut remove,
+            })],
+        );
+        if remove {
+            drop = Some(pick.clone());
+        }
+        if shown != before {
+            *corner = shown + skip;
+        }
+        if enabled {
+            *flip = shown_flip;
+        }
     }
     if let Some(pick) = drop
         && let Some(input) = d.inputs.get_mut(2)
@@ -1159,16 +1171,23 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
     let mut gone = None;
     for (k, o) in kept.iter().enumerate() {
         let label = corner_label(picks.len() + k + 1);
-        ui.scope_builder(egui::UiBuilder::new().id_salt(("frame_missing_corner", k)), |ui| {
-            form_row(ui, &label, |ui| {
-                ui.label(kept_corner_text(o, crossings.get(picks.len() + k).copied().unwrap_or(false)));
-                let t = solidcraft_theme::Tokens::get();
-                ui.add_space((ui.available_width() - t.control_height).max(0.0));
-                if crate::ui_kit::bin_button(ui, tr("Remove this corner")).clicked() {
-                    gone = Some(k);
-                }
-            });
-        });
+        let text = kept_corner_text(o, crossings.get(picks.len() + k).copied().unwrap_or(false));
+        let mut remove = false;
+        render(
+            host,
+            [Field::accessory(
+                &format!("missing_corner_{k}"),
+                crate::tool_form::Accessory::Removable {
+                    label: &label,
+                    summary: text,
+                    tip: solidcraft_ui_text::tr_label("Remove this corner"),
+                    remove: &mut remove,
+                },
+            )],
+        );
+        if remove {
+            gone = Some(k);
+        }
     }
     if let Some(k) = gone
         && let Some(Value::Array(list)) = d.extra.get_mut("corners")
@@ -1237,33 +1256,28 @@ fn kept_crossings(s: &Session, d: &Dialog) -> Vec<bool> {
         .collect()
 }
 
-fn group_rows(ui: &mut egui::Ui, m: &mut Member, inputs: &mut [SelInput]) {
+pub(super) fn group_rows(host: &mut impl ToolBody, dialog: &mut Dialog) {
+    let Kind::Frame(m) = &mut dialog.kind else { return };
+    let inputs = &mut dialog.inputs;
+    m.sync(crate::selection::items(inputs, 0));
     let count = m.groups.len().max(1);
-    let mut show = None;
+    let mut chosen = m.current;
+    let labels: Vec<_> = (0..count).map(|k| tr!("ui.frame_member.group", number = &(k + 1).to_string())).collect();
+    let options: Vec<_> = labels.iter().map(String::as_str).collect();
     let (mut add, mut remove) = (false, false);
-    // A regular form row clips to one line. Reserve a line for every chip and action so their
-    // paint and click targets stay inside the row at the default dialog width.
-    let lines = count + 1 + usize::from(count > 1);
-    let height = row_height() * lines as f32 + ui.spacing().item_spacing.y * (lines - 1) as f32;
-    sized_row(ui, solidcraft_ui_text::tr("ui.frame_member.groups"), height, |ui| {
-        ui.vertical(|ui| {
-            for k in 0..count {
-                let label = solidcraft_ui_text::format("ui.frame_member.group", &[("number", &(k + 1).to_string())]);
-                let style = if k == m.current { Button::SmallSelected } else { Button::Small };
-                ui.horizontal(|ui| {
-                    if button(ui, label, style).clicked() && k != m.current {
-                        show = Some(k);
-                    }
-                });
-            }
-            ui.horizontal(|ui| add = button(ui, solidcraft_ui_text::tr("ui.frame_member.new_group"), Button::Small).clicked());
-            if count > 1 {
-                ui.horizontal(|ui| remove = button(ui, solidcraft_ui_text::tr("ui.frame_member.remove_group"), Button::Small).clicked());
-            }
-        });
-    });
-    if let Some(k) = show {
-        m.show(k, inputs);
+    let mut buttons = vec![("dialog:frame_group:add", tr!("ui.frame_member.add_path_group"), true, &mut add)];
+    if count > 1 {
+        buttons.push(("dialog:frame_group:remove", tr!("ui.frame_member.remove_group"), true, &mut remove));
+    }
+    render(
+        host,
+        [
+            Field::choice("frame_group", "ui.frame_member.path_group", &mut chosen, &options).target("dialog:frame_group:select"),
+            Field::control("frame_group_actions", crate::tool_form::Control::Actions { buttons }),
+        ],
+    );
+    if chosen != m.current {
+        m.show(chosen, inputs);
     } else if add {
         m.add_group(inputs);
     } else if remove {
@@ -1272,48 +1286,70 @@ fn group_rows(ui: &mut egui::Ui, m: &mut Member, inputs: &mut [SelInput]) {
 }
 
 /// The Frame Member rows proper: the section, its placement and the name.
-fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [SelInput], extra: &Map<String, Value>) -> bool {
+fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs: &mut [SelInput], extra: &Map<String, Value>) -> bool {
     let mut enter = false;
     m.sync(crate::selection::items(inputs, 0));
     if m.groups.len() == 1 {
-        form_row(ui, "All Lines", |ui| check(ui, &mut m.all));
+        render(host, [Field::toggle("all_lines", "All Lines", &mut m.all)]);
     }
-    group_rows(ui, m, inputs);
-    let continuous_label = app.tr("ui.frame.continuous").to_string();
-    form_row(ui, &continuous_label, |ui| check(ui, &mut m.continuous));
+    let continuous_label = tr!(app, "ui.frame.continuous").to_string();
+    render(host, [Field::toggle("m_continuous", &continuous_label, &mut m.continuous)]);
     let picked = !crate::selection::items(inputs, 1).is_empty();
     if let Some(sketch) = m.whole.filter(|_| !picked) {
         let name = app.session.doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_default();
         let mut on = true;
-        form_row(ui, "Section", |ui| crate::ui_kit::checkbox(ui, &name, &mut on));
+        render(
+            host,
+            [Field::accessory("whole_section", crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on })],
+        );
         if !on {
             m.whole = None;
         }
     } else if !picked {
         let kinds = frame::profile_kinds();
         let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
-        choice_row(ui, "Profile", "frame_profile", &mut m.kind, &labels);
+        render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
         if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
             for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
-                let label = frame::dimension_label(name);
-                enter |= if i < k.required.len() { expr_row(ui, label, v) } else { hint_row(ui, label, v, tr("default")) };
+                let id = format!("profile:{}:{name}", k.kind);
+                let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
+                enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
             }
         }
     }
     let anchors: Vec<&str> = ANCHORS.iter().map(|a| a.1).collect();
-    choice_row(ui, "Anchor", "frame_anchor", &mut m.anchor, &anchors);
     let [a, b] = &mut m.offset;
-    enter |= hint_row(ui, "ui.frame_offset_a", a, "0 mm");
-    enter |= hint_row(ui, "ui.frame_offset_b", b, "0 mm");
-    enter |= hint_row(ui, "Angle", &mut m.angle, "0 deg");
-    form_row(ui, "Mirror", |ui| check(ui, &mut m.mirror));
+    if let Some(group) = m.groups.get(m.current) {
+        let title = tr!("ui.frame_member.group", number = &(m.current + 1).to_string());
+        let id = group.card.key("frame_group");
+        enter |= render(
+            host,
+            [Field::reference_card(
+                &id,
+                &title,
+                "frame_member",
+                true,
+                vec![
+                    Field::choice("anchor", "Anchor", &mut m.anchor, &anchors),
+                    Field::expr("offset_a", "ui.frame_offset_a", a, "0 mm"),
+                    Field::expr("offset_b", "ui.frame_offset_b", b, "0 mm"),
+                    Field::expr("angle", "Angle", &mut m.angle, "0 deg"),
+                    Field::toggle("mirror", "Mirror", &mut m.mirror),
+                    Field::text("name", "Name", &mut m.name, solidcraft_ui_text::tr_label("from the profile")),
+                ],
+            )],
+        );
+    }
     let ups: Vec<&str> = UP_AXES.iter().map(|a| a.1).collect();
-    choice_row(ui, "Up Axis", "frame_up", &mut m.up, &ups);
-    enter |= text_row(ui, "Name", &mut m.name, tr("from the profile")).0;
-    form_row(ui, "Ghost Frame Members", |ui| check(ui, &mut m.ghost));
+    render(host, [Field::choice("frame_up", "Up Axis", &mut m.up, &ups)]);
+    render(host, [Field::toggle("ghost_frame_members", "Ghost Frame Members", &mut m.ghost)]);
     sync_offset(app, m, inputs, extra);
     enter
 }
+
+/// The keys of a Frame Member's corners and finishing, which a frame of several groups takes for
+/// the whole frame, not per group.
+const FINISHING: [&str; 6] = ["corner", "corners", "flip", "coped", "gap", "fit_ends"];
 
 /// Keep Offset A and B and the shown group's `locate` in step. The offsets are the user's
 /// intention: typed (or set by an arrow or the marker in the view), they set `locate` (the
@@ -1452,8 +1488,9 @@ fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<S
 }
 
 /// The command the dialog's OK runs (`extra`: parameters kept from the feature being edited).
-/// Group placement uses the same path/profile reader as an ordinary frame. Unsupported joined
-/// groups are refused, preserving the selected corner and finishing controls for the user.
+/// Group placement uses the same path/profile reader as an ordinary frame, one group at a time;
+/// the corners and finishing are read once over every group's lines, since a corner override can
+/// name a line of each of two groups.
 pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     // Offset A and B typed for the group shown are applied to its `locate` as the values are now.
     let applied;
@@ -1475,16 +1512,6 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
     if m.continuous {
         return Err("not supported yet: continuous members cannot be combined with groups; use separate Frame Members".into());
     }
-    if m.corner != NONE
-        || !m.overrides.is_empty()
-        || !crate::selection::items(inputs, 2).is_empty()
-        || extra.get("corners").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
-    {
-        return Err("not supported yet: frame member groups with joined corners; use corner none without corner overrides".into());
-    }
-    if m.flip || m.coped || !m.gap.trim().is_empty() || extra.get("fit_ends").and_then(Value::as_bool) == Some(true) {
-        return Err("not supported yet: frame member groups with finishing options; use separate Frame Members for finishing".into());
-    }
     if extra.get("pairs").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
         return Err("not supported yet: frame member groups with point pairs; use a separate Frame Member for pairs".into());
     }
@@ -1503,12 +1530,22 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         shown.angle = group.angle;
         shown.mirror = group.mirror;
         shown.name = group.name;
+        // Placement only: the corners are the whole frame's, read below.
+        shown.corner = NONE;
+        shown.overrides.clear();
+        shown.flip = false;
         let mut picks = inputs.to_vec();
+        if let Some(corners) = picks.get_mut(2) {
+            corners.items.clear();
+        }
         let path = picks.first_mut().ok_or("select lines for the path first")?;
         path.items = group.lines;
         shown.sync(&path.items);
         let mut kept = extra.clone();
         kept.remove("locate");
+        for key in FINISHING {
+            kept.remove(key);
+        }
         let mut flat = flat_commands(app, &shown, &picks, &kept)?.into_iter().next().ok_or("select lines for the path first")?.1;
         let mut placement = Map::new();
         for key in ["lines", "anchor", "locate", "angle", "mirror", "body_name"] {
@@ -1527,6 +1564,24 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
     }
     let mut p = common.ok_or("select lines for the path first")?;
     p["groups"] = json!(grouped);
+    // The corners and finishing, over every group's lines.
+    let mut whole = m.clone();
+    whole.all = false;
+    whole.groups = vec![Group::default()];
+    whole.current = 0;
+    let mut picks = inputs.to_vec();
+    let path = picks.first_mut().ok_or("select lines for the path first")?;
+    path.items = m.all_groups(inputs).into_iter().flat_map(|g| g.lines).collect();
+    whole.sync(&path.items);
+    let flat = flat_commands(app, &whole, &picks, extra)?.into_iter().next().ok_or("select lines for the path first")?.1;
+    if let Some(o) = p.as_object_mut() {
+        for key in FINISHING {
+            match flat.get(key) {
+                Some(v) => o.insert(key.into(), v.clone()),
+                None => o.remove(key),
+            };
+        }
+    }
     Ok(vec![("frame.member".into(), p)])
 }
 
@@ -1621,7 +1676,7 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
     }
     if m.continuous {
         if m.all {
-            return Err(app.tr("ui.frame.continuous_requires_selection").into());
+            return Err(tr!(app, "ui.frame.continuous_requires_selection").into());
         }
         p["continuous"] = json!(true);
     }
@@ -1910,6 +1965,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
             .map(|g| {
                 let ids = if g.lines.is_empty() { frame::member_line_ids(&st, kind).unwrap_or_default() } else { g.lines.clone() };
                 Group {
+                    card: Default::default(),
                     lines: ids.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: path.0, id }).collect(),
                     anchor: anchor_index(g.anchor).unwrap_or(0),
                     locate: g.locate,
@@ -1929,6 +1985,11 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     Some((Kind::Frame(m), inputs, extra))
 }
 
+/// What Trim/Extend's targets accept: members, planes and faces (flat or curved), bodies to cope
+/// to, and points and straight lines (edges, sketch lines, axes) to extend a member to.
+const TRIM_TO: crate::selection::Accept =
+    BODIES | FACES | PLANES | EDGES | AXES | SKETCH_LINES | VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+
 /// Which end of each member moves, as `frame.trim` names it, and its label.
 const ENDS: [(&str, &str); 3] = [("auto", "ui.frame_trim.nearer_end"), ("start", "ui.frame_trim.start"), ("end", "ui.frame_trim.end")];
 
@@ -1942,25 +2003,36 @@ pub struct Trim {
     /// face or plane kept as the design saved it), passed back as they are while kept.
     pub kept: Vec<Value>,
     pub keep: bool,
+    /// Each point target's reference, fixed as it was picked (or as the feature saved it): a
+    /// snap point is known only while it stays among the woken ones, and a component's origin
+    /// shows as the design's.
+    pub point_refs: Vec<(Sel, Value)>,
 }
 
 /// The Trim/Extend rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn trim_rows(ui: &mut egui::Ui, t: &mut Trim) -> bool {
+pub fn trim_rows(host: &mut impl ToolBody, t: &mut Trim) -> bool {
     let ends: Vec<&str> = ENDS.iter().map(|e| e.1).collect();
-    choice_row(ui, "ui.frame_trim.end", "frame_trim_end", &mut t.end, &ends);
-    let enter = hint_row(ui, "Gap", &mut t.gap, "0 mm");
+    render(host, [Field::choice("frame_trim_end", "ui.frame_trim.end", &mut t.end, &ends)]);
+    let enter = render(host, [Field::expr("gap", "Gap", &mut t.gap, "0 mm")]);
     if !t.kept.is_empty() {
-        let label = solidcraft_ui_text::format("ui.frame_trim.more_targets", &[("count", &t.kept.len().to_string())]);
-        form_row(ui, "ui.frame_trim.keep", |ui| crate::ui_kit::checkbox(ui, &label, &mut t.keep));
+        let label = tr!("ui.frame_trim.more_targets", count = &t.kept.len().to_string());
+        render(
+            host,
+            [Field::accessory(
+                "keep_targets",
+                crate::tool_form::Accessory::LabeledToggle { label: "ui.frame_trim.keep", caption: &label, value: &mut t.keep },
+            )],
+        );
     }
     enter
 }
 
-/// The body a pick names, when it is a member's.
+/// The body a pick names, when it is a member's: the member, a face of it, or an edge or corner
+/// of it (a click near its edge, or a window over it, still butts the member).
 fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
     let body = match pick {
         Sel::Body { name } => name,
-        Sel::Face { body, .. } => body,
+        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
         _ => return None,
     };
     app.session.model.state().frame_member(body).is_some().then(|| body.clone())
@@ -1970,20 +2042,20 @@ fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
 pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let mut members: Vec<String> = Vec::new();
     for pick in crate::selection::items(inputs, 0) {
-        let body = member_body(app, pick).ok_or_else(|| solidcraft_ui_text::tr("ui.frame_trim.pick_members").to_string())?;
+        let body = member_body(app, pick).ok_or_else(|| tr!("ui.frame_trim.pick_members").to_string())?;
         if !members.contains(&body) {
             members.push(body);
         }
     }
     if members.is_empty() {
-        return Err(solidcraft_ui_text::tr("ui.frame_trim.pick_members_first").to_string());
+        return Err(tr!("ui.frame_trim.pick_members_first").to_string());
     }
     let mut to: Vec<Value> = Vec::new();
     for pick in crate::selection::items(inputs, 1) {
         let member = member_body(app, pick).filter(|name| {
             // A face picked on a changed member follows that actual face, rather than using
             // a stale sketch/profile side. Picking the whole body still gives the refusal.
-            if !matches!(pick, Sel::Face { .. }) {
+            if !matches!(pick, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
                 return true;
             }
             let st = app.session.model.state();
@@ -1992,12 +2064,31 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
         let target = match (member, pick) {
             // A member, or a face of one: a butt joint against it.
             (Some(body), _) => json!(body),
+            // A curved face: the end coped to its surface.
+            (None, face @ Sel::Face { body, index, .. })
+                if app.session.world_state().ok().and_then(|st| st.body(body).map(|b| b.body.planar_face(*index).is_none())).unwrap_or(false) =>
+            {
+                json!({"surface": crate::dialogs::construct_ref(app, face)?})
+            }
+            // A body that isn't a member: the end coped to it.
+            (None, Sel::Body { name }) => json!({"body": name}),
             // The exact face (its body, index and path), as Start Sketch picks one.
             (None, face @ Sel::Face { point, .. }) => json!({
                 "plane": crate::sketch_attachment_ui::face_plane(app, face).unwrap_or_else(|| json!({"face": [point.x, point.y, point.z]}))
             }),
             (None, Sel::Plane { name }) => json!({"plane": name}),
-            _ => return Err(solidcraft_ui_text::tr("ui.frame_trim.target_kinds").to_string()),
+            // A point: the end square to the member through it.
+            (None, pick) if is_point(pick) => {
+                let fixed = t.point_refs.iter().find(|(s, _)| s == pick).map(|(_, r)| r.clone());
+                json!({"point": fixed.map_or_else(|| point_ref(app, pick), Ok)?})
+            }
+            // A sketch line picked with its sketch.
+            (None, Sel::ExternalSketchCurve { sketch, id }) => json!({"line": {"sketch": sketch, "curve": id}}),
+            // A straight edge, sketch line or axis: the end in the plane through it nearest square to the member.
+            (None, pick @ (Sel::Edge { .. } | Sel::SketchCurve { .. } | Sel::Axis { .. })) => {
+                json!({"line": crate::dialogs::construct_ref(app, pick)?})
+            }
+            _ => return Err(tr!("ui.frame_trim.target_kinds").to_string()),
         };
         if !to.contains(&target) {
             to.push(target);
@@ -2007,7 +2098,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
         to.extend(t.kept.iter().cloned());
     }
     if to.is_empty() {
-        return Err(solidcraft_ui_text::tr("ui.frame_trim.pick_targets").to_string());
+        return Err(tr!("ui.frame_trim.pick_targets").to_string());
     }
     let mut p = json!({"members": members, "to": to});
     if let Some((end, _)) = ENDS.get(t.end).filter(|_| t.end != 0) {
@@ -2050,6 +2141,18 @@ pub fn trim_for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec
                 t.kept.push(json!({"member": {"feature": member.feature.to_string(), "line": member.line}, "side": side}))
             }
             TrimTarget::Plane { plane } => t.kept.push(json!({"plane_ref": plane})),
+            // Shown as the point they stand for, as a pair's points are.
+            TrimTarget::Point { point } => {
+                let pick = crate::dialogs::point_pick(&app.session, &point.0);
+                if let Ok(r) = serde_json::to_value(&point.0) {
+                    t.point_refs.push((pick.clone(), r));
+                }
+                picks.push(pick);
+            }
+            // A line or face kept as saved until a new pick replaces it.
+            TrimTarget::Line { line } => t.kept.push(json!({"line": line.0})),
+            TrimTarget::Surface { surface } => t.kept.push(json!({"surface": surface.0})),
+            TrimTarget::Body { body } => picks.push(Sel::Body { name: body.0.clone() }),
         }
     }
     if let Some(i) = inputs.get_mut(1) {

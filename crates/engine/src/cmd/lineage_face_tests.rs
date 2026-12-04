@@ -4,7 +4,8 @@
 //! (`FaceCertificate::Lineage`), follow the face through parameter edits and survive a save.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FaceAttachmentStatus;
 use solidcraft_doc::config::FaceCertificate;
 use solidcraft_geom::prelude::*;
@@ -23,7 +24,7 @@ fn status(s: &Session, sketch: &str) -> FaceAttachmentStatus {
     s.placed_document().sketch_face_attachment(id, &s.model)
 }
 
-fn healthy(s: &Session, sketch: &str) -> (solidcore_record::Plane, Option<FaceCertificate>) {
+fn healthy(s: &Session, sketch: &str) -> (solidcraft_kernel::api::record::Plane, Option<FaceCertificate>) {
     match status(s, sketch) {
         FaceAttachmentStatus::Healthy { plane, target, .. } => (plane, target.certificate),
         other => panic!("{sketch}: {other:?}"),
@@ -82,6 +83,128 @@ fn a_cut_wall_and_floor_take_a_sketch_that_follows_the_cut() {
     assert!((healthy(&t, "Floor").0.origin.z - 5.).abs() < 1e-9);
 }
 
+/// T-2073: the slotted block moved (100, 50, 0) in place, then a sketch on its slot floor with a
+/// 4 x 20 rectangle at x 118..122, y 55..75 and a 3 mm pad from it.
+fn pad_on_a_moved_floor() -> Session {
+    let mut s = slotted_block();
+    let body = s.model.state().bodies[0].name.clone();
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [100, 50, 0]}));
+    no_errors(&s);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [120., 65., 5.]}, "name": "Floor"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [118, 55], "p1": [122, 75]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Floor", "distance": 3, "operation": "new_body", "name": "Pad"}));
+    no_errors(&s);
+    s
+}
+
+/// Where the pad stands: its x and y spans.
+fn pad_spans(s: &Session) -> [f64; 4] {
+    let state = s.model.state();
+    let pad = state.bodies.iter().find(|b| b.feature == s.doc.find_feature("Pad").unwrap().id).unwrap();
+    let b = pad.outline_bounds();
+    [b.min.x, b.max.x, b.min.y, b.max.y]
+}
+
+fn assert_spans(s: &Session, expected: [f64; 4]) {
+    let spans = pad_spans(s);
+    assert!(spans.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "pad spans {spans:?}, expected {expected:?}");
+}
+
+/// The floor sketch's frame: its origin, with a +Z normal.
+fn floor_origin(s: &Session) -> [f64; 3] {
+    let (floor, certificate) = healthy(s, "Floor");
+    assert_eq!(certificate, Some(FaceCertificate::Lineage));
+    assert!((floor.normal().z - 1.).abs() < 1e-9, "{floor:?}");
+    [floor.origin.x, floor.origin.y, floor.origin.z]
+}
+
+fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9)
+}
+
+/// `s` saved as a build of design format `format` saved it, opened again.
+fn saved_as_format(s: &Session, format: u32, edit: impl FnOnce(&mut Value)) -> Session {
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["format"] = json!(solidcraft_doc::format::format_string(format));
+    file.as_object_mut().unwrap().remove("format_pending");
+    edit(&mut file);
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    t
+}
+
+/// T-2073: a Move in place before a sketch leaves the sketch's frame where it was, its origin over
+/// the design origin, so the pad stands where it was drawn, now and after a save.
+#[test]
+fn a_move_before_a_sketch_leaves_its_frame_over_the_design_origin() {
+    let s = pad_on_a_moved_floor();
+    assert!(near(floor_origin(&s), [0., 0., 5.]));
+    assert_spans(&s, [118., 122., 55., 75.]);
+    let t = reopened(&s);
+    assert!(near(floor_origin(&t), [0., 0., 5.]));
+    assert_spans(&t, [118., 122., 55., 75.]);
+}
+
+/// T-2073: 0.51 (format 74) measured the frame without the Move, as this build does: its design
+/// opens with the pad where it was drawn. 0.52 and 0.53 had put the pad 100, 50 mm off.
+#[test]
+fn a_sketch_on_a_moved_body_saved_before_0_52_opens_where_it_was_drawn() {
+    let t = saved_as_format(&pad_on_a_moved_floor(), 74, |_| {});
+    assert!(near(floor_origin(&t), [0., 0., 5.]));
+    assert_spans(&t, [118., 122., 55., 75.]);
+}
+
+/// The floor sketch's saved attachment.
+fn floor_anchor(s: &Session) -> &solidcraft_doc::FaceAnchor {
+    let floor = s.doc.find_feature("Floor").unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(anchor), .. }, .. } = &floor.kind else {
+        panic!("the floor sketch lost its attachment")
+    };
+    anchor
+}
+
+/// T-2073: 0.52 and 0.53 (formats 75, 76) measured the frame with the Move: a sketch drawn there
+/// has its points 100, 50 mm nearer the frame's origin, and the design saved its plane there.
+/// It keeps that frame and opens unchanged, saved again too.
+#[test]
+fn a_sketch_drawn_on_a_moved_body_by_0_52_or_0_53_opens_unchanged() {
+    for format in [75, 76] {
+        let t = saved_as_format(&pad_on_a_moved_floor(), format, |file| {
+            let floor = file["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Floor").unwrap();
+            for point in floor["sketch"]["points"].as_array_mut().unwrap() {
+                if point["id"] != "origin" {
+                    let pos = point["pos"].as_array_mut().unwrap();
+                    pos[0] = json!(pos[0].as_f64().unwrap() - 100.);
+                    pos[1] = json!(pos[1].as_f64().unwrap() - 50.);
+                }
+            }
+            floor["plane"]["plane"]["origin"] = json!([100., 50., 5.]);
+        });
+        assert!(floor_anchor(&t).moved_frame, "format {format}");
+        assert!(near(floor_origin(&t), [100., 50., 5.]), "format {format}");
+        assert_spans(&t, [118., 122., 55., 75.]);
+        let u = reopened(&t);
+        assert!(near(floor_origin(&u), [100., 50., 5.]), "format {format}");
+        assert_spans(&u, [118., 122., 55., 75.]);
+    }
+}
+
+/// T-3665: a sketch drawn by 0.51 or earlier, in a design 0.52 or 0.53 opened and saved again. Its
+/// points and its saved plane are still in the frame without the Move, so it takes that frame and
+/// its pad comes back where it was drawn.
+#[test]
+fn a_sketch_drawn_before_0_52_in_a_design_saved_again_by_0_53_opens_where_it_was_drawn() {
+    let t = saved_as_format(&pad_on_a_moved_floor(), 76, |_| {});
+    assert!(floor_anchor(&t).moved_frame);
+    assert!(near(floor_origin(&t), [0., 0., 5.]));
+    assert_spans(&t, [118., 122., 55., 75.]);
+    let u = reopened(&t);
+    assert!(near(floor_origin(&u), [0., 0., 5.]));
+    assert_spans(&u, [118., 122., 55., 75.]);
+}
+
 #[test]
 fn the_pieces_of_a_split_top_take_a_sketch() {
     let mut s = slotted_block();
@@ -108,7 +231,7 @@ fn a_chamfer_face_takes_a_sketch_that_follows_the_chamfer() {
     let n = std::f64::consts::FRAC_1_SQRT_2;
     assert!((plane.normal().x - n).abs() < 1e-9 && (plane.normal().z - n).abs() < 1e-9, "{plane:?}");
     // A bigger chamfer moves the face inward: the sketch goes with it.
-    let height = |p: &solidcore_record::Plane| (p.origin - solidcore_record::Vec3::new(40., 0., 10.)).dot(p.normal());
+    let height = |p: &solidcraft_kernel::api::record::Plane| (p.origin - solidcraft_kernel::api::record::Vec3::new(40., 0., 10.)).dot(p.normal());
     assert!((height(&plane) + 3. * n).abs() < 1e-9, "{plane:?}");
     run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "5 mm"}));
     no_errors(&s);
@@ -143,7 +266,7 @@ fn a_sketch_on_a_chamfer_face_saved_in_the_older_name_form_opens() {
 /// do, on the origin and placed along a slanted axis. The sketch on the top follows the height.
 #[test]
 fn the_flat_faces_of_a_cone_take_a_sketch_that_follows_the_cone() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let slant = Vec3::new(1., 1., 0.).normalized().unwrap();
     for (base, axis, along) in [(Vec3::ZERO, json!("Z"), Vec3::Z), (Vec3::new(5., -3., 2.), json!([1, 1, 0]), slant)] {
         let mut s = Session::default();
@@ -156,7 +279,7 @@ fn the_flat_faces_of_a_cone_take_a_sketch_that_follows_the_cone() {
         sketch_on(&mut s, [top(20.).x, top(20.).y, top(20.).z], "OnTop");
         sketch_on(&mut s, at, "OnBase");
         sketch_on(&mut s, [40., 0., 0.], "OnFullBase");
-        let height = |p: &solidcore_record::Plane| (p.origin - base).dot(along);
+        let height = |p: &solidcraft_kernel::api::record::Plane| (p.origin - base).dot(along);
         for (name, role) in [("OnTop", ":top"), ("OnBase", ":bottom"), ("OnFullBase", ":bottom")] {
             let FaceAttachmentStatus::Healthy { plane, target, .. } = status(&s, name) else { panic!("{name}: {:?}", status(&s, name)) };
             assert_eq!(target.certificate, Some(FaceCertificate::Lineage), "{name}");
@@ -180,7 +303,7 @@ fn the_flat_faces_of_a_cone_take_a_sketch_that_follows_the_cone() {
 /// gets longer and keep their faces after a save.
 #[test]
 fn the_end_faces_of_a_pipe_take_a_sketch_that_follows_the_pipe() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [25, 25]]}));
@@ -217,6 +340,254 @@ fn the_end_faces_of_a_pipe_take_a_sketch_that_follows_the_pipe() {
     for name in ["SolidStart", "HollowStart", "HollowEnd"] {
         healthy(&t, name);
     }
+}
+
+/// A round on the edge between a pipe's end and its wall, saved under the names builds before
+/// #14897 gave the pipe's faces (`F2:face:<k>`, the face's number in the body the pipe built) and
+/// opened again: the round is on the same end. `operation` is how the pipe is made; with no body
+/// to join, a join makes a body of its own.
+fn a_pipe_round_saved_under_numbered_names(operation: &str) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 10, "operation": operation, "name": "Tube"}));
+    // Each face's name now, and the name the earlier builds gave it: its number in the pipe's body.
+    let names = solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec();
+    let pipe = names[0].split_once(':').unwrap().0.to_string();
+    let mut renames: Vec<(String, String)> = names.iter().enumerate().map(|(k, name)| (name.clone(), format!("{pipe}:face:{k}"))).collect();
+    renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 1, "name": "Round"}));
+    no_errors(&s);
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    let made = measure(&s);
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let edge = round["edge_names"][0].as_str().unwrap().to_string();
+    let old = renames.iter().fold(edge.clone(), |e, (name, old)| e.replace(name.as_str(), old));
+    assert!(old != edge && !old.contains(":end") && !old.contains(":side"), "{edge} -> {old}");
+    round["edge_names"][0] = json!(old);
+
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    let opened = measure(&t);
+    assert!((opened.volume - made.volume).abs() < 1e-6, "the same edge is rounded");
+    // The pipe's ends are alike, so the volume cannot tell them apart: the round takes material
+    // from the end at x = 40, which moves the centre of the pipe, and the other end moves it back.
+    assert!(made.centroid.x < 20.0 - 0.01, "the round is at x = 40: {:?}", made.centroid);
+    assert!((opened.centroid.x - made.centroid.x).abs() < 1e-6, "the same end is rounded: {:?} is not {:?}", opened.centroid, made.centroid);
+}
+
+/// #12485: a design saved under a pipe's numbered face names opens with the round on that edge.
+#[test]
+fn a_round_on_a_pipe_saved_under_numbered_names_opens() {
+    a_pipe_round_saved_under_numbered_names("new");
+}
+
+/// #12485: a join with no body to join makes the pipe a body of its own, whose faces were
+/// numbered in it as a new body's were.
+#[test]
+fn a_round_on_a_join_pipe_with_nothing_to_join_saved_under_numbered_names_opens() {
+    a_pipe_round_saved_under_numbered_names("join");
+}
+
+/// A round on the end of a copy of a pipe (`copy`: the command that copies it, `y` where the
+/// copy's path lies), saved under the names builds before #14897 gave the copy's faces
+/// (`F2:face:<k>@F3.1`, after the faces of the pipe it copies) and opened again: the round is on
+/// the same end of the same copy.
+fn a_copied_pipe_round_saved_under_numbered_names(copy: (&str, Value), y: f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [40, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 10, "operation": "new", "name": "Tube"}));
+    run(&mut s, copy.0, copy.1);
+    no_errors(&s);
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 2);
+    let names = solidcraft_doc::naming::face_names(&bodies[1]).to_vec();
+    // `F2:<role>@F3.1`: the copy's faces now, and the names the earlier builds gave them.
+    let mut renames: Vec<(String, String)> = names
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let (pipe, copied) = (name.split_once(':').unwrap().0, name.split_once('@').unwrap().1);
+            (name.clone(), format!("{pipe}:face:{k}@{copied}"))
+        })
+        .collect();
+    renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, y, 5]], "radius": 1, "name": "Round"}));
+    no_errors(&s);
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[1].body).unwrap();
+    let made = measure(&s);
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let edge = round["edge_names"][0].as_str().unwrap().to_string();
+    let old = renames.iter().fold(edge.clone(), |e, (name, old)| e.replace(name.as_str(), old));
+    assert!(old != edge && old.contains("@F") && !old.contains(":end") && !old.contains(":side"), "{edge} -> {old}");
+    round["edge_names"][0] = json!(old);
+
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    let opened = measure(&t);
+    assert!((opened.volume - made.volume).abs() < 1e-6, "the same edge is rounded");
+    // The round at x = 40 moves the copy's centre off x = 20; on the other end it would move it back.
+    assert!(made.centroid.x < 20.0 - 0.01, "the round is at x = 40: {:?}", made.centroid);
+    assert!((opened.centroid.x - made.centroid.x).abs() < 1e-6, "the same end is rounded: {:?} is not {:?}", opened.centroid, made.centroid);
+}
+
+/// #12485: a pattern's copy of a pipe that is a body of its own answers to its numbered names.
+#[test]
+fn a_round_on_a_pattern_copy_of_a_pipe_saved_under_numbered_names_opens() {
+    let row = json!({"features": ["Tube"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "name": "Row"});
+    a_copied_pipe_round_saved_under_numbered_names(("solid.pattern.rectangular", row), 30.0);
+}
+
+/// #12485: a mirror's copy of a pipe that is a body of its own answers to its numbered names.
+#[test]
+fn a_round_on_a_mirror_copy_of_a_pipe_saved_under_numbered_names_opens() {
+    let twin = json!({"features": ["Tube"], "plane": "XZ", "name": "Twin"});
+    a_copied_pipe_round_saved_under_numbered_names(("solid.mirror", twin), -10.0);
+}
+
+/// #12485: rounds on the two edges where a pipe's middle wall comes out of a block's face, saved
+/// under the pipe's numbered face names (`F2:face:<k>`) and opened again, round those edges. The
+/// pipe bends through the block in a U and out over it; the wall along the U's arc is one of the
+/// pipe's three middle walls, numbered among them (`side#<n>`), and meets the block's face twice
+/// (`~1`, `~2`).
+#[test]
+fn rounds_where_a_pipe_wall_crosses_a_face_twice_saved_under_numbered_names_open() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -20, -10], "length": 80, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 40], [-20, 15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-20, 15], "end": [20, 15], "through": [0, -5]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 15], [20, 25]]}));
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 25], "end": [30, 35], "through": [30.0 - half, 25.0 + half]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 35], [50, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!(["l1", "a1", "l2", "a2", "l3"]);
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": path, "diameter": 5, "operation": "new", "name": "Tube"}));
+    no_errors(&s);
+    // Each of the pipe's faces' names now, and the name the earlier builds gave it.
+    let state = s.model.state();
+    let tube = state.bodies.iter().find(|b| b.name != "Block").unwrap();
+    let tube_name = tube.name.clone();
+    let names = solidcraft_doc::naming::face_names(tube).to_vec();
+    let pipe = names[0].split_once(':').unwrap().0.to_string();
+    let mut renames: Vec<(String, String)> = names.iter().enumerate().map(|(k, name)| (name.clone(), format!("{pipe}:face:{k}"))).collect();
+    renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": [tube_name], "operation": "cut"}));
+    // The arc's middle runs through the block's face y = 10 at x = ±√375, the wall 2.5 mm off it.
+    let x = 375f64.sqrt();
+    run(&mut s, "solid.fillet", json!({"edges": [[-x, 10, 2.5], [x, 10, 2.5]], "radius": 0.5, "name": "Round"}));
+    no_errors(&s);
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    let made = measure(&s);
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    for k in 0..2 {
+        let edge = round["edge_names"][k].as_str().unwrap().to_string();
+        let old = renames.iter().fold(edge.clone(), |e, (name, old)| e.replace(name.as_str(), old));
+        let numbered = edge.contains(&format!("{pipe}:side#")) && !edge.contains(&format!("{pipe}:side#["));
+        assert!(numbered && edge.contains('~') && old.contains(":face:"), "{edge} -> {old}");
+        round["edge_names"][k] = json!(old);
+    }
+
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    assert!((measure(&t).volume - made.volume).abs() < 1e-6, "both edges are rounded");
+}
+
+/// #20622: a rib's walls take a sketch, as a thin extrude's walls do: a 2 mm rib along a line
+/// across a shelled box (the issue's steps). Each wall is named by the line and its side, so the
+/// sketches follow the rib when its line moves and keep their faces after a save.
+#[test]
+fn the_walls_of_a_rib_take_a_sketch_that_follows_the_rib() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+    run(&mut s, "solid.shell", json!({"faces": [[30, 20, 10]], "thickness": "1mm"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "RibLine"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 1], [30, 39]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "RibLine", "curves": ["l1"], "thickness": "2 mm", "direction": "normal"}));
+    no_errors(&s);
+    sketch_on(&mut s, [31., 20., 5.], "PlusX");
+    sketch_on(&mut s, [29., 20., 5.], "MinusX");
+    let wall_x = |s: &Session, name: &str| {
+        let (plane, certificate) = healthy(s, name);
+        assert_eq!(certificate, Some(FaceCertificate::Lineage), "{name}");
+        plane.origin.x
+    };
+    assert!((wall_x(&s, "PlusX") - 31.).abs() < 1e-9 && (wall_x(&s, "MinusX") - 29.).abs() < 1e-9);
+    // The rib's line moves 5 mm along x: the sketches on its walls go with it.
+    run(&mut s, "sketch.edit", json!({"sketch": "RibLine"}));
+    run(&mut s, "sketch.move_point", json!({"point": "l1.start", "to": [35, 1]}));
+    run(&mut s, "sketch.move_point", json!({"point": "l1.end", "to": [35, 39]}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_errors(&s);
+    for t in [&s, &reopened(&s)] {
+        assert!((wall_x(t, "PlusX") - 36.).abs() < 1e-9, "{:?}", healthy(t, "PlusX"));
+        assert!((wall_x(t, "MinusX") - 34.).abs() < 1e-9, "{:?}", healthy(t, "MinusX"));
+    }
+}
+
+/// #21724: builds before #20622 named every face of a rib by its number among the faces the rib
+/// made (`F5:face:2`). A design saved so, with a fillet on the edge between a rib wall and the
+/// floor, opens with the fillet on that edge, and a face saved so is the rib's face its saved
+/// point lies on: the saved points say which face of the rib each name was.
+#[test]
+fn a_fillet_and_a_sketch_on_rib_walls_saved_under_numbered_names_open() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+    run(&mut s, "solid.shell", json!({"faces": [[30, 20, 10]], "thickness": "1mm"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "RibLine"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 1], [30, 39]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "RibLine", "curves": ["l1"], "thickness": "2 mm", "direction": "normal"}));
+    sketch_on(&mut s, [31., 20., 5.], "PlusX");
+    sketch_on(&mut s, [29., 20., 5.], "MinusX");
+    run(&mut s, "solid.fillet", json!({"edges": [[31, 20, 1]], "radius": 0.5, "name": "Round"}));
+    no_errors(&s);
+    let volume = s.model.state().bodies[0].volume().unwrap();
+
+    // Save, then name the walls as the earlier builds did.
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let anchor = |doc: &Value, sketch: &str| {
+        let f = doc["features"].as_array().unwrap().iter().find(|f| f["name"] == sketch).unwrap();
+        f["plane"]["anchor"]["target"]["name"].as_str().unwrap().to_string()
+    };
+    let (plus, minus) = (anchor(&doc, "PlusX"), anchor(&doc, "MinusX"));
+    let rib = plus.split_once(':').unwrap().0.to_string();
+    assert!(minus.starts_with(&format!("{rib}:")) && plus != minus, "{plus} {minus}");
+    let (old_plus, old_minus) = (format!("{rib}:face:3"), format!("{rib}:face:4"));
+    let features = doc["features"].as_array_mut().unwrap();
+    let round = features.iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let edge = round["edge_names"][0].as_str().unwrap().to_string();
+    assert!(edge.contains(plus.as_str()), "the fillet's edge is on the +x wall: {edge}");
+    round["edge_names"][0] = json!(edge.replace(plus.as_str(), &old_plus));
+
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    let round = t.doc.find_feature("Round").map(|f| f.id).unwrap();
+    let result = t.model.results.iter().find(|r| r.id == round).unwrap();
+    assert!(result.warning.is_none(), "{:?}", result.warning);
+    assert!((t.model.state().bodies[0].volume().unwrap() - volume).abs() < 1e-6, "the same edge is rounded");
+    let state = t.model.state();
+    let hit = solidcraft_doc::naming::locate_face(&state, &old_minus, solidcraft_kernel::api::record::Vec3::new(29., 20., 5.)).expect("the -x wall");
+    assert_eq!(solidcraft_doc::naming::face_names(&state.bodies[hit.body])[hit.face], minus);
+    assert!(
+        solidcraft_doc::naming::locate_face(&state, &old_minus, solidcraft_kernel::api::record::Vec3::new(10., 20., 1.)).is_none(),
+        "the floor is no face of the rib"
+    );
 }
 
 /// A plate with a boss patterned 3 times along x, `pitch` apart.
@@ -300,6 +671,95 @@ fn a_raised_piece_of_a_split_top_takes_a_sketch_by_its_own_name() {
     assert!((healthy(&t, "Raised").0.origin.z - 13.).abs() < 1e-9);
 }
 
+#[test]
+fn transform_face_moves_only_the_picked_piece_and_rebuilds_through_zero() {
+    let mut s = slotted_block();
+    run(&mut s, "parameters.add", json!({"name":"raise","expression":"2 mm"}));
+    run(&mut s, "solid.transform_face", json!({"face":[5,15,10],"translate":[0,0,"raise"],"name":"Raise"}));
+    no_errors(&s);
+    sketch_on(&mut s, [5., 15., 12.], "Raised");
+    sketch_on(&mut s, [35., 15., 10.], "Kept");
+    for height in [0, -1, 3] {
+        run(&mut s, "parameters.change", json!({"name":"raise","expression":format!("{height} mm")}));
+        no_errors(&s);
+        assert!((healthy(&s, "Raised").0.origin.z - f64::from(10 + height)).abs() < 1e-9);
+        assert!((healthy(&s, "Kept").0.origin.z - 10.).abs() < 1e-9);
+    }
+    assert!((healthy(&reopened(&s), "Raised").0.origin.z - 13.).abs() < 1e-9);
+}
+
+#[test]
+fn transform_face_patterns_carry_the_pivot_and_mirror_the_rotation() {
+    for (command, params) in [
+        ("solid.pattern.rectangular", json!({"features":["Tilt"],"dir1":[1,0,0],"count1":2,"spacing1":25})),
+        ("solid.mirror", json!({"features":["Tilt"],"plane":{"origin":[20,0,0],"normal":[1,0,0]}})),
+    ] {
+        let mut s = slotted_block();
+        run(&mut s, "solid.transform_face", json!({"face":[5,15,10],"axis":[0,-1,0],"angle":"10 deg","origin":[0,0,10],"name":"Tilt"}));
+        no_errors(&s);
+        run(&mut s, command, params);
+        no_errors(&s);
+        let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        // Stock minus the slot, plus two triangular prisms (width 15, depth 30).
+        let want = 40. * 30. * 10. - 10. * 30. * 5. + 30. * 15. * 15. * 10_f64.to_radians().tan();
+        assert!((measured - want).abs() < 1e-5, "{command}: {measured} vs {want}");
+    }
+}
+
+#[test]
+fn transform_face_edits_each_rebuilt_body_not_the_source_or_a_coincident_neighbour() {
+    for (command, params, count) in [
+        ("solid.pattern.rectangular", json!({"features":["Stock","Tilt"],"dir1":[1,0,0],"count1":3,"spacing1":30}), 4),
+        ("solid.mirror", json!({"features":["Tilt","Stock"],"plane":{"origin":[20,0,0],"normal":[1,0,0]}}), 3),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":"Block","name":"Stock"}));
+        run(&mut s, "solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"operation":"new","body_name":"Neighbour"}));
+        run(
+            &mut s,
+            "solid.transform_face",
+            json!({"body":"Block","face":[5,5,10],"translate":[0,0,2],"axis":[0,-1,0],"origin":[0,0,10],"angle":"45 deg","name":"Tilt"}),
+        );
+        run(&mut s, command, params);
+        no_errors(&s);
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), count, "{command}: {measured}");
+        for body in bodies {
+            // Each copy has the same area 100 and mean roof height (12 + 22)/2. The
+            // neighbour also holds the copied pick but must not receive any part of the edit.
+            let want = if body["name"] == "Neighbour" { 1000. } else { 1700. };
+            assert!((body["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-6, "{command}: {body}");
+        }
+    }
+}
+
+#[test]
+fn transform_face_on_a_placed_move_copy_is_not_applied_twice_by_a_mirror() {
+    use solidcraft_kernel::api::record::Vec3;
+
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Blank"}));
+    run(&mut s, "solid.move", json!({"bodies":["Blank"],"translate":[20,0,0],"copy":true,"name":"Duplicate"}));
+    let duplicate = s.model.state().bodies.last().unwrap().name.clone();
+    run(&mut s, "solid.transform_face", json!({"body":duplicate,"face":[30,5,5],"translate":[2,0,0],"name":"Extend"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg","origin":[0,0,0],"translate":[50,0,0],"capture":true}),
+    );
+    run(&mut s, "solid.mirror", json!({"features":["Duplicate","Extend"],"plane":"YZ","name":"Echo"}));
+    no_errors(&s);
+    let echo = s.doc.find_feature("Echo").unwrap().id;
+    let world = s.world_state().unwrap();
+    let copy = world.bodies.iter().find(|b| b.feature == echo).unwrap();
+    // The extended face is at local x=32, world y=32. The mirror changes x, not y.
+    assert!(world.body(&duplicate).unwrap().body.face_at_point(Vec3::new(45., 32., 5.)).unwrap().is_some());
+    assert!(copy.body.face_at_point(Vec3::new(-45., 32., 5.)).unwrap().is_some());
+}
+
 /// A plastic Boss keeps the history of the body it stands on (#494): the plate's faces still
 /// take attached sketches, and so does the boss's own top, which follows its height.
 #[test]
@@ -361,7 +821,7 @@ fn counterbore_floors_and_their_pattern_copies_take_a_sketch() {
 }
 
 /// The middle of the largest triangle of each flat face of the first body.
-fn flat_faces(s: &Session) -> Vec<(usize, solidcore_record::Vec3)> {
+fn flat_faces(s: &Session) -> Vec<(usize, solidcraft_kernel::api::record::Vec3)> {
     let state = s.model.state();
     let body = &state.bodies[0].body;
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
@@ -511,4 +971,199 @@ fn the_face_a_split_cuts_takes_a_sketch_and_an_offset_plane_that_follow_the_plan
             assert!((healthy(&t, &format!("OnCut{k}")).0.origin.x - 20.).abs() < 1e-9, "{tool} reopened OnCut{k}");
         }
     }
+}
+
+/// A case's wall (a block with a rib across its top) and a cover extruded above it from an
+/// offset start, cut by the wall so the rib leaves a groove across the cover's underside, with a
+/// pocket in the cover mirrored twice. Both caps of the cover lie above its sketch plane.
+fn grooved_cover() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "wall_h", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "WallSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "WallSketch", "distance": "wall_h", "name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "RibSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2, -15], "p1": [2, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "RibSketch", "distance": 1, "start_offset": "wall_h", "operation": "join", "targets": ["Body1"], "name": "Rib"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "CoverSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "CoverSketch", "distance": 5, "start_offset": "wall_h", "operation": "new_body", "name": "Cover"}));
+    run(&mut s, "solid.combine", json!({"target": "Body2", "tools": ["Body1"], "operation": "cut", "keep_tools": true, "name": "Groove"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 8], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "PocketSketch", "distance": 3, "start_offset": "wall_h + 2 mm", "operation": "cut", "targets": ["Body2"], "name": "Pocket"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Pocket"], "plane": "YZ", "name": "MirrorX"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Pocket", "MirrorX"], "plane": "XZ", "name": "MirrorY"}));
+    no_errors(&s);
+    s
+}
+
+/// Both caps of an extrude from an offset start lie on one side of its sketch plane, so their
+/// height gives both one role (`top`, numbered `top#1` and `top#2`), and the pieces of its
+/// underside the groove left are named after that shared role. Each cap also answers to the end
+/// it closes (`cap:low`, `cap:high`): the pieces take a sketch by it that keeps its attachment,
+/// without a fixed plane, and follows them when the offset changes (T-1986). The faces' names
+/// stay as they were.
+#[test]
+fn the_split_underside_of_an_extrude_from_an_offset_start_takes_a_sketch() {
+    let mut s = grooved_cover();
+    let cover = s.doc.find_feature("Cover").map(|f| f.id).unwrap();
+    let state = s.model.state();
+    let body = state.bodies.iter().find(|b| b.name == "Body2").unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    assert!(names.iter().any(|n| n == &format!("F{cover}:top#2")), "{names:?}");
+    let under: Vec<&String> = names.iter().filter(|n| n.starts_with(&format!("F{cover}:top#[")) && n.ends_with("]#1")).collect();
+    assert_eq!(under.len(), 2, "the groove splits the underside in two: {names:?}");
+
+    let faces = run(&mut s, "model.faces", json!({"body": "Body2"}));
+    let piece = |x: f64| {
+        let face = faces["faces"].as_array().unwrap().iter().find(|f| {
+            let c = &f["centroid"];
+            (c[2].as_f64().unwrap() - 10.).abs() < 1e-6 && c[0].as_f64().unwrap() * x > 0.
+        });
+        let face = face.unwrap_or_else(|| panic!("no underside piece at x {x}: {faces}"));
+        (face["index"].as_u64().unwrap(), face["point"].clone())
+    };
+    for (name, x) in [("UnderLeft", -10.), ("UnderRight", 10.)] {
+        let (index, point) = piece(x);
+        run(&mut s, "sketch.create", json!({"plane": {"body": "Body2", "face": point, "index": index}, "name": name}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (plane, certificate) = healthy(&s, name);
+        assert_eq!(certificate, Some(FaceCertificate::Lineage), "{name}");
+        let FaceAttachmentStatus::Healthy { target, .. } = status(&s, name) else { panic!("{name}") };
+        assert_eq!(target.name, format!("F{cover}:cap:low"), "{name}");
+        assert!((plane.normal().z + 1.).abs() < 1e-9 && (plane.origin.z - 10.).abs() < 1e-9, "{name}: {plane:?}");
+    }
+    sketch_on(&mut s, [0., 0., 15.], "OnTop");
+    run(&mut s, "parameters.change", json!({"name": "wall_h", "expression": "12 mm"}));
+    no_errors(&s);
+    for (name, z) in [("UnderLeft", 12.), ("UnderRight", 12.), ("OnTop", 17.)] {
+        assert!((healthy(&s, name).0.origin.z - z).abs() < 1e-9, "{name}");
+    }
+    let t = reopened(&s);
+    for (name, z) in [("UnderLeft", 12.), ("UnderRight", 12.), ("OnTop", 17.)] {
+        assert!((healthy(&t, name).0.origin.z - z).abs() < 1e-9, "{name}");
+    }
+}
+
+/// A sketch on the floor of a pocket cut from an offset start, attached while the floor was the
+/// pocket's only cap (`top`, by its height), stays on the floor when a wider pocket reaches under
+/// a boss: the pocket's start cap then shows there as a small ceiling, also named `top` (both caps
+/// lie above the sketch plane). The floor faces up and the ceiling down, so the sketch, its
+/// projection of the floor's outline and the cut it makes keep to the floor.
+#[test]
+fn a_sketch_on_a_pocket_floor_stays_there_when_the_pocket_reaches_under_a_boss() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [5, -2, 10], "length": 4, "width": 4, "height": 10, "operation": "join", "targets": ["Block"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "PocketSketch", "operation": "cut", "direction": "negative", "distance": "1 mm", "from": [0, -15, 10], "targets": ["Block"], "name": "Pocket"}),
+    );
+    sketch_on(&mut s, [-1., -1., 9.], "OnFloor");
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"faces": [[-1, -1, 9]], "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["Block"], "name": "FloorCut"}),
+    );
+    no_errors(&s);
+    let pocket = s.doc.find_feature("Pocket").map(|f| f.id).unwrap();
+    let FaceAttachmentStatus::Healthy { target, .. } = status(&s, "OnFloor") else { panic!("{:?}", status(&s, "OnFloor")) };
+    assert_eq!(target.name, format!("F{pocket}:top"), "attached while the floor was the only cap");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "5.5 mm"}));
+    no_errors(&s);
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Block").unwrap());
+    // The floor cut took the floor's name with it; the ceiling under the boss keeps the shared one.
+    assert!(names.iter().any(|n| n.starts_with(&format!("F{pocket}:top#["))), "the ceiling under the boss: {names:?}");
+    let sketch = s.doc.find_feature("OnFloor").map(|f| f.id).unwrap();
+    for t in [&s, &reopened(&s)] {
+        let (plane, _) = healthy(t, "OnFloor");
+        assert!((plane.normal().z - 1.).abs() < 1e-9 && (plane.origin.z - 9.).abs() < 1e-9, "{plane:?}");
+        // The projected outline is the floor's (the whole disc: the boss stands above it), not the
+        // ceiling's under the boss (under 2 mm²).
+        let state = t.model.state();
+        let largest = state.sketch(sketch).unwrap().profiles.iter().map(|p| p.area).fold(0., f64::max);
+        let disc = std::f64::consts::PI * 5.5 * 5.5;
+        assert!((largest - disc).abs() < 1e-6 * disc, "the floor's outline: {largest} mm², want {disc}");
+    }
+    // The block and boss, less the pocket and the floor cut under the whole floor (1.5 mm deep).
+    let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Block"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let want = 40. * 40. * 10. + 4. * 4. * 10. - 1.5 * std::f64::consts::PI * 5.5 * 5.5;
+    assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, want {want}");
+}
+
+/// A sketch attached to a piece of the low cap of an extrude from an offset start still finds that
+/// cap when the offset moves across the sketch plane, so the caps lie on both sides of it and are
+/// named `bottom` and `top` by their height: the cap answers to the end it closes wherever its
+/// start lies, and the design reopens with the sketch on it. The plate sits on a base with a rib
+/// across its top, which cuts the plate and is kept (as in `grooved_cover`), all placed by `off`.
+/// A tapered plate's caps answer to their ends too.
+#[test]
+fn a_sketch_on_a_split_low_cap_follows_it_when_the_offset_crosses_the_sketch_plane() {
+    split_low_cap_across_the_sketch_plane(None);
+    split_low_cap_across_the_sketch_plane(Some("3 deg"));
+}
+
+fn split_low_cap_across_the_sketch_plane(taper: Option<&str>) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "off", "expression": "10 mm"}));
+    let rectangle = |s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2]| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+    };
+    rectangle(&mut s, "BaseSketch", [-20., -15.], [20., 15.]);
+    run(&mut s, "solid.extrude", json!({"sketch": "BaseSketch", "distance": 5, "start_offset": "off - 5 mm", "name": "Base"}));
+    rectangle(&mut s, "RibSketch", [-2., -15.], [2., 15.]);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "RibSketch", "distance": 1, "start_offset": "off", "operation": "join", "targets": ["Body1"], "name": "Rib"}),
+    );
+    rectangle(&mut s, "PlateSketch", [-20., -15.], [20., 15.]);
+    let mut plate = json!({"sketch": "PlateSketch", "distance": 5, "start_offset": "off", "operation": "new_body", "name": "Plate"});
+    if let Some(taper) = taper {
+        plate["taper"] = json!(taper);
+    }
+    run(&mut s, "solid.extrude", plate);
+    run(&mut s, "solid.combine", json!({"target": "Body2", "tools": ["Body1"], "operation": "cut", "keep_tools": true, "name": "Groove"}));
+    no_errors(&s);
+    let plate_id = s.doc.find_feature("Plate").map(|f| f.id).unwrap();
+    let faces = run(&mut s, "model.faces", json!({"body": "Body2"}));
+    let face = faces["faces"].as_array().unwrap().iter().find(|f| {
+        let c = &f["centroid"];
+        (c[2].as_f64().unwrap() - 10.).abs() < 1e-6 && c[0].as_f64().unwrap() < 0.
+    });
+    let face = face.unwrap_or_else(|| panic!("{taper:?}: no underside piece: {faces}"));
+    let pick = json!({"body": "Body2", "face": face["point"].clone(), "index": face["index"].clone()});
+    run(&mut s, "sketch.create", json!({"plane": pick, "name": "Under"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let FaceAttachmentStatus::Healthy { target, plane, .. } = status(&s, "Under") else { panic!("{:?}", status(&s, "Under")) };
+    assert_eq!(target.name, format!("F{plate_id}:cap:low"), "{taper:?}");
+    assert!((plane.origin.z - 10.).abs() < 1e-9, "{taper:?}: {plane:?}");
+    // The plate now runs from z -2 to 3, across the sketch plane.
+    run(&mut s, "parameters.change", json!({"name": "off", "expression": "-2 mm"}));
+    no_errors(&s);
+    assert!((healthy(&s, "Under").0.origin.z + 2.).abs() < 1e-9, "{taper:?}");
+    let t = reopened(&s);
+    assert!((healthy(&t, "Under").0.origin.z + 2.).abs() < 1e-9, "{taper:?}");
 }

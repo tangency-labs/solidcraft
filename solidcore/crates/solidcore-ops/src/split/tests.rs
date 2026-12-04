@@ -13,6 +13,7 @@
 use super::*;
 use crate::make_box;
 use crate::test_corpus::{area, entry, kernel_order, operand, rel, rig, rig_fixes, valid};
+use solidcore::math::det;
 use solidcore_record::brep::Frame;
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -76,7 +77,10 @@ fn corpus_tool(t: &serde_json::Value) -> Tool {
     if let Some(p) = t.get("plane") {
         let (x, y) = (v3(&p["xaxis"]), v3(&p["yaxis"]));
         for a in [x, y] {
-            assert!((a[0].hypot(a[1]).hypot(a[2]) - 1.0).abs() < 1e-15, "{a:?}");
+            assert!(
+                (det::hypot(det::hypot(a[0], a[1]), a[2]) - 1.0).abs() < 1e-15,
+                "{a:?}"
+            );
         }
         return plane(v3(&p["origin"]), x, y, v2(&p["u"]), v2(&p["v"]));
     }
@@ -238,6 +242,145 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(split_body(&b, &ends_inside).unwrap().is_none());
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(rel(volume(&b), 1000.0) < 1e-12);
+}
+
+/// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
+/// one edge in the cube's bottom, its top, its side y = 0 or its side y = 10 and reaching over
+/// the cube elsewhere, then with all four edges in those faces (the cube's own section). An
+/// edge of the tool lying in a face is a lamina edge of the slicing sheet, with the face on
+/// both sides of it.
+#[test]
+fn body_by_a_tool_ending_in_a_face() {
+    let (b, _) = cube();
+    for (u, v) in [
+        ([-1.0, 11.0], [0.0, 11.0]),
+        ([-1.0, 11.0], [-1.0, 10.0]),
+        ([0.0, 11.0], [-1.0, 11.0]),
+        ([-1.0, 10.0], [-1.0, 11.0]),
+        ([0.0, 10.0], [0.0, 10.0]),
+    ] {
+        let tool = plane([3.0, 0.0, 0.0], Y, Z, u, v);
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("y in {u:?}, z in {v:?}: the tool cuts the cube through"));
+        valid("back", &back);
+        valid("front", &front);
+        // the plane's normal is +x: behind it x < 3
+        let (vb, vf) = (volume(&back), volume(&front));
+        assert!(
+            rel(vb, 300.0) < 1e-9 && rel(vf, 700.0) < 1e-9,
+            "y in {u:?}, z in {v:?}: {vb} + {vf}"
+        );
+        assert_eq!(back.counts().unwrap(), [6, 12, 8]);
+        assert_eq!(front.counts().unwrap(), [6, 12, 8]);
+    }
+}
+
+/// A tool that ends on edges of the body: the plane through two opposite upright edges of the
+/// 3 x 4 x 10 box, as wide as its diagonal (5). Each half is a prism on a 3-4-5 triangle, 60.
+#[test]
+fn body_by_a_tool_ending_on_edges() {
+    let b = make_box([0.0; 3], [3.0, 4.0, 10.0]).unwrap();
+    let diagonal = plane([0.0; 3], [0.6, 0.8, 0.0], Z, [0.0, 5.0], [-1.0, 11.0]);
+    let (back, front) = split_body(&b, &diagonal)
+        .unwrap()
+        .expect("the diagonal cuts the box through");
+    for part in [&back, &front] {
+        valid("half", part);
+        assert!(rel(volume(part), 60.0) < 1e-9, "{}", volume(part));
+        assert_eq!(part.counts().unwrap(), [5, 9, 6]);
+    }
+}
+
+/// A tool leaning 60 degrees on the cube's bottom and ending in it, at x = 3 leaning towards
+/// +x and at x = 7 leaning towards -x. It leaves through the top 10/√3 further on, so the
+/// cube's section on the side of the foot is a trapezium of area 30 + 50/√3.
+#[test]
+fn body_by_a_leaning_tool_ending_in_a_face() {
+    let (b, _) = cube();
+    let h = 3.0_f64.sqrt() / 2.0;
+    let foot_side = 300.0 + 500.0 / 3.0_f64.sqrt();
+    for (at, lean, behind) in [(3.0, 0.5, foot_side), (7.0, -0.5, 1000.0 - foot_side)] {
+        let tool = plane([at, 0.0, 0.0], Y, [lean, 0.0, h], [-1.0, 11.0], [0.0, 12.0]);
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the tool from x = {at} cuts the cube through"));
+        valid("back", &back);
+        valid("front", &front);
+        let (vb, vf) = (volume(&back), volume(&front));
+        assert!(
+            rel(vb, behind) < 1e-9 && rel(vf, 1000.0 - behind) < 1e-9,
+            "from x = {at}: {vb} + {vf}"
+        );
+        assert_eq!(back.counts().unwrap(), [6, 12, 8]);
+        assert_eq!(front.counts().unwrap(), [6, 12, 8]);
+    }
+}
+
+/// A tool that ends in a curved face: a plane as wide as the chord it cuts in the cylinder of
+/// radius 5 and height 10, ending in the wall on both sides. Through the axis each half is
+/// 125 π; at x = 3 (the chord from y = -4 to 4) the segment in front is 10 (25 acos(3/5) - 12).
+#[test]
+fn body_by_a_tool_ending_in_a_curved_face() {
+    let c = crate::make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let whole = 250.0 * std::f64::consts::PI;
+    let segment = 10.0 * (25.0 * 0.6_f64.acos() - 12.0);
+    for (at, half_width, in_front) in [(0.0, 5.0, whole / 2.0), (3.0, 4.0, segment)] {
+        let tool = plane(
+            [at, 0.0, 0.0],
+            Y,
+            Z,
+            [-half_width, half_width],
+            [-1.0, 11.0],
+        );
+        let (back, front) = split_body(&c, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the chord at x = {at} cuts the cylinder through"));
+        valid("back", &back);
+        valid("front", &front);
+        let (vb, vf) = (volume(&back), volume(&front));
+        assert!(
+            rel(vb, whole - in_front) < 1e-9 && rel(vf, in_front) < 1e-9,
+            "at x = {at}: {vb} + {vf}"
+        );
+        // behind the plane: the piece of the wall, the cut and two caps; two arcs, two chords
+        // and the cut's two lines on the wall
+        assert_eq!(back.counts().unwrap(), [4, 6, 4]);
+        // in front the wall holds the cylinder's seam, an edge between two faces
+        // now that the wall is open: one face, three edges (the seam and an arc split in two
+        // on either cap) and two vertices more
+        assert_eq!(front.counts().unwrap(), [5, 9, 6]);
+    }
+}
+
+/// A tool that only touches a face of the body from outside is no cut: the plane x = 3 below
+/// the cube with its edge in the bottom (right across it, or over a part of it) or above the
+/// cube with its edge in the top. Nor is one that cuts a part of the body through and ends
+/// at another it only touches from outside: a slab, a roof over it and a pillar between them,
+/// the plane x = 7 through the slab and the pillar up to the roof's underside. The roof
+/// still joins the two sides.
+#[test]
+fn body_touched_by_a_tool_from_outside_is_refused() {
+    let (b, _) = cube();
+    for (u, v) in [
+        ([-1.0, 11.0], [-5.0, 0.0]),
+        ([2.0, 8.0], [-5.0, 0.0]),
+        ([-1.0, 11.0], [10.0, 15.0]),
+    ] {
+        let tool = plane([3.0, 0.0, 0.0], Y, Z, u, v);
+        assert!(
+            split_body(&b, &tool).unwrap().is_none(),
+            "y in {u:?}, z in {v:?}"
+        );
+    }
+    let roofed = crate::boolean::union_all(vec![
+        make_box([0.0; 3], [10.0, 10.0, 4.0]).unwrap(),
+        make_box([5.0, 0.0, 4.0], [5.0, 2.0, 2.0]).unwrap(),
+        make_box([0.0, 0.0, 6.0], [10.0, 10.0, 2.0]).unwrap(),
+    ])
+    .unwrap();
+    let tool = plane([7.0, 0.0, 0.0], Y, Z, [-1.0, 11.0], [-1.0, 6.0]);
+    assert!(split_body(&roofed, &tool).unwrap().is_none());
 }
 
 /// The body split is never changed.

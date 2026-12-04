@@ -39,6 +39,7 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
                 id: "jobs".into(),
                 title: "Machining jobs".into(),
                 zones: vec![DockZone::Bottom],
+                initially_visible: true,
                 layout: Layout {
                     root: 0,
                     nodes: vec![

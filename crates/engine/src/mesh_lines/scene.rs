@@ -287,8 +287,19 @@ impl Projected {
             }
             let origin = Origin::Edge(u32::try_from(i).map_err(|_| Refused::Work)?);
             for w in edge.windows(2) {
-                if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
-                    add(*a, *b, origin)?;
+                let &[a, b] = w else { continue };
+                let Some(kept) = placed.edge_clips.get(&i) else {
+                    add(a, b, origin)?;
+                    continue;
+                };
+                let height = |point: Vec3| (point - kept.origin).dot(kept.axis);
+                let (s, t) = (height(a), height(b));
+                let first = kept.kept.partition_point(|span| span[1] < s.min(t));
+                for &[lo, hi] in kept.kept.iter().skip(first).take_while(|span| span[0] <= s.max(t)) {
+                    let (mut start, mut end) = (0.0, 1.0);
+                    if clip(&mut start, &mut end, s - lo, t - lo) && clip(&mut start, &mut end, hi - s, hi - t) {
+                        add(a + (b - a) * start, a + (b - a) * end, origin)?;
+                    }
                 }
             }
         }
@@ -319,7 +330,15 @@ impl Projected {
                 let b = shared.mesh.positions.get(edge.vertices[1] as usize).ok_or("invalid silhouette")?;
                 let triangle = named.or_else(|| shared.incident.get(edge.start).copied());
                 let face = triangle.and_then(|t| shared.mesh.tri_face.get(t)).copied().unwrap_or(0);
-                add(*a, *b, Origin::Silhouette(face))?;
+                let origin = Origin::Silhouette(face);
+                if placed.silhouette_clips.is_empty() {
+                    add(*a, *b, origin)?;
+                } else {
+                    let ranges = placed.silhouette_clips.iter().fold(vec![[0.0, 1.0]], |ranges, clip| clip.remaining(*a, *b, ranges));
+                    for [lo, hi] in ranges {
+                        add(*a + (*b - *a) * lo, *a + (*b - *a) * hi, origin)?;
+                    }
+                }
             }
         }
         Ok(Self { nodes, segments: result })
@@ -490,9 +509,25 @@ fn is_reference(scene: &Scene, owner: Owner) -> bool {
     scene.placements.get(owner.placement as usize).is_some_and(|p| p.reference)
 }
 
+/// What finds a scene's lines whatever the view: its merge tolerance, and each mesh welded, with
+/// its triangles' tree and its edges' triangles. Views of one scene share it ([`drawing_from`]).
+pub(crate) struct Index {
+    eps: f64,
+    shared: Vec<Shared>,
+}
+
 /// The lines of `scene`'s placed meshes and of the `sketch` runs, seen from `view`.
 pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Drawing, Refused> {
     let start = Instant::now();
+    let index = index(scene, sketch)?;
+    let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut drawing = drawing_from(scene, &index, sketch, view)?;
+    drawing.projection_ms += indexed_ms;
+    Ok(drawing)
+}
+
+/// The [`Index`] of `scene` drawn with the `sketch` runs.
+pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
     let scale = scene
         .placements
         .iter()
@@ -507,7 +542,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     let eps = scale * 1e-8;
     // Indexed input can have many triangles but very few positions. Bound adjacency/sort
     // scratch space as well as the retained mesh bytes before starting parallel builders.
-    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangles.len()));
+    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangle_count()));
     if unique_triangles.is_none_or(|n| n > MAX_SHARED_TRIANGLES) {
         return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
     }
@@ -522,6 +557,13 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
+    Ok(Index { eps, shared })
+}
+
+/// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]).
+pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View) -> Result<Drawing, Refused> {
+    let start = Instant::now();
+    let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
     let progress = Stage::new("dxf_projection", scene.placements.len());
     let indexed: Vec<(usize, &Placement)> = scene.placements.iter().enumerate().collect();
@@ -562,7 +604,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
         for &(a, b, owner) in *chunk {
             let is_reference = owner.is_some_and(|o| is_reference(scene, o));
             let mut query = Query {
-                shared: &shared,
+                shared,
                 scene,
                 projected: &projected,
                 instances: &instances,
@@ -613,11 +655,13 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
         progress.check()?;
         let mut budget = Budget::new(&global, &progress);
         let mut paths: Vec<Path> = Vec::new();
+        let mut whole = part.closed;
         let mut previous: Option<Vec3> = None;
         for p in &part.points {
             let b = view.project(*p)?;
             let Some(a) = previous.replace(b) else { continue };
             if xy(a).dist(xy(b)) <= eps {
+                whole = false;
                 continue;
             }
             if !claim(&count, 1, MAX_SEGMENTS) {
@@ -626,7 +670,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
             let mut covered = Coverage::default();
             if !part.on_top && !instances.nodes.is_empty() {
                 let mut query = Query {
-                    shared: &shared,
+                    shared,
                     scene,
                     projected: &projected,
                     instances: &instances,
@@ -643,10 +687,12 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
                 query.instance_node(0)?;
                 covered = query.covered;
             }
+            whole &= covered.spans.is_empty();
             let mut cursor = 0.;
             let mut emit = |lo: f64, hi: f64, hidden: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
                 if p.dist(q) <= eps {
+                    whole = false;
                     return Ok(());
                 }
                 if let Some(path) = paths.last_mut().filter(|path| path.hidden == hidden && path.points.last().is_some_and(|e| e.dist(p) <= eps)) {
@@ -655,7 +701,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
                     if !claim(&output, 1, MAX_LINES) {
                         return Err(Refused::Work);
                     }
-                    paths.push(Path { points: vec![p, q], hidden });
+                    paths.push(Path { points: vec![p, q], closed: false, hidden });
                 }
                 Ok(())
             };
@@ -665,6 +711,12 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
                 cursor = hi;
             }
             emit(cursor, 1., false)?;
+        }
+        if whole
+            && paths.len() == 1
+            && let Some(path) = paths.first_mut()
+        {
+            path.closed = true;
         }
         progress.advance(1)?;
         Ok((paths, budget.spent))
@@ -697,6 +749,42 @@ mod tests {
         c.add(0.2, 0.9).unwrap();
         c.add(0.8, 1.).unwrap();
         assert_eq!(c.spans, vec![(0., 1.)]);
+    }
+
+    #[test]
+    fn projection_keeps_closure_only_for_a_whole_source_curve() {
+        let mut scene = Scene { meshes: Vec::new(), placements: Vec::new(), triangles: 0, bytes: 0, sources: false, reference_hides_model: true };
+        let points = vec![
+            Vec3::new(-1., 3., 0.),
+            Vec3::new(4., 3., 0.),
+            Vec3::new(9., 3., 0.),
+            Vec3::new(9., 8., 0.),
+            Vec3::new(-1., 8., 0.),
+            Vec3::new(-1., 3., 0.),
+        ];
+        let view = View::orthographic(&solidcore_record::Plane::XY);
+        for closed in [false, true] {
+            let parts = [Part { points: points.clone(), closed, on_top: false }];
+            let paths = drawing(&scene, &parts, &view).unwrap().sketch;
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].closed, closed, "endpoint equality does not invent source closure");
+        }
+        scene.meshes.push(Arc::new(box_mesh()));
+        scene.placements.push(Placement {
+            mesh: 0,
+            transform: solidcraft_doc::IDENTITY,
+            visibility: Vec::new(),
+            edge_clips: std::collections::BTreeMap::new(),
+            silhouette_clips: Vec::new(),
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        });
+        let parts = [Part { points, closed: true, on_top: false }];
+        let paths = drawing(&scene, &parts, &view).unwrap().sketch;
+        assert!(paths.iter().any(|p| p.hidden));
+        assert!(paths.iter().any(|p| !p.hidden));
+        assert!(paths.iter().all(|p| !p.closed));
     }
 
     fn box_mesh() -> Mesh {
@@ -744,6 +832,8 @@ mod tests {
             placements.push(Placement {
                 mesh: 0,
                 transform,
+                edge_clips: Default::default(),
+                silhouette_clips: Vec::new(),
                 visibility: vec![true; mesh.edges.len()],
                 tangent: Vec::new(),
                 joins: Vec::new(),
@@ -807,6 +897,8 @@ mod tests {
             placements: vec![Placement {
                 mesh: 0,
                 transform: solidcraft_doc::IDENTITY,
+                edge_clips: Default::default(),
+                silhouette_clips: Vec::new(),
                 visibility: Vec::new(),
                 tangent: Vec::new(),
                 joins: Vec::new(),
@@ -852,6 +944,8 @@ mod tests {
             .map(|i| Placement {
                 mesh: 0,
                 transform: solidcraft_doc::rigid(Vec3::new((i % 10) as f64 * 20., (i / 10) as f64 * 20., 0.), Vec3::ZERO, Vec3::Z, 0.),
+                edge_clips: Default::default(),
+                silhouette_clips: Vec::new(),
                 visibility: vec![true; 4],
                 tangent: Vec::new(),
                 joins: Vec::new(),

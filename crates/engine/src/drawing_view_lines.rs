@@ -103,6 +103,8 @@ pub struct Stats {
     pub segments: usize,
     /// Bodies the view prepared for its exact lines; an earlier view of its sheet lent it the rest.
     pub prepared: usize,
+    /// Scenes the view had `hlr` draw for its exact lines; it took the rest as drawn before.
+    pub scenes: usize,
     pub prepare_ms: f64,
     pub projection_ms: f64,
     pub occlusion_ms: f64,
@@ -161,14 +163,16 @@ fn lines_with(
         return Err(bad(cmd, ONE_NAME));
     }
     // The edges a view draws are the display mesh's, the same rule the mesh projection follows.
-    let ask = Ask { tangent_edges: request.tangent_edges, sources: true };
-    let drawn = exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.mesh(), ask), prepared)
-        .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
+    let ask = Ask { tangent_edges: request.tangent_edges, sources: true, tangent_joins: true };
+    let drawn =
+        exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask), prepared)
+            .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
     let mut made = Made { uncertain: drawn.uncertain, split_edges: drawn.split.len(), ..Made::default() };
     let split: BTreeSet<(usize, usize)> = drawn.split.into_iter().collect();
     let mut stats = Stats {
         bodies: placed.len(),
         prepared: drawn.prepared,
+        scenes: drawn.scenes,
         prepare_ms: drawn.prepare_ms,
         projection_ms: drawn.projection_ms,
         occlusion_ms: drawn.occlusion_ms,
@@ -197,7 +201,7 @@ fn lines_with(
             let body = owner.placement as usize;
             from_mesh.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if split.contains(&(body, edge as usize)))
         };
-        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, cmd)?;
+        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
         out.extend(meshed.lines);
         covered += meshed.covered;
         stats = Stats {
@@ -222,7 +226,9 @@ fn lines_with(
 
 /// The lines the mesh projection draws whose owners `keep` takes, each tested against every shown
 /// body's mesh, with what was covered and what it cost. `model_chord_mm` is the chord the meshes
-/// are asked for.
+/// are asked for; they come from `prepared` when the view before asked for the same ones, and stay
+/// there for the next.
+#[allow(clippy::too_many_arguments)]
 fn meshed(
     s: &Session,
     shown: &ShownSet,
@@ -230,20 +236,19 @@ fn meshed(
     request: &LineRequest,
     model_chord_mm: f64,
     keep: &dyn Fn(Owner) -> bool,
+    prepared: &mut PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
-    let mut scene = mesh_lines::prepare(
-        s,
-        &shown.state,
-        cmd,
-        model_chord_mm,
-        Ask { tangent_edges, sources: true },
-        |b| names.contains(b.name.as_str()),
-        refused,
-    )?;
+    let of = exact::MeshesOf { bodies: shown.bodies.iter().map(|b| b.index).collect(), chord: model_chord_mm.to_bits(), tangent_edges };
+    let (mut scene, index) = prepared.meshes(&shown.state, of, || {
+        let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
+        let scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
+        let index = mesh_lines::index(&scene, &[]).map_err(|e| bad(cmd, refused(e)))?;
+        Ok((scene, index))
+    })?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     if scene.placements.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -251,11 +256,26 @@ fn meshed(
     // The scene places the shown bodies in the shown set's order, one placement each.
     for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
         placement.reference = body.reference;
+        if let Some(omit) = shown.section_edges.get(&body.index) {
+            omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
+            for edge in &omit.omitted {
+                if let Some(slot) = placement.visibility.get_mut(*edge) {
+                    *slot = false;
+                }
+            }
+            placement.edge_clips.clone_from(&omit.partial);
+            placement.silhouette_clips.clone_from(&omit.silhouettes);
+            // Treat the suppressed joins as accounted for so the mesh cannot draw them again
+            // as silhouettes where a face of the cut is seen edge-on.
+            placement.joins.extend(&omit.faces);
+            placement.joins.sort_unstable();
+            placement.joins.dedup();
+        }
     }
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
-    let drawing = mesh_lines::drawing(&scene, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
+    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {
@@ -343,6 +363,9 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
     let stroke = |piece: &Piece, width_mm: f64| {
         let path: Vec<Seg2> = piece.path.iter().copied().filter_map(drawable).collect();
+        if omit_short_stroke(&piece.path, &path) {
+            return None;
+        }
         let ends_meet = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= EPS);
         // One straight line never closes on itself, however short.
         let closed = ends_meet && !matches!(path.as_slice(), [Seg2::Line { .. }]);
@@ -390,6 +413,23 @@ pub(super) fn chain_dashes_mm(dots: usize, group: LineGroup) -> Vec<f64> {
 /// started so the first long dash is centred on the line's middle.
 pub(super) fn chain_line(dots: usize, group: LineGroup, length_mm: f64) -> Dashes {
     centred(chain_dashes_mm(dots, group), length_mm)
+}
+
+/// Paper length below which a whole stroke is a crossing spur, not an edge. The spurs seen are
+/// single lines of about 1e-6 mm; ISO 128's thinnest line is 0.13 mm wide.
+const MIN_PAPER_STROKE_MM: f64 = 1e-4;
+
+/// Whether a stroke is under [`MIN_PAPER_STROKE_MM`] long and so left out. Segments of a longer path
+/// stay. An arc too short to sweep is still its chord, which the line tests keep.
+fn omit_short_stroke(raw: &[Seg2], path: &[Seg2]) -> bool {
+    let len: f64 = path.iter().map(Seg2::length).sum();
+    if len.is_finite() && len >= MIN_PAPER_STROKE_MM {
+        return false;
+    }
+    !matches!(
+        raw,
+        [Seg2::Arc { radius, sweep, .. }] if radius.is_finite() && sweep.is_finite() && (radius.abs() < EPS || sweep.abs() < EPS)
+    )
 }
 
 /// `lengths_mm` started where a line `length_mm` long has its first, long dash at its middle. A
@@ -475,22 +515,40 @@ fn one_arc(pieces: &[PlanarPiece]) -> Option<Seg2> {
     Some(Seg2::Arc { center, radius, start, sweep })
 }
 
-/// Whether the arc `next` goes on along the circle of the arc `last` from where it ends, each
-/// `(center, radius, start, sweep)`: centre and radius to 1e-9 of the radius, the start to 1e-9.
-pub(super) fn continues((center, radius, start, sweep): (Vec2, f64, f64, f64), (c, r, s, _): (Vec2, f64, f64, f64)) -> bool {
+/// Whether the arc `next` goes on along the circle of the arc `last` from where it ends, in the same
+/// sweep direction. Each is `(center, radius, start, sweep)`: centre and radius to 1e-9 of the
+/// radius, the start to 1e-9. Both sweeps are finite and `sweep * turn > 0`; a product, not `signum`:
+/// `0.0_f64.signum()` is `1.0`, so a zero sweep would look positive. Opposite signs, zero, NaN or
+/// infinity do not continue.
+pub(super) fn continues((center, radius, start, sweep): (Vec2, f64, f64, f64), (c, r, s, turn): (Vec2, f64, f64, f64)) -> bool {
     let on_from_last = (start + sweep - s).rem_euclid(std::f64::consts::TAU);
     let on_from_last = on_from_last.min(std::f64::consts::TAU - on_from_last);
-    c.dist(center) <= radius * 1e-9 && (r - radius).abs() <= radius * 1e-9 && on_from_last <= 1e-9
+    sweep.is_finite()
+        && turn.is_finite()
+        && sweep * turn > 0.0
+        && c.dist(center) <= radius * 1e-9
+        && (r - radius).abs() <= radius * 1e-9
+        && on_from_last <= 1e-9
 }
 
-/// The sweep of an arc of `sweep` and the arc of `turn` that [`continues`] it, joined: `None` past a
-/// whole turn. Each joint is only within 1e-9 of the last arc's end, so the rounded sum of the pieces'
-/// sweeps can fall either side of a whole turn when they close the circle; a sum within 1e-9 of one
-/// is the whole turn, exactly ±2π, as a circle's own sweep is (#212).
+/// The sweep of an arc of `sweep` and the arc of `turn` that [`continues`] it, joined. `None` when
+/// either sweep is not finite, they oppose or either is zero (`sweep * turn <= 0`), the sum is not
+/// finite, or it is past a whole turn. Each joint is only within 1e-9 of the last arc's end, so the
+/// rounded sum of the pieces' sweeps can fall either side of a whole turn when they close the circle;
+/// a sum within 1e-9 of one is the whole turn, exactly ±2π, as a circle's own sweep is (#212).
+/// `(2π ± 1e-9) - 2π` rounds just past 1e-9, so the window allows one ulp of 2π.
 pub(super) fn joined_sweep(sweep: f64, turn: f64) -> Option<f64> {
+    if !(sweep.is_finite() && turn.is_finite() && sweep * turn > 0.0) {
+        return None;
+    }
     let full = std::f64::consts::TAU;
     let sum = sweep + turn;
-    if (sum.abs() - full).abs() <= 1e-9 {
+    if !sum.is_finite() {
+        return None;
+    }
+    // `(full ± 1e-9) - full` is 1e-9 plus about 8e-17; one ulp of a full turn covers it, 1e-8 does not.
+    let near_full = 1e-9 + (full.next_up() - full);
+    if (sum.abs() - full).abs() <= near_full {
         return Some(full.copysign(sum));
     }
     (sum.abs() < full).then_some(sum)
@@ -903,7 +961,7 @@ mod tests {
     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
         let (set, frame, request) = asked(s, view, tangent_edges);
         let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
-        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         (exact, mesh)
     }
 
@@ -931,7 +989,7 @@ mod tests {
         let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
-        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
     }
 
@@ -969,7 +1027,14 @@ mod tests {
     fn a_view_without_a_parts_first_copy_prepares_the_next() {
         let (s, _) = crate::drawing_scene::tests::two_cubes();
         let (both, frame, request) = asked(&s, solidcraft_geom::drawing_view::NamedView::Front, false);
-        let second = ShownSet { state: both.state.clone(), bodies: both.bodies[1..].to_vec(), uncut: None, cut: Default::default() };
+        let second = ShownSet {
+            state: both.state.clone(),
+            bodies: both.bodies[1..].to_vec(),
+            uncut: None,
+            closed: None,
+            cut: Default::default(),
+            section_edges: Default::default(),
+        };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();
         let all = drawn(&both, &mut prepared);
@@ -1003,7 +1068,7 @@ mod tests {
     /// view treats tangent edges: a block in iso, a plate with a hole from the top (its upright edges
     /// seen end on), a box with a rounded edge and a cylinder in iso, a block whose front face is
     /// split, and a prism whose front bends by 0.2°, a join too smooth to show in the shading that
-    /// `hlr` still draws. Each is drawn exact. The same edges are seen; an edge only hidden is one the
+    /// `hlr` still draws. The round's edges and the bend are tangent edges, the split is not. Each is drawn exact. The same edges are seen; an edge only hidden is one the
     /// mesh draws too (the mesh also keeps a hidden stretch under a visible one, which `hlr` leaves
     /// out as covered).
     #[test]
@@ -1046,8 +1111,14 @@ mod tests {
                 assert!(edges(&exact, None).is_subset(&edges(&mesh, None)), "{name}, tangent edges {tangent_edges}");
                 drawn.push(edges(&exact, None).len());
             }
-            // The crease is the one edge the view draws only with tangent edges.
-            assert_eq!(drawn[1] - drawn[0], usize::from(name == "creased"), "{name}: {drawn:?}");
+            // The view draws only with tangent edges the crease, too slight to see, and the round's
+            // two edges, where it meets the top and the side tangentially (#24560).
+            let tangent = match name {
+                "creased" => 1,
+                "rounded" => 2,
+                _ => 0,
+            };
+            assert_eq!(drawn[1] - drawn[0], tangent, "{name}: {drawn:?}");
         }
     }
 

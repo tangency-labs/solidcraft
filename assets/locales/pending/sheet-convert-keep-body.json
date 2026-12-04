@@ -1,0 +1,30 @@
+{
+  "ar": {
+    "sheet.convert.keep_body": "الإبقاء على الجسم الأصلي",
+    "sheet.convert.keep_body_hint": "يبقى الجسم كما هو، وتصبح الصفائح المعدنية جسمًا جديدًا. استخدم جسمًا واحدًا قالبًا لعدة أجزاء من الصفائح المعدنية."
+  },
+  "de": {
+    "sheet.convert.keep_body": "Originalkörper behalten",
+    "sheet.convert.keep_body_hint": "Der Körper bleibt unverändert, und das Blech wird ein neuer Körper. So dient ein Körper als Vorlage für mehrere Blechteile."
+  },
+  "en": {
+    "sheet.convert.keep_body": "Keep Original Body",
+    "sheet.convert.keep_body_hint": "The body stays as it is and the sheet metal is a new body. Use one body as the template for several sheet metal parts."
+  },
+  "he": {
+    "sheet.convert.keep_body": "שמירת הגוף המקורי",
+    "sheet.convert.keep_body_hint": "הגוף נשאר כפי שהוא, והפח הופך לגוף חדש. השתמשו בגוף אחד כתבנית לכמה חלקי פח."
+  },
+  "ja": {
+    "sheet.convert.keep_body": "元のボディを保持",
+    "sheet.convert.keep_body_hint": "ボディはそのまま残り、板金は新しいボディになります。1 つのボディを複数の板金部品のテンプレートとして使えます。"
+  },
+  "vi": {
+    "sheet.convert.keep_body": "Giữ lại thân khối gốc",
+    "sheet.convert.keep_body_hint": "Thân khối được giữ nguyên và kim loại tấm là một thân khối mới. Dùng một thân khối làm mẫu cho nhiều chi tiết kim loại tấm."
+  },
+  "zh": {
+    "sheet.convert.keep_body": "保留原始实体",
+    "sheet.convert.keep_body_hint": "实体保持不变，钣金成为一个新实体。可将一个实体用作多个钣金零件的模板。"
+  }
+}
