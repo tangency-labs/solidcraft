@@ -39,6 +39,7 @@ pub mod drawing;
 pub mod drawing_view;
 mod driven_own;
 pub mod end_cap;
+pub mod end_plate;
 mod envelope;
 mod eval;
 pub mod expr;
