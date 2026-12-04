@@ -199,6 +199,22 @@ pub enum Asm {
         /// Compute's check under way (its reply lands here).
         check: Option<Check>,
     },
+    /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
+    SocketReach {
+        /// The socket's outside diameter and the length checked, as typed.
+        diameter: String,
+        length: String,
+        /// From the other side of the edge.
+        flip: bool,
+        result: Option<Value>,
+        /// The socket's space, then the part of each blocking body in it, in world placement.
+        shown: Vec<Mesh>,
+        /// The picks the result is for.
+        of: Vec<Sel>,
+        /// The diameter, length and flip the result, or the check under way, is for.
+        asked: (String, String, bool),
+        check: Option<Check>,
+    },
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
     Trace(Box<TraceForm>),
 }
@@ -462,6 +478,7 @@ impl Asm {
             Asm::Cam(_) => "CAM",
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
+            Asm::SocketReach { .. } => "SOCKET REACH",
             Asm::Trace(_) => "MOTION TRACE",
         }
     }
@@ -518,6 +535,19 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "inspect.interference" => (
             Asm::Interference { result: None, overlaps: Vec::new(), of: Vec::new(), clearance: "0".into(), check: None },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
+        ),
+        "inspect.socket_reach" => (
+            Asm::SocketReach {
+                diameter: crate::length_input::model(&s.doc, 19.0),
+                length: crate::length_input::model(&s.doc, 30.0),
+                flip: false,
+                result: None,
+                shown: Vec::new(),
+                of: Vec::new(),
+                asked: Default::default(),
+                check: None,
+            },
+            vec![SelInput::new("Circular edge", EDGES, false), SelInput::new("Bodies to ignore", BODIES, true)],
         ),
         _ => return None,
     };
@@ -693,6 +723,19 @@ fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
         kind: SnapKind::FaceCenter,
         param: param.clone(),
     })
+}
+
+/// Joint Origin's Mode, above the picks: each mode has its own (a snap, or two faces and a snap
+/// between them).
+pub(crate) fn joint_origin_mode_row(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
+    let Kind::Assembly(Asm::JointOrigin { between_faces, .. }) = &mut d.kind else { return };
+    let mut mode = usize::from(*between_faces);
+    let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
+    host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
+    if (mode == 1) != *between_faces {
+        *between_faces = mode == 1;
+        sync_joint_origin_inputs(app, *between_faces, &mut d.inputs, &mut d.active);
+    }
 }
 
 fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Vec<SelInput>, active: &mut usize) {
@@ -2133,14 +2176,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 host.request_frame_after(std::time::Duration::from_millis(30));
             }
         }
-        Asm::JointOrigin { name, frame, between_faces, .. } => {
-            let mut mode = usize::from(*between_faces);
-            let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
-            host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
-            if (mode == 1) != *between_faces {
-                *between_faces = mode == 1;
-                sync_joint_origin_inputs(app, *between_faces, inputs, active);
-            }
+        Asm::JointOrigin { name, frame, .. } => {
+            // Its Mode stands above the picks it chooses (`joint_origin_mode_row`).
             enter |= host.show([
                 Field::text("origin_name", "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")),
                 Field::toggle("robot_frame", "Export as a robot frame", frame),
@@ -2340,11 +2377,168 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 && let Some(r) = result.as_ref()
             {
                 interference_rows(app, host, r);
+                if let Some(text) = interference_csv(r) {
+                    let mut copy = false;
+                    host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
+                    if copy {
+                        app.clipboard_text = Some(text);
+                        app.set_status(tr!("dialog.interference_csv_copied"), false);
+                    }
+                }
+            }
+        }
+        Asm::SocketReach { diameter, length, flip, result, shown, of, asked, check } => {
+            let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
+            if let Some(c) = check.take() {
+                match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
+                    Ok(None) => {
+                        *check = Some(c);
+                        host.request_frame_after(std::time::Duration::from_millis(100));
+                    }
+                    // Shown unless the design changed meanwhile, as Interference's.
+                    Ok(Some((r, m))) => {
+                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                            (*result, *shown, *of) = (Some(r), m, c.of);
+                        }
+                        host.request_frame_after(std::time::Duration::ZERO);
+                    }
+                    Err(()) => {}
+                }
+            }
+            enter |= host.show([Field::expr("diameter", "Diameter", diameter, ""), Field::expr("length", "Length", length, "")]);
+            enter |= host.show([Field::toggle("flip", "Flip", flip)]);
+            // A result for other picks, another diameter, length or side is not this socket's:
+            // dropped with its shapes, so the dialog never shows it beside inputs it wasn't for.
+            let stale = result.is_some() && (*of != picked || *asked != (diameter.clone(), length.clone(), *flip));
+            if stale {
+                (*result, *shown) = (None, Vec::new());
+            }
+            let mut action = false;
+            let label = if let Some(started) = check.as_ref().map(|c| c.started) {
+                let seconds = ((crate::now_ms() - started) / 1000.0).floor().max(0.0);
+                host.show([Field::hint("socket_reach_running", &tr!("dialog.computing", seconds = &format!("{seconds:.0}")))]);
+                tr!("ui.cancel")
+            } else if stale {
+                tr!("dialog.compute_again")
+            } else {
+                tr!("dialog.compute")
+            };
+            host.show([Field::action("socket_reach_check", label, true, &mut action)]);
+            if action {
+                if check.is_some() {
+                    *check = None;
+                } else {
+                    (*result, *shown) = (None, Vec::new());
+                    *asked = (diameter.clone(), length.clone(), *flip);
+                    *check = Some(socket_reach(app, inputs, diameter, length, *flip));
+                }
+                host.request_frame_after(std::time::Duration::ZERO);
+            }
+            if check.is_none()
+                && let Some(r) = result.as_ref()
+            {
+                socket_reach_rows(app, host, r);
             }
         }
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
+}
+
+/// Socket Reach's check for the picked edge, off the window thread as Interference's.
+fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
+    let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
+    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
+        Sel::Edge { point, .. } => Some(*point),
+        _ => None,
+    });
+    let ignore: Vec<String> = inputs.get(1).map(|i| i.items.body_names()).unwrap_or_default();
+    let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
+    let size = |text: &str| crate::prefs::parse_length_mm(text, scale).filter(|v| *v > 0.0);
+    let reply = match (edge, size(diameter), size(length)) {
+        (None, ..) => (json!({ "error": solidcraft_ui_text::tr("dialog.socket_reach_pick") }), Vec::new()),
+        (Some(_), None, _) | (Some(_), _, None) => (json!({ "error": solidcraft_ui_text::tr("dialog.socket_reach_sizes") }), Vec::new()),
+        (Some(at), Some(d), Some(l)) => {
+            let p = json!({ "edge": pt(at), "diameter": d, "length": l, "flip": flip, "ignore": ignore });
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.apply_off_thread.is_some() {
+                let (ahead, world, out, params) =
+                    (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let spawned = solidcraft_engine::kernel::kernel_thread("socket reach").spawn(move || {
+                    let r = socket_reach_now(ahead, &world, params);
+                    if let Ok(mut slot) = out.lock() {
+                        *slot = Some(r);
+                    }
+                });
+                if spawned.is_ok() {
+                    return check;
+                }
+            }
+            socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+        }
+    };
+    if let Ok(mut slot) = check.reply.lock() {
+        *slot = Some(reply);
+    }
+    check
+}
+
+/// `inspect.socket_reach` with `p` on a copy of the session; the socket's space and the part of
+/// each blocking body in it, meshed in world placement for the view only.
+fn socket_reach_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::ModelState, p: Value) -> (Value, Vec<Mesh>) {
+    use solidcraft_engine::kernel;
+    let r = match ahead.replies(&[("inspect.socket_reach".to_string(), p)]).pop() {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => return (json!({ "error": e.to_string() }), Vec::new()),
+        None => return (json!({}), Vec::new()),
+    };
+    let v = |key: &str| -> Option<Vec3> {
+        let a = r.get(key)?.as_array()?;
+        Some(Vec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+    };
+    let (Some(origin), Some(direction), Some(d), Some(l)) = (v("origin"), v("direction"), r["diameter_mm"].as_f64(), r["length_mm"].as_f64()) else {
+        return (r, Vec::new());
+    };
+    let Ok(space) = kernel::cylinder(origin, direction, d / 2.0, l) else { return (r, Vec::new()) };
+    let blockers: Vec<_> = r["blocked"].as_array().into_iter().flatten().filter_map(|b| world.body(b["body"].as_str()?)).collect();
+    let tolerance = |b: &kernel::Body| kernel::MeshTolerance::chord((b.size() * 2e-3).max(1e-3));
+    let mut meshes: Vec<Mesh> = space.mesh(&tolerance(&space)).into_iter().collect();
+    meshes.extend(
+        kernel::map_with_local_pools(&blockers, usize::MAX, |b| {
+            let Some(o) = kernel::boolean(&b.body, &space, kernel::BoolOp::Intersect)? else { return Ok(None) };
+            o.mesh(&tolerance(&o)).map(Some)
+        })
+        .into_iter()
+        .filter_map(|m| m.ok().flatten()),
+    );
+    (r, meshes)
+}
+
+/// Socket Reach's result: clear, or the bodies in the socket's way and how much of it each takes.
+fn socket_reach_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+    if let Some(e) = r.get("error").and_then(Value::as_str) {
+        host.show([Field::error_status("socket_reach_error", e)]);
+        return;
+    }
+    let list = |key: &str| r[key].as_array().map_or(Vec::new(), |a| a.iter().collect::<Vec<&Value>>());
+    let (blocked, unchecked) = (list("blocked"), list("unchecked"));
+    if blocked.is_empty() {
+        // Clear only as the check says so; with bodies left unchecked it says so instead.
+        if r["clear"].as_bool() == Some(true) {
+            host.show([Field::hint("socket_reach_clear", tr!("dialog.socket_reach_clear"))]);
+        } else if !unchecked.is_empty() {
+            host.show([Field::warning("socket_reach_incomplete", tr!("dialog.socket_reach_incomplete"))]);
+        }
+    }
+    for (i, b) in blocked.iter().enumerate() {
+        let from = crate::prefs::show_mm(app, b["from_mm"].as_f64().unwrap_or(0.0), 1);
+        let text = tr!("dialog.socket_reach_blocks", from = &from);
+        host.show([Field::value(&format!("socket_reach_block_{i}"), b["body"].as_str().unwrap_or(""), &text)]);
+    }
+    for (i, u) in unchecked.iter().enumerate() {
+        host.show([Field::value(&format!("socket_reach_unchecked_{i}"), u["body"].as_str().unwrap_or(""), u["reason"].as_str().unwrap_or(""))]);
+    }
 }
 
 fn capital(s: &str) -> String {
@@ -2589,6 +2783,36 @@ fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mes
     .into_iter()
     .filter_map(|m| m.ok().flatten())
     .collect()
+}
+
+/// The pairs an `inspect.clearance` reply lists, as CSV for a spreadsheet (#26225): the
+/// overlaps, then those closer than the clearance, then those not checked, in millimetres whatever
+/// the design shows. `None` when there are none.
+fn interference_csv(r: &Value) -> Option<String> {
+    use solidcraft_engine::doc::csv::quoted;
+    let number = |v: &Value| v.as_f64().map(|n| n.to_string()).unwrap_or_default();
+    let mut out = String::from("result,body_a,body_b,volume_mm3,distance_mm,x_mm,y_mm,z_mm,reason\n");
+    let mut rows = 0;
+    for (key, result, at) in [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("unchecked", "not checked", "")] {
+        for hit in r[key].as_array().into_iter().flatten() {
+            let text = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
+            let fields = [
+                result.to_string(),
+                text("a"),
+                text("b"),
+                number(&hit["volume_mm3"]),
+                number(&hit["distance_mm"]),
+                number(&hit[at][0]),
+                number(&hit[at][1]),
+                number(&hit[at][2]),
+                text("reason"),
+            ];
+            out.push_str(&fields.map(|f| quoted(&f)).join(","));
+            out.push('\n');
+            rows += 1;
+        }
+    }
+    (rows > 0).then_some(out)
 }
 
 fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
@@ -3571,7 +3795,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
-        Asm::Interference { .. } => Vec::new(),
+        Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
 }
@@ -3768,6 +3992,32 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
 
 /// Snap glyphs under the cursor and at the picked origins; the overlap of an interference.
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    /// A mesh's front faces in `colour` at `alpha`, shaded by how they face the view.
+    fn shaded_mesh(painter: &egui::Painter, proj: &Proj, m: &Mesh, colour: Color32, alpha: u8) {
+        let back = proj.cam.back();
+        let mut em = egui::Mesh::default();
+        for tri in &m.triangles {
+            let Some(ps) = m.tri(tri) else { continue };
+            let Some(n) = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalized() else { continue };
+            let facing = n.dot(back);
+            if facing <= 0.0 {
+                continue;
+            }
+            let k = 0.55 + 0.45 * facing;
+            let shade = |c: u8| (f64::from(c) * k) as u8;
+            let fill = Color32::from_rgba_unmultiplied(shade(colour.r()), shade(colour.g()), shade(colour.b()), alpha);
+            let sp: Vec<Pos2> = ps.iter().filter_map(|p| proj.to_screen(*p)).collect();
+            if sp.len() == 3 {
+                let base = em.vertices.len() as u32;
+                for p in sp {
+                    em.colored_vertex(p, fill);
+                }
+                em.add_triangle(base, base + 1, base + 2);
+            }
+        }
+        painter.add(egui::Shape::mesh(em));
+    }
+
     // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
     // from Component 2's); the arrows show the same axes.
     let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
@@ -3792,31 +4042,19 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     let t = Tokens::get();
     let Kind::Assembly(k) = &mut d.kind else { return };
     if let Asm::Interference { overlaps, .. } = k {
-        // Front faces only, shaded by how they face the view.
-        let back = proj.cam.back();
         for m in overlaps.iter() {
-            let mut em = egui::Mesh::default();
-            for tri in &m.triangles {
-                let Some(ps) = m.tri(tri) else { continue };
-                let Some(n) = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalized() else { continue };
-                let facing = n.dot(back);
-                if facing <= 0.0 {
-                    continue;
-                }
-                let k = 0.55 + 0.45 * facing;
-                let shade = |c: u8| (f64::from(c) * k) as u8;
-                let ic = t.interference;
-                let fill = Color32::from_rgba_unmultiplied(shade(ic.r()), shade(ic.g()), shade(ic.b()), 210);
-                let sp: Vec<Pos2> = ps.iter().filter_map(|p| proj.to_screen(*p)).collect();
-                if sp.len() == 3 {
-                    let base = em.vertices.len() as u32;
-                    for p in sp {
-                        em.colored_vertex(p, fill);
-                    }
-                    em.add_triangle(base, base + 1, base + 2);
-                }
+            shaded_mesh(painter, proj, m, t.interference, 210);
+        }
+        return;
+    }
+    // The socket's space, see-through, then the parts of the bodies in its way.
+    if let Asm::SocketReach { shown, .. } = k {
+        for (i, m) in shown.iter().enumerate() {
+            if i == 0 {
+                shaded_mesh(painter, proj, m, t.accent, 70);
+            } else {
+                shaded_mesh(painter, proj, m, t.interference, 210);
             }
-            painter.add(egui::Shape::mesh(em));
         }
         return;
     }
@@ -4045,12 +4283,20 @@ pub fn open_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     if tagged { crate::dialogs_constrain::edit_constraint(app, id) } else { edit_joint(app, id) }
 }
 
-/// A joint's menu (timeline and browser): Edit, Drive, Suppress, Delete.
+/// The joint menu's Rename. The menu's owner starts it, because only the owner knows where the
+/// joint's name is drawn (`run_joint_menu_item` leaves it alone).
+pub(crate) const JOINT_MENU_RENAME: &str = "joint_menu.rename";
+
+/// A joint's menu (timeline and browser): Edit, Rename, Drive, Suppress, Delete.
 pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, JointKind, bool)) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let tagged = app.session.doc.assembly.joints.iter().any(|j| j.id == id && j.constraint.is_some());
     let edit = if tagged { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
-    let mut items = vec![Item::action("joint_menu.edit", edit, "edit")];
+    let mut items = vec![
+        Item::action("joint_menu.edit", edit, "edit"),
+        // F2 renames the picked joint too, and a right-click picks it (#15331).
+        Item::action(JOINT_MENU_RENAME, solidcraft_ui_text::tr_label("Rename"), "rename").key("F2"),
+    ];
     if kind != JointKind::Rigid {
         items.push(Item::action("joint_menu.drive", solidcraft_ui_text::tr_label("Drive Joint"), "joint"));
     }
@@ -4265,7 +4511,12 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
         if crate::ui_kit::Menu::context_active(&resp) {
             let items = joint_menu_items(app, (id, kind, suppressed));
             if let Some(picked) = crate::ui_kit::Menu::context_items(&resp, &items) {
-                run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                if picked.id == JOINT_MENU_RENAME {
+                    // A chip has no name to edit in place: the Rename box F2 opens.
+                    crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Joint(id), br.left_bottom());
+                } else {
+                    run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                }
             }
         }
         x += 32.0;
@@ -4350,18 +4601,32 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
             if suppressed { t.text_dim } else { t.text },
         );
         let response = response.backing_on_hover_text(format!("{name}  ({kind:?} joint)\nDouble-click to edit · right-click for more"));
+        // A slower second click on the name renames the joint in its row, as in the browser
+        // (`row_rename`).
+        let row = egui::Id::unique(("history_joint_row", id));
+        let click = crate::row_rename::slow_click(ui, row, response.clicked(), response.clicked(), response.double_clicked(), true);
         if response.double_clicked() {
             open = open_joint(app, id);
-        } else if response.clicked() {
+        } else if click.rename {
+            app.tree.picked_joints = vec![id];
+            crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
+        } else if click.clicked {
             pick_joint(app, id, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
+        let label = egui::Rect::from_min_max(egui::pos2(icon.right() + 7.0, rect.top() + 1.0), egui::pos2(rect.right() - 3.0, rect.bottom() - 1.0));
+        crate::row_rename::editor(app, ui, row, label, &format!("history-joint-rename:{name}"));
         if response.secondary_clicked() && !app.tree.picked_joints.contains(&id) {
             pick_joint(app, id, false);
         }
         if crate::ui_kit::Menu::context_active(&response) {
             let items = joint_menu_items(app, (id, kind, suppressed));
             if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &items) {
-                run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                if picked.id == JOINT_MENU_RENAME {
+                    // The menu's Rename edits the name in the row, as a slow second click does.
+                    crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
+                } else {
+                    run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                }
             }
         }
     }
@@ -4671,6 +4936,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
                 label: &j.name,
                 secondary: &j.other,
                 name: true,
+                rename: true,
                 selected,
                 dim: j.suppressed || !visible || !folder_shown,
                 ..Default::default()
@@ -4684,12 +4950,16 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         }
         if r.eye {
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
-        } else if r.clicked {
+        // The slower second click on the only selected joint renames it and keeps it selected.
+        } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
             pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
-        if r.double {
+        if r.slow_rename {
+            crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
+        } else if r.double {
             dialog = open_joint(app, id);
         }
+        crate::browser::inline_rename(app, rows.ui(), r.name_at(), &j.name);
         if let Some(at) = r.secondary {
             if !app.tree.picked_joints.contains(&id) {
                 pick_joint(app, id, false);

@@ -305,10 +305,12 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog) {
     d.op_auto.set = Some(now);
 }
 
-/// Where a pick in an Operation row is noted for the next [`update`].
+/// Where a pick in an Operation row is noted for the next [`update`]. A Join, Cut or Intersect
+/// shows Target Bodies right under the row.
 pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
     let mut picked = false;
-    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked)]);
+    let reveals = [crate::dialogs::targets::TARGETS];
+    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked).reveals(&reveals)]);
     auto.picked |= picked;
     picked
 }

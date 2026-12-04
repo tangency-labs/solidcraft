@@ -24,7 +24,7 @@ fn corner(edges: &[&str]) -> ModelPoint {
         origin_feature: FEATURE,
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
-        end_of_first: false,
+        end_of_first: None,
         path: Vec::new(),
     }
 }
@@ -519,6 +519,40 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
+}
+
+/// Fractional inches change a length only where the unit is the inch. The decimal format, and
+/// every other unit and an angle under the fractional one, read exactly as `reading_label` does.
+#[test]
+fn fractional_inches_apply_to_inch_lengths_only() {
+    use crate::drawing::length_format::LengthFormat::{Decimal, FractionalInch};
+    let sixteenths = FractionalInch { denominator: 16 };
+    let inch_and_three_eighths = 34.925;
+    assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
+    assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    // Everything else is the decimal it was.
+    for (kind, value, units, decimals) in [
+        (LabelKind::Length, inch_and_three_eighths, "mm", 2),
+        (LabelKind::Length, inch_and_three_eighths, "cm", 1),
+        (LabelKind::Length, inch_and_three_eighths, "ft", 4),
+        (LabelKind::Length, inch_and_three_eighths, "in", 3),
+        (LabelKind::Diameter, 20.0, "mm", 0),
+        (LabelKind::Angle, 0.5, "in", 2),
+    ] {
+        assert_eq!(reading_label_in(kind, value, units, decimals, Decimal), reading_label(kind, value, units, decimals), "{kind:?} {units}");
+        if units != "in" {
+            assert_eq!(reading_label_in(kind, value, units, decimals, sixteenths), reading_label(kind, value, units, decimals), "{kind:?} {units}");
+        }
+    }
+    assert_eq!(reading_label_in(LabelKind::Angle, 0.5, "in", 2, sixteenths), reading_label(LabelKind::Angle, 0.5, "in", 2), "an angle");
+    assert_eq!(
+        reading_label_in(LabelKind::Length, f64::NAN, "in", 2, sixteenths),
+        reading_label(LabelKind::Length, f64::NAN, "in", 2),
+        "not a number"
+    );
 }
 
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
@@ -1090,4 +1124,36 @@ fn a_free_edge_across_the_contour_is_refused_with_its_cause() {
     let got = contour_on(&b, &seen, &Sphere { center: Vec3::ZERO, radius: 6.0 }, &faces, &rim);
     let refused = |why: &str| why.contains("without exactly one face across it") && why.ends_with("give a radius another way");
     assert!(matches!(&got, Err(Status::Unmeasurable(why)) if refused(why)), "{got:?}");
+}
+
+/// A corner's `end_of_first` reads as `start` or `end`, and as the flag it was first saved as:
+/// `true` is the end the first edge runs to, `false` or nothing is no end. It is written back as
+/// the end it names, and not at all when there is none.
+#[test]
+fn a_corner_reads_its_saved_end_of_first_old_or_new() {
+    let corner = |end: Value| {
+        let mut saved = json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": []});
+        if !end.is_null() {
+            saved["end_of_first"] = end;
+        }
+        serde_json::from_value::<ModelPoint>(saved).unwrap()
+    };
+    for (saved, reads) in [
+        (json!("start"), Some(EdgeEnd::Start)),
+        (json!("end"), Some(EdgeEnd::End)),
+        (json!(true), Some(EdgeEnd::End)),
+        (json!(false), None),
+        (Value::Null, None),
+    ] {
+        let point = corner(saved.clone());
+        assert_eq!(point.end_of_first, reads, "{saved}");
+        let written = serde_json::to_value(&point).unwrap();
+        assert_eq!(written.get("end_of_first"), reads.map(|end| serde_json::to_value(end).unwrap()).as_ref(), "{saved}");
+    }
+    assert!(
+        serde_json::from_value::<ModelPoint>(
+            json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": [], "end_of_first": "middle"})
+        )
+        .is_err()
+    );
 }
