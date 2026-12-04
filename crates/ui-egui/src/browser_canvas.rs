@@ -2644,7 +2644,8 @@ mod tests {
         let id = canvas(&mut h);
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, id);
         panel.points = vec![[-20.0, 0.0], [20.0, 0.0]];
-        panel.trace_state.tolerances = vec![3.9, 20.125];
+        panel.tolerance = 3.9;
+        panel.trace_state.tolerances = vec![3.9; 2];
         super::activate(&mut panel, 0);
         h.app.tree.canvas_panel = Some(panel);
         h.app.cam.yaw = 0.0;
@@ -2667,14 +2668,14 @@ mod tests {
         assert_eq!(h.app.cam.distance, distance, "tolerance wheel must not also zoom");
         let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
         assert!((values[0] - 3.91).abs() < 1e-12);
-        assert_eq!(values[1], 20.125);
+        assert_eq!(values[1], values[0]);
         h.frames(30);
         assert_eq!(h.app.cam.distance, distance, "consumed tolerance wheel must not leave a smooth zoom tail");
         h.frame_with_modifiers(vec![wheel(egui::Modifiers::NONE)], egui::Modifiers::NONE);
         assert_ne!(h.app.cam.distance, distance, "ordinary wheel still zooms");
         let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
         assert!((values[0] - 3.91).abs() < 1e-12);
-        assert_eq!(values[1], 20.125);
+        assert_eq!(values[1], values[0]);
     }
 
     #[test]
@@ -2682,7 +2683,8 @@ mod tests {
         let h = crate::scenario::Harness::new();
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
-        panel.trace_state.tolerances = vec![3.9, 20.0];
+        panel.tolerance = 3.9;
+        panel.trace_state.tolerances = vec![3.9; 2];
         super::activate(&mut panel, 0);
         super::accelerated_tolerance(&mut panel, 1.0, 1.0);
         assert!((panel.tolerance - 3.91).abs() < 1e-12);
@@ -2692,14 +2694,14 @@ mod tests {
         assert!((panel.tolerance - 4.41).abs() < 1e-12, "slowing down must immediately restore fine adjustment");
         super::accelerated_tolerance(&mut panel, -1.0, 1.56);
         assert!((panel.tolerance - 4.4).abs() < 1e-12, "reversing direction starts fine");
-        assert_eq!(panel.trace_state.tolerances[1], 20.0);
+        assert_eq!(panel.trace_state.tolerances[1], panel.tolerance);
         super::activate(&mut panel, 1);
         assert!(panel.trace_state.wheel_last.is_none());
         super::accelerated_tolerance(&mut panel, 1.0, 1.57);
-        assert!((panel.tolerance - 20.01).abs() < 1e-12, "speed must not follow another region");
+        assert!((panel.tolerance - 4.41).abs() < 1e-12, "speed must not follow another region");
         super::reset_wheel(&mut panel);
         super::accelerated_tolerance(&mut panel, 1.0, 1.58);
-        assert!((panel.tolerance - 20.02).abs() < 1e-12, "leaving/re-entering restarts fine");
+        assert!((panel.tolerance - 4.42).abs() < 1e-12, "leaving/re-entering restarts fine");
     }
 
     #[test]
@@ -2715,27 +2717,28 @@ mod tests {
     }
 
     #[test]
-    fn canvas_trace_wheel_steps_hundredths_only_on_the_active_region() {
+    fn canvas_trace_wheel_steps_hundredths_for_all_selected_regions() {
         let h = crate::scenario::Harness::new();
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
-        panel.trace_state.tolerances = vec![3.9, 20.125];
+        panel.tolerance = 3.9;
+        panel.trace_state.tolerances = vec![3.9; 2];
         super::activate(&mut panel, 0);
         super::step_tolerance(&mut panel, 1.0);
         assert!((panel.tolerance - 3.91).abs() < 1e-12);
         assert!((panel.trace_state.tolerances[0] - 3.91).abs() < 1e-12);
-        assert_eq!(panel.trace_state.tolerances[1], 20.125);
+        assert_eq!(panel.trace_state.tolerances[1], panel.tolerance);
         super::step_tolerance(&mut panel, -1.0);
         assert!((panel.tolerance - 3.9).abs() < 1e-12);
         super::step_tolerance(&mut panel, 0.5);
         assert!((panel.tolerance - 3.9).abs() < 1e-12);
         super::activate(&mut panel, 1);
         super::step_tolerance(&mut panel, 0.5);
-        assert_eq!(panel.tolerance, 20.125, "fractional movement must not follow another region");
+        assert!((panel.tolerance - 3.9).abs() < 1e-12, "activation resets fractional movement");
         super::step_tolerance(&mut panel, 0.5);
-        assert!((panel.tolerance - 20.135).abs() < 1e-12);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
         super::step_tolerance(&mut panel, f64::NAN);
-        assert!((panel.tolerance - 20.135).abs() < 1e-12);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
         super::step_tolerance(&mut panel, 10000.0);
         assert_eq!(panel.tolerance, 100.0);
         super::step_tolerance(&mut panel, -10000.0);
