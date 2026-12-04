@@ -9,7 +9,6 @@ mod assets;
 mod book;
 mod ci;
 mod drawing_standards;
-mod drawing_remeasure;
 mod external_corpus;
 mod fast;
 mod features;
@@ -131,14 +130,10 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
-  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--json] [--json-out FILE] [--no-fail]
+  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--drawing ID_OR_NAME] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--sufficiency] [--remeasure] [--json] [--json-out FILE] [--no-fail]
                   check a drawing's paper scene (drawing.scene) and optional exports against ASME Y14 /
                   ISO 128 / 129 / 5455 / 5457 / AWS A2.4 drafting standards rules; separate from
-                  drawing.check
-  drawing-remeasure (--bundle FILE | --design FILE) [--sheet NAME] [--cli PATH] [--json] [--json-out FILE] [--no-fail]
-                  independently re-measure every dimension on a drawing sheet against SolidCraft's exact
-                  kernel geometry (model.faces and model.edges) and fail if the paper value differs
-                  beyond its displayed precision
+                  drawing.check. Optional passes check missing and redundant dimensions or re-measure paper values.
   external-corpus [--bless WHY] [--only NAME] [--cli PATH]
                   import the real-world STEP files listed in tests/external-corpus.toml and
                   check body counts, total volumes and areas within tolerances and time and
@@ -259,7 +254,6 @@ fn main() -> ExitCode {
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("drawing-standards") => drawing_standards::run(&root(), &rest),
-        Some("drawing-remeasure") => drawing_remeasure::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
         Some("symbols") => symbols::run(&root(), &rest),
