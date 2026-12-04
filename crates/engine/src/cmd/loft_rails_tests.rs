@@ -512,3 +512,49 @@ fn a_hull_through_one_spline_a_section_is_one_face() {
     s.run_script(&script).unwrap();
     assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
 }
+
+/// Three ellipses along a straight rail and a spline rail, the third on a plane tilted 25° about
+/// the straight rail's end (the shape of T-3530's surface loft, #25934): from the second section
+/// to the third the straight rail runs only 4 mm. Each ellipse is one run of one curve (#17014),
+/// and with the sections' spacing along the loft measured at that run's start alone, the plain
+/// loft between the stations rose past the third section at the straight rail, whose stations
+/// there "turned back". Measured at the matched pieces, the loft builds through its runs, as a
+/// sheet and as a solid. Both pass through every section: from x = 0 (the straight rail, the
+/// ellipses' near ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
+#[test]
+fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
+    let mut s = Session::default();
+    let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    for (name, z, x_dir, half, minor) in
+        [("E1", 0.0, [1.0, 0.0, 0.0], 35.0, 25.0), ("E2", 200.0, [1.0, 0.0, 0.0], 45.0, 55.0), ("E3", 204.0, [c, 0.0, sn], 50.0, 54.0)]
+    {
+        let major = 2.0 * half;
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0.0, 0.0, z], "x_dir": x_dir, "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [half, 0.0], "major": [major, 0.0], "minor_radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Seen from −Y, x along X and y up Z: the spline through the ellipses' far ends, the line
+    // through their near ends.
+    let far = [100.0 * c, 204.0 + 100.0 * sn];
+    run(&mut s, "sketch.create", json!({"name": "Rails", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[70.0, 0.0], [74.9, 55.7], [90.0, 200.0], far]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 204]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = |body: &str| {
+        json!({
+            "sections": [{"sketch": "E1"}, {"sketch": "E2"}, {"sketch": "E3"}],
+            "rails": [{"sketch": "Rails", "curves": ["s1"]}, {"sketch": "Rails", "curves": ["l1"]}],
+            "body_name": body,
+        })
+    };
+    run(&mut s, "surface.loft", p("Sheet"));
+    let mut solid = p("Solid");
+    solid.as_object_mut().unwrap().insert("operation".into(), json!("new"));
+    run(&mut s, "solid.loft", solid);
+    for body in ["Sheet", "Solid"] {
+        let m = measure(&s, body);
+        assert!(m.bbox.min.x.abs() < 0.05 && m.bbox.min.z.abs() < 0.05, "{body}: {:?}", m.bbox);
+        assert!(m.bbox.max.x > far[0] - 0.05 && m.bbox.max.z > far[1] - 0.05, "{body}: {:?}", m.bbox);
+    }
+    assert!(measure(&s, "Solid").volume > 0.0);
+}

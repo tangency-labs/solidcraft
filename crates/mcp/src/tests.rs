@@ -601,6 +601,31 @@ fn handshake_and_tools_list() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(t["description"].as_str().unwrap().len() > 20, "{t}");
     }
+    // No text an agent reads in the listing (the default and the compact one) or the instructions has
+    // the run of spaces a line continuation without its `\` leaves inside a string. Tools of plugins
+    // installed on this machine are not ours to check.
+    fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, out)),
+            Value::Object(map) => map.values().for_each(|item| texts(item, out)),
+            _ => {}
+        }
+    }
+    let compact = crate::tool_definitions_with(crate::Options { compact: true, ..Default::default() });
+    let mut listed = vec![init["result"]["instructions"].as_str().unwrap()];
+    for t in tools["result"]["tools"].as_array().unwrap().iter().filter(|t| t.get("plugin").is_none()).chain(&compact) {
+        texts(t, &mut listed);
+    }
+    for text in listed {
+        assert!(!text.contains("    "), "a run of spaces in {text:?}");
+    }
+    // Headless pictures are drawn on a GPU, by the CPU rasterizer only where no GPU driver can draw
+    // them or SOLIDCRAFT_GPU=cpu (#1555), and the reply names what drew them: the description says
+    // so, not that each is a CPU render.
+    let screenshot = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap();
+    let described = screenshot["description"].as_str().unwrap();
+    assert!(!described.contains("CPU render") && described.contains("on a GPU") && described.contains("`renderer`"), "{described}");
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
@@ -609,7 +634,10 @@ fn handshake_and_tools_list() {
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 
     let res = call(&mut s, 5, "resources/list", json!({}));
-    assert_eq!(res["result"]["resources"].as_array().unwrap().len(), 2);
+    let resources = res["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 3, "{res}");
+    let uris: Vec<&str> = resources.iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert!(uris.contains(&"solidcraft://selection"), "{uris:?}");
     let d = call(&mut s, 6, "resources/read", json!({"uri": "solidcraft://design"}));
     assert!(d["result"]["contents"][0]["text"].as_str().unwrap().contains("timeline"));
     assert_eq!(call(&mut s, 7, "resources/read", json!({"uri": "solidcraft://nope"}))["error"]["code"], -32002);
@@ -6376,6 +6404,57 @@ fn every_reply_carries_the_selection_and_none_when_nothing_is_selected() {
     assert_eq!(r["result"]["content"].as_array().unwrap().len(), 1, "{r}");
 }
 
+/// `solidcraft://selection` reads `document.selection`, and bridged tool replies automatically
+/// carry picked Assistant composer context returned by `document.selection`.
+#[test]
+fn selection_resource_and_bridged_tool_calls_expose_picked_composer_context() {
+    let mut s = server();
+    let empty_res = call(&mut s, 1, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let empty_json: Value = serde_json::from_str(empty_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(empty_json, json!({"selection": null}), "{empty_json}");
+
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box1"}}));
+    tool(&mut s, "execute", json!({"command": "select.set", "params": {"items": [{"type": "body", "name": "Box1"}]}}));
+    let body_res = call(&mut s, 2, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let body_json: Value = serde_json::from_str(body_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body_json["selection"].as_str().is_some_and(|t| t.contains("Bodies:\n- Box1")), "{body_json}");
+
+    let picked_block = "Picked context in Assistant composer:\n[Selected in SolidCraft when this message was sent: 1 item(s).]\n«1: Flat face · Box1»\nElements:\n- Flat face · Box1: name F1, planar, index 0";
+    let picked_json = json!([
+        {
+            "id": 1,
+            "label": "Flat face · Box1",
+            "items": [{"label": "Flat face · Box1", "detail": "name F1, planar, index 0", "names": ["F1"]}],
+        }
+    ]);
+    let (addr, _seen) = scripted_app({
+        let picked_json = picked_json.clone();
+        move |req| match req["method"].as_str() {
+            Some("mcp.options") => json!({"ok": true, "result": {"compact": false}}),
+            Some("document.selection") => json!({
+                "ok": true,
+                "result": {
+                    "selection": picked_block,
+                    "picked_context": picked_json,
+                }
+            }),
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let mut bridged = Server::new(Box::new(remote));
+
+    let reply = raw_tool(&mut bridged, "new_design", json!({}));
+    let content = reply["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{reply}");
+    assert_eq!(content[1]["text"], picked_block, "{reply}");
+
+    let res = call(&mut bridged, 3, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let parsed: Value = serde_json::from_str(res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["selection"], picked_block, "{parsed}");
+    assert_eq!(parsed["picked_context"], picked_json, "{parsed}");
+}
+
 /// The server's instructions tell the agent to use the selection it is sent.
 #[test]
 fn the_instructions_tell_the_agent_to_use_the_selection() {
@@ -6796,6 +6875,8 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     for (step, expected_cmd) in [
         (json!({"command": "save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
         (json!({"command": "file.save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
+        (json!({"command": "file.save_all", "params": {}}), "file.save_all"),
+        (json!({"command": "file.future_unknown_save", "params": {}}), "file.future_unknown_save"),
         (json!({"command": "file.save_as", "params": {"path": sc_path.to_string_lossy()}}), "file.save_as"),
         (json!({"command": "export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
         (json!({"command": "file.export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
@@ -7465,6 +7546,61 @@ fn core_listing_is_short_and_reaches_every_tool() {
     assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
 }
 
+/// Connected external desktop clients get the six `assistant_*` tools alongside `CORE_TOOLS`,
+/// while headless sessions and the in-app Assistant keep only `CORE_TOOLS`.
+#[test]
+fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
+    struct DesktopCoreBackend {
+        headless: Headless,
+        in_app_assistant: bool,
+        fail_app_options: bool,
+    }
+    impl crate::Backend for DesktopCoreBackend {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "desktop mock".into()
+        }
+        fn app_options(&mut self) -> Result<Option<Value>, String> {
+            if self.fail_app_options {
+                return Err("busy".into());
+            }
+            Ok(Some(json!({"compact": false, "in_app_assistant": self.in_app_assistant})))
+        }
+    }
+
+    let list_names = |s: &mut Server| -> Vec<String> {
+        let listed = call(s, 1, "tools/list", json!({}));
+        listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let mut external = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: false }))
+        .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let external_names = list_names(&mut external);
+    for name in crate::CORE_TOOLS {
+        assert!(external_names.iter().any(|n| n == name), "missing core tool `{name}`: {external_names:?}");
+    }
+    for name in crate::ASSISTANT_TOOLS {
+        assert!(external_names.iter().any(|n| n == name), "missing assistant tool `{name}`: {external_names:?}");
+    }
+    assert_eq!(external_names.len(), crate::CORE_TOOLS.len() + crate::ASSISTANT_TOOLS.len());
+
+    let mut in_app = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: true, fail_app_options: false }))
+        .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let in_app_names = list_names(&mut in_app);
+    assert_eq!(in_app_names, crate::CORE_TOOLS);
+
+    let mut unavailable =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: true }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let unavailable_names = list_names(&mut unavailable);
+    assert_eq!(unavailable_names, crate::CORE_TOOLS);
+}
+
 /// The core instructions name only tools the core listing has (or batch steps), and real commands.
 #[test]
 fn core_instructions_name_only_listed_tools() {
@@ -7801,4 +7937,86 @@ fn remote_external_changes_emit_resource_notifications_via_poll_and_serve() {
 
     drop(to_server);
     handle.join().unwrap();
+}
+
+/// Read-only inspection calls (`execute { command: "document.list" }`) are served concurrently
+/// over a side channel while a long/wedged `open` (`doc.open`) is still in flight on the main
+/// MCP loop, instead of stalling behind it until deadline exceeded.
+#[test]
+fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("engine.execute"), Some("document.list")) => {
+            json!({"ok": true, "result": {"documents": [{"document_id": "doc-1", "name": "Design 1", "active": true}]}})
+        }
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "open", "arguments": {"path": "part.solidcraft", "new_tab": true}}})
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+
+    // Send document.list while `open` is still blocked inside `scripted_app`.
+    writeln!(
+        to_server,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "document.list", "params": {}}}})
+    )
+    .unwrap();
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let list_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(list_reply["id"], 2, "document.list must answer before blocked open returns: {list_reply}");
+    assert!(list_reply["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("doc-1"), "{list_reply}");
+
+    // Now release the blocked `open` and verify it completes cleanly too.
+    release_open.store(true, Ordering::SeqCst);
+    line.clear();
+    replies.read_line(&mut line).unwrap();
+    let open_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(open_reply["id"], 1, "{open_reply}");
+    assert_ne!(open_reply["result"]["isError"], true, "{open_reply}");
+    assert!(open_reply["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"opened\": true"), "{open_reply}");
+    let seen_log = seen.lock().unwrap();
+    assert!(seen_log.0 >= 2, "side call must use a separate connection: {:?}", seen_log);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute doc.open"), "{:?}", seen_log.1);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute document.list"), "{:?}", seen_log.1);
+    drop(seen_log);
+
+    drop(to_server);
+    server_thread.join().unwrap();
 }
