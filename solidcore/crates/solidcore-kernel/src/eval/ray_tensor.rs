@@ -88,6 +88,34 @@ impl Interval {
         self.lo.is_finite() && self.hi.is_finite() && self.lo <= self.hi
     }
 
+    /// The range of the square, retaining its zero lower bound across the origin.
+    pub fn square(self) -> Self {
+        if !self.is_finite() {
+            return Self::WHOLE;
+        }
+        let low = if self.lo <= 0.0 && self.hi >= 0.0 {
+            0.0
+        } else {
+            self.lo.abs().min(self.hi.abs())
+        };
+        let high = self.lo.abs().max(self.hi.abs());
+        Self {
+            lo: (low * low).next_down().max(0.0),
+            hi: (high * high).next_up(),
+        }
+    }
+    /// The positive square root of a nonnegative finite interval.
+    pub fn sqrt(self) -> Self {
+        if !self.is_finite() || self.lo < 0.0 {
+            Self::WHOLE
+        } else {
+            Self {
+                lo: self.lo.sqrt().next_down().max(0.0),
+                hi: self.hi.sqrt().next_up(),
+            }
+        }
+    }
+
     fn is_zero(self) -> bool {
         self.lo == 0.0 && self.hi == 0.0
     }
@@ -483,14 +511,17 @@ fn prove_with(
 
 /// Split a Bézier curve into its two halves by enclosed de Casteljau steps.
 pub fn halve_curve(controls: &[Control], work: &mut usize) -> Result<[Vec<Control>; 2]> {
-    if !(2..=MAX_DEGREE + 1).contains(&controls.len()) {
+    // Surface ray certificates use degree 16; the same enclosure on a standalone
+    // trim must cover all spline degrees admitted by the native face evaluator.
+    const CAPACITY: usize = super::form_guide_curves::MAX_DEGREE + 1;
+    if !(2..=CAPACITY).contains(&controls.len()) {
         return Err(ProofError::InvalidTile);
     }
     Search {
         size: [controls.len(), 1],
         segment: Interval::UNIT,
     }
-    .split(controls, 0, work)
+    .split::<CAPACITY>(controls, 0, work)
 }
 
 struct Search {
@@ -559,7 +590,7 @@ impl Search {
         }
 
         let axis = depth % 2;
-        let [left, right] = self.split(net, axis, work)?;
+        let [left, right] = self.split::<{ MAX_DEGREE + 1 }>(net, axis, work)?;
         let midpoint = uv.get(axis).ok_or(ProofError::InvalidTile)?.midpoint();
         let mut left_uv = uv;
         let mut right_uv = uv;
@@ -714,7 +745,12 @@ impl Search {
         Ok(Root::Unique(enclosure))
     }
 
-    fn split(&self, net: &[Control], axis: usize, work: &mut usize) -> Result<[Vec<Control>; 2]> {
+    fn split<const CAPACITY: usize>(
+        &self,
+        net: &[Control],
+        axis: usize,
+        work: &mut usize,
+    ) -> Result<[Vec<Control>; 2]> {
         let count = *self.size.get(axis).ok_or(ProofError::InvalidTile)?;
         let lines = *self.size.get(1 - axis).ok_or(ProofError::InvalidTile)?;
         spend(work, 8 * lines * count * count)?;
@@ -729,7 +765,7 @@ impl Search {
                     i * nu + line
                 }
             };
-            let mut row = [[Interval::ZERO; 4]; MAX_DEGREE + 1];
+            let mut row = [[Interval::ZERO; 4]; CAPACITY];
             for (i, value) in row.iter_mut().enumerate().take(count) {
                 *value = *net.get(index(i)).ok_or(ProofError::InvalidTile)?;
             }
@@ -833,7 +869,11 @@ fn blend(row: &mut [Control], t: Interval) {
     }
 }
 
-fn zip<A, B, C, const N: usize>(a: [A; N], b: [B; N], mut combine: impl FnMut(A, B) -> C) -> [C; N]
+pub(crate) fn zip<A, B, C, const N: usize>(
+    a: [A; N],
+    b: [B; N],
+    mut combine: impl FnMut(A, B) -> C,
+) -> [C; N]
 where
     B: Default,
 {
@@ -1101,7 +1141,9 @@ mod tests {
             size: [2, 2],
             segment: Interval::UNIT,
         };
-        let [left, right] = search.split(&net, 0, &mut 1_000).unwrap();
+        let [left, right] = search
+            .split::<{ MAX_DEGREE + 1 }>(&net, 0, &mut 1_000)
+            .unwrap();
         for mid in [left[1], left[3], right[0], right[2]].iter().flatten() {
             assert!(mid.lo <= a.lo && b.hi <= mid.hi);
         }

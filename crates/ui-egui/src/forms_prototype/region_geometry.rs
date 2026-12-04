@@ -14,7 +14,7 @@ mod projected_curve;
 const MAX_ELEMENTS: usize = 262_144;
 const PREPARATION_WORK: usize = 64_000_000;
 const QUERY_WORK: usize = 64_000_000;
-const CANCELLED: &str = "Form selection cancelled";
+use solidcraft_kernel::services::forms_view_queries::native_face::CANCELLED;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]
@@ -406,15 +406,16 @@ impl Query {
         let window = !self.region.crossing || self.region.is_lasso();
         let mut prepared = Vec::new();
         let mut uncertain = None;
+        let area = native_face::region(&self.region)?;
         for &native_face in native {
             self.check_running()?;
-            match native_face::PreparedFace::prepare(&self.exact.body, native_face, work) {
+            match native_face::prepare(&self.exact.body, native_face, work) {
                 Ok(face) => {
                     if face.native_face != native_face {
                         return Err("the exact Form preview changed native face identity".into());
                     }
                     if window {
-                        match face.takes(&self.projection, &self.region, work) {
+                        match face.takes(&super::curves::projection(&self.projection), &area, work) {
                             Ok(false) => return Ok(false),
                             Ok(true) => {}
                             Err(error) => uncertain = Some(error),
@@ -447,10 +448,10 @@ impl Query {
             );
             return uncertain.map_or(Ok(false), Err);
         }
-        let visibility = native_face::PreparedFace::group_has_visible(
+        let visibility = native_face::group_has_visible(
             &prepared,
             &self.projection,
-            &self.region,
+            &area,
             work,
             &mut |point, budget| self.visible(point, budget),
             &mut |controls, budget| self.occludes_hull(controls, budget),
@@ -472,10 +473,10 @@ impl Query {
                 return visibility;
             }
             let mut fresh = QUERY_WORK;
-            let replay = native_face::PreparedFace::group_has_visible(
+            let replay = native_face::group_has_visible(
                 &prepared,
                 &self.projection,
-                &self.region,
+                &area,
                 &mut fresh,
                 &mut |point, budget| self.visibility.visible(point, budget),
                 &mut |controls, budget| self.visibility.occludes_hull(controls, budget),
@@ -492,9 +493,10 @@ impl Query {
                 for face in &prepared {
                     solidcraft_engine::geom::note!(
                         "region face visibility diagnostic: {}",
-                        face.visibility_diagnostic(
+                        native_face::diagnostic(
+                            face,
                             &self.projection,
-                            &self.region,
+                            &area,
                             QUERY_WORK,
                             &mut |point, budget| self.visibility.visible(point, budget),
                             &mut |controls, budget| self.visibility.occludes_hull(controls, budget),

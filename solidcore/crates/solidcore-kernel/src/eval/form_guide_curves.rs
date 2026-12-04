@@ -4,7 +4,8 @@ use super::{form, geometry::Curve, pcurve::insert_guide_knot};
 type Result<T> = std::result::Result<T, String>;
 /// Largest knot or control array admitted to native guide extraction.
 pub const MAX_CONTROLS: usize = 16_384;
-const MAX_DEGREE: usize = 32;
+/// Maximum spline degree admitted to native Form guide extraction.
+pub const MAX_DEGREE: usize = 32;
 
 fn spend(remaining: &mut usize, work: usize) -> Result<()> {
     *remaining = remaining
@@ -71,11 +72,28 @@ fn spline_record(
     restrict_spline(knots.to_vec(), controls, range, remaining)
 }
 fn restrict_spline(
+    knots: Vec<f64>,
+    controls: Vec<[f64; 4]>,
+    range: [f64; 2],
+    remaining: &mut usize,
+) -> Result<Vec<Vec<[f64; 4]>>> {
+    if controls.iter().any(|point| point[3] <= f64::MIN_POSITIVE) {
+        return Err("native Form curve requires positive normal weights".into());
+    }
+    Ok(restrict_bezier_spans(knots, controls, range, remaining)?
+        .into_iter()
+        .map(|piece| piece.controls)
+        .collect())
+}
+
+/// Restrict a homogeneous spline to its intrinsic interval and retain each
+/// Bernstein segment's original parameter span. The caller budgets input storage.
+pub fn restrict_bezier_spans(
     mut knots: Vec<f64>,
     mut controls: Vec<[f64; 4]>,
     range @ [low, high]: [f64; 2],
     remaining: &mut usize,
-) -> Result<Vec<Vec<[f64; 4]>>> {
+) -> Result<Vec<BezierPiece>> {
     let degree = knots
         .len()
         .checked_sub(controls.len() + 1)
@@ -86,10 +104,9 @@ fn restrict_spline(
         || degree > MAX_DEGREE
         || controls.len() <= degree
         || controls.len() > MAX_CONTROLS
-        || controls.iter().any(|point| {
-            !point.iter().all(|v| v.is_finite())
-                || point.get(3).is_none_or(|w| *w <= f64::MIN_POSITIVE)
-        })
+        || controls
+            .iter()
+            .any(|point| !point.iter().all(|v| v.is_finite()) || point[3] < f64::MIN_POSITIVE)
         || knots.iter().any(|value| !value.is_finite())
         || knots.windows(2).any(|pair| matches!(pair, [a, b] if a > b))
         || knots.get(degree).is_none_or(|value| low < *value)
@@ -142,13 +159,9 @@ fn restrict_spline(
             }
         }
     }
-    Ok(bezier_pieces(degree, &knots, &controls, remaining)?
-        .into_iter()
-        .map(|piece| piece.controls)
-        .collect())
+    Ok(bezier_pieces(degree, &knots, &controls, remaining)?)
 }
 
-/// A source interval and its exact homogeneous Bezier controls.
 /// A rational Bézier span and its source parameter interval.
 pub struct BezierPiece {
     /// Original B-spline parameter span. The controls use a local 0..1 parameter.

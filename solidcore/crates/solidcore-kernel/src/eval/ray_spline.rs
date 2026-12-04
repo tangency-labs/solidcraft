@@ -32,6 +32,14 @@ pub fn reserved<T>(count: usize) -> Result<Vec<T>> {
     Ok(output)
 }
 
+/// Clamp a trim interval to the active spline domain. Beyond its end knots a
+/// native pcurve contributes only a constant endpoint and no additional winding.
+pub fn clamp_trim_range(range: [f64; 2], domain: [f64; 2]) -> Option<[f64; 2]> {
+    let [low, high] = domain;
+    (low.is_finite() && high.is_finite() && low < high && range.iter().all(|t| t.is_finite()))
+        .then(|| range.map(|t| t.clamp(low, high)))
+}
+
 pub struct Span {
     pub start: usize,
     pub range: [f64; 2],
@@ -411,6 +419,25 @@ pub fn trim_parity(
     depth: usize,
     work: &mut usize,
 ) -> Result<Option<bool>> {
+    trim_parity_through(
+        controls,
+        query,
+        at,
+        x,
+        MAX_TRIM_DEPTH.saturating_sub(depth),
+        work,
+    )
+}
+
+/// Enclose the half-open crossing parity with the caller's finite depth and work allowances.
+pub(crate) fn trim_parity_through(
+    controls: &[Control],
+    query: [I; 2],
+    at: [f64; 2],
+    x: usize,
+    levels: usize,
+    work: &mut usize,
+) -> Result<Option<bool>> {
     if x > 1 {
         return Err(SplineError::InvalidSpline);
     }
@@ -459,14 +486,14 @@ pub fn trim_parity(
             }
         }
     }
-    if depth >= MAX_TRIM_DEPTH {
+    if levels == 0 {
         return Ok(None);
     }
     let [a, b] = super::ray_tensor::halve_curve(controls, work)?;
-    let Some(left) = trim_parity(&a, query, at, x, depth + 1, work)? else {
+    let Some(left) = trim_parity_through(&a, query, at, x, levels - 1, work)? else {
         return Ok(None);
     };
-    Ok(trim_parity(&b, query, at, x, depth + 1, work)?.map(|right| left ^ right))
+    Ok(trim_parity_through(&b, query, at, x, levels - 1, work)?.map(|right| left ^ right))
 }
 
 #[cfg(test)]
