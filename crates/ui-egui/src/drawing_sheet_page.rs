@@ -437,23 +437,9 @@ pub fn inspect(app: &SolveApp) -> Value {
 /// The paper's camera drives the shared navigation for a frame: the Design camera, its animation
 /// and pending framing are left as they were (as the Render result's camera does).
 fn with_sheet_camera(app: &mut SolveApp, navigate: impl FnOnce(&mut SolveApp)) {
-    let design = std::mem::replace(&mut app.cam, app.drawing_workspace.page.cam);
-    let perspective = std::mem::replace(&mut app.ui.perspective, false);
-    let up = app.ui.up_axis;
-    let animation = app.cam_anim.take();
-    let pending = app.pending_fit.take();
-    let request = app.session.camera.take();
-    let free = app.viewport.orbit_free.take();
-    let spin = std::mem::replace(&mut app.viewport.spin, false);
-    navigate(app);
-    app.drawing_workspace.page.cam = std::mem::replace(&mut app.cam, design);
-    app.ui.perspective = perspective;
-    app.ui.up_axis = up;
-    app.cam_anim = animation;
-    app.pending_fit = pending;
-    app.session.camera = request;
-    app.viewport.orbit_free = free;
-    app.viewport.spin = spin;
+    let mut cam = app.drawing_workspace.page.cam;
+    crate::navigation::with_camera(app, &mut cam, navigate);
+    app.drawing_workspace.page.cam = cam;
 }
 
 /// Where paper millimetres land on the canvas, and back.

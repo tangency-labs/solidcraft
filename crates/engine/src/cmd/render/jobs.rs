@@ -10,7 +10,7 @@ use solidcraft_doc::render_resources::{CpuHdrEnvironment, GpuHdrEnvironment};
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_render::{
     RenderOperation, RenderRequest,
-    job::{ImageRequest, Integrator, JobId, RaytraceOptions},
+    job::{ErrorCode, ImageRequest, Integrator, JobError, JobId, Phase, RaytraceOptions},
 };
 
 const DENOISE_OUTLIER_POLICY: &str = "suppress isolated high radiance on locally matching guides in display output";
@@ -1101,6 +1101,36 @@ fn result_source(s: &mut Session, job: Option<JobId>, command: &str) -> Result<J
     job.or_else(|| s.render_selected_result()).ok_or_else(|| bad(command, "no completed result is selected"))
 }
 
+/// The result to write when the caller named no job. Refused while the newest render ended
+/// without one: the selected result is then a picture from further back, and the only sign in a
+/// successful reply is the job serial inside `frame` (#23754: after a job that stopped at 54 %
+/// with its work budget exhausted, an export with no job wrote the image of the render two
+/// before it). A script that drives fabrication pictures must say which image it means.
+///
+/// The newest job's own code and message are carried into the refusal, so the caller reads the
+/// reason it has no image rather than a new one invented here.
+fn unnamed_result(s: &mut Session, command: &str) -> Result<JobId> {
+    s.render_jobs.collect().map_err(job_error)?;
+    if let Some(newest) = s.render_jobs.newest_terminal() {
+        let ended = match newest.progress.phase {
+            Phase::Failed => Some(("failed", newest.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::NotCompleted, "render job failed")))),
+            Phase::Cancelled => Some(("cancelled", JobError::new(ErrorCode::Cancelled, "render job was cancelled"))),
+            _ => None,
+        };
+        if let Some((word, reason)) = ended {
+            let id = newest.job;
+            return Err(job_error(JobError::new(
+                reason.code,
+                format!(
+                    "the newest render job (session {}, serial {}, generation {}) was {word}: {}; {command} names the job whose image to write, because the retained result is an older picture",
+                    id.session, id.serial, id.generation, reason.message
+                ),
+            )));
+        }
+    }
+    s.render_selected_result().ok_or_else(|| bad(command, "no completed result is selected"))
+}
+
 pub(super) fn status(s: &mut Session, params: &Value) -> Result<Value> {
     let cmd = "render.status";
     let input: ResultJob = serde_json::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1192,7 +1222,13 @@ pub(super) fn export(s: &mut Session, params: &Value) -> Result<Value> {
     // Atomic native writers are also used for the app's own files and do not
     // apply a request's path scope. Check the caller's destination explicitly.
     solidcraft_io::vfs::check(&input.path).map_err(|e| bad("render.export", e.to_string()))?;
-    let job = result_source(s, input.job, "render.export")?;
+    // A named job says which image the caller wants: one that ended without an image answers with
+    // its own failure, which `RenderJobs::frame` already reports (#23754's step 5). With no job
+    // named, the selected result can be a picture from before the newest render: refused there.
+    let job = match input.job {
+        Some(id) => result_source(s, Some(id), "render.export")?,
+        None => unnamed_result(s, "render.export")?,
+    };
     let frame = s.render_jobs.frame(job).map_err(job_error)?;
     let bytes = match input.format {
         ExportFormat::Png => frame.png(),

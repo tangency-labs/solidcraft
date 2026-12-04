@@ -782,6 +782,30 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
+/// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
+/// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
+/// requested camera, free orbit and spin set aside, then give the design camera back. `cam`
+/// takes what the navigation did.
+pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Camera, navigate: impl FnOnce(&mut SolveApp)) {
+    let design = std::mem::replace(&mut app.cam, *cam);
+    let perspective = std::mem::replace(&mut app.ui.perspective, false);
+    let up = app.ui.up_axis;
+    let animation = app.cam_anim.take();
+    let pending = app.pending_fit.take();
+    let request = app.session.camera.take();
+    let free = app.viewport.orbit_free.take();
+    let spin = std::mem::replace(&mut app.viewport.spin, false);
+    navigate(app);
+    *cam = std::mem::replace(&mut app.cam, design);
+    app.ui.perspective = perspective;
+    app.ui.up_axis = up;
+    app.cam_anim = animation;
+    app.pending_fit = pending;
+    app.session.camera = request;
+    app.viewport.orbit_free = free;
+    app.viewport.spin = spin;
+}
+
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
 /// their focused editors, including on release after the pointer has crossed a field.
 fn consume_middle_paste(app: &SolveApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {

@@ -1040,6 +1040,59 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
+
+A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
+grew with the fit points of its four outer curves, not with the surface. A canopy 1.1 m by
+1.78 m through 13 × 7 splines took 33.6 s, all but 0.1 s of it in one kernel query,
+`curve_face_gap_bound`, run 864 times.
+
+After the surface is built, each side's drawn curve is proved to lie within its edges'
+tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
+ran once for every line between two of them. A proof costs the same for a short line as for a
+whole span: 257 nearest-point searches on the surface, the first a global search over its
+control net, then the enclosure of the gap over at least 32 pieces. So one span, a single
+cubic, cost 24 proofs, and a network's proofs were 24 times the spans of its four sides.
+
+A side is now proved against the 3D sketch path's own curves (`CurveSource::Path`,
+`path_pieces`): each span of a drawn spline, each arc, each line, one proof a curve. The
+surface is fitted to the same points as before, and the kernel's proof is the same.
+
+`solidcraft-cli run` of a script that draws the splines and builds the surface, `profiling`
+builds of `main` (0796c7d6c6) and of this change run alternately, three runs each, on an Apple
+M3 Pro (11 cores, load average 6 to 12 from the system's file indexing). Medians and ranges of
+the `surface.boundary` command:
+
+| Network | Proofs before | Proofs now | `main` | Now |
+|---|---:|---:|---|---|
+| Canopy, 5 × 4 splines | 336 | 14 | 8.61 s (8.49–8.87) | 0.72 s (0.70–0.77) |
+| Canopy, 7 × 5 | 480 | 20 | 17.60 s (17.18–17.79) | 0.71 s (0.70–0.78) |
+| Canopy, 9 × 5 | 576 | 24 | 22.35 s (21.95–23.24) | 0.84 s (0.82–0.88) |
+| Canopy, 13 × 7 | 864 | 36 | 33.63 s (33.61–33.76) | 0.98 s (0.96–0.99) |
+| 200 mm panel, 4 × 3 splines, 14 spans on its sides | 336 | 14 | 3.54 s (3.44–3.54) | 0.25 s (0.18–0.26) |
+| 200 mm panel, 4 × 3 splines, 96 spans on its sides | 2,304 | 96 | 16.31 s (15.98–16.67) | 0.67 s (0.66–0.68) |
+
+The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
+the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
+run, 1,056 proofs to 44 (one run each).
+`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
+5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
+
+The surface is the same: one face each, the same area to the last digit printed
+(2,044,045.095397 mm² for 13 × 7), and a STEP export that matches line for line, the split
+of the canopy by a closed 3D spline included. What changes is what the edges' tolerance
+states. It was twice the proved distance of those lines from the surface, so it carried each
+line's sag from the spline. It is twice the proved distance of the spline itself: 0.110 mm
+became 0.015 mm for the 5 × 4 canopy, 0.0125 mm became 0.0021 mm for 13 × 7 (the one
+number that differs in the STEP files, their uncertainty), and 0.023 mm became 0.014 mm in
+the design that showed the problem.
+
+A split of such a face by a closed 3D spline is not faster (3.5 s for 23 fit points, 13.2 s
+for 89 on the 13 × 7 canopy, as on `main`): that is the surface intersection of each span's
+strip with the face, #26359.
+
 ## A modelled Thread on holes: every wall set to size in one face move, then one cut (2026-12-04)
 
 A modelled Thread feature on several holes took time that grew with the square of its faces. A
