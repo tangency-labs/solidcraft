@@ -5979,10 +5979,11 @@ dependencies = [
 
 [[package]]
 name = "smed-client"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a18c5f0afc3df72c50e75d1b365fc086502453fb4bccdafec03e236ad5db7be"
+checksum = "1ef216dcf6e2ab7d25902a43d617796dfeedc685b8a96bfb2fc413a6e18cc6e7"
 dependencies = [
+ "base64 0.23.1",
  "serde",
  "serde_json",
 ]
@@ -6214,6 +6215,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-bookmarks",
  "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
@@ -6239,6 +6241,15 @@ dependencies = [
 [[package]]
 name = "solidcraft-3dx-client"
 version = "0.54.0"
+
+[[package]]
+name = "solidcraft-bookmarks"
+version = "0.54.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "solidcraft-cadmpeg"
@@ -6391,6 +6402,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-derive",
@@ -6404,6 +6416,7 @@ dependencies = [
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
@@ -6520,6 +6533,7 @@ name = "solidcraft-feature-mesh-fit"
 version = "0.54.0"
 dependencies = [
  "cad-values",
+ "rayon",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -6543,6 +6557,14 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-route"
+version = "0.54.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
 ]
 
 [[package]]
@@ -6851,6 +6873,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-testkit",
  "thiserror 2.0.21",
  "ttf-parser",
  "unicode-bidi",
@@ -6881,6 +6904,9 @@ dependencies = [
 [[package]]
 name = "solidcraft-testkit"
 version = "0.54.0"
+dependencies = [
+ "rustix 1.1.6",
+]
 
 [[package]]
 name = "solidcraft-theme"
@@ -6918,6 +6944,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-control-egui",

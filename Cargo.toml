@@ -28,6 +28,7 @@ solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
+solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
@@ -81,6 +82,7 @@ solidcraft-control = { path = "crates/control" }
 solidcraft-control-egui = { path = "crates/control-egui" }
 solidcraft-derive = { path = "crates/derive" }
 solidcraft-3dx-client = { path = "crates/threedx-client" }
+solidcraft-bookmarks = { path = "crates/bookmarks" }
 # The Rust port of NVIDIA's SMLib (Apache-2.0), the B-rep kernel behind crates/smlib. Vendored with
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).

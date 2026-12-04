@@ -35,6 +35,10 @@ struct App {
     real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
+    /// The host builds the token, so no plugin can make it too big: the size check is there for a
+    /// host that does, and its refusal has to name the size it refused (#25891).
+    design_token_json_bytes: usize,
     /// A command reply of this many bytes (more than the 11 bytes of JSON around it); 0 keeps the
     /// small default every other test uses. A reply over the host's JSON limit is refused, and the
     /// refusal has to say which call it refused and how large the reply was (#25866).
@@ -69,6 +73,12 @@ impl PluginHost for App {
         Ok(self.user_data.keys().cloned().collect())
     }
     fn design_token(&self) -> Result<Option<craft_plugin::DesignToken>> {
+        if self.design_token_json_bytes > 0 {
+            // The ids, field names, quotes and braces around this document id come to 66 bytes, so
+            // the token serializes to exactly design_token_json_bytes.
+            let document_id = "d".repeat(self.design_token_json_bytes.saturating_sub(66));
+            return Ok(Some(craft_plugin::DesignToken { document_id, revision: "0123456789abcdef0123456789abcdef:7".into() }));
+        }
         Ok((!self.no_design)
             .then(|| craft_plugin::DesignToken { document_id: "design-one".into(), revision: "0123456789abcdef0123456789abcdef:7".into() }))
     }
@@ -1306,7 +1316,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
-        limits: StoreLimitsBuilder::new().build(),
+        limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
         max_calls: Limits::default().host_calls,
@@ -1402,6 +1412,76 @@ fn files_inside_grant_work_and_escape_is_refused() {
     assert!(state.read_file("data".into(), "../hello.txt".into()).is_err());
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A size refusal names the limit, its value and the size at hand. The bare limit name told a plugin
+/// author nothing about which call to make smaller (#25891, after #25866 did the command replies).
+#[test]
+fn a_size_refusal_names_the_limit_and_the_size_at_hand() {
+    use crate::native::{design_state, files, log, storage};
+    let over = MAX_JSON_BYTES + 1;
+
+    let mut st = state(App::default());
+    assert!(storage::Host::put_blob(&mut st, "big".into(), vec![0; over], false, false).is_err());
+    assert_eq!(refused_limit(&mut st), "storage write size (1048576 bytes): 1048577 bytes");
+    let mut st = state(App::default());
+    assert!(storage::Host::get_blob(&mut st, None, "big".into(), 0, over as u32).is_err());
+    assert_eq!(refused_limit(&mut st), "storage read size (1048576 bytes): 1048577 bytes");
+    let mut st = state(App::default());
+    assert!(storage::Host::get_document(&mut st, None, 0, over as u32).is_err());
+    assert_eq!(refused_limit(&mut st), "storage read size (1048576 bytes): 1048577 bytes");
+
+    // A file over the limit, in both directions. The read stops one byte past the limit, so its
+    // number says the file is over it rather than its full size. Each state is closed before the
+    // folder is removed: Windows keeps an open folder handle in the way.
+    let root = std::env::temp_dir().join(format!("craft-plugin-size-limits-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("big.bin"), vec![0; over]).unwrap();
+    {
+        let mut st = state(App::default());
+        st.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        );
+        assert!(files::Host::read_file(&mut st, "data".into(), "big.bin".into()).is_err());
+        assert_eq!(refused_limit(&mut st), "file read size (1048576 bytes): 1048577 bytes");
+    }
+    {
+        let mut st = state(App::default());
+        st.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        );
+        assert!(files::Host::write_file(&mut st, "data".into(), "copy.bin".into(), vec![0; over]).is_err());
+        assert_eq!(refused_limit(&mut st), "file write size (1048576 bytes): 1048577 bytes");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+
+    // The two log limits are different, and only the one that was hit can be acted on.
+    let mut st = state(App::default());
+    log::Host::log(&mut st, log::Level::Warn, "x".repeat(MAX_LOG_MESSAGE_BYTES + 1));
+    assert_eq!(refused_limit(&mut st), "log message length (1024 bytes): 1025 bytes");
+    let mut st = state(App::default());
+    for _ in 0..MAX_LOG_BYTES / MAX_LOG_MESSAGE_BYTES {
+        log::Host::log(&mut st, log::Level::Info, "y".repeat(MAX_LOG_MESSAGE_BYTES));
+    }
+    log::Host::log(&mut st, log::Level::Info, "one over".into());
+    assert_eq!(refused_limit(&mut st), "log total bytes (65536 bytes): 65544 bytes");
+
+    // The design token is the host's own value, so no plugin can make it too big. The refusal is for
+    // a host that hands over one that is, and it still has to name both sizes.
+    let mut st = state(App { design_token_json_bytes: over, ..App::default() });
+    st.design_tokens = true;
+    assert!(design_state::Host::get_token(&mut st).is_err());
+    assert_eq!(refused_limit(&mut st), "design token JSON size (1048576 bytes): 1048577 bytes");
+}
+
+/// The size limit a failed run reports, as the plugin's author reads it.
+fn refused_limit(st: &mut State<App>) -> String {
+    match st.failed.take() {
+        Some(HostError::LimitExceeded { limit }) => limit,
+        other => panic!("expected a size limit, got {other:?}"),
+    }
 }
 
 #[test]

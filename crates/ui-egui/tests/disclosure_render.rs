@@ -1,6 +1,5 @@
 //! Actual app evidence for disclosure states, rendered from egui meshes without a GPU.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use egui::{ColorImage, Rect, TextureId};
 use serde_json::json;

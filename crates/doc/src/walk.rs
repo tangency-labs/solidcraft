@@ -146,6 +146,7 @@ impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::TabSlotRelief {}
 impl Walk for crate::document::MeshData {}
+impl Walk for crate::document::MeshConvertMethod {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
 // A loft connector names the sections' own curves and edges, and holds no expression.
@@ -650,7 +651,8 @@ impl GeoRef {
             | Self::Face { .. }
             | Self::World { .. }
             | Self::SketchPoint { .. }
-            | Self::SketchCurve { .. } => {}
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
         }
     }
 
@@ -671,7 +673,8 @@ impl GeoRef {
             | Self::Face { .. }
             | Self::World { .. }
             | Self::SketchPoint { .. }
-            | Self::SketchCurve { .. } => {}
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
         }
     }
 }

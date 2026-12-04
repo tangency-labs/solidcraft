@@ -394,6 +394,8 @@ pub(crate) fn edit_label(kind: TimelineKind) -> (&'static str, &'static str) {
 pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
     match k {
         FeatureKind::Sketch { .. } => "sketch",
+        // A cut reads apart from a join in History (#16273).
+        FeatureKind::Extrude { operation: solidcraft_engine::doc::Operation::Cut, .. } => "extrude_cut",
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SurfaceExtrude { .. } => "surface_extrude",
         FeatureKind::Unstitch { .. } => "surface_unstitch",
@@ -2221,6 +2223,25 @@ mod tests {
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+    }
+
+    /// #16273: a cut Extrude has its own History icon, so it no longer reads as a join; a new
+    /// body, a join and an intersect keep the Extrude command's.
+    #[test]
+    fn a_cut_extrude_has_its_own_history_icon() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        for (name, operation, distance) in [("Pad", "new", 10), ("Boss", "join", 5), ("Pocket", "cut", -3), ("Keep", "intersect", 8)] {
+            h.app.run("solid.extrude", json!({"sketch": "Base", "distance": distance, "operation": operation, "name": name})).unwrap();
+        }
+        let feature = |name: &str| h.app.session.doc.find_feature(name).unwrap();
+        let extrude = solidcraft_engine::find_command("solid.extrude").unwrap().icon;
+        assert_eq!(["Pad", "Boss", "Keep"].map(|name| super::icon_of(&feature(name).kind)), [extrude; 3]);
+        // The History bar reads the same icon for the row it draws.
+        assert_eq!(super::bar_feature(feature("Pocket")).2, "extrude_cut");
+        assert!(!crate::icon_svg::resolve("extrude_cut").placeholder);
     }
 
     #[test]

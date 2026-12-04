@@ -86,6 +86,42 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
+/// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
+/// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall
+/// lies in a side's plane and meets the top edge where the plane is tangent to the wall; the
+/// intersection's marcher stopped 2e-5 short of that point and the join was refused with the
+/// loop left open. The curve now ends on the point: one valid body, which holds the shell and
+/// part of the block (less than all of it: the block overlaps the wall).
+#[test]
+fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
+    let mut s = Session::default();
+    let steps = json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 50}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+        {"command": "sketch.line", "params": {"points": [[-50, -12.5], [50, -12.5], [50, 12.5], [-50, 12.5], [-50, -12.5]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.loft", "params": {"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new"}},
+        {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
+    let block = json!([
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
+        {"command": "sketch.line", "params": {"points": [[-12.5, 100], [12.5, 100], [12.5, 70.5], [-12.5, 70.5], [-12.5, 100]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
+    ]);
+    s.run_script(&block).unwrap();
+    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let v = volume(&s, &name);
+    assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
+}
+
 /// #14182: a region bounded in part by two arcs that cross almost tangentially, 0.44 micron apart,
 /// was found with the lens between the two crossings in it, so its loop used one arc twice and
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.

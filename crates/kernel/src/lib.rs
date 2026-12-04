@@ -17,6 +17,7 @@ pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 pub mod assemble;
 pub mod backend;
+pub mod bead;
 mod blend;
 mod blend_corner;
 mod blend_smlib;
@@ -37,6 +38,7 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
+mod cylinder_clear;
 pub mod datum;
 #[cfg(test)]
 mod datum_tests;
@@ -49,6 +51,7 @@ pub mod exact;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;
+mod faces_solid;
 pub mod failure;
 mod fair;
 mod fill;
@@ -232,6 +235,7 @@ pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
 pub use blend::fillet_max_why;
+pub use blend::fillet_two_distances;
 pub use blend::largest_fit_note;
 pub use blend::named_blend_fit;
 pub use blend::named_fit;
@@ -316,6 +320,7 @@ pub use build::planar_face_record;
 pub use build::plane_gap;
 pub use build::plane_raised;
 pub use build::plane_rise;
+pub use build::revolve_about_axis;
 pub use build::slab_sides;
 pub use build::symmetric_offset_intervals;
 pub use build::symmetric_offset_probe_points;
@@ -371,6 +376,7 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use faces_solid::solid_from_faces;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
 pub use fair::FairNet;
@@ -426,6 +432,7 @@ pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
 pub use measure::box_levels;
 pub use measure::levels_along;
+pub use measure::levels_along_direction;
 pub use measure::line_meets_box;
 pub use measure::measure;
 pub use measure::measure_many;
@@ -585,6 +592,7 @@ pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, Side
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
+pub use solidcore_ops::measure::box_max_distance_to_point;
 pub use solidcore_ops::measure::coaxial_overlap;
 pub use solidcore_ops::measure::cone_radius;
 pub use solidcore_ops::measure::directions_aligned;
@@ -861,19 +869,32 @@ pub enum KernelError {
     Dome(#[from] DomeRefusal),
     /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
     /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
-    /// largest wall that works where the kernel names one. The same words as an invalid input.
-    #[error("invalid input: {}", fold_words(.op, .largest))]
-    WallFolds { op: String, largest: Option<f64> },
+    /// largest wall that works on that side and a point where the fold is proved, where the
+    /// kernel names them. The same words as an invalid input.
+    #[error("invalid input: {}", fold_words(.op, .largest, .at))]
+    WallFolds { op: String, largest: Option<f64>, at: Option<[f64; 3]> },
     /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
     /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
     #[error("invalid input: {0}")]
     Datum(solidcore_ops::datum::DatumRefusal),
 }
 
-/// The words of [`KernelError::WallFolds`] after "invalid input: ".
-pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
-    let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
-    format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
+/// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds
+/// to 0 mm is a crease or a point where the face has no radius to speak of on that side (two
+/// control points that coincide make one): no wall works there, which the words say instead.
+pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>) -> String {
+    let mm = blend::trimmed_mm;
+    let place = at.map(|[x, y, z]| format!(" at ({}, {}, {})", mm(x), mm(y), mm(z))).unwrap_or_default();
+    match largest {
+        Some(w) if mm(*w) == "0" => format!(
+            "{op}: the face comes to a sharp crease or point{place}, where it curves with a radius under 0.000001 mm on that side, so the face's offset would fold there at any wall on that side (control points that coincide make such a crease); make the face smooth there by moving those control points apart"
+        ),
+        Some(w) => format!(
+            "{op}: the wall is thicker than the face curves{place}, so the face's offset would fold there; the largest wall that works on that side is {} mm",
+            mm(*w)
+        ),
+        None => format!("{op}: the wall is thicker than a face curves{place}, so the face's offset would fold there"),
+    }
 }
 
 /// The words of [`KernelError::Wrapper`] after "the operation failed: ".
