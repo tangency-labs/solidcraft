@@ -996,6 +996,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
+        triangle_edge_bodies: _,
         user_materials,
         appearances,
         body_components,

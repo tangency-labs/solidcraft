@@ -2557,6 +2557,11 @@ struct BodyDraw {
     /// A value at each of `mesh`'s positions that a surface analysis colours the faces by (a
     /// Thickness analysis's, [`thickness_of`]); NaN where it has none.
     values: Option<std::sync::Arc<Vec<f32>>>,
+    /// The slot for a mesh body's triangle edges (`body.triangle_edges`): its triangles' sides
+    /// drawn as faint, thin lines in every visual style, its edge lines shown or not
+    /// ([`Mesh::triangle_sides`](solidcraft_engine::geom::Mesh::triangle_sides)), so its
+    /// triangles show on the model. `None` for a body not set to show them and any other body.
+    triangle_edge: Option<crate::gpu::PaletteIndex>,
 }
 
 impl BodyDraw {
@@ -2582,6 +2587,7 @@ impl BodyDraw {
         )
             .hash(&mut h);
         self.no_edges.hash(&mut h);
+        self.triangle_edge.map(|s| s.0).hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
         self.values.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
@@ -2658,6 +2664,14 @@ impl BodyDraw {
         }
         // A whole lit body's edges are drawn again from these lines; its markers are not edges.
         out.end_edges();
+        // A mesh body's triangles: thinner and fainter than its outlines, and not lit with them.
+        // Set on the body, they show in every visual style and with its edge lines hidden: the
+        // switch is how its triangles are inspected, whatever else is drawn.
+        if let Some(slot) = self.triangle_edge.filter(|_| !self.wire && m.triangles.len() <= TRIANGLE_LINES_MAX) {
+            for [a, b] in m.triangle_sides() {
+                out.line(at(a), at(b), slot, TRIANGLE_LINE_PX);
+            }
+        }
         // Vertex markers follow the edges: drawn where they are, faint behind the model where
         // hidden edges are, and not in plain shaded (#7834).
         if edges && markers {
@@ -2671,6 +2685,13 @@ impl BodyDraw {
         }
     }
 }
+
+/// How wide a mesh body's triangle lines are on the screen, in pixels: under the 1.3 px edges.
+const TRIANGLE_LINE_PX: f32 = 0.7;
+
+/// The most triangles a mesh body may have for its triangle lines to be drawn: past that they
+/// fill the body in a solid grey on most views and only cost memory.
+const TRIANGLE_LINES_MAX: usize = 400_000;
 
 /// How large a vertex marker is on the screen, in pixels: a small dot next to the 1.3 px edges,
 /// well inside the hover ring drawn over a vertex that can be picked.
@@ -3250,7 +3271,10 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
         || before.resolved_body_material(&change.old) != after.resolved_body_material(&change.new)
         || before.appearances.faces.iter().chain(&after.appearances.faces).any(|face| face.body == change.old || face.body == change.new)
         || names.iter().any(|(old, new)| {
-            old.starts_with('\0') || new.starts_with('\0') || before.edgeless_bodies.contains(old) != after.edgeless_bodies.contains(new)
+            old.starts_with('\0')
+                || new.starts_with('\0')
+                || before.edgeless_bodies.contains(old) != after.edgeless_bodies.contains(new)
+                || before.triangle_edge_bodies.contains(old) != after.triangle_edge_bodies.contains(new)
         })
     {
         return None;
@@ -3639,6 +3663,8 @@ fn body_scene(
     // Vertex markers are an option (#7834), off by default.
     let markers = app.preferences.vertex_markers;
     let hidden_col = c4(tk.text.gamma_multiply(0.35));
+    // A mesh body's triangle lines: its edges' colour, half seen through.
+    let triangle_col = c4((if shaded { tk.body_edge } else { tk.text }).gamma_multiply(0.4));
     // Every shown body, and the ones this scene takes. The arena and the appearance cache
     // keep every shown body, so a scene of some of them (a drag drawn as a layer) leaves the
     // others' slots and looks as they were.
@@ -3699,7 +3725,10 @@ fn body_scene(
                 }
                 None => arena.body(&b.name, b.body.face_count()),
             };
-            (faded, identity, slots, copy)
+            // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
+            // its own for them; no other body takes one.
+            let triangle_edge = if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(&b.name) { arena.triangle_edge(&b.name) } else { None };
+            (faded, identity, slots, copy, triangle_edge)
         })
         .collect();
     drop(copy_keys);
@@ -3720,7 +3749,7 @@ fn body_scene(
     let mut edge_placements = std::collections::HashMap::new();
     sc.instanced_hidden_edges = hidden_edges && instances.edges.is_some();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
-    for (b, (faded, identity, slots, copy)) in shown.into_iter().zip(keyed) {
+    for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
@@ -3743,6 +3772,9 @@ fn body_scene(
         };
         set_palette_color(&mut arena, &mut sc.palette, slots.edge, at_display(if wire { ghost_edge() } else { edge_col }, display));
         set_palette_color(&mut arena, &mut sc.palette, slots.hidden_edge, at_display(hidden_col, display));
+        if let Some(slot) = triangle_edge {
+            set_palette_color(&mut arena, &mut sc.palette, slot, at_display(triangle_col, display));
+        }
         if app.preferences.cosmetic_threads
             && thread_budget.available()
             && shaded
@@ -3918,6 +3950,7 @@ fn body_scene(
                 no_edges,
                 running_on: running_on.clone(),
                 values: None,
+                triangle_edge,
             },
             None => BodyDraw {
                 name,
@@ -3941,6 +3974,7 @@ fn body_scene(
                 no_edges,
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
+                triangle_edge,
             },
         };
         let key = body.key(shaded, edges, hidden_edges, markers);
@@ -17291,6 +17325,7 @@ mod tests {
             no_edges: false,
             running_on: Default::default(),
             values: None,
+            triangle_edge: None,
         };
         let lines = |d: &BodyDraw| {
             let block = build_block(std::slice::from_ref(d), true, &|d, out| d.build(out, true, true, false, false));
@@ -17566,8 +17601,11 @@ mod tests {
         // mesher's): every segment of every outline drawn once per placement.
         let world = crate::open_meshing::session_world(&app.session);
         let mut segments = 0;
+        // Set to show their triangle edges, they also draw each side of their triangles once.
+        let mut triangle_lines = 0;
         for body in &world.bodies {
             let mesh = body.mesh();
+            triangle_lines += mesh.triangle_sides().len();
             assert_eq!(mesh.edges.len(), 12, "twelve edges per placed box");
             for edge in &mesh.edges {
                 let (a, b) = (edge[0], edge[edge.len() - 1]);
@@ -17579,14 +17617,28 @@ mod tests {
             }
         }
         assert_eq!(world.bodies.len(), 2);
-        for style in 0..4 {
-            app.ui.visual_style = style;
-            let scene = build_scene(&app).merged();
-            let lines = if style == 1 { 0 } else { segments * crate::gpu::LINE_SIZE };
-            assert_eq!(scene.lines.len(), lines, "style {style}: every outline segment of both placed boxes");
-            assert_eq!(scene.hidden.len(), if style == 3 { lines } else { 0 });
-            assert_eq!(scene.tris.is_empty(), style == 2, "wireframe draws only the edges");
+        let names: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+        for show_triangles in [false, true] {
+            // `body.triangle_edges` on both placements: their triangles drawn faintly, never hidden.
+            app.session.doc_mut().triangle_edge_bodies = if show_triangles { names.iter().cloned().collect() } else { Default::default() };
+            for style in 0..4 {
+                app.ui.visual_style = style;
+                let scene = build_scene(&app).merged();
+                let lines = if style == 1 { 0 } else { segments * crate::gpu::LINE_SIZE };
+                // Set on the body, its triangles show in every style, plain Shaded too.
+                let triangles = if show_triangles { triangle_lines * crate::gpu::LINE_SIZE } else { 0 };
+                assert_eq!(scene.lines.len(), lines + triangles, "style {style}, triangle edges {show_triangles}: both placed boxes' lines");
+                assert_eq!(scene.hidden.len(), if style == 3 { lines } else { 0 });
+                assert_eq!(scene.tris.is_empty(), style == 2, "wireframe draws only the edges");
+            }
         }
+        // Its edge lines hidden (`body.edge_lines`), a body set to show its triangles still does.
+        app.ui.visual_style = 0;
+        app.session.doc_mut().edgeless_bodies = names.iter().cloned().collect();
+        let scene = build_scene(&app).merged();
+        assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "edge lines hidden: only the triangles");
+        app.session.doc_mut().edgeless_bodies.clear();
+        app.session.doc_mut().triangle_edge_bodies.clear();
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
         for body in &crate::open_meshing::session_world(&app.session).bodies {
             let mesh = body.mesh();

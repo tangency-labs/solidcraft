@@ -6377,6 +6377,11 @@ pub struct Document {
     /// overlay such as a thin label on a plate. Every other body draws them as the style says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub edgeless_bodies: std::collections::BTreeSet<String>,
+    /// Mesh bodies drawn with each side of their triangles as a faint line (by body name), in
+    /// every visual style and with their edge lines hidden too: turned on for a mesh being
+    /// inspected. Every other mesh body draws only its outlines.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub triangle_edge_bodies: std::collections::BTreeSet<String>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -6786,6 +6791,7 @@ impl Document {
             materials: Default::default(),
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
+            triangle_edge_bodies: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
@@ -6832,6 +6838,9 @@ impl Document {
         }
         if self.edgeless_bodies.remove(old) {
             self.edgeless_bodies.insert(new.to_string());
+        }
+        if self.triangle_edge_bodies.remove(old) {
+            self.triangle_edge_bodies.insert(new.to_string());
         }
         if let Some(mut face) = self.print_faces.remove(old) {
             face.body = new.to_string();

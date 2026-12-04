@@ -1482,6 +1482,19 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     {
         v.insert(at + 1, act("ui.rename", "Rename Selected Bodies", "rename").key("F2").with(json!({ "bodies": list })));
     }
+    // Under Edge Lines, a mesh body's triangle edges: each side of its triangles as a faint line,
+    // to inspect how it is triangulated.
+    if let [b] = bodies
+        && crate::open_meshing::session_world(&app.session).body(b).is_some_and(|m| m.body.is_mesh())
+        && let Some(at) = v.iter().position(|i| i.id == "body.edge_lines")
+    {
+        let shown = app.session.doc.triangle_edge_bodies.contains(b);
+        v.insert(
+            at + 1,
+            cmd(app, "body.triangle_edges", if shown { "Hide Triangle Edges" } else { "Show Triangle Edges" })
+                .with(json!({ "body": b, "show": !shown })),
+        );
+    }
     // Beside Remove, which adds a step hiding the bodies: this takes them out of their Frame Member.
     if let Some(item) = remove_tube_item(app, bodies)
         && let Some(at) = v.iter().position(|i| i.id == "solid.remove")
@@ -5649,6 +5662,34 @@ mod tests {
         let other =
             items(&h.app, &Target::Body { name: "BoxC".into() }).into_iter().find(|i| i.label == "Isolate").expect("other body menu offers Isolate");
         assert_eq!(other.params, Some(json!({ "bodies": ["BoxC"] })));
+    }
+
+    /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's
+    /// menu has no such row, as a solid has no triangles of its own.
+    #[test]
+    fn a_mesh_body_menu_shows_and_hides_its_triangle_edges() {
+        let mut h = crate::preselect_tests::mesh_conversion_harness();
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "body_name": "Block", "operation": "new"}))
+            .unwrap();
+        let item = |h: &Harness| items(&h.app, &Target::Body { name: "Mesh".into() }).into_iter().find(|i| i.id == "body.triangle_edges");
+        let ids: Vec<String> = items(&h.app, &Target::Body { name: "Mesh".into() }).into_iter().map(|i| i.id).collect();
+        let edge_lines = ids.iter().position(|id| id == "body.edge_lines").expect("Edge Lines");
+        assert_eq!(ids.get(edge_lines + 1).map(String::as_str), Some("body.triangle_edges"), "right under Edge Lines");
+        let show = item(&h).expect("a mesh body's menu offers its triangle edges");
+        assert_eq!(show.label, "Show Triangle Edges");
+        assert_eq!(show.params, Some(json!({ "body": "Mesh", "show": true })));
+        run_item(&mut h.app, &show, Pos2::ZERO);
+        assert!(h.app.session.doc.triangle_edge_bodies.contains("Mesh"));
+        let hide = item(&h).expect("still offered once shown");
+        assert_eq!(hide.label, "Hide Triangle Edges");
+        assert_eq!(hide.params, Some(json!({ "body": "Mesh", "show": false })));
+        run_item(&mut h.app, &hide, Pos2::ZERO);
+        assert!(h.app.session.doc.triangle_edge_bodies.is_empty());
+        assert!(
+            items(&h.app, &Target::Body { name: "Block".into() }).iter().all(|i| i.id != "body.triangle_edges"),
+            "a solid's menu has no triangle edges"
+        );
     }
 
     #[test]

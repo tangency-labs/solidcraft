@@ -3729,6 +3729,10 @@ impl Session {
                     self.doc_mut().edgeless_bodies.insert(copy.clone());
                     changed = true;
                 }
+                if !self.doc.triangle_edge_bodies.contains(&copy) && self.doc.triangle_edge_bodies.contains(&source) {
+                    self.doc_mut().triangle_edge_bodies.insert(copy.clone());
+                    changed = true;
+                }
                 if !self.doc.collision_shapes.contains_key(&copy)
                     && let Some(shape) = self.doc.collision_shapes.get(&source).copied()
                 {
@@ -6029,6 +6033,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plugin_screens,
         collision_shapes,
         edgeless_bodies,
+        triangle_edge_bodies,
         user_materials,
         appearances,
         body_components,
@@ -6082,6 +6087,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
         && *edgeless_bodies == b.edgeless_bodies
+        && *triangle_edge_bodies == b.triangle_edge_bodies
         && *user_materials == b.user_materials
         && *appearances == b.appearances
         && *body_components == b.body_components
