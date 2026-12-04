@@ -2604,9 +2604,9 @@ impl OffsetExecutive {
                                         continue;
                                     }
                                     // (not upstream, solidcraft#26414) at an end of a smooth
-                                    // seam where no vertex face is built, the offset and the
-                                    // edge faces of the face across the seam continue each
-                                    // other's neighbours and meet only at that end
+                                    // seam where no vertex face is built, this offset meets
+                                    // the edge faces of the face across the seam only at
+                                    // that end: no curve to find
                                     let across = input_faceuse_face(original, radial_faceuse)?;
                                     for v in [start, end].into_iter().flatten() {
                                         if self.vertex_to_faces.second(v).is_some() {
