@@ -769,14 +769,23 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (mut curve, mut interval) = (mapped.curve, mapped.interval);
         // Topology first: a straight edge whose vertices lie off its LINE (a direction or a
         // magnitude written wrong) is the segment between its vertices, which the faces it
-        // bounds share; any other curve is the edge's shape, and a vertex far off it is refused.
+        // bounds share. So is a B-spline whose control points all lie on one line within the
+        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape,
+        // and a vertex far off it is refused.
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        if far && matches!(curve, BCurve::Line { .. }) && !closed && ps != pe {
-            let [a, z] = vertices;
-            curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
-            interval = [0.0, 1.0];
-            gaps = [0.0; 2];
-            self.asm.lines_between_vertices += 1;
+        if far && !closed && ps != pe {
+            let line = matches!(curve, BCurve::Line { .. });
+            if line || straight_spline(&curve, self.asm.tol) {
+                let [a, z] = vertices;
+                curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
+                interval = [0.0, 1.0];
+                gaps = [0.0; 2];
+                if line {
+                    self.asm.lines_between_vertices += 1;
+                } else {
+                    self.asm.straight_splines_between_vertices += 1;
+                }
+            }
         }
         for (v, gap) in vertices.into_iter().zip(gaps) {
             self.asm.raise_vertex(v, gap, id)?;
@@ -1809,6 +1818,36 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
         },
         moved,
     ))
+}
+
+/// Whether `c` is a B-spline (plain, or rational with positive weights) whose control points
+/// all lie within `tol` (mm) of the line through its first and last, which lie more than `tol`
+/// apart. Every point of such a curve is a convex combination of its control points, so the
+/// curve lies within `tol` of that line: it is a straight line written as a spline.
+pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
+    let points: Vec<Vec3> = match c {
+        BCurve::Spline { points, .. } => points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
+        BCurve::RationalSpline { homogeneous, .. } => {
+            if !homogeneous.iter().all(|h| h[3] > 0.0) {
+                return false;
+            }
+            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
+        }
+        _ => return false,
+    };
+    let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return false;
+    }
+    let span = Vec3::new(z.x - a.x, z.y - a.y, z.z - a.z);
+    let length = span.len();
+    if !(length > tol) {
+        return false;
+    }
+    points.iter().all(|p| {
+        let off = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).cross(span).len() / length;
+        off <= tol
+    })
 }
 
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
