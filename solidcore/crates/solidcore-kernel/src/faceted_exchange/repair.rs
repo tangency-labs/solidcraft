@@ -2623,7 +2623,7 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
-/// found in a tree of bounds over all ([`ShellTree`]), by the shell's lowest corner; only those
+/// found in a tree of bounds over all ([`ShellTree`]), by the shell's own bounds; only those
 /// are weighed. Every candidate weighed and every facet a winding number reads is charged to
 /// the work, polled for `cancelled`, and held to [`MOST_FILL_WORK`]: past it the
 /// repair refuses ([`RepairError::Limit`]) rather than return shells it did not turn. Gives the
@@ -2765,6 +2765,11 @@ fn by_nesting(
         };
         // Whether a place round the edge lies on side `k` (its two ends included).
         let on_side = |at: f64, k: f64| (at - k).rem_euclid(3.0) <= 1.0 + 1e-12;
+        // Whether two places round the edge are one: a corner on each side of a split there.
+        let same_place = |x: f64, y: f64| {
+            let d = (x - y).rem_euclid(3.0);
+            d < 1e-12 || d > 3.0 - 1e-12
+        };
         // Every candidate is weighed, so the vote does not hang on the order they are met in:
         // those whose corners go round the edge one way are pieces of the facet, and when there
         // are any, they alone vote; a facet of the shell that only lies over the facet (one
@@ -2787,7 +2792,8 @@ fn by_nesting(
             // go round it forward, one turn in all (three), and against it when backward (two
             // turns, six): however much a narrow piece leans off the plane. Every reading of
             // where its corners lie is weighed, but one that puts all three on one side is no
-            // piece of the facet (it would have no area in it) and is left out. When the
+            // piece of the facet (it would have no area in it) and is left out, and so is one
+            // that puts two corners at one place (it goes round the same way read either way). When the
             // readings left agree, they decide; a piece with a corner inside, or whose readings
             // disagree, is judged by its normal, and only if its centre lies within the facet.
             let [ra, rb, rc] = t.map(round);
@@ -2799,7 +2805,10 @@ fn by_nesting(
                         if (0..3).any(|k| {
                             let k = f64::from(k);
                             on_side(*a, k) && on_side(*b, k) && on_side(*c, k)
-                        }) {
+                        }) || same_place(*a, *b)
+                            || same_place(*b, *c)
+                            || same_place(*c, *a)
+                        {
                             continue;
                         }
                         if step(*a, *b) + step(*b, *c) + step(*c, *a) < 4.5 {
@@ -2846,7 +2855,7 @@ fn by_nesting(
             continue;
         }
         let mut depth = 0;
-        for other in tree.holding(my_bounds.0, &mut work, cancelled)? {
+        for other in tree.holding(*my_bounds, &mut work, cancelled)? {
             charge(&mut work, 1, cancelled)?;
             let (Some((_, theirs)), Some(their_bounds)) =
                 (shell_tris.get(other), bounds.get(other))
@@ -2862,7 +2871,8 @@ fn by_nesting(
             // on a facet of the other, where the solid angle reads 0, not a half, and the number
             // comes out near a half: that facet says nothing, and the next is tried. Only when
             // every centre is such is one nudged a hair into this shell's own material (it faces
-            // out after `orient`), a millionth of the facet's size.
+            // out after `orient`), a millionth of the facet's size but no more than a
+            // thousandth of the shell's thinnest extent.
             let mut inside = None;
             'probe: for nudge in [0.0, 1e-6] {
                 for t in mine {
@@ -2874,7 +2884,15 @@ fn by_nesting(
                     let Some(n) = unit(n) else {
                         continue;
                     };
-                    let step = nudge * area2.sqrt();
+                    // A hair: a millionth of the facet's size, and no more than a thousandth
+                    // of this shell's thinnest extent, so the point stays in its material.
+                    let thinnest = (0..3)
+                        .map(|i| {
+                            my_bounds.1.get(i).copied().unwrap_or(0.0)
+                                - my_bounds.0.get(i).copied().unwrap_or(0.0)
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let step = (nudge * area2.sqrt()).min(1e-3 * thinnest);
                     let at = [
                         (a[0] + b[0] + c[0]) / 3.0 - step * n[0],
                         (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
@@ -2950,9 +2968,9 @@ fn charge(work: &mut u64, n: u64, cancelled: &dyn Fn() -> bool) -> Result<(), Re
 
 /// A tree of bounds over a mesh's shells, for [`by_nesting`]: the shells are halved, again
 /// and again, along the longest spread of their centres, and each node keeps the bounds of all
-/// the shells under it, down to leaves of a few shells. The shells whose bounds hold a point
-/// are found by going down only into the nodes whose bounds hold it, so shells apart from the
-/// point, of any shape, size or place, are passed over a node at a time.
+/// the shells under it, down to leaves of a few shells. The shells whose bounds hold given
+/// bounds are found by going down only into the nodes whose bounds hold them, so shells that
+/// cannot hold them, of any shape, size or place, are passed over a node at a time.
 struct ShellTree {
     nodes: Vec<ShellNode>,
     bounds: Vec<(V3, V3)>,
@@ -3067,15 +3085,17 @@ impl ShellTree {
         })
     }
 
-    /// The shells whose bounds hold the point `p`; each node looked at is charged to `work`.
+    /// The shells whose bounds hold the bounds `inner` (a point is bounds of no size); each node
+    /// and shell looked at is charged to `work`.
     fn holding(
         &self,
-        p: V3,
+        inner: (V3, V3),
         work: &mut u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<usize>, RepairError> {
         let holds = |lo: &V3, hi: &V3| {
-            lo.iter().zip(&p).all(|(l, x)| l <= x) && hi.iter().zip(&p).all(|(h, x)| x <= h)
+            lo.iter().zip(&inner.0).all(|(l, x)| l <= x)
+                && hi.iter().zip(&inner.1).all(|(h, x)| x <= h)
         };
         let mut found = Vec::new();
         let mut todo = vec![0usize];
@@ -3110,8 +3130,11 @@ const WINDING_POLL: u64 = 4096;
 /// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
 /// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
 /// TBME 1983). A point in the plane of a facet but off it gets nothing from it; a point on a
-/// facet (or its edge) has no number, as it lies on the shell: `None`. Each facet read is
-/// charged to `work` ([`charge`]), so a cancel is seen while one large shell is read.
+/// facet (or its edge) has no number, as it lies on the shell: `None`. Which side of a facet's
+/// plane the point lies on is decided exactly ([`side_of_plane`]) where the rounded volume is
+/// too small to tell, so a point a hair off a large facet is off it, on the side it is. Each
+/// facet read is charged to `work` ([`charge`]), so a cancel is seen while one large shell is
+/// read.
 fn winding(
     points: &[V3],
     triangles: &[Tri],
@@ -3127,16 +3150,52 @@ fn winding(
         };
         let (a, b, c) = (sub(*a, at), sub(*b, at), sub(*c, at));
         let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
-        let over = dot(a, cross(b, c));
+        let mut over = dot(a, cross(b, c));
         let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-        // On the facet: in its plane (no volume spanned) and within it (the corners seen
-        // round it a full half turn, so `under` is not positive).
-        if over.abs() <= 1e-12 * la * lb * lc && under <= 0.0 {
-            return Ok(None);
+        // The rounded volume's sign holds where it is well past its rounding error (a few
+        // units in the last place of the corners' product); below that the side is decided
+        // exactly, and the volume keeps its size but takes that side.
+        if over.abs() <= 1e-12 * la * lb * lc {
+            let side = side_of_plane(points, *t, at);
+            // On the facet: in its plane exactly and within it (the corners seen round it a
+            // full half turn, so `under` is not positive).
+            if side == 0 && under <= 0.0 {
+                return Ok(None);
+            }
+            over = f64::from(side) * over.abs().max(f64::MIN_POSITIVE);
+            if side == 0 {
+                over = 0.0;
+            }
         }
         sum += 2.0 * det::atan2(over, under);
     }
     Ok(Some(sum / (4.0 * std::f64::consts::PI)))
+}
+
+/// The side of the plane of facet `t` the point `at` lies on, exactly: `1` where the facet's
+/// corners run round it counter-clockwise seen from `at` (its normal points towards `at`),
+/// `-1` the other way, `0` in the plane. The volume `det(a - at, b - at, c - at)` is
+/// `det(a, b, c) - det(at, b, c) - det(a, at, c) - det(a, b, at)` (a determinant is linear in
+/// each row, and one with `at` twice is 0), each term an exact expansion of the corners as
+/// given; `0` also where an expansion would overflow.
+fn side_of_plane(points: &[V3], t: Tri, at: V3) -> i32 {
+    use crate::geom::expansion;
+    use crate::math::Vec3;
+    let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize).copied()) else {
+        return 0;
+    };
+    let (a, b, c, d) = (Vec3::from(a), Vec3::from(b), Vec3::from(c), Vec3::from(at));
+    let terms = (
+        expansion::det3(a, b, c),
+        expansion::det3(d, b, c),
+        expansion::det3(a, d, c),
+        expansion::det3(a, b, d),
+    );
+    let (Some(abc), Some(dbc), Some(adc), Some(abd)) = terms else {
+        return 0;
+    };
+    let total = expansion::sub(&expansion::sub(&expansion::sub(&abc, &dbc), &adc), &abd);
+    expansion::sign(&total)
 }
 
 #[cfg(test)]

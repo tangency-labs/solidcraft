@@ -1991,6 +1991,119 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
 }
 
 #[test]
+fn a_piece_with_two_corners_at_one_place_says_nothing_of_the_way() {
+    // CodeRabbit's case: the base A-B-C of a tetrahedron is split on A-B at two corners, M1
+    // and M2, 0.9 µm below and above its midpoint. The piece M1-M2-C has two corners at one
+    // place round the edge, and reads the base's way whichever way it runs; it says nothing,
+    // so its siblings A-M1-C and M2-B-C carry the base's vote. The tetrahedron lies in a
+    // cavity of a box (two deep), its base given against the way it runs and two of its four
+    // sides reversed: the base's vote is the one that tells it was given inside out, and it
+    // stays so (without that vote, a tie, parity would turn it out).
+    let (mut points, mut box_tris) = cuboid([0.0; 3], [10.0; 3]);
+    let (hole_points, hole_triangles) = cuboid([1.0; 3], [9.0; 3]);
+    let base = points.len() as u32;
+    points.extend(hole_points);
+    box_tris.extend(
+        hole_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let base = points.len() as u32;
+    let (a, b, c, d, m1, m2) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+    points.extend([
+        [4.0, 4.0, 4.0],
+        [6.0, 4.0, 4.0],
+        [4.0, 6.0, 4.0],
+        [4.0, 4.0, 6.0],
+        [5.0, 4.0, 3.9991],
+        [5.0, 4.0, 4.0009],
+    ]);
+    let mut closed = vec![
+        [a, m1, c],
+        [m1, m2, c],
+        [m2, b, c],
+        [a, d, m1],
+        [m1, d, m2],
+        [m2, d, b],
+        [b, d, c],
+        [c, d, a],
+    ];
+    let mut tetra = vec![[a, b, c], [a, d, m1], [m2, d, b], [b, d, c], [c, d, a]];
+    if volume(&points, &closed) < 0.0 {
+        for t in closed.iter_mut().chain(tetra.iter_mut()) {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &closed);
+    tetra[0].swap(1, 2);
+    for t in tetra.iter_mut().skip(1).step_by(2) {
+        t.swap(1, 2);
+    }
+    let mut given = box_tris.clone();
+    given.extend(&tetra);
+    let mut tris = box_tris.clone();
+    tris.extend(&closed);
+    by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    let v = volume(&points, &tris);
+    let held = 1000.0 - 512.0 - solid;
+    assert!((v - held).abs() < 1e-9, "{v} vs {held}");
+}
+
+#[test]
+fn shells_that_hold_only_a_corner_of_another_are_passed_over() {
+    // CodeRabbit's case, smaller: 3,000 long thin tetrahedra side by side along a diagonal,
+    // each given inside out. Each one's lowest corner lies within the bounds of every one
+    // before it, but its whole bounds within none, so the tree, asked for what can hold the
+    // whole bounds, passes them over; asked for the lowest corner it would weigh 4.5 million
+    // pairs.
+    let (mut points, mut given, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..3_000u32 {
+        let d = f64::from(i) * 3.0;
+        let base = points.len() as u32;
+        points.extend([
+            [0.0, d, 0.0],
+            [200_000.0, 200_000.0 + d, 0.0],
+            [0.0, 1.0 + d, 0.0],
+            [0.0, d, 1.0],
+        ]);
+        let mut out = vec![[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]]
+            .into_iter()
+            .map(|t: Tri| t.map(|c| c + base))
+            .collect::<Vec<_>>();
+        if volume(&points, &out) < 0.0 {
+            for t in &mut out {
+                t.swap(1, 2);
+            }
+        }
+        given.extend(out.iter().map(|t| [t[0], t[2], t[1]]));
+        expected.extend(out);
+    }
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(tris == expected, "every shell looks out");
+    assert!(work < 1_000_000, "{work}");
+}
+
+#[test]
+fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
+    // CodeRabbit's case: a box 8e8 mm across and 1e-6 mm thick, and a cavity 0.2 µm inside
+    // each of its caps. The rounded volume a cap spans from a cavity facet's centre is too
+    // small to tell its side, so the side is decided exactly, and the cavity is found inside.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [8e8, 8e8, 1e-6]);
+    let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
+    let base = points.len() as u32;
+    points.extend(hole_points);
+    triangles.extend(
+        hole_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    assert!(tris == triangles, "the cavity was turned out");
+}
+
+#[test]
 fn a_flat_facet_over_a_split_one_does_not_vote_for_it_in_any_order() {
     // CodeRabbit's case: a flat tetrahedron (apex D 1.5 µm over its base) in a box, its base
     // A-C-B split at M. The side A-M-D lies within the weld of the base's plane and over it,
@@ -2391,7 +2504,9 @@ fn the_tree_is_polled_while_it_is_built_and_finds_what_holds_a_point() {
     let mut work = 0;
     let tree = ShellTree::new(&more, &mut work, NEVER).unwrap();
     let mut work = 0;
-    let mut holding = tree.holding([100.5, 100.5, 0.5], &mut work, NEVER).unwrap();
+    let mut holding = tree
+        .holding(([100.5, 100.5, 0.5], [100.5, 100.5, 0.5]), &mut work, NEVER)
+        .unwrap();
     holding.sort_unstable();
     assert_eq!(holding, [5050, 30_000, 30_001]);
     assert!(work < 200, "{work}");
@@ -2401,7 +2516,9 @@ fn the_tree_is_polled_while_it_is_built_and_finds_what_holds_a_point() {
     let flat = ([0.0; 3], [1.0, 1.0, 1e-300]);
     let bounds = [flat, flat, flat, ([0.0, 0.0, 1e-300], [1.0, 1.0, 5e8])];
     let tree = ShellTree::new(&bounds, &mut work, NEVER).unwrap();
-    let holding = tree.holding([0.5, 0.5, 1.0], &mut work, NEVER).unwrap();
+    let holding = tree
+        .holding(([0.5, 0.5, 1.0], [0.5, 0.5, 1.0]), &mut work, NEVER)
+        .unwrap();
     assert_eq!(holding, [3]);
 }
 
