@@ -509,7 +509,7 @@ mod tests {
         assert!(web.record() == &before.0 && base.record() == &before.1, "a part changed");
     }
 
-    /// Between two parts: a convex face past ISO 5817 level C builds with the notice, read at the
+    /// Between two parts: a convex face past ISO 5817 level B builds with the notice, read at the
     /// angle between the parts' faces; spans lay their share; faces of two parts that do not touch
     /// are refused as apart, a point on neither part as on no face.
     #[test]
@@ -517,11 +517,14 @@ mod tests {
         let (web, base) = web_and_base();
         let left = vec![FilletPick::Faces([[45.0, 50.0, 30.0], [30.0, 50.0, 10.0]])];
         let legs = FilletSize::Legs([6.0, 6.0]);
-        let mut high = weld(&web, left.clone(), legs, FilletFace::Convex { height: 2.5 });
+        // legs 10: face width 10 sqrt 2 = 14.14, level B allows 1 + 0.1 * 14.14 = 2.41; 2.6 is past
+        // it and under the kernel's overhang bound for these legs between parts (2.93)
+        let mut high = weld(&web, left.clone(), FilletSize::Legs([10.0, 10.0]), FilletFace::Convex { height: 2.6 });
         high.others = vec![&base];
+        high.level = Level::B;
         let got = fillet_weld(&high).unwrap();
         assert!(
-            matches!(got.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, .. }] if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
+            matches!(got.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, .. }] if (limit - (1.0 + 0.1 * 200.0_f64.sqrt())).abs() < 1e-9),
             "{:?}",
             got.notices
         );
