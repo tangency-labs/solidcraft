@@ -3289,3 +3289,33 @@ impl Blocked {
         best.map(|(_, middle)| middle)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spline_rim_with_an_excursion_between_eighths_is_not_a_pole() {
+        // The lower rim is at the origin except for a linear out-and-back between 1/32
+        // and 3/32. The displacement at the middle knot is 1e-4 mm, above the 1e-9 mm
+        // pole tolerance at the origin. None of the eighths is inside that interval.
+        let surface = |excursion| BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0 / 32.0, 1.0 / 16.0, 3.0 / 32.0, 0.5, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[0.0; 3], [1.0, 0.0, 1.0]],
+                vec![[0.0; 3], [0.5, 0.5, 1.0]],
+                vec![[excursion, 0.0, 0.0], [0.0, 1.0, 1.0]],
+                vec![[0.0; 3], [-1.0, 0.0, 1.0]],
+                vec![[0.0; 3], [0.0, -1.0, 1.0]],
+                vec![[0.0; 3], [1.0, 0.0, 1.0]],
+            ],
+        };
+        for (excursion, pole) in [(0.0, Some(Vec3::new(0.0, 0.0, 0.0))), (1e-4, None)] {
+            let s = surface(excursion);
+            let eval = SurfaceEval::new(&s).unwrap();
+            assert_eq!(eval.point([1.0 / 16.0, 0.0]), Some(Vec3::new(excursion, 0.0, 0.0)));
+            assert_eq!(spline_axis(&s, &eval).unwrap().poles, [pole, None]);
+        }
+    }
+}
