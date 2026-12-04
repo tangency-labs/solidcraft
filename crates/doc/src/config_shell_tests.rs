@@ -554,4 +554,9 @@ fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
     }
     // The saved role must agree with the certificate, rather than selecting another side.
     assert!(doc.configuration_face_indices(original, &wrong).is_err());
+
+    // The same original face is not a substitute for a deliberately suppressed
+    // Shell support. Moving before an enabled Shell must remain distinct.
+    doc.features.iter_mut().find(|feature| feature.id == outer.origin_feature).unwrap().suppressed = true;
+    assert!(doc.configuration_face_indices(original, &outer).is_err());
 }

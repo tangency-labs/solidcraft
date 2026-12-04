@@ -238,6 +238,9 @@ impl Document {
             return self.lineage_face_indices(body, &target.name);
         }
         if let Some(super::FaceCertificate::ShellPlanar { source_producer, source, inner }) = &target.certificate {
+            // Suppression deliberately removes the support feature. It is not a
+            // timeline move to the original face before an enabled Shell.
+            let original_support = !*inner && self.feature(target.origin_feature).is_some_and(|feature| !feature.suppressed);
             let indices: Vec<_> = body
                 .body
                 .face_sources()
@@ -260,7 +263,7 @@ impl Document {
                         // timeline move can put its sketch before the shell: the exact source
                         // certificate still identifies that support there. Inner faces exist
                         // only after shelling and must retain their shell certificate.
-                        Some(current) if !*inner => super::flat_source_matches(source, current, *source_producer),
+                        Some(current) if original_support => super::flat_source_matches(source, current, *source_producer),
                         _ => false,
                     };
                     matched.then_some(index)
