@@ -706,12 +706,12 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64, kept: bool) -> Result
     }
     marks.sort_by_key(|mark| (matches!(mark.kind, ObjectKind::CentreLine), mark.object));
     let local_marks = marks.clone();
-    for mut mark in marks {
+    for mark in &mut marks {
         if let (Some(group), Some((_, centre))) = (&mark.group, assembly.placed.get(&mark.view)) {
             mark.group = Some(moved(group, *centre));
         }
-        assembly.add_centre_annotation(mark);
     }
+    assembly.add_centre_annotations(marks);
     assembly.add_labels(&labels);
     // Tables paint in their own band, under the sheet's own notes, so a note placed on one stays readable.
     let tables = assembly.add_tables(&tables);
@@ -1809,7 +1809,6 @@ struct Assembly {
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
     gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
-    gap_checks: usize,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
     sketches: Vec<SketchState>,
@@ -1919,25 +1918,26 @@ impl Assembly {
         }
     }
 
+    /// Add the sheet's centre annotations after the dimensions have supplied their obstacles.
+    fn add_centre_annotations(&mut self, marks: impl IntoIterator<Item = Mark>) {
+        let mut marks = marks.into_iter().peekable();
+        if marks.peek().is_none() {
+            return;
+        }
+        let obstacles = std::mem::take(&mut self.gap_obstacles);
+        let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, 1.0);
+        for mark in marks {
+            self.add_centre_annotation(mark, &mut gaps);
+        }
+    }
+
     /// Adds an annotation independently, retaining its failure without rejecting other content.
-    fn add_centre_annotation(&mut self, mark: Mark) {
+    fn add_centre_annotation(&mut self, mark: Mark, gaps: &mut solidcraft_feature_drawing::drawing_centre_mark::GapCutter<'_>) {
         let mut why = mark.why;
         if let Some(group) = mark.group {
-            let obstacles = self.gap_obstacles.lines.len().saturating_add(self.gap_obstacles.boxes.len());
-            let checks = group.items.len().saturating_mul(obstacles);
-            self.gap_checks = self.gap_checks.saturating_add(checks);
-            if self.gap_checks > 1_000_000 {
-                self.annotation_failures.push(AnnotationFailure {
-                    object: mark.object,
-                    view: mark.view,
-                    kind: mark.kind,
-                    reason: "centre annotation gap work exceeds the sheet limit".into(),
-                });
-                return;
-            }
             // A frame or a datum box is never cut: its lines cross nothing it must clear.
             let gdt = matches!(mark.kind, ObjectKind::FeatureFrame | ObjectKind::DatumFeature);
-            let group = match if gdt { Ok(group) } else { marks::cut_gaps(group, &self.gap_obstacles) } {
+            let group = match if gdt { Ok(group) } else { marks::cut_gaps(group, gaps) } {
                 Ok(group) => group,
                 Err(reason) => {
                     self.annotation_failures.push(AnnotationFailure { object: mark.object, view: mark.view, kind: mark.kind, reason });
@@ -2183,7 +2183,6 @@ fn assemble<D: Borrow<Drawn>>(
         fills,
         annotation_failures: Vec::new(),
         gap_obstacles: Default::default(),
-        gap_checks: 0,
     };
     for (view, centre, drawn) in views {
         let drawn: &Drawn = drawn.borrow();
@@ -3136,9 +3135,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 assembly.add_dimensions(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 // Resolve centre marks against the accepted view frames before sheet content joins.
                 let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states);
-                for mark in mark_groups {
-                    assembly.add_centre_annotation(mark);
-                }
+                assembly.add_centre_annotations(mark_groups);
                 let cache = &mut s.drawing_scenes;
                 for (view, marks) in fresh_marks {
                     if let Some(entry) = cache.views.get_mut(&view) {
