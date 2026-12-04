@@ -257,6 +257,30 @@ fn switching_tabs_while_ok_computes_keeps_parameters_and_design_properties_with_
     assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
 }
 
+/// IFC Properties holds no part of the feature either: with the preference it stays with its
+/// design when a switch cancels the feature still computing, as Parameters and Design Properties do.
+#[test]
+fn switching_tabs_while_ok_computes_keeps_ifc_properties_with_the_preference() {
+    let mut h = square_on_a_block();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let id = solidcraft_ifc::GlobalId::from_u128(43);
+    let id_text = id.as_str().to_owned();
+    let wall = solidcraft_ifc::Element::new(id, "Wall", solidcraft_ifc::ElementClass::Wall);
+    h.app.session.doc_mut().ifc = solidcraft_engine::doc::ifc::IfcData::new(solidcraft_ifc::IfcModel { elements: vec![wall], ..Default::default() });
+    crate::ifc_properties::open(&mut h.app, &json!({"id": id_text}));
+    assert!(h.app.ifc_properties.is_some());
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert!(progress.is_cancelled(), "the feature still computing is cancelled");
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.ifc_properties.is_none(), "IFC Properties stays with the first design");
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.dialog.is_none(), "the cancelled feature's dialog does not come back");
+    assert!(h.app.ifc_properties.is_some(), "IFC Properties is open again");
+}
+
 /// #2929: the feature must not appear in the frame OK starts computing in. The window thread
 /// can be held up between starting the evaluation and the check that takes it up, and the
 /// feature then appears where the dialog says it is computing - which is what made
