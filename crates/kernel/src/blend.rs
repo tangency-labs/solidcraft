@@ -2864,7 +2864,7 @@ mod tests {
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
             E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
-            E::WallFolds { largest: Some(0.25) },
+            E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },
             E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },

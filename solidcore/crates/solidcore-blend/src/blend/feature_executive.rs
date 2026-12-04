@@ -117,6 +117,7 @@ use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
 
 mod annular;
+mod trim_neighbours;
 
 const OP: &str = "blend::feature_executive";
 
@@ -739,7 +740,9 @@ impl<'a> FeatureExecutive<'a> {
             }
         }
         for i in 0..self.features.len() {
-            let Some(feature) = self.features.get_mut(i) else {
+            let Some((feature, pending)) =
+                self.features.get_mut(i..).and_then(<[_]>::split_first_mut)
+            else {
                 continue;
             };
             // The base already carries its cut and no extracted patch is
@@ -761,6 +764,24 @@ impl<'a> FeatureExecutive<'a> {
                     });
                 } else {
                     off += 1;
+                }
+                continue;
+            }
+            // Select whole-neighbour reconstruction directly from the pre-partition geometry
+            // when a planar neighbour must shrink (e.g. an oblique face flared out by a concave
+            // root round): `ext_surface_rebuild`'s `manifold_xor` punches a hole out of shrinking
+            // neighbours, so this branch handles that geometric class directly without attempting
+            // and catching the growing-neighbour patch builder.
+            if trim_neighbours::has_shrinking_neighbour(k, self.base, feature)? {
+                if trim_neighbours::remove(k, self.base, feature, pending)? {
+                    off += 1;
+                } else {
+                    untouched.push(i);
+                    kept.push(KeptFeature {
+                        feature: i,
+                        open_loop: open_loop_edge(feature),
+                        limit: None,
+                    });
                 }
                 continue;
             }

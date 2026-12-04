@@ -34,7 +34,7 @@ const DEFAULT_VELOCITY: f64 = 10.0;
 /// How far a decal's quad stands off its face on each side (mm): enough for a 24-bit depth
 /// buffer (Gazebo Classic, RViz) to keep it in front of the face from 10 m away, too little to
 /// see.
-const DECAL_LIFT_MM: f64 = 0.2;
+pub(crate) const DECAL_LIFT_MM: f64 = 0.2;
 /// Thinnest collision primitive (mm): URDF has no use for one of no size, as a flat body's would be.
 const MIN_SHAPE: f64 = 1e-3;
 /// More triangles than this in a collision mesh gets a warning: simulators slow down a lot.
