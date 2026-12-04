@@ -762,6 +762,7 @@ pub fn show_with_minimum_target(
             .collect();
         if collapsed {
             // One button: the group's icon over a caret; it opens the group's menu.
+            fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && group.enabled, group.tip));
             let br = Rect::from_center_size(free.center(), vec2((width - 8.0).max(0.0), button_height));
             solidcraft_ui_registry::publish_handle(&handle(h.collapsed, group.key), br.center());
             if fresp.hovered() && group.enabled {

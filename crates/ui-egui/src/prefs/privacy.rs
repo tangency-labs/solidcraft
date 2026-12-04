@@ -7,7 +7,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "usage_statistics", tr!(app, "prefs.privacy.usage"), |ui| usage(app, ui));
         #[cfg(target_os = "ios")]
         ui_kit::settings_section(ui, "ipad_privacy", tr!(app, "ipad.privacy.title"), |ui| {
-            for text in [tr!(app, "ipad.privacy.local"), tr!(app, "ipad.privacy.testflight"), tr!(app, "ipad.privacy.links")] {
+            for text in
+                [tr!(app, "ipad.privacy.local"), tr!(app, "ipad.api.privacy"), tr!(app, "ipad.privacy.testflight"), tr!(app, "ipad.privacy.links")]
+            {
                 ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, text));
             }
             let button = ui_kit::button(ui, tr!(app, "ipad.privacy.policy"), ui_kit::Button::Normal);

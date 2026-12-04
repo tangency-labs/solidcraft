@@ -198,3 +198,400 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
         assert!(h.app.session.active_sketch.is_none());
     }
 }
+
+/// Native iPad layout contracts: logical points, system safe areas and the same content scope
+/// as the host. Input dispatch, commands, layout and hit targets remain the production paths.
+mod ipad {
+    use super::*;
+    use egui::{Pos2, Rect, Vec2, vec2};
+    use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+
+    // Representative mini, 11-inch and 13-inch logical sizes, in both orientations.
+    const SIZES: [(f32, f32); 6] = [(744.0, 1133.0), (1133.0, 744.0), (834.0, 1194.0), (1194.0, 834.0), (1032.0, 1376.0), (1376.0, 1032.0)];
+
+    struct Ipad {
+        h: Harness,
+        size: Vec2,
+        bottom: f32,
+    }
+
+    impl Ipad {
+        fn new(width: f32, height: f32) -> Self {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.tablet_layout = true;
+            h.app.preferences.pencil_mode = true;
+            h.app.preferences.touchscreen_navigation = true;
+            h.app.preferences.ribbon_tabs_only = false;
+            h.app.preferences.language = "de".into();
+            let mut ipad = Self { h, size: vec2(width, height), bottom: 20.0 };
+            ipad.frames(5);
+            ipad
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, input: PointerFrame) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 { top: 24.0, bottom: self.bottom, ..Default::default() })),
+                time: Some(self.h.ctx.input(|input| input.time) + 1.0 / 60.0),
+                events,
+                ..Default::default()
+            };
+            self.h.app.raw_input_hook_with_input(&self.h.ctx, &mut raw, input);
+            let mut out = self.h.ctx.run_ui(raw, |ui| {
+                self.h.app.logic(ui.ctx());
+                let content = ui.ctx().content_rect();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                    ui.set_clip_rect(content);
+                    self.h.app.ui(ui);
+                });
+            });
+            out.textures_delta.clear();
+            self.h.output = out.platform_output;
+            self.h.shapes = out.shapes;
+        }
+
+        fn frames(&mut self, count: usize) {
+            for _ in 0..count {
+                self.frame(Vec::new(), PointerFrame { native_touch_pointer: true, ..Default::default() });
+            }
+        }
+
+        fn resize(&mut self, width: f32, height: f32) {
+            self.size = vec2(width, height);
+            self.frames(5);
+        }
+
+        fn target(&self, handle: &str) -> Rect {
+            let rect = rect_of(handle).unwrap_or_else(|| panic!("missing {handle} at {:?}", self.size));
+            assert!(self.h.ctx.content_rect().contains_rect(rect), "{handle} is clipped at {:?}: {rect:?}", self.size);
+            assert!(rect.width() >= 48.0 && rect.height() >= 48.0, "{handle} is not a 48 pt touch target: {rect:?}");
+            rect
+        }
+
+        fn tap(&mut self, handle: &str) {
+            self.tap_at(self.target(handle).center());
+        }
+
+        fn tap_at(&mut self, pos: Pos2) {
+            for (phase, native_phase, pressed) in [(egui::TouchPhase::Start, Phase::Down, true), (egui::TouchPhase::End, Phase::Up, false)] {
+                let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+                input.push(PointerEvent::new(Source::Touch, 1, native_phase, pos, 0.0));
+                input.note_touch_source(egui::TouchId(1), Source::Touch);
+                let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None }];
+                if pressed {
+                    events.push(egui::Event::PointerMoved(pos));
+                }
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                if !pressed {
+                    events.push(egui::Event::PointerGone);
+                }
+                self.frame(events, input);
+            }
+            self.frames(3);
+        }
+
+        fn rectangle(&mut self) {
+            self.h.app.run("sketch.create", json!({"plane":"XY", "name":"S"})).unwrap();
+            self.h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[40,30]})).unwrap();
+            self.frames(5);
+        }
+    }
+
+    fn disjoint(rects: &[Rect]) {
+        for (index, rect) in rects.iter().enumerate() {
+            for other in &rects[..index] {
+                assert!(!rect.intersects(*other), "touch targets overlap: {rect:?} and {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn german_chrome_keeps_touch_targets_separate_inside_each_device_safe_area() {
+        for (width, height) in SIZES {
+            let mut ipad = Ipad::new(width, height);
+            ipad.h.app.session.doc_mut().name = "Montagevorrichtung – verstellbare Anschlagplatte für Präzisionsbohrungen".into();
+            ipad.frames(3);
+            let header = rect_of("tablet:header").unwrap();
+            let controls = [
+                "tablet:header:home",
+                "tablet:header:file",
+                "tablet:header:save",
+                "tablet:header:undo",
+                "tablet:header:redo",
+                "tablet:header:documents",
+                "tablet:input_mode",
+                "tablet:header:settings",
+            ]
+            .map(|handle| ipad.target(handle));
+            assert!(controls.iter().all(|rect| header.contains_rect(*rect)));
+            disjoint(&controls);
+            let nav = ["fit", "home", "selection_mode", "visual_style", "display"].map(|id| ipad.target(&format!("nav:slot:{id}")));
+            disjoint(&nav);
+            assert!(header.top() >= 24.0);
+            let ribbon = rect_of("toolbar").unwrap();
+            assert!(ipad.h.ctx.content_rect().contains_rect(ribbon));
+            let capacity = solidcraft_ui_egui::panel_runtime::egui_rect(ipad.h.app.universal_panel_frame().unwrap().layout.capacity);
+            assert!(capacity.top() >= ribbon.bottom(), "panels must not cover the ribbon");
+            ipad.tap("tablet:input_mode");
+            assert!(!ipad.h.app.preferences.pencil_mode, "the visible German mode control accepts a finger tap");
+        }
+    }
+
+    #[test]
+    fn sketch_finish_and_cancel_remain_distinct_and_operable_in_both_orientations() {
+        for (width, height) in SIZES {
+            let mut ipad = Ipad::new(width, height);
+            ipad.rectangle();
+            let ribbon = rect_of("toolbar").unwrap();
+            let finish = ipad.target("button:sketch.finish");
+            let cancel = ipad.target("button:sketch.cancel");
+            assert!(ribbon.contains_rect(finish) && ribbon.contains_rect(cancel));
+            disjoint(&[finish, cancel]);
+            ipad.tap("button:sketch.finish");
+            assert!(ipad.h.app.session.active_sketch.is_none());
+            let saved = ipad.h.app.session.doc.to_json();
+            ipad.h.app.run("sketch.edit", json!({"sketch":"S"})).unwrap();
+            ipad.h.app.run("sketch.line", json!({"points":[[0,50],[30,50]], "infer":false})).unwrap();
+            ipad.resize(height, width);
+            disjoint(&[ipad.target("view:confirm:ok"), ipad.target("view:confirm:cancel")]);
+            ipad.tap("button:sketch.cancel");
+            assert!(ipad.h.app.session.active_sketch.is_none());
+            assert_eq!(ipad.h.app.session.doc.to_json(), saved, "Cancel restores this sketch edit, at {width} x {height}");
+        }
+    }
+
+    #[test]
+    fn document_menu_with_a_long_german_name_repositions_after_rotation() {
+        for (width, height) in SIZES.into_iter().step_by(2) {
+            let mut ipad = Ipad::new(width, height);
+            ipad.h.app.session.doc_mut().name = "Schweißvorrichtung mit austauschbaren Positionieranschlägen und Sicherheitsabdeckung".into();
+            ipad.frames(3);
+            ipad.tap("tablet:header:documents");
+            let document = ipad.target("tablet:document:0");
+            let browser = ipad.target("tablet:view.browser");
+            let history = ipad.target("tablet:view.timeline");
+            disjoint(&[document, browser, history]);
+            ipad.resize(height, width);
+            disjoint(&[ipad.target("tablet:document:0"), ipad.target("tablet:view.browser"), ipad.target("tablet:view.timeline")]);
+            let before = ipad.h.app.ui.show_browser;
+            ipad.tap("tablet:view.browser");
+            assert_eq!(ipad.h.app.ui.show_browser, !before, "the menu remains interactive after rotation");
+            assert_eq!(ipad.h.app.docs.active, 0, "the adjacent document row must not receive the tap");
+        }
+    }
+
+    #[test]
+    fn active_dimension_toggles_identically_from_the_full_ribbon_and_the_collapsed_mini_group() {
+        for (collapsed, ends_tool) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut ipad = if collapsed { Ipad::new(1133.0, 744.0) } else { Ipad::new(1376.0, 1032.0) };
+            ipad.h.app.preferences.language = "en".into();
+            ipad.h.app.preferences.ribbon_click_ends_tool = ends_tool;
+            ipad.h.app.preferences.ribbon_menus_skip_pinned = false;
+            ipad.rectangle();
+            let sketch = ipad.h.app.session.active_sketch;
+            let before = ipad.h.app.session.doc.to_json();
+            for activation in 0..2 {
+                if collapsed {
+                    assert!(rect_of("button:sketch.dimension").is_none(), "the mini must exercise the collapsed group, not a full command button");
+                    let group =
+                        solidcraft_ui_egui::scenario::handle_at("collapsed:SKETCH:CONSTRAIN").expect("the mini constraint group is collapsed");
+                    ipad.tap_at(group);
+                    let menu = rect_of("toolbar_dropdown").expect("the native finger tap opens the constraint group");
+                    let command = rect_of("dropdown:sketch.dimension").expect("the shared group menu contains Dimension");
+                    assert!(menu.contains_rect(command) && ipad.h.ctx.content_rect().contains_rect(command));
+                    ipad.tap_at(command.center());
+                    assert!(rect_of("toolbar_dropdown").is_none(), "choosing a command closes the menu");
+                } else {
+                    ipad.tap("button:sketch.dimension");
+                }
+                let expected = if activation == 0 || !ends_tool { Some("sketch.dimension") } else { None };
+                assert_eq!(
+                    ipad.h.app.tool.as_ref().map(|tool| tool.cmd),
+                    expected,
+                    "collapsed {collapsed}, preference {ends_tool}, activation {activation}"
+                );
+                assert_eq!(ipad.h.app.session.active_sketch, sketch, "ending the dimension tool keeps the sketch open");
+                assert_eq!(ipad.h.app.session.doc.to_json(), before, "starting or ending a tool does not alter its geometry");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_dimension_and_its_answers_stay_reachable_when_the_keyboard_reduces_the_view() {
+        for ((width, height), saved_folded) in SIZES.into_iter().flat_map(|size| [false, true].map(|folded| (size, folded))) {
+            let mut ipad = Ipad::new(width, height);
+            ipad.h.app.preferences.ribbon_tabs_only = saved_folded;
+            ipad.h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            let line = ipad.h.app.run("sketch.line", json!({"points":[[0,0],[30,0]], "infer":false})).unwrap()["curves"][0].clone();
+            ipad.h.app.run("sketch.dimension", json!({"entities":[line], "value":30})).unwrap();
+            let sketch = ipad.h.app.session.active_sketch.unwrap();
+            let param = ipad.h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find_map(|constraint| constraint.param.clone()).unwrap();
+            ipad.h.call("ui.view", json!({"view":"top"}));
+            ipad.frames(40);
+            let ribbon_height = rect_of("toolbar").unwrap().height();
+            let original = ipad.h.app.session.doc.param(&param).unwrap().expr.clone();
+            for commit in [false, true] {
+                solidcraft_ui_egui::dim_view::edit_param(&ipad.h.app, &param);
+                ipad.frames(5);
+                assert!(solidcraft_ui_egui::dim_view::editing());
+                // The mini landscape keyboard includes its 56 pt native Paste accessory.
+                // It leaves only 301 pt above the keyboard, including the status/app bars.
+                ipad.bottom = if width > height { 443.0 } else { 340.0 };
+                ipad.frames(5);
+                let editor = ipad.h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("sc_dim_edit_area"))).unwrap();
+                assert!(ipad.h.ctx.content_rect().contains_rect(editor), "the keyboard clips the value field: {width} x {height}, {editor:?}");
+                disjoint(&[editor, ipad.target("view:confirm:ok"), ipad.target("view:confirm:cancel")]);
+                assert_eq!(ipad.h.app.preferences.ribbon_tabs_only, saved_folded, "keyboard avoidance must not change the saved ribbon choice");
+                let keyboard_bottom = ipad.bottom;
+                ipad.bottom = 20.0;
+                ipad.frames(5);
+                assert!(solidcraft_ui_egui::dim_view::editing(), "hiding the keyboard does not answer the value editor");
+                assert_eq!(rect_of("toolbar").unwrap().height(), ribbon_height, "the ribbon restores even while its value editor stays open");
+                ipad.bottom = keyboard_bottom;
+                ipad.frames(5);
+                ipad.frame(vec![egui::Event::Text("45".into())], PointerFrame { native_touch_pointer: true, ..Default::default() });
+                ipad.tap(if commit { "view:confirm:ok" } else { "view:confirm:cancel" });
+                assert_eq!(ipad.h.app.session.active_sketch, Some(sketch));
+                assert_eq!(ipad.h.app.session.doc.param(&param).unwrap().expr, if commit { "45" } else { original.as_str() });
+                assert!(!solidcraft_ui_egui::dim_view::editing());
+                ipad.bottom = 20.0;
+                ipad.frames(5);
+                assert_eq!(ipad.h.ctx.content_rect().bottom(), height - 20.0, "keyboard dismissal restores the full safe area");
+                assert_eq!(ipad.h.ctx.viewport_rect().size(), vec2(width, height), "the drawable surface was not resized");
+                assert_eq!(ipad.h.app.preferences.ribbon_tabs_only, saved_folded);
+                assert_eq!(rect_of("toolbar").unwrap().height(), ribbon_height, "keyboard dismissal restores the saved ribbon layout");
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_feature_dialog_survives_rotation_and_has_a_reachable_touch_cancel() {
+        for (width, height) in SIZES.into_iter().step_by(2) {
+            let mut ipad = Ipad::new(width, height);
+            ipad.rectangle();
+            ipad.h.app.run("sketch.finish", json!({})).unwrap();
+            let before = ipad.h.app.session.doc.to_json();
+            ipad.h.app.start("solid.extrude");
+            for (w, h) in [(width, height), (height, width), (width, height)] {
+                ipad.resize(w, h);
+                assert!(ipad.h.app.dialog.is_some());
+                let dialog = rect_of("dialog:outer").unwrap();
+                assert!(ipad.h.ctx.content_rect().contains_rect(dialog), "feature dialog is clipped after {w} x {h}: {dialog:?}");
+                disjoint(&[dialog, ipad.target("view:confirm:ok"), ipad.target("view:confirm:cancel")]);
+            }
+            ipad.tap("view:confirm:cancel");
+            assert!(ipad.h.app.dialog.is_none());
+            assert_eq!(ipad.h.app.session.doc.to_json(), before, "rotation and cancellation do not apply the feature preview");
+        }
+    }
+
+    #[test]
+    fn mini_extrude_can_be_applied_or_cancelled_above_the_keyboard_and_paste_accessory() {
+        for (saved_folded, commit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut ipad = Ipad::new(1133.0, 744.0);
+            ipad.h.app.preferences.ribbon_tabs_only = saved_folded;
+            ipad.rectangle();
+            ipad.h.app.run("sketch.finish", json!({})).unwrap();
+            ipad.frames(5);
+            let before = ipad.h.app.session.doc.to_json();
+            let ribbon_height = rect_of("toolbar").unwrap().height();
+            ipad.h.app.start("solid.extrude");
+            ipad.h.settle();
+            ipad.frames(5);
+            assert!(ipad.h.app.dialog.is_some());
+            ipad.bottom = 443.0;
+            ipad.frames(5);
+            let dialog = rect_of("dialog:outer").unwrap();
+            let content = ipad.h.ctx.content_rect();
+            let answers = ["ok", "cancel"].map(|action| {
+                // Floating feature dialogs may cover the viewport pair. Their equivalent
+                // pinned footer action must then remain visible above the keyboard.
+                let corner = rect_of(&format!("view:confirm:{action}")).filter(|rect| content.contains_rect(*rect) && !dialog.intersects(*rect));
+                if let Some(rect) = corner {
+                    assert!(rect.width() >= 48.0 && rect.height() >= 48.0);
+                    rect
+                } else {
+                    let footer = rect_of(&format!("dialog:{action}")).expect("the feature dialog has an answer");
+                    assert!(
+                        footer.is_positive() && content.contains_rect(footer) && dialog.contains(footer.center()),
+                        "{action} is hidden: {footer:?}, dialog {dialog:?}, content {content:?}, saved folded {saved_folded}"
+                    );
+                    footer
+                }
+            });
+            disjoint(&answers);
+            assert_eq!(ipad.h.app.preferences.ribbon_tabs_only, saved_folded);
+            ipad.tap_at(answers[usize::from(!commit)].center());
+            ipad.h.settle();
+            ipad.frames(5);
+            assert!(ipad.h.app.dialog.is_none(), "the visible answer must complete the actual extrusion dialog");
+            if commit {
+                ipad.h.step(&json!({"expect":{"bodies":1}})).unwrap();
+            } else {
+                assert_eq!(ipad.h.app.session.doc.to_json(), before, "Cancel drops the extrusion preview");
+            }
+            ipad.bottom = 20.0;
+            ipad.frames(5);
+            assert_eq!(ipad.h.app.preferences.ribbon_tabs_only, saved_folded);
+            assert_eq!(rect_of("toolbar").unwrap().height(), ribbon_height);
+        }
+    }
+
+    #[test]
+    fn folded_ribbon_keeps_its_tools_reachable_after_a_portrait_landscape_change() {
+        for (width, height) in SIZES.into_iter().step_by(2) {
+            let mut ipad = Ipad::new(width, height);
+            ipad.h.app.preferences.ribbon_tabs_only = true;
+            ipad.frames(5);
+            ipad.tap("tab:MODEL");
+            assert!(rect_of("ribbon:open").is_some());
+            ipad.resize(height, width);
+            let open = rect_of("ribbon:open").expect("rotation does not dismiss a ribbon opened by touch");
+            let create = ipad.target("button:sketch.create");
+            assert!(open.contains_rect(create), "Create Sketch is not clipped by the open ribbon");
+            ipad.tap("button:sketch.create");
+            assert!(ipad.h.app.dialog.is_some(), "the tool runs through the resized ribbon");
+            assert!(rect_of("ribbon:open").is_none());
+        }
+    }
+
+    #[test]
+    fn settings_can_be_opened_from_the_workspace_and_home_with_german_labels() {
+        for (width, height) in SIZES {
+            let mut ipad = Ipad::new(width, height);
+            for home in [false, true] {
+                if home {
+                    ipad.tap("tablet:header:home");
+                    assert!(ipad.h.app.home.open);
+                }
+                ipad.tap("tablet:header:settings");
+                assert!(ipad.h.app.prefs_window.shell.open);
+                let preferences = ipad.h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("sc_prefs"))).unwrap();
+                assert!(ipad.h.ctx.content_rect().contains_rect(preferences), "German settings are clipped at {width} x {height}: {preferences:?}");
+                ipad.h.app.prefs_window.shell.open = false;
+                ipad.frames(4);
+            }
+        }
+    }
+
+    #[test]
+    fn fit_navigation_remains_operable_after_repeated_safe_area_and_size_changes() {
+        let mut ipad = Ipad::new(SIZES[0].0, SIZES[0].1);
+        ipad.h.app.run("solid.box", json!({"length":40, "width":30, "height":20, "corner":[100,20,0]})).unwrap();
+        let document = ipad.h.app.session.doc.to_json();
+        for (index, (width, height)) in SIZES.into_iter().enumerate() {
+            ipad.bottom = if index % 2 == 0 { 20.0 } else { 300.0 };
+            ipad.resize(width, height);
+            ipad.h.app.cam_anim = None;
+            ipad.h.app.cam.distance = 10000.0;
+            ipad.frames(3);
+            ipad.tap("nav:slot:fit");
+            ipad.frames(40);
+            assert!(ipad.h.app.cam.distance < 1000.0, "Fit must still act on the model at {width} x {height}");
+            assert_eq!(ipad.h.app.session.doc.to_json(), document, "navigation must not edit the document");
+            let nav = ["fit", "home", "selection_mode", "visual_style", "display"].map(|id| ipad.target(&format!("nav:slot:{id}")));
+            disjoint(&nav);
+        }
+    }
+}

@@ -247,6 +247,17 @@ pub fn cancel() {
     AXIS.with(|axis| *axis.borrow_mut() = None);
 }
 
+/// The corner buttons answer the inline value before its containing sketch or dialog.
+pub(crate) fn inline_editing(app: &SolveApp) -> bool {
+    EDIT.with(|edit| edit.borrow().as_ref().is_some_and(|edit| edit.sheet.is_some() || !window::on(app)))
+}
+
+pub(crate) fn answer_inline(app: &mut SolveApp, accept: bool) {
+    let Some(mut edit) = EDIT.with(|edit| edit.borrow_mut().take()) else { return };
+    edit.pending = None;
+    settle(app, edit, Some(accept), !accept);
+}
+
 std::thread_local! {
     static CONSUMED_OUTSIDE_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1701,6 +1712,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     if !ctx.input(|i| i.pointer.any_down() || i.pointer.primary_clicked() || i.pointer.primary_released()) {
         CONSUMED_OUTSIDE_PRESS.set(false);
     }
+    let corner = crate::view_confirm::rect(app);
     let Some(mut e) = EDIT.with(|x| x.borrow_mut().take()) else { return };
     if !ctx.input(|i| i.pointer.any_down()) {
         e.caret = egui::TextEdit::load_state(ctx, egui::Id::unique("sc_dim_edit")).and_then(|s| s.cursor.char_range()).or(e.selection);
@@ -1832,11 +1844,15 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     let left_click_outside = !on_popup && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                     let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
                         && pointer_pos.is_some_and(|p| hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
+                    // A touch answers on release. Keep this editor as the owner while pressing its
+                    // corner buttons, rather than dropping it as soon as the field loses focus.
+                    let on_corner = pointer_pos.is_some_and(|p| corner.is_some_and(|rect| rect.contains(p)))
+                        && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
                     let lost_or_outside_press =
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                     if r.lost_focus() && enter {
                         done = Some(true);
-                    } else if e.fresh > 0 || (lost_or_outside_press && press_on_reference) {
+                    } else if e.fresh > 0 || (lost_or_outside_press && (press_on_reference || on_corner)) {
                         if !r.has_focus() {
                             r.request_focus();
                         }
@@ -2036,6 +2052,314 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tablet_dimension_fixture() -> (crate::scenario::Harness, String) {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1024, "height":768}));
+        h.app.home.open = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.preferences.pencil_mode = true;
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.preferences.dimension_input = crate::prefs::DimensionInput::View;
+        h.app.run("sketch.create", json!({"plane":"XY", "name":"S"})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[0,0],[30,0]], "infer":false, "connect":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.app.run("sketch.dimension", json!({"entities":[line], "value":30})).unwrap();
+        let param = h
+            .app
+            .session
+            .doc
+            .sketch(h.app.session.active_sketch.unwrap())
+            .unwrap()
+            .constraints
+            .iter()
+            .find_map(|constraint| constraint.param.clone())
+            .unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":"S"})).unwrap();
+        // A later sketch change must survive both answers to the dimension editor.
+        h.app.run("sketch.line", json!({"points":[[0,20],[10,20]], "infer":false, "connect":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        h.frames(3);
+        (h, param)
+    }
+
+    fn tablet_dimension_edit(value: &str) -> (crate::scenario::Harness, String) {
+        let (mut h, param) = tablet_dimension_fixture();
+        let at = text_at(&param).expect("the existing dimension is drawn");
+        assert!(double_click(&mut h.app, at));
+        h.frames(4);
+        assert!(editing());
+        h.step(&json!({"text":value})).unwrap();
+        assert_eq!(EDIT.with(|edit| edit.borrow().as_ref().map(|edit| edit.expr.clone())), Some(value.to_owned()));
+        (h, param)
+    }
+
+    fn tablet_native_idle(h: &mut crate::scenario::Harness, count: usize) {
+        for _ in 0..count {
+            h.frame_with_input(Vec::new(), crate::input_sources::PointerFrame { native_touch_pointer: true, ..Default::default() });
+        }
+    }
+
+    fn tablet_native_text(h: &mut crate::scenario::Harness, text: &str) {
+        h.frame_with_input(
+            vec![egui::Event::Text(text.to_owned())],
+            crate::input_sources::PointerFrame { native_touch_pointer: true, ..Default::default() },
+        );
+        tablet_native_idle(h, 4);
+    }
+
+    fn tablet_native_backspace(h: &mut crate::scenario::Harness) {
+        let events = [true, false].map(|pressed| egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.frame_with_input(events.to_vec(), crate::input_sources::PointerFrame { native_touch_pointer: true, ..Default::default() });
+        tablet_native_idle(h, 4);
+    }
+
+    fn tablet_pointer_tap(h: &mut crate::scenario::Harness, pos: Pos2, pen: bool) {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let source = if pen { Source::Pen } else { Source::Touch };
+        for (phase, native_phase, pressed) in [(egui::TouchPhase::Start, Phase::Down, true), (egui::TouchPhase::End, Phase::Up, false)] {
+            let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+            let mut pointer = PointerEvent::new(source, 71, native_phase, pos, 0.0);
+            pointer.buttons = u16::from(pressed);
+            pointer.button = Some(0);
+            input.push(pointer);
+            input.note_touch_source(egui::TouchId(71), source);
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(71), phase, pos, force: None }];
+            if pressed {
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            if !pressed {
+                events.push(egui::Event::PointerGone);
+            }
+            h.frame_with_input(events, input);
+        }
+        tablet_native_idle(h, 3);
+    }
+
+    fn tablet_pointer_answer(h: &mut crate::scenario::Harness, handle: &str, pen: bool) {
+        let pos = crate::scenario::rect_of(handle).unwrap_or_else(|| panic!("missing {handle}")).center();
+        tablet_pointer_tap(h, pos, pen);
+        tablet_native_idle(h, 4);
+    }
+
+    fn tablet_open_dimension(h: &mut crate::scenario::Harness, param: &str, pen: bool) {
+        tablet_native_idle(h, 30);
+        let at = text_at(param).expect("the committed dimension is drawn");
+        tablet_pointer_tap(h, at, pen);
+        tablet_pointer_tap(h, at, pen);
+        tablet_native_idle(h, 4);
+        assert!(editing(), "a native double-tap opens the dimension, pencil={pen}");
+    }
+
+    fn tap_dimension_answer(h: &mut crate::scenario::Harness, handle: &str) {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let target = crate::scenario::rect_of(handle).expect("the touch confirmation is drawn");
+        assert!(target.width() >= 48.0 && target.height() >= 48.0);
+        let pos = target.center();
+        for (phase, native_phase, pressed) in [(egui::TouchPhase::Start, Phase::Down, true), (egui::TouchPhase::End, Phase::Up, false)] {
+            let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+            input.push(PointerEvent::new(Source::Touch, 1, native_phase, pos, 0.0));
+            input.note_touch_source(egui::TouchId(1), Source::Touch);
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None }];
+            if pressed {
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            if !pressed {
+                events.push(egui::Event::PointerGone);
+            }
+            h.frame_with_input(events, input);
+        }
+        h.frames(3);
+    }
+
+    #[test]
+    fn tablet_corner_check_commits_only_the_open_dimension_edit() {
+        let (mut h, param) = tablet_dimension_edit("45");
+        let sketch = h.app.session.active_sketch;
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        tap_dimension_answer(&mut h, "view:confirm:ok");
+        assert_eq!(h.app.session.active_sketch, sketch, "the check answers the dimension, not Finish Sketch");
+        assert!(!editing());
+        assert_eq!(h.app.session.doc.param(&param).map(|param| param.expr.as_str()), Some("45"));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one dimension change is committed");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before, "undo restores the dimension and keeps the later sketch geometry");
+        cancel();
+    }
+
+    #[test]
+    fn tablet_corner_cross_discards_only_the_open_dimension_edit() {
+        let (mut h, _) = tablet_dimension_edit("45");
+        let sketch = h.app.session.active_sketch;
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        tap_dimension_answer(&mut h, "view:confirm:cancel");
+        assert_eq!(h.app.session.active_sketch, sketch, "the cross answers the dimension, not Cancel Sketch");
+        assert!(!editing());
+        assert_eq!(h.app.session.doc.to_json(), before, "the sketch's changes survive cancelling the dimension value");
+        assert_eq!(h.app.session.undo.len(), undo, "discarding the uncommitted value adds no history entry");
+        cancel();
+    }
+
+    #[test]
+    fn tablet_corner_keeps_a_refused_dimension_open_for_correction() {
+        let (mut h, param) = tablet_dimension_edit("10 +");
+        let sketch = h.app.session.active_sketch;
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        tap_dimension_answer(&mut h, "view:confirm:ok");
+        assert!(editing(), "a refused expression stays in its editor");
+        assert_eq!(h.app.session.active_sketch, sketch);
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert_eq!(h.app.session.undo.len(), undo);
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        h.step(&json!({"text":"45"})).unwrap();
+        tap_dimension_answer(&mut h, "view:confirm:ok");
+        assert!(!editing());
+        assert_eq!(h.app.session.active_sketch, sketch);
+        assert_eq!(h.app.session.doc.param(&param).map(|param| param.expr.as_str()), Some("45"));
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        cancel();
+    }
+
+    #[test]
+    fn tablet_empty_dimension_refusal_and_cancel_preserve_the_sketch_and_history() {
+        for pen in [false, true] {
+            let (mut h, param) = tablet_dimension_fixture();
+            let sketch = h.app.session.active_sketch;
+            let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
+            tablet_open_dimension(&mut h, &param, pen);
+            tablet_native_backspace(&mut h);
+            tablet_pointer_answer(&mut h, "view:confirm:ok", pen);
+            assert!(editing(), "an empty value remains available for correction");
+            assert_eq!(h.app.session.active_sketch, sketch);
+            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+            tablet_pointer_answer(&mut h, "view:confirm:cancel", pen);
+            assert!(!editing());
+            assert_eq!(h.app.session.active_sketch, sketch, "Cancel answers the value, not the sketch");
+            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+        }
+    }
+
+    #[test]
+    fn tablet_pencil_dimension_cancel_and_reopen_use_the_committed_value() {
+        let (mut h, param) = tablet_dimension_fixture();
+        let sketch = h.app.session.active_sketch;
+        let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        tablet_open_dimension(&mut h, &param, true);
+        tablet_native_text(&mut h, "45");
+        tablet_pointer_answer(&mut h, "view:confirm:cancel", true);
+        assert!(!editing());
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+        tablet_open_dimension(&mut h, &param, true);
+        tablet_native_text(&mut h, "55");
+        tablet_pointer_answer(&mut h, "view:confirm:ok", true);
+        assert!(!editing());
+        assert_eq!(h.app.session.active_sketch, sketch);
+        assert_eq!(h.app.session.doc.param(&param).unwrap().expr, "55");
+        assert_eq!(h.app.session.undo.len(), before.1 + 1, "the discarded value adds no step");
+        tablet_pointer_answer(&mut h, "appbar:undo", false);
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+        assert_eq!(h.app.session.active_sketch, sketch);
+    }
+
+    #[test]
+    fn tablet_dimension_edits_keep_two_parameters_and_their_undo_steps_separate() {
+        let (mut h, first) = tablet_dimension_fixture();
+        let second = h.app.run("sketch.dimension", json!({"entities":["l2"],"value":10})).unwrap()["param"].as_str().unwrap().to_owned();
+        h.frames(4);
+        let sketch = h.app.session.active_sketch;
+        tablet_open_dimension(&mut h, &first, false);
+        tablet_native_text(&mut h, "45");
+        tablet_pointer_answer(&mut h, "view:confirm:ok", true);
+        let first_only = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        tablet_open_dimension(&mut h, &second, true);
+        tablet_native_text(&mut h, "15");
+        tablet_pointer_answer(&mut h, "view:confirm:ok", false);
+        assert_eq!(h.app.session.doc.param(&first).unwrap().expr, "45");
+        assert_eq!(h.app.session.doc.param(&second).unwrap().expr, "15");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let both = h.app.session.doc.to_json();
+        tablet_pointer_answer(&mut h, "appbar:undo", false);
+        assert_eq!(h.app.session.doc.to_json(), first_only, "only the second value goes back");
+        tablet_pointer_answer(&mut h, "appbar:redo", true);
+        assert_eq!(h.app.session.doc.to_json(), both);
+        assert_eq!(h.app.session.active_sketch, sketch);
+        assert!(!editing());
+    }
+
+    #[test]
+    fn tablet_new_dimension_edit_invalidates_redo_without_reopening_an_old_value() {
+        let (mut h, param) = tablet_dimension_fixture();
+        tablet_open_dimension(&mut h, &param, false);
+        tablet_native_text(&mut h, "45");
+        tablet_pointer_answer(&mut h, "view:confirm:ok", false);
+        tablet_pointer_answer(&mut h, "appbar:undo", true);
+        assert!(!h.app.session.redo.is_empty());
+        tablet_open_dimension(&mut h, &param, true);
+        tablet_native_text(&mut h, "60");
+        tablet_pointer_answer(&mut h, "view:confirm:ok", true);
+        assert_eq!(h.app.session.doc.param(&param).unwrap().expr, "60");
+        assert!(h.app.session.redo.is_empty(), "a new accepted value replaces the abandoned future");
+        let before = (h.app.session.doc.to_json(), h.app.session.active_sketch, h.app.session.undo.len());
+        tablet_pointer_answer(&mut h, "appbar:redo", false);
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.active_sketch, h.app.session.undo.len()), before);
+        assert!(!editing());
+    }
+
+    #[test]
+    fn tablet_dimension_editor_and_answers_stay_above_the_docked_keyboard() {
+        let (mut h, _) = tablet_dimension_edit("45");
+        // The native host passes the keyboard's bottom inset to egui, then scopes the shared
+        // workspace to content_rect. The drawable surface remains the full window size.
+        for bottom in [340.0, 20.0] {
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 768.0))),
+                    safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 { top: 24.0, bottom, ..Default::default() })),
+                    time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
+                    ..Default::default()
+                };
+                h.ctx
+                    .run_ui(raw, |ui| {
+                        h.app.logic(ui.ctx());
+                        let content = ui.ctx().content_rect();
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                            ui.set_clip_rect(content);
+                            h.app.ui(ui);
+                        });
+                    })
+                    .textures_delta
+                    .clear();
+            }
+            assert!(editing());
+            let content = h.ctx.content_rect();
+            let editor = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("sc_dim_edit_area"))).unwrap();
+            assert!(content.contains_rect(editor), "bottom inset {bottom}: editor {editor:?}, content {content:?}");
+            for handle in ["view:confirm:ok", "view:confirm:cancel"] {
+                let target = crate::scenario::rect_of(handle).unwrap();
+                assert!(content.contains_rect(target), "bottom inset {bottom}: {handle} {target:?}");
+                assert!(target.width() >= 48.0 && target.height() >= 48.0);
+            }
+            assert_eq!(h.ctx.viewport_rect().size(), vec2(1024.0, 768.0), "the surface size is unchanged");
+        }
+        cancel();
+    }
 
     #[test]
     fn variable_creation_only_uses_free_parameter_names() {

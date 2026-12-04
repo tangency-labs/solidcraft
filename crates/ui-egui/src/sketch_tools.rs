@@ -221,6 +221,18 @@ pub fn trim_drag_end(app: &mut SolveApp) -> bool {
     true
 }
 
+/// A lost or cancelled native contact discards its pending Trim path without executing it.
+pub(crate) fn cancel_trim_drag(app: &mut SolveApp) {
+    if !std::mem::take(&mut app.viewport.trim_drag) {
+        return;
+    }
+    if let Some(tool) = app.tool.as_mut().filter(|tool| tool.cmd == "sketch.trim") {
+        tool.pts.clear();
+    }
+    TRIM_LAST.with(|last| last.set(None));
+    TRIM_REMOVED.with(|removed| removed.borrow_mut().clear());
+}
+
 /// Run an analysis and keep its result as a marker.
 fn analysis(app: &mut SolveApp, cmd: &str, p: Value) {
     let Ok(v) = app.run(cmd, p) else { return };

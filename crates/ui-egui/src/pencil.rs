@@ -1,6 +1,7 @@
 //! Pencil mode: a pen selects/draws and finger drags move the view. In tablet layout, a short
 //! single-finger tap also selects through the common viewport picker, with a larger edge target.
 //! An active tablet sketch tool takes one finger too; two fingers retain camera navigation.
+//! A stationary finger hold opens the same selection menu as a secondary click.
 //!
 //! With the preference on:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
@@ -28,6 +29,78 @@ use serde_json::json;
 use crate::SolveApp;
 use crate::viewport::{Hit, Proj};
 use solidcraft_engine::Sel;
+
+#[derive(Clone, Default)]
+struct InteractionHistory {
+    current: Option<&'static str>,
+    previous: Option<&'static str>,
+    eraser_return: Option<&'static str>,
+}
+
+impl InteractionHistory {
+    fn observe(&mut self, current: Option<&'static str>) {
+        if self.current != current {
+            if self.current.is_some() {
+                self.previous = self.current;
+            }
+            self.current = current;
+        }
+    }
+}
+
+/// Native Pencil barrel shortcuts use the same tool lifecycle as toolbar actions. History is
+/// local to this egui context/window, never a global tool or a synthetic screen double click.
+pub(crate) fn handle_interactions(app: &mut SolveApp, ctx: &egui::Context, input: &crate::input_sources::PointerFrame) {
+    use crate::input_sources::{PenAction, Phase};
+    let id = egui::Id::unique("native-pencil-tool-history");
+    let mut history = ctx.data_mut(|data| data.get_temp::<InteractionHistory>(id).unwrap_or_default());
+    history.observe(app.tool.as_ref().map(|tool| tool.cmd));
+    let busy = input.lost
+        || !input.native_touch_pointer
+        || !app.pointers.contacts().is_empty()
+        || input.events.iter().any(|event| event.phase == Phase::Down)
+        || app.dialog.is_some()
+        || app.file_picker.is_some()
+        || crate::dim_view::editing()
+        || ctx.text_edit_focused()
+        || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        || app.tool.as_ref().is_some_and(|tool| !tool.pts.is_empty() || !tool.picks.is_empty() || !tool.point_picks.is_empty());
+    if !busy {
+        for action in input.pen_actions.iter().take(crate::input_sources::MAX_PEN_ACTIONS) {
+            match action {
+                PenAction::ToolPalette => {
+                    // CAD has command/tool choices instead of an ink colour palette.
+                    app.start("ui.palette");
+                    break;
+                }
+                PenAction::PreviousTool => {
+                    if let Some(previous) = history.previous {
+                        app.start(previous);
+                    }
+                }
+                PenAction::ToggleEraser if crate::brush_3d::active(app) => {
+                    let mode = if crate::brush_3d::erasing(app) { crate::brush_3d::Mode::Draw } else { crate::brush_3d::Mode::Erase };
+                    crate::brush_3d::select_mode(app, mode);
+                }
+                PenAction::ToggleEraser if app.session.active_sketch.is_some() => {
+                    if app.tool.as_ref().is_some_and(|tool| tool.cmd == "sketch.trim") {
+                        if let Some(previous) = history.eraser_return.take() {
+                            app.start(previous);
+                        } else {
+                            crate::tools::finish(app);
+                        }
+                    } else {
+                        history.eraser_return = app.tool.as_ref().map(|tool| tool.cmd);
+                        app.start("sketch.trim");
+                    }
+                }
+                PenAction::ToggleEraser => {}
+            }
+            history.observe(app.tool.as_ref().map(|tool| tool.cmd));
+        }
+    }
+    ctx.data_mut(|data| data.insert_temp(id, history));
+}
 
 /// The longest touch that still counts as a tap, in seconds.
 const TAP_TIME: f64 = 0.4;
@@ -120,6 +193,12 @@ pub(crate) struct Fingers {
     pub(crate) double_tap: Option<Pos2>,
     /// A short, solitary tablet touch, consumed once by the shared viewport picker.
     pub(crate) tap: Option<Pos2>,
+    /// A stationary tablet finger hold, consumed once by the existing viewport menu.
+    pub(crate) context_menu: Option<Pos2>,
+    /// Arm the hold timer during the UI pass; begin_pass clears requests from the raw hook.
+    pub(crate) menu_after: Option<std::time::Duration>,
+    /// The hold already opened a menu: its remaining motion and lift belong to that menu.
+    menu_held: bool,
     /// Touches that are a pen's, not a finger's: they are left out of the frame.
     pens: Vec<egui::TouchId>,
     /// Palms: a single touch that landed while the pen tip was down, with where it is and
@@ -163,6 +242,7 @@ fn begin_view_touch(app: &mut SolveApp, now: f64, pen_down: bool) {
         fingers.held_since = now;
         fingers.tool_touch = tool_before.is_some();
         fingers.tool_before = tool_before;
+        fingers.menu_held = false;
     }
     app.viewport.fingers.holding = true;
 }
@@ -171,13 +251,13 @@ fn begin_view_touch(app: &mut SolveApp, now: f64, pen_down: bool) {
 /// clearing egui's press alone would make `draw_drag` commit when it sees the button is up.
 fn cancel_tool_touch(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(before) = app.viewport.fingers.tool_before.take() else { return };
+    crate::sketch_tools::cancel_trim_drag(app);
     if app.tool.as_ref().is_some_and(|tool| tool.cmd == before.cmd) {
         app.tool = Some(*before);
     }
     app.viewport.draw_drag = None;
     app.viewport.draw_drag_handled = false;
     app.viewport.tool_click = false;
-    app.viewport.trim_drag = false;
     app.held_click.clear();
     app.held_pen_release = None;
     ctx.input_mut(|input| input.pointer = Default::default());
@@ -207,6 +287,12 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     app.viewport.fingers.ignore_now.clear();
     app.viewport.fingers.promote_now.clear();
     app.viewport.fingers.tap = None;
+    app.viewport.fingers.context_menu = None;
+    app.viewport.fingers.menu_after = None;
+    if app.viewport.fingers.menu_held {
+        let fingers = &mut app.viewport.fingers;
+        fingers.ignore_now.extend(fingers.contacts.iter().map(|contact| (contact.device, contact.id)));
+    }
     if taps.lost {
         // Their lifts won't come. Ordinary fingers and navigation ownership must be cleared too.
         cancel_tool_touch(app, ctx);
@@ -314,6 +400,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let tap = phase == TouchPhase::End
                     && fingers.holding
                     && !fingers.tool_touch
+                    && !fingers.menu_held
                     && !fingers.several
                     && !c.moved
                     && fingers.contacts.is_empty()
@@ -344,6 +431,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     if cancelled_finger || app.viewport.fingers.several || orphaned || !finger_uses_tool(app) {
         cancel_tool_touch(app, ctx);
     }
+    hold_menu(app, ctx, now, taps.pen_down);
     let fingers = &mut app.viewport.fingers;
     if !fingers.holding {
         return;
@@ -367,7 +455,42 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         fingers.several = false;
         fingers.tool_touch = false;
         fingers.tool_before = None;
+        fingers.menu_held = false;
     }
+}
+
+/// Pencil mode removes the primary press, so egui cannot recognize its normal long touch.
+/// Keep that gesture here while retaining the viewport's single selection/menu path.
+fn hold_menu(app: &mut SolveApp, ctx: &egui::Context, now: f64, pen_down: bool) {
+    if !app.preferences.tablet_layout
+        || !app.preferences.pencil_mode
+        || pen_down
+        || app.tool.is_some()
+        || app.dialog.is_some()
+        || crate::dim_view::editing()
+        || app.viewport.context_menu.is_some()
+    {
+        return;
+    }
+    let fingers = &mut app.viewport.fingers;
+    if !fingers.holding || fingers.tool_touch || fingers.several || fingers.menu_held || fingers.contacts.len() != 1 {
+        return;
+    }
+    let Some(contact) = fingers.contacts.first().copied().filter(|contact| !contact.moved) else { return };
+    let delay = ctx.options(|options| options.input_options.max_click_duration);
+    let remaining = delay - (now - contact.since);
+    if !delay.is_finite() || delay <= 0.0 || !remaining.is_finite() {
+        return;
+    }
+    if remaining > 0.0 {
+        fingers.menu_after = std::time::Duration::try_from_secs_f64(remaining).ok();
+        return;
+    }
+    fingers.context_menu = Some(contact.at);
+    fingers.menu_held = true;
+    fingers.last_tap = None;
+    fingers.double_tap = None;
+    fingers.ignore_now.push((contact.device, contact.id));
 }
 
 /// Palm rejection while the pen tip is down. A single touch that lands while the pen is down

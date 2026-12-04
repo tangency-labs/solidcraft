@@ -1802,3 +1802,47 @@ mod modifiers_serde {
         }
     }
 }
+
+/// UIKit's software keyboard supplies characters rather than hardware key events.
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn ios_software_key(character: char) -> (Key, Option<SmolStr>) {
+    if matches!(character, '\n' | '\r') {
+        return (Key::Named(NamedKey::Enter), None);
+    }
+    if character == '\t' {
+        return (Key::Named(NamedKey::Tab), None);
+    }
+    let text = SmolStr::from_iter([character]);
+    (Key::Character(text.clone()), Some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ios_software_keyboard_return_is_an_enter_key() {
+        for character in ['\n', '\r'] {
+            let (key, text) = ios_software_key(character);
+            assert_eq!(key, Key::Named(NamedKey::Enter), "{character:?}");
+            assert_eq!(text, None, "Return must not also insert a text character");
+        }
+    }
+
+    #[test]
+    fn ios_software_keyboard_preserves_typed_characters() {
+        for character in ['4', '.', '-', ' ', 'ä', '幅', '🙂'] {
+            let (key, text) = ios_software_key(character);
+            let expected = SmolStr::from_iter([character]);
+            assert_eq!(key, Key::Character(expected.clone()));
+            assert_eq!(text, Some(expected));
+        }
+    }
+
+    #[test]
+    fn ios_software_keyboard_tab_is_a_focus_navigation_key() {
+        let (key, text) = ios_software_key('\t');
+        assert_eq!(key, Key::Named(NamedKey::Tab));
+        assert_eq!(text, None, "Tab must not also insert a text character");
+    }
+}

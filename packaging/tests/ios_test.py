@@ -4,7 +4,10 @@ import copy
 import datetime
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
+import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -82,6 +85,60 @@ class IpadPackage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PACKAGE.versions(*values)
 
+    def test_device_packaging_rejects_development_plugins_before_building(self):
+        for mode, value in (("device", "1"), ("archive", "1"), ("simulator", "yes")):
+            with self.subTest(mode=mode, value=value):
+                result = subprocess.run(
+                    ["bash", str(SCRIPT.with_name("build.sh")), mode],
+                    env={**os.environ, "IPAD_DEVELOPMENT_PLUGINS": value},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("plugins" if value == "1" else "IPAD_DEVELOPMENT_PLUGINS", result.stderr)
+
+    def test_simulator_signing_verifies_linked_identity_without_host_ios_entitlements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            groups = []
+            for identifier in ("io.solidcraft.ipad.dev", "io.solidcraft.ipad.uitest", "io.solidcraft.ipad.securitytests"):
+                info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": "solidcraft-ios",
+                        "CFBundleSupportedPlatforms": ["iPhoneSimulator"]}
+                PACKAGE.write(root / "Info.plist", info)
+                expected = PACKAGE.simulator_identity(identifier)
+                captured = {"not-yet-signed": True}
+                def sign(command, **_kwargs):
+                    if "--entitlements" in command:
+                        captured.clear()
+                        captured.update(PACKAGE.read(command[command.index("--entitlements") + 1]))
+                def command(*args):
+                    return "platform IOSSIMULATOR\nminos 17.0" if args[1] == "vtool" else plistlib.dumps(expected).decode()
+                sections = {b"__entitlements": plistlib.dumps(expected), b"__ents_der": b"test DER fixture"}
+                with patch.object(PACKAGE, "run", side_effect=command), \
+                     patch.object(PACKAGE, "macho_simulator_sections", return_value=sections), \
+                     patch.object(PACKAGE.subprocess, "run", side_effect=sign), \
+                     patch.object(PACKAGE.subprocess, "check_output", return_value=plistlib.dumps({})):
+                    PACKAGE.sign_simulator(root)
+                self.assertEqual(captured, {}, "iOS entitlements must not restrict the macOS host signature")
+                groups.append(expected["application-identifier"])
+                with patch.object(PACKAGE, "run", return_value="platform IOSSIMULATOR\nminos 17.0"), \
+                     patch.object(PACKAGE, "macho_simulator_sections", return_value={}), \
+                     patch.object(PACKAGE.subprocess, "run") as codesign:
+                    with self.assertRaisesRegex(ValueError, "Missing linked"):
+                        PACKAGE.sign_simulator(root)
+                    codesign.assert_not_called()
+                with patch.object(PACKAGE, "run", return_value="platform IOS\nminos 17.0"), \
+                     patch.object(PACKAGE.subprocess, "run") as codesign:
+                    with self.assertRaisesRegex(ValueError, "refuses device"):
+                        PACKAGE.sign_simulator(root)
+                    codesign.assert_not_called()
+                info["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
+                PACKAGE.write(root / "Info.plist", info)
+                with patch.object(PACKAGE.subprocess, "run") as codesign:
+                    with self.assertRaisesRegex(ValueError, "Simulator metadata"):
+                        PACKAGE.sign_simulator(root)
+                    codesign.assert_not_called()
+            self.assertEqual(len(set(groups)), 3)
+
     def test_bundle_uses_selected_xcode_metadata_and_icon_compiler_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -91,6 +148,7 @@ class IpadPackage(unittest.TestCase):
             })
             icons = {"CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {"CFBundleIconName": "SolidCraft"}}}
             PACKAGE.write(root / "icons.plist", icons)
+            binary = str(root / "solidcraft-ios")
             def command(*args):
                 return {
                     ("xcrun", "--sdk", "iphoneos", "--show-sdk-version"): "27.2",
@@ -98,6 +156,9 @@ class IpadPackage(unittest.TestCase):
                     ("xcrun", "--sdk", "iphoneos", "--show-sdk-platform-path"): str(root),
                     ("xcodebuild", "-version"): "Xcode 27.2\nBuild version XCODEBUILD",
                     ("sw_vers", "-buildVersion"): "OSBUILD",
+                    ("xcrun", "lipo", "-archs", binary): "arm64",
+                    ("xcrun", "vtool", "-show-build", binary): "platform IOS\nminos 17.0\nsdk 27.2\n",
+                    ("xcrun", "dwarfdump", "--uuid", binary): "UUID: 12345678-1234-1234-1234-123456789012 (arm64)",
                 }[args]
             with patch.object(PACKAGE, "run", command):
                 PACKAGE.configure_bundle(root, root / "icons.plist", "iphoneos", self.identifier, "0.54.0", "12", "17.0")
@@ -108,7 +169,35 @@ class IpadPackage(unittest.TestCase):
             self.assertEqual(info["DTXcodeBuild"], "XCODEBUILD")
             self.assertEqual(info["CFBundleVersion"], "12")
             self.assertEqual(info["CFBundleIcons~ipad"], icons["CFBundleIcons~ipad"])
-            self.assertNotIn("ITSAppUsesNonExemptEncryption", info)
+            self.assertEqual(info["UIDeviceFamily"], [2])
+            scenes = info["UIApplicationSceneManifest"]
+            self.assertTrue(scenes["UIApplicationSupportsMultipleScenes"])
+            self.assertEqual(scenes["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneClassName"], "UIWindowScene")
+            self.assertTrue(info["NSLocalNetworkUsageDescription"].strip())
+            self.assertTrue(info["UIFileSharingEnabled"])
+            self.assertTrue(info["LSSupportsOpeningDocumentsInPlace"])
+            self.assertIs(info["ITSAppUsesNonExemptEncryption"], False)
+            for name in ("Assets.car", "BIZ-UDPGothic-OFL.txt", "THIRD-PARTY-LICENSES.txt"):
+                (root / name).touch()
+            privacy = PACKAGE.read(SCRIPT.with_name("PrivacyInfo.xcprivacy"))
+            types = {entry["NSPrivacyCollectedDataType"]: entry for entry in privacy["NSPrivacyCollectedDataTypes"]}
+            for kind in ("OtherUserContent", "PhotosorVideos", "UserID", "CustomerSupport", "OtherDiagnosticData"):
+                entry = types["NSPrivacyCollectedDataType" + kind]
+                self.assertTrue(entry["NSPrivacyCollectedDataTypeLinked"])
+                self.assertFalse(entry["NSPrivacyCollectedDataTypeTracking"])
+                self.assertEqual(entry["NSPrivacyCollectedDataTypePurposes"], ["NSPrivacyCollectedDataTypePurposeAppFunctionality"])
+            PACKAGE.write(root / "PrivacyInfo.xcprivacy", privacy)
+            with patch.object(PACKAGE, "run", command):
+                self.assertEqual(PACKAGE.verify_bundle(root, "iphoneos"), info)
+                for category in privacy["NSPrivacyAccessedAPITypes"]:
+                    if category["NSPrivacyAccessedAPIType"] == "NSPrivacyAccessedAPICategoryFileTimestamp":
+                        category["NSPrivacyAccessedAPITypeReasons"].remove("3B52.1")
+                PACKAGE.write(root / "PrivacyInfo.xcprivacy", privacy)
+                # Even if the source manifest regresses along with the bundle, validation
+                # must reject the missing reason for metadata of user-selected files.
+                with patch.object(PACKAGE, "__file__", str(root / "package.py")):
+                    with self.assertRaisesRegex(ValueError, "document picker metadata reason"):
+                        PACKAGE.verify_bundle(root, "iphoneos")
 
 
 if __name__ == "__main__":

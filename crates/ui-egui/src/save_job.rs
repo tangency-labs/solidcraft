@@ -19,6 +19,179 @@ pub struct Saving {
 }
 
 pub type PersistDesign = Box<dyn Fn(String, Vec<u8>) -> Receiver<Result<(), String>>>;
+pub type FinishSavedFile = Box<dyn Fn(&str) -> Option<Receiver<Result<(), String>>>>;
+
+struct ShareSnapshot(std::path::PathBuf);
+
+impl Drop for ShareSnapshot {
+    fn drop(&mut self) {
+        if let Some(directory) = self.0.parent() {
+            // This directory is exclusively created by prepare_share_snapshot below.
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+}
+
+fn prepare_share_snapshot(session: Session) -> Result<ShareSnapshot, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let directory = std::env::temp_dir().join(format!("solidcraft-share-{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+    let name: String = session.doc.name.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':')).take(100).collect();
+    let name = name.trim().trim_matches('.');
+    let snapshot = ShareSnapshot(directory.join(format!("{}.sc", if name.is_empty() { "Design" } else { name })));
+    let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, false).map_err(|e| e.to_string())?;
+    solidcraft_engine::io::write_atomic(&snapshot.0, &bytes, false).map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+async fn receive<T>(receiver: Receiver<Result<T, String>>) -> Result<T, String> {
+    std::future::poll_fn(move |_| match receiver.try_recv() {
+        Ok(result) => std::task::Poll::Ready(result),
+        Err(TryRecvError::Empty) => std::task::Poll::Pending,
+        Err(TryRecvError::Disconnected) => std::task::Poll::Ready(Err("The file operation stopped".into())),
+    })
+    .await
+}
+
+/// Share a new complete design snapshot, without saving/renaming/cleaning the live design.
+pub(crate) fn share_design(app: &mut SolveApp) {
+    if app.services.share_file.is_none() || app.file_picker_busy() {
+        return;
+    }
+    if app.session.forms_prototype.is_some() {
+        app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
+        return;
+    }
+    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+        app.tree.capture_prompt = Some(crate::browser::SHARE.into());
+        return;
+    }
+    let session = app.session.scratch();
+    let (send, done) = std::sync::mpsc::channel();
+    if let Err(error) = std::thread::Builder::new().name("share design".into()).spawn(move || {
+        let _ = send.send(prepare_share_snapshot(session));
+    }) {
+        app.set_status(error.to_string(), true);
+        return;
+    }
+    app.begin_file_task(receive(done), |app, result| match result {
+        Err(error) => app.set_status(error, true),
+        Ok(snapshot) => {
+            let Some(share) = &app.services.share_file else { return };
+            let Some(path) = snapshot.0.to_str() else {
+                app.set_status("The share path is not valid Unicode", true);
+                return;
+            };
+            let done = share(path);
+            app.begin_file_task(receive(done), move |app, result| {
+                drop(snapshot);
+                match result {
+                    Ok(()) => app.set_status(tr!(app, "ipad.files.shared").to_string(), false),
+                    Err(error) => app.set_status(error, true),
+                }
+            });
+        }
+    });
+}
+
+/// A completed atomic local write still waiting for its user-chosen Files provider.
+pub(crate) struct Published {
+    command: String,
+    done: Receiver<Result<(), String>>,
+    value: Value,
+    design: Option<Session>,
+}
+
+pub(crate) fn publication_pending(app: &SolveApp, path: &str) -> bool {
+    app.pending_exports.iter().any(|pending| pending.value.get("path").and_then(Value::as_str) == Some(path))
+}
+
+pub(crate) fn publish_command(app: &mut SolveApp, command: &str, result: &Result<Value, String>) -> bool {
+    // Design saves defer adoption in tick below. Only the host knows which paths came from an
+    // interactive picker: programmatic exports and ordinary local writes return None here.
+    if matches!(command, "file.save" | "file.save_as") {
+        return false;
+    }
+    let Some(value) = result.as_ref().ok() else { return false };
+    let Some(path) = value.get("path").and_then(Value::as_str) else { return false };
+    let Some(done) = app.services.finish_saved_file.as_ref().and_then(|finish| finish(path)) else { return false };
+    app.pending_exports.push(Published { command: command.into(), done, value: value.clone(), design: None });
+    true
+}
+
+fn tick_published(app: &mut SolveApp) {
+    let mut index = 0;
+    while index < app.pending_exports.len() {
+        let result = match app.pending_exports[index].done.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                index += 1;
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => Err("The file provider stopped before completing the export".into()),
+        };
+        let Published { command, value, design, .. } = app.pending_exports.remove(index);
+        let active = design.as_ref().is_some_and(|copy| app.session.uid == copy.uid && app.session.document_id == copy.document_id);
+        if result.is_ok()
+            && let Some(copy) = &design
+        {
+            if active {
+                let previous = app.session.path.clone();
+                app.session.adopt_save(copy);
+                crate::control::post_design_saved(app, &copy.document_id, previous);
+            } else if let Some(owner) = app.docs.background_slot_mut(copy.uid).filter(|slot| slot.session.document_id == copy.document_id) {
+                let previous_path = owner.session.path.clone();
+                owner.session.adopt_save(copy);
+                let event = crate::control::BackgroundSavedEvent {
+                    document_id: copy.document_id.clone(),
+                    path: owner.session.path.clone(),
+                    previous_path,
+                    disk: owner.session.disk.as_ref().map(|d| serde_json::json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())})),
+                };
+                let recent = copy.path.iter().cloned().collect();
+                crate::control::post_background_saved(app, vec![event], recent);
+            }
+        }
+        let result = result.map(|()| value);
+        // A provider can finish after its owner disappeared or moved behind another tab.
+        // Completion must not remember that unrelated tab's history or finish its tool.
+        if active || design.is_none() {
+            app.finish_command_now(&command, &result);
+        } else if let Err(error) = &result {
+            app.set_status(crate::friendly_error(&command, error), true);
+        }
+        if matches!(command.as_str(), "sheet.export_dxf" | "sheet.export_bend_table") {
+            crate::dialogs_sheet::provider_export_finished(app, &result);
+        }
+        if design.is_none()
+            && let Ok(value) = &result
+            && let Some(path) = value.get("path").and_then(Value::as_str)
+        {
+            let name = std::path::Path::new(path).file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+            crate::toolbar::exported(app, &name, value);
+        }
+        if design.is_some() {
+            offer_container(app, &result);
+            show_warning(app, &result);
+            let outcome = match &result {
+                Ok(_) => crate::operations::Outcome::Done,
+                Err(error) => crate::operations::Outcome::Failed(crate::friendly_error(&command, error)),
+            };
+            crate::operations::ended(app, &format!("save:{command}"), outcome);
+            if active {
+                crate::documents::saved_for_close(app);
+            }
+        }
+        if result
+            .as_ref()
+            .is_ok_and(|value| ["warnings", "skipped"].iter().all(|key| value.get(key).and_then(Value::as_array).is_none_or(Vec::is_empty)))
+        {
+            app.set_status(tr!(app, "ipad.files.exported").to_string(), false);
+        }
+    }
+}
 
 pub(crate) struct HostSaving {
     command: &'static str,
@@ -62,6 +235,9 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    if !app.pending_exports.is_empty() {
+        return false;
+    }
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
@@ -224,6 +400,7 @@ fn offer_container<T>(app: &mut SolveApp, r: &Result<T, String>) {
 
 /// Take up a finished save (`wait`: wait for a running one).
 pub fn tick(app: &mut SolveApp, wait: bool) {
+    tick_published(app);
     tick_host(app);
     let Some(saving) = app.saving.as_ref() else { return };
     let outcome = if wait {
@@ -238,6 +415,10 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     let Some(Saving { command, .. }) = app.saving.take() else { return };
     let (r, cancelled) = match outcome {
         Some((copy, Ok(v))) => {
+            if let Some(done) = copy.path.as_deref().and_then(|path| app.services.finish_saved_file.as_ref().and_then(|finish| finish(path))) {
+                app.pending_exports.push(Published { command: command.into(), done, value: v, design: Some(copy) });
+                return;
+            }
             let previous = app.session.path.clone();
             app.session.adopt_save(&copy);
             crate::control::post_design_saved(app, &copy.document_id, previous);
@@ -293,6 +474,155 @@ mod tests {
     use std::rc::Rc;
 
     type HostWrite = (String, Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>);
+
+    #[test]
+    fn shared_snapshot_contains_the_design_without_saving_or_renaming_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.session.doc_mut().name = "../Plate/Side".into();
+        let dirty = h.app.session.is_dirty();
+        let snapshot = super::prepare_share_snapshot(h.app.session.scratch()).unwrap();
+        let path = snapshot.0.clone();
+        let (document, _) = solidcraft_engine::io::read_design_file(path.to_str().unwrap(), None::<fn(_)>).unwrap();
+        assert_eq!(document.name, "../Plate/Side");
+        assert_eq!(document.features.len(), h.app.session.doc.features.len());
+        assert_eq!(path.file_name().unwrap(), "PlateSide.sc");
+        assert!(h.app.session.path.is_none());
+        assert_eq!(h.app.session.is_dirty(), dirty);
+        drop(snapshot);
+        assert!(!path.exists(), "only the temporary snapshot is removed when sharing ends");
+    }
+
+    #[test]
+    fn native_provider_cancellation_keeps_the_live_design_unsaved() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.doc_mut().name = "Live design".into();
+        let original_path = h.app.session.path.clone();
+        let original_dirty = h.app.session.is_dirty();
+        let mut copy = h.app.session.scratch();
+        copy.path = Some("/private/local-copy.sc".into());
+        let (send, done) = std::sync::mpsc::channel();
+        h.app.pending_exports.push(super::Published {
+            command: "file.save_as".into(),
+            done,
+            value: json!({"path":"/private/local-copy.sc"}),
+            design: Some(copy),
+        });
+        assert!(h.app.file_picker_busy());
+        super::tick_published(&mut h.app);
+        assert_eq!(h.app.pending_exports.len(), 1);
+        assert_eq!(h.app.session.path, original_path);
+        send.send(Err("Export cancelled".into())).unwrap();
+        super::tick_published(&mut h.app);
+        assert!(!h.app.file_picker_busy());
+        assert_eq!(h.app.session.path, original_path);
+        assert_eq!(h.app.session.is_dirty(), original_dirty);
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2));
+    }
+
+    fn pending_native_save(app: &mut crate::SolveApp, copy: solidcraft_engine::Session) -> std::sync::mpsc::Sender<Result<(), String>> {
+        let (send, done) = std::sync::mpsc::channel();
+        app.pending_exports.push(super::Published { command: "file.save_as".into(), done, value: json!({"path":copy.path}), design: Some(copy) });
+        send
+    }
+
+    #[test]
+    fn a_pending_native_provider_blocks_commands_and_another_save() {
+        let mut h = crate::scenario::Harness::new();
+        let copy = h.app.session.scratch();
+        let uid = copy.uid;
+        let document = h.app.session.doc.to_json();
+        let _send = pending_native_save(&mut h.app, copy);
+        for (command, params) in [("file.new", json!({})), ("solid.box", json!({"length":2,"width":3,"height":4}))] {
+            assert_eq!(h.app.run(command, params).unwrap_err(), "a file operation is in progress");
+        }
+        assert!(h.app.run("document.list", json!({})).is_ok(), "read-only document discovery stays available");
+        h.app.start("sketch.create");
+        assert!(h.app.tool.is_none() && h.app.dialog.is_none() && h.app.session.active_sketch.is_none());
+        assert!(!super::start(&mut h.app, "file.save_as", json!({"path":h.dir.join("Must not write.sc")})));
+        assert!(h.app.saving.is_none());
+        assert_eq!(h.app.session.uid, uid);
+        assert_eq!(h.app.session.doc.to_json(), document);
+    }
+
+    #[test]
+    fn native_provider_completion_only_updates_its_own_background_document() {
+        for success in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.doc_mut().name = "Original draft".into();
+            let uid = h.app.session.uid;
+            let original = h.app.session.doc.to_json();
+            let mut copy = h.app.session.scratch();
+            copy.doc_mut().name = "Saved copy".into();
+            copy.path = Some("/private/Saved copy.sc".into());
+            copy.mark_saved();
+            let send = pending_native_save(&mut h.app, copy);
+            // Deliberately bypass the public busy guard: a late provider result still has
+            // to find its owner if internal recovery/window work changes the shown session.
+            let original_session = std::mem::take(&mut h.app.session);
+            crate::documents::open_tab_behind(&mut h.app, original_session).unwrap();
+            h.app.session.doc_mut().name = "Unrelated draft".into();
+            let unrelated = h.app.session.doc.to_json();
+            let unrelated_dirty = h.app.session.is_dirty();
+            send.send(if success { Ok(()) } else { Err("Export cancelled".into()) }).unwrap();
+            super::tick_published(&mut h.app);
+            let owner = h.app.docs.background().find(|session| session.uid == uid).unwrap();
+            if success {
+                assert_eq!(owner.path.as_deref(), Some("/private/Saved copy.sc"));
+                assert_eq!(owner.doc.name, "Saved copy");
+                assert!(!owner.is_dirty());
+            } else {
+                assert!(owner.path.is_none() && owner.is_dirty());
+                assert_eq!(owner.doc.to_json(), original);
+            }
+            assert!(h.app.session.path.is_none());
+            assert_eq!(h.app.session.doc.to_json(), unrelated);
+            assert_eq!(h.app.session.is_dirty(), unrelated_dirty);
+            assert!(h.app.pending_exports.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_provider_completion_requires_both_session_and_document_identity() {
+        for same_uid in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let mut copy = h.app.session.scratch();
+            copy.doc_mut().name = "Exported design".into();
+            copy.path = Some("/private/Exported design.sc".into());
+            copy.mark_saved();
+            let send = pending_native_save(&mut h.app, copy);
+            if same_uid {
+                h.app.session.document_id = "replaced-document".into();
+            } else {
+                h.app.session.uid = solidcraft_engine::Session::default().uid;
+            }
+            h.app.session.doc_mut().name = "Different draft".into();
+            let document = h.app.session.doc.to_json();
+            let dirty = h.app.session.is_dirty();
+            send.send(Ok(())).unwrap();
+            super::tick_published(&mut h.app);
+            assert!(h.app.session.path.is_none());
+            assert_eq!(h.app.session.doc.to_json(), document);
+            assert_eq!(h.app.session.is_dirty(), dirty);
+            assert!(h.app.home.recent.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_export_reports_completion_only_after_provider_acknowledgement() {
+        let mut h = crate::scenario::Harness::new();
+        let (send, done) = std::sync::mpsc::channel();
+        let receiver = Rc::new(RefCell::new(Some(done)));
+        h.app.services.finish_saved_file = Some(Box::new(move |path| if path == "/chosen/Part.step" { receiver.borrow_mut().take() } else { None }));
+        let result = Ok(json!({"path":"/chosen/Part.step"}));
+        assert!(super::publish_command(&mut h.app, "file.export", &result));
+        assert!(h.app.file_picker_busy());
+        assert!(!super::publish_command(&mut h.app, "file.export", &Ok(json!({"path":"/script/Part.step"}))));
+        send.send(Ok(())).unwrap();
+        super::tick_published(&mut h.app);
+        assert!(!h.app.file_picker_busy());
+        assert!(h.app.pending_exports.is_empty());
+    }
 
     fn browser_writes(app: &mut crate::SolveApp) -> Rc<RefCell<Vec<HostWrite>>> {
         let writes = Rc::new(RefCell::new(Vec::new()));

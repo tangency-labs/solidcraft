@@ -1368,7 +1368,7 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     assert_eq!(failure("part{reason}.smp", "no {file} solids").text(), "Sample does not support part{reason}.smp: no {file} solids");
     assert_eq!(failure("part.smp", "no solids").text(), "Sample does not support part.smp: no solids");
 }
-#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod native {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1403,6 +1403,67 @@ mod native {
             s.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":approve})).unwrap()["folder"].as_str().unwrap().into()
         }
     }
+    #[cfg(all(target_os = "ios", not(feature = "ios-development-plugins")))]
+    #[test]
+    fn ios_beta_refuses_installation_and_execution_even_for_previously_approved_packages() {
+        let fixture = Fixture::new("call $box");
+        let mut s = Session::default();
+        // An older development build may have left installed files, discovery state and grants.
+        s.plugin_state.plugins_dir = Some(fixture.0.clone());
+        s.plugin_state.packages.insert("sample".into(), fixture.path());
+        let manifest_bytes = std::fs::read(fixture.0.join("sample/plugin.json")).unwrap();
+        let component_bytes = std::fs::read(fixture.0.join("sample/plugin.wasm")).unwrap();
+        let manifest = parse_manifest(&manifest_bytes, "sample").unwrap();
+        let approval = resolved_package_hash(&manifest_bytes, &component_bytes, &manifest);
+        let package =
+            || Package { requested_limits: None, manifest: manifest.clone(), approval: approval.clone(), component: component_bytes.clone() };
+        s.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(approval.clone()), ..Default::default() });
+        let before = s.doc.to_json();
+        let history = (s.undo.len(), s.redo.len());
+        for (command, args) in [
+            ("plugin.install", json!({"path":fixture.0.join("package.zip")})),
+            ("plugin.install", json!({"url":"https://github.com/example/example","dry_run":true})),
+            ("plugin.inspect", json!({"path":fixture.path()})),
+            ("plugin.run", json!({"path":fixture.path(),"approval":approval,"entry":"make"})),
+            ("sample.make", json!({"approval":approval,"params":{}})),
+            ("file.import", json!({"path":fixture.0.join("part.smp"),"format":"sample.make"})),
+        ] {
+            let error = s.execute(command, &args).unwrap_err().to_string();
+            assert!(error.contains("disabled in this iPad beta"), "{command}: {error}");
+        }
+        assert!(run(&mut s, package(), "make", &json!({})).unwrap_err().to_string().contains("disabled in this iPad beta"));
+        assert!(open_screen(&s, &fixture.path(), &approval).err().unwrap().to_string().contains("disabled in this iPad beta"));
+        assert!(run_workspace_hook(&mut s, package(), "workspace", true).unwrap_err().to_string().contains("disabled in this iPad beta"));
+        assert!(
+            update_dialog(&s, &package(), "make", &json!({}), &BTreeSet::new(), true).unwrap_err().to_string().contains("disabled in this iPad beta")
+        );
+        assert!(s.plugin_state.plugins_dir().is_none());
+        assert!(tools(&mut s, None).is_empty());
+        assert!(importers(&s).is_empty());
+        assert!(exporters(&s).is_empty());
+        assert_eq!(s.execute("plugin.list", &json!({})).unwrap()["plugins"], json!([]));
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+        assert!(!fixture.0.join("package.zip").exists());
+        assert!(fixture.0.join("sample/plugin.wasm").is_file(), "existing user packages are preserved, not deleted");
+    }
+
+    #[cfg(all(target_os = "ios", not(feature = "ios-development-plugins")))]
+    #[test]
+    fn ios_beta_refuses_the_direct_installer_before_writing_files() {
+        let fixture = Fixture::new("call $box");
+        let bytes = solidcraft_io::safe_zip::write(&[
+            ("plugin.json", &std::fs::read(fixture.0.join("sample/plugin.json")).unwrap()),
+            ("plugin.wasm", &std::fs::read(fixture.0.join("sample/plugin.wasm")).unwrap()),
+        ])
+        .unwrap();
+        let package = install::unpack(&bytes).unwrap();
+        let destination = fixture.0.join("installed");
+        let error = install::install(&package, &destination, false).unwrap_err().to_string();
+        assert!(error.contains("disabled in this iPad beta"), "{error}");
+        assert!(!destination.exists());
+    }
+
     #[test]
     fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
         let fixture = Fixture::new("(loop $forever br $forever)");
@@ -4521,7 +4582,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
 }
 
 /// Importer plugins: an installed importer opens the files it claims as new, unsaved designs.
-#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod importers {
     use super::*;
 
@@ -5511,7 +5572,7 @@ mod importers {
 }
 
 /// Exporter plugins: an export slot writes the open design as a file of an extension it claims.
-#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod exporters {
     use super::*;
 
@@ -7571,9 +7632,9 @@ fn a_body_a_plugin_run_hides_stays_hidden_beside_one_hidden_meanwhile() {
 fn precompile_refuses_unknown_plugin() {
     let mut s = Session::default();
     let error = s.execute("plugin.precompile", &json!({"plugin":"missing-precompile-plugin"})).unwrap_err();
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     assert!(error.to_string().contains("unknown installed plugin") || error.to_string().contains("no plugins folder"), "{error}");
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     assert!(error.to_string().contains("requires the plugins feature"), "{error}");
 }
 

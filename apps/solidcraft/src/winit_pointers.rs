@@ -10,15 +10,18 @@
 //! macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt,
 //! twist, barrel buttons, the eraser and hover are therefore missing on the desktop, and on
 //! Windows a pen is reported as a touch.
+//! UIKit's separate Pencil hover/double-tap/squeeze stream retains its source and system action.
 
 use std::time::Instant;
 
 use egui::Pos2;
-use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, Phase, PointerEvent, PointerFrame, Source, Tilt};
-use winit::event::{ElementState, Force, MouseButton, TouchPhase, WindowEvent};
+use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, PenAction, Phase, PointerEvent, PointerFrame, Source, Tilt};
+use winit::event::{ElementState, Force, MouseButton, PencilAction, PencilEvent, TouchPhase, WindowEvent};
 
 /// The mouse's id in the stream; touches use winit's own ids.
 const MOUSE: i64 = -1;
+/// Hover is not a contact and cannot inherit any UITouch's state.
+const PENCIL_HOVER: i64 = i64::MIN;
 
 /// The window's pointer events since the last frame.
 pub struct WinitPointers {
@@ -68,6 +71,33 @@ impl WinitPointers {
         let time = self.start.elapsed().as_secs_f64();
         let mouse = |phase, pos, buttons, button| PointerEvent { buttons, button, ..PointerEvent::new(Source::Mouse, MOUSE, phase, pos, time) };
         match event {
+            WindowEvent::Pencil(event) => match *event {
+                PencilEvent::Hover { phase, position, altitude_angle, azimuth_angle, roll_angle } => {
+                    let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
+                    let phase = match phase {
+                        TouchPhase::Started => Phase::Enter,
+                        TouchPhase::Moved => Phase::Move,
+                        TouchPhase::Ended | TouchPhase::Cancelled => Phase::Leave,
+                    };
+                    let mut e = PointerEvent::new(Source::Pen, PENCIL_HOVER, phase, pos, time);
+                    e.sample.tilt =
+                        Tilt { altitude: altitude_angle.map(|v| v as f32), azimuth: azimuth_angle.map(|v| v as f32), ..Default::default() };
+                    e.sample.twist = roll_angle.map(|v| v.to_degrees() as f32);
+                    self.frame.push(e);
+                }
+                PencilEvent::DoubleTap { action } | PencilEvent::Squeeze { phase: TouchPhase::Ended, action } => {
+                    let action = match action {
+                        PencilAction::SwitchEraser => PenAction::ToggleEraser,
+                        PencilAction::SwitchPrevious => PenAction::PreviousTool,
+                        PencilAction::ShowColorPalette | PencilAction::ShowInkAttributes | PencilAction::ShowContextualPalette => {
+                            PenAction::ToolPalette
+                        }
+                        PencilAction::Ignore | PencilAction::RunSystemShortcut | PencilAction::Unknown => return,
+                    };
+                    self.frame.push_pen_action(action);
+                }
+                PencilEvent::Squeeze { .. } => {}
+            },
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
                 self.cursor = Some(pos);
@@ -161,6 +191,55 @@ mod tests {
     use super::*;
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, Touch};
+
+    #[test]
+    fn ipad_pencil_hover_preserves_pose_without_creating_a_touch_or_press() {
+        let mut p = WinitPointers::default();
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            p.note_platform(
+                &WindowEvent::Pencil(PencilEvent::Hover {
+                    phase,
+                    position: PhysicalPosition::new(80.0, 100.0),
+                    altitude_angle: Some(0.7),
+                    azimuth_angle: Some(1.2),
+                    roll_angle: Some(std::f64::consts::FRAC_PI_2),
+                }),
+                2.0,
+                true,
+            );
+        }
+        let frame = p.take();
+        assert_eq!(frame.events.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Enter, Phase::Move, Phase::Leave]);
+        for e in frame.events {
+            assert_eq!(e.source, Source::Pen);
+            assert_eq!(e.sample.pos, egui::pos2(40.0, 50.0));
+            assert_eq!(e.sample.tilt.altitude, Some(0.7));
+            assert_eq!(e.sample.tilt.azimuth, Some(1.2));
+            assert_eq!(e.sample.twist, Some(90.0));
+            assert_eq!(e.buttons, 0);
+            assert_eq!(e.button, None);
+        }
+        assert!(p.touches.is_empty());
+        assert!(frame.touch_sources.is_empty());
+    }
+
+    #[test]
+    fn ipad_pencil_squeeze_only_commits_once_and_respects_system_actions() {
+        let mut p = WinitPointers::default();
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Cancelled] {
+            p.note_platform(&WindowEvent::Pencil(PencilEvent::Squeeze { phase, action: PencilAction::SwitchEraser }), 1.0, true);
+        }
+        assert!(p.take().is_empty(), "a cancelled squeeze must not switch tools");
+        p.note_platform(&WindowEvent::Pencil(PencilEvent::Squeeze { phase: TouchPhase::Ended, action: PencilAction::SwitchEraser }), 1.0, true);
+        p.note_platform(&WindowEvent::Pencil(PencilEvent::DoubleTap { action: PencilAction::SwitchPrevious }), 1.0, true);
+        p.note_platform(&WindowEvent::Pencil(PencilEvent::DoubleTap { action: PencilAction::ShowContextualPalette }), 1.0, true);
+        for action in [PencilAction::Ignore, PencilAction::RunSystemShortcut, PencilAction::Unknown] {
+            p.note_platform(&WindowEvent::Pencil(PencilEvent::DoubleTap { action }), 1.0, true);
+        }
+        let frame = p.take();
+        assert_eq!(frame.pen_actions, [PenAction::ToggleEraser, PenAction::PreviousTool, PenAction::ToolPalette]);
+        assert!(frame.events.is_empty(), "barrel actions never become tip clicks");
+    }
 
     fn touch(id: u64, phase: TouchPhase, x: f64, force: Option<Force>) -> WindowEvent {
         WindowEvent::Touch(Touch { device_id: DeviceId::dummy(), phase, location: PhysicalPosition::new(x, 40.0), force, id })

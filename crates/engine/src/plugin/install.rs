@@ -306,6 +306,7 @@ fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
 /// `replace`; the old folder is kept until the new one is in place. The caller holds [`write_lock`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_locked(plugin: &Unpacked, plugins: &Path, replace: bool) -> Result<PathBuf, InstallError> {
+    super::require_available().map_err(InstallError::Manifest)?;
     let io = |e: std::io::Error| InstallError::Io(e.to_string());
     let id = &plugin.manifest.id;
     let target = plugins.join(id);

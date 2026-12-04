@@ -30,6 +30,8 @@ pub const MAX_PREDICTED: usize = 16;
 pub const MAX_CONTACTS: usize = 32;
 /// The most touches the platform names with a source in one frame.
 pub const MAX_TOUCH_SOURCES: usize = 32;
+/// Bound the discrete barrel actions retained between frames, independently of hover moves.
+pub const MAX_PEN_ACTIONS: usize = 16;
 /// How far a bare pen tip may slide between press and lift and still click, in points: what
 /// Chromium's gesture detector allows a stylus. A tip slides a little as it lands on glass, often
 /// more than egui's 6-point mouse click distance.
@@ -191,10 +193,19 @@ impl PointerEvent {
     }
 }
 
+/// A completed barrel interaction, after respecting the platform's preferred action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenAction {
+    ToggleEraser,
+    PreviousTool,
+    ToolPalette,
+}
+
 /// What the platform said about the pointers since the last frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PointerFrame {
     pub events: Vec<PointerEvent>,
+    pub pen_actions: Vec<PenAction>,
     /// egui-winit emits a single mouse pointer for its first native touch. On iPad the typed
     /// Pencil stream must own that pointer even when a finger touched first.
     pub native_touch_pointer: bool,
@@ -210,6 +221,15 @@ pub struct PointerFrame {
 }
 
 impl PointerFrame {
+    /// Keep a completed Pencil barrel action without inventing a tip press.
+    pub fn push_pen_action(&mut self, action: PenAction) {
+        if self.pen_actions.len() < MAX_PEN_ACTIONS {
+            self.pen_actions.push(action);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
     /// Add an event, sanitized; returns whether it was kept.
     pub fn push(&mut self, event: PointerEvent) -> bool {
         let terminal = matches!(event.phase, Phase::Up | Phase::Cancel);
@@ -241,7 +261,7 @@ impl PointerFrame {
 
     /// Nothing happened.
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.touch_sources.is_empty() && !self.lost
+        self.events.is_empty() && self.pen_actions.is_empty() && self.touch_sources.is_empty() && !self.lost
     }
 }
 
@@ -275,9 +295,15 @@ pub struct Pointers {
 impl Pointers {
     /// Give an explicitly identified native Pencil the widget pointer. Keep all touch events
     /// for the shared navigation/palm filter; only replace egui-winit's first-touch mouse mirror.
-    /// Returns whether a native cancellation discarded the widget press.
+    /// Returns whether cancellation or a source change discarded the previous widget press.
     pub(crate) fn native_pen_pointer(&self, ctx: &egui::Context, raw: &mut egui::RawInput, frame: &PointerFrame) -> bool {
-        let pen = self.pen_down() || frame.events.iter().any(PointerEvent::is_pen);
+        let mut active_pen = self
+            .pen_contact
+            .map(|(id, _)| id)
+            .or_else(|| self.contacts.iter().find(|c| matches!(c.source, Source::Pen | Source::Eraser)).map(|c| c.id));
+        // A hovering pen never takes a held pointer. Only an existing contact or a new
+        // contact press may replace the native finger/mouse mirror.
+        let pen = active_pen.is_some() || frame.events.iter().any(|e| e.is_pen() && e.phase == Phase::Down);
         // egui-winit emits PointerGone, but no release, when its primary finger is cancelled.
         // A secondary finger/palm cancellation must not discard a Pencil's held widget press.
         let finger_cancel = !pen
@@ -287,6 +313,22 @@ impl Pointers {
             return false;
         }
         if !(frame.lost || pen || finger_cancel) {
+            // Hover shares egui's usual preselection/widget path, but never takes a held
+            // finger, mouse or tip's pointer and never manufactures a click.
+            if self.contacts.is_empty()
+                && !ctx.input(|input| input.pointer.any_down())
+                && !frame.events.iter().any(|event| event.phase == Phase::Down)
+                && !frame.events.iter().any(|event| event.source == Source::Mouse)
+                && !raw.events.iter().any(|event| matches!(event, Event::PointerButton { pressed: true, .. }))
+            {
+                for event in frame.events.iter().filter(|event| event.is_pen() && event.buttons == 0) {
+                    match event.phase {
+                        Phase::Enter | Phase::Move => raw.events.push(Event::PointerMoved(event.sample.pos)),
+                        Phase::Leave => raw.events.push(Event::PointerGone),
+                        _ => {}
+                    }
+                }
+            }
             // egui-winit releases at its last cursor move, not the touch's final position.
             // Match only its Touch End -> Primary Up -> PointerGone mirror. Consume every
             // typed lift in order, including secondary fingers, since an id can be reused.
@@ -324,36 +366,82 @@ impl Pointers {
             }
         }
         raw.events.retain(|event| !matches!(event, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone));
-        let last_cancel = frame
-            .events
-            .iter()
-            .rposition(|e| e.phase == Phase::Cancel && (e.is_pen() || (finger_cancel && e.source == Source::Touch && e.is_primary)));
-        let cancelled = frame.lost || last_cancel.is_some();
-        if cancelled {
-            // PointerGone alone does not release egui's held buttons. A cancellation must not
-            // become a click (or a final drawing point), so discard the press instead of lifting it.
-            ctx.input_mut(|input| input.pointer = Default::default());
-            ctx.stop_dragging();
-            if frame.lost {
-                return true;
+        if frame.lost {
+            ctx.cancel_pointer_interaction();
+            return true;
+        }
+
+        let mut pointer_down = ctx.input(|input| input.pointer.primary_down());
+        let mut active_finger = active_pen.is_none().then(|| self.contacts.iter().find(|c| c.source == Source::Touch).map(|c| c.id)).flatten();
+        let mut cancelled = false;
+        let mut routed = Vec::new();
+        for (index, event) in frame.events.iter().enumerate() {
+            if event.is_pen() {
+                match event.phase {
+                    Phase::Down if active_pen.is_none_or(|id| id == event.id) => {
+                        if active_pen.is_none() && pointer_down {
+                            // A Pencil taking over a finger's widget must discard its click
+                            // capture too, not just reset the pointer's press position.
+                            cancelled = true;
+                            routed.clear();
+                        }
+                        active_pen = Some(event.id);
+                        active_finger = None;
+                        pointer_down = true;
+                        routed.push(index);
+                    }
+                    Phase::Move if active_pen == Some(event.id) => routed.push(index),
+                    Phase::Up if active_pen == Some(event.id) => {
+                        active_pen = None;
+                        pointer_down = false;
+                        routed.push(index);
+                    }
+                    Phase::Cancel if active_pen == Some(event.id) => {
+                        active_pen = None;
+                        pointer_down = false;
+                        cancelled = true;
+                        routed.clear();
+                    }
+                    _ => {}
+                }
+            } else if event.source == Source::Touch && event.is_primary && active_pen.is_none() {
+                match event.phase {
+                    // A finger that landed before the Pencil lifted is still a palm. Only
+                    // a fresh press after the lift can take the pointer in this frame.
+                    Phase::Down => {
+                        active_finger = Some(event.id);
+                        pointer_down = true;
+                        routed.push(index);
+                    }
+                    Phase::Move if active_finger == Some(event.id) => routed.push(index),
+                    Phase::Up if active_finger == Some(event.id) => {
+                        active_finger = None;
+                        pointer_down = false;
+                        routed.push(index);
+                    }
+                    Phase::Cancel if active_finger == Some(event.id) => {
+                        active_finger = None;
+                        pointer_down = false;
+                        cancelled = true;
+                        routed.clear();
+                    }
+                    _ => {}
+                }
             }
         }
-        let mut fresh_press = !cancelled;
-        for (index, event) in
-            frame.events.iter().enumerate().filter(|(_, e)| e.is_pen() || (finger_cancel && e.source == Source::Touch && e.is_primary))
-        {
+        if cancelled {
+            // Cancel before processing a fresh press. stop_dragging alone leaves the old
+            // widget's potential click alive when both events reach the same frame.
+            ctx.cancel_pointer_interaction();
+        }
+        let mut routed = routed.into_iter().peekable();
+        for (index, event) in frame.events.iter().enumerate() {
             let pos = event.sample.pos;
             // Consume modifiers even for the discarded prefix: a new contact may reuse its id.
             let event_modifiers = matches!(event.phase, Phase::Down | Phase::Up).then(|| {
                 touch_modifiers.get_mut(&(event.id, event.phase == Phase::Down)).and_then(std::collections::VecDeque::pop_front).unwrap_or(modifiers)
             });
-            if last_cancel.is_some_and(|cancel| index <= cancel) {
-                continue;
-            }
-            if event.phase == Phase::Down {
-                fresh_press = true;
-            }
-            if !fresh_press {
+            if routed.next_if_eq(&index).is_none() {
                 continue;
             }
             match event.phase {
@@ -799,6 +887,183 @@ mod tests {
                 Event::PointerButton { pos: P + vec2(20.0, 0.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::SHIFT };
             assert_eq!(releases, vec![release.clone(), if native { corrected } else { release.clone() }, release.clone(), release]);
         }
+    }
+
+    /// Two real buttons behind the native adapter. The mirror retains its own cursor and
+    /// first contact, as egui-winit does, independently of the app's filtered pointer.
+    #[derive(Default)]
+    struct NativeWidgetInput {
+        ctx: egui::Context,
+        pointers: Pointers,
+        mirror_contact: Option<i64>,
+        cursor: Option<Pos2>,
+        time: f64,
+        clicks: [usize; 2],
+    }
+
+    impl NativeWidgetInput {
+        fn new() -> Self {
+            let mut input = Self::default();
+            input.frame(Vec::new());
+            input.frame(Vec::new());
+            input
+        }
+
+        fn button(index: usize) -> egui::Rect {
+            egui::Rect::from_min_size(pos2(10.0 + index as f32 * 120.0, 10.0), vec2(100.0, 60.0))
+        }
+
+        fn frame(&mut self, events: Vec<PointerEvent>) {
+            self.time += 0.02;
+            let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+            let mut raw = egui::RawInput { time: Some(self.time), ..Default::default() };
+            for event in events {
+                let phase = match event.phase {
+                    Phase::Down => egui::TouchPhase::Start,
+                    Phase::Move => egui::TouchPhase::Move,
+                    Phase::Up => egui::TouchPhase::End,
+                    Phase::Cancel => egui::TouchPhase::Cancel,
+                    _ => panic!("the native widget fixture takes contact events"),
+                };
+                let id = egui::TouchId(u64::from_ne_bytes(event.id.to_ne_bytes()));
+                let pos = event.sample.pos;
+                input.note_touch_source(id, event.source);
+                raw.events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: None });
+                if self.mirror_contact.is_none_or(|contact| contact == event.id) {
+                    match event.phase {
+                        Phase::Down | Phase::Move => {
+                            self.cursor = Some(pos);
+                            raw.events.push(Event::PointerMoved(pos));
+                            if event.phase == Phase::Down {
+                                self.mirror_contact = Some(event.id);
+                                raw.events.push(Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed: true,
+                                    modifiers: Modifiers::NONE,
+                                });
+                            }
+                        }
+                        Phase::Up | Phase::Cancel => {
+                            self.mirror_contact = None;
+                            if event.phase == Phase::Up
+                                && let Some(at) = self.cursor
+                            {
+                                raw.events.push(release(at));
+                            }
+                            self.cursor = None;
+                            raw.events.push(Event::PointerGone);
+                        }
+                        _ => {}
+                    }
+                }
+                input.push(event);
+            }
+            self.pointers.native_pen_pointer(&self.ctx, &mut raw, &input);
+            self.pointers.begin_frame(input, &raw.events);
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                for (index, label) in ["A", "B"].into_iter().enumerate() {
+                    if ui.put(Self::button(index), egui::Button::new(label)).clicked() {
+                        self.clicks[index] += 1;
+                    }
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn native_pencil_takes_widget_capture_from_a_held_finger() {
+        let mut input = NativeWidgetInput::new();
+        let a = NativeWidgetInput::button(0).center();
+        let b = NativeWidgetInput::button(1).center();
+        input.frame(vec![PointerEvent::new(Source::Touch, 1, Phase::Down, a, 0.0)]);
+        input.frame(vec![pen(2, Phase::Down, b, 1, true)]);
+        input.frame(vec![pen(2, Phase::Up, b, 0, true)]);
+        input.frame(vec![PointerEvent::new(Source::Touch, 1, Phase::Up, a, 0.0)]);
+        assert_eq!(input.clicks, [0, 1], "the Pencil clicks B, without releasing the finger's old button A");
+    }
+
+    #[test]
+    fn native_pencil_cancel_then_press_in_one_frame_changes_widget_capture() {
+        let mut input = NativeWidgetInput::new();
+        let a = NativeWidgetInput::button(0).center();
+        let b = NativeWidgetInput::button(1).center();
+        input.frame(vec![pen(1, Phase::Down, a, 1, true)]);
+        input.frame(vec![pen(1, Phase::Cancel, a, 0, true), pen(2, Phase::Down, b, 1, true)]);
+        input.frame(vec![pen(2, Phase::Up, b, 0, true)]);
+        assert_eq!(input.clicks, [0, 1], "cancellation cannot transfer A's click capture to the new Pencil contact");
+    }
+
+    #[test]
+    fn native_pencil_lift_then_finger_press_in_one_frame_keeps_both_widget_clicks() {
+        let mut input = NativeWidgetInput::new();
+        let a = NativeWidgetInput::button(0).center();
+        let b = NativeWidgetInput::button(1).center();
+        input.frame(vec![pen(1, Phase::Down, a, 1, true)]);
+        input.frame(vec![pen(1, Phase::Up, a, 0, true), PointerEvent::new(Source::Touch, 2, Phase::Down, b, 0.0)]);
+        input.frame(vec![PointerEvent::new(Source::Touch, 2, Phase::Up, b, 0.0)]);
+        assert_eq!(input.clicks, [1, 1], "a finger landing after the Pencil lifts starts its own widget click");
+    }
+
+    #[test]
+    fn native_finger_landing_before_pencil_lift_does_not_click_a_widget() {
+        let mut input = NativeWidgetInput::new();
+        let a = NativeWidgetInput::button(0).center();
+        let b = NativeWidgetInput::button(1).center();
+        input.frame(vec![pen(1, Phase::Down, a, 1, true)]);
+        input.frame(vec![PointerEvent::new(Source::Touch, 2, Phase::Down, b, 0.0), pen(1, Phase::Up, a, 0, true)]);
+        input.frame(vec![PointerEvent::new(Source::Touch, 2, Phase::Up, b, 0.0)]);
+        assert_eq!(input.clicks, [1, 0], "a finger landing during the Pencil contact is a palm, not the next widget press");
+    }
+
+    #[test]
+    fn native_pencil_hover_does_not_take_a_fingers_widget_capture() {
+        let mut input = NativeWidgetInput::new();
+        let a = NativeWidgetInput::button(0).center();
+        let b = NativeWidgetInput::button(1).center();
+        input.frame(vec![PointerEvent::new(Source::Touch, 1, Phase::Down, a, 0.0)]);
+        input.frame(vec![pen(2, Phase::Move, b, 0, true), PointerEvent::new(Source::Touch, 1, Phase::Up, a, 0.0)]);
+        assert_eq!(input.clicks, [1, 0], "only a Pencil contact can replace the finger's widget pointer");
+    }
+
+    #[test]
+    fn native_other_contact_cancellation_does_not_abort_a_pencil_widget_press() {
+        for source in [Source::Touch, Source::Pen] {
+            let mut input = NativeWidgetInput::new();
+            let a = NativeWidgetInput::button(0).center();
+            let b = NativeWidgetInput::button(1).center();
+            input.frame(vec![pen(1, Phase::Down, a, 1, true)]);
+            input.frame(vec![PointerEvent::new(source, 2, Phase::Cancel, b, 0.0)]);
+            assert!(input.ctx.input(|input| input.pointer.primary_down()), "the {source:?} cancellation did not own the Pencil press");
+            input.frame(vec![pen(1, Phase::Up, a, 0, true)]);
+            assert_eq!(input.clicks, [1, 0]);
+        }
+    }
+
+    #[test]
+    fn native_widget_taps_can_start_and_end_in_one_frame_without_hover() {
+        for source in [Source::Touch, Source::Pen] {
+            let mut input = NativeWidgetInput::new();
+            let b = NativeWidgetInput::button(1).center();
+            let contact = |phase, buttons| PointerEvent { source, ..pen(1, phase, b, buttons, true) };
+            input.frame(vec![contact(Phase::Down, 1), contact(Phase::Up, 0)]);
+            assert_eq!(input.clicks, [0, 1], "a fast {source:?} tap does not need a preceding hover frame");
+            assert!(!input.ctx.input(|input| input.pointer.primary_down()));
+        }
+    }
+
+    #[test]
+    fn native_finger_cancel_is_reported_even_before_egui_receives_its_deferred_press() {
+        let ctx = egui::Context::default();
+        let mut pointers = Pointers::default();
+        let contact = |phase| PointerEvent::new(Source::Touch, 1, phase, P, 0.0);
+        pointers.begin_frame(frame(vec![contact(Phase::Down)]), &[]);
+        let mut cancelled = frame(vec![contact(Phase::Cancel)]);
+        cancelled.native_touch_pointer = true;
+        let mut raw = egui::RawInput { events: vec![Event::PointerGone], ..Default::default() };
+        assert!(pointers.native_pen_pointer(&ctx, &mut raw, &cancelled), "the app must discard a queued press after native cancellation");
+        assert!(raw.events.is_empty());
     }
 
     /// A flood of moves fills the frame; a contact's start and end still get in, and the frame

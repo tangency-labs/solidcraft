@@ -9563,6 +9563,29 @@ impl ViewportState {
     }
 }
 
+fn edit_dimension_at(app: &mut SolveApp, at: Pos2) -> bool {
+    !crate::dim_view::editing()
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && (crate::sketch_modify_ui::double_click_pattern(app, at)
+            || crate::dim_view::double_click(app, at)
+            || crate::dim_view::model_double_click(app, at))
+}
+
+fn open_viewport_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, held: crate::tool_modifiers::Held) {
+    if picks_joint_glyphs(app)
+        && let plan = crate::dialogs_assembly::joint_glyph_plan(app, proj)
+        && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&plan, at)
+    {
+        if !app.tree.picked_joints.contains(&id) {
+            pick_joint_glyph(app, id, false, false);
+        }
+        crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
+    } else {
+        crate::context_menu::open(app, at, held);
+    }
+}
+
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
     let sketch = app.session.active_sketch;
@@ -10015,7 +10038,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let glyph = picks_joint_glyphs(app)
             .then(|| crate::dialogs_assembly::joint_glyph_at(&crate::dialogs_assembly::joint_glyph_plan(app, &proj), p))
             .flatten();
-        if let Some(id) = glyph {
+        if app.preferences.pencil_mode && glyph.is_none() && app.viewport.fingers.double_tap.is_some() && edit_dimension_at(app, p) {
+            // Pencil mode suppresses egui's finger clicks. Its typed double-tap must reach
+            // the same editor as a mouse/Pencil double-click, before annotation selection.
+            app.viewport.fingers.double_tap = None;
+        } else if let Some(id) = glyph {
             app.viewport.fingers.double_tap = None;
             pick_joint_glyph(app, id, true, true);
         } else if app.dialog.is_none()
@@ -10040,6 +10067,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else if app.dialog.is_none() {
             select(app, None, false, false);
         }
+    }
+    if let Some(wait) = app.viewport.fingers.menu_after {
+        ui.ctx().request_repaint_after(wait);
+    }
+    if let Some(p) =
+        app.viewport.fingers.context_menu.take().filter(|p| {
+            app.tool.is_none() && app.dialog.is_none() && !crate::dim_view::editing() && rect.contains(*p) && !crate::shell::covered(app, *p)
+        })
+    {
+        // A held finger has no mouse hover. Resolve its target through the tablet picker,
+        // then use the same context-menu action and joint-glyph priority as a right-click.
+        app.viewport.hover = candidate(app, &pick_touch(app, &proj, p)).map(|(hit, _)| hit);
+        open_viewport_menu(app, &proj, p, crate::tool_modifiers::Held::from_modifiers(mods));
     }
     // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
     if let Some(p) = app.viewport.fingers.double_tap.take()
@@ -10346,15 +10386,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click a dimension: edit its value in place (a finished sketch's shown dimension
         // too, without editing the sketch).
-        let dim_edit = resp.double_clicked()
-            && hover_glyph.is_none()
-            && !held
-            && !crate::dim_view::editing()
-            && app.tool.is_none()
-            && app.dialog.is_none()
-            && (crate::sketch_modify_ui::double_click_pattern(app, p)
-                || crate::dim_view::double_click(app, p)
-                || crate::dim_view::model_double_click(app, p));
+        let dim_edit = resp.double_clicked() && hover_glyph.is_none() && !held && edit_dimension_at(app, p);
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
         if resp.double_clicked()
             && hover_glyph.is_none()
@@ -10458,18 +10490,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if app.dialog.is_none() {
                 if crate::sketch_tools::detach_simulated_at(app, p) {
                     // Right-clicking a simulated break-off glyph detaches the curve endpoint immediately.
-                } else if picks_joint_glyphs(app)
-                    && let plan = crate::dialogs_assembly::joint_glyph_plan(app, &proj)
-                    && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&plan, p)
-                {
-                    // A joint glyph takes the menu too: the joint's own, whose items act on every
-                    // joint picked with it.
-                    if !app.tree.picked_joints.contains(&id) {
-                        pick_joint_glyph(app, id, false, false);
-                    }
-                    crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
                 } else {
-                    crate::context_menu::open(app, p, held_mods);
+                    open_viewport_menu(app, &proj, p, held_mods);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
@@ -13600,6 +13622,36 @@ mod tests {
         finger_tap(&mut h, top, 6);
         h.frames(30);
         assert!(h.app.session.active_sketch.is_some(), "a double-tap on the top face sketches on it");
+    }
+
+    #[test]
+    fn tablet_finger_double_tap_edits_a_sketch_dimension_in_both_input_modes() {
+        for pencil_mode in [true, false] {
+            crate::dim_view::cancel();
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = false;
+            h.app.ui.show_timeline = false;
+            h.app.preferences.tablet_layout = true;
+            h.app.preferences.pencil_mode = pencil_mode;
+            h.app.preferences.touchscreen_navigation = true;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"infer":false})).unwrap();
+            let dimension = h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+            h.call("ui.view", json!({"view":"top"}));
+            h.call("ui.camera", json!({"target":[10,4,0],"distance":80}));
+            h.frames(40);
+            let [x, y] = h.at(&json!({"dimension":dimension["param"]})).unwrap();
+            let at = egui::pos2(x as f32, y as f32);
+            let before = (h.app.session.doc.to_json(), h.app.cam);
+            finger_tap(&mut h, at, 1);
+            assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::SketchConstraint { .. }]));
+            assert!(!crate::dim_view::editing(), "a single tap only selects the dimension");
+            finger_tap(&mut h, at, 2);
+            assert!(crate::dim_view::editing(), "a finger double-tap opens the value editor, pencil mode {pencil_mode}");
+            assert_eq!((h.app.session.doc.to_json(), h.app.cam), before, "opening the editor changes neither geometry nor camera");
+            crate::dim_view::cancel();
+        }
     }
 
     /// Pencil mode: a pen double-tap selects the whole body under it, and keeps what was

@@ -640,8 +640,10 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => !app.session.undo.is_empty(),
-            Self::Redo => !app.session.redo.is_empty(),
+            Self::Undo => {
+                crate::dialog_drag_undo::available(app, true) || crate::tools::has_pending_spline_point(app) || !app.session.undo.is_empty()
+            }
+            Self::Redo => crate::dialog_drag_undo::available(app, false) || !app.session.redo.is_empty(),
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
@@ -673,8 +675,8 @@ impl FileAction {
             }),
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
-            Self::Undo => drop(app.run("edit.undo", json!({}))),
-            Self::Redo => drop(app.run("edit.redo", json!({}))),
+            Self::Undo => history(app, true),
+            Self::Redo => history(app, false),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -752,6 +754,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let (new_key, open_key, save_key) =
         (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
+    if app.services.new_window.is_some() {
+        rows.push(row("new_window", tr!(app, "ipad.files.new_window"), "", "new", true));
+    }
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
@@ -783,6 +788,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     if app.services.download_design.is_some() {
         rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
+    }
+    if app.services.share_file.is_some() {
+        rows.push(row("share", tr!(app, "ipad.files.share"), "", "export", shown && !app.file_picker_busy()));
     }
     rows.push(Item::sep());
     let sub = |id: &str, label: &str, icon: &str, rows| Item::submenu(id, label, icon, rows);
@@ -971,6 +979,14 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
         "download" => download_design(app),
+        "share" => crate::save_job::share_design(app),
+        "new_window" => {
+            if let Some(open) = &app.services.new_window
+                && let Err(error) = open()
+            {
+                app.set_status(error, true);
+            }
+        }
         "browser_files" => {
             if let Some(show) = &app.services.browser_files {
                 show();
@@ -1203,6 +1219,9 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
+    if crate::save_job::publication_pending(app, path) {
+        return;
+    }
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
@@ -1461,7 +1480,7 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
     if crate::render_workspace::active(app) {
         crate::ui_kit::StageBar::cards(available)
     } else {
-        crate::ui_kit::Cards::new(available, shell_layout(app), reserved_height(app), WORKSPACE_WIDTH)
+        crate::ui_kit::Cards::new(available, shell_layout(app), reserved_height(app, available), WORKSPACE_WIDTH)
     }
 }
 
@@ -1471,10 +1490,24 @@ pub(crate) fn tabs_only(app: &SolveApp) -> bool {
     app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
 }
 
+/// Keep the existing answer pair reachable when a tablet keyboard leaves too little room
+/// below the full ribbon. This is a layout decision, never a saved preference change.
+fn tabs_only_in(app: &SolveApp, available: Rect) -> bool {
+    if tabs_only(app) {
+        return true;
+    }
+    let answers = crate::view_confirm::size(app);
+    if !crate::tablet::chrome(app) || answers.y <= 0.0 {
+        return false;
+    }
+    let full = crate::ui_kit::Cards::new(available, shell_layout(app), full_ribbon_height(app), WORKSPACE_WIDTH);
+    available.bottom() - full.bottom < answers.y + Tokens::get().space_4 * 2.0
+}
+
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
-pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { tab_row_height(app) + 1.0 } else { full_ribbon_height(app) }
+pub(crate) fn reserved_height(app: &SolveApp, available: Rect) -> f32 {
+    if tabs_only_in(app, available) { tab_row_height(app) + 1.0 } else { full_ribbon_height(app) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1558,13 +1591,13 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::workspace::sync_context(app);
     let layout = shell_layout(app);
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let folded = tabs_only(app);
+    let available = ui.available_rect_before_wrap();
+    let folded = tabs_only_in(app, available);
     if !folded {
         app.ui.ribbon_open = false;
     }
-    let available = ui.available_rect_before_wrap();
     let cards = shell_cards(app, available);
-    let height = if floating { cards.bottom - available.top() } else { reserved_height(app) };
+    let height = if floating { cards.bottom - available.top() } else { reserved_height(app, available) };
     let fill = if floating { Color32::TRANSPARENT } else { t.toolbar };
     let host = Container::for_layout(layout, Surface::Chrome);
     let ribbon = host.edge("sc_toolbar", Edge::Top);
@@ -2307,12 +2340,11 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                                 app.start_pinned(command.id, Some(rect));
                             }
                         }
-                        ribbon::Place::Cell => {
+                        ribbon::Place::Cell | ribbon::Place::More => {
                             if !end_running_tool(app, command.id) {
                                 app.start_at(command.id, Some(rect));
                             }
                         }
-                        ribbon::Place::More => app.start_at(command.id, Some(rect)),
                     }
                 }
                 ribbon::Action::Menu { id, at } => {
@@ -2751,7 +2783,10 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     } else if item.id == "selection_lasso" {
         app.ui.lasso_select = !app.ui.lasso_select;
     } else if let Some(command) = solidcraft_engine::find_command(&item.id) {
-        app.start_at(command.id, rect);
+        // A collapsed group keeps the same running-tool toggle as its full ribbon button.
+        if !end_running_tool(app, command.id) {
+            app.start_at(command.id, rect);
+        }
     } else {
         crate::context_menu::run_item(app, item, rect.map_or(egui::Pos2::ZERO, |rect| rect.left_bottom()));
     }
@@ -2991,6 +3026,17 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
 /// it was ended. A persistent analysis button already turns its analysis off its own way.
 fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
     app.preferences.ribbon_click_ends_tool && end_running_command(app, id)
+}
+
+/// Undo the pending interaction before reaching the committed design, whichever control ran it.
+pub(crate) fn local_history(app: &mut SolveApp, back: bool) -> bool {
+    crate::dialog_drag_undo::step(app, back) || (back && crate::tools::undo_spline_point(app))
+}
+
+fn history(app: &mut SolveApp, back: bool) {
+    if !local_history(app, back) {
+        drop(app.run(if back { "edit.undo" } else { "edit.redo" }, json!({})));
+    }
 }
 
 /// Two Esc presses within this many seconds finish the open sketch.
@@ -3329,11 +3375,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     if !crate::keymap::commands_for(app, &key).is_empty() {
                         ran.push(index);
                     }
-                    if crate::keymap::commands_for(app, &key).contains(&"edit.undo") && crate::tools::undo_spline_point(app) {
+                    // Pending work can be undone even when the engine has no document history.
+                    let commands = crate::keymap::commands_for(app, &key);
+                    if (commands.contains(&"edit.undo") && local_history(app, true)) || (commands.contains(&"edit.redo") && local_history(app, false))
+                    {
                         continue;
                     }
                     match crate::keymap::command_for(app, &key) {
-                        Some(id @ ("edit.undo" | "edit.redo")) => drop(app.run(id, json!({}))),
+                        Some(id @ ("edit.undo" | "edit.redo")) => history(app, id == "edit.undo"),
                         _ => crate::keymap::press(app, &key, repeat),
                     }
                 }

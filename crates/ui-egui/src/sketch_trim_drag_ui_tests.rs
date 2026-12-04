@@ -109,6 +109,72 @@ fn a_click_that_moves_along_a_piece_still_trims_it() {
     assert!((0..sk.curves.len()).all(|ci| sk.shape(ci).is_some_and(|s| s.dist(Vec2::new(10.0, 5.0)) > 1e-3)));
 }
 
+fn native_pencil(h: &mut Harness, phase: egui::TouchPhase, pos: egui::Pos2) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+    let phase_pointer = match phase {
+        egui::TouchPhase::Start => Phase::Down,
+        egui::TouchPhase::Move => Phase::Move,
+        egui::TouchPhase::End => Phase::Up,
+        egui::TouchPhase::Cancel => Phase::Cancel,
+    };
+    let mut pen = PointerEvent::new(Source::Pen, 99, phase_pointer, pos, 0.0);
+    pen.buttons = u16::from(matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move));
+    pen.button = Some(0);
+    input.push(pen);
+    input.note_touch_source(egui::TouchId(99), Source::Pen);
+    h.frame_with_input(vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(99), phase, pos, force: Some(0.5) }], input);
+}
+
+fn interrupted_native_trim(lost: bool) {
+    let (mut h, _) = ladder();
+    h.app.preferences.tablet_layout = true;
+    h.app.preferences.pencil_mode = true;
+    h.app.ui.show_browser = false;
+    h.app.ui.show_timeline = false;
+    h.frames(5);
+    let before = h.app.session.doc.to_json();
+    let depth = h.app.session.undo.len();
+    let a = screen(&mut h, 5.0, 5.0);
+    let b = screen(&mut h, 15.0, 5.0);
+    let begin = |h: &mut Harness| {
+        native_pencil(h, egui::TouchPhase::Start, a);
+        for p in steps(a, b, 8) {
+            native_pencil(h, egui::TouchPhase::Move, p);
+        }
+        assert!(h.app.viewport.trim_drag, "the native contact started a Trim path");
+        assert!(!super::TRIM_REMOVED.with(|pieces| pieces.borrow().is_empty()), "the pending path crosses a real segment");
+    };
+    begin(&mut h);
+    assert_eq!(h.app.session.doc.to_json(), before, "the drag is only a preview before release");
+    if lost {
+        h.frame_with_input(Vec::new(), crate::input_sources::PointerFrame { lost: true, native_touch_pointer: true, ..Default::default() });
+    } else {
+        native_pencil(&mut h, egui::TouchPhase::Cancel, b);
+    }
+    h.frames(3);
+    assert_eq!(h.app.session.doc.to_json(), before, "an interrupted native Trim must not change geometry");
+    assert_eq!(h.app.session.undo.len(), depth, "an interruption must not add an undo step");
+    assert!(!h.app.viewport.trim_drag);
+    assert!(super::TRIM_REMOVED.with(|pieces| pieces.borrow().is_empty()), "the cancelled preview is gone");
+    assert_eq!(h.app.tool.as_ref().map(|tool| (tool.cmd, tool.pts.len())), Some(("sketch.trim", 0)));
+    // Positive control: the same path still trims after cancellation, in one undo step.
+    begin(&mut h);
+    native_pencil(&mut h, egui::TouchPhase::End, b);
+    assert_ne!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), depth + 1);
+}
+
+#[test]
+fn cancelled_native_trim_discards_the_pending_path() {
+    interrupted_native_trim(false);
+}
+
+#[test]
+fn focus_loss_during_native_trim_discards_the_pending_path() {
+    interrupted_native_trim(true);
+}
+
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
     match h.app.run(id, p.clone()) {
         Ok(v) => v,

@@ -178,6 +178,23 @@ pub struct StartContext {
     pub wake: Box<dyn Fn() + Send + Sync>,
 }
 
+/// A host's in-process JSON-RPC endpoint, owned and called only by the API worker.
+/// Notifications return no reply, just as on the desktop MCP process transport.
+pub type McpTransport = Box<dyn FnMut(Value) -> Option<Value>>;
+
+/// Host-independent inputs for an embedded tool server. Requests must enter this
+/// conversation's control gate, including its approvals, cancellation and undo.
+pub struct McpStartContext {
+    pub requests: std::sync::mpsc::Sender<crate::ControlRequest>,
+    pub cwd: std::path::PathBuf,
+    pub wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub timeout: std::time::Duration,
+}
+
+/// Construct the host's tool server on the API worker, not on the window thread.
+pub type McpFactory = std::sync::Arc<dyn Fn(McpStartContext) -> McpTransport + Send + Sync>;
+
 /// A chat backend. Methods never block the frame; replies arrive through [`ChatBackend::poll`].
 pub trait ChatBackend {
     /// What arrived since the last call.

@@ -2220,6 +2220,163 @@ fn key(h: &mut Harness, key: &str) {
     h.frames(4);
 }
 
+fn tablet_native_idle(h: &mut Harness, count: usize) {
+    for _ in 0..count {
+        h.frame_with_input(Vec::new(), crate::input_sources::PointerFrame { native_touch_pointer: true, ..Default::default() });
+    }
+}
+
+fn tablet_native_text(h: &mut Harness, text: &str) {
+    h.frame_with_input(
+        vec![egui::Event::Text(text.to_owned())],
+        crate::input_sources::PointerFrame { native_touch_pointer: true, ..Default::default() },
+    );
+    tablet_native_idle(h, 4);
+}
+
+fn tablet_native_key(h: &mut Harness, key: egui::Key, command: bool) {
+    let modifiers = egui::Modifiers { command, mac_cmd: command, ..Default::default() };
+    let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+    events.extend([true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }));
+    events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.frame_with_input(events, crate::input_sources::PointerFrame { native_touch_pointer: true, ..Default::default() });
+    tablet_native_idle(h, 4);
+}
+
+fn tablet_native_frame(h: &mut Harness, pos: egui::Pos2, phase: egui::TouchPhase, pen: bool) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let source = if pen { Source::Pen } else { Source::Touch };
+    let native_phase = match phase {
+        egui::TouchPhase::Start => Phase::Down,
+        egui::TouchPhase::Move => Phase::Move,
+        egui::TouchPhase::End => Phase::Up,
+        egui::TouchPhase::Cancel => Phase::Cancel,
+    };
+    let down = matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move);
+    let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+    let mut pointer = PointerEvent::new(source, 72, native_phase, pos, 0.0);
+    pointer.buttons = u16::from(down);
+    pointer.button = Some(0);
+    input.push(pointer);
+    input.note_touch_source(egui::TouchId(72), source);
+    let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(72), phase, pos, force: None }];
+    if down {
+        events.push(egui::Event::PointerMoved(pos));
+    }
+    if phase != egui::TouchPhase::Move {
+        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down, modifiers: egui::Modifiers::NONE });
+    }
+    if !down {
+        events.push(egui::Event::PointerGone);
+    }
+    h.frame_with_input(events, input);
+}
+
+fn tablet_native_tap(h: &mut Harness, handle: &str, pen: bool) {
+    let pos = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("missing {handle}"));
+    tablet_native_frame(h, pos, egui::TouchPhase::Start, pen);
+    tablet_native_frame(h, pos, egui::TouchPhase::End, pen);
+    tablet_native_idle(h, 7);
+}
+
+fn tablet_native_taper_drag(h: &mut Harness, distance: f32) {
+    let at = crate::scenario::handle_at("taper").expect("the draft taper handle is visible");
+    tablet_native_frame(h, at, egui::TouchPhase::Start, true);
+    for step in 1..=6 {
+        tablet_native_frame(h, at + egui::vec2(distance * step as f32 / 6.0, 0.0), egui::TouchPhase::Move, true);
+    }
+    tablet_native_frame(h, at + egui::vec2(distance, 0.0), egui::TouchPhase::End, true);
+    tablet_native_idle(h, 3);
+}
+
+fn tablet_input_mode(h: &mut Harness) {
+    h.app.home.open = false;
+    h.app.preferences.tablet_layout = true;
+    h.app.preferences.pencil_mode = true;
+    h.app.preferences.touchscreen_navigation = true;
+    h.frames(5);
+}
+
+#[test]
+fn tablet_extrude_invalid_and_empty_values_keep_the_dialog_and_design() {
+    for (value, pen) in [("10 +", false), ("", true)] {
+        let mut h = new_extrude_over_a_box();
+        tablet_input_mode(&mut h);
+        let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
+        tablet_native_tap(&mut h, "dialog:Distance", pen);
+        tablet_native_key(&mut h, egui::Key::A, true);
+        tablet_native_key(&mut h, egui::Key::Backspace, false);
+        if !value.is_empty() {
+            tablet_native_text(&mut h, value);
+        }
+        tablet_native_tap(&mut h, "view:confirm:ok", pen);
+        assert!(h.app.dialog.is_some(), "a refused value stays editable: {value:?}");
+        assert!(h.app.session.active_sketch.is_none());
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+        tablet_native_tap(&mut h, "view:confirm:cancel", pen);
+        assert!(h.app.dialog.is_none());
+        assert!(h.app.session.active_sketch.is_none());
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+    }
+}
+
+#[test]
+fn tablet_pencil_extrude_ok_and_touch_history_keep_one_feature_edit() {
+    let mut h = make(json!({}));
+    tablet_input_mode(&mut h);
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let features = h.app.session.doc.features.len();
+    open(&mut h);
+    tablet_native_tap(&mut h, "dialog:Distance", true);
+    tablet_native_key(&mut h, egui::Key::A, true);
+    tablet_native_text(&mut h, "25 mm");
+    tablet_native_tap(&mut h, "view:confirm:ok", true);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(extent(&h).distance, "25 mm");
+    assert_eq!(h.app.session.doc.features.len(), features, "OK edits the existing feature once");
+    assert_eq!(h.app.session.undo.len(), before.1 + 1);
+    let edited = h.app.session.doc.to_json();
+    tablet_native_tap(&mut h, "appbar:undo", false);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+    tablet_native_tap(&mut h, "appbar:redo", true);
+    assert_eq!(h.app.session.doc.to_json(), edited);
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.active_sketch.is_none());
+}
+
+#[test]
+fn tablet_new_handle_drag_invalidates_local_redo_and_cancel_drops_dialog_history() {
+    let mut h = new_extrude_over_a_box();
+    tablet_input_mode(&mut h);
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
+    tablet_native_taper_drag(&mut h, 60.0);
+    let first = taper(&h).unwrap();
+    assert_ne!(first, "0 deg", "the Pencil drag changes the draft");
+    tablet_native_tap(&mut h, "appbar:undo", false);
+    assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+    assert!(crate::toolbar::FileAction::Redo.enabled(&h.app));
+    tablet_native_taper_drag(&mut h, 30.0);
+    let second = taper(&h).unwrap();
+    assert_ne!(second, "0 deg");
+    assert_ne!(second, first, "a different drag replaces the abandoned draft");
+    assert!(!crate::toolbar::FileAction::Redo.enabled(&h.app));
+    tablet_native_tap(&mut h, "appbar:redo", false);
+    assert_eq!(taper(&h), Some(second));
+    tablet_native_tap(&mut h, "view:confirm:cancel", false);
+    assert!(h.app.dialog.is_none());
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    let (request, _) = crate::control::ControlRequest::new("ui.start", json!({"command":"solid.extrude"}));
+    let crate::control::Outcome::Done(result) = crate::control::handle(&mut h.app, &h.ctx, &request) else { panic!("Extrude starts immediately") };
+    assert_eq!(result["ok"], true);
+    tablet_native_idle(&mut h, 8);
+    assert_eq!(taper(&h).as_deref(), Some("0 deg"), "a new dialog has its own draft");
+    assert!(!crate::toolbar::FileAction::Redo.enabled(&h.app));
+    tablet_native_tap(&mut h, "view:confirm:cancel", true);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+}
+
 // Ctrl+Z after dragging Extrude's taper handle undid the design under the open dialog and left
 // the angle (#22838). It takes back the drag first, with the keyboard in the dialog's value box
 // or nowhere; Ctrl+Y drags it again; with no drag left, Ctrl+Z undoes the design as before.
@@ -2251,6 +2408,24 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
             assert_eq!(h.app.session.undo.len(), depth - 1, "no drag left: the design's Undo, as before");
         }
     }
+}
+
+#[test]
+fn tablet_header_undo_and_redo_preserve_a_dialogs_handle_history() {
+    let mut h = new_extrude_over_a_box();
+    h.app.preferences.tablet_layout = true;
+    h.frames(5);
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
+    drag_taper(&mut h);
+    let dragged = taper(&h).unwrap();
+    assert_ne!(dragged, "0 deg", "the handle actually changed the draft");
+    h.step(&json!({"click":{"handle":"appbar:undo"}})).unwrap();
+    assert_eq!(taper(&h).as_deref(), Some("0 deg"), "toolbar Undo takes back the draft before the design");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+    assert!(crate::toolbar::FileAction::Redo.enabled(&h.app), "the draft supplies Redo without design redo entries");
+    h.step(&json!({"click":{"handle":"appbar:redo"}})).unwrap();
+    assert_eq!(taper(&h), Some(dragged));
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
 }
 
 // A value typed after the drag is not thrown away by Undo: the drags are forgotten instead.

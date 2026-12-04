@@ -91,6 +91,7 @@ objc2-app-kit = { workspace = true, default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
+image = { workspace = true, features = ["png"] }
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["std", "NSThread"] }
 objc2-ui-kit = { workspace = true, features = [
@@ -98,10 +99,14 @@ objc2-ui-kit = { workspace = true, features = [
   "objc2-core-foundation",
   "UIApplication",
   "UIGeometry",
+  "UIKeyboardLayoutGuide",
+  "UILayoutGuide",
   "UIResponder",
   "UIScene",
   "UISceneDefinitions",
+  "UITrackingLayoutGuide",
   "UIView",
+  "UIViewController",
   "UIWindow",
   "UIWindowScene",
 ] }

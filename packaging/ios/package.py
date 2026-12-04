@@ -3,8 +3,10 @@
 
 import datetime
 import hashlib
+import mmap
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -94,6 +96,7 @@ def verify_bundle(bundle, sdk):
     require(privacy == read(Path(__file__).with_name("PrivacyInfo.xcprivacy")), "Bundled privacy manifest differs from the audited source")
     reasons = {entry["NSPrivacyAccessedAPIType"]: entry["NSPrivacyAccessedAPITypeReasons"] for entry in privacy.get("NSPrivacyAccessedAPITypes", [])}
     require("C617.1" in reasons.get("NSPrivacyAccessedAPICategoryFileTimestamp", []), "Missing file timestamp reason")
+    require("3B52.1" in reasons.get("NSPrivacyAccessedAPICategoryFileTimestamp", []), "Missing document picker metadata reason")
     require("35F9.1" in reasons.get("NSPrivacyAccessedAPICategorySystemBootTime", []), "Missing elapsed-time reason")
     binary = bundle / info["CFBundleExecutable"]
     require(run("xcrun", "lipo", "-archs", str(binary)) == "arm64", "Bundle executable must contain only arm64")
@@ -126,6 +129,77 @@ def archive_metadata(archive):
             "Architectures": ["arm64"],
         },
     })
+
+
+def simulator_identity(identifier):
+    require(re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", identifier), "Invalid explicit bundle identifier")
+    # A local Simulator prefix, not an Apple team or a distribution entitlement.
+    app_id = "LOCAL00000." + identifier
+    return {"application-identifier": app_id, "keychain-access-groups": [app_id]}
+
+
+def simulator_entitlements(output, identifier):
+    output = Path(output)
+    write(output / "Simulator.plist", simulator_identity(identifier))
+    subprocess.run(["xcrun", "derq", "query", "-f", "xml", "-i", str(output / "Simulator.plist"),
+                    "-o", str(output / "Simulator.der"), "--raw"], check=True)
+
+
+def macho_simulator_sections(binary):
+    """Read only the two linked entitlement sections of a thin arm64 Mach-O."""
+    with Path(binary).open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        require(len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe", "Expected a thin little-endian 64-bit Mach-O")
+        count, size = struct.unpack_from("<II", data, 16)
+        end = 32 + size
+        require(end <= len(data) and count <= size // 8, "Invalid Mach-O load commands")
+        cursor, sections = 32, {}
+        for _ in range(count):
+            require(cursor + 8 <= end, "Truncated Mach-O command")
+            command, length = struct.unpack_from("<II", data, cursor)
+            require(length >= 8 and cursor + length <= end, "Invalid Mach-O command size")
+            if command == 0x19:  # LC_SEGMENT_64
+                require(length >= 72, "Truncated Mach-O segment")
+                section_count = struct.unpack_from("<I", data, cursor + 64)[0]
+                require(section_count <= (length - 72) // 80, "Invalid Mach-O sections")
+                for index in range(section_count):
+                    section = cursor + 72 + 80 * index
+                    name = data[section:section + 16].rstrip(b"\0")
+                    segment = data[section + 16:section + 32].rstrip(b"\0")
+                    if segment == b"__TEXT" and name in (b"__entitlements", b"__ents_der"):
+                        size, offset = struct.unpack_from("<QI", data, section + 40)
+                        require(offset + size <= len(data) and name not in sections, "Invalid or repeated entitlement section")
+                        sections[name] = bytes(data[offset:offset + size])
+            cursor += length
+        return sections
+
+
+def sign_simulator(bundle):
+    """Verify linked Simulator identity, then apply a plain host ad-hoc signature."""
+    bundle = Path(bundle)
+    info = read(bundle / "Info.plist")
+    expected = simulator_identity(info["CFBundleIdentifier"])
+    require(info.get("CFBundleSupportedPlatforms") == ["iPhoneSimulator"], "Simulator signing requires Simulator metadata")
+    executable = info["CFBundleExecutable"]
+    require(executable and Path(executable).name == executable, "Invalid bundle executable")
+    binary = bundle / executable
+    load = run("xcrun", "vtool", "-show-build", str(binary))
+    require(re.search(r"platform\s+IOSSIMULATOR\s", load), "Simulator signing refuses device executables")
+    sections = macho_simulator_sections(binary)
+    require(set(sections) == {b"__entitlements", b"__ents_der"}, "Missing linked Simulator entitlements; rebuild with the selected bundle ID")
+    require(plistlib.loads(sections[b"__entitlements"]) == expected, "Linked Simulator identity differs from bundle metadata")
+    with tempfile.TemporaryDirectory(prefix="solidcraft-simulator-sign-") as directory:
+        root = Path(directory)
+        (root / "Simulator.der").write_bytes(sections[b"__ents_der"])
+        decoded = run("xcrun", "derq", "query", "-i", str(root / "Simulator.der"), "-x")
+        require(plistlib.loads(decoded.encode()) == expected, "Linked DER Simulator identity differs from bundle metadata")
+        # iOS entitlements in the host signature prevent macOS from launching the
+        # Simulator binary. Xcode embeds them in __TEXT instead. Clear old signatures.
+        write(root / "Host.plist", {})
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", "--entitlements", str(root / "Host.plist"),
+                        "--generate-entitlement-der", str(bundle)], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", str(bundle)], check=True)
+    signed = subprocess.check_output(["codesign", "--display", "--entitlements", "-", "--xml", str(bundle)], stderr=subprocess.DEVNULL)
+    require(not signed.strip() or plistlib.loads(signed) == {}, "Unexpected host entitlements in Simulator signature")
 
 
 def validate_profile(profile, identifier, team, identity, now=None):
@@ -198,7 +272,7 @@ def verify_signed(bundle, team, identity):
 def main(args):
     command, *args = args
     actions = {"versions": versions, "bundle": configure_bundle, "verify": verify_bundle, "archive": archive_metadata,
-               "signing-files": signing_files, "verify-signed": verify_signed}
+               "signing-files": signing_files, "verify-signed": verify_signed, "sign-simulator": sign_simulator, "simulator-entitlements": simulator_entitlements}
     require(command in actions, "Unknown packaging command")
     actions[command](*args)
 

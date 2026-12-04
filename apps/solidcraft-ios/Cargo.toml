@@ -9,9 +9,18 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Local XCUITest builds isolate preferences, recovery and documents per test launch.
+# No input injection or model inspection is exposed by this feature.
+ui-tests = []
+# Local simulator experiments only. Device/archive builds must not enable this.
+ios-development-plugins = ["solidcraft-engine/ios-development-plugins"]
+
 [dependencies]
-eframe = { workspace = true, features = ["default_fonts", "links", "wgpu_no_default_features"] }
+eframe = { workspace = true, features = ["accesskit", "default_fonts", "links", "wgpu_no_default_features"] }
 egui = { workspace = true }
+serde_json = { workspace = true }
+solidcraft-control = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-look = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
@@ -20,5 +29,11 @@ solidcraft-viewport-gpu = { workspace = true }
 wgpu = { workspace = true, features = ["metal"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+solidcraft-mcp = { workspace = true }
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
 [dev-dependencies]
-serde_json = { workspace = true }
+solidcraft-mcp = { workspace = true }

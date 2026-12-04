@@ -39,6 +39,9 @@ pub(super) fn read_manifest(folder: &str) -> Result<Manifest> {
 
 /// The installed plugins' folders, by id: the plugins folder, plus packages inspected this session.
 pub(super) fn package_folders(session: &Session) -> BTreeMap<String, String> {
+    if !available() {
+        return BTreeMap::new();
+    }
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut folders = session.plugin_state.packages.clone();
     #[cfg(not(target_arch = "wasm32"))]
@@ -220,9 +223,9 @@ fn with_schema_defaults(schema: &Value, options: &Value) -> Value {
 }
 
 // What an importer wrote: the design's bytes and, in the desktop app, what it could not carry over.
-#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use craft_plugin_wasm::Imported;
-#[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[allow(dead_code)]
 struct Imported {
     design: Vec<u8>,
@@ -268,7 +271,7 @@ fn run_importer<R>(
     let input_folder = runtime.permissions.input_folder
         && granted
         && Path::new(path).parent().is_some_and(|folder| solidcraft_io::vfs::check(&folder.to_string_lossy()).is_ok());
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
@@ -354,7 +357,7 @@ fn run_importer<R>(
         }
         Ok((imported, package.manifest.version.clone(), checked))
     }
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (package, input_folder, options, input_folders, check);
         Err(error("opening a file with an importer plugin needs the desktop app"))
@@ -377,7 +380,7 @@ pub fn import_design_bytes(session: &mut Session, importer: &Importer, path: &st
     let requested_limits = super::messages::format_limits(session, &importer.folder);
     let (imported, version, ()) = run_importer(session, importer, path, options, consent.as_ref(), |_, _| Ok(()))
         .map_err(super::messages::named_with_limits(&importer.name, Some(&file), false, requested_limits))?;
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     let notes = {
         let report = &imported.report;
         let items =
@@ -385,7 +388,7 @@ pub fn import_design_bytes(session: &mut Session, importer: &Importer, path: &st
         let lines: Vec<String> = std::iter::once(report.summary.clone()).filter(|s| !s.is_empty()).chain(items).collect();
         lines.into_iter().map(|l| format!("{}: {l}", importer.name)).collect()
     };
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let notes = Vec::new();
     Ok(ImportedBytes { design: imported.design, version, notes })
 }
@@ -398,7 +401,7 @@ fn convert(
     consent: Option<&folders::DialogFolders>,
 ) -> Result<ImportedDesign> {
     let (imported, _, fresh) = run_importer(session, importer, path, options, consent, |session, imported| -> Result<Session> {
-        #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let mut doc = solidcraft_io::read_imported_design(&imported.design)
                 .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("it wrote a design SolidCraft can't read: {e}") })?;
@@ -413,13 +416,13 @@ fn convert(
             fresh.mark_unsaved();
             Ok(fresh)
         }
-        #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
             let _ = (session, imported);
             Err(error("opening a file with an importer plugin needs the desktop app"))
         }
     })?;
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         session.replace_design(fresh);
         Ok(ImportedDesign {
@@ -434,7 +437,7 @@ fn convert(
             param_warnings: Vec::new(),
         })
     }
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (imported, fresh);
         Err(error("opening a file with an importer plugin needs the desktop app"))
@@ -506,7 +509,7 @@ pub fn import_dialog(
     if !values.is_object() || values.to_string().len() > dialog::MAX_UPDATE_BYTES {
         return Err(HostError::InvalidInput { field: "dialog.values".into(), reason: "requires an object of at most 64 KiB".into() }.into());
     }
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
         scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
@@ -544,7 +547,7 @@ pub fn import_dialog(
         })?;
         Ok(ImportDialog { file, schema: dialog::apply_update(&schema, &update)?, hook })
     }
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         Err(error("dialog hooks need the desktop app"))
     }

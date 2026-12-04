@@ -1579,9 +1579,13 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
             }
             match app.run(command, params) {
                 Ok(_) => {
-                    let shown = crate::display_user_path(&path);
-                    app.set_localized_status(format!("Exported {shown}"), false);
-                    format!("Saved {shown}")
+                    if crate::save_job::publication_pending(app, &path) {
+                        tr!(app, "ipad.files.waiting").to_string()
+                    } else {
+                        let shown = crate::display_user_path(&path);
+                        app.set_localized_status(format!("Exported {shown}"), false);
+                        format!("Saved {shown}")
+                    }
                 }
                 Err(e) => e,
             }
@@ -1595,6 +1599,19 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
         }
     });
     "Choose an export file…".into()
+}
+
+/// A provider's result replaces the Flat Pattern's pending export message as well as the toast.
+pub(crate) fn provider_export_finished(app: &mut SolveApp, result: &Result<Value, String>) {
+    let message = match result {
+        Ok(_) => tr!(app, "ipad.files.exported").to_string(),
+        Err(error) => error.clone(),
+    };
+    if let Some(dialog) = app.dialog.as_mut()
+        && let Kind::Sheet(Sm::FlatPattern { status, .. }) = &mut dialog.kind
+    {
+        *status = Some(message);
+    }
 }
 
 // ---- commands ----

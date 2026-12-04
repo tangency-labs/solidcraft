@@ -103,6 +103,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad("plugin.inspect", e.to_string()))
 }
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
+    plugin::require_available()?;
     use plugin::install::{InstallError, MAX_ZIP_BYTES, unpack};
     // Serde also accepts sequences for structs; approvals must use the declared object shape.
     if !p.is_object() {
@@ -437,6 +438,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    plugin::require_available()?;
     let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?

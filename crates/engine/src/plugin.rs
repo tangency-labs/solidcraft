@@ -9,12 +9,32 @@ pub use craft_plugin::{
 };
 use craft_plugin::{CommandSchema, PluginHost};
 /// A live screen's runtime (`screen@0.1`), for the app's worker thread.
-#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use craft_plugin_wasm::{RuntimeOptions, ScreenSession, screen_thread_stack_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+#[cfg(all(target_os = "ios", not(target_abi = "sim"), feature = "ios-development-plugins"))]
+compile_error!("ios-development-plugins is restricted to local iOS Simulator builds and must not be distributed");
+
+/// Downloaded packages are unavailable in the first iPad beta, including packages left by older
+/// builds. The explicit local simulator feature is a development tool, never a review-time switch.
+pub const fn available() -> bool {
+    !cfg!(target_os = "ios") || cfg!(all(target_abi = "sim", feature = "ios-development-plugins"))
+}
+
+pub(crate) fn require_available() -> craft_plugin::Result<()> {
+    if available() {
+        Ok(())
+    } else {
+        Err(HostError::Unsupported {
+            reason: "Downloaded plugins are disabled in this iPad beta. Plugin experiments require a separate local simulator development build."
+                .into(),
+        })
+    }
+}
 
 static PROCESS_HOST_LIMITS: std::sync::OnceLock<HostLimits> = std::sync::OnceLock::new();
 /// The command line's and headless MCP's plugins: the plugins folder of every session of the process
@@ -37,7 +57,7 @@ pub fn configure_process_plugins(plugins: Option<PathBuf>, keep_grants: bool) ->
 /// cache folder ([`crate::recovery::cache_dir`]), so a large importer compiles once per version
 /// rather than at the first file of every session. Call it once at startup, before any plugin runs.
 pub fn configure_compile_cache() {
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     craft_plugin_wasm::set_compile_cache_dir(crate::recovery::cache_dir().map(|dir| dir.join("plugin-compile")));
 }
 pub fn configure_process_host_limits(limits: HostLimits) -> Result<()> {
@@ -193,7 +213,7 @@ impl AppState {
     /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
     /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
     /// Built only where the importers that call it are.
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -254,7 +274,7 @@ impl AppState {
     }
     /// The installed plugins' folder, if this platform has one.
     pub fn plugins_dir(&self) -> Option<PathBuf> {
-        if cfg!(any(target_arch = "wasm32", target_os = "ios")) {
+        if !available() || cfg!(target_arch = "wasm32") {
             return None;
         }
         self.plugins_dir.clone().or_else(|| crate::recovery::data_dir().map(|p| p.join("plugins")))
@@ -571,6 +591,7 @@ pub struct Package {
 
 /// Reads through the caller's existing file scope; no permissions are added here.
 pub fn read_package(path: &str) -> Result<Package> {
+    require_available()?;
     let dir = Path::new(path);
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
@@ -694,7 +715,7 @@ pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
 
 /// Who a plugin's storage reads and writes are for during its run: the plugin itself, when it has
 /// the storage capability and says which data format it writes.
-#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn storage_caller(manifest: &Manifest, rt: &RuntimeManifest) -> Option<storage::StorageCaller> {
     rt.data_format.filter(|_| manifest.granted_capabilities().iter().any(|c| c.starts_with("storage@"))).map(|data_format| storage::StorageCaller {
         id: manifest.id.clone(),
@@ -731,6 +752,7 @@ fn update_dialog_with_schema(
     complete: bool,
     schema: &Value,
 ) -> Result<dialog::Update> {
+    require_available()?;
     if session.disabled_plugins.contains(&package.manifest.id) {
         return Err(error("plugin is disabled"));
     }
@@ -743,7 +765,7 @@ fn update_dialog_with_schema(
     if !declared.dialog_hook {
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
     }
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     let result = {
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
@@ -776,7 +798,7 @@ fn update_dialog_with_schema(
         );
         result
     };
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let result: craft_plugin::Result<String> = Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() });
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
@@ -839,6 +861,7 @@ pub fn run_workspace_hook(
     workspace: &str,
     entering: bool,
 ) -> Result<(crate::schema::plugin::RunResult, PanelUpdates)> {
+    require_available()?;
     let name = package.manifest.name.clone();
     let requested_limits = package.requested_limits.clone();
     let result = (|| {
@@ -944,6 +967,7 @@ fn run_package(
     ui_event: Option<&ui::UiEvent>,
     read_only: bool,
 ) -> Result<crate::schema::plugin::RunResult> {
+    require_available()?;
     let consent = session.plugin_state.user.dialog_folders.take();
     session.plugin_state.refresh_stored();
     if session.disabled_plugins.contains(&package.manifest.id) {
@@ -975,7 +999,7 @@ fn run_package(
     };
     let params = prepared.as_ref().unwrap_or(params);
     let input_folders = folders::for_entry(session, &package, entry, params, consent.as_ref())?;
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
@@ -1034,7 +1058,7 @@ fn run_package(
             messages: host.messages,
         })
     }
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (params, input_folders, ui_event, read_only);
         Err(error("plugin execution requires an x86-64 or AArch64 native build with the plugins feature"))

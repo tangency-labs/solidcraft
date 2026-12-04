@@ -355,6 +355,8 @@ opt-level = 3
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
+# Keep iOS accessibility containers consistent with the children exposed to UIKit.
+accesskit_ios = { path = "vendor/accesskit-ios" }
 # egui 0.37.0, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
 # egui-wgpu keeps OpenGL pipelines, resolve textures and CAD callbacks at the same safe sample count.
 ecolor = { path = "vendor/egui/crates/ecolor" }

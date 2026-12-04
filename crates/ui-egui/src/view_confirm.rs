@@ -5,6 +5,7 @@
 //! is out the cross first cancels it, as one Esc does. The axis view moves down
 //! below the pair while it is shown (`viewport_layout::Layout::with_content`), and the pair is
 //! one of the shell's covered rects, so a click on it never picks or navigates.
+//! An inline dimension value takes the pair while it is being edited.
 
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Rect, Sense, vec2};
@@ -23,6 +24,8 @@ fn target(app: &SolveApp) -> f32 {
 /// What the pair answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answers {
+    /// Apply or discard the inline dimension value without leaving its sketch or dialog.
+    Dimension,
     /// The open dialog's OK and Cancel (also inside a sketch).
     Dialog,
     /// Finish Sketch and Cancel Sketch.
@@ -32,6 +35,9 @@ enum Answers {
 fn answers(app: &SolveApp) -> Option<Answers> {
     if !(app.preferences.view_confirm_corner || crate::tablet::chrome(app)) || app.home.open || crate::render_workspace::active(app) {
         return None;
+    }
+    if crate::dim_view::inline_editing(app) {
+        return Some(Answers::Dimension);
     }
     match &app.dialog {
         Some(dialog) => crate::dialogs::corner_confirms(dialog).then_some(Answers::Dialog),
@@ -72,6 +78,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport.host_confirm = Some(Rect::NOTHING);
     let (Some(answers), Some(rect)) = (answers(app), rect(app)) else { return };
     let choices = match answers {
+        Answers::Dimension => [
+            Choice { action: Action::Ok, key: "view:confirm:ok", icon: "finish", label: "OK", enabled: true },
+            Choice { action: Action::Cancel, key: "view:confirm:cancel", icon: "close", label: "Cancel", enabled: true },
+        ],
         Answers::Dialog => {
             let (ok, cancel) = app.dialog.as_ref().map_or(("OK", "Cancel"), |dialog| crate::dialogs::action_labels(&dialog.kind));
             [
@@ -133,6 +143,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::scenario::publish_count("view:confirm:ok:enabled", f64::from(choices.first().is_some_and(|choice| choice.enabled)));
     match (answers, clicked) {
+        (Answers::Dimension, Some(action)) => crate::dim_view::answer_inline(app, action == Action::Ok),
         (Answers::Dialog, Some(action)) => app.viewport.corner = Some(action),
         (Answers::Sketch, Some(Action::Ok)) => app.start_pinned("sketch.finish", None),
         // The guard cancels an unfinished tool first; only with nothing to cancel does the sketch go.

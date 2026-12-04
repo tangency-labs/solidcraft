@@ -1749,6 +1749,13 @@ fn compile_fresh_reporting(
     disk: Option<wasmtime::Cache>,
     preparing: impl FnOnce(),
 ) -> Result<(Engine, Component, Tier)> {
+    // iPadOS does not permit executable JIT pages. Both compilation and execution use
+    // Pulley bytecode; never try Winch, native fallback or background native tiering.
+    if cfg!(any(target_os = "ios", feature = "interpreter")) {
+        preparing();
+        let (engine, component) = compile_on(bytes, stack_bytes, Tier::Optimized, false, disk)?;
+        return Ok((engine, component, Tier::Optimized));
+    }
     if let Some(disk) = &disk
         && let Ok(engine) = engine_for(stack_bytes, Tier::Optimized, true, Some(disk.clone()))
         && optimized_marker(disk, &engine, bytes).is_some_and(|marker| marker.is_file())
@@ -1962,10 +1969,16 @@ fn engine_for(stack_bytes: usize, tier: Tier, parallel: bool, disk: Option<wasmt
     config.cache(disk);
     config.parallel_compilation(parallel);
     config.consume_fuel(true).epoch_interruption(true).wasm_memory64(false).wasm_multi_memory(false).max_wasm_stack(stack_bytes);
-    config.strategy(match tier {
-        Tier::Baseline => wasmtime::Strategy::Winch,
-        Tier::Optimized => wasmtime::Strategy::Cranelift,
-    });
+    if cfg!(any(target_os = "ios", feature = "interpreter")) {
+        config.target("pulley64").map_err(|e| trap(e.to_string()))?;
+        config.strategy(wasmtime::Strategy::Cranelift);
+        config.signals_based_traps(false);
+    } else {
+        config.strategy(match tier {
+            Tier::Baseline => wasmtime::Strategy::Winch,
+            Tier::Optimized => wasmtime::Strategy::Cranelift,
+        });
+    }
     // Wasmtime refuses a Wasm stack larger than its async stack, even for synchronous calls.
     config.async_stack_size(stack_bytes.saturating_add(1 << 20));
     Engine::new(&config).map_err(|e| trap(e.to_string()))

@@ -312,14 +312,14 @@ impl<T: 'static> EventLoop<T> {
             fn _NSGetArgv() -> *mut *mut *mut c_char;
         }
 
+        let scene_delegate = super::scene::application_delegate_class_name();
         unsafe {
             UIApplicationMain(
                 *_NSGetArgc(),
                 NonNull::new(*_NSGetArgv()).unwrap(),
-                // We intentionally override neither the application nor the delegate, to allow the
-                // user to do so themselves!
+                // The scene delegate is explicit opt-in. Other hosts retain their custom delegate.
                 None,
-                None,
+                scene_delegate.as_deref(),
             )
         };
         unreachable!()

@@ -2,6 +2,10 @@
 //! modelling, touch navigation and the interface use the same Rust app as the desktop.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(target_os = "ios")]
+mod agent;
+#[cfg(any(target_os = "ios", test))]
+mod embedded;
 mod files;
 
 #[path = "../../solidcraft/src/winit_pointers.rs"]
@@ -17,13 +21,25 @@ struct IpadApp {
     ctx: egui::Context,
     pointers: winit_pointers::WinitPointers,
     files: files::Files,
+    checkpoint: Option<solidcraft_ui_egui::recovery_ui::Checkpoint>,
 }
 
 impl IpadApp {
     fn new(cc: &eframe::CreationContext<'_>, documents: std::path::PathBuf, recovery: &std::path::Path) -> Self {
         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
         let files = files::Files::new(documents, cc.egui_ctx.clone());
-        let mut app = Box::new(SolveApp::new(Session::default(), files.services()));
+        #[allow(unused_mut)]
+        let mut services = files.services();
+        #[cfg(target_os = "ios")]
+        {
+            services.agent_http = Some(std::sync::Arc::new(agent::http));
+            services.agent_mcp = Some(std::sync::Arc::new(embedded::transport));
+            services.secrets = Some(std::sync::Arc::new(agent::Keychain));
+            services.new_window = Some(Box::new(winit::platform::ios::request_new_scene));
+        }
+        let mut session = Session::default();
+        files.configure_session(&mut session);
+        let mut app = Box::new(SolveApp::new(session, services));
         let prefs = cc.storage.and_then(|storage| solidcraft_ui_egui::prefs::stored(|key| storage.get_string(key)));
         if let Some(prefs) = prefs {
             app.load_prefs(&prefs);
@@ -59,13 +75,32 @@ impl IpadApp {
             app.set_wgpu_split(rs, 24, 0, requested);
             app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
         }
-        Self { app, ctx: cc.egui_ctx.clone(), pointers: winit_pointers::WinitPointers::default(), files }
+        Self { app, ctx: cc.egui_ctx.clone(), pointers: winit_pointers::WinitPointers::default(), files, checkpoint: None }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn checkpoint_scene(&mut self) {
+        let lease = winit::platform::ios::BackgroundTask::begin("SolidCraft document checkpoint");
+        if let Some(checkpoint) = &mut self.checkpoint {
+            if !checkpoint.refresh(&mut self.app, &self.ctx, move || drop(lease)) {
+                self.checkpoint = None;
+            }
+        } else {
+            self.checkpoint = solidcraft_ui_egui::recovery_ui::checkpoint(&mut self.app, &self.ctx, move || drop(lease));
+        }
     }
 }
 
 impl eframe::App for IpadApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(checkpoint) = &mut self.checkpoint
+            && checkpoint.poll(&mut self.app)
+        {
+            self.checkpoint = None;
+        }
+        self.files.guard_session(&mut self.app.session);
         self.app.logic(ctx);
+        self.files.guard_session(&mut self.app.session);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -78,6 +113,9 @@ impl eframe::App for IpadApp {
         });
         self.app.retain_view_pictures(frame.wgpu_render_state());
         self.files.show();
+        if let Some(error) = self.files.take_error() {
+            self.app.set_status(error, true);
+        }
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -89,7 +127,28 @@ impl eframe::App for IpadApp {
         None
     }
 
+    #[cfg(target_os = "ios")]
+    fn on_scene_event(&mut self, event: eframe::IosSceneEvent) {
+        use eframe::IosSceneEvent;
+        if let Some(checkpoint) = &mut self.checkpoint
+            && checkpoint.poll(&mut self.app)
+        {
+            self.checkpoint = None;
+        }
+        if matches!(event, IosSceneEvent::Background | IosSceneEvent::Disconnected | IosSceneEvent::Discarded) {
+            self.checkpoint_scene();
+        }
+    }
+
     fn on_exit(&mut self) {
+        #[cfg(target_os = "ios")]
+        {
+            self.checkpoint_scene();
+            // The worker retains the latest snapshot and finite UIKit lease after this scene
+            // is dropped. A disconnected scene never enters this exit path.
+            self.checkpoint.take();
+        }
+        #[cfg(not(target_os = "ios"))]
         for error in solidcraft_ui_egui::recovery_ui::close(&mut self.app) {
             solidcraft_engine::note!("SolidCraft iPad recovery: {error}");
         }
@@ -102,6 +161,15 @@ impl eframe::App for IpadApp {
             Err(error) => solidcraft_engine::note!("SolidCraft iPad preferences: {error}"),
         }
     }
+}
+
+#[cfg(any(feature = "ui-tests", test))]
+fn ui_test_root(home: &std::path::Path, run_id: Option<&str>) -> Result<std::path::PathBuf, &'static str> {
+    let id = run_id.ok_or("This UI-test build requires --ui-test-run <unique-id>")?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return Err("The UI-test run ID must contain 1–64 ASCII letters, digits or hyphens");
+    }
+    Ok(home.join("Library/Caches/UIKitTests").join(id))
 }
 
 fn main() -> eframe::Result {
@@ -120,9 +188,20 @@ fn main() -> eframe::Result {
         setup.device_descriptor = std::sync::Arc::new(move |adapter| solidcraft_viewport_gpu::window_device_request(adapter, base(adapter)));
     }
     let home = std::env::home_dir().ok_or_else(|| eframe::Error::AppCreation("iPad sandbox home is unavailable".into()))?;
-    let documents = home.join("Documents");
+    #[cfg(feature = "ui-tests")]
+    let home = {
+        let run_id = std::env::args().skip_while(|arg| arg != "--ui-test-run").nth(1);
+        ui_test_root(&home, run_id.as_deref()).map_err(|error| eframe::Error::AppCreation(error.into()))?
+    };
+    // Public Documents remains available in Files. Live models and export staging are private:
+    // provider copies are only published through UIKit's coordinated export picker.
+    std::fs::create_dir_all(home.join("Documents")).map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let documents = home.join("Library/Application Support/SolidCraft/Documents");
     std::fs::create_dir_all(&documents).map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
-    let options = eframe::NativeOptions {
+    solidcraft_engine::plugin::configure_process_plugins(Some(home.join("Library/Application Support/SolidCraft/plugins")), true)
+        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_app_id("io.solidcraft.ipad.dev").with_title("SolidCraft"),
         renderer: eframe::Renderer::Wgpu,
         run_and_return: false,
@@ -132,6 +211,18 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let recovery = home.join("Library/Application Support/SolidCraft/recovery");
+    #[cfg(target_os = "ios")]
+    {
+        let documents = documents.clone();
+        let recovery = recovery.clone();
+        options.ios_scene_app_creator = Some(std::sync::Arc::new(move |scene, cc| {
+            let scene_recovery = recovery.join(winit::platform::ios::scene_storage_key(scene));
+            let mut app = IpadApp::new(cc, documents.clone(), &scene_recovery);
+            app.files.set_scene(scene.to_owned());
+            solidcraft_ui_egui::recovery_ui::discover_scene_recovery(&mut app.app, &recovery);
+            Ok(Box::new(app))
+        }));
+    }
     eframe::run_native("SolidCraft", options, Box::new(move |cc| Ok(Box::new(IpadApp::new(cc, documents, &recovery)))))
 }
 
@@ -139,6 +230,19 @@ fn main() -> eframe::Result {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipad_ui_test_runs_use_separate_data_roots_and_reject_paths() {
+        let home = std::path::Path::new("/sandbox");
+        for id in [None, Some(""), Some("../Documents"), Some("/tmp/test"), Some("test/run"), Some("test\\run"), Some("test:run")] {
+            assert!(ui_test_root(home, id).is_err());
+        }
+        assert!(ui_test_root(home, Some(&"a".repeat(65))).is_err());
+        let first = ui_test_root(home, Some("test-A-123")).unwrap();
+        assert_eq!(first, home.join("Library/Caches/UIKitTests/test-A-123"));
+        assert_ne!(first, ui_test_root(home, Some("test-B-123")).unwrap());
+        assert_eq!(first, ui_test_root(home, Some("test-A-123")).unwrap(), "relaunch can verify persistence in the same run");
+    }
 
     #[test]
     fn ipad_launch_and_drop_fit_the_device_main_thread_stack() {

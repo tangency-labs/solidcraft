@@ -1,8 +1,8 @@
-//! The API backend (desktop only): a model behind an endpoint SolidCraft talks to itself, either
+//! The API backend: a model behind an endpoint SolidCraft talks to itself, either
 //! OpenAI-compatible (Ollama, LM Studio, OpenAI, any URL the user gives) or Anthropic-compatible
 //! (the Anthropic Messages API, or an endpoint that speaks it). SolidCraft runs the tool loop
-//! itself, with the same tools the ACP agents get: it starts the same MCP server (`solidcraft-cli
-//! mcp --connect` to the chat's own endpoint) and is its client, so every tool call passes the
+//! itself, with the same tools the ACP agents get: it runs the MCP server in-process on iPadOS,
+//! or starts `solidcraft-cli mcp --connect` to the desktop chat's endpoint. Every tool call passes the
 //! same gate, limits and folder checks. The key, when there is one, comes from the system keychain
 //! for this connection only.
 //!
@@ -18,7 +18,9 @@ use serde_json::{Map, Value, json};
 use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
-use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, PromptPart, StartContext, ToolStatus, Usage};
+use super::backend::{
+    ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, McpFactory, McpStartContext, McpTransport, PromptPart, StartContext, ToolStatus, Usage,
+};
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
 
 /// Longest tool result handed back to the model.
@@ -54,7 +56,7 @@ const TOOL_IMAGE_FALLBACK_TEXT: &str = "[a picture of the view]";
 /// minutes). It does not depend on the endpoint's request timeout: a tool call is SolidCraft's own
 /// work and the user's answer, never a wait for the model, so a longer request timeout does not
 /// need a longer tool timeout.
-const TOOL_TIMEOUT: Duration = Duration::from_secs(330);
+pub(super) const TOOL_TIMEOUT: Duration = Duration::from_secs(330);
 /// How often a waiting request or tool call looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(40);
 /// The Anthropic Messages API requires `max_tokens`; it caps one answer, which is plenty for a
@@ -918,20 +920,30 @@ pub struct ApiBackend {
 }
 
 impl ApiBackend {
+    #[cfg(test)]
     pub fn start(cfg: ApiConfig, ctx: StartContext) -> Result<ApiBackend, String> {
+        Self::start_with_tools(cfg, ctx, None)
+    }
+
+    pub fn start_with_tools(cfg: ApiConfig, ctx: StartContext, factory: Option<McpFactory>) -> Result<ApiBackend, String> {
         if cfg.key.is_some() && !super::agents::key_allowed_for(&cfg.base_url, cfg.protocol == Protocol::OpenAi && cfg.allow_insecure_http) {
             return Err(tr!("ui.ai_key_needs_https").to_string());
         }
         // One stable session ID per chat for OpenCode Go's routing and prompt cache.
         let session_id = new_session_id();
         // The same MCP server an ACP agent would get.
+        #[cfg(not(target_os = "ios"))]
         let mcp = match &ctx.bridge {
+            _ if factory.is_some() && ctx.tools.is_some() => None,
             Some(b) => {
                 let argv = vec![b.cli.to_string_lossy().into_owned(), "mcp".into(), "--connect".into(), format!("127.0.0.1:{}", b.port)];
                 Some(AgentProcess::spawn(&argv, &ctx.cwd, &["SOLIDCRAFT_CONTROL_TOKEN"], || {})?)
             }
             None => None,
         };
+        // iPadOS always uses the embedded server, even if a caller supplies a desktop bridge.
+        #[cfg(target_os = "ios")]
+        let mcp: Option<AgentProcess> = None;
         let handle = mcp.as_ref().map(AgentProcess::handle);
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, events) = channel::<Event>();
@@ -942,6 +954,9 @@ impl ApiBackend {
             let mut w = Worker {
                 cfg,
                 mcp,
+                embedded: factory.zip(ctx.tools).map(|(factory, requests)| {
+                    factory(McpStartContext { requests, cwd: ctx.cwd, wake: wake.clone(), cancel: stop.clone(), timeout: TOOL_TIMEOUT })
+                }),
                 next: 0,
                 tools: Vec::new(),
                 tool_names: Vec::new(),
@@ -1030,6 +1045,7 @@ impl Drop for ApiBackend {
 struct Worker {
     cfg: ApiConfig,
     mcp: Option<AgentProcess>,
+    embedded: Option<McpTransport>,
     next: u64,
     /// The MCP tools in the endpoint's own shape (function tools, or `input_schema` tools).
     tools: Vec<Value>,
@@ -1130,6 +1146,15 @@ impl Worker {
 
     /// One MCP request to the server; its `result`.
     fn mcp_call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if let Some(transport) = self.embedded.as_mut() {
+            self.next += 1;
+            let reply = transport(json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}))
+                .ok_or("the embedded tools did not answer")?;
+            if let Some(error) = reply.get("error") {
+                return Err(error.get("message").and_then(Value::as_str).unwrap_or("tool error").to_owned());
+            }
+            return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+        }
         let Some(m) = self.mcp.as_ref() else { return Err("no SolidCraft tools in this session".into()) };
         self.next += 1;
         let id = self.next;
@@ -1160,8 +1185,15 @@ impl Worker {
         }
     }
 
+    fn has_mcp(&self) -> bool {
+        if self.embedded.is_some() {
+            return true;
+        }
+        self.mcp.is_some()
+    }
+
     fn start_mcp(&mut self) -> Result<(), String> {
-        if self.mcp.is_none() {
+        if !self.has_mcp() {
             return Ok(());
         }
         self.mcp_call(
@@ -1171,13 +1203,16 @@ impl Worker {
         if let Some(m) = &self.mcp {
             m.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         }
+        if let Some(transport) = self.embedded.as_mut() {
+            transport(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        }
         self.refresh_tools()
     }
 
     /// Lists the tools again, so a plugin installed, enabled or removed since the last turn is
     /// offered (or no longer offered) from the next turn on. Both lists change together.
     fn refresh_tools(&mut self) -> Result<(), String> {
-        if self.mcp.is_none() {
+        if !self.has_mcp() {
             return Ok(());
         }
         let list = self.mcp_call("tools/list", json!({}))?;
@@ -3430,6 +3465,90 @@ mod tests {
         b.shutdown(true);
     }
 
+    #[test]
+    fn ipad_host_mcp_transport_keeps_lifecycle_requests_and_cancellation_on_the_api_worker() {
+        let creator = std::thread::current().id();
+        let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed = methods.clone();
+        let (started, context) = channel();
+        let factory: McpFactory = Arc::new(move |ctx| {
+            assert_ne!(creator, std::thread::current().id(), "the server is created off the window thread");
+            started.send((ctx.cwd.clone(), ctx.timeout, ctx.cancel.clone())).unwrap();
+            let observed = observed.clone();
+            Box::new(move |message| {
+                let method = message["method"].as_str().unwrap();
+                observed.lock().unwrap().push(method.to_owned());
+                let result = match method {
+                    "initialize" => json!({"serverInfo":{"name":"host-tools","version":"1"},"capabilities":{"tools":{}}}),
+                    "notifications/initialized" => return None,
+                    "tools/list" => json!({"tools":[{"name":"measure","description":"Measure the document","inputSchema":{"type":"object"}}]}),
+                    "tools/call" => {
+                        assert_eq!(message["params"]["name"], "measure");
+                        let (mut request, answer) = crate::ControlRequest::new("document.inspect", json!({}));
+                        request.app_only = true;
+                        ctx.requests.send(request).unwrap();
+                        (ctx.wake)();
+                        let reply = answer.recv_timeout(Duration::from_secs(5)).unwrap();
+                        return Some(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32000,"message":reply["error"]}}));
+                    }
+                    _ => panic!("unexpected MCP method: {method}"),
+                };
+                Some(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+            })
+        });
+        let answers = std::sync::Mutex::new(vec![
+            json!({"choices":[{"message":{"role":"assistant","content":"Stopped after denial."}}]}),
+            json!({"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"measure","arguments":"{}"}}]}}]}),
+        ]);
+        let http: HttpFn = Arc::new(move |request| {
+            let response = if request.method == "GET" { json!({"data":[]}) } else { answers.lock().unwrap().pop().unwrap() };
+            Ok((200, response.to_string().into_bytes()))
+        });
+        let config = ApiConfig {
+            name: "Host tools".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://localhost:1/v1".into(),
+            model: "m".into(),
+            key: None,
+            allow_insecure_http: false,
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let (requests, receive) = channel();
+        let cwd = std::env::temp_dir();
+        let start = StartContext {
+            cwd: cwd.clone(),
+            // The supplied in-process factory takes precedence; this executable must never run.
+            bridge: Some(super::super::acp::McpBridge { cli: cwd.join("no-process-for-embedded-tools"), port: 9, allow_paths: Vec::new() }),
+            tools: Some(requests),
+            wake: Box::new(|| {}),
+        };
+        let mut backend = ApiBackend::start_with_tools(config, start, Some(factory)).unwrap();
+        let (actual_cwd, timeout, cancel) = context.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(actual_cwd, cwd);
+        assert_eq!(timeout, TOOL_TIMEOUT);
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert_eq!(backend.pid(), None);
+        backend.prompt(&[PromptPart::Text("measure it".into())]);
+        let request = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.method, "document.inspect");
+        assert!(request.app_only);
+        request.reply.send(json!({"ok":false,"error":"approval denied"})).unwrap();
+        let events = wait_for_turn(&mut backend);
+        assert!(events.contains(&Event::ToolsAvailable(true)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Tool { status: Some(ToolStatus::Failed), .. })), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Stopped after denial.")), "{events:?}");
+        let methods = methods.lock().unwrap();
+        assert_eq!(&methods[..3], &["initialize", "notifications/initialized", "tools/list"]);
+        assert!(methods.iter().any(|method| method == "tools/call"));
+        backend.cancel();
+        assert!(cancel.load(Ordering::Relaxed), "the host receives the backend's live cancellation token");
+        backend.shutdown(true);
+    }
+
     /// Cancel while a model request is in flight ends the turn at once (the request is
     /// abandoned, its late answer dropped), leaves no half-finished round in the history and
     /// the next message goes through.
@@ -4526,6 +4645,7 @@ mod tests {
         let w = Worker {
             cfg,
             mcp: None,
+            embedded: None,
             next: 0,
             tools: vec![json!({"type": "function", "function": {"name": "measure"}})],
             tool_names: vec!["measure".into()],

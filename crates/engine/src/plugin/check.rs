@@ -455,13 +455,13 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
             fix_for("runtime.limits.deadline_ms"),
         ));
     }
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     if let Some(module) = package.files.iter().find(|f| f.path == runtime.module)
         && let Err(e) = craft_plugin_wasm::check_component(manifest, &module.bytes)
     {
         result.problems.push(host_problem(&e));
     }
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     result.problems.push(problem(
         Severity::Warning,
         "component",

@@ -427,6 +427,7 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         row.color.unwrap_or(if row.dim { t.text_dim } else { t.text })
     };
     let label_display = row_text(row.label, row.name);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, resp.enabled(), row.selected, &label_display));
     let font = if row.selected { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
     // The label stops before the badges, which follow it, and the count, status and card edge
     // after them; a longer name ends in an ellipsis and its full text is in the tooltip (#22361).
