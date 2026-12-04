@@ -502,6 +502,33 @@ fn extrude_a_face_where_another_body_lies_flush_on_it() {
     assert!(e.contains("Nope"), "{e}");
 }
 
+/// A face is an extrude's whole profile, so a sketch or profiles given beside it are refused
+/// rather than dropped without a word, as Sweep refuses them; the face alone, or the sketch
+/// alone, still extrudes (a 20 × 20 top face by 2: 800; the 10 × 10 square by 3: 300).
+#[test]
+fn extrude_refuses_a_face_with_a_sketch_or_profiles() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for extra in [json!({"sketch": "S", "profiles": [0]}), json!({"sketch": "S"}), json!({"profiles": [0]})] {
+        let mut p = json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(e.contains("an extrude's profile is either a face or a sketch, not both"), "{extra}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{extra}: nothing is added");
+    }
+    let volume = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.extrude", json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new", "body_name": "F"}));
+    assert!((volume(&mut s, "F") - 800.0).abs() < 1e-6);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": "3 mm", "operation": "new", "body_name": "P"}));
+    assert!((volume(&mut s, "P") - 300.0).abs() < 1e-6);
+}
+
 #[test]
 fn join_bridging_two_bodies_merges_them() {
     let mut s = Session::default();
