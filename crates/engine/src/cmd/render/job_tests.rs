@@ -938,6 +938,89 @@ fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// #23754: a `render.export` that names no job takes the selected result, which after a render
+/// that ended without an image is a picture from further back. The reported case wrote the image
+/// of the render two before it, with only the serial inside `frame` to say so, on a script that
+/// makes fabrication pictures. Refused naming the newest job; naming the job meant still exports.
+#[test]
+fn export_with_no_job_names_the_newest_render_that_ended_without_an_image_and_refuses() {
+    let (mut s, host) = session();
+    let older = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": older})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("unnamed-export-{}.png", older.session));
+    s.execute("render.export", &json!({"job": older, "path": &path})).unwrap();
+    let first = std::fs::read(&path).unwrap();
+    // The newest job completed: this is the case the command has always answered, untouched.
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+
+    let ended = start(&mut s);
+    s.execute("render.cancel", &json!({"job": ended})).unwrap();
+    s.execute("render.status", &json!({"job": ended})).unwrap();
+    let error = s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(error.contains("was cancelled") && error.contains(&format!("serial {}", ended.serial)), "{error}");
+    assert!(error.contains("Cancelled"), "{error} the job's own reason is carried, not a new one");
+    assert_eq!(std::fs::read(&path).unwrap(), first, "the older picture is left as it was");
+
+    // Naming the job the caller means is the way out, and writes the bytes it always wrote.
+    s.execute("render.export", &json!({"job": older, "path": &path, "overwrite": true})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    // And a job that ended without an image answers with its own ending, not an unknown job:
+    // what #23754 saw as `UnknownJob: render job is no longer retained` while `render.status`
+    // returned the same job (fixed for both endings by e563e7f4be; pinned here as reported).
+    let ended_export = s.execute("render.export", &json!({"job": ended, "path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(ended_export.contains("Cancelled") && !ended_export.contains("no longer retained"), "{ended_export}");
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+
+    // A render that completes ends the refusal: the newest job now has an image of its own.
+    let completed = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": completed})).unwrap();
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+}
+
+/// The history is filled in the order live jobs turn terminal, not the order they were submitted:
+/// a job cancelled while still queued enters it ahead of a job that was already running and
+/// completes after it. The newest render is still the cancelled one, so an unnamed export is
+/// refused naming it even though the older job has a fresh image by then (#23754).
+#[test]
+fn a_queued_job_cancelled_while_an_older_one_still_runs_refuses_an_unnamed_export_too() {
+    let (mut s, host) = session();
+    let running = start(&mut s);
+    let queued = start(&mut s);
+    assert!(queued.serial > running.serial, "queued behind it by submission");
+    s.execute("render.cancel", &json!({"job": queued})).unwrap();
+    // A queued job's cancellation reaches the host when it next runs: wait for it rather than
+    // assume it. Whether the cancelled job or the running one reaches the history first is the
+    // ordering this guard must not depend on, and both end in the same answer.
+    let mut ended = false;
+    for _ in 0..1000 {
+        host.pump(4096).unwrap();
+        if s.execute("render.status", &json!({"job": queued})).unwrap()["progress"]["phase"] == "cancelled" {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "a queued job's cancellation was never noticed");
+    // The older job completes afterwards.
+    finish(&host);
+    assert_eq!(s.execute("render.status", &json!({"job": running})).unwrap()["progress"]["phase"], "completed");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("after-queued-cancel-{}.png", running.session));
+    let error = s.execute("render.export", &json!({"path": &path})).unwrap_err().to_string();
+    assert!(
+        error.contains("was cancelled") && error.contains(&format!("serial {}", queued.serial)),
+        "{error} names the newest render, not the one that ended last"
+    );
+    assert!(!path.exists(), "nothing is written while the newest render has no image");
+
+    // The image the older job did make is available to a caller that names it.
+    s.execute("render.export", &json!({"job": running, "path": &path})).unwrap();
+    assert!(path.exists());
+}
+
 #[test]
 fn unsupported_intent_is_rejected_and_export_preserves_existing_files() {
     let (mut s, host) = session();
