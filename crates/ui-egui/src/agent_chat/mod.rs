@@ -29,6 +29,7 @@ pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
+mod entity_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
@@ -614,6 +615,10 @@ pub struct AgentChat {
     /// The pill or chip the pointer is on, as the panel saw it while drawing; the host lights what
     /// it stands for after the draw ([`light_hovered`]).
     pub hovered: Option<panel::Hovered>,
+    /// Viewport hover preview contributed by hovering an entity link in the assistant transcript.
+    pub(crate) link_hover: entity_links::LinkViewportHover,
+    /// Cached index of linkable entities in the active design and open tabs.
+    entity_index_cache: entity_links::EntityIndexCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -2312,15 +2317,21 @@ pub fn hovered_chip(app: &SolveApp) -> &[solidcraft_engine::Sel] {
     &app.agent_chat.hover
 }
 
-/// Light what the pill or chip the panel found under the pointer stands for ([`panel::Hovered`]),
-/// in the design as it is now, and nothing when the pointer is on none. Run by the host after the
-/// panel is drawn; the model view reads it with [`hovered_chip`].
+/// Light what the pill, chip, or entity link the panel found under the pointer stands for
+/// ([`panel::Hovered`]), in the design as it is now, and nothing when the pointer is on none. Run
+/// by the host after the panel is drawn; the model view reads it with [`hovered_chip`].
 pub fn light_hovered(app: &mut SolveApp) {
     use panel::Hovered;
+    entity_links::expire_hover(app);
     let Some(hovered) = app.agent_chat.hovered.clone() else {
         app.agent_chat.hover.clear();
         return;
     };
+    if let Hovered::Entity(entity) = hovered {
+        app.agent_chat.hover.clear();
+        entity_links::apply_hover(app, &entity);
+        return;
+    }
     let mut cache = app.agent_chat.lit_cache.take();
     let chat = &app.agent_chat;
     // The context of a sent message (`sent`) or of a queued one, by its place.
@@ -2338,6 +2349,7 @@ pub fn light_hovered(app: &mut SolveApp) {
         Hovered::Pill(id) => chat.pills.iter().find(|p| p.id == id).map(|p| p.context.items.iter().collect()).unwrap_or_default(),
         Hovered::Group { sent, at, group } => message(sent, at).map(|c| c.items.iter().filter(|i| i.group == group).collect()).unwrap_or_default(),
         Hovered::Item { sent, at, item } => message(sent, at).and_then(|c| c.items.get(item)).into_iter().collect(),
+        Hovered::Entity(_) => Vec::new(),
     };
     let sels = lit(&mut cache, &app.session, entries.into_iter());
     app.agent_chat.lit_cache = cache;

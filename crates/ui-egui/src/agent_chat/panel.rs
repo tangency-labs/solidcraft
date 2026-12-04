@@ -118,6 +118,8 @@ pub enum PanelAction {
     AddAgent,
     /// Switch back to the design tab (`index`) where a shared Assistant turn is running.
     SwitchTab(usize),
+    /// Select, reveal, and frame a model entity (or switch to an open tab) linked from a reply.
+    NavigateEntity(super::entity_links::EntityRef),
     /// Insert a quoted excerpt from an Assistant reply into the composer.
     QuoteSelection {
         text: String,
@@ -194,6 +196,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::OpenSettings => crate::prefs::open_at(app, crate::prefs::PAGE_ASSISTANT),
         PanelAction::AddAgent => super::settings::open_add(app),
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
+        PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
@@ -210,6 +213,8 @@ pub enum Hovered {
     Group { sent: bool, at: usize, group: u32 },
     /// A chip of a sent or queued message: the item's place in that message's context.
     Item { sent: bool, at: usize, item: usize },
+    /// A part or entity link in an assistant reply.
+    Entity(super::entity_links::EntityRef),
 }
 
 /// Run what the panel recorded, in the order it was asked.
@@ -276,6 +281,8 @@ pub struct PanelView {
     pub mixed_picker: bool,
     /// In shared-session mode, when a turn is busy on another tab, that working tab's `(index, name)`.
     pub busy_other_tab: Option<(usize, String)>,
+    /// Linkable entities in the active design and background tabs.
+    pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
 }
 
 impl PanelView {
@@ -285,6 +292,7 @@ impl PanelView {
         let permission_agent =
             if app.agent_chat.state().running() { Some(app.agent_chat.running_id.clone()) } else { current.as_ref().map(|e| e.id.clone()) };
         let permission = permission_agent.as_deref().map_or(app.preferences.ai_permissions, |id| agents::mode_in_force(app, id));
+        let entity_index = super::entity_links::cached_index(app);
         PanelView {
             shown: shown(app),
             document: app.session.doc.name.clone(),
@@ -311,6 +319,7 @@ impl PanelView {
             composer_height: crate::panel_runtime::shared_content_composer_height(ctx),
             mixed_picker: app.services.pick_files_or_folders.is_some(),
             busy_other_tab: super::busy_other_tab(app),
+            entity_index,
         }
     }
 }
@@ -487,11 +496,25 @@ pub(crate) fn owns_keyboard_input(app: &mut SolveApp, ctx: &egui::Context) -> bo
     app.agent_chat.keyboard_owned
 }
 
+fn update_hover(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    before_links: &super::entity_links::LinkViewportHover,
+    before_chips: &[solidcraft_engine::Sel],
+) {
+    light_hovered(app);
+    if before_links != &app.agent_chat.link_hover || before_chips != app.agent_chat.hover.as_slice() {
+        ctx.request_repaint();
+    }
+}
+
 /// Draw the Assistant's standalone desktop window.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     poll(app, &ctx);
     let visible = shown(app) && app.agent_chat.open && app.preferences.agent_chat_popped;
+    let before_links = app.agent_chat.link_hover.clone();
+    let before_chips = app.agent_chat.hover.clone();
     app.agent_chat.drop_rect = None;
     app.agent_chat.hovered = None;
     app.agent_chat.hover.clear();
@@ -501,6 +524,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !visible {
         app.agent_chat.panel_rect = None;
         app.agent_chat.window_placed = false;
+        if super::entity_links::expire_hover(app) {
+            ctx.request_repaint();
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     if visible {
@@ -514,7 +540,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         window(&mut app.agent_chat, &view, &ctx, &mut prefs, &mut app.blur);
         prefs.write(&mut app.preferences);
         hand_over(app, ui);
-        light_hovered(app);
+        update_hover(app, &ctx, &before_links, &before_chips);
         show_drop_hint(&app.agent_chat, &ctx);
     }
     run_actions(app, &ctx);
@@ -550,6 +576,9 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         app.agent_chat.quote_anchor.clear();
         app.agent_chat.hover.clear();
+        if super::entity_links::expire_hover(app) {
+            ctx.request_repaint();
+        }
         app.agent_chat.model_changes_shown = None;
         return;
     }
@@ -559,6 +588,9 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
         app.agent_chat.quote_anchor.clear();
         // Not drawn this frame: nothing in it is under the pointer.
         app.agent_chat.hover.clear();
+        if super::entity_links::expire_hover(app) {
+            ctx.request_repaint();
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     if !shared_section(app).is_some_and(|section| section.location.zone() == solidcraft_engine::panels::Zone::Window) {
@@ -575,6 +607,8 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow) 
     }
     refresh_gone(app);
     let view = PanelView::of(app, ui.ctx());
+    let before_links = app.agent_chat.link_hover.clone();
+    let before_chips = app.agent_chat.hover.clone();
 
     let prefs = AgentPanelPrefs::read(&app.preferences);
     draw_content(&mut app.agent_chat, &view, &prefs, ui, flow);
@@ -589,10 +623,11 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow) 
         app.agent_chat.panel_rect = None;
         app.agent_chat.drop_rect = None;
         app.agent_chat.hovered = None;
+        super::entity_links::expire_hover(app);
         run_actions(app, &ctx);
         return;
     }
-    light_hovered(app);
+    update_hover(app, &ctx, &before_links, &before_chips);
     run_actions(app, &ctx);
 }
 
@@ -2797,7 +2832,15 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     }
                 } else {
                     let before = ui.cursor();
-                    ui_kit::assistant_prose(ui, |ui| super::markdown_view::show(ui, n, text, all_selected));
+                    let link = ui_kit::assistant_prose(ui, |ui| {
+                        super::markdown_view::show_with_entities(ui, n, text, all_selected, Some(&view.entity_index))
+                    });
+                    if let Some(entity) = link.hovered {
+                        hovered = Some(Hovered::Entity(entity));
+                    }
+                    if let Some(entity) = link.clicked {
+                        chat.actions.push(PanelAction::NavigateEntity(entity));
+                    }
                     let prose_rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), (before.min.y - 6.0)..=(ui.cursor().min.y + 6.0));
                     if !text.is_empty() {
                         let visible_prose = prose_rect.intersect(ui.clip_rect());
@@ -2870,8 +2913,16 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                         if let Some(plan) = plan {
                             let shown = ui_kit::assistant_tool_detail(ui, |ui| {
                                 ui.set_min_width(ui.available_width().max(0.0));
-                                ui_kit::assistant_prose(ui, |ui| super::markdown_view::show(ui, n, plan, all_selected));
+                                ui_kit::assistant_prose(ui, |ui| {
+                                    super::markdown_view::show_with_entities(ui, n, plan, all_selected, Some(&view.entity_index))
+                                })
                             });
+                            if let Some(entity) = shown.inner.hovered {
+                                hovered = Some(Hovered::Entity(entity));
+                            }
+                            if let Some(entity) = shown.inner.clicked {
+                                chat.actions.push(PanelAction::NavigateEntity(entity));
+                            }
                             solidcraft_ui_registry::publish_rect("agent_chat:plan", shown.response.rect);
                         }
                         match given {
@@ -4119,6 +4170,7 @@ mod tests {
             composer_height: None,
             mixed_picker: false,
             busy_other_tab: None,
+            entity_index: Default::default(),
         }
     }
 
