@@ -2168,6 +2168,25 @@ pub enum FeatureKind {
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
+    /// An Endplate Connector: one end plate type (`mark`, `EP-n`) fitted to many frame member
+    /// ends of one variant, each end getting an end plate and, with `face`, a face plate, both
+    /// drilled with the shared `holes`.
+    FrameEndPlate {
+        mark: String,
+        variant: crate::end_plate::Variant,
+        ends: Vec<crate::end_plate::End>,
+        plate: crate::end_plate::Plate,
+        holes: Vec<crate::end_plate::Hole>,
+        #[walk(length = "Bolt")]
+        bolt: Expr,
+        /// The end plate's slot length, centre to centre; 0 = round holes.
+        #[walk(length = "Slot")]
+        slot: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<crate::end_plate::FacePlate>,
+        #[serde(default)]
+        direction: crate::end_cap::Direction,
+    },
     /// Turns one frame member about its own line: the step's `angle` is added to the member's own
     /// `angle` for that line, about the centre of the profile (`eval_frame::member_turns`, the
     /// latest active step winning); the member is rebuilt turned.
@@ -5218,6 +5237,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => "BoundingSolidFeature",
             FeatureKind::Pipe { .. } => "PipeFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
+            FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
             FeatureKind::FrameMemberTurn { .. } => "MemberTurnFeature",
             FeatureKind::FrameGusset { .. } => "GussetFeature",
             FeatureKind::FrameMember { .. } => "FrameMemberFeature",
@@ -5325,6 +5345,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => "bounding_solid",
             FeatureKind::Pipe { .. } => "pipe",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
+            FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
             FeatureKind::FrameMemberTurn { .. } => "frame_member_turn",
             FeatureKind::FrameGusset { .. } => "frame_gusset",
             FeatureKind::FrameMember { .. } => "frame_member",
@@ -5436,6 +5457,7 @@ impl FeatureKind {
             "BoundingSolidFeature" => "bounding_solid",
             "PipeFeature" => "pipe",
             "EndCapFeature" => "frame_end_cap",
+            "EndPlateFeature" => "frame_end_plate",
             "MemberTurnFeature" => "frame_member_turn",
             "FrameMemberFeature" => "frame_member",
             "FrameTrimFeature" => "frame_trim",
@@ -5555,6 +5577,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
+            FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
             FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
             FeatureKind::FrameGusset { .. } => DefaultFeatureKind::Gusset,
             FeatureKind::FrameMember { .. } => DefaultFeatureKind::Member,
@@ -5706,6 +5729,7 @@ define_default_feature_kinds!(
     BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
     Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
     EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
+    EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
     Gusset => ("Gusset", "feature_name.Gusset", Some("cmd.frame.gusset")),
     Member => ("Member", "feature_name.Member", Some("ui.rotate_member.member")),
@@ -5894,10 +5918,20 @@ impl Feature {
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
     /// in the order it builds them. The same index for most features. An Import keeps its names
     /// by the file's body index, and builds no body for the file bodies it skips, so its built
-    /// bodies pass their slots by (#2175).
+    /// bodies pass their slots by (#2175). [`Self::body_name_slots_left_out`] for a feature
+    /// whose evaluation leaves slots empty.
     pub fn body_name_slots(&self, count: usize) -> Vec<usize> {
+        self.body_name_slots_left_out(count, &[])
+    }
+
+    /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
+    /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
+    /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
+    /// its slots empty, so the later ends keep their names.
+    pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
+            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -5920,9 +5954,12 @@ impl Feature {
             }
             return;
         }
-        let slots = self.body_name_slots(made.len());
+        let slots = self.body_name_slots_left_out(made.len(), left_out);
         let len = slots.last().map_or(0, |s| s + 1);
-        let len = if matches!(self.kind, FeatureKind::Import { .. }) { len.max(self.body_names.len()) } else { len };
+        // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
+        // drops removed ends' names.
+        let len =
+            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {
@@ -6916,9 +6953,10 @@ impl Document {
 
     /// The single body rename (old name, new name) that turns `previous` into this design,
     /// when that is all that changed: the features' stored body names (`made` gives the names
-    /// each feature's bodies have now, by feature id), typed body references, participants and
-    /// what [`Document::rename_body_keys`] renames. `None` for any other change.
-    pub fn body_rename_from(&self, previous: &Document, made: impl Fn(u64) -> Vec<String>) -> Option<(String, String)> {
+    /// each feature's bodies have now, by feature id, and the name slots its evaluation left
+    /// empty, `ModelState::pattern_left_out`), typed body references, participants and what
+    /// [`Document::rename_body_keys`] renames. `None` for any other change.
+    pub fn body_rename_from(&self, previous: &Document, made: impl Fn(u64) -> (Vec<String>, Vec<usize>)) -> Option<(String, String)> {
         if self.features.len() != previous.features.len() {
             return None;
         }
@@ -6930,9 +6968,10 @@ impl Document {
             if a.body_names == b.body_names {
                 continue;
             }
-            let now = made(a.id);
-            // The stored slot of each body built now (an Import's pass its skipped bodies by).
-            let at: std::collections::HashMap<usize, &String> = b.body_name_slots(now.len()).into_iter().zip(&now).collect();
+            let (now, left_out) = made(a.id);
+            // The stored slot of each body built now (an Import's pass its skipped bodies by, an
+            // Endplate Connector's the slots its evaluation left empty).
+            let at: std::collections::HashMap<usize, &String> = b.body_name_slots_left_out(now.len(), &left_out).into_iter().zip(&now).collect();
             for (k, name) in b.body_names.iter().enumerate() {
                 let current = at.get(&k).copied();
                 // Slots the rename left alone, and the ones it set to the names they have now.

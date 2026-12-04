@@ -199,9 +199,16 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
 }
 
 /// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
-/// the last one taken back. False when there is none, or while the primary button is held.
+/// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
+/// none, or while the primary button is held.
 fn step(app: &mut SolveApp, back: bool) -> bool {
     let Some(d) = app.dialog.as_mut() else { return false };
+    // The Endplate Connector's sketch keeps its own edits (`end_plate_canvas`), taken back first.
+    if let Kind::EndPlate(k) = &mut d.kind
+        && crate::end_plate_canvas::step(k, back)
+    {
+        return true;
+    }
     settle(d);
     let track = &mut d.drag_undo;
     if track.pressed.is_some() {

@@ -105,6 +105,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         },
         Kind::Frame(_) => Some("frame.member"),
         Kind::EndCap(_) => Some("frame.end_cap"),
+        Kind::EndPlate(_) => Some("frame.end_plate"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
@@ -1293,16 +1294,26 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     enter
 }
 
+// Endplate Connector shows the name under its Member Ends.
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
     let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
-    if !matches!(d.kind, Kind::Extrude { .. }) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
+    if !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_)) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
         let mut name = name.unwrap_or_default().to_string();
         let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
         return enter;
     }
     false
+}
+
+/// The Name row of a feature being edited: Enter in it.
+pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(name) = extra.get("feature_edit_name").and_then(Value::as_str) else { return false };
+    let mut name = name.to_string();
+    let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
+    extra.insert("feature_edit_name".into(), json!(name));
+    enter
 }
 
 /// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
@@ -2000,6 +2011,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, host, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
+        Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
