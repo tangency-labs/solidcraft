@@ -7421,7 +7421,7 @@ mod tests {
         let (check, read) = (fonts.find("FILE_CHECK.get()").unwrap(), fonts.find("read_font(&path)").unwrap());
         assert!(check < read, "a font file named by a design is checked before it is read");
         let io = std::fs::read_to_string(root.join("../io/src/vfs.rs")).unwrap();
-        assert!(io.contains("set_font_file_check(|p| check_design_path("), "the font check is the design-path rule");
+        assert!(io.contains("set_font_file_check(|p| check_font_path("), "the font check is the design-path rule");
     }
 
     /// A one-face sheet at z = 0.15 bounded by spline edges lying on the plane z = 0, written

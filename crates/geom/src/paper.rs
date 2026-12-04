@@ -173,6 +173,9 @@ pub enum ObjectKind {
     FeatureFrame,
     /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
     DatumFeature,
+    /// An export's provenance stamp: the line naming the design version it was made from, drawn
+    /// only into an exported file, never on the sheet page.
+    Provenance,
 }
 
 impl ObjectKind {
@@ -198,6 +201,7 @@ impl ObjectKind {
             ObjectKind::Fill => "FILL",
             ObjectKind::FeatureFrame => "FEATURE_FRAME",
             ObjectKind::DatumFeature => "DATUM_FEATURE",
+            ObjectKind::Provenance => "PROVENANCE",
         }
     }
 
@@ -225,7 +229,7 @@ impl ObjectKind {
             ObjectKind::PartsList | ObjectKind::RevisionTable => 4,
             ObjectKind::Fill => 4,
             ObjectKind::Sketch | ObjectKind::RevisionTag => 5,
-            ObjectKind::TitleBlock => 6,
+            ObjectKind::TitleBlock | ObjectKind::Provenance => 6,
         }
     }
 }

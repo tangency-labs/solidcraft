@@ -721,6 +721,138 @@ fn check_form(command: &str, labels: &[&str]) {
 }
 
 /// [`check_form`] on the representative dialog after `set` changed it; the `absent` rows are not drawn.
+/// Draw the dialog's form three times, as the card does, with its header and footer.
+fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
+    let spec = solidcraft_engine::find_command(command).unwrap();
+    for _ in 0..3 {
+        scenario::clear_handles();
+        let mut out = h.ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+            |ui| {
+                ui.set_width(264.0);
+                ui_kit::scope(ui, |ui| {
+                    ui_kit::header(ui, spec.icon, tr(spec.label), || {});
+                    rows(&mut h.app, &h.ctx, d, ui);
+                    ui_kit::footer(ui, "OK", "Cancel", true, ui_kit::Footer::default());
+                });
+            },
+        );
+        out.textures_delta.clear();
+        h.output = out.platform_output;
+    }
+}
+
+/// A pick box a control shows opens right under that control (Extrude's To Object under its
+/// Extent Type), not in the pick list at the top of the form.
+#[test]
+fn pick_boxes_open_under_the_control_that_shows_them() {
+    use crate::dialogs_surface::Surf;
+    type Set = fn(&mut Dialog);
+    let to_object: Set = |d| set_to_object(&mut d.inputs, &mut d.active, true);
+    // A Join shows Target Bodies under Operation, in every window with one.
+    let join: Set = |d| {
+        if let Kind::Revolve { operation, .. } | Kind::Pipe { operation, .. } = &mut d.kind {
+            *operation = 1;
+        }
+        d.op_auto.manual = true;
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
+    };
+    let cases: [(&str, &str, &str, Set); 16] = [
+        ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
+        ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
+            if let Kind::Extrude { direction, .. } = &mut d.kind {
+                *direction = TWO_SIDES;
+            }
+            set_object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
+        }),
+        ("solid.extrude", "dialog:row:Start", FROM_OBJECT, |d| set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, true)),
+        ("solid.extrude", "dialog:row:Operation", super::targets::TARGETS, |d| {
+            if let Kind::Extrude { operation, auto_op, .. } = &mut d.kind {
+                (*operation, *auto_op) = (1, false);
+            }
+        }),
+        ("solid.hole", "dialog:row:Extents", TO_OBJECT, to_object),
+        ("solid.revolve", "dialog:row:Type", TO_OBJECT, to_object),
+        ("solid.revolve", "dialog:row:Operation", super::targets::TARGETS, join),
+        ("solid.pipe", "dialog:row:Operation", super::targets::TARGETS, join),
+        ("surface.extend", "dialog:row:Extent Type", TO_OBJECT, |d| {
+            if let Kind::Surface(Surf::Extend { to_object, .. }) = &mut d.kind {
+                *to_object = true;
+            }
+        }),
+        ("surface.extrude", "dialog:row:Extent Type", TO_OBJECT, |d| {
+            if let Kind::Surface(Surf::Extrude { to_object, .. }) = &mut d.kind {
+                *to_object = true;
+            }
+        }),
+        ("construct.plane.at_angle", "dialog:plane_axis_relation", "Pivot", |d| {
+            if let Kind::AnglePlane { direction_only, through_axis, .. } = &mut d.kind {
+                (*direction_only, *through_axis) = (true, false);
+            }
+        }),
+        ("solid.combine", "dialog:row:ui.combine_offset_which", COMBINE_OFFSET_FACES, |d| {
+            if let Kind::Combine { operation, picked_faces, .. } = &mut d.kind {
+                (*operation, *picked_faces) = (2, true);
+            }
+        }),
+        ("solid.thread", "dialog:row:Extent", "Up to", |d| {
+            if let Kind::Thread { options, .. } = &mut d.kind {
+                options.extent = 2;
+            }
+        }),
+        ("solid.thread", "dialog:row:Offset", "Start side (optional)", |d| {
+            if let Kind::Thread { options, .. } = &mut d.kind {
+                options.extent = 2;
+            }
+        }),
+        ("solid.cell_grid", "dialog:row:Shape", "ui.cell_grid.cell_sketch", |d| {
+            if let Kind::CellGrid(c) = &mut d.kind {
+                c.shape = 5;
+            }
+        }),
+        ("solid.pattern.rectangular", "dialog:row:ui.pattern_distance_type", "ui.pattern_reference_1", |d| set_pattern_reference(d, 0, true)),
+    ];
+    for (command, control, pick, set) in cases {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        set(&mut d);
+        draw_form(&mut h, &mut d, command);
+        assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0), "{command}: a pick box no control drew");
+        let control_rect = scenario::rect_of(control).unwrap_or_else(|| panic!("{command}: {control} not drawn"));
+        let row = scenario::rect_of(&format!("dialog:row:{pick}")).unwrap_or_else(|| panic!("{command}: {pick} not drawn"));
+        let gap = row.top() - control_rect.bottom();
+        assert!(gap >= -0.5 && gap < Tokens::get().control_height, "{command}: {pick} {row:?} right under {control} {control_rect:?}");
+    }
+    // Joint Origin's Mode chooses all its picks: it stands above them.
+    let mut h = fixture();
+    let mut d = representative(&h, "joint.origin");
+    draw_form(&mut h, &mut d, "joint.origin");
+    let mode = scenario::rect_of(&format!("dialog:row:{}", tr!("joint_origin.mode"))).unwrap();
+    let first = scenario::rect_of(&format!("dialog:row:{}", d.inputs[0].label)).unwrap();
+    assert!(mode.bottom() <= first.top() + 0.5, "Mode {mode:?} above {first:?}");
+}
+
+/// A pick box that no longer shows (Cell Grid's cell sketch once the shape is not Sketch) stops
+/// being the active pick, so the next click in the view goes to a box the user can see.
+#[test]
+fn a_pick_box_that_stops_showing_hands_the_next_pick_on() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.cell_grid");
+    let cell = d.inputs.iter().position(|input| input.label == "ui.cell_grid.cell_sketch").unwrap();
+    if let Kind::CellGrid(c) = &mut d.kind {
+        c.shape = 5;
+    }
+    d.active = cell;
+    draw_form(&mut h, &mut d, "solid.cell_grid");
+    assert_eq!(d.active, cell, "the cell sketch shows with the Sketch shape and keeps the next pick");
+    if let Kind::CellGrid(c) = &mut d.kind {
+        c.shape = 0;
+    }
+    draw_form(&mut h, &mut d, "solid.cell_grid");
+    assert_ne!(d.active, cell, "a hidden cell sketch box takes no pick");
+    assert!(scenario::rect_of("dialog:field:ui.cell_grid.cell_sketch").is_none());
+}
+
 fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl FnOnce(&mut Dialog)) {
     let mut h = fixture();
     let mut d = representative(&h, command);
@@ -730,22 +862,8 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     assert!(!spec.icon.is_empty());
     let expected = apply_commands(&h.app, &d).unwrap_or_else(|e| panic!("{command}: representative parameters: {e}"));
     // Rendering must never discard an optional/default value or add a new parameter.
-    for _ in 0..3 {
-        scenario::clear_handles();
-        let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
-            |ui| {
-                ui.set_width(264.0);
-                ui_kit::scope(ui, |ui| {
-                    ui_kit::header(ui, spec.icon, tr(spec.label), || {});
-                    rows(&mut h.app, &h.ctx, &mut d, ui);
-                    ui_kit::footer(ui, "OK", "Cancel", true, ui_kit::Footer::default());
-                });
-            },
-        );
-        out.textures_delta.clear();
-        h.output = out.platform_output;
-    }
+    draw_form(&mut h, &mut d, command);
+    assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0), "{command}: a pick box no control drew");
     let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
     for (i, input) in d.inputs.iter().enumerate() {
         // Cell Grid's cell profile shows with the Sketch shape only.
