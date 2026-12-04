@@ -240,6 +240,36 @@ Use the private `--full-retained` outputs documented above, then:
 cargo run -p solidcraft-gpu --example penumbra_optical_placement -- PRIVATE_RETAINED SAVED_SHOT.json NEW_OUT
 ```
 
+### Native combined optical subset
+
+The new combined placement fixture admits up to 32 independently certified
+closed optical meshes, with a 208,000-triangle combined scene budget and
+bounded preparation memory. It applies the retained-coordinate separation,
+orthographic origin and exact plane checks together. The original host and
+single-body profile remain unchanged. Actual contact and nested bodies still
+refuse. This fixture is not registered in the application.
+
+All 29 valid original Opus glass bodies (192,148 triangles) rendered together
+at their saved placement and with the original orthographic camera, at
+384 × 216 and 24 samples. Their original IOR, extinction and shadow intent
+were retained. This is an optics-only diagnostic with directional test
+lighting. It omits the opaque assembly entirely and explicitly excludes
+one original self-intersecting optical mesh; the unmodified 30-shell array
+was tested and refused. An added coincident shell and the unsupported
+punctual-light shadow setup also failed admission. No geometry was repaired.
+
+On both Radeon and Vulkan software, reversing capture order produced identical
+PNG and linear EXR files on the same backend. Cross-backend coverage matched
+exactly over 3,229 covered pixels; the maximum linear RGB difference was
+below 0.003, with whole-frame linear RGB RMSE below 0.000008. All 60 previous
+optical control exports were byte-identical to their archived counterparts.
+This is not an end-to-end rendering of the full Opus scene.
+
+![Actual combined 29-shell Radeon render, diagnostic optics-only crop](gallery/opus-combined-optics-native.png)
+
+[Combined optical evidence](../../tools/penumbra/evidence/opus-combined-optics-native.json).
+Run the previous example with the same private inputs and append `--combined`.
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

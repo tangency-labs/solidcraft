@@ -174,6 +174,16 @@ pub fn extended_optical_placement_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// Combined closed-mesh qualification only. No application registration,
+/// nested media, or finite-light straight-shadow approximation.
+#[doc(hidden)]
+pub fn combined_optical_placement_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::CombinedOpticalPlacement, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// One certified closed mesh carrying polished C/d/F band dispersion.
 #[doc(hidden)]
 pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
@@ -359,6 +369,7 @@ enum Workload {
     ManyPolishedOptics,
     AuthoredLargeOpticalMesh,
     ExtendedOpticalPlacement,
+    CombinedOpticalPlacement,
     CompatibilityShadows,
     MixedAuthoredGlass,
     MixedAuthoredQuality,
@@ -369,6 +380,7 @@ impl Workload {
         match self {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
+            Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
@@ -379,7 +391,7 @@ impl Workload {
     }
 
     fn larger_budget(self) -> bool {
-        matches!(self, Self::LargeGeometry | Self::Combined | Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
+        matches!(self, Self::LargeGeometry | Self::Combined | Self::CombinedOpticalPlacement | Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
     }
 
     fn large_atlas(self) -> bool {
@@ -390,7 +402,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -402,8 +414,12 @@ impl Workload {
         self.enlarged_meshes() || self.mixed_authored()
     }
 
+    fn exact_mesh_separation(self) -> bool {
+        matches!(self, Self::ManyPolishedOptics | Self::CombinedOpticalPlacement)
+    }
+
     fn disjoint_meshes(self) -> bool {
-        matches!(self, Self::DisjointPolishedGlass | Self::ManyPolishedOptics | Self::CompatibilityShadows | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
+        matches!(self, Self::DisjointPolishedGlass | Self::ManyPolishedOptics | Self::CombinedOpticalPlacement | Self::CompatibilityShadows | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality)
     }
 
     fn recover_opaque_triangle(self) -> bool {
@@ -807,7 +823,7 @@ fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, 
     if !scene.has_transmission() {
         return Ok(Vec::new());
     }
-    let capacity = if workload == Workload::ManyPolishedOptics { OPTICAL_VOLUME_CAP } else { NORMAL_OPTICAL_VOLUME_CAP };
+    let capacity = if workload.exact_mesh_separation() { OPTICAL_VOLUME_CAP } else { NORMAL_OPTICAL_VOLUME_CAP };
     let candidates: Vec<_> = scene.meshes.iter().enumerate().filter(|(_, b)| b.transmission.is_some())
         .map(|(index, _)| index).take(capacity + 1).collect();
     if candidates.is_empty() || scene.meshes.iter().any(|b| b.transmission.is_none() && b.faces.iter().any(|f| f.transmission.is_some())) {
@@ -850,7 +866,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
 
     let n = b.mesh.triangles.len();
     let authored_large = workload == Workload::AuthoredLargeOpticalMesh;
-    let extended_placement = workload == Workload::ExtendedOpticalPlacement;
+    let extended_placement = matches!(workload, Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement);
     let mesh_cap = if authored_large || extended_placement { closed_mesh::AUDIT_MAX_FACES }
         else if workload.wide_glass() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
     let mesh = (13..=mesh_cap).contains(&n);
@@ -866,7 +882,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         || o.lens.is_some()
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
-        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) || !mesh))
+        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement) || !mesh))
         || dielectric.subsurface().is_some()
         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
     {
@@ -889,7 +905,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         // Certify separation in exactly the coordinate system/precision the GPU traverses.
         let other_lo = bounded(other_bounds.min - target)?;
         let other_hi = bounded(other_bounds.max - target)?;
-        let exact_mesh_gate = workload == Workload::ManyPolishedOptics && mesh
+        let exact_mesh_gate = workload.exact_mesh_separation() && mesh
             && (other.transmission.is_none() || other.mesh.triangles.len() >= 13);
         if !exact_mesh_gate && !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
             return Err(scene_error("experimental smooth glass rejects touching or overlapping body bounds"));
@@ -1337,6 +1353,17 @@ impl ImageExecutor for Executor {
             return Err(JobError::new(ErrorCode::LimitExceeded,
                 "Penumbra optical-array fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps or HDRI"));
         }
+        if self.workload == Workload::CombinedOpticalPlacement {
+            if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
+                || scene.meshes.len() > 64 || request.textures.is_some() || request.environment.is_some() || o.aging.active() {
+                return Err(JobError::new(ErrorCode::LimitExceeded,
+                    "Penumbra combined optical fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps, HDRI or aging"));
+            }
+            let mut volumes = scene.meshes.iter().filter(|b| b.transmission.is_some()).peekable();
+            if volumes.peek().is_none() || volumes.any(|b| !(13..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangles.len())) {
+                return Err(scene_error("Penumbra combined optical fixture requires certified closed meshes of 13..100000 triangles each"));
+            }
+        }
         if matches!(self.workload, Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) {
             if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
                 || scene.meshes.len() > 8 || request.textures.is_some() || request.environment.is_some() || o.aging.active() {
@@ -1397,6 +1424,11 @@ impl ImageExecutor for Executor {
         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
             else if matches!(self.workload, Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) { 128 << 20 }
             else if self.workload == Workload::ManyPolishedOptics { 2 * closed_mesh::LARGE_PREPARATION_BYTES + (8 << 20) }
+            else if self.workload == Workload::CombinedOpticalPlacement {
+                // Topology certificate is sequential; charge the per-shell
+                // bound and the retained-pair copies including Vec growth.
+                (128 << 20) + triangles * 144 + (16 << 20)
+            }
             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
             else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh | Workload::RoughClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
@@ -1441,7 +1473,7 @@ impl ImageExecutor for Executor {
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let geometry = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, cancel, self.workload.recover_opaque_triangle())?;
-        if self.workload == Workload::ManyPolishedOptics && glass.iter().any(|g| g.mesh) {
+        if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
         }
         let _ = camera(request, o, &studio, d, rgb, &glass)?;
@@ -1456,7 +1488,7 @@ impl ImageExecutor for Executor {
         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
-        if self.workload == Workload::ManyPolishedOptics && glass.iter().any(|g| g.mesh) {
+        if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;
         }
         for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
