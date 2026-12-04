@@ -8505,7 +8505,7 @@ impl Model {
                                         let_go.push((id, body.kernel_forms()));
                                     }
                                 }
-                                cur = body.rounds().map(|(earlier, _)| earlier);
+                                cur = body.rounds().map(|(earlier, _, _)| earlier);
                             }
                         }
                         // A window opening the design can show what is built so far.
