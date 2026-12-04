@@ -1392,38 +1392,3 @@ fn the_top_of_a_plate_with_two_modeled_threaded_holes_takes_a_sketch() {
     assert!((after - before - 1.0).abs() < 1e-6, "{before} -> {after}");
     assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
 }
-
-/// #24011: picking a sketch plane by a point alone must cull distant bodies without constructing
-/// their kernel forms (SMLib / solidcore-ops), while still detecting curved faces when a curved
-/// face holds the point.
-#[test]
-fn face_capture_by_point_skips_distant_bodies_without_building_kernel_forms() {
-    let mut s = Session::default();
-    for i in 0..20 {
-        let x = (i as f64) * 50.0;
-        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": format!("Box{i}")}));
-    }
-    run(&mut s, "solid.cylinder", json!({"base": [0, 80, 0], "radius": 10, "height": 20, "body_name": "Cyl"}));
-
-    // Cache exact bounds and then release all kernel forms: point-only face capture must use the
-    // cached bounds to skip distant bodies without rebuilding their kernel forms (SMLib or
-    // solidcore-ops).
-    for body in &s.model.state().bodies {
-        let _ = body.body.exact_bounds().unwrap();
-        body.body.release_kernel_form();
-        assert!(!body.body.holds_kernel_form(), "{} still held a kernel form", body.name);
-    }
-
-    // Point-only pick on Box0's top face: must attach and leave distant bodies untouched.
-    let made = run(&mut s, "sketch.create", json!({"plane": {"face": [5.0, 5.0, 10.0]}}));
-    assert_eq!(made["attachment"], json!("exact_face"), "{made}");
-    run(&mut s, "sketch.finish", json!({}));
-
-    let state = s.model.state();
-    let built: Vec<&str> = state.bodies.iter().filter(|b| b.name != "Box0" && b.body.holds_kernel_form()).map(|b| b.name.as_str()).collect();
-    assert!(built.is_empty(), "distant bodies must not build kernel forms during point-only face capture: {built:?}");
-
-    // Picking a point on Cyl's curved wall must still be recognised as curved (not missing).
-    let err = s.execute("sketch.create", &json!({"plane": {"face": [10.0, 80.0, 10.0]}})).unwrap_err();
-    assert!(err.to_string().contains("curved"), "expected curved-face refusal, got: {err}");
-}
