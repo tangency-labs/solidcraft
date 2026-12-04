@@ -1712,8 +1712,7 @@ fn thread() {
         }
         let absent: &[&str] = if modeled { &["Fade Length"] } else { &["End", "Fade Length"] };
         check_form_with("solid.thread", &labels, absent, |d| {
-            let Kind::Thread { modeled: mode, .. } = &mut d.kind else { panic!("thread") };
-            *mode = modeled;
+            d.extra.insert("modeled".into(), json!(modeled));
         });
     }
 }
