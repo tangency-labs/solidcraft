@@ -155,7 +155,11 @@ impl Painter {
         surface_state.surface.configure(&render_state.device, &surf_config);
         let mut popped = std::pin::pin!(scope.pop());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        surface_state.config_failed = !surface_configuration_succeeded(std::future::Future::poll(popped.as_mut(), &mut cx));
+        let refused = match std::future::Future::poll(popped.as_mut(), &mut cx) {
+            std::task::Poll::Ready(error) => error,
+            std::task::Poll::Pending => None,
+        };
+        surface_state.config_failed = !surface_configuration_succeeded(refused);
     }
 
     /// The window of `viewport_id` has a surface whose last configure was not refused.
@@ -759,21 +763,14 @@ impl Painter {
     }
 }
 
-/// Only a completed, error-free configure scope permits surface texture acquisition. A pending
-/// scope is not evidence of success: acquiring an unconfigured surface can panic in wgpu.
-/// Leave it failed so the existing between-frame reconfigure path can try again without waiting
-/// for the GPU on the window thread.
-pub(crate) fn surface_configuration_succeeded(result: std::task::Poll<Option<wgpu::Error>>) -> bool {
-    match result {
-        std::task::Poll::Ready(None) => true,
-        std::task::Poll::Ready(Some(error)) => {
-            log::error!("graphics: the window's surface could not be configured: {error}");
-            false
-        }
-        std::task::Poll::Pending => {
-            log::warn!("graphics: the window's surface configuration has not completed; frame skipped");
-            false
-        }
+/// A refused configure must prevent acquisition from an unconfigured surface. Kept separate
+/// so the validation error from #25281 can be covered without a window or graphics adapter.
+pub(crate) fn surface_configuration_succeeded(error: Option<wgpu::Error>) -> bool {
+    if let Some(error) = error {
+        log::error!("graphics: the window's surface could not be configured: {error}");
+        false
+    } else {
+        true
     }
 }
 

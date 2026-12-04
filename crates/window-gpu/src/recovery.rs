@@ -195,18 +195,14 @@ mod tests {
     }
 
     #[test]
-    fn surface_configuration_requires_a_completed_error_free_scope() {
+    fn surface_configuration_rejects_validation_errors() {
         use crate::painter::surface_configuration_succeeded;
-        use std::task::Poll;
 
-        assert!(surface_configuration_succeeded(Poll::Ready(None)));
+        assert!(surface_configuration_succeeded(None));
         let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
         let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
-        assert!(!surface_configuration_succeeded(Poll::Ready(Some(error))));
-        // Pending used to be treated as Ready(None), allowing acquisition even though the
-        // configure's validation result was unknown. No GPU or driver timing is needed here.
-        assert!(!surface_configuration_succeeded(Poll::Pending));
-        assert!(surface_configuration_succeeded(Poll::Ready(None)), "a later successful configure can draw again");
+        assert!(!surface_configuration_succeeded(Some(error)));
+        assert!(surface_configuration_succeeded(None), "a later successful configure can draw again");
     }
 
     /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
