@@ -498,7 +498,12 @@ old line, unless the reach proves that the new surfaces, a plane and a quadric, 
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
 the quadric on both sides of the old edge, about √(2rδ) away for a round of radius r moved by δ,
 so the nearest midpoint decides nothing: the mitre keeps the cut on the curved face's side, where
-the plane is extended past its edge. An edge mated next to such a tangent edge, once that one is
+the plane is extended past its edge. A sphere and a cylinder tangent along a circle (equal
+radii, the centre on the axis line, the axis of unit length exactly) meet, once their radii are
+moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
+the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
+cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 

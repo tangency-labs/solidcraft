@@ -3185,11 +3185,6 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
-    // A quick chord can press and release all modifiers in one frame. Dispatch each key
-    // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
-    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867).
-    let keys: Vec<_> =
-        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // A theme pasted on the Interface page is a theme, not copied components (#8226).
     crate::prefs::take_theme_paste(app, ctx);
     // Home hides the design: only New, Open and Preferences work there.
@@ -3201,14 +3196,27 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    if shown {
-        crate::edit_clipboard::handle(app, ctx);
+    let clipboard_resets = if shown {
+        crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
-    }
+        Vec::new()
+    };
+    let mut next_reset = 0usize;
+    // A quick chord can press and release all modifiers in one frame. Dispatch each key
+    // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
+    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867). Read after clipboard handlers drop
+    // their own events so `drop_shortcut_text` indices stay aligned with `i.events`.
+    let keys: Vec<_> =
+        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // The keys that ran a command: the character each one typed is dropped below.
     let mut ran = Vec::new();
+    let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
+        while clipboard_resets.get(next_reset) == Some(&index) {
+            app.last_escape = None;
+            next_reset += 1;
+        }
         use egui::Key;
         if crate::forms_prototype::shortcut(app, ctx, k, mods) {
             continue;
@@ -3456,6 +3464,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::keymap::press(app, &key, repeat);
             }
         }
+    }
+    if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        app.last_escape = None;
     }
     drop_shortcut_text(ctx, &ran);
 }

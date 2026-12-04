@@ -1704,11 +1704,19 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
-form_case!(
-    thread,
-    "solid.thread",
-    ["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer", "End"]
-);
+#[test]
+fn thread() {
+    for modeled in [false, true] {
+        let mut labels = vec!["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Offset", "Chamfer"];
+        if modeled {
+            labels.push("End");
+        }
+        let absent: &[&str] = if modeled { &["Fade Length"] } else { &["End", "Fade Length"] };
+        check_form_with("solid.thread", &labels, absent, |d| {
+            d.extra.insert("modeled".into(), json!(modeled));
+        });
+    }
+}
 form_case!(primitive_box, "solid.box", ["ui.length", "ui.width", "ui.height", "Operation"]);
 form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Operation"]);
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
@@ -2642,8 +2650,8 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
-        order.extend(group("1", ["Direction", "Quantity", "Spacing"]));
-        order.extend(group("2", ["Direction 2", "Quantity 2", "Spacing 2"]));
+        order.extend(group("1", ["Direction", "Quantity", "ui.pattern_pitch"]));
+        order.extend(group("2", ["Direction 2", "Quantity 2", "ui.pattern_pitch_2"]));
         let tops: Vec<f32> =
             order.iter().map(|key| scenario::rect_of(key).unwrap_or_else(|| panic!("features {features}: {key} is shown")).top()).collect();
         for (pair, keys) in tops.windows(2).zip(order.windows(2)) {
@@ -2661,7 +2669,7 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
     h.app.start("solid.pattern.rectangular");
     h.frames(4);
     let mut focus_ids = Vec::new();
-    for (label, text) in [("Spacing", "13 mm"), ("Spacing 2", "29 mm"), ("Spacing", "41 mm")] {
+    for (label, text) in [("ui.pattern_pitch", "13 mm"), ("ui.pattern_pitch_2", "29 mm"), ("ui.pattern_pitch", "41 mm")] {
         h.step(&json!({"click":{"handle":format!("dialog:{label}")}})).unwrap();
         focus_ids.push(h.ctx.memory(|m| m.focused()).expect("spacing expression received focus"));
         h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -3039,7 +3047,7 @@ fn rectangular_pattern_spacing_list_sends_its_gaps_and_reopens() {
     h.app.dialog = Some(d);
     h.settle();
     assert!(scenario::rect_of("dialog:row:ui.pattern_spacing_list").is_some(), "the Spacing List row is shown");
-    assert!(scenario::rect_of("dialog:row:Spacing").is_none(), "no Spacing row");
+    assert!(scenario::rect_of("dialog:row:ui.pattern_pitch").is_none(), "no Pitch row");
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.settle();
     h.app.run(id, p.clone()).unwrap();
