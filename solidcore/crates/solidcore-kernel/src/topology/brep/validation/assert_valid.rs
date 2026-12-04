@@ -615,7 +615,8 @@ fn check_brep_counted(
 ///
 /// (not upstream, #21105) Where a face of `b` lacks its UV trim curves, the whole check runs
 /// on a copy standing for `b` (`standing_where_trims_lack`), so the trims it builds and the
-/// tolerances their attaching raises stay off `b`.
+/// tolerances their attaching raises stay off `b`. (not upstream, #21131) The copy gets those
+/// trims once, before the passes (`standing_with_face_trims`).
 ///
 /// # Errors
 ///
@@ -655,7 +656,7 @@ fn check_with_keys_counted(
     scope: ValidityScope,
 ) -> Result<(BrepCheck, usize)> {
     use crate::geom::check_memo;
-    let mut standing = standing_where_trims_lack(b)?;
+    let mut standing = standing_with_face_trims(k, b)?;
     let b = standing.as_mut().unwrap_or(b);
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
@@ -796,7 +797,7 @@ pub fn assert_valid_scoped(
     if level > LEVEL_GIVEN {
         return Err(super::invalid("invalid assert test level"));
     }
-    let mut standing = standing_where_trims_lack(b)?;
+    let mut standing = standing_with_face_trims(k, b)?;
     let b = standing.as_mut().unwrap_or(b);
     assert_valid_with(k, b, reports, level, walk, keys, scope, true)
 }
@@ -829,6 +830,44 @@ fn standing_where_trims_lack(b: &Brep) -> Result<Option<Brep>> {
         }
     }
     Ok(None)
+}
+
+/// (not upstream, #21131) [`standing_where_trims_lack`], with its faces' missing UV trims
+/// built before the check runs on it: each face's as `CheckFace` builds them
+/// ([`create_uv_trim_curves`](crate::topology::trimming_tools::create_uv_trim_curves)), in
+/// the pointer pass's face order. The pointer pass then finds the trims on the copy, checks
+/// those faces there and writes nothing (so the second pass may still be skipped), and the
+/// walk builds none: a check builds each missing trim once. Otherwise the pointer pass builds
+/// them on a copy of its own, which it drops, and the walk builds them again on this one, each
+/// time with the trim's certified distance bound. Where a face's trims cannot all be built (a
+/// failed build, a broken link), the check runs on a fresh copy and builds and reports them as
+/// before. A cancellation stops the check.
+///
+/// # Errors
+///
+/// Those of the copy's geometry copies; a cancellation.
+fn standing_with_face_trims(k: &Kernel, b: &Brep) -> Result<Option<Brep>> {
+    let Some(mut copy) = standing_where_trims_lack(b)? else {
+        return Ok(None);
+    };
+    let present = |copy: &Brep, f| {
+        matches!(
+            crate::topology::trimming_tools::face_uv_curves_present(copy, f),
+            Ok(true)
+        )
+    };
+    for f in crate::topology::brep::faces(&copy, None)? {
+        if present(&copy, f) {
+            continue;
+        }
+        k.check_cancelled("topology::brep::validation::check_brep")?;
+        match crate::topology::trimming_tools::create_uv_trim_curves(k, &mut copy, f) {
+            Ok(()) if present(&copy, f) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => return standing_where_trims_lack(b),
+        }
+    }
+    Ok(Some(copy))
 }
 
 /// [`assert_valid_scoped`]; without `pointers`, its `ValidatePointers` pass is taken as
