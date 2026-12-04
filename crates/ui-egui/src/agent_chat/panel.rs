@@ -408,6 +408,16 @@ const PREVIEW_MAX: (f32, f32) = (560.0, 380.0);
 
 /// Show or hide the panel (a folded panel unfolds first).
 pub fn toggle(app: &mut SolveApp) {
+    toggle_or_reveal(app, false);
+}
+
+/// Show the panel: open, unfolded and the active one in its section. Does nothing when it shows.
+pub fn reveal(app: &mut SolveApp) {
+    toggle_or_reveal(app, true);
+}
+
+/// [`toggle`], or with `only_show` [`reveal`]: what the button does, but never hiding the panel.
+fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
     use solidcraft_engine::panels::{LayoutAction, Mutation};
 
     let shared = app.panel_runtime().filter(|_| !app.preferences.agent_chat_popped).and_then(|runtime| {
@@ -430,6 +440,9 @@ pub fn toggle(app: &mut SolveApp) {
         Some((reveal, LayoutAction::Apply { expected_revision: None, mutations }))
     });
     if let Some((reveal, action)) = shared {
+        if only_show && !reveal {
+            return;
+        }
         let was_open = app.agent_chat.open;
         if reveal {
             app.agent_chat.open = true;
@@ -441,7 +454,7 @@ pub fn toggle(app: &mut SolveApp) {
         }
         return;
     }
-    app.agent_chat.open = !app.agent_chat.open;
+    app.agent_chat.open = only_show || !app.agent_chat.open;
 }
 
 /// The tooltip of the chat's buttons: its name and shortcut.

@@ -9233,6 +9233,426 @@ fn background_tab_never_restores_revoked_plugin_grants_and_only_propagates_revok
     assert!(!app.session.plugin_state.grants.contains_key("keeper"));
 }
 
+// ---- Tab status marks ----
+
+use tab_status::{TabStatus, assistant_overview, tab_status, tab_status_for, tab_statuses};
+
+#[test]
+fn tab_status_follows_its_priority() {
+    use TabStatus::{Done, Error, NeedsAuth, Waiting, Working};
+    assert_eq!(tab_status_for(State::Busy, 2, true, true, true), Some(Waiting(2)), "approvals first");
+    assert_eq!(tab_status_for(State::Ready, 1, false, false, false), Some(Waiting(1)));
+    assert_eq!(tab_status_for(State::Busy, 0, true, true, true), Some(Working));
+    assert_eq!(tab_status_for(State::Starting, 0, false, false, false), Some(Working));
+    assert_eq!(tab_status_for(State::Failed, 0, false, false, true), Some(Error));
+    assert_eq!(tab_status_for(State::Exited, 0, false, false, true), Some(Error));
+    assert_eq!(tab_status_for(State::Ready, 0, true, false, true), Some(Error), "a stopped turn");
+    assert_eq!(tab_status_for(State::Ready, 0, false, true, true), Some(Error), "a turn that ended with an error");
+    assert_eq!(tab_status_for(State::NeedsAuth, 0, false, false, true), Some(NeedsAuth));
+    assert_eq!(tab_status_for(State::Ready, 0, false, false, true), Some(Done));
+    assert_eq!(tab_status_for(State::Off, 0, false, false, true), Some(Done));
+    assert_eq!(tab_status_for(State::Ready, 0, false, false, false), None);
+    assert_eq!(tab_status_for(State::Off, 0, false, false, false), None);
+}
+
+/// A tab whose agent was asked once, with the panel closed.
+fn tab_that_asked() -> (SolveApp, Script, egui::Context) {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.open = false;
+    send(&mut app, &ctx, "first request".into());
+    (app, script, ctx)
+}
+
+#[test]
+fn a_turn_ending_behind_leaves_a_done_mark_until_the_tab_is_shown() {
+    let (mut app, first, ctx) = tab_that_asked();
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!(app.docs.active, 1);
+    assert_eq!(tab_statuses(&app), vec![Some(TabStatus::Working), None]);
+    ended(&first, "");
+    poll(&mut app, &ctx);
+    assert!(app.docs.slot(0).unwrap().agent_chat.unread_done);
+    assert!(!app.agent_chat.unread_done);
+    assert_eq!(tab_statuses(&app), vec![Some(TabStatus::Done), None]);
+    crate::documents::switch(&mut app, 0);
+    assert!(!app.agent_chat.unread_done, "showing the tab is seeing it");
+    assert_eq!(tab_statuses(&app), vec![None, None]);
+}
+
+#[test]
+fn clicking_the_shown_tab_over_the_start_page_clears_its_done_mark() {
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.unread_done, "the panel was closed");
+    let active = app.docs.active;
+
+    // The design is already in view: its tab clicked again, or the control channel's `switch` (as a
+    // save prompt shows the tab it asks about), shows nothing new and keeps the mark.
+    app.home.open = false;
+    crate::documents::switch(&mut app, active);
+    assert!(app.agent_chat.unread_done, "a click on the tab already shown keeps the mark");
+    crate::documents::control(&mut app, &json!({"action": "switch"}));
+    assert_eq!(app.docs.active, active);
+    assert!(app.agent_chat.unread_done, "switching to the design in view keeps the mark");
+
+    // A file dialog holds the tabs as they are: nothing is shown, nothing is seen.
+    app.home.open = true;
+    app.disk_prompt = true;
+    crate::documents::switch(&mut app, active);
+    assert!(app.home.open && app.agent_chat.unread_done, "the file dialog keeps the start page and the mark");
+    app.disk_prompt = false;
+
+    // A tab that does not exist shows nothing.
+    let past = app.docs.count();
+    crate::documents::switch(&mut app, past);
+    assert!(app.agent_chat.unread_done, "no tab, nothing seen");
+
+    // The only design's tab over the start page shows it again.
+    app.home.open = true;
+    crate::documents::switch(&mut app, active);
+    assert_eq!(app.docs.active, active);
+    assert!(!app.home.open, "the tab takes the start page away");
+    assert!(!app.agent_chat.unread_done, "showing the tab again is seeing what it finished");
+    assert_eq!(tab_status(&app.agent_chat), None);
+
+    // The same with several designs: the shown one's tab, clicked without and then over the start page.
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let active = app.docs.active;
+    app.agent_chat.unread_done = true;
+    app.home.open = false;
+    crate::documents::switch(&mut app, active);
+    assert!(app.agent_chat.unread_done, "the tab already shown keeps the mark");
+    app.home.open = true;
+    crate::documents::switch(&mut app, active);
+    assert_eq!(app.docs.active, active);
+    assert!(!app.home.open && !app.agent_chat.unread_done, "its tab shows the design and what it finished");
+}
+
+#[test]
+fn a_turn_ending_in_the_shown_tab_is_unread_only_while_the_panel_is_closed() {
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.unread_done, "the panel was closed");
+    assert_eq!(tab_status(&app.agent_chat), Some(TabStatus::Done));
+    app.agent_chat.open = true;
+    poll(&mut app, &ctx);
+    assert!(!app.agent_chat.unread_done, "opening the panel is seeing it");
+
+    send(&mut app, &ctx, "second request".into());
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(!app.agent_chat.unread_done, "the panel was open as the turn ended");
+    assert_eq!(tab_status(&app.agent_chat), None);
+}
+
+#[test]
+fn a_new_turn_and_new_chat_clear_the_done_mark() {
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.unread_done);
+    send(&mut app, &ctx, "second request".into());
+    assert!(!app.agent_chat.unread_done, "a new turn starts");
+    assert_eq!(tab_status(&app.agent_chat), Some(TabStatus::Working));
+
+    app.agent_chat.unread_done = true;
+    new_chat(&mut app);
+    assert!(!app.agent_chat.unread_done);
+}
+
+#[test]
+fn a_stopped_failed_or_discarded_end_is_not_a_done_mark() {
+    for reason in ["cancelled", "error", "auth"] {
+        let (mut app, script, ctx) = tab_that_asked();
+        ended(&script, reason);
+        poll(&mut app, &ctx);
+        assert!(!app.agent_chat.unread_done, "{reason}");
+    }
+    // An error end is shown as an error until the task is continued.
+    let (mut app, script, ctx) = tab_that_asked();
+    ended(&script, "error");
+    poll(&mut app, &ctx);
+    assert_eq!(tab_status(&app.agent_chat), Some(TabStatus::Error));
+
+    // New chat while a message runs: the late end of the old one is not reported.
+    let (mut app, script, ctx) = tab_that_asked();
+    new_chat(&mut app);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(!app.agent_chat.unread_done, "discarded end");
+}
+
+#[test]
+fn disconnecting_a_tab_clears_its_done_mark() {
+    let mut chat = chat();
+    chat.unread_done = true;
+    let mut session = solidcraft_engine::Session::default();
+    chat.disconnect_document(&mut session, false);
+    assert!(!chat.unread_done);
+}
+
+#[test]
+fn the_done_mark_travels_with_the_conversation() {
+    let mut a = chat();
+    a.unread_done = true;
+    let mut b = chat();
+    a.swap_document(&mut b);
+    assert!(!a.unread_done && b.unread_done);
+    a.swap_document(&mut b);
+    assert!(a.unread_done && !b.unread_done);
+}
+
+#[test]
+fn a_shared_conversation_marks_only_the_shown_tab() {
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.agent_chat.unread_done = true;
+    app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    assert_eq!(tab_statuses(&app), vec![None, Some(TabStatus::Done)], "the other tab's dot would repeat the shared one");
+    app.preferences.agent_shared_session = false;
+    assert_eq!(tab_statuses(&app), vec![Some(TabStatus::Done), Some(TabStatus::Done)]);
+    app.preferences.ai_features = false;
+    assert_eq!(tab_statuses(&app), vec![None, None], "the Assistant is off");
+    assert!(assistant_overview(&app).entries.is_empty());
+}
+
+#[test]
+fn the_overview_counts_and_sorts_the_tabs_by_urgency() {
+    let (mut app, _script, _ctx) = app_with_script();
+    for _ in 0..3 {
+        crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    }
+    assert_eq!((app.docs.count(), app.docs.active), (4, 3));
+    app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    app.docs.slot_mut(1).unwrap().agent_chat.unread_done = true;
+    app.docs.slot_mut(2).unwrap().agent_chat.state = Some(State::Failed);
+    app.agent_chat.items.push(Item::Permission { key: 1, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+
+    let overview = assistant_overview(&app);
+    let order: Vec<(usize, Option<TabStatus>, bool)> = overview.entries.iter().map(|e| (e.index, e.status, e.active)).collect();
+    assert_eq!(
+        order,
+        vec![
+            (3, Some(TabStatus::Waiting(1)), true),
+            (0, Some(TabStatus::Working), false),
+            (2, Some(TabStatus::Error), false),
+            (1, Some(TabStatus::Done), false),
+        ]
+    );
+    assert_eq!((overview.busy_tabs, overview.waiting_total, overview.unread_done_tabs), (1, 1, 1));
+    assert!(overview.background_active);
+
+    // The shown tab is listed even without a status, after the others.
+    app.agent_chat.items.clear();
+    let overview = assistant_overview(&app);
+    let order: Vec<(usize, Option<TabStatus>)> = overview.entries.iter().map(|e| (e.index, e.status)).collect();
+    assert_eq!(order, vec![(0, Some(TabStatus::Working)), (2, Some(TabStatus::Error)), (1, Some(TabStatus::Done)), (3, None)]);
+    assert_eq!(overview.waiting_total, 0);
+
+    // Nothing behind: nothing to look at.
+    app.docs.slot_mut(0).unwrap().agent_chat.state = None;
+    app.docs.slot_mut(1).unwrap().agent_chat.unread_done = false;
+    app.docs.slot_mut(2).unwrap().agent_chat.state = None;
+    let overview = assistant_overview(&app);
+    assert!(!overview.background_active);
+    assert_eq!(overview.entries.len(), 1);
+    assert!(overview.entries[0].active && overview.entries[0].status.is_none());
+}
+
+// ---- The Assistant button's mark and overview card ----
+
+#[test]
+fn the_assistant_button_mark_follows_its_priority() {
+    use crate::ui_kit::AssistantEntryState as Mark;
+    use overview::state_for;
+    assert_eq!(state_for(AssistantMark::Busy, 2, 3, true, 1, true, true), Mark::Waiting(2), "approvals first, in every design");
+    assert_eq!(state_for(AssistantMark::Busy, 0, 2, false, 1, true, true), Mark::BusyCount(2), "several work");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 1, true, 0, false, false), Mark::BusyCount(1), "one works in another design");
+    assert_eq!(state_for(AssistantMark::Busy, 0, 1, false, 0, false, false), Mark::Busy, "only the shown design works: the spinner stays");
+    assert_eq!(state_for(AssistantMark::Busy, 0, 1, false, 1, false, false), Mark::Busy, "the spinner wins over a finished turn elsewhere");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 0, true, true), Mark::Stopped, "a failure in any design");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 0, false, true), Mark::NeedsAuth, "a sign-in any design needs");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 2, true, true), Mark::Stopped, "a failure wins over a finished turn");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 2, false, true), Mark::NeedsAuth, "a sign-in wins over a finished turn");
+    assert_eq!(state_for(AssistantMark::Ready, 0, 0, false, 2, false, false), Mark::UnreadDone, "a finished turn nobody saw");
+    for (mark, expected) in [
+        (AssistantMark::Quiet, Mark::Quiet),
+        (AssistantMark::Ready, Mark::Ready),
+        (AssistantMark::Busy, Mark::Busy),
+        (AssistantMark::NeedsAuth, Mark::NeedsAuth),
+        (AssistantMark::NoDesign, Mark::NeedsAuth),
+        (AssistantMark::Stopped, Mark::Stopped),
+        (AssistantMark::Waiting(3), Mark::Waiting(3)),
+    ] {
+        assert_eq!(state_for(mark, 0, 0, false, 0, false, false), expected, "{mark:?}");
+    }
+}
+
+#[test]
+fn the_assistant_button_counts_the_designs_that_work() {
+    use crate::ui_kit::AssistantEntryState as Mark;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Quiet);
+    h.app.agent_chat.state = Some(State::Busy);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Busy, "the shown design alone: the spinner");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::BusyCount(2));
+    h.app.agent_chat.state = None;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::BusyCount(1), "one works behind");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = None;
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::UnreadDone);
+    // A failure or a sign-in in any design shows on the button, before a finished turn nobody saw.
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = false;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Quiet);
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Failed);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "one design's agent failed");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::NeedsAuth);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::NeedsAuth, "one design's agent needs a sign-in");
+    h.app.agent_chat.unread_done = true;
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::NeedsAuth, "the sign-in behind wins over the shown design's finished turn");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Failed);
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the failure behind wins over the shown design's finished turn");
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::NeedsAuth);
+    h.app.agent_chat.unread_done = false;
+    h.app.agent_chat.unfinished = Some(("make a plate".into(), false, None, Vec::new()));
+    assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the shown design's turn ended with an error");
+}
+
+/// The pointer rests on `at` for a few frames.
+fn hover_at(h: &mut crate::scenario::Harness, at: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frames(2);
+}
+
+#[test]
+fn hovering_the_assistant_button_lists_the_designs_and_a_row_opens_that_design() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    h.app.agent_chat.open = false;
+    h.frames(3);
+    assert!(rect_of("assistant:popover").is_none(), "no card before the pointer comes");
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    hover_at(&mut h, button);
+    let card = rect_of("assistant:popover").expect("a finished turn behind: resting on the button opens the overview");
+    assert!(card.width() <= 260.0 + 0.5, "{card:?}");
+    assert!(!h.app.agent_chat.open, "the panel is left alone");
+    for index in 0..2 {
+        let row = rect_of(&format!("assistant:popover:tab:{index}")).unwrap_or_else(|| panic!("a row for design {index}"));
+        assert!(card.contains_rect(row), "row {index} {row:?} is in the card {card:?}");
+    }
+    let row = handle_at("assistant:popover:tab:0").unwrap();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.docs.active, 0, "the row shows its design");
+    assert!(h.app.agent_chat.open, "and opens the Assistant there");
+    assert!(!h.app.agent_chat.unread_done && tab_statuses(&h.app) == vec![None, None], "what it finished is seen");
+    assert!(rect_of("assistant:popover").is_none(), "the card closes");
+}
+
+#[test]
+fn right_clicking_the_assistant_button_still_opens_the_app_bar_item_menu() {
+    use crate::context_menu::Target;
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.agent_chat.open = false;
+    h.frames(3);
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    click_at(&mut h, button, egui::PointerButton::Secondary);
+    h.frames(2);
+    assert!(h.app.viewport.context_menu.is_some(), "a right click opens the bar's item menu");
+    assert_eq!(h.app.menu.target, Target::AppBar { id: Some("assistant".into()) });
+    assert!(!h.app.agent_chat.open, "the panel is left alone");
+    crate::context_menu::close(&mut h.app);
+    h.app.menu.target = Target::default();
+
+    // Also while the overview card shows: the card gives way to the menu.
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_some(), "a design works behind: the card shows on hover");
+    click_at(&mut h, button, egui::PointerButton::Secondary);
+    h.frames(2);
+    assert!(h.app.viewport.context_menu.is_some(), "the right click still opens the bar's item menu");
+    assert_eq!(h.app.menu.target, Target::AppBar { id: Some("assistant".into()) });
+    assert!(rect_of("assistant:popover").is_none(), "and the card gives way");
+    assert!(!h.app.agent_chat.open, "the panel is left alone");
+    // While the menu is open, the pointer leaving and coming back does not bring the card over it.
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    hover_at(&mut h, button);
+    assert!(h.app.viewport.context_menu.is_some(), "the menu is still open");
+    assert!(rect_of("assistant:popover").is_none(), "the card stays away while the menu is open");
+}
+
+#[test]
+fn hovering_the_assistant_button_shows_the_overview_only_when_there_is_something_to_see() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.agent_chat.open = false;
+    h.frames(3);
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_none(), "one quiet design has nothing to list");
+
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    hover_at(&mut h, button);
+    let card = rect_of("assistant:popover").expect("a design works behind: the card opens on hover");
+    let row = handle_at("assistant:popover:tab:0").expect("the working design's row");
+    // The card stays while the pointer crosses the gap and rests on it.
+    hover_at(&mut h, egui::pos2(button.x, card.top() - 2.0));
+    assert!(rect_of("assistant:popover").is_some(), "the gap between button and card keeps it open");
+    hover_at(&mut h, row);
+    assert!(rect_of("assistant:popover").is_some(), "the card keeps itself open under the pointer");
+    hover_at(&mut h, egui::pos2(5.0, 200.0));
+    assert!(rect_of("assistant:popover").is_none(), "it closes when the pointer leaves");
+
+    // A left click is still the instant toggle.
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_some());
+    click_at(&mut h, button, egui::PointerButton::Primary);
+    h.frames(1);
+    assert!(h.app.agent_chat.open, "the click opened the panel");
+    assert!(rect_of("assistant:popover").is_none(), "and the card gave way");
+}
+
+#[test]
+fn a_row_for_the_shown_design_leaves_the_start_page_and_opens_the_assistant() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+    h.app.agent_chat.open = false;
+    // A finished turn behind makes the card worth showing.
+    h.app.docs.slot_mut(0).unwrap().agent_chat.unread_done = true;
+    h.frames(3);
+    h.app.home.open = true;
+    h.frames(2);
+    let button = handle_at("titlebar:assistant").expect("the Assistant button");
+    hover_at(&mut h, button);
+    assert!(rect_of("assistant:popover").is_some(), "the card opens over the start page");
+    let row = handle_at("assistant:popover:tab:1").expect("the shown design is listed");
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    h.frames(2);
+    assert_eq!(h.app.docs.active, 1, "the design stays the shown one");
+    assert!(!h.app.home.open, "its row takes the start page away, as its tab does");
+    assert!(h.app.agent_chat.open, "and opens the Assistant");
+}
+
 /// In shared-session mode (`agent_shared_session == true`), opening a STEP/design with
 /// `doc.open {new_tab: true}`, inspecting the newly opened tab, returning to the original tab via
 /// `document.activate`, and editing there keeps one active turn with intact per-tab undo.
