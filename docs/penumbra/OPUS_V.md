@@ -52,3 +52,19 @@ is still exposing optical-boundary ambiguities and is intentionally refused.
 The pilot image and EXR remain private; the repository contains no original
 CAD asset, retained coordinates, renderer captures of the full private project
 or material-identifying data.
+
+The same full-scene compatibility composition subsequently completed at
+768×432 and 12 samples per pixel on Radeon, with verified finite PNG and
+raw Float32 EXR. The experiment corrected distinct failure modes before
+the successful run: an exposed carrier underside mistaken for a shared
+optical interface, a nominally wrong-orientation self-hit only at a retained
+shared mesh edge, the artificial seam between coplanar support triangles,
+the duplicate geometric event on the two sides of the actual bonded plane,
+and screen-space edge rounding that lost the first intersection of a
+distant curved lens (the independent exact witness found both entry and
+exit). The compensated path only replaces the uncertain intersection
+calculation; diagnostic errors are not dropped from the image.
+
+This still qualifies only the expressly named compatibility trial, not the
+unmodified source render settings, a production contact material, or final
+quality. Wider raster and higher sample-count runs remain acceptance tests.

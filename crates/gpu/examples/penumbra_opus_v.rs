@@ -151,7 +151,7 @@ fn chicane_shot(v: &Value, through_glass: bool) -> R<(ProductScene, Camera, JobO
     Ok((vehicle::scene(scene.meshes), camera, options))
 }
 
-fn style_groups(v: &Value, phase: f64) -> R<Vec<(String, ProductScene)>> {
+fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductScene)>> {
     let mut groups = Vec::new();
     for (name, offset) in [
         ("optical", Vec3::new(-1040., -105., 15.)),
@@ -183,7 +183,7 @@ fn style_groups(v: &Value, phase: f64) -> R<Vec<(String, ProductScene)>> {
     groups.push(("vehicle".into(), race));
     groups.push((
         "backdrop".into(),
-        vehicle::scene(vehicle::checkerboard(-90., 0., -47., 110., 28, 18)?),
+        vehicle::scene(vehicle::checkerboard(-90., 0., floor_z, 110., 28, 18)?),
     ));
     let unique: BTreeSet<_> = groups
         .iter()
@@ -275,7 +275,7 @@ fn render_extensions(v: &Value, out: &Path) -> R<()> {
         }
     }
     let addition = vehicle::scene(
-        style_groups(v, 0.35)?
+        style_groups(v, 0.35, -47.)?
             .into_iter()
             .flat_map(|(_, s)| s.meshes)
             .collect(),
@@ -371,7 +371,15 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     let old_looks = serde_json::to_value(&original.doc.appearances)?;
     let old_render = serde_json::to_value(&original.doc.render)?;
     let mut new_doc = (*original.doc).clone();
-    let additions = style_groups(v, 0.35)?;
+    let [_, _, base_floor]: [f64; 3] =
+        serde_json::from_value(source_scene["bounds"]["min"].clone())?;
+    if !base_floor.is_finite() {
+        return Err("benchmark source has no finite bottom bound".into());
+    }
+    // Keep the new stage floor below the actual preserved assembly; it
+    // must not cover lower native parts or create a synthetic intersection.
+    let floor_z = (-47.0_f64).min(base_floor - 2.0);
+    let additions = style_groups(v, 0.35, floor_z)?;
     let mut extra_names = BTreeSet::new();
     let mut optical_new = BTreeMap::new();
     let mut coatings = BTreeMap::new();
