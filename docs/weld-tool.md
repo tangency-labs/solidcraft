@@ -48,12 +48,12 @@ Values are length expressions, evaluated once and stored in millimetres.
 Tack `n` is a unitless positive integer stored as a number (maximum 100000).
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 
-`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, and
-`area`. Each entry is either `{"point":[x,y,z]}`, or
+`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area` and
+`backing` (one face: the backing strip under a butt weld with a backing root). Each entry is either `{"point":[x,y,z]}`, or
 `{"edge":[x,y,z],"body":"Body1","index":0}` (use `face` for a face).
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
-groove/area groups and an edge in the other groups. References must
+groove/area/backing groups and an edge in the other groups. References must
 identify existing exact topology; these are saved references, with no automatic
 reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
@@ -73,7 +73,9 @@ automation target and its tooltip; saving a bead keeps the tool open.
 Butt `groove` is `square`, `v` (default), `bevel`, `u`, `j`, `y`, `hy`, `x`
 or `k`. Only square and V have supported symbols; other grooves save a null
 symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
-(requires `s`). `root` is `as_welded` (default), `melt_through` or `backing_run`.
+(requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,
+`backing_permanent` (a backing strip left in place, ISO 2553 `M`) or
+`backing_removable` (taken off after welding, `MR`).
 Root treatment and cap height are shown in the sketch; the geometry symbol
 record cannot express them. `root_gap` is optional, non-negative millimetres;
 `add_fillet` defaults to false. Those settings have no bead-solid effect yet.
@@ -101,8 +103,9 @@ welds, surfacing layers, closed-path all-around detection, type-specific face
 icons, revised looks/icons and floating-weld reference planes. `penetration_shown`
 is a saved display flag; viewport penetration is a later job.
 
-`process` is optional ISO 4063 text (1–3 ASCII digits, e.g. `"135"`), always used
-as the supported symbol's tail. The panel filters processes by type and derives
+`process` is optional ISO 4063 text: 1–3 ASCII digits (`"135"`, group `"13"`),
+an optional variant (`"131-D"`), several joined by `+` for a hybrid (`"522+15"`); it is
+always used as the supported symbol's tail. The panel filters processes by type and derives
 display texture from the number; texture is not saved. Process defaults are
 135, 135, 141, 135, 21, 22, 78, 135, 135 in the type order above.
 
@@ -120,3 +123,26 @@ accepting length expressions). Pitch is centre to centre. Supported chain fillet
 write spans into the symbol; single spans, staggered spans, butt spans and spans
 outside the geometry annotation bounds remain saved without symbol intermittency.
 Use the Pattern tool to repeat spot welds.
+
+Manufacturing data, all optional and saved only when set: `position` (ISO 6947
+main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
+`ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`
+(`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
+most 100, plus a `note`), `tail_text` and `filler` (designation). Texts are one
+plain line (WPS 64, filler 128, tail text and NDT note 256 bytes).
+
+Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
+(at most 16 bytes, unique, never `W<number>`) shown in place of its number;
+renumbering gives W1…Wn in creation order and keeps labels.
+
+Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
+returns where a weld can run between them, from planar faces and straight edges:
+inside corners (an edge of one part on a face of the other: T, corner and lap joints)
+and flush joints (an edge of each side by side, the faces beside them flush: butt and
+edge joints), each with its faces, its straight run and the signed gap at the run's
+ends (negative where the parts overlap). It proposes no weld type. The default reach is
+5 mm. Curved faces and edges are not searched yet. Two plates set edge to edge give two
+joints along their common line, the inside and the outside corner, each once. With more
+than two parts picked, `weld_joints::find_joints_among` cuts each run where another of
+the picked parts stands on it (a plate standing in a wall's corner, a gusset), so no run
+goes through a third part.

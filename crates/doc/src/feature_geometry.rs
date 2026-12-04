@@ -77,7 +77,8 @@ impl FeatureKind {
     /// the stored one (#16661). A field this lists but the kind has no point in is harmless.
     pub fn face_point_fields(&self) -> &'static [&'static str] {
         match self {
-            FeatureKind::Shell { .. }
+            FeatureKind::Fillet { .. }
+            | FeatureKind::Shell { .. }
             | FeatureKind::Draft { .. }
             | FeatureKind::OffsetFace { .. }
             | FeatureKind::DeleteFace { .. }
@@ -90,6 +91,7 @@ impl FeatureKind {
             FeatureKind::SplitFace { .. } => &["faces", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
             FeatureKind::SurfaceTrim { .. } => &["tool"],
+            FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => &["a", "b"],
             FeatureKind::Hole { .. } => &["position", "to"],
             FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
@@ -111,7 +113,8 @@ impl FeatureKind {
     /// that body.
     pub fn face_body(&self) -> Option<&str> {
         match self {
-            FeatureKind::Shell { body, .. }
+            FeatureKind::Fillet { body, .. }
+            | FeatureKind::Shell { body, .. }
             | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }
             | FeatureKind::Dogbone { body, .. }
@@ -153,6 +156,27 @@ impl FeatureKind {
         }
         let index = if slot == 0 { 0 } else { slot.checked_sub(usize::from(has_up_to))? };
         target_bodies.get(index).map(AsRef::as_ref)
+    }
+
+    /// Whether face point `slot` of a Thread picks a face to thread (its first face and each
+    /// added one), not its optional Up To face.
+    pub fn thread_face_slot(&self, slot: usize) -> bool {
+        let FeatureKind::Thread { up_to, .. } = self else { return false };
+        !(slot == 1 && matches!(up_to, Some(crate::ThreadLimit::Face(_))))
+    }
+
+    /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
+    /// target faces, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
+    /// named, and found again, on that body only.
+    pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
+        match self {
+            FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
+                0 => Some(a.body.0.as_str()),
+                1 => Some(b.body.0.as_str()),
+                _ => None,
+            },
+            _ => self.thread_target_body(slot),
+        }
     }
 
     /// The feature's profile selections, each with its sketch.

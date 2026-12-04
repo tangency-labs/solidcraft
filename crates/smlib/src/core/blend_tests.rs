@@ -177,7 +177,7 @@ fn case(name: &str) -> Case {
         }
         // A 20 mm cube with a hole of radius 5 along z whose wall touches the face y = 0 along
         // x = 10 (#1390): a 3 mm chamfer of the hole's top rim runs out of that face where the
-        // rim meets it tangentially, a vertex no blend corner handles. The tangent chain the app
+        // rim meets it tangentially: the top face narrows to a point at (10, 0, 20). The tangent chain the app
         // blends is picked: the rim at 135° and 315° round the hole (away from the cylinder's
         // seam at 0° and the face at 270°), and the two pieces of the top's front edge, which the
         // rim runs on tangentially into at (10, 0, 20).
@@ -190,7 +190,7 @@ fn case(name: &str) -> Case {
                     vec![[10.0 - d, 5.0 + d, 20.0], [10.0 + d, 5.0 - d, 20.0], [5.0, 0.0, 20.0], [15.0, 0.0, 20.0]],
                     3.0,
                 ),
-                Expect::Fails(Error::CornerUnsupported { why: None, at: None }),
+                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]) }),
             )
         }
         // √3 from all three edges at the corner (0, 0, 10).
@@ -374,13 +374,15 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
     let rim = |r: f64, z: f64| [r * 100f64.to_radians().cos(), r * 100f64.to_radians().sin(), z];
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Body, Blend, Vec<[f64; 3]>, f64, R, K, [f64; 2])> = vec![
-        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top
+        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top; r 8.0001
+        // reaches 0.14° past it (within the 0.5° angle tolerance), so it does not roll onto the
+        // wall's top edge (r 9 builds by edge contact per wr696_fit_sizes) and still refuses
         (
             "l_wall",
             union(Shape::Box([0.0; 3], [20.0, 20.0, 2.0]), Shape::Box([0.0; 3], [2.0, 20.0, 10.0])),
             Blend::Round,
             vec![[2.0, 10.0, 2.0]],
-            9.0,
+            8.0001,
             R::RailLeavesFace,
             K::Radius,
             [7.98, 8.0],

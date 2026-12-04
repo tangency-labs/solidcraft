@@ -68,7 +68,7 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
             let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
             picture.texture = Some(ctx.load_texture("background-picture", image, options));
         }
-        Some(Err(error)) => app.set_status(format!("{}: {error}", solidcraft_ui_text::tr("prefs.background_unreadable")), true),
+        Some(Err(error)) => app.set_status(format!("{}: {error}", tr!("prefs.background_unreadable")), true),
         None => {}
     }
     if let Some(texture) = &picture.texture {
@@ -158,6 +158,15 @@ pub fn supported_msaa_samples(
 }
 
 pub use solidcraft_viewport_egui::{WindowDevice, watch_window, window_device};
+
+/// From the moment the host has the window's device: a GPU error no error scope catches is logged
+/// and noted ([`report_gpu_error`]), never wgpu's default handler, which panics and would close
+/// the app. The 3D view's setup installs the same handler again later
+/// (`solidcraft_viewport_egui::build`); before this, only egui's own startup pipelines ran.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn log_window_errors(rs: &egui_wgpu::RenderState) {
+    solidcraft_viewport_egui::log_uncaptured_errors(&rs.device, report_gpu_error);
+}
 pub use solidcraft_viewport_gpu::DeviceLost;
 
 /// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of
@@ -175,12 +184,56 @@ pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuSequence {
+    seq: solidcraft_viewport_gpu::capture::CaptureSequence,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl solidcraft_engine::capture::Sequence for GpuSequence {
+    fn render(
+        &mut self,
+        cam: &solidcraft_viewport::Camera,
+        motions: &[solidcraft_engine::capture::SlotMotion],
+    ) -> Result<solidcraft_engine::capture::Picture, String> {
+        let renderer = self.seq.renderer();
+        sequence_result(self.seq.render(cam, motions), renderer, self.seq.is_transparent())
+    }
+}
+
+/// Whether a captured RGBA buffer holds only zero-alpha pixels.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_all_transparent_rgba(rgba: &[u8]) -> bool {
+    !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0)
+}
+
+/// Validates one frame returned by [`CaptureSequence::render`], rejecting device loss and
+/// all-zero-alpha readbacks on opaque sequences so the caller can fall back per frame.
+#[cfg(not(target_arch = "wasm32"))]
+fn sequence_result(
+    captured: solidcraft_viewport_gpu::Result<Vec<u8>>,
+    renderer: &'static str,
+    transparent: bool,
+) -> Result<solidcraft_engine::capture::Picture, String> {
+    let rgba = captured.map_err(|e| e.to_string())?;
+    if !transparent && is_all_transparent_rgba(&rgba) {
+        log::warn!("GPU sequence frame was fully transparent; falling back to per-frame renderer");
+        return Err("GPU picture was fully transparent".into());
+    }
+    Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+}
+
 /// Draw this process's headless pictures with `capturer`; once its device is lost (the graphics
 /// driver was reset, #4172) the CPU rasterizer draws them, so saving still writes a thumbnail.
 #[cfg(not(target_arch = "wasm32"))]
 fn install_capturer(capturer: solidcraft_viewport_gpu::capture::Capturer) {
     let capturer = std::sync::Arc::new(capturer);
+    let for_seq = std::sync::Arc::clone(&capturer);
     solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| picture(&capturer, scene, cam, w, h)));
+    solidcraft_engine::capture::install_sequence(std::sync::Arc::new(move |scene, w, h| {
+        let seq = for_seq.begin_sequence(scene, w, h).map_err(|e| e.to_string())?;
+        Ok(Some(Box::new(GpuSequence { seq })))
+    }));
 }
 
 /// `scene` drawn by `capturer`, or by the CPU rasterizer if the device is lost or the picture is invisible.
@@ -205,7 +258,7 @@ fn picture_result(
     match captured {
         // Capturer draws an opaque backdrop before the model. An entirely transparent picture
         // cannot be a successful capture, even when the readback reports no error (#15986).
-        Ok(rgba) if !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) => {
+        Ok(rgba) if is_all_transparent_rgba(&rgba) => {
             log::warn!("GPU picture was fully transparent; drawing it with the CPU rasterizer");
             Ok(cpu())
         }
@@ -219,6 +272,7 @@ fn picture_result(
 /// picture says so. The app uses it when its device cannot draw pictures; the web app always
 /// does, since a browser cannot wait for the GPU to hand a picture back.
 pub fn install_cpu_picture_renderer() {
+    solidcraft_engine::capture::clear_sequence();
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| Ok(cpu_picture(scene, cam, w, h))));
 }
 
@@ -247,6 +301,20 @@ mod cpu_picture_tests {
         assert_eq!(&p.rgba[..4], &[0, 0, 0, 0], "a corner is clear");
         let centre = (32 * 64 + 32) * 4;
         assert_eq!(p.rgba[centre + 3], 255, "the part is opaque");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sequence_result_rejects_opaque_transparent_and_device_lost() {
+        let transparent_buf = vec![0u8; 4 * 4 * 4];
+        let err_opaque = super::sequence_result(Ok(transparent_buf.clone()), "gpu", false).err().unwrap();
+        assert!(err_opaque.contains("transparent"), "{err_opaque}");
+
+        let ok_transparent = super::sequence_result(Ok(transparent_buf), "gpu", true).unwrap();
+        assert_eq!(ok_transparent.renderer, "gpu");
+
+        let err_lost = super::sequence_result(Err(solidcraft_viewport_gpu::GpuError::DeviceLost), "gpu", false).err().unwrap();
+        assert!(!err_lost.is_empty());
     }
 }
 
@@ -479,18 +547,25 @@ fn offscreen_starting() -> std::sync::MutexGuard<'static, ()> {
 /// unset) wgpu's default adapter, as before; under `hardware` or `software` the one
 /// `solidcraft_viewport_gpu::select` picks for headless pictures of that tier, so `software` keeps the
 /// tests off the hardware GPU; under `cpu`, as for pictures, none. `None` when none qualifies.
+///
+/// The test process lists its adapters once (`select::native_adapters`), and asks wgpu for its
+/// default one once: a test that listed them again while other tests drew crashed the process
+/// inside the Vulkan loader (#18368).
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn offscreen_adapter(policy: solidcraft_viewport_gpu::select::Policy) -> Option<wgpu::Adapter> {
-    use solidcraft_viewport_gpu::select::Policy;
-    let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
-    desc.backends = offscreen_backends();
-    let instance = solidcraft_viewport_gpu::select::start_instance(desc);
+    use solidcraft_viewport_gpu::select::{self, Policy};
     match policy {
-        Policy::Auto => pollster::block_on(instance.request_adapter(&Default::default())).ok(),
-        Policy::Hardware | Policy::Software => {
-            let found = pollster::block_on(instance.enumerate_adapters(offscreen_backends()));
-            solidcraft_viewport_gpu::select::pick_among(found, policy).map(|(adapter, _)| adapter)
+        Policy::Auto => {
+            static DEFAULT: std::sync::Mutex<Option<wgpu::Adapter>> = std::sync::Mutex::new(None);
+            let mut default = DEFAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if default.is_none() {
+                let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
+                desc.backends = offscreen_backends();
+                *default = pollster::block_on(select::start_instance(desc).request_adapter(&Default::default())).ok();
+            }
+            default.clone()
         }
+        Policy::Hardware | Policy::Software => select::pick_among(select::native_adapters(), policy).map(|(adapter, _)| adapter),
         Policy::Cpu => None,
     }
 }
@@ -1475,8 +1550,14 @@ mod tests {
                 s.animation_time = 0.0;
             });
             let choices = [
-                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading) },
-                SearchChoice { value: "two", label: "Two", tip: "Second choice detail", group: (target != "heading").then_some("Other") },
+                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading), ..Default::default() },
+                SearchChoice {
+                    value: "two",
+                    label: "Two",
+                    tip: "Second choice detail",
+                    group: (target != "heading").then_some("Other"),
+                    ..Default::default()
+                },
             ];
             let mut widget = egui::Id::NULL;
             let mut time = 0.0;
@@ -1512,6 +1593,7 @@ mod tests {
                                     note: Some(&note),
                                     open_group: None,
                                     enabled: true,
+                                    ..Default::default()
                                 },
                             );
                             widget = result.response.id;

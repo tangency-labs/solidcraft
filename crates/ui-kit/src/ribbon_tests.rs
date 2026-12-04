@@ -3,7 +3,10 @@
 use super::*;
 
 fn sizes(buttons: &[usize]) -> Vec<PanelSize> {
-    buttons.iter().map(|&b| PanelSize { buttons: vec![ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH }; b] }).collect()
+    buttons
+        .iter()
+        .map(|&b| PanelSize { buttons: vec![ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH }; b], gallery: false })
+        .collect()
 }
 
 fn used_with_more(plans: &[Plan]) -> f32 {
@@ -59,6 +62,7 @@ fn panels_fill_the_room_they_have_at_every_width() {
                         min_width: BUTTON_MIN_WIDTH,
                     })
                     .collect(),
+                gallery: false,
             })
             .collect();
         let mut last: Option<(f32, usize)> = None;
@@ -101,6 +105,7 @@ fn variable_width_buttons_narrow_before_rightmost_equal_panels_lose_buttons() {
             ButtonSize { width: 63.0, min_width: BUTTON_MIN_WIDTH },
             ButtonSize { width: 54.0, min_width: BUTTON_MIN_WIDTH },
         ],
+        gallery: false,
     }];
     let full = used(&panels.iter().map(Plan::full).collect::<Vec<_>>());
     let narrow = fit(&panels, full - 1.0);
@@ -124,6 +129,7 @@ fn constraint_gallery_stays_fixed_and_hands_all_cells_to_the_menu_together() {
             ButtonSize { width: BUTTON_MAX_WIDTH, min_width: BUTTON_MIN_WIDTH },
             ButtonSize { width: GALLERY_WIDTH, min_width: GALLERY_WIDTH },
         ],
+        gallery: false,
     }];
     let minimum = panel_width(&[BUTTON_MIN_WIDTH, GALLERY_WIDTH]) + PANEL_GAP;
     let narrow = fit(&panels, minimum);
@@ -131,6 +137,61 @@ fn constraint_gallery_stays_fixed_and_hands_all_cells_to_the_menu_together() {
     assert_eq!(narrow[0].widths, [BUTTON_MIN_WIDTH, GALLERY_WIDTH]);
     let collapsed = fit(&panels, minimum - 1.0);
     assert_eq!((collapsed[0].fit, collapsed[0].shown), (Fit::Collapsed, 1));
+}
+
+/// The standard ribbon's constraint gallery is the panel's last button, as before #6165: it goes
+/// to the drop-down before any large button does.
+#[test]
+fn standard_gallery_goes_before_the_large_buttons() {
+    let large = ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let gallery = ButtonSize { width: GALLERY_WIDTH, min_width: GALLERY_WIDTH };
+    let panels = vec![PanelSize { buttons: vec![large, large, large, gallery], gallery: false }];
+    let full = used(&panels.iter().map(Plan::full).collect::<Vec<_>>());
+    let short = fit(&panels, full - 1.0);
+    assert_eq!((short[0].shown, short[0].gallery_shown()), (3, false));
+    assert_eq!(short[0].visible(), [BUTTON_MIN_WIDTH; 3]);
+}
+
+/// #6165: a panel keeps its gallery and one large button while its other large buttons go to
+/// the drop-down, and every large button that can go goes before any gallery does.
+#[test]
+fn galleries_stay_while_large_buttons_go_to_the_drop_down() {
+    let large = ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let width = gallery_width(12, true, true);
+    assert_eq!(width, 102.0);
+    assert_eq!(gallery_width(6, true, false), GALLERY_WIDTH);
+    let gallery = ButtonSize { width, min_width: width };
+    let panels =
+        vec![PanelSize { buttons: vec![large, large, large, gallery], gallery: true }, PanelSize { buttons: vec![large, large], gallery: false }];
+    let full = used(&panels.iter().map(Plan::full).collect::<Vec<_>>());
+    // A little short: the gallery panel's last large button goes, its gallery stays.
+    let short = fit(&panels, full - 1.0);
+    assert_eq!((short[0].shown, short[0].gallery_shown()), (3, true));
+    assert_eq!(short[0].visible(), [BUTTON_MIN_WIDTH, BUTTON_MIN_WIDTH, width]);
+    // Shorter: every large button that can go goes before any gallery does.
+    let room = panel_width(&[BUTTON_MIN_WIDTH, width]) + COLLAPSED_WIDTH + 2.0 * PANEL_GAP;
+    let tight = fit(&panels, room);
+    assert_eq!((tight[0].shown, tight[0].gallery_shown()), (2, true));
+    assert_eq!(tight[1].fit, Fit::Collapsed);
+    // Shorter still: the last large button goes, and the gallery stays on its own.
+    let alone = fit(&panels, room - 1.0);
+    assert_eq!((alone[0].fit, alone[0].shown, alone[0].gallery_shown()), (Fit::Buttons, 1, true));
+    assert_eq!(alone[0].visible(), [width]);
+    // Narrower than the gallery: the panel collapses.
+    let room = panel_width(&[width]) + COLLAPSED_WIDTH + 2.0 * PANEL_GAP;
+    assert_eq!(fit(&panels, room)[0].fit, Fit::Buttons);
+    assert_eq!(fit(&panels, room - 1.0)[0].fit, Fit::Collapsed);
+}
+
+/// The small-icon ribbon fills its galleries column by column, three rows under labels.
+#[test]
+fn small_icon_galleries_fill_column_by_column() {
+    let at = pos2(0.0, 0.0);
+    let cell = |i| gallery_cell(at, i, true, true).min;
+    assert_eq!([cell(0), cell(1), cell(2), cell(3)], [pos2(0.0, 3.0), pos2(0.0, 24.0), pos2(0.0, 45.0), pos2(26.0, 3.0)]);
+    // The standard gallery keeps its rows: the default six 3 x 2, read row by row.
+    assert_eq!(gallery_cell(at, 3, true, false).min, pos2(0.0, 29.0));
+    assert!(section_height(true) < section_height(false));
 }
 
 const HANDLES: Handles<'static> = Handles {
@@ -233,6 +294,7 @@ impl RowRig {
                 group("B", vec![button("b.on", true), button("b.off", false)]),
             ],
             labels: true,
+            small_icons: false,
             accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
             exit: false,
             reveal: None,
@@ -494,6 +556,32 @@ fn buttons_are_dropped_before_a_button_at_a_groups_end_or_removed_off_the_row() 
     assert_eq!(*rig.removed.borrow(), ["b.on"]);
 }
 
+#[test]
+fn button_icons_fill_the_room_around_them_without_reaching_the_label() {
+    // The icons are drawn in the room around them (#22061), larger than the 26 and 30 points they
+    // were, and the exit button takes the same room as the rest.
+    assert!(button_icon_side(true) > 26.0, "a labelled button's icon is larger than it was");
+    assert!(button_icon_side(false) > 30.0, "an icon-only button's icon is larger than it was");
+    // Above a label the icon, centred 16 points down, ends before the label starts where it is
+    // painted, a two-line label too (raised to fit the button); in an icon-only button it fits
+    // the button's height.
+    let ctx = crate::test_support::context();
+    let mut heights = Vec::new();
+    crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        for label in ["Hole", "Extrude Cut"] {
+            let galley = button_galley(ui.painter(), label, 30.0, Color32::WHITE);
+            heights.push((galley.rows.len(), galley.size().y));
+        }
+    });
+    assert_eq!(heights.iter().map(|(rows, _)| *rows).collect::<Vec<_>>(), [1, 2], "one label of each: {heights:?}");
+    let whole = Rect::from_min_size(Pos2::ZERO, vec2(BUTTON_MIN_WIDTH, BUTTON_HEIGHT));
+    for (rows, height) in heights {
+        let top = label_top(whole, height);
+        assert!(16.0 + button_icon_side(true) / 2.0 <= top, "{rows} line(s): the label starts at {top}");
+    }
+    assert!(button_icon_side(false) <= ICON_BUTTON_HEIGHT);
+}
+
 /// A button the app paints itself is drawn as the app resolves it after the pass: pressed, it
 /// is published and counted.
 #[test]
@@ -505,6 +593,7 @@ fn a_deferred_button_is_painted_as_the_app_resolves_it() {
     let row = Row {
         groups: vec![group("A", vec![on, button("a.off", true)])],
         labels: true,
+        small_icons: false,
         accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
         exit: false,
         reveal: None,
@@ -546,6 +635,7 @@ fn split_button_parts_are_separated_without_overlap() {
         let row = Row {
             groups: vec![group("Create", vec![split_btn])],
             labels,
+            small_icons: false,
             accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
             exit: false,
             reveal: None,

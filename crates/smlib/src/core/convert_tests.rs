@@ -283,6 +283,27 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
 
+/// A record whose region lists its enclosing shell first, imported keeping that order: the same
+/// body as one whose order SMLib proved, and said to be proven, so its export prepares the form
+/// a saved design rebuilds, without a single containment test (each a ray cast through the
+/// shells, the cost of a STEP part with many voids).
+#[test]
+fn a_record_with_its_enclosing_shell_first_keeps_its_order_proven() {
+    let tests = || super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get);
+    let (record, _, _, _) = crate::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap()).unwrap().to_native_prepared().unwrap();
+    let before = tests();
+    let proved = crate::Brep::from_record(&record, true).unwrap();
+    assert!(tests() > before, "SMLib proves the order of a record it is not told");
+    let before = tests();
+    let kept = crate::Brep::from_record_enclosing_first(&record, true).unwrap();
+    assert_eq!(tests(), before, "no containment test for an order given as proven");
+    assert!(proved.enclosing_shell_order_proven());
+    assert!(kept.enclosing_shell_order_proven());
+    assert_eq!(kept.to_native_ordered().unwrap().0, proved.to_native_ordered().unwrap().0);
+    assert!(rel(kept.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
+    assert!(kept.to_native_prepared().unwrap().2.is_some());
+}
+
 /// Arrays listing the solid region's void shell before the box around it import with the box
 /// first (SMLib takes a region's first shell as its enclosing one), the volume unchanged.
 #[test]
@@ -630,7 +651,17 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
-    let shelled = Body::from_kernel(super::run("shell_brep", |k| super::offset::shell_brep_full(k, &fin.kernel(), -0.2, &[])).unwrap());
+    // the kernel's shell with no face opened (`SmApiShellBrepFull`, convex edges extended, the
+    // results merged)
+    let shelled = Body::from_kernel(
+        super::run("shell_brep", |k| {
+            use solidcore::offset::offset_executive::p2::{OffsetOptions, ShellOptions};
+            let offset = OffsetOptions { distance: -0.2, extend_convex_edges: true, merge_results: true };
+            let options = ShellOptions { offset, create_offset_solid: true, merge_sheet_side_walls: true };
+            solidcore::offset::thin_features::shell_brep(k, &fin.kernel(), options, &[])
+        })
+        .unwrap(),
+    );
     let mut written = Vec::new();
     for (name, body, faces) in [("thickened", &fin, [6, 12, 8]), ("shelled", &shelled, [12, 24, 16])] {
         assert_eq!(counts(body).unwrap(), faces, "{name}");
@@ -712,6 +743,98 @@ fn a_planar_body_record_stabilizes_after_one_import() {
             assert!((lo[i] - expected_lo[i]).abs() < 1e-7);
             assert!((hi[i] - expected_hi[i]).abs() < 1e-7);
         }
+        rec = next;
+    }
+}
+
+/// Each use's trim with interior knots, as its direction and the bits of its knots and points,
+/// sorted: what a later boolean must leave as it is.
+fn fitted_trims(rec: &b::Brep) -> Vec<(bool, Vec<u64>)> {
+    let mut out = Vec::new();
+    for f in &rec.faces {
+        for l in &f.loops {
+            let b::Loop::Edges { edges } = l else { continue };
+            for e in edges {
+                let (knots, numbers): (&[f64], Vec<f64>) = match &e.pcurve {
+                    b::Curve2::Spline { knots, points } => (knots, points.iter().flatten().copied().collect()),
+                    b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.iter().flatten().copied().collect()),
+                };
+                let n = numbers.len() / if matches!(e.pcurve, b::Curve2::Spline { .. }) { 2 } else { 3 };
+                // order = knots − points; interior knots past the two end runs of `order`
+                if knots.len() > 2 * (knots.len() - n) {
+                    out.push((e.forward, knots.iter().chain(&numbers).map(|x| x.to_bits()).collect()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A 4 mm block with a Ø8 hole and a square tooth screw-swept five turns through it into the hole's
+/// wall (a modelled thread running out at both faces). The hole's wall meets the thread in helical
+/// edges, whose UV trims have interior knots, on edge uses that run against their edges too. Each
+/// boolean afterwards wrote the body back through the arrays, which reversed those trims about
+/// their domain (a + b − t) on the way out and again into the record, and the reader mapped them
+/// affinely onto the edge even where they already lay on it: three of the thread's trims moved by
+/// an ulp with every later hole, so the check never found those faces unchanged (#11615). Once the
+/// body has come back from its record (the first hole), each hole drilled far from the thread
+/// leaves every one of its trims as it was, bit for bit.
+#[test]
+fn a_threads_trims_come_back_unchanged_from_each_later_hole() {
+    use crate::Brep;
+    use crate::sweeps::{Curve, ScrewSweepOptions};
+    let block = Brep::make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 4.0]).unwrap();
+    let hole = Brep::make_cylinder([0.0, 0.0, -1.0], 4.0, 6.0).unwrap();
+    let corners = [[3.8, 0.0, 0.0], [4.4, 0.0, 0.0], [4.4, 0.0, 0.4], [3.8, 0.0, 0.4]];
+    let tooth: Vec<Curve> = (0..4).map(|i| Curve::Line { start: corners[i], end: corners[(i + 1) % 4] }).collect();
+    let options = ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 1e-4 };
+    let coil = Brep::screw_sweep_with_options(&tooth, [0.0, 0.0, -0.7], [0.0, 0.0, 1.0], 1.0, 5.0, options).unwrap();
+    let drilled = block.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+    let threaded = drilled.boolean(&coil, BooleanOp::Subtract).unwrap().unwrap();
+    let mut rec = threaded.to_native().unwrap();
+    let mut trims = fitted_trims(&rec);
+    assert!(trims.iter().any(|(forward, _)| !forward), "no use against its edge with a fitted trim: {}", trims.len());
+    for (hole, [x, y]) in [[8.0, 8.0], [-8.0, 8.0], [-8.0, -8.0], [8.0, -8.0]].into_iter().enumerate() {
+        let body = Brep::from_record(&rec, true).unwrap();
+        let drill = Brep::make_cylinder([x, y, -1.0], 0.5, 6.0).unwrap();
+        let next = body.boolean(&drill, BooleanOp::Subtract).unwrap().unwrap().to_native().unwrap();
+        assert_eq!(next.faces.len(), rec.faces.len() + 1, "hole {hole}");
+        let now = fitted_trims(&next);
+        if hole > 0 {
+            // Each trim of the body before the hole is still there, every bit of it; the hole adds its own.
+            let gone = trims.iter().filter(|t| !now.contains(t)).count();
+            assert_eq!(gone, 0, "hole {hole}: {gone} of the {} fitted trims before it changed", trims.len());
+        }
+        trims = now;
+        rec = next;
+    }
+}
+
+/// #24663: a frustum 3.6 m from the origin (a countersink's cone, as #22596's holes cut it) comes
+/// back from the arrays the same once it has been read. The reader works the cone back out of its
+/// written NURBS form and keeps it on that form, so the form is written again as it was; made
+/// anew, its net walked by a few ulps on every round trip (35 to 50 of its numbers changed each
+/// time), and SolidCraft, which reads the body back after every feature, met a new cone each time.
+/// The record after the first import is a fixed point, and the frustum keeps its volume,
+/// `pi h / 3 (R^2 + R r + r^2)`.
+#[test]
+fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let (r, big, h) = (3.15, 6.5, 3.35);
+    let body = Brep::make_cone([3620.0, 30.0, 5.65], r, big, h).unwrap();
+    let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap();
+    let counts = Brep::from_record(&first, true).unwrap().counts().unwrap();
+    let want = PI * h / 3.0 * (r * r + r * big + big * big);
+    let mut rec = first;
+    for round in 1..=6 {
+        let back = Brep::from_record(&rec, true).unwrap();
+        let next = back.to_native().unwrap();
+        assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "round {round}: record changed");
+        assert_eq!(back.counts().unwrap(), counts);
+        let v = back.volume(1e-9).unwrap();
+        assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");
         rec = next;
     }
 }

@@ -1161,7 +1161,9 @@ fn search_shown(rows: &[(NodeId, usize, bool)]) -> HashSet<NodeId> {
 /// The arrow keys, Enter and F2 while the panel has the keyboard, over the last frame's rows.
 fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
     let mut out = Vec::new();
-    if !state.focused || state.editor.is_some() {
+    // A modal card (a delete confirmation, a dialog) answers its own keys: Enter is its default
+    // button, not Open on the row the panel last had (#26051).
+    if !state.focused || state.editor.is_some() || crate::Container::modal_input_blocked(ui.ctx()) {
         return out;
     }
     let mods = ui.input(|i| i.modifiers);
@@ -1255,7 +1257,7 @@ fn header_band(ui: &mut egui::Ui, header: &Header<'_>, state: &mut BrowserState)
         crate::disclosure(ui.painter(), pos2(right - t.form_section_icon_size / 2.0, band.center().y), !state.collapsed, t.text_dim);
         right -= t.form_section_icon_size + t.space_6;
         solidcraft_ui_registry::publish_handle("browser:header", fold.center());
-        let tip = if state.collapsed { solidcraft_ui_text::tr("ui.expand") } else { solidcraft_ui_text::tr("ui.collapse") };
+        let tip = if state.collapsed { solidcraft_ui_text::tr_by_id("ui.expand") } else { solidcraft_ui_text::tr_by_id("ui.collapse") };
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tip).clicked() {
             state.collapsed = !state.collapsed;
         }

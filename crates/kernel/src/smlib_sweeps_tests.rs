@@ -77,6 +77,22 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
 }
 
 #[test]
+fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment() {
+    // The issue's cut: a trapezoid 0.6 mm wide at radius 8 and 1.7 mm wide at radius 6, so its
+    // turns (pitch 1.6, eight of them) overlap in the bore. The walls of the middle turns are
+    // trimmed by their neighbours: each keeps the segment it comes from, and no wall is generated.
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = region(Loop2::polygon(&[Vec2::new(8.0, -0.3), Vec2::new(8.0, 0.3), Vec2::new(6.0, 0.85), Vec2::new(6.0, -0.85)]));
+    let b = smlib_sweeps::screw(&xz, &pieces_of(&section), Vec3::ZERO, Vec3::Z, 1.6, 8.0).unwrap();
+    let mut want = vec![cap(false), cap(true)];
+    want.extend((0..4).map(profile));
+    want.sort();
+    let mut got = origins(&b);
+    got.dedup();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn an_extrusion_of_one_curve_drawn_in_many_pieces_names_every_piece_on_its_wall() {
     // An ellipse in 256 cubic pieces, tangent through each joint, extruded as the one B-spline
     // they are: its one wall comes from every piece, each found on the wall's edge in the sketch
@@ -251,6 +267,38 @@ fn a_loft_to_a_point_is_a_pyramid() {
     let mut want = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
     want.sort();
     assert_eq!(origins(&b), want);
+}
+
+/// #12195: a loft to a point with a tangent tip is a dome. Over the square of half side 10 to
+/// the point 15 above its centre, the wall on the edge y = -10 is
+/// (x cos t, -10 cos t, 15 sin t), a quarter ellipse from each point of the edge, so the dome's
+/// volume is 2/3 x 400 x 15 = 4000 and the wall's outward normal runs along
+/// (0, -15 cos t, 10 sin t): square to the base's plane at the base, and along +z at the tip.
+/// Its faces are named as the pyramid's. A circle of radius 10 to the point 10 above its centre
+/// is the hemisphere: volume 2/3 pi 10^3, area 3 pi 10^2 with its base.
+#[test]
+fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
+    let sq = Loop2::polygon(&[Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]);
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(0.0, 0.0, 15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome");
+    let mut want = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
+    want.sort();
+    assert_eq!(origins(&b), want);
+    for t in [0.2, FRAC_PI_2 / 2.0, 1.5, FRAC_PI_2 - 1e-3] {
+        let at = Vec3::new(3.0 * t.cos(), -10.0 * t.cos(), 15.0 * t.sin());
+        let got = (0..b.face_count()).find_map(|f| b.face_normal_at(f, at).ok().flatten()).unwrap_or_else(|| panic!("no face at t = {t}"));
+        let len = (15.0 * t.cos()).hypot(10.0 * t.sin());
+        let want = Vec3::new(0.0, -15.0 * t.cos() / len, 10.0 * t.sin() / len);
+        assert!((got - want).len() < 1e-9, "normal at t = {t}: {got:?} vs {want:?}");
+    }
+    // Below the base and off its centre: the same volume, the base's area times 2/3 of the height.
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(4.0, -7.0, -15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome below, off centre");
+    let b = crate::loft_to_point_tangent(&Plane::XY, &Loop2::circle(Vec2::ZERO, 10.0), Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, 2000.0 * PI / 3.0, 1e-7, "hemisphere");
+    close(m.area, 300.0 * PI, 1e-7, "hemisphere and its base");
+    assert!(crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(1.0, 1.0, 0.0)).is_err(), "a point in the base's plane");
 }
 
 #[test]
@@ -861,8 +909,8 @@ fn fast_cylinder_supports_booleans_fillet_display_plan_and_validation() {
 /// alone give (#22319): the same faces, volume, area and centre of mass, through two sections
 /// (ruled), three and four. Each section is one arch, a cubic from (20, 0) to (-20, 0) closed by
 /// the line back, 30 mm above the one before, in two pieces: the first quarter of its parameter
-/// and the rest, which meet at speeds of 1 to 3 whatever the arch's shape, so the loft joins
-/// them. In the first family the arch (control points (20, 30) and (-20, 30) between) is at 1,
+/// and the rest, which meet at speeds of 1 to 3 whatever the arch's shape, joined as the one
+/// curve they are drawn as. In the first family the arch (control points (20, 30) and (-20, 30) between) is at 1,
 /// 0.8, 0.6 and 0.4 of its size: one outline at different sizes. In the second its control
 /// points lean further over from one section to the next: sections of different shapes that
 /// divide their curves alike, which the loft joins as well.
@@ -871,7 +919,11 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
     let section = |k: usize, arch: [Vec2; 4]| {
         let [p0, p1, p2, p3] = arch;
         let (head, tail) = Seg2::Cubic { p0, p1, p2, p3 }.split_at(0.25);
-        (Plane::XY.offset(30.0 * k as f64), pieces_of(&region(Loop2 { segs: vec![head, tail, Seg2::Line { a: p3, b: p0 }] })))
+        let pieces = pieces_of(&region(Loop2 { segs: vec![head, tail, Seg2::Line { a: p3, b: p0 }] }));
+        // The two pieces of the cubic are one drawn curve: the second of them joins the first.
+        let cubic: Vec<bool> = pieces.iter().map(|x| matches!(x.seg, Seg2::Cubic { .. })).collect();
+        let joins = |i: usize| i > 0 && cubic[i] && cubic[i - 1];
+        (Plane::XY.offset(30.0 * k as f64), pieces.iter().enumerate().map(|(i, x)| Piece { joins_previous: joins(i), ..x.clone() }).collect())
     };
     let scaled = |k: usize| {
         let p = |x: f64, y: f64| Vec2::new(x, y) * (1.0 - 0.2 * k as f64);
@@ -886,7 +938,7 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft(&sections, 0).unwrap();
+            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], false).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -895,6 +947,40 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
             assert!(a.centroid.dist(b.centroid) < 1e-9 * 30.0, "{what}: {:?} against {:?}", a.centroid, b.centroid);
         }
     }
+}
+
+/// A piece that goes to SMLib in halves keeps them where its tangent joint is matched. Each
+/// section is a rectangle whose bottom steps up by 0.2 mm along an S cubic, (0, 0), (10, 0),
+/// (0, 0.2), (10, 0.2), after a line tangent to it, 10 mm long in the first section and 20 mm in
+/// the second, and before a corner. The cubic's control polygon turns back by 178.9°, past 160°,
+/// so it goes in as its halves. Its speed ratio to the line (30 to 10, then 30 to 20) differs, so
+/// the joint is matched and the cubic recomposed with its far end free: one Bézier at degree 6.
+/// In the second section that is the cubic raised to degree 6, control points (0, 0), (5, 0),
+/// (6, 0.04), (5, 0.1), (4, 0.16), (5, 0.2), (10, 0.2), whose polygon turns back by 174.3°, past
+/// SMLib's 170°. The column goes in as given instead: no curve turns back past 160°, and the loft
+/// is the one its pieces alone give.
+#[test]
+fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
+    let section = |k: usize, lead: f64| {
+        let p = Vec2::new;
+        let segs = vec![
+            Seg2::Line { a: p(-lead, 0.0), b: p(0.0, 0.0) },
+            Seg2::Cubic { p0: p(0.0, 0.0), p1: p(10.0, 0.0), p2: p(0.0, 0.2), p3: p(10.0, 0.2) },
+            Seg2::Line { a: p(10.0, 0.2), b: p(10.0, 5.0) },
+            Seg2::Line { a: p(10.0, 5.0), b: p(-lead, 5.0) },
+            Seg2::Line { a: p(-lead, 5.0), b: p(-lead, 0.0) },
+        ];
+        (Plane::XY.offset(10.0 * k as f64), pieces_of(&region(Loop2 { segs })))
+    };
+    let sections = [section(0, 10.0), section(1, 20.0)];
+    assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], false).unwrap();
+    let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
+    assert!(joined.validity().is_empty(), "{:?}", joined.validity());
+    assert_eq!(joined.face_count(), alone.face_count());
+    let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
+    close(a.volume, b.volume, 1e-9, "volume");
+    close(a.area, b.area, 1e-9, "area");
 }
 
 #[test]
@@ -1060,5 +1146,248 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
         if p.x + p.y < -0.05 {
             assert!(p.z >= -0.12, "discarded arc sliver escaped entry mitre cutter at {p:?}");
         }
+    }
+}
+
+/// The fit points of #17014's circle of radius 15 about (0, 20) and its ellipse of half-axes 20
+/// and 18, 12 each, starting at the bottom and running counter-clockwise.
+const ROUND: [[f64; 2]; 12] = [
+    [0.0, 5.0],
+    [7.5, 7.009618943],
+    [12.990381057, 12.5],
+    [15.0, 20.0],
+    [12.990381057, 27.5],
+    [7.5, 32.990381057],
+    [0.0, 35.0],
+    [-7.5, 32.990381057],
+    [-12.990381057, 27.5],
+    [-15.0, 20.0],
+    [-12.990381057, 12.5],
+    [-7.5, 7.009618943],
+];
+const OVAL: [[f64; 2]; 12] = [
+    [0.0, 2.0],
+    [10.0, 4.411542732],
+    [17.320508076, 11.0],
+    [20.0, 20.0],
+    [17.320508076, 29.0],
+    [10.0, 35.588457268],
+    [0.0, 38.0],
+    [-10.0, 35.588457268],
+    [-17.320508076, 29.0],
+    [-20.0, 20.0],
+    [-17.320508076, 11.0],
+    [-10.0, 4.411542732],
+];
+
+/// A closed fit point spline through `points` from the one at `start` on, on the plane x = `x`
+/// (y and z its axes), as a region.
+fn spline_section(x: f64, points: &[[f64; 2]], start: usize) -> (Plane, Region2) {
+    let mut pts: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    pts.rotate_left(start);
+    let plane = Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    (plane, region(Loop2 { segs: crate::loft_rails_tests::fit_cubics(&pts, true) }))
+}
+
+/// Every segment of every section joins the one before it in its loop: one drawn curve each.
+fn all_joined(sections: &[(Plane, Region2)]) -> Vec<bool> {
+    sections.iter().flat_map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| vec![true; l.segs.len()]).collect()
+}
+
+/// #17014: a loft from a circle to an ellipse, each one closed fit point spline of 12 points, has
+/// one side face without a crease (each section one curve for the loft, its spans joined at the
+/// speed they meet with), and the same volume whichever fit point the ellipse's spline starts at
+/// (the ellipse starts at its point nearest the circle's start). The volume is the one the
+/// design review's independent computation gives, 54 635.92 mm³: the volume of the ruled loft
+/// between the two exact sections, by Simpson's rule (exact for a section area quadratic along
+/// the loft) on each section sampled at 20 000 points (to about 1e-7). Before, fit point paired
+/// with fit point: 8 side faces meeting in creases and 2 caps, 54 650.98 mm³ (the issue).
+#[test]
+fn a_loft_from_a_spline_circle_to_a_spline_ellipse_is_one_smooth_face_from_any_start() {
+    for start in [0, 1, 3, 7] {
+        let sections = [spline_section(-30.0, &ROUND, 0), spline_section(30.0, &OVAL, start)];
+        let b = crate::loft_regions_joined(&sections, &all_joined(&sections)).unwrap();
+        assert_eq!(b.face_count(), 3, "start {start}: one side face and the caps");
+        let crease = crate::loft_rails_tests::knot_crease(&b);
+        assert!(crease < 1e-3, "start {start}: the side creases by {crease}°");
+        close(volume(&b), 54_635.92, 1e-6, &format!("start {start}: volume"));
+    }
+    let sections = [spline_section(-30.0, &ROUND, 0), spline_section(30.0, &OVAL, 0)];
+    // The surface loft through the same closed sections: one wall.
+    let chains: Vec<(Plane, Vec<Seg2>)> = sections.iter().map(|(p, r)| (*p, r.outer.segs.clone())).collect();
+    let joins: Vec<Vec<bool>> = chains.iter().map(|(_, c)| vec![true; c.len()]).collect();
+    assert_eq!(crate::loft_sheet_with_rails_joined(&chains, &joins, &[], crate::RailFit::Scale).unwrap().face_count(), 1);
+}
+
+/// A square against a closed spline ellipse: the square's corners cut the ellipse's one run where
+/// they land on it (at their share of its length from the paired starts), and the loft has an
+/// edge at each corner and nowhere else: four side faces and the caps.
+#[test]
+fn a_smooth_closed_section_against_a_square_has_edges_at_the_corners_only() {
+    let square = Loop2::polygon(&[Vec2::new(-15.0, 5.0), Vec2::new(15.0, 5.0), Vec2::new(15.0, 35.0), Vec2::new(-15.0, 35.0)]);
+    let plane = Plane { origin: Vec3::new(-30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    // Either way round: a smooth section first is started where the square's corner puts it.
+    let mut volumes = Vec::new();
+    let square = (plane, region(square));
+    let oval = spline_section(30.0, &OVAL, 3);
+    for (sections, joins) in [
+        ([square.clone(), oval.clone()], [vec![false; 4], vec![true; 12]].concat()),
+        (
+            [
+                (Plane { origin: Vec3::new(-30.0, 0.0, 0.0), ..oval.0 }, oval.1.clone()),
+                (Plane { origin: Vec3::new(30.0, 0.0, 0.0), ..square.0 }, square.1.clone()),
+            ],
+            [vec![true; 12], vec![false; 4]].concat(),
+        ),
+    ] {
+        let b = crate::loft_regions_joined(&sections, &joins).unwrap();
+        assert_eq!(b.face_count(), 6, "four sides and the caps");
+        assert!(b.validity().is_empty(), "{:?}", b.validity());
+        volumes.push(volume(&b));
+    }
+    // The two are mirror images in x = 0, the oval started at the square's corner either way.
+    close(volumes[0], volumes[1], 1e-9, "the mirrored loft's volume");
+}
+
+/// A circle drawn as a closed fit point spline, an ellipse (four rational quarters of one
+/// drawn curve) and an ellipse-like closed spline: the ellipse's quarters meet C1 in space but
+/// their weights change at different rates either side of each joint, so its run's homogeneous
+/// form, which the skin blends, has a kink there and the side creased between the sections. Its
+/// weights are made stationary at each joint: one side face, no crease.
+#[test]
+fn a_loft_through_a_spline_an_ellipse_and_a_spline_is_one_smooth_face() {
+    let quarter = |a: Vec2, apex: Vec2, b: Vec2| Seg2::Conic { a, apex, b, w: std::f64::consts::FRAC_1_SQRT_2 };
+    let (rx, ry, c) = (18.0, 14.0, Vec2::new(0.0, 20.0));
+    let p = |x: f64, y: f64| c + Vec2::new(x, y);
+    let ellipse = Loop2 {
+        segs: vec![
+            quarter(p(0.0, -ry), p(rx, -ry), p(rx, 0.0)),
+            quarter(p(rx, 0.0), p(rx, ry), p(0.0, ry)),
+            quarter(p(0.0, ry), p(-rx, ry), p(-rx, 0.0)),
+            quarter(p(-rx, 0.0), p(-rx, -ry), p(0.0, -ry)),
+        ],
+    };
+    let mid = (Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z }, region(ellipse));
+    let sections = [spline_section(-30.0, &ROUND, 0), mid, spline_section(30.0, &OVAL, 0)];
+    let b = crate::loft_regions_joined(&sections, &all_joined(&sections)).unwrap();
+    assert_eq!(b.face_count(), 3, "one side face and the caps");
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    // Its seam included.
+    let crease = crate::loft_rails_tests::knot_crease(&b);
+    assert!(crease < 1e-3, "the side creases by {crease}°");
+    // Each section is still its own curve: the side wall passes through its points (the caps,
+    // which hold the end sections, left out).
+    for (plane, r) in &sections {
+        for seg in &r.outer.segs {
+            for j in 0..=8 {
+                let p = plane.to_world(seg.point_at(f64::from(j) / 8.0));
+                let d = crate::loft_rails_tests::off_walls(&b, p);
+                assert!(d < 1e-6, "{d} mm off at {p:?}");
+            }
+        }
+    }
+}
+
+/// A strip 0.17 wide between two curves of two half circles each: radius 1.25 about the origin
+/// then 1.14 about (0, -0.11) outside, 1.08 and 0.97 inside, closed by two short lines on
+/// x = 0, from z = -12 to z = 12.
+fn spiral_strip() -> Body {
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: Vec2::ZERO, radius: 1.25, start: FRAC_PI_2, sweep: PI },
+            Seg2::Arc { center: Vec2::new(0.0, -0.11), radius: 1.14, start: -FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: Vec2::new(0.0, 1.03), b: Vec2::new(0.0, 0.86) },
+            Seg2::Arc { center: Vec2::new(0.0, -0.11), radius: 0.97, start: FRAC_PI_2, sweep: -PI },
+            Seg2::Arc { center: Vec2::ZERO, radius: 1.08, start: -FRAC_PI_2, sweep: -PI },
+            Seg2::Line { a: Vec2::new(0.0, 1.08), b: Vec2::new(0.0, 1.25) },
+        ],
+    };
+    crate::extrude(&Plane::XY, &[region(outer)], -12.0, 12.0).unwrap().pop().unwrap()
+}
+
+/// A triangle at the strip's top outer corner, in the plane x = 0 (`leg` in from the outer
+/// curve, 0.7 down from the top), swept along the strip's outer curve at z = 12, drawn as its
+/// two half circles or as `arcs` equal arcs of each. The path comes back onto x = 0 heading the
+/// way it set out, 0.22 nearer the origin than it started: the end section lies in the start
+/// section's plane. With a leg of 0.3 they share the triangle between y = 0.95 and y = 1.03;
+/// with a leg of 0.2 they lie 0.02 apart.
+fn corner_swept_round_the_strip(arcs: u32, leg: f64) -> Result<Body, crate::KernelError> {
+    let tri = region(Loop2::polygon(&[Vec2::new(-12.0, 1.25), Vec2::new(-12.0, 1.25 - leg), Vec2::new(-11.3, 1.25)]));
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 0.0, -1.0), y: Vec3::Y };
+    let turn = PI / f64::from(arcs);
+    let half = |from: Vec3, center: Vec3| {
+        (0..arcs).map(move |i| crate::PathSeg::Arc {
+            a: crate::build::rotate_about(from, center, Vec3::Z, turn * f64::from(i)),
+            center,
+            axis: Vec3::Z,
+            angle: turn,
+        })
+    };
+    let path: Vec<crate::PathSeg> =
+        half(Vec3::new(0.0, 1.25, 12.0), Vec3::new(0.0, 0.0, 12.0)).chain(half(Vec3::new(0.0, -1.25, 12.0), Vec3::new(0.0, -0.11, 12.0))).collect();
+    smlib_sweeps::sweep(&plane, &pieces_of(&tri), &path, false)
+}
+
+#[test]
+fn a_sweep_ending_back_to_back_on_its_start_bounds_one_solid() {
+    // Swept in one piece, the two caps lay on x = 0 facing opposite ways and both covered the
+    // triangle they share, though the solid goes on through it: two faces bounding nothing
+    // (#24777). With each half circle of the path in two arcs the sweep failed outright (status
+    // 1005). The solid's boundary has each cap less that triangle.
+    // Pappus about each arc's centre: the triangle's area times half a turn at its centroid, a
+    // third of the short leg in from the path.
+    let section = 0.5 * 0.3 * 0.7;
+    let volume = PI * section * ((1.25 - 0.1) + (1.14 - 0.1));
+    // Round an arc of radius r, half a turn each: the flat ring under the short leg, the
+    // cylinder under the long one, the cone under the slant (at its middle radius).
+    let slant = (0.3f64 * 0.3 + 0.7 * 0.7).sqrt();
+    let walls = |r: f64| PI * (0.5 * (r * r - (r - 0.3) * (r - 0.3)) + r * 0.7 + (r - 0.15) * slant);
+    // The caps share what of the start triangle lies within 0.3 - 0.22 of its inner corner.
+    let shared = 0.5 * 0.08 * (0.08 * 0.7 / 0.3);
+    let area = walls(1.25) + walls(1.14) + 2.0 * (section - shared);
+    for arcs in [1, 2] {
+        let b = corner_swept_round_the_strip(arcs, 0.3).unwrap();
+        assert_eq!(crate::validation::failing_check(&b).unwrap(), None, "{arcs}");
+        let m = crate::measure_mass(&b).unwrap();
+        close(m.volume, volume, 1e-7, "volume");
+        close(m.area, area, 1e-7, "area");
+        let o = origins(&b);
+        assert!(o.contains(&cap(false)) && o.contains(&cap(true)), "what is left of each cap is named: {o:?}");
+    }
+}
+
+#[test]
+fn a_sweep_whose_ends_lie_apart_in_one_plane_is_swept_in_one_piece() {
+    // The same path with the triangle 0.2 across: the ends lie in one plane 0.02 apart and
+    // share nothing, so nothing is joined and each wall keeps its two faces, one along each
+    // half circle: six walls and two caps.
+    let b = corner_swept_round_the_strip(1, 0.2).unwrap();
+    assert_eq!(b.face_count(), 8);
+    assert_eq!(crate::validation::failing_check(&b).unwrap(), None);
+    // Pappus: the triangle's centroid lies a third of the leg in from the path.
+    let m = crate::measure_mass(&b).unwrap();
+    close(m.volume, PI * (0.5 * 0.2 * 0.7) * ((1.25 - 0.2 / 3.0) + (1.14 - 0.2 / 3.0)), 1e-7, "volume");
+}
+
+#[test]
+fn a_cut_swept_back_onto_its_start_cuts_the_whole_curve() {
+    // #24777: the cut failed in the boolean ("relating the operands' entities failed"), which
+    // found two edges of the tool on the strip's edge from (0, 1.03, 12) to (0, 0.95, 12): one
+    // of each cap.
+    // The strip: 24 high over the area between its curves. Round each arc of outer radius r the
+    // cut takes what of the triangle lies in the strip's 0.17: at radius x, 0.7 (x - (r - 0.3)) / 0.3
+    // deep, so (Pappus, half a turn) pi times the integral of x times that depth from r - 0.17 to r.
+    let whole = 24.0 * FRAC_PI_2 * ((1.25 * 1.25 - 1.08 * 1.08) + (1.14 * 1.14 - 0.97 * 0.97));
+    let taken = |r: f64| {
+        let (a, c) = (r - 0.17, r - 0.3);
+        PI * 0.7 / 0.3 * ((r.powi(3) - a.powi(3)) / 3.0 - c * (r * r - a * a) / 2.0)
+    };
+    let want = whole - taken(1.25) - taken(1.14);
+    assert!((want - 27.854492662).abs() < 1e-8, "the closed form of the issue: {want}");
+    let strip = spiral_strip();
+    for arcs in [1, 2] {
+        let cut = crate::boolean(&strip, &corner_swept_round_the_strip(arcs, 0.3).unwrap(), crate::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(crate::validation::failing_check(&cut).unwrap(), None, "{arcs}");
+        close(crate::measure_mass(&cut).unwrap().volume, want, 1e-7, "the strip less the swept corner");
     }
 }
