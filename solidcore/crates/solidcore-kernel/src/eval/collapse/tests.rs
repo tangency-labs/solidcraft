@@ -544,7 +544,10 @@ fn a_whole_spline_boundary_uses_only_the_active_span_of_unclamped_knots() {
     // Restricting this quadratic to [0, 1] gives Bézier x controls [0, 0, 0.75].
     let s = EvalSurface::nurbs(
         [2, 1],
-        [vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0], vec![0.0, 0.0, 1.0, 1.0]],
+        [
+            vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        ],
         [3, 2],
         [0.0, 0.0, 1.5]
             .into_iter()

@@ -309,8 +309,7 @@ fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> R<Option<Axis
         // A hull can extend beyond the rim. Keep the existing STEP classification
         // where the enclosure leaves the decision open.
         let within = certified.unwrap_or_else(|| {
-            (1..8).filter_map(|k| eval.point(at(s0 + (s1 - s0) * k as f64 / 8.0, o))).map(|q| q.dist(p)).fold(0.0, f64::max)
-                <= reach
+            (1..8).filter_map(|k| eval.point(at(s0 + (s1 - s0) * k as f64 / 8.0, o))).map(|q| q.dist(p)).fold(0.0, f64::max) <= reach
         });
         Ok(within.then_some(p))
     };
