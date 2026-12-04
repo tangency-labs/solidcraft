@@ -12,6 +12,7 @@
 
 mod analysis;
 pub mod app_icon;
+pub mod arcball;
 mod camera;
 pub mod clear_coat;
 pub mod flakes;
