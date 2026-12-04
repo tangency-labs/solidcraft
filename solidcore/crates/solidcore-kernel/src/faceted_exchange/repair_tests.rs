@@ -1668,6 +1668,74 @@ fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
 }
 
 #[test]
+fn thirteen_thousand_held_needles_given_inside_out_are_all_turned_out() {
+    // CodeRabbit's case end to end through `repair`: 13,000 separate needles, each with a short
+    // edge within the weld (so held) and given inside out, beside one box given looking out.
+    // Every needle lies inside no other shell, so each is turned out: the volume is the box's
+    // and every needle's, the work stays within the limit (no refusal), and nothing is lost.
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let one = volume(&needle_points, &needle_triangles);
+    let (mut points, mut triangles) = cuboid([-10.0, -10.0, -10.0], [-5.0, -5.0, -5.0]);
+    for i in 0..13_000u32 {
+        let o = [f64::from(i % 130) * 2.0, f64::from(i / 130) * 2.0, 0.0];
+        let base = points.len() as u32;
+        points.extend(
+            needle_points
+                .iter()
+                .map(|p| [p[0] + o[0], p[1] + o[1], p[2] + o[2]]),
+        );
+        triangles.extend(
+            needle_triangles
+                .iter()
+                .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+        );
+    }
+    assert!((volume(&points, &triangles) - (125.0 - 13_000.0 * one)).abs() < 1e-6);
+    let r = repaired(&points, &triangles);
+    assert!(r.report.closed(), "{:?}", r.report);
+    assert_eq!(r.mesh.triangles.len(), triangles.len(), "{:?}", r.report);
+    assert!(
+        (r.mesh.volume_mm3() - (125.0 + 13_000.0 * one)).abs() < 1e-6,
+        "{}",
+        r.mesh.volume_mm3()
+    );
+}
+
+#[test]
+fn a_cancel_is_seen_while_one_large_shell_is_read() {
+    // A small box inside a cylinder of 12,000 facets: weighing whether the box lies inside
+    // reads every facet of the cylinder in one winding number. A cancel asked for after the
+    // first poll must stop that read, not wait for it to end.
+    let (mut points, mut triangles) = cylinder(3000, 10.0, 10.0);
+    let (box_points, box_triangles) = cuboid([-1.0, -1.0, 4.0], [1.0, 1.0, 6.0]);
+    let base = points.len() as u32;
+    points.extend(box_points);
+    triangles.extend(
+        box_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let ways = given_ways(&triangles);
+    let asked = std::cell::Cell::new(0);
+    let cancel_after_first = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &ways, &cancel_after_first),
+        Err(RepairError::Cancelled)
+    );
+    let mut tris = triangles;
+    by_nesting(&points, &mut tris, &ways, NEVER).unwrap();
+    let whole = volume(&points, &tris[..tris.len() - 12]);
+    assert!(
+        (volume(&points, &tris) - (whole - 8.0)).abs() < 1e-9,
+        "the box is the cylinder's cavity"
+    );
+}
+
+#[test]
 fn the_nesting_work_is_held_to_its_limit_and_polled() {
     let mut work = 0;
     assert_eq!(charge(&mut work, MOST_FILL_WORK, NEVER), Ok(()));

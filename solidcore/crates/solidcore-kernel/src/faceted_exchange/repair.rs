@@ -1143,15 +1143,8 @@ fn given_ways(tris: &[Tri]) -> HashMap<Tri, bool> {
 }
 
 fn drop_doubles(tris: &mut Vec<Tri>) -> usize {
-    let sorted = |mut t: Tri| {
-        t.sort_unstable();
-        t
-    };
-    // Whether a facet runs round its sorted corners the way they are sorted.
-    let forward = |t: Tri| {
-        let s = sorted(t);
-        sides(t).contains(&(s[0], s[1]))
-    };
+    // The same rules as `given_ways`, so the way it records is the way of the copy kept here.
+    let (sorted, forward) = (sorted_tri, runs_forward);
     let mut count: BTreeMap<Tri, (usize, usize)> = BTreeMap::new();
     for t in tris.iter() {
         let entry = count.entry(sorted(*t)).or_default();
@@ -2708,12 +2701,7 @@ fn by_nesting(
                         (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
                         (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
                     ];
-                    charge(
-                        &mut work,
-                        u64::try_from(theirs.len()).unwrap_or(u64::MAX),
-                        cancelled,
-                    )?;
-                    let Some(w) = winding(points, theirs, at) else {
+                    let Some(w) = winding(points, theirs, at, &mut work, cancelled)? else {
                         continue;
                     };
                     if (w - 0.5).abs() > 0.25 {
@@ -2870,10 +2858,18 @@ const WINDING_POLL: u64 = 4096;
 /// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
 /// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
 /// TBME 1983). A point in the plane of a facet but off it gets nothing from it; a point on a
-/// facet (or its edge) has no number, as it lies on the shell: `None`.
-fn winding(points: &[V3], triangles: &[Tri], at: V3) -> Option<f64> {
+/// facet (or its edge) has no number, as it lies on the shell: `None`. Each facet read is
+/// charged to `work` ([`charge`]), so a cancel is seen while one large shell is read.
+fn winding(
+    points: &[V3],
+    triangles: &[Tri],
+    at: V3,
+    work: &mut u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<f64>, RepairError> {
     let mut sum = 0.0;
     for t in triangles {
+        charge(work, 1, cancelled)?;
         let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
             continue;
         };
@@ -2884,11 +2880,11 @@ fn winding(points: &[V3], triangles: &[Tri], at: V3) -> Option<f64> {
         // On the facet: in its plane (no volume spanned) and within it (the corners seen
         // round it a full half turn, so `under` is not positive).
         if over.abs() <= 1e-12 * la * lb * lc && under <= 0.0 {
-            return None;
+            return Ok(None);
         }
         sum += 2.0 * det::atan2(over, under);
     }
-    Some(sum / (4.0 * std::f64::consts::PI))
+    Ok(Some(sum / (4.0 * std::f64::consts::PI)))
 }
 
 #[cfg(test)]
