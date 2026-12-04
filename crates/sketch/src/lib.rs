@@ -97,6 +97,7 @@ pub use dims::dim_layout_reaching;
 pub use dims::dim_layout_sized;
 pub use dims::dim_reach;
 pub use dims::encode_text;
+pub use dims::extension_start;
 pub use dims::in_sector;
 pub use dims::linear_axis;
 pub use ends::END_TOL;

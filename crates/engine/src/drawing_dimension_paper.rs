@@ -5,7 +5,8 @@
 //!
 //! Its text is set in the drawing font ([`paper_text`]) and measured there, so the arrows go inside
 //! or outside by its real length. A text the font can't set leaves the lines and says why. An
-//! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself.
+//! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
+//! what its view draws ([`ViewShape`]).
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
@@ -19,7 +20,8 @@ use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text};
+use solidcraft_geom::{Aabb2, ArcMap};
+use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, extension_start};
 
 /// A dimension's sizes on paper, with its text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
@@ -40,6 +42,24 @@ const SAME_POINT_MM: f64 = 1e-6;
 const STACK_MM: f64 = 7.0;
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
+/// How close to a gap clear of its view's lines an ordinate leader's start counts as clear: rounding.
+const CLEAR_MM: f64 = 1e-6;
+/// How near a straight line of its view an ordinate leader runs along it: drawn over it.
+const ALONG_MM: f64 = 0.01;
+/// The fewest millimetres a leader's start moves on along it in each step of [`clear_start`]'s search,
+/// and the most steps: a leader across a whole sheet in its smallest steps.
+const CLEAR_STEP_MM: f64 = 1e-4;
+const CLEAR_STEPS: usize = 100_000;
+
+/// What a dimension's view draws, centred on the view as its lines are (and turned with it): what an
+/// ordinate set keeps clear of. The default knows nothing of it, and lays a set out from its points.
+#[derive(Clone, Copy, Default)]
+pub struct ViewShape<'a> {
+    /// The box round the view ([`crate::drawing_view::OnSheet::boundary`]).
+    pub boundary: Option<Aabb2>,
+    /// Its lines, as the view draws them: the solid ones are its visible outline.
+    pub lines: Option<&'a Group>,
+}
 
 /// One laid-out piece of a dimension: a chain and a baseline set have one for each of their members.
 /// An ordinate set has none ([`ordinate`]).
@@ -183,6 +203,7 @@ pub struct OnPaper {
 /// its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
 /// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
 /// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
+/// An ordinate set keeps clear of what the view draws, `shape`.
 pub fn paper_group(
     dimension: &Dimension,
     resolved: &Resolved,
@@ -190,6 +211,7 @@ pub fn paper_group(
     rotation: f64,
     group: LineGroup,
     lettering: &PaperFonts,
+    shape: ViewShape<'_>,
 ) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
@@ -197,7 +219,8 @@ pub fn paper_group(
     let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
     let mut drawn = Drawn { turn, ..Drawn::default() };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
-        ordinate(&on, *direction, dimension.offset_mm, resolved, &set, &mut drawn)?;
+        let outline = Outline::of(shape, turn);
+        ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, &mut drawn)?;
     } else {
         for piece in pieces(dimension, resolved, &on, &set)? {
             let layout = dim_layout_sized(&piece.frame, piece.at, &SIZES, piece.text.half, [None, None]);
@@ -442,6 +465,14 @@ impl Turn {
         Turn { sin: -self.sin, ..self }.on(p)
     }
 
+    /// A piece of a line on paper, on the view's own axes.
+    fn back_seg(self, seg: &Seg2) -> Seg2 {
+        if self.sin == 0.0 && self.cos == 1.0 {
+            return *seg;
+        }
+        seg.mapped(|p| self.back(p), ArcMap::turn(-self.sin.atan2(self.cos), false))
+    }
+
     /// A text's direction on paper: turned with the view, and reversed where the turn would leave it
     /// reading backwards or upside down, so it still reads as it did. Its box keeps its centre.
     fn reading(self, dir: Vec2) -> Vec2 {
@@ -505,22 +536,26 @@ fn baseline(
 }
 
 /// An ordinate set: the origin (the first of `points`), shown as 0, and each target, each with a
-/// leader from a gap off its point out to one line `offset` past the outermost point on its side,
-/// and its number past the leader's end, reading along it. Numbers that would overlap along the
-/// set's line are moved apart as little as can be ([`spread_along`]); the leader of one that moved runs
-/// straight to [`JOG_MM`] short of the line, then on a slant to its number.
+/// leader out to one line `offset` past the outermost point on its side, or past its view's
+/// `outline` there when that reaches further, and its number past the leader's end, reading along it.
+/// Each leader starts as an extension line does, a gap off its point ([`extension_start`]), and on
+/// from there until it is a gap clear of the view's lines and runs along none of them ([`clear_start`],
+/// ASME Y14.5). Numbers that would overlap along the set's line are moved apart as little as can be
+/// ([`spread_along`]); the leader of one that moved runs straight to [`JOG_MM`] short of the line, then
+/// on a slant to its number.
 fn ordinate(
     points: &[Vec2],
     direction: LinearDirection,
     offset: f64,
     resolved: &Resolved,
+    outline: &Outline,
     set: &impl Fn(Option<&str>) -> Text,
     out: &mut Drawn,
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
     let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
     let side = if offset < 0.0 { -1.0 } else { 1.0 };
-    let end = coords.reach(points, side) + offset;
+    let end = coords.reach(&[points, &outline.corners].concat(), side) + offset;
     let numbers = std::iter::once(Some("0")).chain((0..targets.len()).map(|i| resolved.members.get(i).map(|m| m.text.as_str())));
     let mut places: Vec<(Vec2, Text)> = points.iter().copied().zip(numbers.map(set)).collect();
     places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
@@ -531,16 +566,86 @@ fn ordinate(
     let spread = spread_along(&ideal, pitch).ok()?;
     let reading = LineCoords::forward(LinearDirection::Aligned, coords.normal)?.unit;
     let at = |along: f64, across: f64| coords.unit * along + coords.normal * across;
+    // The way each leader runs from its point, and how far: to the line, or to where it turns.
+    let outward = coords.normal * side;
     for ((p, text), (&want, got)) in places.into_iter().zip(ideal.iter().zip(spread)) {
-        let start = p + coords.normal * (side * SIZES.gap);
-        let leader =
-            if (got - want).abs() <= SAME_POINT_MM { vec![start, at(want, end)] } else { vec![start, at(want, end - side * JOG_MM), at(got, end)] };
+        let leader = if (got - want).abs() <= SAME_POINT_MM {
+            vec![clear_start(p, outward, side * (end - coords.across(p)), &outline.lines), at(want, end)]
+        } else {
+            let knee = end - side * JOG_MM;
+            vec![clear_start(p, outward, side * (knee - coords.across(p)), &outline.lines), at(want, knee), at(got, end)]
+        };
         // Each leader projects its point out to the line, as an extension line does.
         out.line(LineRole::Extension, leader);
         let centre = at(got, end + side * (SIZES.gap + text.half.x));
         out.text(text, centre, reading);
     }
     Some(())
+}
+
+/// What an ordinate set's view draws ([`ViewShape`]) on the view's own axes: its box's corners and its
+/// solid lines. Nothing, when the shape isn't known.
+#[derive(Default)]
+struct Outline {
+    corners: Vec<Vec2>,
+    lines: Vec<Seg2>,
+}
+
+impl Outline {
+    fn of(shape: ViewShape<'_>, turn: Turn) -> Outline {
+        let corners = shape.boundary.filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite()).map_or_else(Vec::new, |b| {
+            [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)].into_iter().map(|p| turn.back(p)).collect()
+        });
+        let solid = |item: &Item| match item {
+            Item::Stroke { path, pattern: None, .. } => path.iter().map(|seg| turn.back_seg(seg)).collect(),
+            _ => Vec::new(),
+        };
+        let lines = shape.lines.map_or_else(Vec::new, |group| group.items.iter().flat_map(solid).collect());
+        Outline { corners, lines }
+    }
+}
+
+/// Where a leader from `p` running along `u` (a unit direction), `across` of it signed along `u`
+/// to where it ends or turns, starts: as an extension line does, a gap along it ([`extension_start`]),
+/// and on past any of `lines` it runs along, until it is a gap clear of them all, so it is never drawn
+/// over an object line and leaves a visible gap from the outline (ASME Y14.5). A leader can cross a
+/// line further out. Where it ends when it is never clear before then; a gap along `u` when it ends
+/// before its point.
+fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2]) -> Vec2 {
+    let gap = SIZES.gap;
+    if across.is_nan() || across <= 0.0 {
+        return p + u * gap;
+    }
+    let (to, length) = (p + u * across, across);
+    let first = extension_start(p, to, gap);
+    let corridor: Aabb2 = [p, to].into_iter().collect::<Aabb2>().inflated(gap);
+    let near: Vec<&Seg2> = lines.iter().filter(|seg| seg.bounds().meets(&corridor)).collect();
+    if near.is_empty() {
+        return first;
+    }
+    // A straight line it runs along, from the leader's point: past its far end.
+    let side = u.perp();
+    let along = |seg: &&Seg2| match **seg {
+        Seg2::Line { a, b } => {
+            let parallel = (b - a).normalized().is_some_and(|v| v.perp().dot(u).abs() <= 1e-9);
+            (parallel && side.dot(a - p).abs() <= ALONG_MM && side.dot(b - p).abs() <= ALONG_MM).then(|| u.dot(a - p).max(u.dot(b - p)))
+        }
+        _ => None,
+    };
+    let mut t = near.iter().filter_map(along).fold(p.dist(first), f64::max);
+    // Then on until it is a gap clear of every line: no nearer start can be, as a point moved by `d`
+    // along the leader comes at most `d` nearer a line.
+    for _ in 0..CLEAR_STEPS {
+        if t >= length {
+            return to;
+        }
+        let clear = near.iter().map(|seg| seg.distance_to(p + u * t)).fold(f64::INFINITY, f64::min);
+        if !clear.is_finite() || clear >= gap - CLEAR_MM {
+            break;
+        }
+        t += (gap - clear).max(CLEAR_STEP_MM);
+    }
+    p + u * t.min(length)
 }
 
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`

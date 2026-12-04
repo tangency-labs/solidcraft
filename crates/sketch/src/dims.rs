@@ -410,6 +410,13 @@ pub fn dim_reach(sk: &Sketch, k: &ConstraintKind) -> [Option<(Vec2, Vec2)>; 2] {
 }
 
 /// The point of segment `s` nearest `q`.
+/// Where an extension line from what it measures at `p` out to `q` starts: `gap` along it, or at `q`
+/// when that is nearer. At `p` when they meet. A drawing's ordinate leaders start by this rule too.
+pub fn extension_start(p: Vec2, q: Vec2, gap: f64) -> Vec2 {
+    let v = q - p;
+    v.normalized().map_or(p, |u| p + u * gap.min(v.len()))
+}
+
 fn nearest_on(s: (Vec2, Vec2), q: Vec2) -> Vec2 {
     let d = s.1 - s.0;
     let l2 = d.dot(d);
@@ -521,9 +528,8 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let q1 = p1 + n * (h - (p1 - m).dot(n));
             for ((p, q), r) in [(p0, q0), (p1, q1)].into_iter().zip(reach) {
                 let p = r.map_or(p, |r| nearest_on(r, q));
-                let v = q - p;
-                if let Some(u) = v.normalized() {
-                    out.lines.push(vec![p + u * gap.min(v.len()), q + u * over]);
+                if let Some(u) = (q - p).normalized() {
+                    out.lines.push(vec![extension_start(p, q, gap), q + u * over]);
                 }
             }
             out.extensions = out.lines.len();

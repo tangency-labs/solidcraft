@@ -82,7 +82,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
-use solidcraft_doc::drawing::dimension::{self, Dimension};
+use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::view::{FlatOf, ResolvedView, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
@@ -106,6 +106,7 @@ use solidcraft_render::{FaceAppearance, ProductScene, VisualStyle};
 use solidcraft_sketch::PaperFonts;
 use solidcraft_viewport::surface::OpaqueSurface;
 
+use crate::drawing_dimension_paper::ViewShape;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
@@ -586,6 +587,44 @@ pub fn sheet_id(drawing: &Drawing, named: &str, cmd: &str) -> Result<u64> {
     drawing.sheets.get(at).map(|sheet| sheet.id).ok_or_else(|| bad(cmd, format!("no sheet `{named}`")))
 }
 
+/// View `id` of `d`'s box and lines as its sheet draws them ([`built_sheet`]), centred on the view: as
+/// the page last drew them while it would draw them so now ([`Cache::fresh`]), or else drawn now. What a
+/// dimension laid out alone keeps clear of, as on its sheet ([`ViewShape`]). None when it can't be read.
+pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeNow> {
+    let view = DrawnView::new(s, d.resolve_view(id).ok()?);
+    // As the sheet: the page's lines are of the design as it places its parts, with no move pending.
+    if s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
+        let cache = &s.drawing_scenes;
+        let state = s.world_state().ok()?;
+        let kept = cache.views.get(&id).filter(|entry| !entry.retold && cache.fresh(id, &state, &view));
+        if let Some(entry) = kept.filter(|_| ViewSessions::new(s).choice(&view).is_placed()) {
+            return Some(ShapeNow { boundary: entry.drawn.boundary, lines: entry.drawn.group.clone() });
+        }
+    }
+    let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
+    let s = copy.as_ref().unwrap_or(s);
+    let mut sessions = ViewSessions::new(s);
+    let choice = sessions.choice(&view);
+    let drawn = match sessions.drawing(&choice) {
+        Ok((from, failing)) => draw(from, failing, &crate::drawing_view::shown(from), &mut PreparedBodies::default(), id, &view),
+        Err(why) => draw(s, &[], &Err(why), &mut PreparedBodies::default(), id, &view),
+    };
+    Some(ShapeNow { boundary: drawn.boundary, lines: drawn.group })
+}
+
+/// A view's box and lines read by [`view_shape_now`].
+pub(crate) struct ShapeNow {
+    boundary: Option<Aabb2>,
+    lines: Option<Arc<Group>>,
+}
+
+impl ShapeNow {
+    /// What a dimension on the view keeps clear of; nothing when there is none.
+    pub(crate) fn shape(this: Option<&ShapeNow>) -> ViewShape<'_> {
+        this.map_or_else(ViewShape::default, |now| ViewShape { boundary: now.boundary, lines: now.lines.as_deref() })
+    }
+}
+
 /// The last drawn boundary relative to the view centre, when available for a thumbnail.
 pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
@@ -687,7 +726,8 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64, kept: bool) -> Result
     let frames: BTreeMap<u64, ViewFrame> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let wanted = dimensions_on(drawing, on.iter().map(|(id, ..)| *id));
     let group = |view: u64| on.binary_search_by_key(&view, |(id, ..)| *id).ok().and_then(|at| on.get(at)).map(|(_, v, _)| v.line_group.value);
-    let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), true);
+    let shape = |view: u64| drawn.iter().find(|(id, ..)| *id == view).map_or_else(ViewShape::default, |(_, _, lines, _)| lines.shape());
+    let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), shape, true);
     assembly.add_dimensions(dimensions.iter());
     // Kept for recording through a view the sheet placed only: another's were read without a frame.
     let mut read: BTreeMap<u64, (Vec<Annotation>, Vec<DrawnDimension>)> = BTreeMap::new();
@@ -983,6 +1023,13 @@ struct Drawn {
     /// Used only if the view or its sheet exceeds [`MAX_RECORDS`] to simplify dense polyline runs
     /// to the same paper chord bound used for analytic conics.
     chord_mm: Option<f64>,
+}
+
+impl Drawn {
+    /// What it draws, for its dimensions to keep clear of: its box and its lines, centred on the view.
+    fn shape(&self) -> ViewShape<'_> {
+        ViewShape { boundary: self.boundary, lines: self.group.as_deref() }
+    }
 }
 
 /// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
@@ -1467,13 +1514,15 @@ fn view_turn(d: &Drawing, view: u64) -> f64 {
 
 /// The records of `wanted` read once, each by its kind on the session its view draws from
 /// ([`read_with`]), each drawn through its view's frame (`None`: its view isn't drawn), in its line
-/// group, in `wanted`'s order. A record that can't be read says so instead.
-fn draw_dimensions(
+/// group, clear of what its view draws (`shape`, as an ordinate set keeps), in `wanted`'s order. A
+/// record that can't be read says so instead.
+fn draw_dimensions<'a>(
     s: &Session,
     mut sessions: Option<&mut ViewSessions>,
     d: &Drawing,
     wanted: &[Annotation],
     frame: impl Fn(u64) -> Option<(ViewFrame, LineGroup)>,
+    shape: impl Fn(u64) -> ViewShape<'a>,
     wait: bool,
 ) -> Vec<DrawnDimension> {
     let records: Vec<&Arc<Dimension>> = wanted.iter().filter_map(|a| if let Annotation::Dimension(r) = a { Some(r) } else { None }).collect();
@@ -1489,9 +1538,9 @@ fn draw_dimensions(
             // On a view that draws none of the model's edges, it has no place to draw.
             let placed = !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
             let rotation = view_turn(d, record.view);
-            let paper = frame(record.view)
-                .filter(|_| placed)
-                .and_then(|(frame, lines)| crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, lines, &lettering));
+            let paper = frame(record.view).filter(|_| placed).and_then(|(frame, lines)| {
+                crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, lines, &lettering, shape(record.view))
+            });
             let drawn = |group, fonts, why, pending, layout| DrawnDimension {
                 dimension: record.id,
                 view: record.view,
@@ -1849,7 +1898,11 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
             let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
-            let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), false);
+            // An ordinate set keeps clear of the view's lines, as on the sheet: read only for one.
+            let ordinate = |a: &Annotation| matches!(a, Annotation::Dimension(r) if matches!(r.kind, DimensionKind::Ordinate { .. }));
+            let lines = if wanted.iter().any(ordinate) { view_shape_now(s, d, id) } else { None };
+            let shape = |_| ShapeNow::shape(lines.as_ref());
+            let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), shape, false);
             drawn.iter().filter_map(|one| Some(group_bounds(one.group.as_deref()?, &one.fonts))).collect()
         }
         _ => Vec::new(),
@@ -3698,7 +3751,7 @@ impl ViewJob {
         let dimensions = dimensions_on(&drawing, std::iter::once(ticket.view));
         // `copy` is the session the view draws from (its row's copy, or the design when the row can't be
         // put on it), so its records are read on it.
-        let lines = draw_dimensions(&copy, None, &drawing, &dimensions, |_| frame, false);
+        let lines = draw_dimensions(&copy, None, &drawing, &dimensions, |_| frame, |_| drawn.shape(), false);
         let frames = drawn.frame.map(|frame| BTreeMap::from([(ticket.view, (frame, Vec2::ZERO))])).unwrap_or_default();
         let marks = if drawn.frame.is_some() {
             marks::groups(&copy, &drawing, &frames, Some(&shown))
@@ -3878,7 +3931,8 @@ fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], 
     let entry = s.drawing_scenes.views.get(&view);
     let frame = entry.and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
     let view_serial = entry.map_or(0, |e| e.serial);
-    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, |_| frame, false);
+    let shape = |_| entry.map_or_else(ViewShape::default, |e| e.drawn.shape());
+    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, |_| frame, shape, false);
     let cache = &mut s.drawing_scenes;
     cache.serial = cache.serial.wrapping_add(1);
     cache.keep_dimensions(these, lines, state, view_serial, &lettering, revision);
@@ -3923,7 +3977,8 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
     }
     let cache = &s.drawing_scenes;
     let frame = |view: u64| cache.views.get(&view).and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
-    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &waiting, frame, false);
+    let shape = |view: u64| cache.views.get(&view).map_or_else(ViewShape::default, |e| e.drawn.shape());
+    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &waiting, frame, shape, false);
     let set: Vec<(Annotation, DrawnDimension)> = waiting.into_iter().zip(lines).filter(|(_, drawn)| !drawn.pending).collect();
     let cache = &mut s.drawing_scenes;
     for (record, drawn) in set {
