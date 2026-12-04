@@ -6037,6 +6037,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         timeline_groups,
         browser_order,
         named_views,
+        named_selections,
         home_view,
         saved_sections,
         notes,
@@ -6090,6 +6091,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *timeline_groups == b.timeline_groups
         && *browser_order == b.browser_order
         && *named_views == b.named_views
+        && *named_selections == b.named_selections
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes

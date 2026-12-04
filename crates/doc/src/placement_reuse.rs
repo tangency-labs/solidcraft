@@ -1004,6 +1004,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         timeline_groups,
         browser_order,
         named_views,
+        // What is selected again never feeds geometry (#18716).
+        named_selections: _,
         home_view,
         saved_sections,
         visibility,
