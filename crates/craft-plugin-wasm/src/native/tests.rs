@@ -1316,7 +1316,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
-        limits: StoreLimitsBuilder::new().build(),
+        limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
         max_calls: Limits::default().host_calls,
@@ -2754,6 +2754,8 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
         std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
     }
+    // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
+    drop((allowed, edge, importing, exhausted, cancelled));
     std::fs::remove_dir_all(root).unwrap();
 }
 

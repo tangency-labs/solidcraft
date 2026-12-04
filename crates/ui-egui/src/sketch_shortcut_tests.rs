@@ -419,6 +419,15 @@ fn a_tools_shortcut_pressed_again_closes_it_by_default() {
     assert!(h.app.dialog.is_none(), "pressing E again closes the extrude dialog");
     crate::keymap::press(&mut h.app, "E", true);
     assert!(h.app.dialog.is_none(), "key repeat after closing does not reopen the dialog");
+    // A window with a place of its own beside the dialog closes the same way: Parameters.
+    crate::keymap::bind(&mut h.app, "parameters.change", "J", true).unwrap();
+    press(&mut h, "E");
+    press(&mut h, "J");
+    assert!(h.app.params.is_some(), "the key opens Parameters beside Extrude");
+    press(&mut h, "J");
+    assert!(h.app.params.is_none(), "pressing it again closes Parameters");
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"), "and leaves Extrude open");
+    press(&mut h, "E");
     // The old way, behind the preference: pressing the key again restarts the tool.
     h.app.preferences.shortcut_again_ends_tool = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
