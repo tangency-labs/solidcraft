@@ -17,6 +17,7 @@ pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 pub mod assemble;
 pub mod backend;
+pub mod bead;
 mod blend;
 mod blend_corner;
 mod blend_smlib;

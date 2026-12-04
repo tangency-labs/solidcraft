@@ -1195,6 +1195,10 @@ pub(crate) fn rows(
     // How far in from the end it starts at the thread starts: a plain stretch at that end.
     enter |= render(host, [Field::positive("offset", "Offset", &mut o.offset, "")]);
 
+    // Cosmetic threads cannot cut a runout, even when the Ends section is closed.
+    if !*modeled {
+        o.ease_out = Ease::default();
+    }
     if host.expanded("thread_ends", "Ends", true) {
         // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
         // every free end it reaches (a stud's two ends); a shaft's tip (ISO 4753), a hole's
@@ -1222,7 +1226,9 @@ pub(crate) fn rows(
             enter |=
                 render(host, [Field::expr("chamfer_depth", "Chamfer Depth", &mut o.chamfer_depth, if iso_4753 { tr!("ui.iso_4753") } else { "" })]);
         }
-        enter |= end_rows(host, &mut o.ease_out);
+        if *modeled {
+            enter |= end_rows(host, &mut o.ease_out);
+        }
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
         if *modeled && !o.ease_out.fade {
             render(host, [Field::toggle("to_bottom", "Run to the hole's bottom", &mut o.to_bottom)]);
@@ -1524,7 +1530,9 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     if let Some(from) = object_point(inputs, START_END) {
         p["from"] = from;
     }
-    if let Some(e) = o.ease_out.param() {
+    if p.get("modeled").and_then(Value::as_bool).unwrap_or(false)
+        && let Some(e) = o.ease_out.param()
+    {
         p["ease_out"] = e;
     }
     if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {

@@ -2109,27 +2109,18 @@ impl AnalyticSupport {
         // the form is about the support's axis), which must be this one, take the form as its
         // NURB and evaluate as the form at the form's own parameters
         let surface = self.on_form(k, &form, Reading::Recognised);
-        if let Ok(surface) = &surface {
-            if implicit_ok && evaluates_as(k, surface, &form)? {
+        match &surface {
+            Ok(surface) if implicit_ok && evaluates_as(k, surface, &form)? => {
                 return Ok(surface.clone());
             }
+            Err(e) if e.is_unported_or_cancelled() => return surface,
+            _ => {}
         }
         // a cylinder or cone the recognised parametrisation does not prove, read again off
         // the form about the support's own axis (#3383, #3381)
-        if implicit_ok && self.reads_about_axis() {
-            match self.on_form(k, &form, Reading::AboutAxis) {
-                Ok(about) if evaluates_as(k, &about, &form)? => return Ok(about),
-                Ok(mut about) => {
-                    if let SurfaceKind::Cone(c) = about.kind_mut() {
-                        match exact_form_converter(c, &form) {
-                            Ok(true) if evaluates_as(k, &about, &form)? => return Ok(about),
-                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                            _ => {}
-                        }
-                    }
-                }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                _ => {}
+        if implicit_ok {
+            if let Some(about) = self.proved_about_axis(k, &form)? {
+                return Ok(about);
             }
         }
         surface?;
@@ -2143,16 +2134,16 @@ impl AnalyticSupport {
     }
 
     /// This cone, cylinder or plane on `form`: a cone or cylinder keeps the form's sweep and
-    /// generator and this support's axis, radius and semi-angle; a plane keeps this support's
-    /// placement and parameter scales when the form's control points lie on that plane and
-    /// match its affine parametrisation. A short sweep or a wide planar patch keeps the exact
-    /// analytic numbers it was built with.
+    /// generator and this support's axis, radius and semi-angle, proved to evaluate as `form`
+    /// ([`evaluates_as`]); a plane keeps this support's placement and parameter scales when the
+    /// form's control points lie on that plane and match its affine parametrisation. A short
+    /// sweep or a wide planar patch keeps the exact analytic numbers it was built with.
     ///
     /// # Errors
     ///
     /// `InvalidInput` where the placement is not orthonormal, `form` is off this support,
-    /// its parametrisation disagrees (for a plane), or the kernel recognises no cone in `form`;
-    /// those of the recogniser and [`lies_on`].
+    /// its parametrisation disagrees with `form`, or the kernel recognises no cone in `form`;
+    /// those of the recogniser, [`lies_on`] and [`evaluates_as`].
     pub(crate) fn place_on(&self, k: &Kernel, form: &BSplineSurface) -> Result<Surface> {
         if !matches!(
             self,
@@ -2196,11 +2187,50 @@ impl AnalyticSupport {
                 form.copy(),
             )));
         }
-        self.on_form(k, form, Reading::Recognised)
+        // Check that the recognised parametrisation actually evaluates as `form`; if recognition
+        // chose a different x-axis or sweep convention than `self`'s placement (or failed on a
+        // short arc), rebuild the conventions and polar converter directly about `self`'s own
+        // axis (as `build` does).
+        let surface = self.on_form(k, form, Reading::Recognised);
+        match &surface {
+            Ok(surface) if evaluates_as(k, surface, form)? => return Ok(surface.clone()),
+            Err(e) if e.is_unported_or_cancelled() => return surface,
+            _ => {}
+        }
+        if let Some(about) = self.proved_about_axis(k, form)? {
+            return Ok(about);
+        }
+        surface?;
+        Err(not_form())
     }
 
-    /// Whether [`Self::build`] reads this support's parametrisation off its form about its
-    /// own axis where the recognised one does not prove it: a cylinder or a cone.
+    /// A cylinder or cone read off `form` about this support's own axis ([`Reading::AboutAxis`]),
+    /// trying [`exact_form_converter`] when unequal interior double knots cause the uniform polar
+    /// converter to miss [`evaluates_as`]. Returns `Ok(None)` when this support is not a cylinder
+    /// or cone, or neither reading proves [`evaluates_as`].
+    fn proved_about_axis(&self, k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
+        if !self.reads_about_axis() {
+            return Ok(None);
+        }
+        match self.on_form(k, form, Reading::AboutAxis) {
+            Ok(about) if evaluates_as(k, &about, form)? => Ok(Some(about)),
+            Ok(mut about) => {
+                if let SurfaceKind::Cone(c) = about.kind_mut() {
+                    match exact_form_converter(c, form) {
+                        Ok(true) if evaluates_as(k, &about, form)? => return Ok(Some(about)),
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether [`Self::build`] and [`Self::place_on`] read this support's parametrisation off its
+    /// form about its own axis where the recognised one does not prove it: a cylinder or a cone.
     const fn reads_about_axis(&self) -> bool {
         matches!(self, Self::Cylinder { .. } | Self::Cone { .. })
     }
@@ -4638,6 +4668,74 @@ mod tests {
             assert!(
                 support.build(&k, moved).is_err(),
                 "Moebius reparametrisation c={c} must be refused"
+            );
+        }
+    }
+
+    /// SolidCraft #26082: `place_on` must verify `evaluates_as` and fall back to
+    /// `Reading::AboutAxis` when a stored cylinder or cone placement's `x_axis` is rotated by a
+    /// quarter turn (90°, 180°, 270°) from the form's first meridian, rather than returning a
+    /// `Cone` whose STEP points and NURBS `base` normals disagree by that rotation. A non-quarter
+    /// rotation must be refused.
+    #[test]
+    fn place_on_handles_quarter_rotated_placement_and_refuses_turned_frame() {
+        use crate::kernel::KernelOptions;
+        use crate::nurbs::knots::Side;
+        let k = Kernel::new(&KernelOptions::default());
+        let origin = Point3::new(18.8, 5.55, 1.75);
+        let radius = 0.85_f64;
+        let height = 3.0_f64;
+        let axis_z = Point3::new(0.0, 1.0, 0.0);
+        let x0 = Point3::new(0.0, 0.0, 1.0);
+        let y0 = axis_z.cross(x0);
+
+        // Sweep from 90° to 270° in `(x0, y0)`: the form's first meridian lies along `y0`,
+        // 90° from `placement.x_axis()` (`x0`), matching the cylinder support in SolidCraft #26082.
+        for &(start_deg, end_deg) in &[(90.0_f64, 270.0_f64), (180.0, 360.0), (270.0, 360.0)] {
+            let mut cyl = Cone::new_cylinder_bounded(
+                origin, x0, y0, radius, start_deg, end_deg, height, false, false, false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let form = cyl.rev.base().copy();
+            let support = AnalyticSupport::Cylinder {
+                placement: cyl.rev.position,
+                radius,
+            };
+            let placed = support.place_on(&k, &form).unwrap();
+            assert_eq!(AnalyticSupport::of(&placed), Some(support));
+            let dom = form.natural_uv_domain();
+            for fu in [0.1, 0.5, 0.9] {
+                for fv in [0.2, 0.8] {
+                    let uv = dom.evaluate(fu, fv);
+                    let got_p = placed.evaluate_point(&k, uv).unwrap();
+                    let want_p = form.evaluate_point(uv).unwrap();
+                    assert!(
+                        (got_p - want_p).length() < 1e-11,
+                        "sweep ({start_deg}, {end_deg}) point mismatch: {}",
+                        (got_p - want_p).length()
+                    );
+                    let got_n = placed
+                        .evaluate_normal(&k, uv, Side::Right, Side::Right)
+                        .unwrap();
+                    let radial = (got_p - origin) - axis_z * (got_p - origin).dot(axis_z);
+                    let want_n = radial / radial.length();
+                    assert!(
+                        got_n.dot(want_n).abs() > 0.999_999,
+                        "sweep ({start_deg}, {end_deg}) normal dot {} (expected ~1)",
+                        got_n.dot(want_n)
+                    );
+                }
+            }
+
+            // A non-quarter frame rotation must be refused by `place_on`.
+            let (ct, st) = (det::cos(0.1_f64), det::sin(0.1_f64));
+            let turned = AnalyticSupport::Cylinder {
+                placement: Axis2Placement::new(origin, x0 * ct + y0 * st, -x0 * st + y0 * ct),
+                radius,
+            };
+            assert!(
+                turned.place_on(&k, &form).is_err(),
+                "sweep ({start_deg}, {end_deg}): turned frame must be refused by place_on"
             );
         }
     }
