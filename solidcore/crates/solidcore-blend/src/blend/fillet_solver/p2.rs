@@ -1657,9 +1657,9 @@ impl FilletSolver {
     /// end one, without `IsArc`'s start angle (WR-568), and exactly 360 degrees along a
     /// whole closed edge whose end section is its start one (WR-789).
     ///
-    /// `SM_ERR` when the generator is not circular, the edge curve is not an arc, the
-    /// radius is tiny or changes, or the nearest point on the edge is not unique; those
-    /// of `SetupOffsetValues`, the evaluations and the constructors;
+    /// `SM_ERR` when the generator cannot be revolved, the edge curve is not an arc, a
+    /// radius needed by the section is tiny or changes, or the nearest edge point is not
+    /// unique; those of `SetupOffsetValues`, the evaluations and the constructors;
     /// [`SolidError::InvalidInput`] where upstream dereferences `NULL` (also a rail
     /// missing from `pseudo` in the rail end checks of an open edge that does not extend
     /// after).
@@ -1787,7 +1787,9 @@ impl FilletSolver {
         // get cross-section radius size at begin and end fillet points
         let radius = offset_radius(ops, t_first)?;
         let radius1 = offset_radius(ops, t_last)?;
-        if radius < EFF_ZERO {
+        // A sized chamfer joins its two feet even when its centre lies on one support.
+        // The line constructor checks that the feet themselves are separated.
+        if radius < EFF_ZERO && !(linear_section && ops.solver().chamfer.is_some()) {
             return Err(fail(SolverFailure::RadiusVanishes { radius }));
         }
         if (radius1 - radius).abs() > EFF_ZERO {

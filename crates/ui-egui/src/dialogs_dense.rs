@@ -1548,6 +1548,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let enter = render(host, fields);
+        // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
+        if matches!(d.kind, Kind::DeleteFaces { .. })
+            && let Some(grown) = &app.preview.grown
+        {
+            let notice = crate::i18n::tr_diagnostic(&grown.notice());
+            render(host, [Field::warning("delete_face_grown", &notice)]);
+        }
         // Pipe: Target Bodies under its Operation, the last field.
         target_bodies_row(host, d, &app.session);
         return enter;
