@@ -213,10 +213,13 @@ fn schemas_and_the_key_check_agree() {
             "body_name",
             "body_names",
             "corner",
+            "distance",
+            "distance2",
             "edge_radii",
             "edges",
             "faces",
             "fit",
+            "flip",
             "knots",
             "mid",
             "name",
@@ -1072,6 +1075,7 @@ fn fillet_replies_match_its_output_schema() {
     let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
+    run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
     run(json!({"edges": [{"body": "B", "index": 0}], "radius": 0.5, "tangent_chain": false}));
     run(json!({"edges": [[20, 0, 10], [20, 30, 10]], "radius": 1, "edge_radii": [1, "2 mm"], "tangent_chain": false}));
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "curvature"}));

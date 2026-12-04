@@ -1042,12 +1042,14 @@ pub struct MirrorParams {
     pub common: FeatureCommon,
 }
 
+/// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
 fn fillet_selection(schema: &mut Schema) {
+    fillet_size(schema);
     schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
 }
 
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
-/// section or a radius varying along each edge (`type`).
+/// section, two face setbacks or a radius varying along each edge (`type`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
@@ -1059,7 +1061,17 @@ pub struct FilletParams {
     pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
     /// `type: curvature`, the start radius with `type: variable` or `spline`.
-    pub radius: LengthExpr,
+    #[serde(default)]
+    pub radius: Option<LengthExpr>,
+    /// `type: two_distance`: the setback on the more upward-facing face.
+    #[serde(default)]
+    pub distance: Option<LengthExpr>,
+    /// `type: two_distance`: the setback on the other face.
+    #[serde(default)]
+    pub distance2: Option<LengthExpr>,
+    /// `type: two_distance`: swap which face gets each distance.
+    #[serde(default)]
+    pub flip: Option<bool>,
     /// The body whose edges the points pick. Default: each point is looked up on every placed
     /// body, shown or hidden, and a point on edges of 2 bodies is refused, naming them.
     #[serde(default)]
@@ -1109,6 +1121,12 @@ pub struct FilletParams {
     pub turn: Option<FilletTurnParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+fn fillet_size(schema: &mut Schema) {
+    schema.insert("if".into(), json!({"required": ["type"], "properties": {"type": {"pattern": "^[tT][wW][oO]_[dD][iI][sS][tT][aA][nN][cC][eE]$"}}}));
+    schema.insert("then".into(), json!({"required": ["distance", "distance2"]}));
+    schema.insert("else".into(), json!({"required": ["radius"]}));
 }
 
 fn face_or_edges(schema: &mut Schema) {
