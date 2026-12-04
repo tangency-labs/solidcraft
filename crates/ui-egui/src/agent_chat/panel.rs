@@ -1905,8 +1905,10 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             let open = chat.shown_provider().filter(|_| !providers.is_empty());
             let cur = list.iter().find(|(m, _, _, _)| m.id == chat.model).map_or_else(|| chat.model.clone(), |(_, name, _, _)| name.clone());
             let width = if providers.is_empty() { t.form_label_width } else { picker_width(ui, &cur) };
-            let choices: Vec<ui_kit::SearchChoice<'_>> =
-                list.iter().map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref() }).collect();
+            let choices: Vec<ui_kit::SearchChoice<'_>> = list
+                .iter()
+                .map(|(m, name, group, tip)| ui_kit::SearchChoice { value: &m.id, label: name, tip, group: group.as_deref(), ..Default::default() })
+                .collect();
             let custom = chat.custom_models_accepted();
             let picker = ui
                 .allocate_ui(vec2(width, t.control_height), |ui| {
@@ -1924,6 +1926,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
                             note: chat.models_note.as_deref(),
                             open_group: open.as_deref(),
                             enabled: true,
+                            ..Default::default()
                         },
                     )
                 })
@@ -2160,6 +2163,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
                 label: &choice.name,
                 tip: &choice.description,
                 group: choice.group.as_deref(),
+                ..Default::default()
             })
             .collect();
         let id = format!("sc_agent_config:{}", option.id);
@@ -2178,6 +2182,7 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
                         note: None,
                         open_group: None,
                         enabled,
+                        ..Default::default()
                     },
                 )
             })

@@ -1,0 +1,157 @@
+//! GD&T on a sheet (#26059): each feature control frame and datum feature of the views drawn, in
+//! view-local paper millimetres as the centre marks are ([`super::marks`]), so the sheet moves them
+//! with their view. The frame's and the datum box's strokes are #7362's ([`solidcraft_geom::gdt`]); the
+//! leader and its arrowhead are the paper leader's ([`Leader`]).
+//!
+//! - A frame on an edge or a face has a leader from the nearer end of its box to what it controls,
+//!   ending in a filled arrowhead. A frame on a size dimension sits by it with no leader.
+//! - A datum feature has a leader from the middle of its box's lower side to a filled triangle on
+//!   what it is, its base across the leader.
+//! - A lost reference loses only the leader: the frame or box stays where it is, and the drawing
+//!   check says why.
+
+use std::collections::BTreeMap;
+
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::gdt::Controls;
+use solidcraft_feature_drawing::gdt_leader::{datum_triangle, foot_on_line};
+use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_geom::gdt::{self, DatumIdentifier, Style};
+use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
+use solidcraft_geom::paper::{Group, Item, ObjectKind};
+use solidcraft_kernel::api::record::Vec2;
+
+use super::marks::Mark;
+use crate::Session;
+
+/// The lettering height of frames and datum boxes, in millimetres of paper: the drawing's text height
+/// (D27), so a frame is 7 mm high.
+pub const TEXT_HEIGHT_MM: f64 = 3.5;
+/// A leader's line width: thin (ISO 128 line group 0.5).
+const LEADER_MM: f64 = 0.25;
+/// A frame's arrowhead: 3 mm long, its sides 20° apart.
+const ARROW_MM: f64 = 3.0;
+const ARROW_ANGLE: f64 = 20.0 * std::f64::consts::PI / 180.0;
+/// A datum triangle's height and half its base.
+const TRIANGLE_MM: f64 = 2.5;
+
+/// A tolerance as the frame writes it: up to four decimals with no trailing zeros, a point for the
+/// decimal sign, and the value it reads as.
+pub fn tolerance_text(value: f64) -> gdt::Result<(String, f64)> {
+    let text = format!("{value:.4}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text };
+    let read = text.parse().map_err(|_| gdt::Invalid("a tolerance is a number"))?;
+    Ok((text, read))
+}
+
+/// The frame of `characteristic` and tolerance as #7362 draws it, at its paper size with its lower-left
+/// corner at the origin: for a preview, or a picker's symbol.
+pub fn frame_items(frame: &gdt::Frame) -> gdt::Result<gdt::Layout> {
+    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, tolerance_text)
+}
+
+fn shifted(items: Vec<Item>, by: Vec2) -> Vec<Item> {
+    super::moved(&Group { object: 0, kind: ObjectKind::FeatureFrame, items }, by).items
+}
+
+/// Where the leader of `controls` ends on view `view`'s paper, view-local: on a straight edge the
+/// point of it nearest `toward` (the box's centre), so the leader drops square to it; on a curved
+/// edge its middle; an outline's saved place; none for a dimension or a lost reference.
+fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Controls, toward: Vec2) -> Option<Vec2> {
+    let point = |c: &Controls| s.doc.resolve_controls(&s.model, drawing, c).1.map(|p| frame.to_paper(p));
+    match controls {
+        Controls::Face { end, .. } => Some(Vec2::new(end[0], end[1])),
+        Controls::Edge { edge, along: None } => {
+            let middle = point(controls)?;
+            let at = |t: f64| point(&Controls::Edge { edge: edge.clone(), along: Some(t) });
+            // Kept off the edge's very ends, where it would read as pointing at the next face.
+            Some(at(0.0).zip(at(1.0)).and_then(|(a, b)| foot_on_line(a, b, middle, toward, 0.05)).unwrap_or(middle))
+        }
+        _ => point(controls),
+    }
+}
+
+/// The point of the box `min`..`max` nearest `to`, on its outline: where a leader leaves it.
+fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
+    let middle_y = (min.y + max.y) / 2.0;
+    if to.x < min.x {
+        Vec2::new(min.x, middle_y)
+    } else if to.x > max.x {
+        Vec2::new(max.x, middle_y)
+    } else if to.y < min.y {
+        Vec2::new(to.x.clamp(min.x, max.x), min.y)
+    } else {
+        Vec2::new(to.x.clamp(min.x, max.x), max.y)
+    }
+}
+
+/// Every frame and datum feature in the views of `frames`, by kind then id.
+pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<Mark> {
+    let standard = drawing.gdt_standard_in_use();
+    let mut out = Vec::new();
+    for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
+        let Some((view, at)) = frames.get(&f.view) else { continue };
+        let result = (|| -> std::result::Result<Vec<Item>, String> {
+            let layout = frame_items(&f.frame(standard)).map_err(|e| e.0.to_owned())?;
+            let corner = Vec2::new(f.at[0], f.at[1]) + *at;
+            let mut items = shifted(layout.items, corner);
+            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
+                let start = nearest_side(corner, corner + layout.size_mm, end);
+                let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
+                // A frame on top of what it controls takes no leader: one shorter than its arrowhead is refused.
+                if let Ok(leader) = (Leader { points: vec![end, start], landing_mm: None, terminator, width_mm: LEADER_MM }).items() {
+                    items.extend(leader);
+                }
+            }
+            Ok(items)
+        })();
+        out.push(mark(f.id, f.view, ObjectKind::FeatureFrame, result));
+    }
+    for d in drawing.datum_features.iter().filter(|d| frames.contains_key(&d.view)) {
+        let Some((view, at)) = frames.get(&d.view) else { continue };
+        let result = (|| -> std::result::Result<Vec<Item>, String> {
+            let label = DatumIdentifier { standard, letters: d.letters.clone() };
+            let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
+            // `at` is the middle of the box's lower side.
+            let foot = Vec2::new(d.at[0], d.at[1]) + *at;
+            let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
+            let mut items = shifted(layout.items, corner);
+            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
+                let start = nearest_side(corner, corner + layout.size_mm, end);
+                items.extend(datum_triangle(end, start, TRIANGLE_MM, LEADER_MM).into_iter().flatten());
+            }
+            Ok(items)
+        })();
+        out.push(mark(d.id, d.view, ObjectKind::DatumFeature, result));
+    }
+    out
+}
+
+fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Vec<Item>, String>) -> Mark {
+    match result {
+        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tolerance_is_written_with_no_trailing_zeros() {
+        assert_eq!(tolerance_text(0.05).unwrap(), ("0.05".into(), 0.05));
+        assert_eq!(tolerance_text(1.0).unwrap(), ("1".into(), 1.0));
+        assert_eq!(tolerance_text(0.0).unwrap(), ("0".into(), 0.0));
+        assert_eq!(tolerance_text(0.00001).unwrap().1, 0.0, "below the fourth decimal it reads as 0, which the frame refuses");
+    }
+
+    #[test]
+    fn a_leader_leaves_the_side_nearest_its_end() {
+        let (min, max) = (Vec2::new(0.0, 0.0), Vec2::new(20.0, 7.0));
+        assert_eq!(nearest_side(min, max, Vec2::new(-10.0, 0.0)), Vec2::new(0.0, 3.5));
+        assert_eq!(nearest_side(min, max, Vec2::new(30.0, 50.0)), Vec2::new(20.0, 3.5));
+        assert_eq!(nearest_side(min, max, Vec2::new(5.0, -9.0)), Vec2::new(5.0, 0.0));
+        assert_eq!(nearest_side(min, max, Vec2::new(5.0, 9.0)), Vec2::new(5.0, 7.0));
+    }
+}

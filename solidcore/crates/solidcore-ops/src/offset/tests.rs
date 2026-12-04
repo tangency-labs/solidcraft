@@ -294,6 +294,238 @@ fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall() {
     }
 }
 
+/// A pin of radius 5 and height 10 standing on `base`, with a ball end of radius 5 at 10 above
+/// it, halved along the plane y = base y (that side's far half kept); `turned`, the ball turned
+/// a quarter of a right angle about the x axis first, so neither of its poles is on the cut or
+/// on the circle where it meets the pin.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn halved_ball_pin(turned: bool, base: [f64; 3]) -> Body {
+    let [x, y, z] = base;
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let (s, c) = if turned {
+        det::sin_cos(PI / 4.0)
+    } else {
+        (0.0, 1.0)
+    };
+    ball.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [x, y, z + 10.0, 1.0],
+    ])
+    .unwrap();
+    let pin = crate::boolean::boolean(
+        make_cylinder(base, 5.0, 10.0).unwrap(),
+        ball,
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let half = make_box([x - 6.0, y - 6.0, z - 1.0], [12.0, 6.0, 17.0]).unwrap();
+    crate::boolean::boolean(pin, half, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The halved pins of [`a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts`]: at the
+/// origin, poles on the cut or turned off it, and 2000 from the origin.
+const PINS: [(bool, [f64; 3]); 3] = [
+    (false, [0.0; 3]),
+    (true, [0.0; 3]),
+    (false, [2.0e3, -1.0e3, 3.0e3]),
+];
+
+/// How closely the volume and area integrators meet a halved pin's closed forms: its own area
+/// is 100 pi + 100, met to 1e-9 with the poles on the cut, but only to 1e-7 on the turned
+/// ball's sphere (it measures it 6e-8 short); away from the origin the coordinates' rounding is
+/// 1e-12 of the body's size, and the bound 1e-8, as for the capsule above.
+fn pin_bounds(turned: bool, base: [f64; 3]) -> (f64, f64) {
+    let volume = if base == [0.0; 3] { 1e-9 } else { 1e-8 };
+    let area = if turned { 1e-7 } else { volume };
+    (volume, area)
+}
+
+/// The halved pin `b` checked against its closed forms before a move; its counts.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn check_pin(b: &Body, turned: bool, base: [f64; 3]) -> [usize; 3] {
+    let (bound, area_bound) = pin_bounds(turned, base);
+    let v = 500.0 * PI / 3.0;
+    assert!(
+        rel(volume(b), v) < bound,
+        "{base:?} {turned}: {}",
+        volume(b)
+    );
+    let (area, input) = (b.area(1e-8).unwrap(), 100.0 * PI + 100.0);
+    assert!(
+        rel(area, input) < area_bound,
+        "{base:?} {turned}: {area} {input}"
+    );
+    b.counts().unwrap()
+}
+
+/// `b` after a move: a valid solid with the counts `counts`, the volume `v` and the area `a`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn check_moved_pin(b: &Body, counts: [usize; 3], (v, a): (f64, f64), turned: bool, base: [f64; 3]) {
+    let (bound, area_bound) = pin_bounds(turned, base);
+    assert!(b.is_manifold_solid().unwrap(), "{base:?} {turned}");
+    assert_eq!(
+        b.check(crate::CheckLevel::All).unwrap().failures,
+        0,
+        "{base:?} {turned}"
+    );
+    assert_eq!(
+        b.counts().unwrap(),
+        counts,
+        "{base:?} {turned}: the faces, edges and vertices"
+    );
+    assert!(
+        rel(volume(b), v) < bound,
+        "{base:?} {turned}: {} {v}",
+        volume(b)
+    );
+    let area = b.area(1e-8).unwrap();
+    assert!(rel(area, a) < area_bound, "{base:?} {turned}: {area} {a}");
+}
+
+/// solidcore#3480: a ball-ended pin halved along its axis, its dome moved out 0.5 and its flat
+/// face drafted 3 degrees, poles on the cut or not, near the origin or far from it. Both were
+/// refused with an uncertified reach: the ball meets the pin in a tangent circle, which
+/// Krawczyk's operator cannot prove.
+///
+/// The dome moved out is the sphere of radius R = 5.5 about the ball's centre; the pin's side,
+/// kept, runs on along its rulings up to where it meets it, h = sqrt(R^2 - 25) = sqrt(5.25)
+/// above the old circle (the cut on the sphere's side: the other circle, h below, would leave
+/// the side short and the ball wider than the pin under it), and the cap above, of height
+/// c = R - h, is the dome. Halved:
+/// V = (25 pi (10 + h) + pi c^2 (3 R - c) / 3) / 2;
+/// A = 5 pi (10 + h) on the side + pi R c on the cap + 25 pi / 2 on the bottom + the flat face,
+/// the rectangle 10 (10 + h) and the circle's segment above, R^2 acos(h / R) - 5 h.
+/// The move keeps every face, edge and vertex.
+///
+/// The flat face drafted 3 degrees about the neutral plane through the base, along +z, leans
+/// into the body: the plane y - y0 = (z - z0) tan 3. The body is the halved pin less the wedge
+/// between the cut and that plane, the same as the pin cut by a box turned 3 degrees about the
+/// x axis (both volumes integrated to 1e-8), with the same faces, edges and vertices but for the
+/// ball's seam where a pole was on the cut.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_ball_ended_pins_dome_moves_out_and_its_flat_face_drafts() {
+    all_fixes();
+    for (turned, base) in PINS {
+        let b = halved_ball_pin(turned, base);
+        let counts = check_pin(&b, turned, base);
+        let o = order(&b);
+        // the dome's top is 15 high, as the flat face's is, but it runs out to 5 across the cut
+        let dome = face(&b, &o, |bx| {
+            (bx.max().z - base[2] - 15.0).abs() < 1e-6 && bx.max().y - base[1] > 1.0
+        });
+        if let Err(e) = offset_faces(&b, &o, &[dome], 0.5) {
+            panic!("{base:?} {turned}: offset {e:?}");
+        }
+        let (r, h) = (5.5_f64, 5.25_f64.sqrt());
+        let c = r - h;
+        let v = (25.0 * PI * (10.0 + h) + PI * c * c * (3.0 * r - c) / 3.0) / 2.0;
+        let a = 5.0 * PI * (10.0 + h)
+            + PI * r * c
+            + 12.5 * PI
+            + 10.0 * (10.0 + h)
+            + r * r * det::acos(h / r)
+            - 5.0 * h;
+        check_moved_pin(&b, counts, (v, a), turned, base);
+
+        let b = halved_ball_pin(turned, base);
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().y - base[1]).abs() < 1e-9 && (bx.max().y - base[1]).abs() < 1e-9
+        });
+        let angle = 3.0_f64.to_radians();
+        let up = [0.0, 0.0, 1.0];
+        if let Err(e) = super::draft(&b, &o, &[flat], base, up, up, angle) {
+            panic!("{base:?} {turned}: draft {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{base:?} {turned}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{base:?} {turned}"
+        );
+        // with a pole on the cut the drafted face leaves it, and the ball is placed again with
+        // its poles off the rim (solidcore#3478): its seam runs from a pole now inside the
+        // face to the rim, one edge more and the rim edge split, two vertices more
+        let [f, e, v] = counts;
+        let drafted = if turned { counts } else { [f, e + 2, v + 2] };
+        assert_eq!(
+            b.counts().unwrap(),
+            drafted,
+            "{base:?} {turned}: the faces, edges and vertices"
+        );
+        // the half space below the drafted plane: a box below y' = 0 in the frame turned 3
+        // degrees about x through the base
+        let wedge = make_box([-10.0, -10.0, -5.0], [20.0, 10.0, 30.0]).unwrap();
+        let (s, c) = det::sin_cos(angle);
+        let [x, y, z] = base;
+        wedge
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, c, -s, 0.0],
+                [0.0, s, c, 0.0],
+                [x, y, z, 1.0],
+            ])
+            .unwrap();
+        let expected = crate::boolean::boolean(
+            halved_ball_pin(turned, base),
+            wedge,
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let v = volume(&expected);
+        assert!(
+            rel(volume(&b), v) < 1e-8,
+            "{base:?} {turned}: {} {v}",
+            volume(&b)
+        );
+    }
+}
+
+/// solidcore#3480, the other way round: the halved pin's side moved in 0.5, the ball kept. The
+/// side, of radius 4.5 now, meets the ball on two circles k = sqrt(25 - 4.5^2) = sqrt(4.75)
+/// either side of the old one; the cut is on the ball's side again, the side running on along
+/// its rulings up to 10 + k, the ball's cap above it, of height c = 5 - k. Halved:
+/// V = (20.25 pi (10 + k) + pi c^2 (15 - c) / 3) / 2;
+/// A = 4.5 pi (10 + k) on the side + 5 pi c on the cap + 20.25 pi / 2 on the bottom + the
+/// flat face, the rectangle 9 (10 + k) and the circle's segment above, 25 acos(k / 5) - 4.5 k.
+/// The move keeps every face, edge and vertex.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_ball_ended_pins_side_moves_in_and_its_ball_follows() {
+    all_fixes();
+    for (turned, base) in PINS {
+        let b = halved_ball_pin(turned, base);
+        let counts = check_pin(&b, turned, base);
+        let o = order(&b);
+        // the side runs from the base up to 10, out to 5 across the cut
+        let side = face(&b, &o, |bx| {
+            (bx.max().z - base[2] - 10.0).abs() < 1e-6
+                && (bx.min().z - base[2]).abs() < 1e-6
+                && bx.max().y - base[1] > 1.0
+        });
+        if let Err(e) = offset_faces(&b, &o, &[side], -0.5) {
+            panic!("{base:?} {turned}: offset {e:?}");
+        }
+        let k = 4.75_f64.sqrt();
+        let c = 5.0 - k;
+        let v = (20.25 * PI * (10.0 + k) + PI * c * c * (15.0 - c) / 3.0) / 2.0;
+        let a = 4.5 * PI * (10.0 + k)
+            + 5.0 * PI * c
+            + 10.125 * PI
+            + 9.0 * (10.0 + k)
+            + 25.0 * det::acos(k / 5.0)
+            - 4.5 * k;
+        check_moved_pin(&b, counts, (v, a), turned, base);
+    }
+}
+
 fn drilled_half_torus(center: f64) -> Body {
     let torus = crate::make_torus([0.0; 3], 30.0, 8.0).unwrap();
     let upper = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 16.0]).unwrap();
@@ -7848,6 +8080,127 @@ fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
     assert!(report.is_valid(), "{}", report.text);
     assert!(body.is_manifold_solid().unwrap());
     let got = volume(&body);
+    assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
+}
+
+/// #24675 (stress-corpus S0389): a frustum r 2 to 1, 3 high, its top rim rounded r 0.1, a hole
+/// r 0.12 from z 2 up to the top at x = c, the top moved up 0.8. The cone's wall narrows to
+/// r 0.7333 at z 3.8, inside the hole (from rho c - 0.12): the hole's rim and the top's outer
+/// rim cross. The result is the part modelled 0.8 taller: the rounded frustum 3.8 high less
+/// the hole's column from z 2 up through it, slice by slice: A(z) = pi R(z)^2 - lens(R(z)),
+/// R the section's radius (the cone's 2 - z/3 up to where the round leaves it, then the round's
+/// circle about its centre, at radius 2 - 3.7/3 - 0.1 sqrt(10)/3), the lens the hole's part of
+/// that disc. Each row's closed form agrees with the same integral taken at 30 digits (mpmath)
+/// to 1e-12. At c = 0.50 the hole stays clear of the round and the move builds as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_hole_the_narrowing_cone_passes_through_is_drilled_up_to_the_moved_top() {
+    all_fixes();
+    let (top, r, h) = (3.8_f64, 0.1_f64, 0.12_f64);
+    let k = (10.0_f64 / 9.0).sqrt();
+    let zc = top - r;
+    let rc = 2.0 - zc / 3.0 - r * k;
+    let zt = zc + r / (3.0 * k);
+    let radius = |z: f64| {
+        if z <= zt {
+            2.0 - z / 3.0
+        } else {
+            rc + (r * r - (z - zc) * (z - zc)).max(0.0).sqrt()
+        }
+    };
+    // the height where the section's radius is `want`, on the cone or on the round
+    let at_radius = |want: f64| {
+        if want >= radius(zt) {
+            3.0 * (2.0 - want)
+        } else {
+            zc + (r * r - (want - rc) * (want - rc)).max(0.0).sqrt()
+        }
+    };
+    let rounded = PI / 3.0 * zt * (4.0 + 2.0 * radius(zt) + radius(zt) * radius(zt))
+        + integral(zt, top, |z| PI * radius(z) * radius(z));
+    for (c, hand) in [
+        (0.85_f64, 23.824_138_550_213_3),
+        (0.8799, 23.828_159_087_458),
+        (0.50, 23.807_989_678_072),
+    ] {
+        let lens = |big: f64| {
+            if big >= c + h {
+                return PI * h * h;
+            }
+            if big <= c - h {
+                return 0.0;
+            }
+            let al = det::acos(((c * c + big * big - h * h) / (2.0 * c * big)).clamp(-1.0, 1.0));
+            let be = det::acos(((c * c + h * h - big * big) / (2.0 * c * h)).clamp(-1.0, 1.0));
+            big * big * (al - det::sin(al) * det::cos(al))
+                + h * h * (be - det::sin(be) * det::cos(be))
+        };
+        let mut cuts = vec![2.0, zt, top];
+        for want in [c + h, c - h] {
+            let z = at_radius(want);
+            if z > 2.0 && z < top {
+                cuts.push(z);
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        let hole: f64 = cuts
+            .windows(2)
+            .map(|w| integral(w[0], w[1], |z| lens(radius(z))))
+            .sum();
+        let want = rounded - hole;
+        assert!(
+            rel(want, hand) < 1e-12,
+            "c {c}: the closed form {want}, by hand {hand}"
+        );
+
+        let part = crate::make_cone([0.0; 3], 2.0, 1.0, 3.0).unwrap();
+        let rim = edge_at(&part, [0.0, 1.0, 3.0]);
+        blend(&part, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+        let drill = seamed_cylinder([c, 0.0, 2.0], h, 1.0);
+        let body = crate::boolean::boolean(part, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let face_top = face(&body, &o, |bx| {
+            (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+        });
+        offset_faces(&body, &o, &[face_top], 0.8)
+            .unwrap_or_else(|e| panic!("c {c}: the top moves up: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "c {c}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "c {c}");
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "c {c}: volume {got:.13}, want {want:.13}"
+        );
+    }
+}
+
+/// #24675: the body the app hands the kernel for the issue's script at x = 0.85
+/// (`data/issue_24675_cone_hole_from_the_app.smb`: the frustum, its round and the hole, as the
+/// app's commands make them). Its hole's mouth runs through the round, and once the round is
+/// taken off, the cap that fills the hole is fitted 1.7e-7 off the top's plane. Given that
+/// plane, the cap runs into the top, and the top moves up 0.8 with the hole drilled again. The
+/// volume is the closed form of the test above at c = 0.85.
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn the_apps_frustum_with_a_hole_through_its_round_moves_its_top_up() {
+    all_fixes();
+    let body = Body::from_smb(
+        include_bytes!("../../tests/data/issue_24675_cone_hole_from_the_app.smb").to_vec(),
+        false,
+    )
+    .unwrap();
+    let o = order(&body);
+    let top = face(&body, &o, |bx| {
+        (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+    });
+    offset_faces(&body, &o, &[top], 0.8).unwrap_or_else(|e| panic!("the top moves up: {e}"));
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    let (got, want) = (volume(&body), 23.824_138_550_213_3);
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }
 
