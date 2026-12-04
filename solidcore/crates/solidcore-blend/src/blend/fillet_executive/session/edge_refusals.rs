@@ -236,7 +236,9 @@ const UNTRACED_LEAVES_FACE: &str =
 /// roll on that face anywhere along the edge. The largest size noted is the largest ball that
 /// still touches that face, at a point of one of its side edges (an edge of it at an end of the
 /// filleted edge, [`largest_round_reaching_its_face`]), less the fit margin (a thousand of the
-/// filleted edge's tolerances), where it is found; without one the refusal has no size. A round
+/// filleted edge's tolerances), where it is found. Where both sides' contacts lie off their
+/// faces, each face is sized and the lesser size is noted, at its face; where either face has no
+/// such ball the refusal has no size. A round
 /// whose contacts reach their faces at some section keeps `error`.
 ///
 /// Asked only after the trace has failed, so it never refuses a round that builds. Only a
@@ -294,7 +296,7 @@ pub(super) fn untraced_round_leaves_its_face(
     let mut copy = target.clone_standing_for_self()?;
     // the section solves set the solver's trace state: it is put back after
     let saved = solver.base().clone();
-    let found = (|| -> Result<Option<(usize, Point3)>> {
+    let found = (|| -> Result<Option<([bool; 2], [Point3; 2])>> {
         let mut previous = None;
         let mut judged = false;
         let mut wholly_off = [true, true];
@@ -348,31 +350,51 @@ pub(super) fn untraced_round_leaves_its_face(
         }
         Ok(wholly_off
             .iter()
-            .zip(contacts)
-            .position(|(&w, _)| w)
-            .and_then(|rail| contacts.get(rail).map(|&at| (rail, at))))
+            .any(|&w| w)
+            .then_some((wholly_off, contacts)))
     })();
     *solver.base_mut() = saved;
-    let (rail, contact) = match found {
-        Ok(Some(off_face)) => off_face,
+    let (wholly_off, contacts) = match found {
+        Ok(Some(off_faces)) => off_faces,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Ok(None) | Err(_) => return Ok(error),
     };
-    let Some(&face) = faces.get(rail) else {
+    // each side whose contact lies off its face bounds the size: the least of them is noted,
+    // and none where a side has no ball reaching its face
+    let mut first_off = None;
+    let mut least: Option<(f64, Point3, FaceId)> = None;
+    let mut every_side_sized = true;
+    for (rail, (&w, (&face, &contact))) in wholly_off
+        .iter()
+        .zip(faces.iter().zip(contacts.iter()))
+        .enumerate()
+    {
+        if !w {
+            continue;
+        }
+        first_off.get_or_insert((face, contact));
+        let max = 2.0 * offsets.get(rail).copied().unwrap_or(0.0);
+        match largest_round_reaching_its_face(k, target, solver, rail, face, blended, max) {
+            Ok(Some((rho, at))) => {
+                if least.is_none_or(|(r, _, _)| rho < r) {
+                    least = Some((rho, at, face));
+                }
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => every_side_sized = false,
+        }
+    }
+    let Some((first_face, contact)) = first_off else {
         return Ok(error);
     };
-    let max = 2.0 * offsets.get(rail).copied().unwrap_or(0.0);
-    let reached = match largest_round_reaching_its_face(k, target, solver, rail, face, blended, max)
-    {
-        Ok(reached) => reached,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => None,
-    };
     let margin = 1000.0 * edge::tolerance(target, blended)?;
-    let fit = reached.and_then(|(rho, at)| {
-        let fit = rho - margin;
-        (fit > 0.0 && fit.is_finite()).then_some((fit, at))
-    });
+    let fit = least
+        .filter(|_| every_side_sized)
+        .and_then(|(rho, at, face)| {
+            let fit = rho - margin;
+            (fit > 0.0 && fit.is_finite()).then_some((fit, at, face))
+        });
+    let face = fit.map_or(first_face, |(_, _, face)| face);
     let edge_object = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(blended));
     executive.error.note_edge_error(
         Some(edge_object),
@@ -385,10 +407,10 @@ pub(super) fn untraced_round_leaves_its_face(
         FilletBody::Target,
         EntityRef::Face(face),
     ));
-    executive.error.location = Some(fit.map_or(contact, |(_, at)| at));
+    executive.error.location = Some(fit.map_or(contact, |(_, at, _)| at));
     let mut failure = Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::RailLeavesFace))
         .at(EntityRef::Edge(blended));
-    if let Some((size, _)) = fit {
+    if let Some((size, _, _)) = fit {
         executive.note_fit_radius(size, Some(edge_object), FitKind::Radius);
         failure = failure.with_fit(Fit::new(
             size,
