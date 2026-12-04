@@ -7,7 +7,6 @@ mod app_geometry;
 mod app_icons;
 mod assets;
 mod book;
-mod build_jobs;
 mod ci;
 mod external_corpus;
 mod fast;
@@ -352,14 +351,9 @@ fn cmd_plugin_ui() -> Result<(), String> {
     run(c, "cargo test -p solidcraft-ui-kit (writes crates/ui-kit/plugin-ui)")
 }
 
-/// Cargo, run from the workspace root, with its parallel jobs sized to this machine's memory
-/// ([`build_jobs`]).
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
-    if let Some(jobs) = build_jobs::jobs() {
-        c.env("CARGO_BUILD_JOBS", jobs.to_string());
-    }
     c
 }
 

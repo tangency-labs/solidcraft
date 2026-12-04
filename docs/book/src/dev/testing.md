@@ -7,11 +7,8 @@ matrix sample to the merge queue (`SOLIDCRAFT_TEST_HEAVY=1` runs them), and it b
 shared crate on its own only when the change can affect it, without running its tests there
 (the workspace's test run runs them; `cargo xtask shared` runs them on their own).
 
-Every build xtask starts runs one compile or link per 4 GB of free memory, at most one per CPU,
-as CI sizes its builds: the engine's and the UI's test crates each take up to 15 GB to compile,
-and one per CPU ran a 31 GB laptop out of memory. Set `CARGO_BUILD_JOBS` to choose. Clippy builds
-in a target directory of its own (`target/clippy`), so it and the test build don't rebuild
-each other's crates.
+Clippy builds in a target directory of its own (`target/clippy`), so it and the test build don't
+rebuild each other's crates.
 
 `cargo xtask fast` is the check before a commit and a push: it checks only what your change
 touches. It compares your branch with `origin/main` (`--base REF` for another), counting

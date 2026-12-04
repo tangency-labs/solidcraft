@@ -376,9 +376,6 @@ fn solidcore_cargo(dir: &Path) -> Command {
     for var in ["RUSTUP_TOOLCHAIN", "CARGO", "RUSTC", "CARGO_MANIFEST_DIR"] {
         c.env_remove(var);
     }
-    if let Some(jobs) = crate::build_jobs::jobs() {
-        c.env("CARGO_BUILD_JOBS", jobs.to_string());
-    }
     c
 }
 
