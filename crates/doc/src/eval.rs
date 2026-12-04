@@ -1606,6 +1606,8 @@ impl GrownFaces {
         let why = match (self.growth, n) {
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
+            (kernel::Growth::Emptied, 1) => "the face the heal shrank to nothing",
+            (kernel::Growth::Emptied, _) => "the faces the heal shrank to nothing",
         };
         if n == 1 { format!("Delete Face: also removed 1 face ({why})") } else { format!("Delete Face: also removed {n} faces ({why})") }
     }
