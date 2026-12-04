@@ -1284,16 +1284,25 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
 }
 
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    if d.editing.is_some()
-        && !matches!(d.kind, Kind::Extrude { .. })
-        && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
-    {
-        let mut name = name.to_string();
+    // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
+    let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
+    if !matches!(d.kind, Kind::Extrude { .. }) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
+        let mut name = name.unwrap_or_default().to_string();
         let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
         return enter;
     }
     false
+}
+
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
+/// view.
+pub(super) fn names_when_new(d: &Dialog) -> bool {
+    if d.editing.is_some() {
+        return false;
+    }
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
@@ -1548,6 +1557,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let enter = render(host, fields);
+        // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
+        if matches!(d.kind, Kind::DeleteFaces { .. })
+            && let Some(grown) = &app.preview.grown
+        {
+            let notice = crate::i18n::tr_diagnostic(&grown.notice());
+            render(host, [Field::warning("delete_face_grown", &notice)]);
+        }
         // Pipe: Target Bodies under its Operation, the last field.
         target_bodies_row(host, d, &app.session);
         return enter;

@@ -83,10 +83,8 @@ const TRIGGERS: [&str; 7] = [
 /// The cells that are not a pass, and why:
 /// - `notch_at_seam` x extend: `TooFar` is right: the 350 degree band extended 3 would run over its
 ///   own start, 10 degrees (about 1.745) past its end.
-/// - `hole_hair_off_seam`: shell invalid (solidcore#3475), Offset Face and draft `SeamOpened`
-///   (solidcore#3476, #3477); the same hole a quarter turn from the seam passes every one.
-/// - `tangent_chain_to_pole`: Offset Face and draft `ReachUncertified` (solidcore#3480), poles or
-///   not.
+/// - `hole_hair_off_seam`: Offset Face and draft `SeamOpened` (solidcore#3476, #3477); the same
+///   hole a quarter turn from the seam passes every one.
 const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "notch_at_seam",
@@ -108,7 +106,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
             "pass",
             "pass",
             "pass",
-            "refused:NotSolidBecause",
+            "pass",
             "refused:OffsetRefused",
             "refused:OffsetRefused",
             "n/a",
@@ -123,14 +121,7 @@ const EXPECTED: [(&str, [&str; 8]); 7] = [
     (
         "tangent_chain_to_pole",
         [
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "pass",
-            "refused:OffsetRefused",
-            "refused:OffsetRefused",
-            "n/a",
+            "pass", "pass", "pass", "pass", "pass", "pass", "pass", "n/a",
         ],
     ),
     (

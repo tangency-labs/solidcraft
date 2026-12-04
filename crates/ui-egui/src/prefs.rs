@@ -3399,15 +3399,37 @@ fn button_job_value(job: Option<&crate::space_mouse::ButtonJob>) -> String {
     }
 }
 
-/// A button's job, chosen from nothing, the 3D mouse settings, the views, the keys, then any
-/// command, in the kit's searchable dropdown. `Some` with the new job when one is picked.
-fn button_job_picker(
-    app: &SolveApp,
-    ui: &mut egui::Ui,
-    number: u8,
-    long: bool,
-    current: Option<&crate::space_mouse::ButtonJob>,
-) -> Option<Option<crate::space_mouse::ButtonJob>> {
+/// A job picker's rows as (value, label), told apart where two rows show the same label: a command
+/// among them gets its place in the ribbon as Search commands shows it, "Fillet (SKETCH › MODIFY)",
+/// or its id where it has none (#25978). The other rows keep their label.
+fn distinct_job_labels(app: &SolveApp, mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, label) in &entries {
+        *count.entry(label.clone()).or_default() += 1;
+    }
+    for (value, label) in &mut entries {
+        if count.get(label.as_str()).is_some_and(|&n| n > 1)
+            && let Some(id) = value.strip_prefix("cmd:")
+        {
+            let place = solidcraft_engine::find_command(id).and_then(crate::workspace::destination).map_or_else(
+                || id.to_owned(),
+                |(tab, panel)| format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(panel)),
+            );
+            *label = format!("{label} ({place})");
+        }
+    }
+    entries
+}
+
+/// The label a picker shows for its `current` value: that row's, so a command told apart in the
+/// list stays told apart once picked, else `fallback`.
+fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOnce() -> String) -> String {
+    entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
+}
+
+/// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
+/// views, the keys, then any command), with each job's (value, label).
+fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
@@ -3416,12 +3438,26 @@ fn button_job_picker(
     let commands = solidcraft_engine::command_specs().into_iter().map(|spec| ButtonJob::Command(spec.id.into()));
     let jobs: Vec<Option<ButtonJob>> =
         [None, Some(ButtonJob::Settings)].into_iter().chain(views.into_iter().chain(keys).chain(commands).map(Some)).collect();
-    let entries: Vec<(String, String)> = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    let entries = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    (jobs, distinct_job_labels(app, entries))
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
+/// the new job when one is picked.
+fn button_job_picker(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    number: u8,
+    long: bool,
+    current: Option<&crate::space_mouse::ButtonJob>,
+) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    let (jobs, entries) = button_job_entries(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let chosen = ui_kit::searchable_dropdown(ui, &id, &button_job_label(app, long, current), &mut filter, &options, None, None);
+    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
     jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
@@ -16525,5 +16561,71 @@ mod appearance_kit_tests {
         assert_eq!((p.ui_font.as_str(), p.color_vision), ("Test Sans", ColorVision::Deutan));
         assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
         assert_eq!(p.default_units, "in", "a preference of another page loads");
+    }
+}
+
+/// The job pickers tell commands with the same label apart by their place in the ribbon (#25978).
+#[cfg(test)]
+mod job_picker_label_tests {
+    use super::*;
+
+    fn label<'a>(entries: &'a [(String, String)], value: &str) -> Option<&'a str> {
+        entries.iter().find(|(v, _)| v == value).map(|(_, label)| label.as_str())
+    }
+
+    /// The sketch and the solid Fillet (and Rectangular Pattern) show where they sit in the ribbon,
+    /// as Search commands does; a command whose label is its own keeps it.
+    #[test]
+    fn the_button_job_picker_tells_commands_with_the_same_label_apart() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        assert_eq!(label(&entries, "cmd:sketch.fillet"), Some("Fillet (SKETCH › MODIFY)"));
+        assert_eq!(label(&entries, "cmd:solid.fillet"), Some("Fillet (MODEL › MODIFY)"));
+        assert_ne!(label(&entries, "cmd:sketch.pattern.rectangular"), label(&entries, "cmd:solid.pattern.rectangular"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Extrude"), "a label no other row shows stays as it is");
+        assert_eq!(label(&entries, "view:front"), Some("Front"));
+    }
+
+    /// A command with no place in the ribbon is told apart by its id; rows that are not commands
+    /// keep their label even when another row shares it.
+    #[test]
+    fn a_command_without_a_ribbon_place_is_told_apart_by_its_id() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let entries = distinct_job_labels(
+            &app,
+            vec![("cmd:no.such.command".into(), "Twice".into()), ("view:twice".into(), "Twice".into()), ("cmd:solid.extrude".into(), "Once".into())],
+        );
+        assert_eq!(label(&entries, "cmd:no.such.command"), Some("Twice (no.such.command)"));
+        assert_eq!(label(&entries, "view:twice"), Some("Twice"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Once"));
+    }
+
+    /// A picked command shows the told-apart label on the closed control too; a value the list
+    /// leaves out shows its own label.
+    #[test]
+    fn the_picked_job_keeps_its_told_apart_label() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        let picked = crate::space_mouse::ButtonJob::Command("sketch.fillet".into());
+        let shown = picked_label(&entries, &button_job_value(Some(&picked)), || button_job_label(&app, false, Some(&picked)));
+        assert_eq!(shown, "Fillet (SKETCH › MODIFY)");
+        assert_eq!(picked_label(&entries, "cmd:not.listed", || "own".into()), "own");
+    }
+
+    /// The Buttons section draws a key's closed picker with the told-apart label of its job.
+    #[test]
+    fn the_buttons_section_shows_the_picked_command_told_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"language": "en"}));
+        let device = "smed 256f:c633";
+        h.app.space_mouse.device = Some(device.into());
+        // Key 1 of the SpaceMouse Enterprise is button 13.
+        let jobs = std::collections::BTreeMap::from([(13, crate::space_mouse::ButtonJob::Command("sketch.fillet".into()))]);
+        h.app.preferences.space_mouse_buttons.insert(device.into(), jobs);
+        h.call("ui.resize", serde_json::json!({"width": 1600, "height": 4000}));
+        open_at(&mut h.app, PAGE_MOUSE3D);
+        h.frames(10);
+        assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
     }
 }
