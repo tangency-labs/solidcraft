@@ -86,6 +86,42 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
+/// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
+/// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall
+/// lies in a side's plane and meets the top edge where the plane is tangent to the wall; the
+/// intersection's marcher stopped 2e-5 short of that point and the join was refused with the
+/// loop left open. The curve now ends on the point: one valid body, which holds the shell and
+/// part of the block (less than all of it: the block overlaps the wall).
+#[test]
+fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
+    let mut s = Session::default();
+    let steps = json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 50}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+        {"command": "sketch.line", "params": {"points": [[-50, -12.5], [50, -12.5], [50, 12.5], [-50, 12.5], [-50, -12.5]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.loft", "params": {"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new"}},
+        {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
+    let block = json!([
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
+        {"command": "sketch.line", "params": {"points": [[-12.5, 100], [12.5, 100], [12.5, 70.5], [-12.5, 70.5], [-12.5, 100]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
+    ]);
+    s.run_script(&block).unwrap();
+    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let v = volume(&s, &name);
+    assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
+}
+
 /// #14182: a region bounded in part by two arcs that cross almost tangentially, 0.44 micron apart,
 /// was found with the lens between the two crossings in it, so its loop used one arc twice and
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.
@@ -98,6 +134,19 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!(errors.is_empty(), "{errors:?}");
     let v = volume(&s, "Body3");
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
+}
+
+/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
+/// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
+/// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
+/// halves and the slivers, 1.5 mm deep.
+#[test]
+fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
+    let s = replay(include_str!("../../../examples/regressions/hairline_slivers_between_picked_regions.json"));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let removed = 14.0 * 8.0 * 12.0 - volume(&s, "Body1");
+    assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
 }
 
 /// #18039: a 360° revolve cut whose sketch is in the same plane as the body it cuts (a body
@@ -905,6 +954,9 @@ impl Drop for OwnProcessChild {
 /// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
 /// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
 /// this process's memory and libtest's summary and a panic message, which come last, survive.
+/// Only the tests that read what a child wrote back measure this, and those run the child through a
+/// shell, so they are `#[cfg(unix)]`: on Windows nothing reads it and clippy denies the build.
+#[cfg(unix)]
 const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
 const HEAD_KEPT: usize = 4 << 20;
 const TAIL_KEPT: usize = 4 << 20;

@@ -1634,7 +1634,6 @@
   "dialog.edit_title": "MODIFICA {title}",
   "dialog.invert_alignment": "Inverti allineamento",
   "dialog.missing_alignment_reference": "Riferimento mancante",
-  "dialog.no_shown_body": "Nessun corpo visibile da modificare: mostrane uno o scegli Nuovo corpo",
   "dialog.pattern_sketch_not_object": "Seleziona corpi o lavorazioni: uno schizzo non è nessuno dei due. Ripeti le sue curve con Ripetizione o Specchia dello schizzo stesso, oppure estrudilo prima.",
   "dialog.preview_alignment_on_hover": "Anteprima allineamento al passaggio del mouse",
   "dialog.primitive_point_tip": "Un punto che compila X, Y e Z: fai clic qui, poi su un vertice, uno spigolo o una faccia del modello, su un punto di uno schizzo oppure sull'origine.",

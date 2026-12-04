@@ -342,6 +342,8 @@ struct TrimmedEdge<O> {
     /// curve because no neighbour's offset gave the curve a trim point there: an end no
     /// neighbour bounds.
     dropped: usize,
+    /// (not upstream, #24625) The base vertices of those trim points.
+    dropped_vertices: Vec<O>,
 }
 
 /// An intersection end whose old chart seam no longer meets the intersection.
@@ -447,6 +449,64 @@ fn unique_cone_meeting(k: &Kernel, first: &Surface, second: &Surface) -> Result<
         .iter()
         .zip(&c2)
         .all(|(x, y)| exact::is_zero(&exact::sub(x, y))))
+}
+
+/// (solidcore#3480) Whether `first` (`Some(true)`) or `second` (`Some(false)`) is a sphere
+/// and the other a cylinder whose axis line holds the sphere's centre: the axis of unit
+/// length exactly and `c × a = o × a` exactly (`c` the centre, `o` the cylinder's origin,
+/// `a` its axis), as [`unique_cone_meeting`] shows two cones on one axis line; both new
+/// supports' analytic classes checked. Such a pair meets on circles square to the axis,
+/// and where they were tangent along one, the two new ones lie one on each side of it: the
+/// reach marks the edge crossing only there (the old faces tangent along their axis circle
+/// exactly, `reach::quadric::Radical::touching`), so the side is never taken across a
+/// near-tangent edge. `None` for any other pair or a failed proof.
+#[allow(clippy::float_cmp)] // a cylinder's slope is zero exactly
+fn sphere_beside_cylinder(k: &Kernel, first: &Surface, second: &Surface) -> Result<Option<bool>> {
+    let mut labels = Vec::new();
+    for s in [first, second] {
+        let Some(label) = AnalyticSupport::of(s) else {
+            return Ok(None);
+        };
+        match AnalyticSupport::check(k, s) {
+            Ok(_) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        }
+        labels.push(label.implicit());
+    }
+    let (sphere_first, centre, origin, axis) = match labels.as_slice() {
+        [Implicit::Sphere { centre, .. }, Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        }] if *tan_angle == 0.0 => (true, *centre, *origin, *axis),
+        [Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        }, Implicit::Sphere { centre, .. }]
+            if *tan_angle == 0.0 =>
+        {
+            (false, *centre, *origin, *axis)
+        }
+        _ => return Ok(None),
+    };
+    let Some(norm) = exact::dot(axis, axis) else {
+        return Ok(None);
+    };
+    if !exact::is_zero(&exact::sub(&norm, &[1.0])) {
+        return Ok(None);
+    }
+    let (Some(c), Some(o)) = (exact::cross(centre, axis), exact::cross(origin, axis)) else {
+        return Ok(None);
+    };
+    let one_line = c
+        .iter()
+        .zip(&o)
+        .all(|(x, y)| exact::is_zero(&exact::sub(x, y)));
+    Ok(one_line.then_some(sphere_first))
 }
 
 /// When [`OffsetGeometryCreation::replace_edge_curves`]'s shortcut keeps an edge whose
@@ -786,11 +846,24 @@ pub trait OffsetExecutive<O> {
     fn note_unreached_edgeuse(&mut self, original: O) {
         let _ = original;
     }
+    /// Not upstream (#24625): notes that the mated offset of original edge use `original`
+    /// had for its end at original vertex `vertex` only the vertex's drop: no neighbour's
+    /// offset bounds it there; nothing unless the adapter keeps it.
+    fn note_dropped_end(&mut self, original: O, vertex: O) {
+        let _ = (original, vertex);
+    }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
     /// adapter says so.
     fn is_eliminated_face(&self, face: O) -> bool {
         let _ = face;
+        false
+    }
+    /// Not upstream (#24625): whether original vertex `vertex` is an end of an edge where an
+    /// open face's tangent step and another neighbour part (`open_lens::open_lens`); `false`
+    /// unless the adapter says so.
+    fn is_open_lens_vertex(&self, vertex: O) -> bool {
+        let _ = vertex;
         false
     }
     /// Not upstream (#24992): whether original vertex `vertex` is one where a moved face's
@@ -810,6 +883,13 @@ pub trait OffsetExecutive<O> {
     fn is_collapsed_face(&self, face: O) -> bool {
         let _ = face;
         false
+    }
+    /// Not upstream: the two rails (original edges) of collapsed face `face` where it is a
+    /// plane strip whose inset is empty between them (`eliminated_strip`); `None` for any
+    /// other face, whose rails are its tangent edges.
+    fn strip_rails(&self, face: O) -> Option<[O; 2]> {
+        let _ = face;
+        None
     }
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
     /// one is (`m_vEUToEU` is a many-to-many `SmRelation`; none or several give `None`).
@@ -1548,7 +1628,7 @@ fn b_spline_part(c: &Curve) -> Result<Option<BSplineCurve>> {
 /// Like [`b_spline_part`], materialising the rational NURB on a clone when an analytic
 /// conic (`Ellipse`, `Hyperbola`, `Parabola`) has cleared its lazy NURB (e.g. after
 /// [`Curve::trim`]).
-fn b_spline_with_nurb(k: &Kernel, c: &Curve) -> Result<Option<BSplineCurve>> {
+pub(crate) fn b_spline_with_nurb(k: &Kernel, c: &Curve) -> Result<Option<BSplineCurve>> {
     Ok(match c.kind() {
         CurveKind::BSpline(b) => Some(b.clone()),
         CurveKind::Line(l) => Some(l.base_with_nurb()?.into_owned()),
@@ -2995,7 +3075,20 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// 1e-5 deep, a boss's offset wall against its side's), and that decided a dip at the
 /// tolerance either way. Where the point does not drop square (it falls past the surface's
 /// extension: curves that bend apart barely, the model's deepest point far off), the model's
-/// value stands. "Within" is read
+/// value stands. Where the point lies on the other side of the surface by more than `tol`
+/// (solidcraft#16806), the curve has come back through the surface before the model's deepest
+/// point: the point is not in the dip, and the model's depth is of no use. The crossing then
+/// passes through only where a point of the curve between the crossing and that point is
+/// measured under the surface by more than `tol` ([`dips_past`]: fixed points, closer and
+/// closer to the crossing); that point is the witness. Without one the crossing reads as a
+/// touch, as it did before the dip was measured: that is no proof that no dip is there, a dip
+/// that falls between the points is not seen. The
+/// offset edge along a loft's rim against the offset of the next wall, tangent to it at the
+/// rim, crosses on a cubic, three times within 0.1: it is 2.4e-5 under the surface before it
+/// comes back and runs on, 1e-4 past it where the model put a dip of 8e-5, and passes
+/// through; read as a depth of zero, that crossing was a touch and the offset's loops stayed
+/// open. A curve that comes back from 4e-6 under the surface touches it, however far over it
+/// the curve is where the model put its dip. "Within" is read
 /// as every contact site reads it ([`within_contact_tol`]), so a dip of exactly `tol` is a
 /// touch: a boss overhanging its face's edge by the contact tolerance joins with one touching
 /// vertex there, and the offsets of its wall and of the side dip into each other by that much.
@@ -3070,29 +3163,93 @@ fn passes_through(
     let t_dip = (t - g1 / (g2 * speed2.sqrt()))
         .max(ivl.min())
         .min(ivl.max());
-    let dip = curve.evaluate_point(k, t_dip)?;
-    let dropped = surface.drop_point::<NoObject>(
-        k,
-        dip,
-        domain,
-        &DropPointOptions {
-            guess_uv: Some(uv),
-            ..DropPointOptions::default()
-        },
-    )?;
-    let mut depth = g1 * g1 / (2.0 * g2.abs());
-    if dropped.success {
+    // the height of the curve's point at `at` under the surface: on the side `-g2` points to
+    // along the crossing's normal, the side the curve dips to
+    let under_at = |at: f64| -> Result<Option<f64>> {
+        let point = curve.evaluate_point(k, at)?;
+        let dropped = surface.drop_point::<NoObject>(
+            k,
+            point,
+            domain,
+            &DropPointOptions {
+                guess_uv: Some(uv),
+                ..DropPointOptions::default()
+            },
+        )?;
+        if !dropped.success {
+            return Ok(None);
+        }
         let foot = surface.evaluate_point(k, dropped.result_uv)?;
         let normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
-        let away = dip - foot;
+        let away = point - foot;
         let height = away.dot(normal);
-        if (away - normal * height).length() <= tol {
-            // the dip lies on the side `-g2` points to along the crossing's normal
-            depth = (-g2.signum() * away.dot(n)).max(0.0);
+        Ok(((away - normal * height).length() <= tol).then(|| -g2.signum() * away.dot(n)))
+    };
+    let crossing = *pv.first().ok_or_else(short)?;
+    let size = crossing.max_dimension();
+    let mut depth = g1 * g1 / (2.0 * g2.abs());
+    if let Some(under) = under_at(t_dip)? {
+        if under >= -tol {
+            depth = under.max(0.0);
+        } else {
+            // over the surface by more than `tol` where the model put the deepest point: the
+            // curve is back through the surface before it, and the model's depth is of no
+            // use. The crossing passes through where a point between is measured deeper than
+            // `tol`; where none is, it reads as a touch, as it did before the dip was measured
+            let shallow = |d: f64| within_contact_tol(d, tol, size);
+            let near = |at: f64| -> Result<bool> {
+                Ok(curve.evaluate_point(k, at)?.distance(crossing) <= tol)
+            };
+            depth = dips_past(k, t, t_dip, shallow, near, under_at)?.unwrap_or(0.0);
         }
     }
-    let size = pv.first().ok_or_else(short)?.max_dimension();
     Ok(!within_contact_tol(depth, tol, size))
+}
+
+/// The height of the first point past `shallow` under a surface that is measured between
+/// `from` and `to`: `under` is a curve's height under the surface at a parameter (none where
+/// nothing measures it), zero at `from`, where the curve crosses the surface towards `to`, and
+/// below zero at `to`, where it is over the surface again. `near` says whether the curve's
+/// point at a parameter is within the tolerance of its point at `from`.
+///
+/// The stretch is taken in pieces that halve towards `from`: the far half of it, then the far
+/// half of what is left, and so on. Eight points, evenly spaced, the last at the far end of
+/// the piece, are measured in each, from the far piece to the near one; a point that is not
+/// measured is skipped. The first whose height is not `shallow` is the result: a dip that
+/// deep is there, and how deep it gets no longer matters. The pieces stop once the next one
+/// ends within the tolerance of `from` (a point there is no farther under the surface than it
+/// is from the crossing), or after 52 halvings.
+///
+/// None where no point measured is deeper: that is not a proof that the curve does not dip
+/// farther, a dip that falls between the points is not seen.
+///
+/// # Errors
+///
+/// Those of `under` and `near`, and [`SolidError::Cancelled`].
+fn dips_past(
+    k: &Kernel,
+    from: f64,
+    to: f64,
+    shallow: impl Fn(f64) -> bool,
+    near: impl Fn(f64) -> Result<bool>,
+    under: impl Fn(f64) -> Result<Option<f64>>,
+) -> Result<Option<f64>> {
+    const OP: &str = "offset_geometry_creation::dips_past";
+    let mut step = to - from;
+    for _ in 0..52 {
+        for i in 1..=8 {
+            k.check_cancelled(OP)?;
+            let at = from + step * (0.5 + 0.5 * f64::from(i) / 8.0);
+            if let Some(height) = under(at)?.filter(|&height| !shallow(height)) {
+                return Ok(Some(height));
+            }
+        }
+        step *= 0.5;
+        if near(from + step)? {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// The offset geometry creator (`SmOffsetGeometryCreation`).
@@ -4799,6 +4956,23 @@ impl OffsetGeometryCreation {
             .edgeuse_edge(base_edgeuse)?
             .ok_or(dangling("edge use without edge"))?;
 
+        // (not upstream, #24625) an edge whose two ends are both vertices of a lens on an
+        // open face's plane whose offset is empty (`empty_lens::open_lens`), not an edge of
+        // the lens: no neighbour's offset bounds its offset at either end, which runs on
+        // across the lens and closes on itself, the whole of its closed curve
+        if let Some(whole) =
+            self.whole_across_open_lens(k, brep, executive, base_edgeuse, curve_3d)?
+        {
+            return Ok(Some(TrimmedEdge {
+                interval: whole,
+                inverted: false,
+                unreached: false,
+                periodic_ends: Vec::new(),
+                dropped: 0,
+                dropped_vertices: Vec::new(),
+            }));
+        }
+
         // (not upstream) for a curve mated across a lens the offset eliminates (`empty_lens`),
         // the faces whose offsets the curve is the meeting of; none otherwise
         let across = match brep.edgeuse_radial(base_edgeuse)? {
@@ -4817,6 +4991,7 @@ impl OffsetGeometryCreation {
         let mut cuts = [false; 2];
         // (not upstream) whether each trim point is the drop of its vertex, no candidate found
         let mut dropped = [false; 2];
+        let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
         // (not upstream) where the base edge's middle drops onto the curve, once it is asked
         // for: one parameter for both ends
@@ -5448,6 +5623,7 @@ impl OffsetGeometryCreation {
                 if let Some(d) = dropped.get_mut(i) {
                     *d = true;
                 }
+                dropped_vertices.push(base_vertex);
                 let tol_3d = brep.brep_tolerance(base_edge)?;
                 let point = brep.vertex_point(base_vertex)?;
                 solutions = Self::point_solve(
@@ -5677,10 +5853,50 @@ impl OffsetGeometryCreation {
                 unreached: dropped == [true, true],
                 periodic_ends,
                 dropped: dropped.iter().filter(|&&d| d).count(),
+                dropped_vertices,
             }))
         } else {
             Ok(None)
         }
+    }
+
+    /// (not upstream, #24625) The natural interval of `curve_3d`, the offset of base edge use
+    /// `base_edgeuse`'s edge, where both its ends are vertices of a lens on an open face's
+    /// plane whose offset is empty, it is not an edge of the lens, and the curve is closed;
+    /// `None` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a dangling edge use; those of the closure test.
+    fn whole_across_open_lens<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        base_edgeuse: O,
+        curve_3d: O,
+    ) -> Result<Option<Extent1d>> {
+        let start = brep
+            .edgeuse_vertex(base_edgeuse)?
+            .ok_or(dangling("edge use without vertex"))?;
+        let mate = brep
+            .edgeuse_mate(base_edgeuse)?
+            .ok_or(dangling("edge use without mate"))?;
+        let end = brep
+            .edgeuse_vertex(mate)?
+            .ok_or(dangling("edge use without vertex"))?;
+        if start == end
+            || !executive.is_open_lens_vertex(start)
+            || !executive.is_open_lens_vertex(end)
+        {
+            return Ok(None);
+        }
+        let curve = curve_of(brep, curve_3d)?;
+        let whole = curve.natural_interval();
+        if !curve.is_closed(k, &whole, self.this_approx_tol_3d)? {
+            return Ok(None);
+        }
+        Ok(Some(whole))
     }
 
     /// (not upstream, solidcraft#16983) Whether the trim points `ends` (on `curve_3d`, of
@@ -6249,6 +6465,27 @@ impl OffsetGeometryCreation {
         Ok(())
     }
 
+    /// Not upstream: whether original edge use `edgeuse`, on a collapsed face, is one of
+    /// the face's rails, the edges its neighbours' offsets are mated across: a recorded
+    /// rail of a plane strip ([`OffsetExecutive::strip_rails`]), else a tangent edge.
+    fn collapsed_rail<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edgeuse: O,
+        tan_tol_deg: f64,
+    ) -> Result<bool> {
+        if let Some(rails) = brep
+            .edgeuse_face(edgeuse)?
+            .and_then(|f| executive.strip_rails(f))
+        {
+            return Ok(brep
+                .edgeuse_edge(edgeuse)?
+                .is_some_and(|e| rails.contains(&e)));
+        }
+        brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)
+    }
+
     /// Not upstream (WR-346, `SmOffsetExecutive::GetEdgeuseAcrossCollapsedFace`): the
     /// original edge use beyond a collapsed face, seen from its edge use `edgeuse`.
     /// Across a rail (a tangent edge of a four-sided round) it is the radial of the
@@ -6280,7 +6517,7 @@ impl OffsetGeometryCreation {
             _ => return Ok(None),
         }
         let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)? {
+        let next = if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
             // a four-sided loop (bounded walk: a fifth step means more sides)
             let mut sides = 1;
             let mut cur = brep
@@ -6312,7 +6549,7 @@ impl OffsetGeometryCreation {
                     if steps > MAX_COLLAPSED_ROUND_SIDES {
                         return Ok(None);
                     }
-                    if brep.edgeuse_is_tangent_sector(k, cur, tan_tol_deg)? {
+                    if Self::collapsed_rail(k, brep, executive, cur, tan_tol_deg)? {
                         let beyond = match brep.edgeuse_radial(cur)? {
                             Some(r) if r != cur => brep.edgeuse_face(r)?,
                             _ => None,
@@ -6844,6 +7081,7 @@ impl OffsetGeometryCreation {
             inverted,
             unreached,
             periodic_ends,
+            dropped_vertices,
             ..
         }) = trimmed
         else {
@@ -6928,6 +7166,9 @@ impl OffsetGeometryCreation {
             if let Some(other) = other_edgeuse {
                 executive.note_unreached_edgeuse(other);
             }
+        }
+        for v in dropped_vertices {
+            executive.note_dropped_end(edgeuse, v);
         }
         for event in periodic_ends {
             executive.note_periodic_boundary_end(event)?;
@@ -7049,14 +7290,27 @@ impl OffsetGeometryCreation {
                 {
                     None
                 }
-                (false, false) => {
-                    // The nearest circle can lie on a curved face's continuation past
-                    // the old edge. Unlike a plane/curved pair, neither face supplies
-                    // the existing one-sided construction; distance proves no branch.
-                    return Err(
-                        Failure::new(OP_MATE, OffsetFailure::TangentBranchUncertified).into_error(),
-                    );
-                }
+                // (solidcore#3480) a sphere and a cylinder on one axis line meet on two
+                // circles, one on each side of their old tangent one: the cut on the
+                // sphere's side, where the cylinder runs on along its rulings past its edge,
+                // as a plane does beside a curved face
+                (false, false) => match sphere_beside_cylinder(
+                    k,
+                    surface_of(brep, surf1)?,
+                    surface_of(brep, surf2)?,
+                )? {
+                    Some(true) => Some(edgeuse),
+                    Some(false) => Some(other_edgeuse),
+                    None => {
+                        // The nearest circle can lie on a curved face's continuation past
+                        // the old edge. Unlike a plane/curved pair, neither face supplies
+                        // the existing one-sided construction; distance proves no branch.
+                        return Err(
+                            Failure::new(OP_MATE, OffsetFailure::TangentBranchUncertified)
+                                .into_error(),
+                        );
+                    }
+                },
                 (true, true) => None,
             };
             match curved {
@@ -7279,6 +7533,7 @@ impl OffsetGeometryCreation {
         let mut trim_ivl = Extent1d::new();
         let mut inverted = false;
         let mut unreached = false;
+        let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
         let mut periodic_curve = None;
 
@@ -7352,6 +7607,7 @@ impl OffsetGeometryCreation {
                 unreached: my_unreached,
                 periodic_ends: my_periodic_ends,
                 dropped: my_dropped,
+                dropped_vertices: my_dropped_vertices,
             }) = my_trim
             {
                 if !my_periodic_ends.is_empty() {
@@ -7366,6 +7622,7 @@ impl OffsetGeometryCreation {
                     trim_ivl = my_trim;
                     inverted = my_inverted;
                     unreached = my_unreached;
+                    dropped_vertices = my_dropped_vertices;
                     periodic_ends = my_periodic_ends;
                     continue;
                 }
@@ -7395,6 +7652,7 @@ impl OffsetGeometryCreation {
                         trim_ivl = my_trim;
                         inverted = my_inverted;
                         unreached = my_unreached;
+                        dropped_vertices = my_dropped_vertices;
                         periodic_ends = my_periodic_ends;
                     }
                 } else {
@@ -7402,6 +7660,7 @@ impl OffsetGeometryCreation {
                     trim_ivl = my_trim;
                     inverted = my_inverted;
                     unreached = my_unreached;
+                    dropped_vertices = my_dropped_vertices;
                     min_curve = Some((c3, uv1, uv2));
                     periodic_ends = my_periodic_ends;
                 }
@@ -7498,6 +7757,9 @@ impl OffsetGeometryCreation {
         if unreached {
             executive.note_unreached_edgeuse(edgeuse);
             executive.note_unreached_edgeuse(other_edgeuse);
+        }
+        for v in dropped_vertices {
+            executive.note_dropped_end(edgeuse, v);
         }
         for event in periodic_ends {
             executive.note_periodic_boundary_end(event)?;
@@ -10511,6 +10773,243 @@ mod tests {
         assert!(!passes_through(&k, &dipping, at(tol), &plane, &domain, uv, tol).unwrap());
         let deeper = over_the_plane(-1.1 * tol, -1.0 / 3.0, true);
         assert!(passes_through(&k, &deeper, at(1.1 * tol), &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// solidcraft#16806: a curve that crosses a surface on a cubic passes through it. The cubic
+    /// `z = 2e-3 x + 1.5e-2 x^2 - x^3 / 2` crosses the plane at 0 and again at -0.05 and 0.08,
+    /// and runs on to opposite sides (0.51 over it at x = -1, 0.48 under it at x = 1). At 0 the
+    /// jet's model puts a dip of `g1^2 / (2 g2)` = 6.7e-5 under the plane at x = -0.067, where
+    /// the curve is 8.1e-5 over it: that point is in no dip, and read as a depth of zero it made
+    /// the crossing a touch. Between the two the curve is 3.3e-5 under the plane (at -0.03),
+    /// deeper than the tolerance: the first point measured, at -0.0375, is 2.8e-5 under it, and
+    /// the crossing passes through.
+    #[test]
+    fn a_curve_crossing_on_a_cubic_passes_through_a_surface() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let z = |x: f64| 2e-3 * x + 1.5e-2 * x * x - x * x * x / 2.0;
+        let dz = |x: f64| 2e-3 + 3e-2 * x - 1.5 * x * x;
+        // the cubic over x = -1 to 1 (t = 0 to 1) as one Bezier span
+        let pw = vec![
+            CPoint::new(-1.0, 0.0, z(-1.0), NOW),
+            CPoint::new(-1.0 / 3.0, 0.0, z(-1.0) + dz(-1.0) * 2.0 / 3.0, NOW),
+            CPoint::new(1.0 / 3.0, 0.0, z(1.0) - dz(1.0) * 2.0 / 3.0, NOW),
+            CPoint::new(1.0, 0.0, z(1.0), NOW),
+        ];
+        let nl = NlCurve::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let cubic = Curve::from(BSplineCurve::from_nurb(nl, 3, false));
+        assert!(cubic.evaluate_point(&k, 0.5).unwrap().z.abs() < 1e-12);
+        // the model's deepest point, s = -g1 / g2 = -0.067 from the crossing: over the plane
+        let at_dip = cubic.evaluate_point(&k, 0.5 - 1.0 / 30.0).unwrap();
+        assert!((at_dip.z - 8.1e-5).abs() < 1e-6, "{}", at_dip.z);
+        // the first point measured, 9/16 of the way from the crossing to the model's: under it
+        let witness = cubic.evaluate_point(&k, 0.5 - 0.5625 / 30.0).unwrap();
+        assert!((witness.z + 2.75e-5).abs() < 1e-7, "{}", witness.z);
+        let uv = Point2::new(0.0, 0.0);
+        assert!(passes_through(&k, &cubic, 0.5, &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// The half-width of the quartic dip below: `c` of `(p0 + p1 t + p2 t^2)^2 - c^2`.
+    const QUARTIC_C: f64 = 1.0 / 512.0;
+
+    /// The quartic `z = scale ((p0 + p1 t + p2 t^2)^2 - c^2)` with `c` = [`QUARTIC_C`],
+    /// `x = (2 t - 1) / 8`, `t` from 0 to 1 (x from -1/8 to 1/8), and the parameter of its
+    /// deepest point, where `p0 + p1 t + p2 t^2` is zero. It crosses the plane z = 0 at
+    /// `t` = 1/2 with slope `scale / 512`, is under it only from x = -0.0049 to 0, at most
+    /// `scale c^2` (3.8e-6 for a scale of 1), and as much again between 0.0083 and 0.0133, and
+    /// ends 1.0 and 0.76 times `scale` over it. At the crossing the model puts a dip of
+    /// `g1^2 / (2 g2)` at x = -1/16, where the curve is 0.07 times `scale` over the plane.
+    fn quartic_dip(scale: f64) -> (Curve, f64) {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        // x = (2 t - 1) / 8: the quartic is `(p0 + p1 t + p2 t^2)^2 - c^2` in t
+        let (p0, p1, p2, c) = (-511.0 / 512.0, 3.875, -3.75, QUARTIC_C);
+        let a = [
+            p0 * p0 - c * c,
+            2.0 * p0 * p1,
+            p1 * p1 + 2.0 * p0 * p2,
+            2.0 * p1 * p2,
+            p2 * p2,
+        ];
+        // its Bezier ordinates over t = 0 to 1
+        let z = [
+            a[0],
+            a[0] + a[1] / 4.0,
+            a[0] + a[1] / 2.0 + a[2] / 6.0,
+            a[0] + 3.0 * a[1] / 4.0 + a[2] / 2.0 + a[3] / 4.0,
+            a[0] + a[1] + a[2] + a[3] + a[4],
+        ];
+        let pw = vec![
+            CPoint::new(-0.125, 0.0, scale * z[0], NOW),
+            CPoint::new(-0.0625, 0.0, scale * z[1], NOW),
+            CPoint::new(0.0, 0.0, scale * z[2], NOW),
+            CPoint::new(0.0625, 0.0, scale * z[3], NOW),
+            CPoint::new(0.125, 0.0, scale * z[4], NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let nl = NlCurve::new(pw, 4, knots).unwrap();
+        let t_low = (p1 - (p1 * p1 - 4.0 * p0 * p2).sqrt()) / (-2.0 * p2);
+        (Curve::from(BSplineCurve::from_nurb(nl, 3, false)), t_low)
+    }
+
+    /// solidcraft#16806: a curve that comes back from under a surface within the tolerance
+    /// touches it, wherever the jet's model puts its dip. The quartic of [`quartic_dip`] is
+    /// under the plane by at most `c^2` = 3.8e-6, and over it 0.07 at x = -1/16, where the
+    /// model puts its dip: no point measured between the crossing and that point is under the
+    /// plane by more than the tolerance, and the crossing reads as a touch.
+    #[test]
+    fn a_curve_back_from_a_dip_within_the_tolerance_touches_a_surface() {
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let (quartic, t_low) = quartic_dip(1.0);
+        assert!(quartic.evaluate_point(&k, 0.5).unwrap().z.abs() < 1e-12);
+        // the model's deepest point, x = -1/16: over the plane
+        let at_dip = quartic.evaluate_point(&k, 0.25).unwrap();
+        assert!((at_dip.z - 0.0695).abs() < 1e-4, "{}", at_dip.z);
+        // the deepest point of the dip
+        let low = quartic.evaluate_point(&k, t_low).unwrap();
+        assert!((low.x + 0.0029).abs() < 1e-4 && (low.z + QUARTIC_C * QUARTIC_C).abs() < 1e-12);
+        let uv = Point2::new(0.0, 0.0);
+        assert!(!passes_through(&k, &quartic, 0.5, &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// solidcraft#16806: a dip back from the crossing is a crossing's depth by the tolerance
+    /// as any other is: the quartic of [`quartic_dip`] scaled so that its dip is 0.99 and 1
+    /// times the tolerance deep touches the plane, 1.1 times passes through it. The model's
+    /// deepest point stays over the plane by more than the tolerance (0.18 to 0.20 at
+    /// x = -1/16). The dip is measured in the fifth piece of the points (x from -0.0022 to
+    /// -0.0039, its eight points 4.9e-4 apart, the nearest to the bottom 3e-5 from it and
+    /// within 1e-9 of its depth), where a dip 10 % past the tolerance is seen by more than
+    /// 8e-8 at every point near the bottom.
+    #[test]
+    fn a_dip_back_from_the_crossing_passes_through_only_by_more_than_the_tolerance() {
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let uv = Point2::new(0.0, 0.0);
+        for (depth, through) in [(0.99 * tol, false), (tol, false), (1.1 * tol, true)] {
+            let (quartic, t_low) = quartic_dip(depth / (QUARTIC_C * QUARTIC_C));
+            let low = quartic.evaluate_point(&k, t_low).unwrap();
+            assert!((low.z + depth).abs() < 1e-12, "{depth}: {}", low.z);
+            let at_dip = quartic.evaluate_point(&k, 0.25).unwrap();
+            assert!(at_dip.z > 1e3 * tol, "{depth}: {}", at_dip.z);
+            assert_eq!(
+                passes_through(&k, &quartic, 0.5, &plane, &domain, uv, tol).unwrap(),
+                through,
+                "a dip of {depth}"
+            );
+        }
+    }
+
+    /// solidcraft#16806: the points measured are fixed ones in each of the pieces of the
+    /// stretch, not a search that a dip can step around. `h`, a Bernstein polynomial of degree
+    /// 16, is the dip's height under the plane z = 0 of `C(u) = (-u / 15, 0, -h(u))`, from
+    /// `u` = 0, where it crosses the plane, to 1. At the crossing the model puts the deepest
+    /// point at `u` = 1 (the slope is 2.0e-3 and the curvature 0.03), where the curve is 1e-3
+    /// over the plane: no dip. Between, `h` is more than the tolerance (1e-5) only from
+    /// `u` = 0.63 to 0.83, 2.4e-5 at most (2.3e-5 at 0.75), and 8.2e-6 at most at the points
+    /// 1/2, 1/4, ... a halving towards the crossing measures. The first piece's third point,
+    /// `u` = 0.6875, is 1.7e-5 under the plane: the crossing passes through.
+    #[test]
+    fn a_curve_with_a_narrow_dip_far_from_its_crossing_passes_through_a_surface() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let h = [
+            0.0,
+            8.333_333_333_333_334e-6,
+            1.611_111_111_111_111e-5,
+            4e-6,
+            4e-6,
+            4e-6,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4e-5,
+            4e-5,
+            4e-5,
+            2e-4,
+            -1e-3,
+        ];
+        // x = -u / 15: the control points of the Bezier curve are evenly spaced in x
+        let pw = h
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| CPoint::new(-(i as f64) / 240.0, 0.0, -h, NOW))
+            .collect::<Vec<_>>();
+        let mut knots = vec![0.0; 17];
+        knots.extend([1.0; 17]);
+        let nl = NlCurve::new(pw, 16, knots).unwrap();
+        let curve = Curve::from(BSplineCurve::from_nurb(nl, 3, false));
+        assert!(curve.evaluate_point(&k, 0.0).unwrap().z.abs() < 1e-15);
+        // the end, where the model puts the dip: over the plane
+        let end = curve.evaluate_point(&k, 1.0).unwrap();
+        assert!((end.z - 1e-3).abs() < 1e-12, "{}", end.z);
+        // the dip: 2.3e-5 under the plane at u = 3/4, and 1.7e-5 at the first piece's third point
+        let deep = curve.evaluate_point(&k, 0.75).unwrap();
+        assert!((deep.z + 2.334e-5).abs() < 1e-8, "{}", deep.z);
+        let witness = curve.evaluate_point(&k, 0.6875).unwrap();
+        assert!((witness.z + 1.659e-5).abs() < 1e-8, "{}", witness.z);
+        let uv = Point2::new(0.0, 0.0);
+        assert!(passes_through(&k, &curve, 0.0, &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// The points `dips_past` measures: eight in each piece of the stretch, from the far
+    /// piece to the near one, the last at the piece's far end; those not measured are skipped;
+    /// the pieces stop once the next one's far end is near the crossing; and the search
+    /// stops when the kernel is cancelled.
+    #[test]
+    fn dips_past_measures_eight_points_in_each_piece() {
+        use std::cell::{Cell, RefCell};
+        let k = Kernel::default();
+        // heights equal to the parameter, `shallow` up to 0.9: the seventh point of the first
+        // piece (0.5 + 0.5 * 7 / 8 = 0.9375) is the first that is not
+        let seen = RefCell::new(Vec::new());
+        let height = |at: f64| {
+            seen.borrow_mut().push(at);
+            Ok(Some(at))
+        };
+        let found = dips_past(&k, 0.0, 1.0, |h| h <= 0.9, |_| Ok(false), height).unwrap();
+        assert_eq!(found, Some(0.9375));
+        assert_eq!(seen.take().len(), 7);
+        // nothing deeper: three pieces (the next one's far end, 0.125, is near), 24 points
+        let calls = Cell::new(0);
+        let height = |_: f64| {
+            calls.set(calls.get() + 1);
+            Ok(Some(0.0))
+        };
+        let found = dips_past(&k, 0.0, 1.0, |_| true, |at| Ok(at <= 0.2), height).unwrap();
+        assert_eq!(found, None);
+        assert_eq!(calls.get(), 24);
+        // never near: 52 pieces; points not measured are skipped
+        let found = dips_past(&k, 0.0, 1.0, |_| false, |_| Ok(false), |_| Ok(None)).unwrap();
+        assert_eq!(found, None);
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        k.set_cancel_token(token.clone());
+        token.cancel();
+        let cancelled = dips_past(&k, 0.0, 1.0, |_| true, |_| Ok(false), |_| Ok(Some(0.0)));
+        assert!(
+            matches!(cancelled, Err(SolidError::Cancelled { .. })),
+            "{cancelled:?}"
+        );
     }
 
     /// The crossing test uses only the second-order jet. An implicit offset keeps

@@ -1516,7 +1516,7 @@ impl Lit {
             Some(Hit::Axis { name }) => Some(Thing::Axis(name.clone())),
             Some(Hit::ConstructionPoint { name }) => Some(Thing::Point(name.clone())),
             Some(Hit::PointCloudPoint { .. }) => None,
-            Some(Hit::MemberEnd { .. } | Hit::Centreline { .. }) => None,
+            Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. }) => None,
             None => {
                 app.viewport
                     .hover_feature
@@ -1732,9 +1732,16 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
     ]
 }
 
-/// A row of the Browser panel's header or ⋯ menu: the search's magnifier, or one of
-/// [`menu_toggles`], which turns its setting over.
+/// The ⋯ menu's rows that fold the whole tree (#26235): (action id, label id, command).
+pub(crate) const MENU_FOLDS: [(&str, &str, &str); 2] =
+    [("expand-all", "cmd.browser_expand_all", "browser.expand_all"), ("collapse-all", "cmd.browser_collapse_all", "browser.collapse_all")];
+
+/// A row of the Browser panel's header or ⋯ menu: the search's magnifier, one of [`MENU_FOLDS`],
+/// or one of [`menu_toggles`], which turns its setting over.
 pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String> {
+    if let Some((_, _, command)) = MENU_FOLDS.iter().find(|(id, _, _)| *id == action) {
+        return app.run(command, json!({})).map(|_| ()).map_err(|e| e.to_string());
+    }
     let setting = match action {
         "hide-sketches-folder" => "browser_hide_sketches_folder",
         "hide-construction-folder" => "browser_hide_construction_folder",
@@ -1757,7 +1764,9 @@ pub(crate) fn holds_compact_history(app: &SolveApp) -> bool {
 }
 
 fn prepare_model(app: &mut SolveApp) {
-    if app.tree.model.as_ref().is_none_or(|model| !model.matches(&app.session)) {
+    if app.tree.model.as_ref().is_none_or(|model| !model.matches(&app.session))
+        && !app.tree.model.as_mut().is_some_and(|model| model.follow_body_rename(&app.session))
+    {
         app.tree.model = Some(model::Model::new(&app.session));
     }
 }
@@ -2039,6 +2048,24 @@ fn component_name(app: &SolveApp, id: u64) -> String {
     crate::dialogs_part_size::browser_label(app, id, &name)
 }
 
+/// The identification colour a component's rows are marked with (#16677): the colour it was
+/// given, or, while Component Colors is on, the automatic colour the 3D view tints its bodies
+/// with. None for the design row and for a component left on its automatic colour while the
+/// switch is off. The row draws it as a bar down its left edge, left of every control it has, so
+/// it marks the row without crowding the select button, the icon or the name; the appearance
+/// swatch the Render workspace draws in place of the icon keeps its own slot.
+fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
+    if component == 0 || crate::render_workspace::active(app) {
+        return None;
+    }
+    let own = app.session.doc.components.iter().any(|c| c.id == component && c.identification_color.is_some());
+    if !own && app.session.colored_components.is_none() {
+        return None;
+    }
+    let [r, g, b] = app.session.doc.component_identification_color(component);
+    Some(Color32::from_rgb(r, g, b))
+}
+
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
@@ -2075,6 +2102,7 @@ fn component_rows_inner(
     let appearance = crate::render_workspace::scene::decoration(app, bodies);
     // A search never matches the design itself: it is the matches' parent, dimmed.
     let searching = app.tree.search.on();
+    let colour_bar = component_colour_bar(app, id);
     let row = Row {
         depth,
         fold: Some(open),
@@ -2089,6 +2117,7 @@ fn component_rows_inner(
         badges,
         icon_badge: link.as_ref().map(|link| link.icon_badge()),
         swatch: appearance.swatch,
+        colour_bar,
         secondary: &appearance.name,
         count: &appearance.count,
         // The design holds everything the tree lists.
@@ -2277,6 +2306,7 @@ fn occurrence_rows_inner(
     } else {
         crate::render_workspace::scene::Decoration::default()
     };
+    let colour_bar = component_colour_bar(app, placement.component);
     let row = Row {
         depth,
         fold: folds.then_some(open),
@@ -2284,6 +2314,7 @@ fn occurrence_rows_inner(
         icon: "component",
         label: &placement.label,
         swatch: appearance.swatch,
+        colour_bar,
         secondary: &appearance.name,
         count: &appearance.count,
         name: true,
@@ -3342,8 +3373,10 @@ impl Entry {
             row_key: format!("s:{}", f.id),
             thing: Thing::Sketch(f.id),
             // A sketch's patterns and projections fold under it.
-            patterns: (crate::sketch_pattern_tree::has_patterns(app, f.id) || crate::sketch_link_tree::has_links(app, f.id))
-                .then(|| format!("s:{}/patterns", f.id)),
+            patterns: (crate::sketch_pattern_tree::has_patterns(app, f.id)
+                || crate::sketch_link_tree::has_links(app, f.id)
+                || crate::sketch_group_tree::has_groups(app, f.id))
+            .then(|| format!("s:{}/patterns", f.id)),
             label: if lost {
                 tr!("browser.sketch_attachment_lost", name = &crate::i18n::tr_name(&f.name))
             } else if active {
@@ -4129,6 +4162,7 @@ fn entry_row(
         let dim = !visible || parent_hidden;
         crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
         crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, dim);
+        crate::sketch_group_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
     }
     if built_open && built_key.is_some() {
         features::body_rows(app, rows, acts, comp, path.unwrap_or_default(), &e.row_key, &built, depth + 1);
@@ -4324,7 +4358,8 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         let centres = chain_centres(sk);
         let n = centres.len().max(1) as f64;
         let middle = centres.iter().fold(Vec2::ZERO, |a, p| a + *p) * (1.0 / n);
-        for c in &sk.constraints {
+        let hidden = crate::sketch_group_canvas::hidden_set(sk);
+        for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
             let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
             let anchor = match frame {
                 DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
