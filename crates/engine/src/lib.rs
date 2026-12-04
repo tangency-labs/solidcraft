@@ -104,6 +104,7 @@ pub use cmd::motion::AutomaticExplode;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
 pub use cmd::resolve_design_links;
+pub use cmd::save_all_skip_reason;
 pub use cmd::scan_align::preview_align as preview_scan_align;
 pub use cmd::settings::MAX_PROFILE_NAME;
 pub use cmd::settings::profile_name;
@@ -3999,7 +4000,7 @@ impl Session {
         // A disabled command must not evaluate a stale model merely because it was tried from a
         // drawing. Shared sheet tools read only drawing data.
         if self.open_drawing.is_some() {
-            spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+            spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         }
         let reads_model = spec.reads_model
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
@@ -4021,7 +4022,7 @@ impl Session {
                 self.background_checks = background;
             }
         }
-        spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+        spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
         let working_before = match spec.id {

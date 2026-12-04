@@ -164,6 +164,11 @@ const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
 /// `Kind::Split`'s `sheet` and the command's `tool_sheet` (#9305).
+/// Convert Mesh's methods: each label's message id and the command's `method`.
+pub(crate) const MESH_CONVERT_METHODS: [(&str, &str); 2] =
+    [("ui.mesh_convert.method.standard", "standard"), ("ui.mesh_convert.method.reconstruct", "reconstruct")];
+/// The labels of [`MESH_CONVERT_METHODS`], in its order, for the dialog's choice.
+pub(crate) const MESH_CONVERT_METHOD_LABELS: [&str; 2] = [MESH_CONVERT_METHODS[0].0, MESH_CONVERT_METHODS[1].0];
 pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "ui.split_body.cut_with.faces", "ui.split_body.cut_with.body"];
 /// The `tool_sheet` of each of [`SPLIT_SHEETS`].
 const SPLIT_SHEET_PARAMS: [&str; 3] = ["extended", "faces", "body"];
@@ -384,6 +389,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
+                /// The index in [`MESH_CONVERT_METHODS`].
+                method: usize,
                 /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
                 repair: bool,
             },
@@ -1513,7 +1520,7 @@ impl Dialog {
                 path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), repair: false },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
@@ -2211,7 +2218,9 @@ impl Dialog {
             // Variable and spline fillets have several independent radii. Their dialog
             // fields (and spline handles) remain available, but a single canvas radius
             // field or arrow would misrepresent the feature.
-            Kind::Fillet { chamfer: false, .. } if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline")) => {
+            Kind::Fillet { chamfer: false, .. }
+                if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance")) =>
+            {
                 return None;
             }
             Kind::Fillet { radius, chamfer, .. } => {
@@ -2287,6 +2296,11 @@ impl Dialog {
 
     pub fn active_input(&self) -> Option<&SelInput> {
         self.inputs.get(self.active)
+    }
+
+    /// Solid Extrude can use multiple coplanar body faces together as profiles.
+    pub(crate) fn coplanar_face_profiles(&self, input: usize) -> Option<&SelInput> {
+        if input == 0 && matches!(self.kind, Kind::Extrude { thin: false, .. }) { self.inputs.first() } else { None }
     }
 
     fn pattern_skip_command(&self) -> Option<&'static str> {
@@ -2588,15 +2602,31 @@ impl Dialog {
         })
     }
 
-    /// Whether a click that would take `face` into the active input takes a profile behind it
-    /// instead: an input taking profiles takes the closed region of a shown sketch under the
-    /// pointer even where a body's face hides it, as where a sketch on a plane runs through a
-    /// part. Before, only a click right beside the sketch's lines reached it there. A face that
-    /// is Extrude's automatic To Object stays the target; Select Other still offers the face.
-    pub(crate) fn profile_behind(&self, s: &Session, face: &Hit, picked: &Sel) -> bool {
-        self.active_input().is_some_and(|i| i.accept & selection::PROFILES != 0)
-            && matches!((face, picked), (Hit::Face { .. }, Sel::Face { .. }))
-            && self.extrude_target(s, face).is_none()
+    /// A shown region behind a face is still a profile pick. With automatic To Object
+    /// armed, keep collecting new regions on the selected plane before taking a target.
+    pub(crate) fn profile_behind(&self, s: &Session, face: &Hit, profile: &Sel) -> bool {
+        let Some(input) = self.active_input().filter(|i| i.accept & selection::PROFILES != 0) else { return false };
+        if self.extrude_target(s, face).is_none() {
+            return true;
+        }
+        if input.items.iter().any(|item| selection::same_item(item, profile)) {
+            return false;
+        }
+        // Extrude's region indices belong to one sketch. Picking a different sketch would replace them.
+        if let Sel::Profile { sketch, .. } = profile
+            && let Some(existing) = input.items.iter().find_map(|p| match p {
+                Sel::Profile { sketch, .. } => Some(sketch),
+                _ => None,
+            })
+        {
+            return existing == sketch;
+        }
+        input
+            .items
+            .first()
+            .and_then(|p| profile_plane(s, p))
+            .zip(profile_plane(s, profile))
+            .is_some_and(|(a, b)| solidcraft_kernel::planar::same_plane(&a, &b))
     }
 
     /// With automatic To Object enabled and profiles picked, a face or vertex off their plane,
@@ -5354,7 +5384,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // issue report. When SMLib reports the largest fitting size, the dialog names it and asks
             // the user whether to apply it (#10849).
             let setback_in_field = d.extra.get("setbacks").is_none();
-            let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline"));
+            let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance"));
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
             let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
                 let names = crate::refused_part::operands(app, &c, &d.items());
@@ -7230,7 +7260,7 @@ pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static 
 
 /// The plane an extrude's picked profiles lie in: the first pick's sketch plane (a profile's or a
 /// thin extrude's curve's), or its planar face.
-fn profile_plane(s: &Session, first: &Sel) -> Option<solidcore_record::Plane> {
+pub(crate) fn profile_plane(s: &Session, first: &Sel) -> Option<solidcore_record::Plane> {
     let st = crate::open_meshing::session_world(s);
     match first {
         Sel::Profile { sketch, .. } => st.sketch(*sketch).map(|ss| ss.plane),
@@ -7703,6 +7733,47 @@ fn with_single_body(mut p: Value, picks: &[Sel]) -> Value {
         p["body"] = json!(body);
     }
     p
+}
+
+/// Keep face intent in the command instead of the face's current edge expansion.
+fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&str>) -> Result<(), String> {
+    if let Some(object) = p.as_object_mut() {
+        object.remove("faces");
+    }
+    let selected = |body: &str| owner.is_none_or(|o| o == body);
+    let state = crate::open_meshing::session_world(s);
+    let faces: Result<Vec<Value>, String> = picks
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Face { body, index, .. } if selected(body) => Some(
+                state
+                    .body(body)
+                    .and_then(|b| solidcraft_engine::doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty()).cloned())
+                    .map(Value::String)
+                    .ok_or_else(|| "select faces first".to_string()),
+            ),
+            _ => None,
+        })
+        .collect();
+    let faces = faces?;
+    if !faces.is_empty() {
+        p["faces"] = Value::Array(faces);
+        p["edges"] = Value::Array(
+            picks
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Edge { body, point, .. } if selected(body) => Some(pt(*point)),
+                    _ => None,
+                })
+                .collect(),
+        );
+        if p["edges"].as_array().is_some_and(Vec::is_empty)
+            && let Some(object) = p.as_object_mut()
+        {
+            object.remove("edges");
+        }
+    }
+    Ok(())
 }
 
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
@@ -8863,11 +8934,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 }
                 ("solid.chamfer", p)
             } else {
-                let mut p = with_single_body(json!({"edges": edges, "radius": radius}), sels(d, 0));
+                let style = d.extra.get("type").and_then(Value::as_str);
+                let sizes = if style == Some("two_distance") {
+                    json!({"edges": edges, "distance": radius, "distance2": distance2, "flip": flip})
+                } else {
+                    json!({"edges": edges, "radius": radius})
+                };
+                let mut p = with_single_body(sizes, sels(d, 0));
+                fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
-                let style = d.extra.get("type").and_then(Value::as_str);
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     let ends = sels(d, 0).iter().find_map(|x| match x {
@@ -9163,14 +9240,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 None => ("construct.plane.offset", json!({"base": base, "through": null})),
             }
         }
-        Kind::MeshConvert { tolerance, repair } => {
+        Kind::MeshConvert { tolerance, method, repair } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to convert".into()),
             };
+            let method = MESH_CONVERT_METHODS.get(*method).map_or("standard", |(_, value)| value);
             // `repair` only when ticked: off is the command's default, so the call is as before.
-            let mut params = json!({"body": body, "tolerance": tolerance});
+            let mut params = json!({"body": body, "tolerance": tolerance, "method": method});
             if *repair {
                 params["repair"] = json!(true);
             }
@@ -10167,7 +10245,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if fillet && (variable || params.get("setbacks").is_some()) {
                 return Err("a variable or spline fillet, or corner setbacks, take edges on one body".into());
             }
-            return Ok(groups
+            return groups
                 .into_iter()
                 .enumerate()
                 .map(|(i, (body, pts))| {
@@ -10180,9 +10258,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     }
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
-                    (cmd.to_string(), p)
+                    if fillet {
+                        fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
+                    }
+                    Ok((cmd.to_string(), p))
                 })
-                .collect());
+                .collect();
         }
     }
     Ok(vec![(cmd.to_string(), params)])
@@ -11533,7 +11614,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.extra.insert("fit".into(), json!(mode));
                 }
             }
-            // A chord-length or variable fillet.
+            // Non-constant fillets restore their section and sizing controls.
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
@@ -11542,6 +11623,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     FilletStyle::Chord => {
                         d.extra.insert("type".into(), json!("chord"));
+                    }
+                    FilletStyle::TwoDistance { distance2: second, flip: swapped } => {
+                        d.extra.insert("type".into(), json!("two_distance"));
+                        if let Kind::Fillet { distance2, flip, .. } = &mut d.kind {
+                            *distance2 = shown_expr(second, ValueKind::Length);
+                            *flip = *swapped;
+                        }
                     }
                     FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. } => {
                         match style {
@@ -11556,7 +11644,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                                 d.extra.insert("knots".into(), json!(knots));
                                 d.extra.insert("radii".into(), json!(radii));
                             }
-                            FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature => {}
+                            FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
                         }
                         // The start was the first edge's last point: ends swapped.
                         let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
@@ -11597,6 +11685,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     _ => {
                         let saved = setbacks.iter().map(|c| json!({"vertex": pt3(c.vertex.0), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
+                    }
+                }
+            }
+            if let FeatureKind::Fillet { faces, .. } = &f.kind
+                && let Some(input) = d.inputs.first_mut()
+            {
+                for (i, face) in faces.iter().enumerate() {
+                    if let Some(sel) = f
+                        .face_names
+                        .get(i)
+                        .and_then(|name| named_refill(s, body.as_deref(), name, face.0, false))
+                        .or_else(|| face_sel_on(s, body.as_deref(), face.0))
+                    {
+                        d.picked_edges.push(sel.clone());
+                        input.items.push(sel);
                     }
                 }
             }

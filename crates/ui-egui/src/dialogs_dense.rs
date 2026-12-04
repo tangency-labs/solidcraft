@@ -135,17 +135,19 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_assembly::Asm::Trace(_) => Some("motion.trace"),
             crate::dialogs_assembly::Asm::Drive { .. } => Some("joint.drive"),
             crate::dialogs_assembly::Asm::Interference { .. } => Some("inspect.interference"),
+            crate::dialogs_assembly::Asm::SocketReach { .. } => Some("inspect.socket_reach"),
         },
         _ => kind.simple_metadata().map(|(command, _)| command),
     }
 }
 
-const FILLET_TYPES: [(&str, &str); 5] = [
+const FILLET_TYPES: [(&str, &str); 6] = [
     ("Constant radius", "constant"),
     ("Chord length", "chord"),
     ("Variable radius", "variable"),
     ("ui.fillet_type_curvature", "curvature"),
     ("Spline", "spline"),
+    ("ui.fillet_two_distance", "two_distance"),
 ];
 
 /// How a fillet's corners where three or more rounded edges meet continue the rounds, with the
@@ -899,28 +901,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [Field::accessory("edit_parameter", crate::tool_form::Accessory::InitialFocus { label: name, text: expr, expression: true })],
             );
         }
-        Kind::Extrude {
-            distance,
-            direction,
-            operation,
-            auto_op,
-            smart,
-            distance2,
-            taper,
-            taper_present,
-            taper2,
-            to_offset,
-            start,
-            offset_start,
-            symmetric_offset,
-            all,
-            all2,
-            to_offset2,
-            thin,
-            wall,
-            wall_side,
-            wall2,
-        } => {
+        Kind::Extrude { distance, direction, operation, auto_op, smart, distance2, to_offset, all, all2, to_offset2, .. } => {
             let mut name = d.extra.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let old_name = name.clone();
             let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
@@ -1014,6 +995,29 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
+            target_bodies_row(host, d, &app.session);
+            // Reborrow the draft after the host has presented the pick role. The shared
+            // Field renderer keys Options and Advanced independently of conditional picks.
+            let Kind::Extrude {
+                direction,
+                auto_op,
+                smart,
+                taper,
+                taper_present,
+                taper2,
+                all2,
+                start,
+                offset_start,
+                symmetric_offset,
+                thin,
+                wall,
+                wall_side,
+                wall2,
+                ..
+            } = &mut d.kind
+            else {
+                return enter;
+            };
 
             let was_thin = *thin;
             let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
@@ -1102,6 +1106,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
                 }
             }
+            let two_distance_fillet = !*chamfer && rtype == 5;
             let (size_key, size_label) = if *chamfer {
                 ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
             } else {
@@ -1110,6 +1115,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     2 => ("variable_start_radius", "Radius"),
                     3 => ("equivalent_radius", "Equivalent Radius"),
                     4 => ("spline_start_radius", "Radius"),
+                    5 => ("fillet_distance_1", "ui.distance_1"),
                     _ => ("radius", "Radius"),
                 }
             };
@@ -1128,6 +1134,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if let Some(k) = editing.filter(|_| *chamfer && *ctype == 1) {
                 crate::canvas::note_chamfer_editing(&mut d.extra, k);
+            }
+            if two_distance_fillet {
+                enter |= render(host, [Field::positive("fillet_distance_2", "ui.distance_2", distance2, "")]);
+                render(host, [Field::toggle("fillet_flip_sides", "ui.fillet_flip_sides", flip).with_help(tr!("ui.fillet_flip_sides_tip"))]);
             }
             if *chamfer && *ctype == 2 {
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
@@ -2929,22 +2939,20 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the rebuild reads its edges.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        assert!(!edges.is_empty(), "{p}");
-        for e in edges {
-            let (x, y) = (e[0].as_f64().unwrap(), e[1].as_f64().unwrap());
-            assert!(((x - 5.0).hypot(y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {e}");
-        }
-        // The edges the dialog's corners and bodies are read from leave them out too.
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        assert!(p.get("edges").is_none(), "{p}");
+        // The edges the dialog's corners and bodies are read from leave the round-met edges out.
         let items = h.app.dialog.as_ref().unwrap().items();
         let ids = super::super::fillet_edge_ids(&h.app.session, &items);
         let world = crate::open_meshing::session_world(&h.app.session);
-        assert_eq!(ids.len(), edges.len(), "{ids:?}");
+        assert!(!ids.is_empty(), "{ids:?}");
         for (body, i) in &ids {
             let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
             assert!(((mid.x - 5.0).hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
         }
+        // Fillet refuses a round's smooth joins, so this builds only if the rebuild leaves them out too.
         h.app.run("solid.fillet", p).unwrap();
     }
 
@@ -2965,10 +2973,17 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the dialog's edges for it keep the crease.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        let crease = |e: &Value| (e[0].as_f64().unwrap() - 10.0).abs() < 1e-6 && (e[1].as_f64().unwrap() - 5.0).abs() < 1e-6;
-        assert!(edges.iter().any(crease), "the 1° crease at x = 10 left out: {p}");
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        let items = h.app.dialog.as_ref().unwrap().items();
+        let ids = super::super::fillet_edge_ids(&h.app.session, &items);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let crease = ids.iter().any(|(body, i)| {
+            let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
+            (mid.x - 10.0).abs() < 1e-6 && (mid.y - 5.0).abs() < 1e-6
+        });
+        assert!(crease, "the 1° crease at x = 10 left out: {ids:?}");
     }
 
     fn parameters(h: &Harness) -> Value {
@@ -3119,7 +3134,14 @@ mod tests {
             choose(&mut h, "Type", label);
             let p = parameters(&h);
             assert_eq!(p.get("type").and_then(Value::as_str).unwrap_or("constant"), key, "{p}");
-            assert_eq!(p["radius"], original["radius"]);
+            if key == "two_distance" {
+                assert_eq!(p["distance"], original["radius"]);
+                assert!(p["distance2"].is_string());
+                assert_eq!(p["flip"], json!(false));
+                assert!(p.get("radius").is_none());
+            } else {
+                assert_eq!(p["radius"], original["radius"]);
+            }
             assert_eq!(p["edges"], original["edges"]);
             assert!(p.get("preview").is_none() && p.get("preview_enabled").is_none());
             if key == "variable" {
