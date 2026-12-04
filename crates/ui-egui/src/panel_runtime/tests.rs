@@ -14545,6 +14545,82 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
 }
 
 #[test]
+fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..80)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    let table = Node {
+        widget: Widget::Table(TableSpec {
+            bind: "/tools".into(),
+            row_id: "id".into(),
+            columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+            select: SelectionMode::Single,
+            on_select: None,
+            on_edit: None,
+        }),
+    };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
+    let layouts = [
+        vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
+        vec![Node { widget: Widget::Split(SplitSpec { vertical: true, first: 1, second: 2 }) }, table, apply],
+    ];
+    for nodes in layouts {
+        panel.panel.layout = Layout { root: 0, nodes };
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        for height in [510.0, 300.0, 200.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, height));
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 1.0 / 60.0;
+                crate::scenario::clear_handles();
+                let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+                crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0))
+            };
+            frame(Vec::new());
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(screen.contains_rect(button), "at {height} the button after 80 rows is in the panel: {button:?}");
+            // Over the table's rows, just above the button: a row's own rect can sit under the header.
+            frame(vec![
+                egui::Event::PointerMoved(egui::pos2(screen.center().x, button.top() - 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -5_000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            for _ in 0..120 {
+                frame(Vec::new());
+            }
+            let last = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-79").unwrap_or_else(|| {
+                panic!("at {height} the last row scrolls into view: {:?}", crate::scenario::rects("plugin-panel:machining:tools:"))
+            });
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(
+                last.bottom() <= button.top() && screen.contains_rect(button),
+                "at {height} the last row {last:?} sits above the button {button:?}"
+            );
+            frame(crate::test_support::pointer(button.center(), true));
+            frame(crate::test_support::pointer(button.center(), false));
+        }
+        assert_eq!(actions.iter().filter(|(entry, event)| entry == "apply" && event.event == EventKind::Press).count(), 3, "{actions:?}");
+    }
+}
+
+#[test]
 fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
     use solidcraft_engine::plugin::ui::*;
 

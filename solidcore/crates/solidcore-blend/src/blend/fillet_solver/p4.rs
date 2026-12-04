@@ -502,7 +502,11 @@ impl FilletSolver {
         c2_clean_ends(ops, &mut cx, &mut st)?;
 
         // :1955-2011 analytic fillet (WR-669, opt-in: the round's exact class instead)
-        let exact = if cx.k.fixes.fillet_exact_round_classes {
+        let conic = matches!(
+            ops.solver().fsg,
+            Some(super::p1::FilletSurfaceGenerator::Conic)
+        );
+        let exact = if conic || cx.k.fixes.fillet_exact_round_classes {
             c3_exact_by_class(ops, &mut cx, &mut st)?
         } else {
             c3_try_analytic(ops, &mut cx, &mut st)?

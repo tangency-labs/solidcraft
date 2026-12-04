@@ -45,6 +45,7 @@ pub use skill_reference::skill_file;
 pub use skill_reference::skills;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use tools::ASSISTANT_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
 pub use tools::call_tool;
@@ -70,6 +71,10 @@ pub fn agent_scope(allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
 
 /// [`agent_scope`] with the recovery folder given (tests).
 pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
+    let allowed: Vec<PathBuf> = allowed.into_iter().collect();
+    // Only a server started without any explicit `--allow-path` follows whichever design is open
+    // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
+    let follow_open_design = allowed.is_empty();
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(d) = recovery
         && std::fs::create_dir_all(&d).is_ok()
@@ -80,7 +85,7 @@ pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<It
         roots.push(d);
     }
     roots.extend(allowed);
-    PathScope::new(roots)
+    PathScope::new(roots).with_follow_open_design(follow_open_design)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
