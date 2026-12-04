@@ -362,6 +362,56 @@ cargo run -p solidcraft-gpu --example penumbra_reflecting_contact -- NEW_OUTPUT_
 python tools/penumbra/checks/check_contact_reflectance.py NEW_OUTPUT_DIRECTORY
 ```
 
+### Parallel authored contact and light checks
+
+The bonded phase plate/carrier pair is checked independently of its
+material. The rotated, closed carrier footprint and the glass support
+are certified against the actual retained triangle sets. An independent
+exact-rational check found the same 100 positive-area glass triangles in
+source Float64 and retained Float32, with 100 strict interior witnesses
+in each precision. A contact query must lie strictly inside both the original certified glass primitive and
+the carrier footprint; a common body AABB is not sufficient. This is a
+geometry certificate, not full renderer admission.
+
+The three opaque participants carry explicit authored rough-metal PBR.
+The common-face metal has roughness 0.32; the two intersecting participants
+have roughness 0.48 and 0.53. There are no catalog surface, clearcoat or
+per-face overrides on those participants. Their material identities are
+matched by SHA-verified F32 contact geometry and stable archive targets,
+not by body title. RGB values and private target identifiers are not
+published. Saved metal base color is not enough to reconstruct a complex
+optical index: two passive mathematical families matching the same air
+normal reflectance can differ by up to 0.126 in glass at normal incidence
+for the shared-face metal, and by up to 0.358 at 60° in one RGB channel.
+These are bounds from a concrete counterexample, not proposed materials
+or predictions of the physical part. Penumbra does not silently replace
+the authored rough-metal intent with the synthetic ideal conductor.
+
+The independent transverse-contact oracle derives ordered intersections
+from exact rational closed-box geometry before applying passive specular
+reflection and Beer attenuation on both glass legs. On a 3,721-ray holdout,
+all 961 intersecting and 2,760 bypass rays matched their independent
+axial reference. Coincident or ambiguous contacts still refuse. The
+oracle uses index-matched glass; it is not a GPU or Snell-bending path.
+
+The saved rig contains four rectangles, five points and two spots. All 30
+original glasses request transmissive shadows, but none of the 330
+packed emitter/glass bounds comparisons overlaps. Existing admission is
+blocked by the directional-only compatibility rule, not emitter bounding
+boxes. The independent single-pass slab model handles Snell, Fresnel,
+Beer, endpoint Jacobian and spot direction. Two rectangle integration
+methods agreed within 4.61e-12. Neither the sampled finite-light model nor
+the contact oracles are integrated into the original Opus renderer.
+
+[Aggregate receipts](../../tools/penumbra/evidence/opus-parallel-optics-validation.json).
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_bonded_support -- GLASS.world32 CARRIER.world32
+python tools/penumbra/checks/check_interpenetrating_contact.py --receipt
+python tools/penumbra/checks/check_opus_finite_transmission.py --self-test --authored-shot SAVED_SHOT.json --private-retained PRIVATE_RETAINED
+python tools/penumbra/checks/audit_contact_materials.py ORIGINAL.sc INVENTORY.json SAVED_SHOT.json PRIVATE_RETAINED PRIVATE_CONTACT_RECEIPT.json PRIVATE_CONTACT_CLASSES.json
+```
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

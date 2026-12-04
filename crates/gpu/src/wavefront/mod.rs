@@ -1,6 +1,9 @@
 //! Opt-in Render v2 image executor. Not registered by any app or used as a fallback.
 mod caustic_receiver;
 mod closed_mesh;
+mod bonded_support;
+#[doc(hidden)]
+pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
