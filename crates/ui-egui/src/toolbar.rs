@@ -2519,7 +2519,9 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
     let mark = crate::agent_chat::assistant_mark(app);
     let tip = crate::agent_chat::assistant_tip(app, mark);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &tip));
-    let state = assistant_state(app);
+    // Built once for the mark and the card.
+    let overview = crate::agent_chat::tab_status::assistant_overview(app);
+    let state = crate::agent_chat::overview::entry_state_of(app, &overview);
     app_bar::paint_item(
         ui,
         at,
@@ -2528,21 +2530,18 @@ fn assistant_button(app: &mut SolveApp, ui: &mut egui::Ui, at: Rect) {
         app_bar::item_opacity(ui.ctx(), "assistant"),
         "assistant",
     );
-    if resp.backing_on_hover_text(tip).clicked() && !customizing {
+    // The overview card replaces the tooltip while it is shown.
+    let ctx = ui.ctx().clone();
+    let card = crate::agent_chat::overview::show(app, &ctx, at, &resp, customizing, &overview);
+    let clicked = if card { resp.clicked() } else { resp.backing_on_hover_text(tip).clicked() };
+    if clicked && !customizing {
         crate::agent_chat::toggle(app);
     }
 }
 
+/// The button's mark: the shown design's own, or what the other designs' Assistants add to it.
 pub(crate) fn assistant_state(app: &SolveApp) -> crate::ui_kit::AssistantEntryState {
-    use crate::agent_chat::AssistantMark;
-    match crate::agent_chat::assistant_mark(app) {
-        AssistantMark::Quiet => crate::ui_kit::AssistantEntryState::Quiet,
-        AssistantMark::Ready => crate::ui_kit::AssistantEntryState::Ready,
-        AssistantMark::Busy => crate::ui_kit::AssistantEntryState::Busy,
-        AssistantMark::NeedsAuth | AssistantMark::NoDesign => crate::ui_kit::AssistantEntryState::NeedsAuth,
-        AssistantMark::Stopped => crate::ui_kit::AssistantEntryState::Stopped,
-        AssistantMark::Waiting(count) => crate::ui_kit::AssistantEntryState::Waiting(count),
-    }
+    crate::agent_chat::overview::entry_state(app)
 }
 
 /// Command `c` as a menu row: its label, shortcut, check mark and hover text.

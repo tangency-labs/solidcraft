@@ -794,8 +794,17 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     if app.file_picker_busy() {
         return;
     }
-    app.home.open = false;
-    if i == app.docs.active || i >= app.docs.slots.len() {
+    let over_home = std::mem::replace(&mut app.home.open, false);
+    // A single design has no slots: its tab is still tab 0.
+    if i >= app.docs.count() {
+        return;
+    }
+    if i == app.docs.active {
+        // Only over the start page does this show the design again: what its Assistant finished is
+        // then seen. A design already in view (a click on its tab, a save prompt) keeps the mark.
+        if over_home {
+            app.agent_chat.unread_done = false;
+        }
         return;
     }
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
@@ -804,6 +813,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let out = swap_in(app, incoming, false);
+    // Showing the tab is seeing what its Assistant finished meanwhile.
+    app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
     give_up_renames_of_other_designs(app);
     if fit && !app.docs.restore_views {
@@ -3475,6 +3486,18 @@ pub(crate) fn strip_view_id(app: &SolveApp, index: usize) -> Option<u64> {
     crate::view_windows::strip_views(app).get(index).map(|(_, view)| view.id)
 }
 
+/// The tab strip's dot for a design's Assistant status.
+fn tab_agent(status: crate::agent_chat::tab_status::TabStatus) -> crate::app_bar::TabAgentStatus {
+    use crate::agent_chat::tab_status::TabStatus;
+    match status {
+        TabStatus::Waiting(count) => crate::app_bar::TabAgentStatus::Waiting(count),
+        TabStatus::Working => crate::app_bar::TabAgentStatus::Working,
+        TabStatus::Error => crate::app_bar::TabAgentStatus::Error,
+        TabStatus::NeedsAuth => crate::app_bar::TabAgentStatus::NeedsAuth,
+        TabStatus::Done => crate::app_bar::TabAgentStatus::Done,
+    }
+}
+
 /// The document tabs in the application bar, from `x0` to `x1` ([`crate::app_bar::tabs`]): click
 /// to switch, × to close, drag to reorder, + for the start page.
 pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
@@ -3496,6 +3519,10 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let names: Vec<String> = info.iter().map(|(name, _)| locale.given_name(name)).collect();
     let security = if child { vec![None] } else { tab_security(app) };
     let badges = if child { vec![None] } else { tab_badges(app) };
+    // What each design's Assistant is doing; a pop-out window's single tab shows none.
+    let agents = if child { Vec::new() } else { crate::agent_chat::tab_status::tab_statuses(app) };
+    let agent_tips: Vec<String> =
+        agents.iter().map(|status| status.map_or_else(String::new, crate::agent_chat::tab_status::tab_status_tip)).collect();
     let places: Vec<String> = info
         .iter()
         .zip(&paths)
@@ -3649,9 +3676,16 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                     security: *security,
                     views,
                     collapsed: false,
+                    agent: None,
+                    agent_tip: "",
                 })
                 .enumerate()
-                .map(|(design, tab)| crate::app_bar::DocTab { collapsed: views_collapsed(app, design), ..tab })
+                .map(|(design, tab)| crate::app_bar::DocTab {
+                    collapsed: views_collapsed(app, design),
+                    agent: agents.get(design).copied().flatten().map(tab_agent),
+                    agent_tip: agent_tips.get(design).map_or("", String::as_str),
+                    ..tab
+                })
                 .collect(),
             selected,
             shown_selected: (!app.home.open).then_some(selected),
