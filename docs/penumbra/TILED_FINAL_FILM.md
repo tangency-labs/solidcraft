@@ -117,3 +117,17 @@ still refuses an authored self-contact; on the explicitly separate M2
 candidate it reaches the original toroid/cradle contact. Stable occurrence
 identities were matched before and after the additions. Neither candidate
 has started a full native render.
+
+A separate controlled 50-body fixture expanded matching geometry and camera
+by 16×, keeping absorption optically equivalent. Glass spans over 2.0 m in
+X. Radeon and software Vulkan each completed this pass; reversing input body
+order produced byte-identical PNG and EXR on both. Compact vs. distributed
+linear RGB RMSE was under 0.000036; changing just the 50th body's tint
+changed 1,014 linear RGB pixels. A wider out-of-envelope scene still refused.
+These tests do not admit nested or crossing media.
+
+```sh
+cargo run --release -p solidcraft-gpu --example penumbra_tiled_optical_50 -- /path/to/outputs/radeon
+# Repeat on a software-Vulkan adapter into /path/to/outputs/software.
+python3 tools/penumbra/checks/check_distributed_optical.py /path/to/outputs
+```
