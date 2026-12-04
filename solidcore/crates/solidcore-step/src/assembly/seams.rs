@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
@@ -594,8 +595,8 @@ impl Assembly<'_> {
             if let ([a, b], []) | ([], [a, b]) = (up.as_slice(), down.as_slice())
                 && let Some([lower, upper]) = self.cone_band_rims(face, &ax, [*a, *b])
             {
-                // The cone has one band between these parallels. Its interior is above the
-                // lower rim and below the upper rim, even if both bounds were written alike.
+                // The whole bounds each wind once. Between their disjoint height ranges the
+                // interior is above the lower rim and below the upper rim.
                 let reverse = if up.is_empty() { lower } else { upper };
                 let Some(Bound::Edges(rim)) = self.faces.get_mut(fi).and_then(|f| f.loops.get_mut(reverse)) else {
                     return Err("loop reference".into());
@@ -625,47 +626,32 @@ impl Assembly<'_> {
         Ok((added, split_faces))
     }
 
-    /// Identify the lower and upper parallels of one conical band. The winding walk must
-    /// already have found one turn on each loop. Only two full circles whose end heights
-    /// can be strictly ordered and whose spans lie on the cone within tolerance qualify.
+    /// Identify the lower and upper rims of one conical band. The winding walk has already
+    /// counted one turn over each complete bound. Only order the rims when their axial ranges
+    /// are disjoint, accounting for the whole span of every constituent edge and its tolerance.
     fn cone_band_rims(&self, face: &super::FaceB, ax: &Axis, [a, b]: [usize; 2]) -> Option<[usize; 2]> {
-        let BSurface::Cone { radius_at_origin, half_angle, .. } = &face.surface else { return None };
-        if face.loops.len() != 2 {
+        if !matches!(face.surface, BSurface::Cone { .. }) || face.loops.len() != 2 {
             return None;
         }
-        let slope = det::tan(*half_angle);
         let height = |i| {
             let Bound::Edges(edges) = face.loops.get(i)? else { return None };
-            let [(edge, _)] = edges.as_slice() else { return None };
-            let edge = self.edges.get(*edge as usize)?;
-            let BCurve::Circle { frame, radius } = &edge.curve else { return None };
-            let [lo, hi] = edge.interval;
-            let [start, end] = edge.vertices;
-            if start != end || !((hi - lo - TAU).abs() <= gamma(32) * TAU) {
-                return None;
+            let mut height: Option<Ivl> = None;
+            for &(edge, _) in edges {
+                let edge = self.edges.get(edge as usize)?;
+                let range = crate::kernel::curve_axis_range(&edge.curve, edge.interval, ax.origin, ax.z)?;
+                let reach = self.tol.max(edge.tolerance).max(edge.pcurve_tolerance);
+                let range = range + Ivl::new(-reach, reach);
+                if !range.is_finite() {
+                    return None;
+                }
+                height = Some(height.map_or(range, |h| h.hull(range)));
             }
-            let centre = Vec3::from(frame.origin);
-            let d = centre - ax.origin;
-            let z = d.dot(ax.z);
-            let axial = radius * det::hypot(Vec3::from(frame.x_axis).dot(ax.z), Vec3::from(frame.y_axis).dot(ax.z));
-            let radial = (d - ax.z * z).len();
-            let nominal = radius_at_origin + slope * z;
-            let tol = self.tol.max(edge.pcurve_tolerance);
-            let round = gamma(32) * (1.0 + centre.len() + ax.origin.len() + radius + nominal.abs());
-            // Projection onto the radial plane shortens each radius vector by at most its
-            // axial component. Add the centre offset and the cone radius change over that
-            // axial range to bound the entire circle, not just its endpoint.
-            let gap = (radius - nominal).abs() + radial + (1.0 + slope.abs()) * (axial + round) + round;
-            if !(nominal > tol && *radius > tol && gap <= tol) {
-                return None;
-            }
-            let pad = axial + tol + round;
-            Some([z - pad, z + pad])
+            height
         };
-        let ([a_lo, a_hi], [b_lo, b_hi]) = (height(a)?, height(b)?);
-        if a_hi < b_lo {
+        let (a_height, b_height) = (height(a)?, height(b)?);
+        if a_height.hi < b_height.lo {
             Some([a, b])
-        } else if b_hi < a_lo {
+        } else if b_height.hi < a_height.lo {
             Some([b, a])
         } else {
             None
