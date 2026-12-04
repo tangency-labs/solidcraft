@@ -2364,6 +2364,22 @@ fn edits_text(event: &egui::Event) -> bool {
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    let clamping = if options.off_endpoint || options.logarithmic { egui::SliderClamping::Edits } else { egui::SliderClamping::Always };
+    slider_with_clamping(ui, value, range, options, clamping)
+}
+
+/// Keep saved values outside the slider's range or between its steps until the user edits them.
+pub fn slider_preserving<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    slider_with_clamping(ui, value, range, options, egui::SliderClamping::Edits)
+}
+
+fn slider_with_clamping<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    options: Slider,
+    clamping: egui::SliderClamping,
+) -> Response {
     if super::settings_search::suppress_chrome(ui) {
         return super::settings_search::hidden_response(ui);
     }
@@ -2391,11 +2407,8 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             .show_value(options.show_value)
             .handle_shape(egui::style::HandleShape::Circle)
             .trailing_fill(false)
-            .logarithmic(options.logarithmic);
-        if options.off_endpoint || options.logarithmic {
-            // View-dependent ranges and blur's step should only affect edited values.
-            widget = widget.clamping(egui::SliderClamping::Edits);
-        }
+            .logarithmic(options.logarithmic)
+            .clamping(clamping);
         // The value box reads its text back when it loses the keyboard, and that text is the
         // value rounded for display: text nobody edited must not replace the value.
         let edited = ui.next_auto_id().with("sc_slider_edited");

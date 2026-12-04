@@ -521,8 +521,12 @@ pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit>
 /// one painted later. Only the pieces whose box reaches the point are measured; pictures, fills and
 /// text are passed over. A point that isn't a finite number is near nothing.
 pub fn nearest_stroke(items: &[Item], point_mm: Vec2, band_mm: f64) -> Option<(usize, f64)> {
+    nearest_indexed_stroke(items.iter().enumerate(), point_mm, band_mm)
+}
+
+fn nearest_indexed_stroke<'a>(items: impl Iterator<Item = (usize, &'a Item)>, point_mm: Vec2, band_mm: f64) -> Option<(usize, f64)> {
     let mut found: Option<(usize, f64)> = None;
-    for (at, item) in items.iter().enumerate() {
+    for (at, item) in items {
         let Item::Stroke { path, .. } = item else { continue };
         for seg in path.iter().filter(|seg| seg.bounds().inflated(band_mm).contains(point_mm)) {
             let distance = seg.point_at(seg.closest_param(point_mm)).dist(point_mm);
@@ -566,7 +570,10 @@ pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Res
     let drawn = s.drawing_scenes.views.get(&view).map(|e| &e.drawn);
     let (Some(centre), Some(Drawn { group: Some(group), owners: Some(owners), .. })) = (centre, drawn) else { return Ok(None) };
     // The group is centred on the view, as it was drawn.
-    let Some((at, distance_mm)) = nearest_stroke(&group.items, point_mm - centre, band_mm) else { return Ok(None) };
+    // Break marks and section outlines can touch a genuine model edge. Only strokes with a
+    // model source compete for a model pick, even when a decoration is painted over that edge.
+    let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
+    let Some((at, distance_mm)) = nearest_indexed_stroke(pickable, point_mm - centre, band_mm) else { return Ok(None) };
     let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
     else {
         return Ok(None);

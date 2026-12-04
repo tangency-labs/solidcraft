@@ -9047,6 +9047,12 @@ fn a_saved_break_shortens_the_real_scene_and_svg_without_changing_other_views() 
     let right = line_at(&mut s, sheet, Vec2::new(155.0, 145.0), 0.1).unwrap().unwrap();
     assert_eq!(left.source, right.source, "retained fragments keep their model edge identity");
     assert_eq!(left.body, right.body);
+    // The gap ends are x = 125 + 30/2 and x = 140 + 5. At these endpoints the last
+    // stroke painted is a decorative zigzag, but the rail's bottom model edge is present too.
+    for x in [140.0, 145.0] {
+        let endpoint = line_at(&mut s, sheet, Vec2::new(x, 145.0), 0.1).unwrap().unwrap();
+        assert_eq!((endpoint.body, endpoint.source), (left.body.clone(), left.source));
+    }
     assert!(line_at(&mut s, sheet, Vec2::new(142.5, 145.0), 0.1).unwrap().is_none());
 }
 

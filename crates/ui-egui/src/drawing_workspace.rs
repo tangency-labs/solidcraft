@@ -2098,6 +2098,38 @@ mod tests {
         assert_eq!(native_break_count(&h, view), 2);
     }
 
+    /// Opening a file or command-created break must not round its angle or gap to the
+    /// interactive slider's steps or range. The next pair uses precisely the saved values.
+    #[test]
+    fn native_break_preserves_saved_angle_and_gap_when_the_controls_only_paint() {
+        use serde_json::json;
+        for (degrees, gap) in [(-42.5_f64, 1.25), (270.0, 0.125)] {
+            let (mut h, view, sheet) = native_break_fixture(1280, 720);
+            let angle = degrees.to_radians();
+            h.app
+                .run(
+                    "drawing.view.break",
+                    json!({
+                        "view": solidcraft_engine::doc::ids::encode(view), "angle_rad": angle,
+                        "breaks":[{"start":40,"end":60,"gap_mm":gap}]
+                    }),
+                )
+                .unwrap();
+            native_break_ready(&mut h, sheet);
+            h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing: h.app.session.open_drawing.unwrap(), object: view }];
+            native_break_start(&mut h);
+            h.frames(5);
+            let shown = h.app.drawing_workspace.breaks.as_ref().unwrap();
+            assert_eq!(shown.angle_degrees, angle.to_degrees());
+            native_sheet_click(&mut h, 170.0, 160.0);
+            native_sheet_click(&mut h, 190.0, 160.0);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            assert_eq!(saved.bands.len(), 2);
+            assert_eq!(saved.line_angle, angle);
+            assert!(saved.bands.iter().all(|band| band.gap_mm == gap));
+        }
+    }
+
     /// A pending pick never joins a line in another view. Escape discards that pair while keeping
     /// the tool in hand; a further Escape leaves it.
     #[test]

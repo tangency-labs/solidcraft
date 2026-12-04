@@ -46,12 +46,16 @@ impl Draft {
         self.saved(app).map(|saved| saved.bands.clone()).unwrap_or_default()
     }
 
+    fn angle_rad(&self, app: &SolveApp) -> f64 {
+        // Keep the original model-plane normal when an existing angle is only shown in degrees.
+        // Even a degrees/radians round trip could change a stored number when adding the next cut.
+        self.saved(app)
+            .filter(|saved| (self.angle_degrees - saved.line_angle.to_degrees()).abs() <= 1e-10)
+            .map_or_else(|| self.angle_degrees.to_radians(), |saved| saved.line_angle)
+    }
+
     fn needs_redraw(&self, app: &SolveApp) -> bool {
-        self.saved(app).is_some_and(|saved| {
-            // Degrees are presentation only. A round trip through them must not prevent repeat
-            // pairs at ordinary angles such as -60 degrees. Compare unit directions as well.
-            (self.angle_degrees.to_radians() - saved.line_angle).abs() > 1e-12 || !same_shortening_axis(self.axis, saved.shortening_axis)
-        })
+        self.saved(app).is_some_and(|saved| self.angle_rad(app) != saved.line_angle || !same_shortening_axis(self.axis, saved.shortening_axis))
     }
 
     fn choose(&mut self, app: &SolveApp, view: u64) -> bool {
@@ -96,7 +100,7 @@ impl Draft {
         let Some(view) = self.view else { return false };
         let params = json!({
             "view": ids::encode(view),
-            "angle_rad": self.angle_degrees.to_radians(),
+            "angle_rad": self.angle_rad(app),
             "shortening_axis": self.axis,
             "breaks": bands
         });
@@ -130,7 +134,7 @@ pub(super) fn start(app: &mut SolveApp) {
 
 fn marker(app: &SolveApp, draft: &Draft, painter: &egui::Painter, at: OnScreen, coordinate: f64) {
     let (Some(drawing), Some(sheet), Some(view)) = (draft.drawing, draft.sheet, draft.view) else { return };
-    for line in drawing_scene::break_marker(&app.session, drawing, sheet, view, draft.angle_degrees.to_radians(), coordinate) {
+    for line in drawing_scene::break_marker(&app.session, drawing, sheet, view, draft.angle_rad(app), coordinate) {
         painter.line_segment(line.map(|point| at.screen(point)), Stroke::new(1.5, Tokens::get().accent));
     }
 }
@@ -170,7 +174,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         if hovered.needs_redraw(app) {
             return None;
         }
-        let coordinate = drawing_scene::break_pick(&app.session, hovered.drawing?, sheet, hit.object, point, hovered.angle_degrees.to_radians())?;
+        let coordinate = drawing_scene::break_pick(&app.session, hovered.drawing?, sheet, hit.object, point, hovered.angle_rad(app))?;
         Some((hovered, coordinate))
     });
     if let Some((hovered, coordinate)) = candidate {
@@ -210,11 +214,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let count = draft.saved(app).map_or(0, |saved| saved.bands.len());
     let (clear, finish) = super::inset(ui, |ui| {
         let angle = ui_kit::row(ui, tr!("ui.drawing_break.angle"), |ui| {
-            ui_kit::slider(
+            ui_kit::slider_preserving(
                 ui,
                 &mut draft.angle_degrees,
                 -180.0..=180.0,
-                ui_kit::Slider { step: Some(1.0), format: |value| format!("{value:.0}°"), ..Default::default() },
+                ui_kit::Slider {
+                    step: Some(1.0),
+                    format: |value| format!("{}°", egui::emath::format_with_decimals_in_range(value, 0..=6)),
+                    ..Default::default()
+                },
             )
         });
         crate::scenario::publish_rect("drawing:break:angle", angle.rect);
@@ -237,11 +245,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             draft.axis = *chosen;
         }
         ui_kit::row(ui, tr!("ui.drawing_break.gap"), |ui| {
-            let gap = ui_kit::slider(
+            let gap = ui_kit::slider_preserving(
                 ui,
                 &mut draft.gap_mm,
                 0.5..=20.0,
-                ui_kit::Slider { step: Some(0.5), format: |value| format!("{value:.1} mm"), ..Default::default() },
+                ui_kit::Slider {
+                    step: Some(0.5),
+                    format: |value| format!("{} mm", egui::emath::format_with_decimals_in_range(value, 1..=6)),
+                    ..Default::default()
+                },
             );
             crate::scenario::publish_rect("drawing:break:gap", gap.rect);
         });
