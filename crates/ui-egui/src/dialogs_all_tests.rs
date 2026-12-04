@@ -844,6 +844,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Mode" | "Clip" | "Keep-out clip" | "Dot grid" if command == "solid.cell_grid" => Role::ComboBox,
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
+        "Method" if command == "mesh.convert" => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -1006,7 +1007,7 @@ form_case!(loft, "solid.loft", ["Operation"]);
 form_case!(sweep, "solid.sweep", ["Orientation"]);
 form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
-form_case!(mesh_convert, "mesh.convert", ["Tolerance"]);
+form_case!(mesh_convert, "mesh.convert", ["Method", "Tolerance"]);
 form_case!(mesh_reduce, "mesh.reduce", ["Target", "Retained percentage"]);
 
 #[test]
@@ -5256,4 +5257,28 @@ fn escape_cancels_blend_dialogs_while_typing_without_applying() {
         assert!(h.app.dialog.is_none(), "one Escape cancels {command}");
         assert_eq!(h.app.session.doc.to_json(), authored, "{command} must not apply");
     }
+}
+
+#[test]
+fn fillet_dialog_accepts_a_curved_display_triangle_hit() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Cylinder"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let body = state.body("Cylinder").unwrap();
+    let index = body.body.face_at_point(Vec3::new(10.0, 0.0, 10.0)).unwrap().unwrap();
+    let name = naming::face_names(body)[index].clone();
+    let mesh = body.mesh();
+    let triangle = mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(t, f)| if *f as usize == index { mesh.tri(t) } else { None }).unwrap();
+    let point = Vec3::from(annular_samples::triangle_centroid(triangle.map(|p| [p.x, p.y, p.z])));
+    assert_eq!(body.body.face_at_point(point).unwrap(), None, "the display hit is beyond modelling tolerance");
+    h.app.session.selection = vec![Sel::Face { body: "Cylinder".into(), index, point }];
+    let d = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["faces"], json!([name]));
+    assert_eq!(params["body"], "Cylinder");
+    h.app.run(command, params.clone()).unwrap();
 }

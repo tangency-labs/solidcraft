@@ -37,6 +37,7 @@ use solidcore::topology::{edge, loopuse};
 use solidcore::{EdgeId, FaceId, Point2, Vec3};
 use solidcore_record::brep::Brep as Record;
 
+use solidcore_ops::blend::fillet_two_distances;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFrame};
 use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
@@ -15277,4 +15278,76 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
         ),
         Err(Error::Argument)
     ));
+}
+
+/// The conic at a right wedge is a quarter ellipse with the setbacks as its
+/// semiaxes. Its complement in their rectangle is the removed section.
+#[test]
+fn two_distance_fillet_of_a_block_keeps_both_setbacks() {
+    all_fixes();
+    let original = make_box([0.0; 3], [21.0, 13.0, 9.0]).unwrap();
+    let edge = edge_at(&original, [21.0, 6.5, 9.0]);
+    for (flip, [top, side]) in [(false, [5.0, 2.0]), (true, [2.0, 5.0]), (false, [3.0, 3.0])] {
+        let body = original.copy().unwrap();
+        let distances = if flip { [side, top] } else { [top, side] };
+        fillet_two_distances(&body, &[edge], distances, flip).unwrap();
+        let area = 21.0 * 9.0 - top * side * (1.0 - PI / 4.0);
+        let volume = 13.0 * area;
+        let got_volume = body.volume(1e-10).unwrap();
+        eprintln!("block setbacks {distances:?}, flip {flip}: volume {got_volume:.9} mm³");
+        assert!(
+            (got_volume - volume).abs() < 1e-4,
+            "{got_volume} vs {volume}"
+        );
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [21.0 - top, 6.5, 9.0]);
+        edge_at(&body, [21.0, 6.5, 9.0 - side]);
+        let (_, order) = body.to_record().unwrap();
+        let sections: Vec<f64> = body
+            .planar_face_areas(&order)
+            .unwrap()
+            .into_iter()
+            .filter_map(|([_, ny, _], a)| (ny.abs() > 0.999).then_some(a))
+            .collect();
+        assert_eq!(sections.len(), 2);
+        for got_area in sections {
+            eprintln!("block end section: {got_area:.9} mm²");
+            assert!((got_area - area).abs() < 1e-5, "{got_area} vs {area}");
+        }
+        if top == side {
+            let chord = original.copy().unwrap();
+            blend(
+                &chord,
+                Blend::Chord,
+                &[edge],
+                &[top * std::f64::consts::SQRT_2],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            assert!((chord.volume(1e-10).unwrap() - got_volume).abs() < 1e-4);
+        }
+    }
+    assert!(fillet_two_distances(&original, &[edge], [5.0, 10.0], false).is_err());
+    assert!((original.volume(1e-10).unwrap() - 21.0 * 13.0 * 9.0).abs() < 1e-9);
+}
+
+/// The removed meridian has area ab(1 - π/4) and first moment about the rim
+/// a²b(5/6 - π/4), from integrating its height b(1 - sqrt(1 - ((x-a)/a)²)).
+#[test]
+fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
+    all_fixes();
+    let (radius, height, a, b) = (11.0, 17.0, 4.0, 2.0);
+    let body = make_cylinder([0.0; 3], radius, height).unwrap();
+    let edge = edge_at(&body, [0.0, radius, height]);
+    fillet_two_distances(&body, &[edge], [a, b], false).unwrap();
+    let area = a * b * (1.0 - PI / 4.0);
+    let moment = a * a * b * (5.0 / 6.0 - PI / 4.0);
+    let volume = PI * radius * radius * height - 2.0 * PI * (radius * area - moment);
+    let got = body.volume(1e-10).unwrap();
+    eprintln!("cylinder rim: volume {got:.9} mm³");
+    assert!((got - volume).abs() < 1e-4, "{got} vs {volume}");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    edge_at(&body, [0.0, radius - a, height]);
+    edge_at(&body, [0.0, radius, height - b]);
 }

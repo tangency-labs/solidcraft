@@ -2035,6 +2035,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
                 radius: "2".into(),
                 body: None,
