@@ -19,6 +19,10 @@ use crate::ui_kit::Status;
 thread_local! {
     /// How often a model looked through the design's history for [`Places`] (the tests count it).
     pub(super) static PLACES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A gate the next placement-naming worker started from this thread waits on before it walks:
+    /// a test holds it to see the frame return while the walk is still running, then opens it.
+    pub(super) static BODY_PATHS_GATE: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Placements and bodies a design may hold and still have its placements named in the frame
@@ -85,8 +89,8 @@ impl Model {
     pub fn new(session: &Session) -> Self {
         let state = session.model.state();
         let mut bodies: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, body) in state.bodies.iter().enumerate() {
-            bodies.entry(session.doc.model_body_component(body)).or_default().push(i);
+        for (i, component) in session.doc.model_body_components(&state).into_iter().enumerate() {
+            bodies.entry(component).or_default().push(i);
         }
         let mut sketches: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut planes: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -236,6 +240,40 @@ impl Model {
         Arc::ptr_eq(&self.doc, &session.doc) && Arc::ptr_eq(&self.state, &session.model.state()) && self.pending_moves == session.pending_moves
     }
 
+    /// The positions of the bodies and features are the same. Update the answers that name
+    /// the renamed body and keep the structural indexes and the other placements.
+    pub fn follow_body_rename(&mut self, session: &Session) -> bool {
+        let Some(change) = session
+            .body_name_change()
+            .filter(|change| self.pending_moves == session.pending_moves && change.follows(&Arc::downgrade(&self.doc), &Arc::downgrade(&self.state)))
+        else {
+            return false;
+        };
+        self.doc = session.doc.clone();
+        self.state = session.model.state();
+        for names in self.names.values_mut() {
+            names.retain(|(_, feature), _| *feature != change.feature);
+        }
+        if let Some(features) = &mut self.body_features
+            && let Some(ids) = features.remove(&change.old)
+        {
+            features.insert(change.new.clone(), ids);
+        }
+        if change.component != 0 {
+            self.placements.retain(|_, placement| placement.as_ref().is_none_or(|p| p.component != change.component));
+            self.body_paths_job = None;
+            if let Some(paths) = &mut self.body_paths {
+                let paths = Arc::make_mut(paths);
+                for (old, new) in &change.placed_names {
+                    if let Some(path) = paths.remove(old) {
+                        paths.insert(new.clone(), path);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn placement(&mut self, session: &Session, path: &[u64]) -> Option<Arc<OccurrencePlacement>> {
         self.placements.entry(path.to_vec()).or_insert_with(|| session.occurrence_placement(path).ok().map(Arc::new)).clone()
     }
@@ -271,7 +309,13 @@ impl Model {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = ctx.cloned();
             let (worker_doc, worker_state) = (doc.clone(), state.clone());
+            #[cfg(test)]
+            let gate = BODY_PATHS_GATE.with(|gate| gate.borrow_mut().take());
             let spawned = std::thread::Builder::new().name("browser-body-paths".into()).spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
                 let paths = Arc::new(solidcraft_engine::occurrences::body_paths(&worker_doc, &worker_state));
                 if tx.send(paths).is_ok()
                     && let Some(ctx) = ctx

@@ -16,6 +16,88 @@ fn numeric_edit_id() -> egui::Id {
     egui::Id::unique("sc_numeric_edit")
 }
 
+/// The text a number field showed when it took the keyboard, and the exact value it showed.
+#[derive(Clone)]
+struct Shown {
+    text: String,
+    value: f64,
+    /// The last pass the field had the keyboard: egui reads the text up to two passes later.
+    focused: u64,
+    /// What the typed text last read as: a value from anywhere else (an arrow-key step,
+    /// assistive technology, the owner) is shown afresh, so leaving the field keeps it.
+    typed: Option<f64>,
+}
+
+/// Add `drag`, shown by `format` and read by `parse`, so that its text is read back only when
+/// it was edited. The shown text is the value rounded for display (10 mm is "0.3937" in
+/// inches), and egui's DragValue reads its text back when it loses the keyboard: focusing the
+/// field and leaving it, or typing the shown text back, set 9.99998 mm and reported a change.
+/// Text that is still what the field showed when it took the keyboard keeps the exact value.
+pub(crate) fn add_number<'a>(
+    ui: &mut egui::Ui,
+    drag: egui::DragValue<'a>,
+    format: impl 'a + Fn(f64, std::ops::RangeInclusive<usize>) -> String,
+    parse: impl 'a + Fn(&str) -> Option<f64>,
+) -> egui::Response {
+    let id = ui.next_auto_id();
+    let key = id.with("sc_number_shown");
+    let (shown_ctx, parse_ctx) = (ui.ctx().clone(), ui.ctx().clone());
+    let drag = drag
+        .custom_formatter(move |value, decimals| {
+            let text = format(value, decimals);
+            // Taken when the field takes the keyboard (no entry, or one from an earlier focus)
+            // and when its value changes other than by typing.
+            let pass = shown_ctx.cumulative_pass_nr();
+            let stale = shown_ctx
+                .data(|data| data.get_temp::<Shown>(key))
+                .is_none_or(|shown| pass > shown.focused + 1 || (shown.value != value && shown.typed != Some(value)));
+            if stale && shown_ctx.memory(|memory| memory.has_focus(id)) {
+                shown_ctx.data_mut(|data| data.insert_temp(key, Shown { text: text.clone(), value, focused: pass, typed: None }));
+            }
+            text
+        })
+        .custom_parser(move |text| {
+            let shown = parse_ctx.data(|data| data.get_temp::<Shown>(key));
+            match shown {
+                Some(shown) if shown.text.trim() == text.trim() => Some(shown.value),
+                Some(shown) => {
+                    let typed = parse(text);
+                    parse_ctx.data_mut(|data| data.insert_temp(key, Shown { typed, ..shown }));
+                    typed
+                }
+                None => parse(text),
+            }
+        });
+    // The wheel steps a field being edited as the arrow keys do (`DragValue` takes those itself).
+    if let Some(host) = crate::expressions(ui.ctx()) {
+        let hovered = ui.ctx().read_response(id).is_some_and(|last| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| last.rect.contains(p)));
+        let notches = host.wheel_steps(ui, id, hovered).clamp(-100, 100);
+        let key = if notches > 0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
+        ui.ctx().input_mut(|i| {
+            for _ in 0..notches.unsigned_abs() {
+                i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+        });
+    }
+    let response = ui.add(drag);
+    let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
+    ui.data_mut(|data| {
+        let Some(shown) = data.get_temp::<Shown>(key) else { return };
+        if focus {
+            data.insert_temp(key, Shown { focused: pass, ..shown });
+        } else if pass > shown.focused + 2 {
+            data.remove::<Shown>(key);
+        }
+    });
+    response
+}
+
+/// [`add_number`] with egui's own number text, for a field without a formatter of its own.
+pub(crate) fn add_plain_number<'a>(ui: &mut egui::Ui, drag: egui::DragValue<'a>, parse: impl 'a + Fn(&str) -> Option<f64>) -> egui::Response {
+    let formatter = ui.style().number_formatter.clone();
+    add_number(ui, drag, move |value, decimals| formatter.format(value, decimals), parse)
+}
+
 /// Record a numeric editor's text without changing its editing or completion contract.
 /// Native number controls supply None on frames when their parser was not called.
 /// `edited` includes typing that did not parse to a changed numeric value.
@@ -129,9 +211,10 @@ pub fn editor_has_focus(ctx: &egui::Context) -> bool {
         .is_some_and(|id| ctx.memory(|memory| memory.focused() == Some(id)))
 }
 
-/// Only a value box drawn this pass can receive the keyboard after a viewport pick.
-pub fn canvas_value_focus(ctx: &egui::Context) -> Option<(egui::Id, usize)> {
-    ctx.data(|data| data.get_temp::<(u64, egui::Id, usize)>(egui::Id::unique("sc_canvas_value_focus")))
-        .filter(|(pass, _, _)| *pass == ctx.cumulative_pass_nr())
-        .map(|(_, id, length)| (id, length))
+/// Only value boxes drawn this pass can receive the keyboard after a viewport pick.
+pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
+    ctx.data(|data| data.get_temp::<(u64, Vec<(egui::Id, usize)>)>(egui::Id::unique("sc_canvas_value_focus")))
+        .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
+        .map(|(_, fields)| fields)
+        .unwrap_or_default()
 }

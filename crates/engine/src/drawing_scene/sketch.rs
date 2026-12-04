@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 use solidcore_record::Vec2;
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
-use solidcraft_geom::EPS;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Group, Item, MAX_LINE_MM, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{EPS, Similarity2};
 use solidcraft_sketch::{Curve, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
 use crate::Result;
@@ -78,12 +78,17 @@ pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
 
 /// A view's sketch strokes ([`paper_group`]'s, in the view plane's own coordinates) on paper through
 /// the view's `frame`: its scale and where it puts the plane, centred on the view as the view's lines
-/// are. Widths are paper widths already, so they stay. [`paper_group`] makes strokes only: any other
-/// kind of item is refused, so none reaches paper in the plane's coordinates.
-pub fn through(group: &Group, frame: &ViewFrame) -> std::result::Result<Group, String> {
+/// are. A view turned `rotation` degrees on its sheet (#13044) draws through its turned basis, so the
+/// strokes are turned with it first: a sketch keeps to the model it was drawn over. Widths are paper
+/// widths already, so they stay. [`paper_group`] makes strokes only: any other kind of item is
+/// refused, so none reaches paper in the plane's coordinates.
+pub fn through(group: &Group, frame: &ViewFrame, rotation: f64) -> std::result::Result<Group, String> {
+    let map = frame.paper_map();
+    let turned = Similarity2::new(map.scale(), map.angle() + rotation.to_radians(), map.apply(Vec2::ZERO))
+        .ok_or_else(|| "a view's turn is a finite number of degrees".to_string())?;
     let item = |item: &Item| match item {
         Item::Stroke { path, closed, width_mm, pattern } => Ok(Item::Stroke {
-            path: path.iter().map(|seg| frame.seg_to_paper(seg)).collect(),
+            path: path.iter().map(|seg| seg.similar(&turned)).collect(),
             closed: *closed,
             width_mm: *width_mm,
             pattern: pattern.clone(),
@@ -102,7 +107,7 @@ fn check_arc_sweep(solved: &SolvedSheetSketch, curve: &Curve) -> Result<()> {
     let point = |index| solved.sketch.point(index).ok_or_else(|| error(solved, Some(&curve.id), "arc references an unknown point"));
     let (center, start, end) = (point(c)?, point(a)?, point(b)?);
     if start != end {
-        let sweep = solidcore_ops::prism::counterclockwise_sweep(center, start, end)
+        let sweep = solidcraft_kernel::affine::counterclockwise_sweep(center, start, end)
             .ok_or_else(|| error(solved, Some(&curve.id), "arc has no finite nonzero radial directions"))?;
         // Sketch::segs adds a full turn at this cutoff, including across atan2's branch seam.
         if sweep <= 1e-12 {

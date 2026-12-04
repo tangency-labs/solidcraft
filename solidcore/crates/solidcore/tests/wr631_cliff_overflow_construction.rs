@@ -17,12 +17,12 @@
 )]
 
 use solidcore::blend::fillet_executive::session::FilletSession;
-use solidcore::blend::fillet_geom::p1::FilletErrorType;
 use solidcore::blend::fillet_standard_solver::p1::FilletLaw;
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
@@ -50,7 +50,7 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
 /// (perpendicular), in closed form.
 fn removed_area(r: f64, w: f64, h: f64) -> f64 {
     let a = w.min(r);
-    let f = |s: f64| s / 2.0 * (r * r - s * s).max(0.0).sqrt() + r * r / 2.0 * (s / r).asin();
+    let f = |s: f64| s / 2.0 * (r * r - s * s).max(0.0).sqrt() + r * r / 2.0 * det::asin(s / r);
     let u_h = if h >= r {
         0.0
     } else {
@@ -83,6 +83,8 @@ fn edge_between(k: &Kernel, b: &Brep, p: Point3, q: Point3) -> EdgeId {
 #[derive(Debug)]
 enum Outcome {
     Built(f64),
+    // read through `Debug`, in a failure's message
+    #[allow(dead_code)]
     Refused(i32, String),
 }
 
@@ -285,21 +287,49 @@ fn box_with_round_end(k: &mut Kernel) -> Brep {
     boolean_difference(k, block, cutter).unwrap()
 }
 
+/// Simpson's rule on `n` (even) steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+    let h = (b - a) / n as f64;
+    let mut s = f(a) + f(b);
+    for i in 1..n {
+        s += f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    s * h / 3.0
+}
+
+/// [`box_with_round_end`] less the round `r` (10 < r < 20) of its top edge at y = 20: the
+/// box less the cylinder's cut (its end at x = -25 + sqrt(900 - (y - 10)^2)), less the
+/// round's section along x from that end to x = 40. Across the edge the section at y is
+/// the column above the round's arc about (y, z) = (20 - r, 10 - r) down to the bottom,
+/// which the arc meets at y = 20 - r + sqrt(r^2 - (r - 10)^2): past there the whole height.
+fn box_with_round_end_volume(r: f64) -> f64 {
+    let n = 4000;
+    let end = |y: f64| -25.0 + (900.0 - (y - 10.0) * (y - 10.0)).sqrt();
+    let cut = simpson(|y| end(y) * 10.0, 0.0, 20.0, n);
+    let height =
+        |y: f64| 10.0 - (10.0 - r + (r * r - (y - 20.0 + r) * (y - 20.0 + r)).sqrt()).max(0.0);
+    let column = |y: f64| height(y) * (40.0 - end(y));
+    let bottom = 20.0 - r + (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+    let removed = simpson(column, 20.0 - r, bottom, n) + simpson(column, bottom, 20.0, n);
+    8000.0 - cut - removed
+}
+
 #[test]
-fn an_overflow_the_construction_cannot_cut_reports_its_own_error() {
+fn an_overflow_past_a_cylindrical_end_is_cut_by_the_cylinder_continued() {
     // WR-638 (ae2a6de): R12 on the top edge at y = 20 runs past the 10 high side; at the
-    // cylinder end its rails miss their side edges, and the end face that would cut the
-    // fillet off there is not planar. The refusal is the construction's own, not the generic
-    // "larger than the faces".
+    // cylinder end its rails miss their side edges. The fork refused it there, its end face
+    // not planar; that end now cuts the fillet by its cylinder continued (#26203), and the
+    // round builds the closed form, within the fillet's tolerance (4e-5) over its section,
+    // (1 - pi/4) r^2, as `issue_2401_refusal_sizes`' cylindrical end.
     let x0 = -25.0 + 800.0f64.sqrt();
     let (a, b) = (p(x0, 20.0, 10.0), p(40.0, 20.0, 10.0));
-    let Outcome::Refused(code, comment) = blend(box_with_round_end, a, b, 12.0, false) else {
-        panic!("expected a refusal");
-    };
-    assert_eq!(code, FilletErrorType::NoRoom as i32);
-    assert_eq!(
-        comment,
-        "Fillet Error: a cliff overflow runs past a fillet end whose end face is not planar"
+    let want = box_with_round_end_volume(12.0);
+    assert!((want - 6_004.704_404_29).abs() < 1e-6, "{want}");
+    let bound = 4.0e-5 * (1.0 - std::f64::consts::PI / 4.0) * 144.0;
+    assert_builds(
+        &blend(box_with_round_end, a, b, 12.0, false),
+        want,
+        bound / want,
     );
 }
 

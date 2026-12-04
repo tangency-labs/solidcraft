@@ -2,6 +2,39 @@ use super::*;
 use crate::test_support as harness;
 use solidcraft_ui_registry as registry;
 
+#[test]
+fn minimum_card_width_matches_the_rendered_card() {
+    let ctx = harness::context();
+    let columns = [Column::new("Item", 0.0), Column::new("Description", 1.0).flex(), Column::new("Qty", 0.0)];
+    for ppp in [1.0, 1.25, 2.0] {
+        ctx.set_pixels_per_point(ppp);
+        for _ in 0..2 {
+            registry::clear_handles();
+            harness::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                ui.set_width(table_min_width(ui, &columns));
+                table_custom(ui, "minimum-width", &columns, "", |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    table.row(ui, "row", false, |row| {
+                        for _ in 0..3 {
+                            row.cell(|ui| crate::text(ui, "1", crate::Text::Inline));
+                        }
+                    });
+                });
+            });
+        }
+        let viewport = registry::rect_of("dialog:table:minimum-width:viewport").unwrap();
+        let content = registry::count_of("dialog:table:minimum-width:content_width").unwrap() as f32;
+        assert!((content - viewport.width()).abs() <= 1.0 / ppp, "minimum includes the card's margins and border at {ppp}: {content}, {viewport:?}");
+    }
+}
+
+fn rects(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::RectShape> {
+    output.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Rect(r) => Some(r),
+        _ => None,
+    })
+}
+
 fn cell_frame(ctx: &egui::Context, selection: &mut CellSelection, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> egui::FullOutput {
     registry::clear_handles();
     harness::raw_frame(
@@ -77,7 +110,7 @@ fn cell_range_is_one_snapped_fill_and_inside_outline_across_hairlines_and_bands(
             let tree = output.platform_output.accesskit_update.as_ref().unwrap();
             let selected_cells = tree.nodes.iter().filter(|(_, node)| node.role() == egui::Role::Cell && node.is_selected() == Some(true)).count();
             assert_eq!(selected_cells, 9);
-            let background = t.panel.blend(t.table_fill()).blend(t.form_primary.gamma_multiply(0.15));
+            let background = t.panel.blend(t.card_fill).blend(t.selected_bg).blend(t.form_primary.gamma_multiply(0.15));
             assert!(solidcraft_theme::contrast_ratio(t.form_ink, background) >= 4.5);
             let mut fills = Vec::new();
             let mut outlines = Vec::new();
@@ -165,7 +198,7 @@ fn hostile_cell_indices_are_clamped_after_shrinking_or_emptying_the_table() {
 }
 
 #[test]
-fn single_cell_mode_paints_one_field_ring_and_does_not_extend() {
+fn single_cell_mode_paints_one_selection_ring_and_does_not_extend() {
     let ctx = harness::context();
     let t = Tokens::get();
     let mut selection = CellSelection { anchor: Some((0, 0)), focus: Some((1, 1)) };
@@ -185,7 +218,15 @@ fn single_cell_mode_paints_one_field_ring_and_does_not_extend() {
     let block = registry::rect_of("dialog:table:single_cell:selection").unwrap();
     let cell = registry::rect_of("dialog:table:single_cell:1:cell:Value").unwrap();
     assert_eq!(block, cell.expand(t.space_4), "the ring has padding without moving the text");
-    assert_eq!(output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == block && r.fill == t.input_fill())).count(), 1);
+    let mut fills = 0;
+    for shape in &output.shapes {
+        harness::each_shape(&shape.shape, &mut |shape| {
+            if matches!(shape, egui::Shape::Rect(r) if r.rect == block && r.fill == t.selected_bg) {
+                fills += 1;
+            }
+        });
+    }
+    assert_eq!(fills, 1);
     assert_eq!(
         output
             .shapes
@@ -342,8 +383,9 @@ fn cell_selection_leaves_buttons_and_editors_in_charge_of_their_clicks() {
 
 #[test]
 fn fitting_flex_tables_have_no_horizontal_scrollbar_at_card_widths_and_pixel_scales() {
-    for ppp in [1.0, 1.25, 2.0] {
-        for width in [260.0, 319.0, 320.0, 499.0, 500.3, 748.0, 749.0, 762.0] {
+    // At 0.9375 the 8-point gaps are 7.5 px, so the columns' share can end on a half pixel (#22382).
+    for ppp in [0.9375, 1.0, 1.25, 1.75, 2.0] {
+        for width in [260.0, 319.0, 320.0, 499.0, 500.3, 720.0, 748.0, 749.0, 762.0] {
             let ctx = crate::test_support::context();
             ctx.set_pixels_per_point(ppp);
             for _ in 0..3 {
@@ -376,7 +418,7 @@ fn fitting_flex_tables_have_no_horizontal_scrollbar_at_card_widths_and_pixel_sca
             }
             let viewport = registry::rect_of("dialog:table:fit:viewport").unwrap();
             let content = registry::count_of("dialog:table:fit:content_width").unwrap() as f32;
-            assert!(content <= viewport.width().ceil(), "{width} at {ppp}: content {content}, viewport {viewport:?}");
+            assert!(content <= viewport.width() + 0.01, "{width} at {ppp}: content {content}, viewport {viewport:?}");
             let row = registry::rect_of("dialog:table:fit:row").unwrap();
             let first = registry::rect_of("dialog:table:fit:row:cell:Name").unwrap();
             let last = registry::rect_of("dialog:table:fit:row:cell:Value").unwrap();
@@ -470,7 +512,7 @@ fn row_hover_paints_under_every_interactive_child_and_respects_clip_and_enabled(
                 let highlight = output
                     .shapes
                     .iter()
-                    .any(|shape| matches!(&shape.shape, egui::Shape::Rect(paint) if paint.rect == row && paint.fill == Tokens::get().text.gamma_multiply(0.06)));
+                    .any(|shape| matches!(&shape.shape, egui::Shape::Rect(paint) if paint.rect == row && paint.fill == Tokens::get().hover));
                 assert_eq!(highlight, enabled && !clipped, "pointer {at:?}, enabled {enabled}, clipped {clipped}");
             }
         }
@@ -817,13 +859,13 @@ fn card_and_header_are_translucent_in_both_themes_and_keep_the_token_geometry() 
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.fill == t.table_fill() => Some(r),
+                egui::Shape::Rect(r) if r.fill == t.card_fill => Some(r),
                 _ => None,
             })
             .unwrap();
         assert!(card.fill.a() > 0 && card.fill.a() < 255);
         assert_eq!(card.corner_radius, egui::CornerRadius::same(t.radius_lg));
-        assert_eq!(card.stroke, t.container_border(t.border));
+        assert_eq!(card.stroke, t.container_border(t.dialog_border));
         assert_eq!(card.rect.left(), t.space_12);
         assert_eq!(card.rect.top(), t.space_12);
         let row = registry::rect_of("dialog:table:card:row").unwrap();
@@ -833,7 +875,7 @@ fn card_and_header_are_translucent_in_both_themes_and_keep_the_token_geometry() 
         let header = registry::rect_of("dialog:column:card:Name").unwrap();
         assert_eq!(header.height(), row_height() + t.space_6);
         assert_eq!(row.height(), crate::table_row_height());
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.text.gamma_multiply(0.08)
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).band_fill()
             && r.rect.width() == viewport.width() && r.rect.height() == header.height())));
     }
     solidcraft_theme::set_dark(previous);
@@ -865,14 +907,7 @@ fn consecutive_selection_is_one_rounded_painted_block_without_internal_rules_or_
             );
         }
         let union = rows[0].union(rows[2]);
-        let fills: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.fill == t.selected_bg => Some(r),
-                _ => None,
-            })
-            .collect();
+        let fills: Vec<_> = rects(&output).filter(|r| r.fill == crate::CardSurface(t).selection_fill()).collect();
         assert_eq!(fills.len(), 1, "one fill means no overlapping alpha or rounded internal seams");
         assert_eq!(fills[0].rect, union);
         assert_eq!(fills[0].corner_radius, egui::CornerRadius::same(t.radius_md));
@@ -899,14 +934,7 @@ fn section_counts_are_filled_round_pills_in_both_themes() {
                 table.group(ui, "group", "Parameters", 12, &mut false);
             });
         });
-        let pills: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.rect.height() == t.space_16 && r.fill == t.text.gamma_multiply(0.13) => Some(r),
-                _ => None,
-            })
-            .collect();
+        let pills: Vec<_> = rects(&output).filter(|r| r.rect.height() == t.space_16 && r.fill == t.selected_bg).collect();
         assert_eq!(pills.len(), 1);
         assert_eq!(pills[0].stroke, egui::Stroke::NONE);
         assert_eq!(pills[0].corner_radius, egui::CornerRadius::same((t.space_16 / 2.0) as u8));
@@ -929,22 +957,17 @@ fn selected_hover_strengthens_the_same_block_and_focus_is_inside_and_rounded() {
     };
     let idle = painted_frame(&ctx, vec![], draw);
     let rect = registry::rect_of("dialog:table:states:selected").unwrap();
-    assert!(idle.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == t.selected_bg)));
+    assert!(
+        idle.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == crate::CardSurface(t).selection_fill()))
+    );
     let hovered = painted_frame(&ctx, vec![egui::Event::PointerMoved(rect.center())], draw);
     assert!(hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-        if r.rect == rect && r.fill == t.selected_bg.lerp_to_gamma(t.form_primary, 0.08))));
-    assert!(!hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.text.gamma_multiply(0.06))));
+        if r.rect == rect && r.fill == crate::CardSurface(t).selection_fill().lerp_to_gamma(t.form_primary, 0.08))));
+    assert!(!hovered.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.hover)));
     for (index, bounds) in [registry::rect_of("dialog:table:states:group:group").unwrap(), rect].into_iter().enumerate() {
         ctx.memory_mut(|m| m.request_focus(ids.get()[index]));
         let output = painted_frame(&ctx, vec![], draw);
-        let rings: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.stroke == egui::Stroke::new(1.5, t.form_primary) => Some(r),
-                _ => None,
-            })
-            .collect();
+        let rings: Vec<_> = rects(&output).filter(|r| r.stroke == egui::Stroke::new(1.5, t.form_primary)).collect();
         assert_eq!(rings.len(), 1);
         assert!(bounds.contains_rect(rings[0].rect));
         assert_eq!(rings[0].stroke_kind, egui::StrokeKind::Inside);
@@ -966,7 +989,7 @@ fn first_and_last_selected_rows_stay_within_the_rounded_card() {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.fill == t.table_fill() && r.stroke.width > 0.0 => Some(r.rect),
+            egui::Shape::Rect(r) if r.fill == t.card_fill && r.stroke.width > 0.0 => Some(r.rect),
             _ => None,
         })
         .unwrap();
@@ -974,7 +997,7 @@ fn first_and_last_selected_rows_stay_within_the_rounded_card() {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.fill == t.selected_bg => Some(r),
+            egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).selection_fill() => Some(r),
             _ => None,
         })
         .unwrap();
@@ -1141,7 +1164,7 @@ fn section_bands_break_selection_blocks_and_keep_header_and_cell_columns_aligned
         });
     });
     let t = Tokens::get();
-    let fills = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.selected_bg)).count();
+    let fills = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == crate::CardSurface(t).selection_fill())).count();
     assert_eq!(fills, 2);
     for key in ["first", "second"] {
         let band = registry::rect_of(&format!("dialog:table:sections:group:{key}")).unwrap();
@@ -1151,7 +1174,7 @@ fn section_bands_break_selection_blocks_and_keep_header_and_cell_columns_aligned
         assert_eq!(band.left() + t.space_4, row.left());
         assert_eq!(cell.x_range(), registry::rect_of("dialog:column:sections:Name").unwrap().x_range());
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, stroke }
-            if points[0].y == band.bottom() && points[1].y == band.bottom() && *stroke == t.tertiary_border(t.dialog_rule))));
+            if points[0].y == band.bottom() && points[1].y == band.bottom() && *stroke == crate::CardSurface(t).rule_stroke())));
     }
 }
 
@@ -1184,7 +1207,7 @@ fn virtual_rows_keep_selection_geometry_and_forced_cells_and_reveal_targets() {
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.fill == Tokens::get().selected_bg => Some((r.rect, s.clip_rect)),
+            egui::Shape::Rect(r) if r.fill == crate::CardSurface(Tokens::get()).selection_fill() => Some((r.rect, s.clip_rect)),
             _ => None,
         })
         .collect();
@@ -1213,4 +1236,226 @@ fn hostile_column_counts_weights_and_minimums_are_bounded() {
         });
     });
     assert!(registry::rect_of("dialog:table:bounded:row").unwrap().is_finite());
+}
+
+#[test]
+fn fitted_tables_keep_overlarge_column_minimums_inside_the_hovered_card() {
+    for width in [180.0, 280.0, 420.0, 646.0] {
+        for ppp in [0.9375, 1.0, 1.25, 1.3, 2.0] {
+            let ctx = harness::context();
+            ctx.set_pixels_per_point(ppp);
+            let draw = |ui: &mut egui::Ui| {
+                ui.set_width(width);
+                let columns =
+                    ["Axis", "Live input", "Invert", "Speed", "Source"].map(|label| Column::new(label, 1.0).flex().min_content_width(200.0));
+                table_fitted(ui, "fitted", &columns, "", |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    for index in 0..6 {
+                        table.row(ui, &index.to_string(), false, |row| {
+                            for _ in 0..5 {
+                                row.cell(|ui| crate::text(ui, "Value", crate::Text::Cell));
+                            }
+                        });
+                    }
+                });
+                assert!(ui.min_rect().width() <= width + 0.5);
+            };
+            harness::raw_frame(&ctx, egui::RawInput::default(), draw);
+            let viewport = registry::rect_of("dialog:table:fitted:viewport").unwrap();
+            for frame in 0..6 {
+                let output = harness::raw_frame(
+                    &ctx,
+                    egui::RawInput {
+                        time: Some(0.5 + f64::from(frame) * 0.1),
+                        events: vec![egui::Event::PointerMoved(viewport.center())],
+                        ..Default::default()
+                    },
+                    draw,
+                );
+                let bottom = registry::rect_of("dialog:table:fitted:5").unwrap().bottom();
+                assert!(
+                    !output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                    if rect.fill.a() > 0 && rect.rect.width() > 100.0 && rect.rect.height() <= 10.0
+                        && rect.rect.top() >= bottom && rect.rect.bottom() <= bottom + 20.0)),
+                    "{width}/{ppp}: no horizontal bar while hovered"
+                );
+            }
+            let viewport = registry::rect_of("dialog:table:fitted:viewport").unwrap();
+            let content = registry::count_of("dialog:table:fitted:content_width").unwrap();
+            assert!(content <= f64::from(viewport.width()) + 0.5, "{width}/{ppp}: content {content} exceeds {viewport:?}");
+            for index in 0..6 {
+                assert!(viewport.expand(0.5).contains_rect(registry::rect_of(&format!("dialog:table:fitted:{index}")).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_table_drops_space_8_and_fits_editors_dropdowns_groups_and_add_row() {
+    for dark in [false, true] {
+        let t = Tokens::themed(dark, solidcraft_theme::ColorVision::default());
+        let _tokens = solidcraft_theme::scoped_tokens(t);
+        for ppp in [1.0, 2.0] {
+            let ctx = harness::context();
+            ctx.set_pixels_per_point(ppp);
+            let mut editor_rect = egui::Rect::NOTHING;
+            let mut dropdown_rect = egui::Rect::NOTHING;
+            let mut check_rect = egui::Rect::NOTHING;
+            let mut bin_rect = egui::Rect::NOTHING;
+            let mut text = String::from("PA0");
+            let mut choice = 0usize;
+            let mut checked = true;
+            let mut open = true;
+            let output = harness::raw_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 600.0))),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(600.0);
+                    crate::scope(ui, |ui| {
+                        let columns = [
+                            Column::new("Pin", 0.5),
+                            Column::new("Name", 1.2).flex(),
+                            Column::new("Type", 1.0),
+                            Column::new("On", 0.4),
+                            Column::new("Actions", 0.3).icon_only(),
+                        ];
+                        table_custom(ui, "regular_ref", &columns, "Empty", |ui, table| {
+                            table.headers(ui, |_, _| false);
+                            table.row(ui, "r0", false, |row| {
+                                row.cell(|ui| crate::text(ui, "1", crate::Text::MonoCell));
+                                row.cell(|ui| crate::text(ui, "PA0", crate::Text::Cell));
+                            });
+                        });
+                        table_custom(ui, "compact_tbl", &columns, "Empty", |ui, table| {
+                            table.compact();
+                            assert!(table.is_compact());
+                            assert_eq!(table.row_height(), crate::compact_table_row_height());
+                            table.headers(ui, |_, _| false);
+                            table.group(ui, "bank", "Bank A", 2, &mut open);
+                            table.row(ui, "p0", true, |row| {
+                                row.cell(|ui| crate::text(ui, "1", crate::Text::MonoCell));
+                                row.cell(|ui| {
+                                    editor_rect = crate::cell_editor(ui, ui.scope_id().with("pin"), &mut text, "Pin", false).rect;
+                                });
+                                row.cell(|ui| {
+                                    dropdown_rect = crate::dropdown(ui, "pin_type", &mut choice, &["Input", "Output", "Power"]).rect;
+                                });
+                                row.cell(|ui| {
+                                    check_rect = crate::checkbox(ui, "", &mut checked).rect;
+                                });
+                                row.cell(|ui| {
+                                    bin_rect = bin_button(ui, "Delete").rect;
+                                });
+                            });
+                            table.row(ui, "p1", false, |row| {
+                                row.cell(|ui| crate::text(ui, "2", crate::Text::MonoCell));
+                                row.cell(|ui| crate::text(ui, "VDD_CORE", crate::Text::Cell));
+                            });
+                            table.add_prompt(ui, "Add pin", "Add pin");
+                        });
+                    });
+                },
+            );
+            // Regular table stays completely unchanged.
+            let reg_header = registry::rect_of("dialog:column:regular_ref:Pin").unwrap();
+            let reg_row = registry::rect_of("dialog:table:regular_ref:r0").unwrap();
+            assert_eq!(reg_row.height(), crate::table_row_height());
+            // Compact table keeps the same heading height and drops space_8 on rows.
+            let cmp_header = registry::rect_of("dialog:column:compact_tbl:Pin").unwrap();
+            assert_eq!(cmp_header.height(), reg_header.height());
+            let group = registry::rect_of("dialog:table:compact_tbl:group:bank").unwrap();
+            let p0 = registry::rect_of("dialog:table:compact_tbl:p0").unwrap();
+            let p1 = registry::rect_of("dialog:table:compact_tbl:p1").unwrap();
+            let add = registry::rect_of("dialog:table:compact_tbl:add").unwrap();
+            assert_eq!(p0.height(), crate::compact_table_row_height());
+            assert_eq!(p1.height(), crate::compact_table_row_height());
+            assert_eq!(p0.bottom(), p1.top());
+            assert!(group.height() < p0.height() && group.height() >= t.space_16 + t.space_4);
+            assert!(add.height() < p0.height() && add.height() >= t.font_label + t.space_8);
+            // Every inline control fits cleanly inside its compact cell.
+            let name_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Name").unwrap();
+            let type_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Type").unwrap();
+            let on_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:On").unwrap();
+            let act_cell = registry::rect_of("dialog:table:compact_tbl:p0:cell:Actions").unwrap();
+            assert!(name_cell.expand(0.5).contains_rect(editor_rect), "dark={dark} ppp={ppp}: editor {editor_rect:?} outside {name_cell:?}");
+            assert!(type_cell.expand(0.5).contains_rect(dropdown_rect), "dark={dark} ppp={ppp}: dropdown {dropdown_rect:?} outside {type_cell:?}");
+            assert!(on_cell.expand(0.5).contains_rect(check_rect), "dark={dark} ppp={ppp}: checkbox {check_rect:?} outside {on_cell:?}");
+            assert!(act_cell.expand(0.5).contains_rect(bin_rect), "dark={dark} ppp={ppp}: bin {bin_rect:?} outside {act_cell:?}");
+            // Text in compact cells is never vertically clipped.
+            for label in ["VDD_CORE", "Input", "Add pin"] {
+                let found = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => Some((s.clip_rect, text)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing painted text {label:?}"));
+                let text_rect = egui::Rect::from_min_size(found.1.pos, found.1.galley.size());
+                assert!(
+                    found.0.top() <= text_rect.top() + 0.5 && found.0.bottom() >= text_rect.bottom() - 0.5,
+                    "dark={dark} ppp={ppp}: {label:?} vertically clipped: text={text_rect:?}, clip={:?}",
+                    found.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_table_skip_rows_reveal_and_cell_selection_use_compact_height() {
+    let ctx = harness::context();
+    let t = Tokens::get();
+    let mut selection = CellSelection { anchor: Some((1, 0)), focus: Some((2, 1)) };
+    let mut revealed = None;
+    let output = painted_frame(&ctx, vec![], |ui| {
+        let columns = [Column::new("Pin", 1.0).flex(), Column::new("Signal", 1.0).flex()];
+        table_custom(ui, "compact_virtual", &columns, "Empty", |ui, table| {
+            table.compact();
+            table.cell_selection(&mut selection, SelectionMode::Range);
+            table.headers(ui, |_, _| false);
+            for (key, pin, sig) in [("r0", "1", "VCC"), ("r1", "2", "GND"), ("r2", "3", "SDA")] {
+                table.row(ui, key, false, |row| {
+                    row.cell(|ui| crate::text(ui, pin, crate::Text::Cell));
+                    row.cell(|ui| crate::text(ui, sig, crate::Text::Cell));
+                });
+            }
+            table.skip_rows(ui, 10);
+            let r13 = table.row(ui, "r13", false, |row| {
+                row.cell(|ui| crate::text(ui, "14", crate::Text::Cell));
+                row.cell(|ui| crate::text(ui, "SCK", crate::Text::Cell));
+            });
+            table.reveal_row(r13.rect);
+            revealed = table.reveal;
+        });
+    });
+    let r0 = registry::rect_of("dialog:table:compact_virtual:r0").unwrap();
+    let r2 = registry::rect_of("dialog:table:compact_virtual:r2").unwrap();
+    let r13 = registry::rect_of("dialog:table:compact_virtual:r13").unwrap();
+    assert_eq!(r0.height(), crate::compact_table_row_height());
+    assert!((r13.top() - r2.bottom() - 10.0 * crate::compact_table_row_height()).abs() < 0.01);
+    assert_eq!(revealed, Some(r13));
+    let first = registry::rect_of("dialog:table:compact_virtual:r1:cell:Pin").unwrap();
+    let last = registry::rect_of("dialog:table:compact_virtual:r2:cell:Signal").unwrap();
+    let block = registry::rect_of("dialog:table:compact_virtual:selection").unwrap();
+    let expected = first.union(last).expand2(vec2(t.space_4, t.space_2));
+    assert!((block.min - expected.min).abs().max_elem() <= 1.0);
+    assert!((block.max - expected.max).abs().max_elem() <= 1.0);
+    // Internal hairline between r1 and r2 is split outside the selected block.
+    for s in &output.shapes {
+        harness::each_shape(&s.shape, &mut |shape| {
+            if let egui::Shape::LineSegment { points, .. } = shape {
+                let crosses = points[0].y > block.top()
+                    && points[0].y < block.bottom()
+                    && points[0].y == points[1].y
+                    && points[0].x < block.right()
+                    && points[1].x > block.left();
+                assert!(!crosses, "an internal hairline cuts the compact selection: {points:?}");
+            }
+        });
+    }
 }

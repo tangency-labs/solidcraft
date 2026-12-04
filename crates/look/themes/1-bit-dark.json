@@ -2,6 +2,13 @@
   "order": 76,
   "provenance": "Original black-and-white palette",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#ffffff",
     "accent_soft": "#000000",
@@ -27,6 +34,20 @@
     "paper_dark": "#000000",
     "paper_ink": "#000000",
     "paper_dark_ink": "#ffffff",
+    "paper_lines": [
+      "#000000",
+      "#000000",
+      "#000000",
+      "#000000",
+      "#000000"
+    ],
+    "paper_dark_lines": [
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff"
+    ],
     "bend_up": "#ffffff",
     "body": "#000000",
     "body_edge": "#ffffff",
@@ -35,6 +56,7 @@
     "border": "#ffffff",
     "box_crossing": "#ffffff",
     "box_window": "#ffffff",
+    "card_fill": "#000000",
     "chip": "#ffffff",
     "construction_geom": "#ffffff",
     "construction_plane": "#000000",
@@ -97,6 +119,7 @@
     "hover": "#000000",
     "hover_edge": "#ffffff",
     "hover_edge_halo": "#000000",
+    "hover_edge_lit": "#ffffff",
     "hover_profile": "#ffffff",
     "hover_profile_edge": "#000000",
     "icon": "#ffffff",
@@ -167,6 +190,7 @@
     "sheet_soft": "#000000",
     "sketch": "#ffffff",
     "sketch_accent": "#ffffff",
+    "sketch_group": "#ffffff",
     "sketch_centerline": "#ffffff",
     "sketch_conflict": "#ffffff",
     "sketch_construction": "#ffffff",

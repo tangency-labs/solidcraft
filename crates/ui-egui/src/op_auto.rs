@@ -12,14 +12,15 @@
 //! - A feature being edited keeps its operation.
 //! - With Preferences › Design › "Choose the operation automatically" off (`auto_operation`), no
 //!   window chooses: each keeps the operation it opens with, Extrude its own Join or Cut.
-//! - Only shown bodies take part: when some bodies are hidden, the window names the shown ones as
-//!   the feature's `targets` ([`scope_targets`]).
+//! - A window with Target Bodies takes the bodies the box shows, hidden or not
+//!   ([`crate::dialogs::targets`]). An Emboss with no Target Face takes only shown bodies: when
+//!   some bodies are hidden, the window names the shown ones as its `targets` ([`scope_targets`]).
 
 use serde_json::Value;
 use solidcraft_engine::Addition;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, OPS};
+use crate::dialogs::{Dialog, Kind};
 
 /// Operation indices (see [`OPS`]).
 pub const NEW: usize = 0;
@@ -31,6 +32,8 @@ pub const CUT: usize = 2;
 pub struct OpAuto {
     /// The operation was picked by hand: the window no longer chooses.
     pub manual: bool,
+    /// A manual pick may explicitly reselect the current operation.
+    picked: bool,
     /// The operation this window last chose (one that differs now was picked by hand).
     set: Option<usize>,
     /// Extrude: the additive operation the last finished check chose, held while the next runs.
@@ -69,6 +72,21 @@ fn operation(kind: &mut Kind) -> Option<&mut usize> {
         | Kind::Primitive { operation, .. } => Some(operation),
         _ => None,
     }
+}
+
+/// Preferences › Tools › "Start in New Body" (`new_body_default`, #19870): a new window that
+/// chooses its operation opens in New Body instead, and keeps it as if it were picked by hand.
+pub fn start_new_body(app: &SolveApp, d: &mut Dialog) {
+    if !app.preferences.new_body_default || d.editing.is_some() || rule(&d.kind).is_none() {
+        return;
+    }
+    if let Some(op) = operation(&mut d.kind) {
+        *op = NEW;
+    }
+    if let Kind::Extrude { auto_op, .. } = &mut d.kind {
+        *auto_op = false;
+    }
+    d.op_auto.manual = true;
 }
 
 /// What a check found, with the Join it evaluated when the material joins.
@@ -178,13 +196,32 @@ impl OpCheck {
 
 /// The window's commands as the check runs them (New Body, Join or a Cut this window chose all
 /// run as a Join), with what tells them from other inputs.
-fn check_commands(cmds: &[(String, Value)], revision: u64) -> (Vec<(String, Value)>, u64) {
+fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<String>>) -> (Vec<(String, Value)>, u64) {
     let mut out = cmds.to_vec();
-    for (_, p) in &mut out {
+    for (command, p) in &mut out {
+        let mut was_new = false;
         if let Some(op) = p.get_mut("operation")
             && op.as_str().is_some_and(|o| matches!(o, "new" | "join" | "cut"))
         {
+            was_new = op.as_str() == Some("new");
             *op = Value::from("join");
+        }
+        let Some(map) = p.as_object_mut() else { continue };
+        // Extrude's New Body checks as the Join its window sends with Target Bodies at All, To
+        // body apart included: a change between the two keeps the check (and the Join OK takes).
+        if was_new && command == "solid.extrude" && !map.contains_key("targets") && !map.contains_key("participants") {
+            map.insert("participants".into(), Value::Array(Vec::new()));
+            map.insert("all_bodies_touched".into(), Value::Bool(true));
+            if map.contains_key("to") || map.contains_key("to2") {
+                map.insert("to_body_apart".into(), Value::Bool(true));
+            }
+        }
+        // The choice goes by what is shown, as it does for every window, though Target Bodies' All
+        // takes hidden bodies too once made.
+        if let Some(shown) = &shown
+            && map.remove("all_bodies_touched").is_some()
+        {
+            map.insert("targets".into(), Value::from(shown.clone()));
         }
     }
     use std::hash::{Hash, Hasher};
@@ -196,11 +233,11 @@ fn check_commands(cmds: &[(String, Value)], revision: u64) -> (Vec<(String, Valu
 
 /// Bring the window's operation in step with its material (once per frame, after Extrude's own
 /// choice and before the window is drawn).
-pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
+pub fn update(app: &mut SolveApp, d: &mut Dialog) {
     d.op_auto.pending = false;
     // A check still running is taken in whatever the window does now, so it never looks busy.
     app.op_check.poll();
-    let picked = ctx.data_mut(|m| m.remove_temp::<bool>(picked_id())).unwrap_or(false);
+    let picked = std::mem::take(&mut d.op_auto.picked);
     // A window that doesn't choose (or no longer does) has no check running for it.
     let Some(rule) = rule(&d.kind) else {
         app.op_check.abandon();
@@ -241,7 +278,7 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
         d.op_auto.set = Some(op);
         return;
     };
-    let (cmds, key) = check_commands(&cmds, app.session.revision);
+    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session));
     let session = &app.session;
     let found = app.op_check.result(key, || session.ahead(), cmds, session.revision, rule.cut);
     let chosen = match found {
@@ -269,17 +306,10 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
 }
 
 /// Where a pick in an Operation row is noted for the next [`update`].
-pub(crate) fn picked_id() -> egui::Id {
-    egui::Id::unique("op_auto_picked")
-}
-
-/// The Operation row of a window that chooses by itself: any pick there, the shown option
-/// included, is the user's, and the window stops choosing. Returns whether there was one.
-pub fn op_row(ui: &mut egui::Ui, id: &str, operation: &mut usize) -> bool {
-    let picked = crate::dialogs::form_row(ui, "Operation", |ui| crate::ui_kit::dropdown_picked(ui, id, operation, &crate::dialogs::OP_LABELS));
-    if picked {
-        ui.ctx().data_mut(|d| d.insert_temp(picked_id(), true));
-    }
+pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+    let mut picked = false;
+    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked)]);
+    auto.picked |= picked;
     picked
 }
 
@@ -304,22 +334,23 @@ pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool
     ok
 }
 
-/// The shown bodies as the `targets` of a new feature's Join, Cut or Intersect that names none,
-/// when some bodies are hidden: a hidden body is left alone. With none shown, such a feature has
-/// nothing to change.
+/// The shown bodies as the `targets` of a new Emboss or Deboss that names none, when some bodies
+/// are hidden: a hidden body is left alone. With none shown, it has nothing to change. An edit
+/// keeps what it was saved with. Every other window with an operation names its bodies in
+/// Target Bodies ([`crate::dialogs::targets`]).
 pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -> Result<(), String> {
-    if rule(&d.kind).is_none() || d.editing.is_some() {
+    if !matches!(d.kind, Kind::Emboss { .. }) || d.editing.is_some() {
         return Ok(());
     }
     let Some(shown) = solidcraft_engine::shown_scope(&app.session) else { return Ok(()) };
     for (_, p) in cmds {
-        let changes = p.get("operation").and_then(Value::as_str).is_some_and(|o| OPS.contains(&o) && o != "new");
+        // With a Target Face an Emboss names that face's body as its target, so it is left as it is.
         let named = ["targets", "participants"].iter().any(|k| p.get(*k).and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
-        if !changes || named {
+        if named {
             continue;
         }
         if shown.is_empty() {
-            return Err(solidcraft_ui_text::tr("dialog.no_shown_body").to_string());
+            return Err(solidcraft_ui_text::tr_by_id("dialog.no_shown_body_show_one").to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(shown.clone()));
