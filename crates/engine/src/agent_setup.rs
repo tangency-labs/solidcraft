@@ -840,6 +840,8 @@ mod tests {
         std::fs::create_dir_all(appdir.join("usr/bin")).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         let inside = plain_path(&appdir.join("usr/bin/solidcraft-cli"));
+        // The file exists, as in a real mount: a missing one cannot be canonicalized.
+        std::fs::write(&inside, "").unwrap();
         let lasting = |cli: &str| lasting_in(cli, Some(&appdir), Some(&bin));
         assert_eq!(lasting(&inside), None, "no wrapper: nothing to register");
         let wrapper = bin.join("solidcraft-cli");
