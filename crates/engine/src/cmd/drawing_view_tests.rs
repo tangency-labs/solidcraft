@@ -384,8 +384,8 @@ fn packed_views_go_beside_the_title_block_and_nothing_fits_nowhere() {
     let tall = room((400.0, 200.0), Some(((100.0, 0.0), (400.0, 200.0))));
     assert_eq!(packed(&g, tall, 20.0), None);
     let none = room((0.0, 0.0), None);
-    assert!(self_scaled(&small_four(), none, 1000.0, anywhere(none, small_four())).unwrap().is_none());
-    let refused = self_scaled(&small_four(), room((400.0, 150.0), None), 1000.0, |_, _| -> Result<Option<()>> { Err(bad(STANDARD, "no")) });
+    assert!(self_scaled(small_four(), none, 1000.0, anywhere(none, small_four())).unwrap().is_none());
+    let refused = self_scaled(small_four(), room((400.0, 150.0), None), 1000.0, |_, _| -> Result<Option<()>> { Err(bad(STANDARD, "no")) });
     assert!(refused.is_err());
 }
 
