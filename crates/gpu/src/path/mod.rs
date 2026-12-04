@@ -66,6 +66,8 @@ const SHADER: &str = path_shader!(16);
 const SINGLE_MEDIUM_SHADER: &str = path_shader!(1);
 const MAX_TRIANGLES: u64 = MAX_GPU_PATH_TRIANGLES;
 const PATH_WORKGROUP_SIZE: u32 = 32;
+/// Most whole samples one submission carries when nothing is published between them.
+const MAX_BATCH_SAMPLES: u32 = 8;
 const SCENE_PIPELINE_CACHE_SLOTS: usize = 2;
 const CLAMPED_PIPELINE_CACHE_SLOTS: usize = SCENE_PIPELINE_CACHE_SLOTS + 1;
 // The paint flake table follows the aging layers.
@@ -1103,6 +1105,12 @@ struct Task {
     denoise_mask: Option<Vec<u8>>,
     sample: u32,
     lane: u32,
+    /// Wall time of the last complete sample that one submission carried alone or as an equal share
+    /// of a batch, and the size of the last batch: what [`Task::dispatch_batch`] sizes the next from.
+    sample_cost: Option<Duration>,
+    last_batch: u32,
+    /// `MAX_BATCH_SAMPLES` parameter images, copied one by one into `uniform` inside a batch.
+    batch_parameters: Option<wgpu::Buffer>,
     sampling_report: Option<solidcraft_render::job::adaptive::SamplingReport>,
     punctual_diagnostics: std::cell::Cell<solidcraft_render::job::PunctualDiagnostics>,
     volume: [[f32; 4]; 3],
@@ -1377,6 +1385,9 @@ impl Task {
             denoise_mask: None,
             sample: 0,
             lane: 0,
+            sample_cost: None,
+            last_batch: 1,
+            batch_parameters: None,
             sampling_report: None,
             punctual_diagnostics: Default::default(),
             volume,
@@ -1618,13 +1629,17 @@ impl Task {
             checked(scopes)?;
         }
         context.wait(submission, TIMEOUT)?;
-        self.dispatch_budget.observe(count, dispatch_started.elapsed());
+        let elapsed = dispatch_started.elapsed();
+        self.dispatch_budget.observe(count, elapsed);
         context.warm.remember(dispatch::Kind::Path, &self.dispatch_budget);
         self.cancel.check()?;
+        if self.offset == 0 && count == pixels {
+            self.sample_cost = Some(elapsed);
+        }
         self.offset += count;
         if self.offset == pixels {
             self.offset = 0;
-            let strata = if self.options.adaptive.is_some_and(|a| self.sample < a.pilot_samples) { 1 } else { self.options.transmission_samples };
+            let strata = self.strata();
             self.lane += 1;
             if self.lane == strata {
                 self.sample += 1;
@@ -1632,6 +1647,123 @@ impl Task {
             }
         }
         Ok(())
+    }
+    /// Fresnel strata the current sample is split into (one dispatch pass each).
+    fn strata(&self) -> u32 {
+        if self.options.adaptive.is_some_and(|a| self.sample < a.pilot_samples) { 1 } else { self.options.transmission_samples }
+    }
+    /// How many whole samples the next submission may carry, at most `wanted`. More than one
+    /// needs a sample that fits one tile of the current quantum (a sample is then one dispatch,
+    /// and the samples of a batch follow each other exactly as separate submissions would),
+    /// a single stratum and no caustic prepass, and a measured cost: a batch never exceeds the
+    /// dispatch target, never more than doubles the last one, and never `MAX_BATCH_SAMPLES`.
+    fn batch_len(&self, wanted: u32) -> u32 {
+        let wanted = wanted.min(MAX_BATCH_SAMPLES).min(self.target_samples().saturating_sub(self.sample));
+        let Some(cost) = self.sample_cost.filter(|_| wanted > 1) else { return 1 };
+        let pixels = self.request.width * self.request.height;
+        let tile_limit = if self.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
+        let fits = self.dispatch_budget.count(pixels).min(tile_limit).min(self.context.warm.max(dispatch::Kind::Path)) >= pixels;
+        if !(fits && self.pages.len() == 1 && self.photons.is_none() && self.offset == 0 && self.lane == 0 && self.strata() == 1) {
+            return 1;
+        }
+        let affordable = dispatch::TARGET.as_nanos() / cost.as_nanos().max(1);
+        u32::try_from(affordable).unwrap_or(u32::MAX).clamp(1, wanted).min(self.last_batch.saturating_mul(2))
+    }
+    /// One quantum of work that advances the film by at least a tile, and by up to `max_samples`
+    /// whole samples when [`Task::batch_len`] allows: those are encoded into one command buffer,
+    /// each with its own parameter image (copied into the uniform ahead of its passes), and
+    /// submitted and waited for once. The samples run in the same order with the same random
+    /// streams as separate submissions, so the film is bit-for-bit the same. Only a caller that
+    /// publishes nothing between those samples may ask for more than one.
+    fn dispatch_batch(&mut self, max_samples: u32) -> Result<()> {
+        let samples = self.batch_len(max_samples);
+        if samples <= 1 {
+            self.last_batch = 1;
+            return self.dispatch();
+        }
+        self.cancel.check()?;
+        self.context.ensure_available()?;
+        let started = Instant::now();
+        let pixels = self.request.width * self.request.height;
+        let stride = PARAMETER_BYTES.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        let mut images = scene::reserved(stride * samples as usize)?;
+        let first = self.sample;
+        let encoded = (0..samples).try_for_each(|index| {
+            self.sample = first + index;
+            self.append_parameter_image(pixels, &mut images, stride)
+        });
+        self.sample = first;
+        encoded?;
+        let context = self.context.clone();
+        let scopes = scopes(&context.device);
+        let staging = match &self.batch_parameters {
+            Some(buffer) => buffer.clone(),
+            None => {
+                let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("path batch parameters"),
+                    size: (stride * MAX_BATCH_SAMPLES as usize) as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.batch_parameters = Some(buffer.clone());
+                buffer
+            }
+        };
+        let page = self.current_page()?;
+        context.queue.write_buffer(&staging, 0, &images);
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path sample batch") });
+        for index in 0..u64::from(samples) {
+            encoder.copy_buffer_to_buffer(&staging, index * stride as u64, &self.uniform, 0, PARAMETER_BYTES as u64);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path tile"), timestamp_writes: None });
+            pass.set_pipeline(&self.render_pipeline);
+            pass.set_bind_group(0, &page.bind, &[]);
+            pass.dispatch_workgroups(pixels.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
+            drop(pass);
+            if let Some(resolve) = &self.optical_resolve {
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path optical resolve"), timestamp_writes: None });
+                pass.set_pipeline(resolve);
+                pass.set_bind_group(0, &page.bind, &[]);
+                pass.dispatch_workgroups(pixels.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
+            }
+        }
+        let submission = context.queue.submit([encoder.finish()]);
+        checked(scopes)?;
+        context.wait(submission, TIMEOUT)?;
+        let elapsed = started.elapsed();
+        self.dispatch_budget.observe(pixels.saturating_mul(samples), elapsed);
+        context.warm.remember(dispatch::Kind::Path, &self.dispatch_budget);
+        self.cancel.check()?;
+        self.sample_cost = Some(elapsed / samples);
+        self.last_batch = samples;
+        self.sample += samples;
+        Ok(())
+    }
+    /// Append the parameter image of the current sample, whole film as one tile, padded to `stride`.
+    fn append_parameter_image(&self, count: u32, images: &mut Vec<u8>, stride: usize) -> Result<()> {
+        let mut scratch = self.parameter_scratch.try_borrow_mut().map_err(|_| gpu("GPU parameter scratch is already in use"))?;
+        self.parameters_into(&mut scratch, count)?;
+        images.extend_from_slice(scratch.as_slice());
+        images.resize(images.len().next_multiple_of(stride), 0);
+        Ok(())
+    }
+    #[cfg(test)]
+    fn complete_samples(&mut self, count: u32) -> Result<()> {
+        let wanted = self.sample.checked_add(count).ok_or_else(|| gpu("sample counter overflow"))?;
+        let maximum = (self.request.width * self.request.height)
+            .div_ceil(dispatch::MIN_PATHS)
+            .checked_add(self.page_layout.page_count())
+            .and_then(|waves| waves.checked_mul(self.options.transmission_samples))
+            .and_then(|waves| waves.checked_add(self.photons.as_ref().map_or(0, photons::Resources::maximum_quanta)))
+            .and_then(|waves| waves.checked_mul(count))
+            .ok_or_else(|| gpu("test sample wave count overflow"))?;
+        for _ in 0..maximum {
+            if self.sample >= wanted {
+                return Ok(());
+            }
+            self.dispatch_batch(wanted - self.sample)?;
+        }
+        if self.sample == wanted { Ok(()) } else { Err(gpu("bounded multi-sample test helper did not advance")) }
     }
     #[cfg(test)]
     fn complete_sample(&mut self) -> Result<()> {
@@ -1932,7 +2064,9 @@ impl ImageWork for Task {
         }
         if self.sample < self.target_samples() {
             let before = self.sample;
-            self.dispatch()?;
+            // A published checkpoint ends every sample the host follows; only a task that publishes
+            // nothing between samples lets submissions carry several.
+            self.dispatch_batch(if self.preview_enabled { 1 } else { MAX_BATCH_SAMPLES })?;
             if self.sample == 0
                 && let Some(resources) = self.photons.as_ref().filter(|resources| !resources.ready())
             {

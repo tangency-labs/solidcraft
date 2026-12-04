@@ -19,7 +19,7 @@ pub(super) const LEGACY_MAX_PATHS: u32 = 16_384;
 /// Start of the first quantum on a discrete GPU, before any dispatch was ever measured.
 const DISCRETE_START_PATHS: u32 = 65_536;
 const DISCRETE_LIGHT_START: u32 = 1_048_576;
-const TARGET: Duration = Duration::from_millis(20);
+pub(super) const TARGET: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Budget {

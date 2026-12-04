@@ -8448,3 +8448,102 @@ fn quantum_size_never_changes_the_film_or_the_filtered_image() {
     let whole = render(dispatch::Budget::starting_at(dispatch::MAX_PATHS, dispatch::MAX_PATHS));
     assert!(small == whole, "tile size changed the image");
 }
+
+#[test]
+fn batched_samples_render_the_same_film_bit_for_bit_as_one_submission_per_sample() {
+    use solidcraft_render::job::{PunctualLightOptions, PunctualLights, StudioLighting};
+    let Some(executor) = executor() else { return };
+    let lighting = StudioLighting {
+        punctual_lights: PunctualLights::new(&[PunctualLightOptions {
+            position_mm: [2.0, -3.0, 4.0],
+            color: [1.0; 3],
+            intensity: 30.0,
+            reference_distance_mm: 1.0,
+            minimum_distance_mm: 0.001,
+            cone: None,
+        }])
+        .unwrap(),
+        ..Default::default()
+    };
+    let mut image = request(40);
+    image.camera.distance = 5.0;
+    image.camera.fov = 0.7;
+    image.camera.yaw = 0.6;
+    image.camera.pitch = 0.4;
+    let options = JobOptions { samples: 21, max_depth: 3, seed: 5, ..Default::default() };
+    let lit = JobOptions { lighting: Some(lighting), ..options };
+    let adaptive = JobOptions {
+        samples: 16,
+        adaptive: Some(solidcraft_render::job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() }),
+        ..options
+    };
+    let cases = [
+        ("sphere", sphere(white()), image.clone(), options),
+        ("punctual sphere", sphere(white()), image.clone(), lit),
+        ("rough glass with optical resolve", rough_shadow_overlap_scene(true), image.clone(), lit),
+        ("adaptive pilot", sphere(white()), image, adaptive),
+    ];
+    for (name, scene, image, options) in cases {
+        let mut single = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+        let target = single.target_samples();
+        while single.sample < target {
+            single.complete_sample().unwrap();
+        }
+        let expected = single.read_linear().unwrap();
+        let mut batched = Task::new(executor.context.clone(), scene.clone(), image, options, CancelToken::default()).unwrap();
+        let (mut steps, mut widest) = (0, 1);
+        while batched.sample < target {
+            let before = batched.sample;
+            batched.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+            widest = widest.max(batched.sample - before);
+            steps += 1;
+            assert!(steps <= target, "{name}: a batch must advance by at least one sample");
+        }
+        assert_eq!(batched.sample, target, "{name}: a batch never overshoots the target");
+        assert!(widest > 1, "{name}: a cheap sample must have been batched");
+        assert!(widest <= MAX_BATCH_SAMPLES);
+        let got = batched.read_linear().unwrap();
+        let bits = |film: &[[f32; 4]]| film.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&expected), "{name}: batched film must equal the one-submission-per-sample film exactly");
+        // `complete_samples` is the same capability, asked for a count.
+        let mut counted = Task::new(executor.context.clone(), scene, batched.request.clone(), options, CancelToken::default()).unwrap();
+        counted.complete_samples(target).unwrap();
+        assert_eq!(counted.sample, target);
+        assert_eq!(bits(&counted.read_linear().unwrap()), bits(&expected), "{name}: complete_samples must match too");
+    }
+}
+
+/// Explicit micro-benchmark: one submission per sample against batched submissions, same film.
+#[test]
+#[ignore = "manual GPU measurement of multi-sample submissions"]
+fn sample_batching_benchmark() {
+    let executor = executor().expect("benchmark requires an adapter");
+    let samples = std::env::var("SOLIDCRAFT_PATH_BENCH_SAMPLES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(64);
+    let options = JobOptions { samples, max_depth: 3, seed: 3, ..Default::default() };
+    for (width, height) in [(512, 512), (1440, 810)] {
+        let mut image = request(width);
+        image.height = height;
+        let mut rates = Vec::new();
+        for batched in [false, true, false, true] {
+            let mut task = Task::new(executor.context.clone(), sphere(white()), image.clone(), options, CancelToken::default()).unwrap();
+            let (mut submissions, mut widest) = (0_u32, 1_u32);
+            let started = Instant::now();
+            while task.sample < samples {
+                let before = task.sample;
+                if batched {
+                    task.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+                } else {
+                    task.complete_sample().unwrap();
+                }
+                widest = widest.max(task.sample - before);
+                submissions += 1;
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            drop(task.read_linear().unwrap());
+            rates.push((batched, seconds * 1000.0 / f64::from(samples), submissions, widest));
+        }
+        for (batched, ms, submissions, widest) in rates {
+            eprintln!("BATCH_BENCH {width}x{height} batched={batched} ms_per_spp={ms:.3} dispatch_calls={submissions} widest_batch={widest}");
+        }
+    }
+}
