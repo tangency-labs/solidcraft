@@ -126,7 +126,6 @@ use crate::math::{Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::{NOW, NOZ};
 use crate::offset::offset_geometry_creation::{OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::{point_face_gap_bound, trim_image_gap_bound_within};
@@ -4414,7 +4413,9 @@ fn clear_offset_roles(b: &mut Brep) -> Result<()> {
 /// curve on `f` is an iso line gets the iso curve of `f`'s surface along that line as its
 /// curve, exactly, where that curve runs between the edge's own vertices within the edge's
 /// tolerance ([`seam_iso_curve`]); then the face's missing UV trim curves are made again.
-/// Other edges are left as they are.
+/// Where the seam ends at a closed planar rim whose vertex lies beside the net's seam, that
+/// vertex moves onto it first, when certified bounds keep the move within the existing
+/// tolerances ([`closed_rims_on_seam`]). Other edges are left as they are.
 ///
 /// [`OffsetExecutive::replace_implicit_offsets`] runs it on each face it gives a net: the
 /// seam was lifted from the exact offset the net replaced, so it lies within its tolerance of
@@ -4527,6 +4528,8 @@ fn closed_rims_on_seam(
     let Some(&(trim, direction, value)) = trims.first() else {
         return Ok(None);
     };
+    // The seam test's own near-miss distance (`near_miss_dist_3d` in
+    // `CurveClassifier::has_near_misses`, 1e-9): a point closer than it to the seam counts as on it.
     let resolution = 1000.0 * EFF_ZERO;
     // The two chart sides must hold opposite uses of this edge and describe the same
     // geometric seam. A same-face edge alone could be an interior partition.
@@ -4576,8 +4579,10 @@ fn closed_rims_on_seam(
     if moves.is_empty() {
         return Ok(None);
     }
-    // Both trims of the seam are rebuilt from the iso curve. Their former
-    // parameterization can slip along the curve, so bound the geometric gap.
+    // Both trims of the seam are rebuilt from the iso curve, and the faces along the seam
+    // were built within the edge's tolerance of the old curve. Prove the new seam stays
+    // within that tolerance of the old one over the whole span (a proved bound at most
+    // `tolerance`, not the tightest one); the old parameterization can slip along it.
     let span_gap = trim_image_gap_bound_within(
         k,
         surface,
@@ -4625,16 +4630,24 @@ fn rim_vertex_move_fits(
     {
         return Ok(false);
     }
-    // UV trim rebuilding covers twice its measured gap from an edge end to the vertex.
+    // The tolerance pass allows vertex/edge and vertex/face gaps up to τ_v / 2
+    // (docs/validity-and-tolerances.md), and the moved point must stay in both edges' tubes.
     let tolerance = (vertex_tolerance * 0.5)
         .min(record.tolerance)
         .min(seam_tolerance);
-    if !(point_gap_upper(point, point_intervals(vertex::point(brep, v)?)) <= tolerance
-        && [record.interval.min(), record.interval.max()]
-            .into_iter()
-            .all(|t| spline_end(curve, t).is_some_and(|p| point_gap_upper(point, p) <= tolerance)))
-    {
+    // NaN fits nothing.
+    let fits = |gap: f64| gap <= tolerance;
+    let old = point_intervals(vertex::point(brep, v)?);
+    if !fits(point_gap_upper(point, old)) {
         return Ok(false);
+    }
+    for t in [record.interval.min(), record.interval.max()] {
+        let Some(end) = curve_point_enclosure(k, curve, t)? else {
+            return Ok(false);
+        };
+        if !fits(point_gap_upper(point, end)) {
+            return Ok(false);
+        }
     }
     let mut checked_other_face = false;
     for f in edge::faces(brep, rim, None)? {
@@ -4656,34 +4669,19 @@ fn rim_vertex_move_fits(
     Ok(checked_other_face)
 }
 
-/// A clamped spline takes its first or last homogeneous control point at that end.
-/// Divide its coordinates outwards so the vertex move covers the real curve point.
-fn spline_end(curve: &Curve, t: f64) -> Option<[Ivl; 3]> {
-    let CurveKind::BSpline(spline) = curve.kind() else {
-        return None;
+/// An enclosure of `curve`'s true point at `t`: the evaluated point widened on each
+/// coordinate by the curve's bound on its evaluation error ([`Curve::point_error_bound`]);
+/// `None` for a kind without that bound.
+fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
+    let Some(error) = curve
+        .point_error_bound(t)
+        .filter(|e| e.is_finite() && *e >= 0.0)
+    else {
+        return Ok(None);
     };
-    let net = spline.gw_nurb()?;
-    let knots = net.knots();
-    let order = net.degree().checked_add(1)?;
-    let end = if t == *knots.first()?
-        && knots.iter().take(order).all(|&k| k == t)
-        && *knots.get(order)? > t
-    {
-        net.cpts().first()?
-    } else if t == *knots.last()?
-        && knots.iter().rev().take(order).all(|&k| k == t)
-        && *knots.iter().rev().nth(order)? < t
-    {
-        net.cpts().last()?
-    } else {
-        return None;
-    };
-    let weight = if end.w == NOW { 1.0 } else { end.w };
-    if !weight.is_finite() || weight <= 0.0 || end.z == NOZ {
-        return None;
-    }
-    let coordinate = |x| Ivl::from(x) / Ivl::from(weight);
-    Some([coordinate(end.x), coordinate(end.y), coordinate(end.z)])
+    let error = Ivl::new(-error, error);
+    let p = curve.evaluate_point(k, t)?;
+    Ok(Some(point_intervals(p).map(|c| c + error)))
 }
 
 fn point_intervals(p: Vec3) -> [Ivl; 3] {
@@ -4700,14 +4698,17 @@ fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
     (square(x - a) + square(y - b) + square(z - c)).sqrt().hi
 }
 
-/// Extracts the iso curve and any certified vertex moves for seam `e` on `f`. The
-/// UV line comes from the seam with its closed-rim ends, or from the first use's trim
-/// where the endpoints are fixed. The resulting curve must run between the vertices
-/// within the edge's tolerance.
+/// The iso curve of face `f`'s surface for seam edge `e`, with the vertex moves it needs.
+/// First the seam's closed-rim ends ([`closed_rims_on_seam`]), where every move is certified;
+/// otherwise, as before, the iso curve along the UV trim curve of `e`'s first edge use on `f`
+/// over that trim curve's interval (`Surface::lift_curve`'s iso extraction, exact on a
+/// B-spline surface). Either curve's ends must lie within the edge's tolerance of the
+/// (moved) vertices; else `None`.
 ///
 /// # Errors
 ///
-/// Those of the topology queries and of the iso curve's extraction and evaluation.
+/// Those of the topology queries and of the trim's iso curve's extraction and evaluation,
+/// and cancellation.
 fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<Option<SeamCurve>> {
     let Some(surface) = face::surface(brep, f)? else {
         return Ok(None);
@@ -4730,33 +4731,79 @@ fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<
     };
     let tolerance = edge::tolerance(brep, e)?;
     let domain = surface.natural_uv_domain_with_nurb(kernel)?;
-    let rim_plan = closed_rims_on_seam(kernel, brep, f, e, surface, &domain)?;
-    let uv_curve = rim_plan.as_ref().map_or(uv_curve, |plan| &plan.line);
+    let ends = [start, end];
+    // A rim move that cannot be certified, for whatever reason, leaves the seam to its trim.
+    match seam_with_rim_moves(kernel, brep, f, e, surface, &domain, tolerance, ends) {
+        Ok(Some(seam)) => return Ok(Some(seam)),
+        Err(err) if err.is_cancelled() => return Err(err),
+        Ok(None) | Err(_) => {}
+    }
+    let ends = ends.map(|v| (v, None));
+    let curve = iso_between_vertices(kernel, brep, surface, &domain, uv_curve, tolerance, ends)?;
+    Ok(curve.map(|curve| SeamCurve {
+        curve,
+        vertices: Vec::new(),
+    }))
+}
+
+/// [`seam_iso_curve`]'s iso curve along [`closed_rims_on_seam`]'s UV line, with its moves.
+#[allow(clippy::too_many_arguments)]
+fn seam_with_rim_moves(
+    kernel: &Kernel,
+    brep: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    surface: &Surface,
+    domain: &Extent2d,
+    tolerance: f64,
+    [start, end]: [VertexId; 2],
+) -> Result<Option<SeamCurve>> {
+    let Some(plan) = closed_rims_on_seam(kernel, brep, f, e, surface, domain)? else {
+        return Ok(None);
+    };
+    let moved = |v| {
+        plan.vertices
+            .iter()
+            .find(|&&(id, _)| id == v)
+            .map(|&(_, p)| p)
+    };
+    let ends = [(start, moved(start)), (end, moved(end))];
+    let curve = iso_between_vertices(kernel, brep, surface, domain, &plan.line, tolerance, ends)?;
+    Ok(curve.map(|curve| SeamCurve {
+        curve,
+        vertices: plan.vertices,
+    }))
+}
+
+/// The iso curve of `surface` along the iso line `uv_curve` over its interval, where its
+/// ends lie within `tolerance` of `ends`' vertices (at the given point where one moves).
+fn iso_between_vertices(
+    kernel: &Kernel,
+    brep: &Brep,
+    surface: &Surface,
+    domain: &Extent2d,
+    uv_curve: &Curve,
+    tolerance: f64,
+    ends: [(VertexId, Option<Vec3>); 2],
+) -> Result<Option<Curve>> {
     let interval = uv_curve.natural_interval();
     let Some((iso, _)) = crate::surface::surface::p11::extract_iso_curve(
-        kernel, surface, &domain, uv_curve, &interval, tolerance,
+        kernel, surface, domain, uv_curve, &interval, tolerance,
     )?
     else {
         return Ok(None);
     };
-    let ends = iso.natural_interval();
-    let vertices = rim_plan.map_or_else(Vec::new, |plan| plan.vertices);
-    let point_of = |v| -> Result<Vec3> {
-        match vertices.iter().find(|&(id, _)| *id == v) {
-            Some(&(_, point)) => Ok(point),
-            None => vertex::point(brep, v),
+    let span = iso.natural_interval();
+    for ((v, moved), t) in ends.into_iter().zip([span.min(), span.max()]) {
+        let at = match moved {
+            Some(point) => point,
+            None => vertex::point(brep, v)?,
+        };
+        if !iso.evaluate_point(kernel, t)?.closer_than(tolerance, at) {
+            return Ok(None);
         }
-    };
-    let on_vertices = iso
-        .evaluate_point(kernel, ends.min())?
-        .closer_than(tolerance, point_of(start)?)
-        && iso
-            .evaluate_point(kernel, ends.max())?
-            .closer_than(tolerance, point_of(end)?);
-    Ok(on_vertices.then_some(SeamCurve {
-        curve: iso,
-        vertices,
-    }))
+    }
+    Ok(Some(iso))
 }
 
 #[cfg(test)]
