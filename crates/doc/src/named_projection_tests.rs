@@ -266,6 +266,19 @@ fn a_projection_saved_by_a_guessed_name_is_found_again_where_its_face_is_unchang
     assert_eq!(sketch.curves, saved.curves, "the same curves, ids and all");
     assert!(sketch.points.iter().zip(&saved.points).all(|(a, b)| a.id == b.id && a.pos.dist(b.pos) < 1e-9));
 
+    // Sketch26/27 in #22919 kept names qualified by several successive moves. All
+    // qualifiers belong to the guessed name: retaining one must not hide the root.
+    for guessed in ["shared:top@F90.1@F174.1", "shared:top@F90.1@F97.1@F174.1"] {
+        let mut sketch = saved.clone();
+        sketch.links[0].face_name = Some(guessed.into());
+        let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut sketch).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("has a new name; it was found again at its saved point")), "{guessed}: {warnings:?}");
+        assert!(!sketch.links[0].lost, "{guessed}");
+        assert_eq!(sketch.curves, saved.curves, "{guessed}: the profile's curve ids stay unchanged");
+        assert_eq!(sketch.points.len(), saved.points.len(), "{guessed}");
+        assert!(sketch.points.iter().zip(&saved.points).all(|(a, b)| a.id == b.id && a.pos.dist(b.pos) < 1e-9), "{guessed}");
+    }
+
     // The top face under the point is 30 mm wide now: not the face the link holds.
     let mut grown = ModelState::default();
     grown.bodies.push(named_box("Source", 30., 10.));
