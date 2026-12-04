@@ -2135,7 +2135,7 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 /// A finger or a pen without hover first supplies its position with the press itself.
 fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
     let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
-    if !hit || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
+    if !hit || !r.enabled() || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
         return r;
     }
     ui.ctx().set_dragged_id(r.id);
@@ -3780,12 +3780,13 @@ mod tests {
 
     #[test]
     fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
-        for (pressed, hit, claimed, clipped, takes) in [
-            (true, true, false, false, true),
-            (false, true, false, false, false),
-            (true, false, false, false, false),
-            (true, true, true, false, false),
-            (true, true, false, true, false),
+        for (pressed, hit, claimed, clipped, disabled, takes) in [
+            (true, true, false, false, false, true),
+            (false, true, false, false, false, false),
+            (true, false, false, false, false, false),
+            (true, true, true, false, false, false),
+            (true, true, false, true, false, false),
+            (true, true, false, false, true, false),
         ] {
             let ctx = egui::Context::default();
             let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
@@ -3806,12 +3807,15 @@ mod tests {
                 if claimed {
                     ctx.set_dragged_id(other);
                 }
+                if disabled {
+                    ui.disable();
+                }
                 if clipped {
                     ui.set_clip_rect(egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(100.0, 100.0)));
                 }
                 let response = ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), id, egui::Sense::DRAG);
                 let response = take_press(ui, response, hit);
-                assert_eq!(response.drag_started(), takes, "pressed={pressed}, hit={hit}, claimed={claimed}, clipped={clipped}");
+                assert_eq!(response.drag_started(), takes, "pressed={pressed}, hit={hit}, claimed={claimed}, clipped={clipped}, disabled={disabled}");
                 assert_eq!(ctx.is_being_dragged(id), takes);
                 if claimed {
                     assert!(ctx.is_being_dragged(other), "the existing drag keeps ownership");
