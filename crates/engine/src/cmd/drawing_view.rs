@@ -90,10 +90,10 @@ use crate::schema::drawing_view::{
     ConfigurationResult, CopyParams, CreateResult, DPI_RANGE, DetailBoundaryParam, DetailParams, DrawnJointResult, DrawnRowResult, EditParams,
     EditResult, ExplodedParam, ExtentsResult, FlatParams, FromResult, HiddenBodyParam, InspectParams, InspectResult, LabelResult, LabelSet,
     LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult, OverlaysResult, PathSegResult, PictureResult,
-    PieceResult, PlaceParam, PoseParam, PoseResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult,
-    SectionParams, SettingResult, SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult, StudyPoseParam,
-    StudyStepResult, ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult,
-    ViewSet,
+    PieceResult, PlaceParam, PoseParam, PoseResult, PositionResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult,
+    SceneResult, SectionParams, SettingResult, SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult,
+    StudyPoseParam, StudyStepResult, ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult,
+    ViewResult, ViewSet,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};

@@ -1756,7 +1756,7 @@ fn overlays_share_their_copies() {
     let d = s.drawing("test").unwrap().clone();
     let mut sessions = crate::drawing_view::ViewSessions::new(&s);
     for view in [first, second] {
-        let view = d.resolve_view(view).unwrap();
+        let view = crate::drawing_view::drawn_view(&s, &d, view).unwrap();
         let own = crate::drawing_view::shown_by(&mut sessions, &view).unwrap();
         let drawn = crate::drawing_view::overlays(&mut sessions, &view, &own);
         assert!(drawn.iter().all(|(_, set)| set.as_ref().is_ok_and(|set| set.bodies.len() == 1)), "the leaf alone moves");
