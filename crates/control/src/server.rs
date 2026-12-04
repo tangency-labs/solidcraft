@@ -753,7 +753,7 @@ impl Subscription {
     ) -> Option<(Self, std::io::Result<()>)> {
         let lines = Arc::new(Lines { socket: out.try_clone().ok()?, turn: Mutex::new(()) });
         let stop = Arc::new(AtomicBool::new(false));
-        let from = counted.from();
+        let (from, changes) = (counted.from(), counted.changes());
         let seat = Arc::new(Seat::new(counted));
         let first = lines.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let (l, s, watch_seat) = (lines.clone(), stop.clone(), Arc::clone(&seat));
@@ -761,7 +761,7 @@ impl Subscription {
         // does, so the next failed write to a closed client retires it even while the connection's
         // own thread is slow to see the end of the stream (#7226). The connection's own thread
         // leaves it too, so a closed connection stops counting at once (#8315).
-        std::thread::Builder::new().stack_size(64 * 1024).spawn(move || send_events(watch, event, &l, &s, seen, from, watch_seat)).ok()?;
+        std::thread::Builder::new().stack_size(64 * 1024).spawn(move || send_events(watch, event, &l, &s, seen, from, changes, watch_seat)).ok()?;
         let sent = send(&mut &lines.socket, reply);
         drop(first);
         Some((Subscription { lines, stop, seat }, sent))
@@ -789,10 +789,23 @@ impl Drop for Subscription {
 /// The events of a subscribed connection, until `stop`. From `cursor` (the subscriber's first
 /// posted event), each round sends `events.dropped` if the connection fell behind the watch's
 /// bound, then the one-off events posted since, in order; then the `design.changed` line if the
-/// design differs from the last one the connection was told of (`seen`), after those events. Holds
-/// the connection's seat on the watch (`seat`), which it leaves when the thread ends: on `stop`, or
-/// on the first write a closed client refuses (#7226).
-fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicBool, mut seen: (String, u64), mut cursor: u64, seat: Arc<Seat>) {
+/// design differs from the last one the connection was told of (`seen`), after those events. With
+/// `changes` (`control.subscribe {"changes": true}`, #25222) that line also carries `changes`: the
+/// revision they count from (`since`, the one in `seen`) and the features created, changed and
+/// deleted since then, or null where the watch does not know them.
+/// Holds the connection's seat on the watch (`seat`), which it leaves when the thread ends: on
+/// `stop`, or on the first write a closed client refuses (#7226).
+#[allow(clippy::too_many_arguments)]
+fn send_events(
+    watch: &DocumentWatch,
+    event: &str,
+    lines: &Lines,
+    stop: &AtomicBool,
+    mut seen: (String, u64),
+    mut cursor: u64,
+    changes: bool,
+    seat: Arc<Seat>,
+) {
     'events: while !stop.load(Ordering::Relaxed) {
         let n = watch.next(&seen, cursor, stop, Duration::from_secs(1));
         cursor = n.cursor;
@@ -805,7 +818,12 @@ fn send_events(watch: &DocumentWatch, event: &str, lines: &Lines, stop: &AtomicB
             }
         }
         let Some(now) = n.design.filter(|now| *now != seen) else { continue };
-        if lines.send(&json!({"event": event, "params": {"document_id": now.0, "revision": now.1}})).is_err() {
+        let mut params = json!({"document_id": now.0, "revision": now.1});
+        if changes && let Some(fields) = params.as_object_mut() {
+            let since = seen.1;
+            fields.insert("changes".into(), watch.changes(&seen, &now).map_or(Value::Null, |c| json!({"since": since, "features": c.to_json()})));
+        }
+        if lines.send(&json!({"event": event, "params": params})).is_err() {
             break;
         }
         seen = now;
@@ -939,8 +957,9 @@ impl Hub {
                         let Summary { what, effect, command, steps, long } = self.protocol.summary(&method, &params);
                         let wait = if patient || long { waits.long } else { waits.short };
                         // Counted before the window answers, so it publishes every change from its
-                        // answer on.
-                        joining = (method == "control.subscribe").then(|| documents.join());
+                        // answer on; with the features that changed, if the connection asked (#25222).
+                        let changes = params.get("changes").and_then(Value::as_bool).unwrap_or(false);
+                        joining = (method == "control.subscribe").then(|| documents.join_with(changes));
                         let (mut req, rrx) = ControlRequest::new(method.clone(), params);
                         req.connection = Some(Arc::downgrade(&connection_owner));
                         let job = Arc::clone(&req.ticket);
@@ -1003,6 +1022,12 @@ impl Hub {
                 break;
             }
         }
+        // End what we send before the socket goes: closing one whose input the client has already
+        // half-closed resets it, and on Windows that reset reaches the client as error 10054 in
+        // place of the clean end of stream (`refuse` ends the same way, for the same reason). A
+        // client that hung up while its request ran, and is waiting to see how its connection
+        // ended, reads an end instead of a reset.
+        let _ = out.shutdown(std::net::Shutdown::Write);
         // The window can discard work owned by this connection even with no requests left.
         drop(connection_owner);
         if let Some(pending) = pending.filter(|p| self.protocol.stop_on_disconnect(&p.method)) {
@@ -1475,6 +1500,50 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25222: a connection that subscribes with `changes: true` is told, on each `design.changed`
+    /// line, which features were created, changed and deleted since the line before; `null` where
+    /// the watch does not know (a revision published without its features, another design).
+    #[test]
+    fn a_connection_that_asks_for_changes_is_told_which_features_changed() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                WATCH.publish_features("d-1", 3, vec![crate::KeptFeature { id: 1, component: 0, fingerprint: 10 }]);
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "d-1", "revision": 3}}));
+            }
+        });
+        let hub = hub(Waits::default(), &WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut out, mut lines) = (stream.try_clone().unwrap(), BufReader::new(stream));
+        let mut next = || -> Value {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        writeln!(out, "{}", json!({"id": 1, "method": "control.subscribe", "params": {"changes": true}, "token": token})).unwrap();
+        assert_eq!(next()["result"]["revision"], 3);
+        let line = |id: &str, revision: u64, changes: Value| json!({"event": "design.changed", "params": {"document_id": id, "revision": revision, "changes": changes}});
+        let kept = |id, component, fingerprint| crate::KeptFeature { id, component, fingerprint };
+        WATCH.publish_features("d-1", 4, vec![kept(1, 0, 11), kept(2, 3, 20)]);
+        let features = json!({"created": [{"id": 2, "component": 3}], "changed": [{"id": 1, "component": 0}], "deleted": []});
+        assert_eq!(next(), line("d-1", 4, json!({"since": 3, "features": features})));
+        WATCH.publish("d-1", 5);
+        assert_eq!(next(), line("d-1", 5, Value::Null), "published without its features");
+        WATCH.publish_features("d-2", 1, vec![kept(1, 0, 10)]);
+        assert_eq!(next(), line("d-2", 1, Value::Null), "another design");
     }
 
     /// The one-off events a window posts (`DocumentWatch::post`): a subscribed connection gets them

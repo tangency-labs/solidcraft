@@ -1659,17 +1659,34 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
 
 /// Paired values with compact captions and optional independent scenario/accessibility names.
 pub fn value_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], axes: [&str; 2], names: Option<[&str; 2]>) -> bool {
-    let names = names.unwrap_or(axes);
+    paired_fields(ui, label, values, axes, names.unwrap_or(axes), |ui, value, _| field(ui, value))
+}
+
+/// A pair of plain text fields, with the control column shared evenly.
+pub fn text_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], names: [&str; 2], hints: [&str; 2]) -> bool {
+    paired_fields(ui, label, values, ["", ""], names, |ui, value, index| text_field(ui, value, hints[index]).0)
+}
+
+fn paired_fields(
+    ui: &mut Ui,
+    label: &str,
+    values: [&mut String; 2],
+    axes: [&str; 2],
+    names: [&str; 2],
+    mut show: impl FnMut(&mut Ui, &mut String, usize) -> bool,
+) -> bool {
     let t = Tokens::get();
     super::row(ui, label, |ui| {
         let width = ((dimension(ui.available_width()) - t.space_8) / 2.0).max(0.0);
         let mut enter = false;
         ui.spacing_mut().item_spacing.x = t.space_8;
-        for ((axis, value), name) in axes.into_iter().zip(values).zip(names) {
+        for (index, ((axis, value), name)) in axes.into_iter().zip(values).zip(names).enumerate() {
             ui.allocate_ui_with_layout(vec2(width, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                ui.label(RichText::new(axis).size(t.font_label).color(t.dialog_label));
-                enter |= super::layout::named_control(ui, name, |ui| field(ui, value));
+                if !axis.is_empty() {
+                    ui.label(RichText::new(axis).size(t.font_label).color(t.dialog_label));
+                }
+                enter |= super::layout::named_control(ui, name, |ui| show(ui, value, index));
             });
         }
         enter

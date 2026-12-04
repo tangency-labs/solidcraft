@@ -4647,3 +4647,15 @@ fn a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim() {
         b.volume(1e-10).unwrap()
     );
 }
+
+/// The six main-path regressions reported on #25613, grouped for a single
+/// targeted diagnosis run; each retains its independent geometric assertions.
+#[test]
+fn reported_tangent_rollover_cases_still_build() {
+    slot_roots_beside_a_hole_s_seam_round_in_one_fillet();
+    a_lone_round_between_a_plane_and_a_cylinder_rolls_over_the_seam();
+    a_round_rolled_onto_a_taller_boss_ends_inside_the_boss_face();
+    a_lone_round_between_two_cylinders_rolls_over_the_seam_of_one();
+    slot_roots_beside_a_hole_s_seam_have_their_bands_checked();
+    slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapping();
+}
