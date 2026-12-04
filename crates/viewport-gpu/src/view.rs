@@ -1580,6 +1580,11 @@ pub struct GpuImage {
     pub opacity: f32,
 }
 
+/// Texture dimensions are adapter limits, independently of the source image's tracing grid.
+fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
+    w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
+}
+
 /// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
 const IMG_SIZE: usize = 24;
 
@@ -5572,7 +5577,7 @@ impl Renderer {
         res.quads.clear();
         for img in &cb.images {
             let [w, h] = img.size;
-            if w == 0 || h == 0 || img.rgba.len() != (w as usize) * (h as usize) * 4 {
+            if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
                 continue;
             }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
@@ -7675,6 +7680,16 @@ mod tests {
         let placement = shift(40.2);
         assert!(!placed_box_in_view(&placement, &near, &vp));
         assert!(placed_box_in_view(&super::motions::after(&motions.of(3), &placement), &near, &vp), "the placement moved into the view");
+    }
+
+    #[test]
+    fn canvas_images_obey_device_dimensions_and_checked_byte_counts() {
+        assert!(super::canvas_image_bytes_fit([4, 2], 32, 4));
+        assert!(!super::canvas_image_bytes_fit([5, 1], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([1, 5], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([0, 1], 0, 4));
+        assert!(!super::canvas_image_bytes_fit([4, 2], 31, 4));
+        assert!(!super::canvas_image_bytes_fit([u32::MAX, u32::MAX], usize::MAX, u32::MAX));
     }
 
     fn image(version: u64) -> super::GpuImage {

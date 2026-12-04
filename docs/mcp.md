@@ -1201,8 +1201,11 @@ union. For example:
 
 Do not combine `regions` with `at` or the top-level `tolerance`. Existing single-point
 and point-list `at` calls keep their global tolerance and existing behaviour. The
-working resolution remains 512 pixels on the longest side. Programmatic calls do
-not open the Trace Region card.
+optional `resolution` parameter sets the longest working side in pixels. It accepts
+whole numbers from 1 to 40000000 and defaults to 512. The source is never enlarged.
+For example, add `"resolution": 2048` to a region or legacy `at` call. The same chosen
+resolution is used for tracing; this parameter is independent of SVG insertion's
+resolution option. Programmatic calls do not open the Trace Region card.
 
 The interactive Trace Region card keeps its shared slider: edits apply to all
 selected regions, and additional picks inherit the current tolerance. Independent

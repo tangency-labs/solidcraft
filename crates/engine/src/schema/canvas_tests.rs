@@ -37,7 +37,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CanvasCalibrateParams>(), &["a", "b", "canvas", "distance"]);
     assert_keys(input_schema_for::<CanvasStraightenParams>(), &["a", "angle", "b", "canvas"]);
     assert_keys(input_schema_for::<CanvasDeleteParams>(), &["canvas"]);
-    assert_keys(input_schema_for::<CanvasToSketchParams>(), &["at", "canvas", "name", "regions", "tolerance"]);
+    assert_keys(input_schema_for::<CanvasToSketchParams>(), &["at", "canvas", "name", "regions", "resolution", "tolerance"]);
 }
 
 /// Strict gives the handlers' messages for the calls they refuse for a key (a missing `canvas`,
@@ -370,5 +370,20 @@ fn independent_trace_regions_schema_accepts_only_complete_unmixed_inputs() {
         (json!({"regions": [{"at": [1, 2], "tolerance": 20}], "tolerance": 20}), false),
     ] {
         assert_eq!(conforms(schema, schema, &p), valid, "{p}");
+    }
+}
+
+#[test]
+fn trace_resolution_is_a_bounded_integer_in_the_command_contract() {
+    let schema = input_schema_for::<CanvasToSketchParams>();
+    let schema = schema.as_value();
+    for resolution in [json!(1), json!(512), json!(1024), json!(2048), json!(4096), json!(40000000), json!(null)] {
+        let params = json!({"resolution": resolution});
+        assert!(conforms(schema, schema, &params), "{params}");
+        assert!(serde_json::from_value::<CanvasToSketchParams>(params).is_ok());
+    }
+    for resolution in [json!(0), json!(-1), json!(1.5), json!(40000001), json!("1024")] {
+        let params = json!({"resolution": resolution});
+        assert!(!conforms(schema, schema, &params), "{params}");
     }
 }

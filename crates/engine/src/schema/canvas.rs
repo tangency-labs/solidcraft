@@ -341,6 +341,11 @@ pub struct CanvasToSketchParams {
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 100.0))]
     pub tolerance: Option<f64>,
+    /// Longest working side in pixels, 1 to 40000000. Default: 512. A smaller source is
+    /// never enlarged. Larger values preserve finer details but use more time and memory.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 40000000))]
+    pub resolution: Option<u32>,
     /// Regions traced together with their own colour tolerances. Takes 1 to 64 regions.
     /// Cannot be combined with `at` or `tolerance`.
     #[serde(default)]
