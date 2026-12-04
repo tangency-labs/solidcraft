@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Deterministic miniature vehicle and circuit fixture for Opus V.
+
+Lengths are millimetres and Z is up. This is a cinematic benchmark, not a
+four-wheel tyre/contact solver. The road arc length drives motion; the jump
+uses gravity and exact take-off speed, with scripted throttle and grip on road.
+"""
+import argparse
+from bisect import bisect_right
+from dataclasses import dataclass
+import json
+from math import cos, isfinite, pi, sin, sqrt
+from pathlib import Path
+
+
+GRAVITY = 9810.0
+WHEEL_RADIUS = 12.0
+RIDE_HEIGHT = 18.0
+TRACK_SPEED = 2450.0
+BALLISTIC_LENGTH = 264.0
+BALLISTIC_DURATION = BALLISTIC_LENGTH / TRACK_SPEED
+JUMP_SLOPE = GRAVITY * BALLISTIC_DURATION / (2 * TRACK_SPEED)
+BASE = 52.0
+RAMP = 136.0
+JUMP_Z = BASE + RAMP * JUMP_SLOPE / 2
+
+
+def scale(v, s):
+    return tuple(x * s for x in v)
+
+
+def add(v, w):
+    return tuple(a + b for a, b in zip(v, w))
+
+
+def sub(v, w):
+    return add(v, scale(w, -1.0))
+
+
+def dot(v, w):
+    return sum(a * b for a, b in zip(v, w))
+
+
+def magnitude(v):
+    return sqrt(dot(v, v))
+
+
+def unit(v):
+    return scale(v, 1.0 / magnitude(v))
+
+
+def cross(v, w):
+    x, y, z = v
+    a, b, c = w
+    return (y * c - z * b, z * a - x * c, x * b - y * a)
+
+
+def straight(x0, x1, y):
+    return lambda u: (x0 + (x1 - x0) * u, y, BASE)
+
+
+def loop(x, y, radius, drift):
+    def curve(u):
+        a = 2 * pi * u
+        # The gentle lateral corkscrew offset keeps the overpass separate.
+        return (x + 50 * u + radius * sin(a),
+                y + drift * u * u * (3 - 2 * u),
+                BASE + radius * (1 - cos(a)))
+    return curve
+
+
+def turn(x, y, radius, start):
+    def curve(u):
+        a = start + pi * u
+        return (x + radius * cos(a), y + radius * sin(a), BASE)
+    return curve
+
+
+def ramp(x, falling):
+    def curve(u):
+        q = 1 - u if falling else u
+        return x - RAMP * u, 285.0, BASE + (JUMP_Z - BASE) * q * q
+    return curve
+
+
+def jump(u):
+    t = u * BALLISTIC_DURATION
+    return (132.0 - TRACK_SPEED * t, 285.0,
+            JUMP_Z + GRAVITY * t * (BALLISTIC_DURATION - t) / 2)
+
+
+@dataclass
+class Segment:
+    phase: str
+    curve: object
+    nodes: int
+    speed: float = TRACK_SPEED
+    bank: float = 0.0
+    airborne: bool = False
+
+    def __post_init__(self):
+        # Dense LUT for approximately constant arc-length traversal on road.
+        self.arc = [0.0]
+        self.resolution = 1024
+        last = self.curve(0.0)
+        for i in range(1, self.resolution + 1):
+            p = self.curve(i / self.resolution)
+            self.arc.append(self.arc[-1] + magnitude(sub(p, last)))
+            last = p
+        self.duration = BALLISTIC_DURATION if self.airborne else self.arc[-1] / self.speed
+
+    def param(self, time):
+        ratio = max(0.0, min(1.0, time / self.duration))
+        if self.airborne or ratio in (0.0, 1.0):
+            return ratio
+        target = ratio * self.arc[-1]
+        i = bisect_right(self.arc, target) - 1
+        return (i + (target - self.arc[i]) / (self.arc[i + 1] - self.arc[i])) / self.resolution
+
+    def pose(self, u):
+        epsilon = 1e-5
+        a, b = max(0.0, u - epsilon), min(1.0, u + epsilon)
+        forward = unit(sub(self.curve(b), self.curve(a)))
+        if self.phase.startswith("loop"):
+            lateral = unit(sub((0.0, 1.0, 0.0), scale(forward, forward[1])))
+        else:
+            lateral = unit(cross((0.0, 0.0, 1.0), forward))
+        up = cross(forward, lateral)
+        angle = self.bank * sin(pi * u) ** 2
+        lateral = add(scale(lateral, cos(angle)), scale(up, sin(angle)))
+        return self.curve(u), forward, lateral, cross(forward, lateral)
+
+
+def circuit():
+    return [
+        Segment("launch_straight", straight(-575, -370, -285), 14),
+        Segment("loop_copper", loop(-370, -285, 116, 64), 74),
+        Segment("bridge_straight", straight(-320, 180, -221), 26),
+        Segment("loop_violet", loop(180, -221, 152, -64), 86),
+        Segment("ridge_straight", straight(230, 575, -285), 18),
+        Segment("sunset_banked_turn", turn(575, 0, 285, -pi / 2), 48, bank=-0.59),
+        Segment("jump_approach", straight(575, 268, 285), 16),
+        Segment("takeoff_ramp", ramp(268, False), 14),
+        Segment("ballistic_jump", jump, 16, airborne=True),
+        Segment("landing_ramp", ramp(-132, True), 14),
+        Segment("recovery_straight", straight(-268, -575, 285), 16),
+        Segment("midnight_banked_turn", turn(-575, 0, 285, pi / 2), 48, bank=-0.59),
+    ]
+
+
+def sample(segments, times, time):
+    i = min(len(segments) - 1, bisect_right(times, time) - 1)
+    segment = segments[i]
+    u = segment.param(time - times[i])
+    return segment, u, segment.pose(u)
+
+
+def build(fps=120):
+    segments = circuit()
+    times = [0.0]
+    for segment in segments:
+        times.append(times[-1] + segment.duration)
+    track = []
+    for segment in segments:
+        # Keep road endpoints on both sides of the physical jump gap.
+        count = segment.nodes
+        for i in range(count):
+            u = i / count
+            p, _, lateral, up = segment.pose(u)
+            track.append(dict(position_mm=p, lateral=lateral, up=up,
+                              on_track=not segment.airborne or i == 0,
+                              phase=segment.phase))
+    # Sample jump events exactly, in addition to the evenly spaced timeline.
+    ticks = sorted({i / fps for i in range(int(times[-1] * fps) + 1)}
+                   | {times[-1]} | {times[i] for i in (8, 9)})
+    frames = []
+    spring, spring_velocity = [0.0] * 4, [0.0] * 4
+    wheel = 0.0
+    prev_time = 0.0
+    for t in ticks:
+        segment, u, (p, forward, lateral, up) = sample(segments, times, t)
+        dt = t - prev_time
+        midpoint = sample(segments, times, (t + prev_time) / 2)[0]
+        if not midpoint.airborne:
+            wheel += midpoint.speed * dt / WHEEL_RADIUS
+        if segment.airborne:
+            speed = sqrt(TRACK_SPEED**2 + (GRAVITY * BALLISTIC_DURATION * (0.5 - u))**2)
+            targets = [-2.4] * 4
+            # A linear offset joins both sprung chassis endpoints without
+            # adding a rotating road-normal offset or extra acceleration.
+            launch_offset = scale(segments[7].pose(1.0)[3], RIDE_HEIGHT)
+            land_offset = scale(segments[9].pose(0.0)[3], RIDE_HEIGHT)
+            chassis = add(p, add(scale(launch_offset, 1.0 - u), scale(land_offset, u)))
+        else:
+            speed = segment.speed
+            # d(tangent)/ds gives centripetal acceleration. Effective spring
+            # compression combines normal loading, axle pitch and body roll.
+            lo, hi = max(0.0, u - 0.005), min(1.0, u + 0.005)
+            pl, fl, _, _ = segment.pose(lo)
+            ph, fh, _, _ = segment.pose(hi)
+            acceleration = scale(sub(fh, fl), speed**2 / magnitude(sub(ph, pl)))
+            load = add(acceleration, (0.0, 0.0, GRAVITY))
+            normal_g, side_g = dot(load, up) / GRAVITY, dot(load, lateral) / GRAVITY
+            pitch = 0.6 * forward[2]
+            targets = [0.8 * (normal_g - 1) + s * 0.35 * side_g + a * pitch
+                       for a, s in ((1, 1), (1, -1), (-1, 1), (-1, -1))]
+            # Spring visualized at the wheels; chassis offset remains fixed
+            # so the scripted landing joins its exact world-space endpoint.
+            chassis = add(p, scale(up, RIDE_HEIGHT))
+        steps = max(1, int(dt / 0.003) + 1)
+        for _ in range(steps):
+            for i, target in enumerate(targets):
+                goal = max(-3.0, min(5.5, target))
+                step = dt / steps
+                spring_velocity[i] += (760 * (goal - spring[i]) - 42 * spring_velocity[i]) * step
+                spring[i] += spring_velocity[i] * step
+        frames.append(dict(t_s=t, position_mm=chassis, forward=forward, up=up,
+                           wheel_angle_rad=wheel, suspension_mm=tuple(spring),
+                           contact=not segment.airborne, phase=segment.phase,
+                           speed_mm_s=speed))
+        prev_time = t
+    return dict(track=track, frames=frames, schema="opus-v-vehicle-v1",
+                wheel_radius_mm=WHEEL_RADIUS, ride_height_mm=RIDE_HEIGHT,
+                track_width_mm=62, closed=True, duration_s=times[-1],
+                segment_timing=[dict(phase=s.phase, start_s=times[i], end_s=times[i+1])
+                                for i, s in enumerate(segments)])
+
+
+def verify(model):
+    segments = circuit()
+    assert len(model["track"]) <= 500
+    for i, segment in enumerate(segments):
+        nxt = segments[(i + 1) % len(segments)]
+        p, f, _, _ = segment.pose(1.0)
+        q, g, _, _ = nxt.pose(0.0)
+        assert magnitude(sub(p, q)) < 1e-9, (segment.phase, nxt.phase, p, q)
+        assert dot(f, g) > 0.99999, (segment.phase, nxt.phase, f, g)
+    track = model["track"]
+    for i, point in enumerate(track):
+        prev = track[i - 1]
+        assert magnitude(sub(point["position_mm"], prev["position_mm"])) > 1e-5
+        assert abs(dot(point["up"], point["lateral"])) < 1e-10
+        assert abs(magnitude(point["up"]) - 1.0) < 1e-10
+    for phase in ("loop_copper", "loop_violet"):
+        assert min(p["up"][2] for p in track if p["phase"] == phase) < -0.99
+    frames = model["frames"]
+    assert magnitude(sub(frames[0]["position_mm"], frames[-1]["position_mm"])) < 0.001
+    airborne = [f for f in frames if not f["contact"]]
+    assert len(airborne) >= 3
+    assert len({f["wheel_angle_rad"] for f in airborne}) == 1
+    v = airborne[1:-1]
+    for a, b, c in zip(v, v[1:], v[2:]):
+        dt = b["t_s"] - a["t_s"]
+        if abs(dt - (c["t_s"] - b["t_s"])) < 1e-8:
+            measured = (c["position_mm"][2] - 2 * b["position_mm"][2] + a["position_mm"][2]) / dt**2
+            assert abs(measured + GRAVITY) < 1e-4, measured
+    for a, b in zip(frames, frames[1:]):
+        assert a["t_s"] < b["t_s"]
+        assert a["wheel_angle_rad"] <= b["wheel_angle_rad"]
+        assert abs(dot(b["forward"], b["up"])) < 1e-10
+        assert all(isfinite(x) and -3.2 <= x <= 6.0 for x in b["suspension_mm"])
+    for axis, limit in enumerate((1800, 1200, 650)):
+        values = [p["position_mm"][axis] for p in track]
+        assert max(values) - min(values) < limit
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    model = build()
+    verify(model)
+    args.output.write_text(json.dumps(model, allow_nan=False, separators=(",", ":")) + "\n",
+                           encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
