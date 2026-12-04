@@ -34,6 +34,26 @@ fn adhoc() {
 }
 
 #[test]
+fn horizontal_history_selects_a_feature_at_its_lower_edge() {
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.resize","params":{"width":1280,"height":720}})).unwrap();
+    // Fill the strip so its scrollbar lies below the first few feature buttons.
+    for i in 0..52 {
+        h.app.run("sketch.create", json!({"plane":"XY","name":format!("Sketch{i}")})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(3);
+    let [x, y] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    // Two points above the bottom of the 28-point button, over the scrollbar thumb.
+    h.step(&json!({"click":[x, y + 12.0]})).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: h.app.session.doc.features[2].id }]);
+}
+
+#[test]
 fn two_distance_fillet_applies_both_fields_and_flips_the_faces() {
     use serde_json::json;
     use solidcraft_engine::doc::{Document, FeatureKind, FilletStyle};

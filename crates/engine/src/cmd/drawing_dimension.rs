@@ -712,6 +712,30 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
     }
 }
 
+/// The offset and text place that move dimension `id` of `d`'s text by `by` on paper: from where its
+/// text's centre is now, as inspect lays it out, by the drag that `drawing.dimension.edit`'s
+/// `text_to_mm` is ([`drag_on_sheet`]). Refused in the drag's words where it can't go, such as a
+/// chain's texts, which sit on its members.
+pub(super) fn text_moved(s: &Session, d: &Drawing, id: u64, by: Vec2, cmd: &str) -> Result<(f64, TextPlace)> {
+    let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
+    let (paper, centre, _) = alone_on_sheet(s, d, dimension, &r).map_err(|why| bad(cmd, why.unwrap_or_else(|| NO_PLACE.to_owned())))?;
+    let corners = paper.layout.text_boxes.first().ok_or_else(|| bad(cmd, "its text has no box on the sheet to move"))?;
+    let text = corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + centre;
+    drag_on_sheet(s, d, id, Drag::Text(text + by), cmd)
+}
+
+/// Dimension `id` of `d` given `offset` and `text`, as a drag places them.
+pub(super) fn place_text(d: &mut Drawing, id: u64, (offset, text): (f64, TextPlace)) {
+    if let Some(dimension) = d.dimension_index(id).and_then(|at| d.dimensions.get_mut(at)).map(Arc::make_mut) {
+        dimension.offset_mm = offset;
+        dimension.text = text;
+    }
+}
+
 /// `cmd`'s error for a dimension `id` the open drawing doesn't have.
 fn no_dimension(cmd: &str, id: u64) -> EngineError {
     bad(cmd, format!("the drawing has no dimension {}", ids::encode(id)))

@@ -1067,6 +1067,9 @@ pub fn definition_surface(
             };
             let made = exact_from_record(k, &rec)?;
             let proved = match made.procedural_blend() {
+                // "Certify geometry" off takes a record's exact round as it is stated (§4.7); it
+                // was proved where it was built (`ExactRound::recertify`)
+                Some(_) if k.uncertified() => Ok(()),
                 Some(blend) => certified(
                     proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k)),
                     0.0,
