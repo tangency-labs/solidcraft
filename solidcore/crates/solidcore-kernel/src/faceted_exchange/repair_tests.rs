@@ -90,8 +90,21 @@ fn sphere(rings: u32, segments: u32, radius: f64) -> (Vec<V3>, Vec<Tri>) {
     (points, triangles)
 }
 
+/// The volume `triangles` hold, in mm³, measured from their own first corner: no copy of
+/// `points`, and no digits lost to a far origin.
 fn volume(points: &[V3], triangles: &[Tri]) -> f64 {
-    Mesh::new(points.to_vec(), triangles.to_vec()).volume_mm3()
+    let at = |i: u32| points.get(i as usize).copied().unwrap_or([0.0; 3]);
+    let Some(o) = triangles.first().map(|t| at(t[0])) else {
+        return 0.0;
+    };
+    triangles
+        .iter()
+        .map(|t| {
+            let [p, q, r] = t.map(|i| sub(at(i), o));
+            dot(p, cross(q, r))
+        })
+        .sum::<f64>()
+        / 6.0
 }
 
 fn repaired(points: &[V3], triangles: &[Tri]) -> Repaired {
@@ -1893,6 +1906,50 @@ fn a_split_corner_near_two_sides_keeps_the_side_it_was_split_on() {
 }
 
 #[test]
+fn a_narrow_facet_split_across_its_edge_keeps_its_way() {
+    // CodeRabbit's case: the base A-C-B is 0.3 µm wide, and its open edge A-B is split at M,
+    // 0.9 µm outside it (the splitter takes a corner up to a weld off an edge). Both pieces
+    // then have their centres outside the base, yet their corners lie round its edge and go
+    // its way, so it keeps its vote; with A-M-D and C-A-D given reversed it is one of three
+    // votes out of five, and the tetrahedron stays a solid, its volume added. In both mirror
+    // images, so the facets run round both ways.
+    for mirror in [1.0, -1.0] {
+        let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+        let base = points.len() as u32;
+        let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+        let at = |p: V3| [p[0] + 4.0, mirror * p[1] + 5.0, p[2] + 4.0];
+        points.extend([
+            at([0.0, 0.0, 0.0]),
+            at([2.0, 0.0, 0.0]),
+            at([1.4, 0.0003, 0.0]),
+            at([0.0, 0.0, 2.0]),
+            at([1.0, -0.0009, 0.0]),
+        ]);
+        let mut closed = vec![
+            [a, c, m],
+            [m, c, b],
+            [a, m, d],
+            [m, b, d],
+            [b, c, d],
+            [c, a, d],
+        ];
+        let mut tetra = vec![[a, c, b], [a, m, d], [m, b, d], [b, c, d], [c, a, d]];
+        if volume(&points, &closed) < 0.0 {
+            for t in closed.iter_mut().chain(tetra.iter_mut()) {
+                t.swap(1, 2);
+            }
+        }
+        let solid = volume(&points, &closed);
+        for t in tetra.iter_mut().skip(1).step_by(3) {
+            t.swap(1, 2);
+        }
+        triangles.extend(tetra);
+        let r = repaired(&points, &triangles);
+        assert_solid(&r, 1000.0 + solid, 1e-9);
+    }
+}
+
+#[test]
 fn a_narrow_facet_split_off_its_plane_keeps_its_way() {
     // CodeRabbit's case: the base A-C-B is 0.2 µm wide (C 0.2 µm off A-B) and is split at M,
     // half the weld above A-B. Its pieces lean far off its plane, yet they run its way, so it
@@ -1983,11 +2040,12 @@ fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
 
 #[test]
 fn a_far_part_makes_no_cell_larger() {
-    // 25,000 parts in a row and one part 10⁸ mm away, all given looking out: none is turned,
-    // so every facet stays as given, within the work limit. Then with a box holding a cavity
-    // given looking in, which makes the nesting search run: the far part does not crowd the
-    // near ones into one cell, and the cavity stays one. (Facets, not volumes, are compared:
-    // at 10⁸ mm a volume sum loses its digits.)
+    // 25,000 parts in a row given inside out, and one part 10⁸ mm away given looking out: each
+    // part of the row is looked for, among shells the far one does not crowd together, so
+    // every one is turned out within the work limit. Then the same with a box holding a cavity
+    // given looking in: the cavity stays one. (Facets, not volumes, are compared: at 10⁸ mm a
+    // volume sum loses its digits.) An index that put the whole row in one place would weigh
+    // every part against every other, 625 million units, and fail with the work limit.
     let tetra = |o: V3, points: &mut Vec<V3>, triangles: &mut Vec<Tri>| {
         let base = points.len() as u32;
         points.extend([
@@ -2010,9 +2068,14 @@ fn a_far_part_makes_no_cell_larger() {
         tetra([f64::from(i) * 3.0, 0.0, 0.0], &mut points, &mut triangles);
     }
     tetra([1e8, 1e8, 1e8], &mut points, &mut triangles);
-    let mut tris = triangles.clone();
-    by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
-    assert!(tris == triangles, "a part was turned");
+    let mut given = triangles.clone();
+    for t in given.iter_mut().take(4 * 25_000) {
+        t.swap(1, 2);
+    }
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(tris == triangles, "a part of the row was not turned out");
+    assert!(work < 10_000_000, "{work}");
     let (box_points, box_triangles) = cuboid([-20.0, -20.0, -20.0], [-10.0, -10.0, -10.0]);
     let (hole_points, hole_triangles) = cuboid([-17.0, -17.0, -17.0], [-13.0, -13.0, -13.0]);
     let base = points.len() as u32;
@@ -2025,19 +2088,27 @@ fn a_far_part_makes_no_cell_larger() {
             .iter()
             .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
     );
-    let mut tris = triangles.clone();
-    let work = by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
-    assert!(tris == triangles, "a part or the cavity was turned");
+    let mut given = triangles.clone();
+    for t in given.iter_mut().take(4 * 25_000) {
+        t.swap(1, 2);
+    }
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(
+        tris == triangles,
+        "a part was not turned out, or the cavity was"
+    );
     assert!(work < 10_000_000, "{work}");
 }
 
 #[test]
 fn shells_given_looking_out_are_not_looked_for() {
-    // CodeRabbit's case: 25,000 long tetrahedra (100 × 1 × 1 mm, so each covers more than 64
-    // cells and is large), 25,000 unit ones beside them, all given looking out, and one cavity
-    // given looking in inside the first long one. Only the cavity is looked for, so the work
-    // stays far below the 625 million that weighing every shell against every large one would
-    // take, and the cavity stays one.
+    // 25,000 long tetrahedra (100 × 1 × 1 mm) and 25,000 unit ones beside them, given looking
+    // out, a cavity given looking in inside the first long one, and one unit tetrahedron far
+    // off given inside out. That one has a vote against the way it was given, so the search
+    // for what holds a shell runs; every other shell has a vote for its way and is not looked
+    // for. The far one is turned out, the rest kept; the bound on the work sits between this
+    // run and one that looks for every shell.
     let tetra = |o: V3, long: f64, points: &mut Vec<V3>, triangles: &mut Vec<Tri>| {
         let base = points.len() as u32;
         points.extend([
@@ -2074,10 +2145,18 @@ fn shells_given_looking_out_are_not_looked_for() {
     ]);
     triangles
         .extend([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]].map(|t: Tri| t.map(|c| c + base)));
-    let mut tris = triangles.clone();
-    let work = by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
-    assert!(tris == triangles, "a shell was turned");
-    assert!(work < 5_000_000, "{work}");
+    let mut given = triangles.clone();
+    tetra([-1000.0; 3], 1.0, &mut points, &mut triangles);
+    let far = triangles.len() - 4;
+    given.extend(triangles.iter().skip(far).map(|t| [t[0], t[2], t[1]]));
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(
+        tris == triangles,
+        "the far shell was not turned out, or another was turned"
+    );
+    // 1.1 million units here; 2.9 million when every shell is looked for.
+    assert!(work < 2_000_000, "{work}");
 }
 
 #[test]
@@ -2224,6 +2303,14 @@ fn the_tree_is_polled_while_it_is_built_and_finds_what_holds_a_point() {
     holding.sort_unstable();
     assert_eq!(holding, [5050, 30_000, 30_001]);
     assert!(work < 200, "{work}");
+    // CodeRabbit's case for the grid: flat bounds 1e-300 mm high and one 5e8 mm tall above
+    // them, whose top no cell index could hold. The tree compares bounds, no cells, and finds
+    // the tall one for a point inside it.
+    let flat = ([0.0; 3], [1.0, 1.0, 1e-300]);
+    let bounds = [flat, flat, flat, ([0.0, 0.0, 1e-300], [1.0, 1.0, 5e8])];
+    let tree = ShellTree::new(&bounds, &mut work, NEVER).unwrap();
+    let holding = tree.holding([0.5, 0.5, 1.0], &mut work, NEVER).unwrap();
+    assert_eq!(holding, [3]);
 }
 
 #[test]

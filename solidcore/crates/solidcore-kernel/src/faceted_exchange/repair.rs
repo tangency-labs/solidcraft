@@ -2671,9 +2671,11 @@ fn by_nesting(
     // runs as the shell runs now (outward after `orient`) over it, - where it runs against it.
     // What lies over a given facet is a present facet at one of its corners, whose corners lie
     // on its plane (within twice the weld, [`SAME_CORNER`]: a split may put a corner that far
-    // off an edge) and whose centre lies within it: the facet itself, or one of its pieces where
-    // the passes split it, as every corner of a split facet is a corner of one of its pieces.
-    // One with no such facet left has no vote.
+    // off an edge), and whose centre lies within it or whose corners all lie round its edge: the
+    // facet itself, or one of its pieces where the passes split it, as every corner of a split
+    // facet is a corner of one of its pieces. (A split may put a corner a weld outside an edge,
+    // and a piece of a facet narrower than that then has its centre outside the facet.) One with
+    // no such facet left has no vote.
     let normal = |t: &Tri| {
         let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
             return [0.0; 3];
@@ -2771,7 +2773,7 @@ fn by_nesting(
                 .filter_map(|i| points.get(*i as usize))
                 .filter(|x| on_plane(x))
                 .count();
-            if !(size > 0.0 && corners_on == 3 && within(centre(t))) {
+            if !(size > 0.0 && corners_on == 3) {
                 continue;
             }
             // A piece whose corners all lie round the edge runs the given facet's way when they
@@ -2780,7 +2782,7 @@ fn by_nesting(
             // where its corners lie is weighed, but one that puts all three on one side is no
             // piece of the facet (it would have no area in it) and is left out. When the
             // readings left agree, they decide; a piece with a corner inside, or whose readings
-            // disagree, is judged by its normal.
+            // disagree, is judged by its normal, and only if its centre lies within the facet.
             let [ra, rb, rc] = t.map(round);
             let step = |from: f64, to: f64| (to - from).rem_euclid(3.0);
             let mut ways = (false, false);
@@ -2804,7 +2806,8 @@ fn by_nesting(
             let along = match ways {
                 (true, false) => 1.0,
                 (false, true) => -1.0,
-                _ => dot(n, normal(t)),
+                _ if within(centre(t)) => dot(n, normal(t)),
+                _ => continue,
             };
             found = Some((*me, along));
             break;
