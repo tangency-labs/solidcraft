@@ -7006,6 +7006,110 @@ fn a_finer_read_holds_only_while_no_edge_gap_reaches_the_shortest_edge() {
     assert!(!fine_read_holds(&brep, shortest));
 }
 
+use solidcore::topology::brep::validation::{CheckLevel, check_brep};
+
+/// A trusted build of one shell of `brep`, the level-2 check's report lines over it.
+fn level2_lines(brep: &brep::Brep) -> Vec<String> {
+    let mut single = brep.clone();
+    single.regions = vec![Region { shells: vec![0], void: false }, Region { shells: vec![0], void: false }];
+    let single = single.canonical().expect("canonical").brep;
+    let mut kernel = solidcore::kernel::Kernel::default();
+    let mut body = solidcore_convert::brep::to_kernel_body(&mut kernel, &single, true).expect("trusted build");
+    check_brep(&mut kernel, &mut body, CheckLevel::Level2).expect("check").lines()
+}
+
+/// Every circle edge's NURBS form on `brep` holds 12 knots on integer ends: a whole turn on its
+/// quarter grid, not one cut to a hair of a seam ([`whole_turn_on_line`], `SmBSplineCurve`
+/// test #15's repeated control points).
+fn circles_whole(brep: &brep::Brep, how_many: usize, what: &str) {
+    let mut found = 0;
+    for e in &brep.edges {
+        if matches!(e.curve, BCurve::Circle { .. }) {
+            found += 1;
+            let BCurve::RationalSpline { knots, .. } = e.nurbs.as_ref().unwrap_or_else(|| panic!("{what}: no form")) else {
+                panic!("{what}: not a rational spline");
+            };
+            assert_eq!(knots.len(), 12, "{what}: {knots:?}");
+            for k in [knots[0], knots[11]] {
+                assert!((k - k.round()).abs() < 1e-9, "{what}: {knots:?}");
+            }
+        }
+    }
+    assert_eq!(found, how_many, "{what}");
+}
+
+/// A cylinder like [`a_cylinder_has_a_seam_used_twice_by_its_side`], with its seam edge's LINE
+/// starting `d` towards -y from the line its vertices sit on and the file read with an
+/// uncertainty of 2e-5 mm over that.
+fn seam_line_moved(d: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let c = [1.0, 2.0];
+    let r = 5.0;
+    let p = |h: f64| [c[0] + r, c[1], h];
+    let (v0, v1) = (w.vertex(p(0.0)), w.vertex(p(10.0)));
+    let circle = |w: &mut W, v: u64, h: f64| {
+        let k = w.circle([c[0], c[1], h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let circles = [circle(&mut w, v0, 0.0), circle(&mut w, v1, 10.0)];
+    let seam = {
+        let (o, dir) = (w.pt([c[0] + r, c[1] - d, 0.0]), w.dir([0.0, 0.0, 10.0]));
+        let v = w.add(format!("VECTOR('',#{dir},1.)"));
+        let l = w.add(format!("LINE('',#{o},#{v})"));
+        w.add(format!("EDGE_CURVE('',#{v0},#{v1},#{l},.T.)"))
+    };
+    let a = w.axis([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{a},5.)"));
+    let ring = [(circles[0], true), (seam, true), (circles[1], false), (seam, false)];
+    let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+    let bound = w.bound(&oes, true, true);
+    let side_face = w.face(&[bound], surface, true);
+    let ob = w.oe(circles[0], false);
+    let bottom_bound = w.bound(&[ob], true, true);
+    let bottom_plane = w.plane([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bottom = w.face(&[bottom_bound], bottom_plane, false);
+    let ot = w.oe(circles[1], true);
+    let top_bound = w.bound(&[ot], true, true);
+    let top_plane = w.plane([c[0], c[1], 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top = w.face(&[top_bound], top_plane, true);
+    let shell = closed_shell(&mut w, &[bottom, side_face, top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    w.file_with_uncertainty(&[solid], 2e-5)
+}
+
+/// #22886: a cylinder's whole-turn seam circles lie a hair - the position's last place over the
+/// radius, or a hair of the file's own tolerance - off the quarter line the reader parameterizes
+/// from. Since #21017 a form cut to such a hair kept its ends' control points a hair apart
+/// (`SmBSplineCurve` test #15); the hair is within the edge's tolerance, so the form is taken
+/// from the line: 12 knots on integer ends, whatever the origin's distance, and a body that
+/// checks clean at level 2.
+#[test]
+fn a_seam_a_hair_off_its_line_keeps_its_circles_whole() {
+    for d in [0.0, 1e-10, 1e-9, 1e-8, 1e-7] {
+        let what = format!("seam {d:e} off its line");
+        let s = one_solid(&seam_line_moved(d));
+        circles_whole(&s.brep, 2, &what);
+        let lines = level2_lines(&s.brep);
+        assert!(lines.is_empty(), "{what}: {lines:#?}");
+    }
+}
+
+/// #21017's own construction, its cone seams turned over the same angles: the whole-turn
+/// circles of the stepped hole keep their forms on the quarter line the reader's turn gives
+/// them, and the body checks clean at level 2 (a hair snap must not have moved them).
+#[test]
+fn a_turned_cones_seams_keep_its_circles_whole() {
+    let text = include_str!("../tests/fixtures/stepped_tapered_hole.step");
+    for angle in [0.0, 1e-12, -1e-12, 1e-7, 1e-6, 1e-5, -1e-6, -1e-5] {
+        let what = format!("frames turned {angle:e}");
+        let ex = p21::parse(&cone_frames_turned(text, angle)).unwrap();
+        let s = one_solid(&ex);
+        circles_whole(&s.brep, 4, &what);
+        let lines = level2_lines(&s.brep);
+        assert!(lines.is_empty(), "{what}: {lines:#?}");
+    }
+}
+
 /// A 10 mm box whose top steps up by `step` along y = 5, as a file stating `uncertainty`, with
 /// the corner at (10, 0, 0) written `gap` above where its three edges' LINEs and the bottom's
 /// PLANE put it.
