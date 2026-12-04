@@ -496,11 +496,16 @@ fn execute_session(
         }
     }
 
+    // Populate user-supplied design properties (material, finish, author) once per imported STEP
+    // so title-block cells measure the drawing engine rather than an untitled blank recipe.
+    let _ = session
+        .cmd("document.metadata.set", json!({ "values": { "material": "6061-T6 Aluminum", "finish": "As machined", "author": "Corpus Runner" } }));
+
     // 2. Run each drawing recipe variant
     let mut variant_reports = Vec::with_capacity(variants.len());
     for &variant in variants {
         let var_dir = export_dir.join(variant.id());
-        match run_variant(&mut session, stage, variant, &body_names, &mut cached_bodies, &var_dir, sufficiency) {
+        match run_variant(&mut session, stage, name, variant, &body_names, &mut cached_bodies, &var_dir, sufficiency) {
             Ok(vr) => variant_reports.push(vr),
             Err(err) if err.transport => {
                 if !keep_exports {
@@ -572,9 +577,11 @@ fn execute_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_variant(
     session: &mut McpPipe,
     stage: &Mutex<String>,
+    part_name: &str,
     variant: RecipeVariant,
     body_names: &[String],
     cached_bodies: &mut BTreeMap<String, KernelBody>,
@@ -586,10 +593,34 @@ fn run_variant(
     let standard = variant.standard();
     let sheet_name = "Sheet 1";
 
-    // Create drawing & standard views (front/top/right + iso)
+    // Create drawing, fill user-supplied title-block fields (title, drawing number, drawn-by,
+    // date, material, finish), and place standard views (front/top/right + iso).
     set_stage(stage, format!("{vid_tag}:views"));
     let views_started = Instant::now();
-    session.cmd("drawing.create", variant.create_params())?;
+    let created = session.cmd("drawing.create", variant.create_params())?;
+    let source_id = created.get("sources").and_then(Value::as_array).and_then(|arr| arr.first()).and_then(|s| s.get("id")).and_then(Value::as_str);
+    let _ = session.cmd(
+        "drawing.properties.set",
+        json!({ "values": { "part_number": drawing_number_for(part_name), "author": "Corpus Runner", "organization": "SolidCraft" } }),
+    );
+    let _ = session.cmd(
+        "drawing.revision.add",
+        json!({ "set": { "revision": "A", "description": "Initial release", "designer": "Corpus Runner", "date": "2026-12-03" } }),
+    );
+    let mut sheet_set = json!({
+        "sheet": sheet_name,
+        "title_block_overrides": {
+            "title": part_name,
+            "material": "6061-T6 Aluminum",
+            "finish": "As machined"
+        }
+    });
+    if let Some(src) = source_id
+        && let Some(obj) = sheet_set.as_object_mut()
+    {
+        obj.insert("documents".into(), json!({ "source": src, "component": 0 }));
+    }
+    let _ = session.cmd("drawing.sheet.set", sheet_set);
     let std_views = session.cmd("drawing.view.standard", json!({ "sheet": sheet_name, "iso": true }))?;
 
     let mut roles: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -1065,6 +1096,17 @@ fn is_closed_loop_edge(edge: &KernelEdge) -> bool {
     }
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     dot3(d, d).sqrt() < 1e-3
+}
+
+/// Format a compact drawing identification number (at most 12 ASCII characters so it fits inside
+/// the default 68 mm `identification_number` title-block cell without overflowing).
+pub(crate) fn drawing_number_for(part_name: &str) -> String {
+    let digits: String = part_name.rsplit('_').next().unwrap_or("").chars().filter(char::is_ascii_digit).collect();
+    if !digits.is_empty() && digits.len() <= 8 {
+        return format!("SC-{digits}");
+    }
+    let clean: String = part_name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(9).map(|c| c.to_ascii_uppercase()).collect();
+    if clean.is_empty() { "SC-0000".to_string() } else { format!("SC-{clean}") }
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {

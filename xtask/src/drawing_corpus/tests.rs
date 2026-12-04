@@ -11,7 +11,7 @@ use super::report::{
     CorpusReport, FileOutcome, FileResult, FindingRecord, RemeasureSummary, RunConfigSummary, StandardsSummary, SufficiencySummary, VariantReport,
     VariantTimings, build_report, compute_timing_stats, render_markdown,
 };
-use super::runner::{RecipeVariant, SufficiencyHook, find_extremal_parallel_faces, find_longest_aligned_edge};
+use super::runner::{RecipeVariant, SufficiencyHook, drawing_number_for, find_extremal_parallel_faces, find_longest_aligned_edge};
 use super::{CorpusConfig, CorpusManifest, DEFAULT_MANIFEST, find_prebuilt_cli, infer_family, load_and_verify_manifest, run_corpus};
 
 fn repo_root() -> PathBuf {
@@ -235,6 +235,9 @@ fn geometry_selection_helpers_pick_extremal_faces_and_longest_edge() {
     ];
     assert_eq!(find_longest_aligned_edge(&edges, [1.0, 0.0, 0.0]), Some(1));
     assert_eq!(find_longest_aligned_edge(&edges, [0.0, 1.0, 0.0]), Some(2));
+    assert_eq!(drawing_number_for("cr_plate_0010"), "SC-0010");
+    assert_eq!(drawing_number_for("cr_spline_block_0020"), "SC-0020");
+    assert_eq!(drawing_number_for("custom_bracket"), "SC-CUSTOMBRA");
 }
 
 #[test]
@@ -313,6 +316,15 @@ fn smoke_three_synthetic_files() {
             assert!(v.svg_ok, "{} ({}): SVG export failed", f.name, v.variant);
             assert!(v.dimensions_placed > 0, "{} ({}): expected auto-dimensions to be placed", f.name, v.variant);
             assert!(v.remeasure.checked_count > 0, "{} ({}): expected re-measure checks", f.name, v.variant);
+            for rule in ["title_block_filled", "asme_general_tolerance_keyed", "iso_line_width", "implied_zero_or_90"] {
+                assert!(
+                    !v.standards.findings_by_rule.contains_key(rule),
+                    "{} ({}): unexpected `{rule}` finding: {:?}",
+                    f.name,
+                    v.variant,
+                    v.standards.findings
+                );
+            }
         }
     }
 
