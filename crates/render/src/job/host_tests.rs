@@ -2684,6 +2684,70 @@ fn a_stop_sent_while_the_worker_is_about_to_wait_still_wakes_it() {
     stopper.join().unwrap();
 }
 
+/// A host closed for a process exit waits until its worker has dropped the work it held: a
+/// cancelled job reports `Cancelled` first, and its work (a GPU job, with its device) goes after
+/// (#26384). The work here cannot be dropped until the test lets it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_waits_until_its_worker_has_dropped_the_cancelled_work() {
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Held {
+        cancel: CancelToken,
+        release: Receiver<()>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl ImageWork for Held {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.cancel.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = self.release.recv_timeout(Duration::from_secs(60));
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    struct Executor {
+        began: SyncSender<()>,
+        release: Mutex<Option<Receiver<()>>>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let release = self.release.lock().unwrap().take().unwrap();
+            self.began.send(()).unwrap();
+            Ok(Box::new(Held { cancel, release, dropped: self.dropped.clone() }))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let (release, on_release) = sync_channel(1);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let host = ImageHost::with_executor(Arc::new(Executor { began, release: Mutex::new(Some(on_release)), dropped: dropped.clone() })).unwrap();
+    let job = host.submit_with_options(id(26384, 1), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The job is cancelled, and says so, while the worker still holds its work.
+    assert!(!host.close(Duration::from_millis(20)), "the worker cannot have exited: its work is not dropped yet");
+    assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(!host.is_available());
+
+    release.send(()).unwrap();
+    assert!(host.close(Duration::from_secs(60)), "the worker exits once its work is dropped");
+    assert!(dropped.load(Ordering::Acquire), "close returned before the worker dropped its work");
+    // A host with no worker, and one closed before, have nothing to wait for.
+    assert!(host.close(Duration::ZERO));
+    assert!(ImageHost::cooperative().close(Duration::ZERO));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn registered_preview_and_final_profiles_keep_capture_identity_and_completed_mode() {

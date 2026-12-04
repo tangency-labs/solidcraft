@@ -80,7 +80,9 @@ impl ImageExecutor for CpuExecutor {
 #[cfg(all(test, feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 impl ImageHost {
     pub(super) fn join_worker_for_test(&mut self) -> Result<()> {
-        self.0.shared.stop_worker();
+        if !self.close(std::time::Duration::from_secs(60)) {
+            return Err(JobError::new(ErrorCode::Internal, "test worker did not stop"));
+        }
         let inner = Arc::get_mut(&mut self.0).ok_or_else(|| JobError::new(ErrorCode::Internal, "test must own its host"))?;
         if let Some(worker) = inner._worker.take() {
             worker.join().map_err(|_| JobError::new(ErrorCode::Internal, "test worker panicked"))?;
@@ -1731,6 +1733,14 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.shut_down();
+        // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
+    }
+}
+
+impl Owner {
+    /// Cancel every job and tell the worker to stop, without waiting for it.
+    fn shut_down(&self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Ok(active) = self.shared.active.lock()
             && let Some(record) = active.as_ref().and_then(Weak::upgrade)
@@ -1751,7 +1761,6 @@ impl Drop for Owner {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.shared.stop_worker();
-        // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
     }
 }
 
@@ -1871,6 +1880,30 @@ impl ImageHost {
             .spawn(move || native_worker(worker_shared))
             .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start image worker: {e}")))?;
         Ok(Self(Arc::new(Owner { executor: Some(executor), shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
+    }
+
+    /// For a process about to exit: cancel every job, stop the worker and wait up to `within`
+    /// for it to exit. → whether it has exited, with the work it held dropped.
+    ///
+    /// Dropping a host only detaches its worker, so that closing one never stalls the window.
+    /// That is not enough as the process exits: a worker still releasing a GPU job, and maybe
+    /// the device, while the driver's exit handlers run can crash the process (seen on Linux
+    /// with NVIDIA, #26384). A cancelled job stops at its next unit of work, so the wait is
+    /// short; the limit is for a driver call that never returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close(&self, within: std::time::Duration) -> bool {
+        self.0.shut_down();
+        let Some(worker) = &self.0._worker else {
+            return true;
+        };
+        let started = std::time::Instant::now();
+        while !worker.is_finished() {
+            if started.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
     }
 
     pub fn kind(&self) -> HostKind {

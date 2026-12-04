@@ -777,10 +777,20 @@ pub(crate) fn retry_crashed_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     let _ = (app, ui);
 }
 
-/// The app is closing normally: a setup still running did not stop it.
+/// The app is closing normally: a setup still running did not stop it, and a GPU path render
+/// still running, or just cancelled, ends before the GPU is torn down.
 pub fn close(app: &mut SolveApp) {
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         app.render_workspace.clear_setup_marker();
+    }
+    // The render worker drops a cancelled job's GPU work, and maybe the device, after the job
+    // says it is cancelled. Done while the process exits, that can crash the driver (seen on
+    // Linux with NVIDIA, #26384). Every design's session shares this one host.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let PathHost::Ready(host) = &app.render_workspace.path_host
+        && !host.close(std::time::Duration::from_secs(5))
+    {
+        log::warn!("a GPU path render was still stopping as the app closed");
     }
 }
 
