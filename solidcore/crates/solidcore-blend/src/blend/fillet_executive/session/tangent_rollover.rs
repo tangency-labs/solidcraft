@@ -704,7 +704,7 @@ fn sections(
 /// # Errors
 /// Those of the evaluations.
 #[allow(clippy::too_many_arguments)]
-fn is_ball_at(
+pub(super) fn is_ball_at(
     k: &Kernel,
     target: &Brep,
     solver: &mut SolverObject,
@@ -766,7 +766,7 @@ fn is_ball_at(
 ///
 /// # Errors
 /// Those of the domain and the evaluation.
-fn contact_at(
+pub(super) fn contact_at(
     k: &Kernel,
     offset: &crate::surface::offset_surface::OffsetSurface,
     uv: Point2,
@@ -788,7 +788,7 @@ fn contact_at(
 
 /// How `uv` on `face`'s surface classifies against the face, within `tolerance`: in it, on its
 /// boundary, or off it (`Unknown` or `Nothing`).
-fn classify(
+pub(super) fn classify(
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,
@@ -813,7 +813,7 @@ fn classify(
 }
 
 /// The section side of rail `rail` (0 the first).
-fn side_of(rail: usize) -> SrfIndex {
+pub(super) fn side_of(rail: usize) -> SrfIndex {
     if rail == 0 {
         SrfIndex::First
     } else {
@@ -822,7 +822,7 @@ fn side_of(rail: usize) -> SrfIndex {
 }
 
 /// Whether a point classified `class` lies off the face.
-fn off(class: PointClassType) -> bool {
+pub(super) fn off(class: PointClassType) -> bool {
     matches!(class, PointClassType::Unknown | PointClassType::Nothing)
 }
 
