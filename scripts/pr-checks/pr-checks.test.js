@@ -375,8 +375,8 @@ const slowdowns = (patch, extra = {}) => ({
 
 test('addedSlowdowns reads only the cases a PR newly accepts', () => {
   // A new line, with tabs and spaces between case and reason; context lines and comments do not count.
-  assert.deepEqual(pc.addedSlowdowns([slowdowns([' # header', '+ladder/04-x/012-loft\tthe exact fit costs 3x, fixes #25995', '+# a comment', '+', ' areas/old kept'])]), [
-    { case: 'ladder/04-x/012-loft', reason: 'the exact fit costs 3x, fixes #25995' },
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([' # header', '+ladder/04-x/012-loft\t3x the exact fit, fixes #25995', '+# a comment', '+', ' areas/old kept'])]), [
+    { case: 'ladder/04-x/012-loft', reason: '3x the exact fit, fixes #25995' },
   ]);
   // A reworded reason or a moved line accepts nothing new; a removed line is the list shrinking.
   assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a old words', '+areas/a new words', '-areas/b gone'])]), []);
@@ -397,11 +397,11 @@ test('addedSlowdowns reads only the cases a PR newly accepts', () => {
 
 test('checkSlowdown: the author asks, a maintainer decides with the label', async () => {
   const pr = mk(26304, 'alice', 'Fix.\n\nChanges a default: no');
-  const files = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }, slowdowns(['+ladder/04-x/012-loft exact fit, 3x slower'])];
+  const files = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }, slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
   let f = fakes(pr, { files });
-  assert.deepEqual(await pc.checkSlowdown(f), { added: [{ case: 'ladder/04-x/012-loft', reason: 'exact fit, 3x slower' }], accepted: false });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [{ case: 'ladder/04-x/012-loft', reason: '3x exact fit' }], accepted: false });
   assert.equal(f.failures.length, 1);
-  assert.match(f.failures[0], /ladder\/04-x\/012-loft — exact fit, 3x slower/);
+  assert.match(f.failures[0], /ladder\/04-x\/012-loft — 3x exact fit/);
   assert.match(f.failures[0], /`slowdown-accepted` label/);
   assert.match(f.failures[0], /cargo xtask perf/);
   // The label, added by a maintainer, is the decision: the check re-runs on `labeled` and passes.

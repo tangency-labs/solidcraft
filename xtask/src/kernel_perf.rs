@@ -1,7 +1,7 @@
 //! The speed and quality gate (#26304): the rig's cases run on two builds of `solidcraft-cli`,
 //! this change's and its base's (`main`), and the change fails on a case it made **dramatically**
 //! slower or worse. Without it, a change that made an operation 10 times slower merged green
-//! whenever its answer stayed right (#25995 and about 15 more in six weeks).
+//! whenever its answer stayed right (#25995, one of 15 reported in one month).
 //!
 //! - **Time, A/B on one machine.** Both builds run each case on the same runner. A case is over
 //!   [`SLOWDOWN_FACTOR`] times and [`SLOWDOWN_MIN_S`] seconds slower on its first run, then gets
@@ -9,23 +9,26 @@
 //!   fastest run of each still differs that much. The fastest run is the one the machine
 //!   disturbed least, so a slowdown that survives it is the change's. From
 //!   [`WARN_FACTOR`] times slower it is a warning.
-//! - **Work, exact.** How many times each kernel span ran (`work` in the results: calls into
-//!   solidcore, kernel operations, features). A count does not depend on the machine, so it is
-//!   compared on every case, fast ones too: [`WORK_FACTOR`] times as many calls and
-//!   [`WORK_MIN`] more fail.
+//! - **Work, counted.** How many times each profiler span ran (`work` in the results; `calls.solidcore`
+//!   is the calls into the kernel), the same in every run. [`WORK_FACTOR`] times as many kernel
+//!   calls and [`WORK_MIN`] more fail with a case also [`WARN_FACTOR`] times slower, which they
+//!   prove real; alone (a cheaper algorithm may make more calls) they are a warning.
 //! - **Output, exact.** The bodies' meshes must not open up (open or over-shared edges where the
-//!   base had none), fail to mesh, or turn [`DENSER_FACTOR`] times denser
-//!   ([`DENSER_MIN_TRIANGLES`] more triangles). The faces must not multiply the same way
-//!   ([`FACES_FACTOR`], [`FACES_MIN`] more).
+//!   base had none), open much further ([`OPEN_FACTOR`], [`OPEN_MIN`] more edges), leave more bodies
+//!   unmeshed, or turn [`DENSER_FACTOR`] times denser ([`DENSER_MIN_TRIANGLES`] more triangles). The
+//!   faces must not multiply the same way ([`FACES_FACTOR`], [`FACES_MIN`] more).
+//! - **Only like with like.** A case compares only when it ran to its end with the same status on
+//!   both builds: one that now passes checks it failed does more by design (reported as better),
+//!   one that now fails is the rig's own gate's (with a warning when it got slower too).
 //!
 //! A change that trades speed for something worth more says so in
-//! `tests/kernel-cases/SLOWDOWNS_ACCEPTED` (`<case> <why>`, one a line). A line only counts for
+//! `tests/kernel-cases/SLOWDOWNS_ACCEPTED` (`<case> <limit> <why>`, one a line, the limit like `3x`). A line only counts for
 //! the change that adds it: lines the base already has are the record of slowdowns accepted
 //! before.
 //!
-//! The thresholds are wide on purpose. Two runs of the same build on one machine differ by up to
-//! 1.45× on cases of 0.25 s or more, and by up to 1.18× on cases of 1 s or more (#26304, phase 0:
-//! the ladder twice, 170 cases). So a failure is a real regression, never noise. Smaller
+//! The thresholds are wide on purpose. The gate on one build against itself saw the ladder's cases
+//! of 0.25 s or more differ by at most 1.07× on a quiet machine, and 1.45× on a busy one (#26304,
+//! 170 cases). So a failure is a real regression, never noise. Smaller
 //! slowdowns add up over many changes; the nightly comparison with the best version catches
 //! those.
 
@@ -53,11 +56,16 @@ const WORK_MIN: u64 = 100;
 /// Triangles of the bodies' meshes: this many times the base's…
 const DENSER_FACTOR: f64 = 2.0;
 /// …and at least this many more.
-const DENSER_MIN_TRIANGLES: u64 = 5_000;
+const DENSER_MIN_TRIANGLES: u64 = 1_000;
 /// Faces: this many times the base's…
 const FACES_FACTOR: f64 = 2.0;
 /// …and at least this many more.
 const FACES_MIN: u64 = 10;
+/// A mesh that was already open on the base fails when its open and over-shared edges grow this
+/// many times, and by `OPEN_MIN` or more (a mesh is exact, so this is no noise allowance: it lets a
+/// known hole move without failing, and stops one that spreads).
+const OPEN_FACTOR: f64 = 2.0;
+const OPEN_MIN: u64 = 10;
 
 /// The list of slowdowns a change accepts, with their reasons.
 pub(crate) const ACCEPTED: &str = "tests/kernel-cases/SLOWDOWNS_ACCEPTED";
@@ -73,6 +81,8 @@ pub(crate) struct Finding {
     pub warns: Vec<String>,
     /// What got better (twice as fast, or fewer triangles), for the summary.
     pub better: Vec<String>,
+    /// How many times as long the case took as on the base (the fastest runs), when both timed it.
+    pub ratio: Option<f64>,
 }
 
 fn f(v: &Value, key: &str) -> Option<f64> {
@@ -105,8 +115,18 @@ fn ran(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
 }
 
+/// The two results did the same work, so their time and output compare: both ran to their end
+/// with the same status. A case that now passes the checks it failed (a model that was refused and
+/// now builds) does more work by design; one that now fails them is the rig's own gate's to grade.
+fn comparable(pr: &Value, base: &Value) -> bool {
+    ran(pr) && ran(base) && pr["status"] == base["status"]
+}
+
 /// Whether a case's first run (`pr`, `base`) asks for more runs before it can fail.
 pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
+    if !comparable(pr, base) {
+        return false;
+    }
     match (f(pr, "seconds"), f(base, "seconds")) {
         (Some(now), Some(then)) => grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S),
         _ => false,
@@ -117,12 +137,25 @@ pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
 /// run's and the confirming runs' (only the first when it needed no confirming).
 pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], base_runs: &[f64]) -> Finding {
     let mut out = Finding { case: case.to_string(), ..Finding::default() };
-    // A case that does not run to its end on both builds has no time or output to compare: its
-    // status is the rig's gate's to grade (KNOWN_FAILING, the ladder's golden).
-    if !ran(pr) || !ran(base) {
+    // A case that does not run to its end on both builds, or whose status changed, has no time or
+    // output to compare: its status is the rig's gate's to grade (KNOWN_FAILING, the ladder's
+    // golden). One that now passes is worth saying.
+    if !comparable(pr, base) {
+        if pr["status"] == "pass" && ran(base) {
+            out.better.push(format!("now passes its checks (main: {})", base["status"].as_str().unwrap_or("?")));
+        } else if pr["status"] == "fail" && base["status"] == "pass" {
+            // The rig's own gate fails it; say if it got slower too, so the author sees both
+            // (#25994: refused on 0.54.1, and 6× slower to get there).
+            if let (Some(now), Some(then)) = (fastest(pr_runs), fastest(base_runs))
+                && grew(now, then, WARN_FACTOR, SLOWDOWN_MIN_S)
+            {
+                out.warns.push(format!("now fails its checks (main: pass), and slower: {}{}", times(now, then), time_went(pr, base)));
+            }
+        }
         return out;
     }
     if let (Some(now), Some(then)) = (fastest(pr_runs), fastest(base_runs)) {
+        out.ratio = (then > 0.0).then(|| now / then);
         let confirmed = pr_runs.len() > 1;
         if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
             let runs = if confirmed { format!(", fastest of {} runs each", pr_runs.len()) } else { String::new() };
@@ -133,27 +166,46 @@ pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], bas
             out.better.push(format!("faster: {}", times(now, then)));
         }
     }
-    // Calls into the kernel, exact.
+    // Calls into the kernel: counted, so the same on every run. They are not a cost by themselves
+    // (a cheaper algorithm may make more, cheaper calls), so they fail only with a case that is
+    // also slower by the warning's factor, which they prove is no noise; or with no time to say
+    // otherwise. Otherwise they are a warning.
     if let (Some(now), Some(then)) = (u(pr, "/work/calls/solidcore"), u(base, "/work/calls/solidcore"))
         && grew(now as f64, then as f64, WORK_FACTOR, WORK_MIN as f64)
     {
-        out.fails.push(format!("more kernel calls: {now} vs {then}{}", busiest(pr, base)));
+        let message = format!("more kernel calls: {now} vs {then}{}", busiest(pr, base));
+        match out.ratio {
+            Some(r) if r < WARN_FACTOR => out.warns.push(format!("{message}, but not slower")),
+            _ => out.fails.push(message),
+        }
     }
     // The output: closed meshes stay closed, every body still meshes, no mesh much denser and no
     // body cut into many more faces.
     let (open_now, open_then) =
         (u(pr, "/mesh/open_edges").zip(u(pr, "/mesh/over_shared_edges")), u(base, "/mesh/open_edges").zip(u(base, "/mesh/over_shared_edges")));
-    if let (Some((open, over)), Some((0, 0))) = (open_now, open_then)
-        && open + over > 0
-    {
-        out.fails.push(format!("mesh no longer closed: {open} open, {over} over-shared edges (base: none)"));
+    match (open_now, open_then) {
+        (Some((open, over)), Some((0, 0))) if open + over > 0 => {
+            out.fails.push(format!("mesh no longer closed: {open} open, {over} over-shared edges (base: none)"));
+        }
+        (Some((open, over)), Some((was_open, was_over)))
+            if grew((open + over) as f64, (was_open + was_over) as f64, OPEN_FACTOR, OPEN_MIN as f64) =>
+        {
+            out.fails.push(format!("mesh more open: {open} open, {over} over-shared edges (base: {was_open} open, {was_over} over-shared)"));
+        }
+        _ => {}
     }
-    if let (Some(now), Some(0)) = (u(pr, "/mesh/unmeshed"), u(base, "/mesh/unmeshed"))
-        && now > 0
+    let (unmeshed_now, unmeshed_then) = (u(pr, "/mesh/unmeshed"), u(base, "/mesh/unmeshed"));
+    if let (Some(now), Some(then)) = (unmeshed_now, unmeshed_then)
+        && now > then
     {
-        out.fails.push(format!("{now} body(ies) no longer mesh"));
+        let was = if then == 0 { String::new() } else { format!(" (base: {then})") };
+        out.fails.push(format!("{now} body(ies) no longer mesh{was}"));
     }
-    if let (Some(now), Some(then)) = (u(pr, "/mesh/triangles"), u(base, "/mesh/triangles")) {
+    // Triangles compare only when the same bodies meshed on both: a body that meshes now and did
+    // not on the base adds its triangles by being fixed.
+    if let (Some(now), Some(then)) = (u(pr, "/mesh/triangles"), u(base, "/mesh/triangles"))
+        && unmeshed_now == unmeshed_then
+    {
         if grew(now as f64, then as f64, DENSER_FACTOR, DENSER_MIN_TRIANGLES as f64) {
             out.fails.push(format!("mesh denser: {now} triangles vs {then}"));
         } else if grew(then as f64, now as f64, DENSER_FACTOR, DENSER_MIN_TRIANGLES as f64) {
@@ -217,7 +269,7 @@ fn busiest(pr: &Value, base: &Value) -> String {
     if top.is_empty() { String::new() } else { format!(" (most: {})", top.join(", ")) }
 }
 
-/// The accepted slowdowns, `case → why`, from the list's text: one a line, `<case> <why>`, `#`
+/// The accepted slowdowns, `case → "<limit> <why>"`, from the list's text: one a line, `<case> <limit> <why>`, `#`
 /// starts a comment; a line without a reason or a case listed twice is an error.
 pub(crate) fn accepted(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
@@ -227,14 +279,38 @@ pub(crate) fn accepted(text: &str) -> Result<BTreeMap<String, String>, String> {
             continue;
         }
         let (case, why) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, w)| (c, w.trim()));
-        if why.is_empty() {
-            return Err(format!("{ACCEPTED} line {}: {case} gives no reason (`<case> <why the slowdown is worth it>`)", n + 1));
+        let Some((_, reason)) = limit(why) else {
+            return Err(format!(
+                "{ACCEPTED} line {}: {case} needs a limit and a reason: `<case> <up to how many times as slow, like 3x> <why the slowdown is worth it>`",
+                n + 1
+            ));
+        };
+        if reason.is_empty() {
+            return Err(format!("{ACCEPTED} line {}: {case} gives no reason (`<case> <limit, like 3x> <why the slowdown is worth it>`)", n + 1));
         }
         if out.insert(case.to_string(), why.to_string()).is_some() {
             return Err(format!("{ACCEPTED} line {}: {case} is listed twice", n + 1));
         }
     }
     Ok(out)
+}
+
+/// An acceptance's limit and reason: `3x the exact fit…` gives 3.0 and `the exact fit…`. The limit
+/// is how many times as slow as on the base the case may get (`1x` and up): past it, the case fails
+/// again, so an acceptance of 3× does not let 40× through.
+pub(crate) fn limit(why: &str) -> Option<(f64, &str)> {
+    let (first, rest) = why.split_once(char::is_whitespace).unwrap_or((why, ""));
+    let factor: f64 = first.strip_suffix(['x', 'X', '×'])?.parse().ok()?;
+    (factor.is_finite() && factor >= 1.0).then_some((factor, rest.trim()))
+}
+
+/// Whether an acceptance covers a failing case: it is listed, and its slowdown is within the
+/// line's limit (a line without a limit, which the list never gives, covers any).
+fn covered(f: &Finding, accepted: &BTreeMap<String, String>) -> bool {
+    accepted.get(&f.case).is_some_and(|why| match (limit(why), f.ratio) {
+        (Some((max, _)), Some(r)) => r <= max,
+        _ => true,
+    })
 }
 
 /// The acceptances that count for this change: the lines of `now` that `base` (the list as the
@@ -270,7 +346,13 @@ pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<Stri
     for f in &rows {
         let (result, what) = if !f.fails.is_empty() {
             match accepted.get(&f.case) {
-                Some(why) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
+                Some(why) if covered(f, accepted) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
+                Some(why) => {
+                    pass = false;
+                    fails += 1;
+                    let max = limit(why).map_or(String::new(), |(m, _)| format!("{m}×"));
+                    ("**FAIL**", format!("{}: past its accepted limit of {max} ({ACCEPTED})", f.fails.join("; ")))
+                }
                 None => {
                     pass = false;
                     fails += 1;
@@ -286,7 +368,7 @@ pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<Stri
         };
         let _ = writeln!(table, "| {} | {result} | {} |", f.case, what.replace('|', "/"));
     }
-    let unaccepted: Vec<&Finding> = findings.iter().filter(|f| !f.fails.is_empty() && !accepted.contains_key(&f.case)).collect();
+    let unaccepted: Vec<&Finding> = findings.iter().filter(|f| !f.fails.is_empty() && !covered(f, accepted)).collect();
     let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str())).collect();
     for c in &stale {
         pass = false;
@@ -315,7 +397,7 @@ pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<Stri
 
 /// What a failure means, in words for someone who does not know the gate: one line per kind of
 /// failure among `failing`, by the start of its message.
-const MEANINGS: [(&str, &str); 6] = [
+const MEANINGS: [(&str, &str); 7] = [
     (
         "slower",
         "**slower**: the case takes more than {SLOWDOWN_FACTOR}× as long as on main (and {SLOWDOWN_MIN_S} s more). The message names the kernel functions that took the extra time.",
@@ -329,6 +411,10 @@ const MEANINGS: [(&str, &str); 6] = [
         "**mesh no longer closed**: the result now has holes (edges with one face, or more than two). That is a worse result, not a slower one: it cannot be 3D printed or measured as a solid.",
     ),
     ("body", "**no longer meshes**: a body of the result can no longer be turned into triangles, so it cannot be shown or exported."),
+    (
+        "mesh more open",
+        "**mesh more open**: the result already had holes on main, and this change makes them far bigger ({OPEN_FACTOR}× the open edges).",
+    ),
     (
         "mesh denser",
         "**mesh denser**: the result has more than {DENSER_FACTOR}× the triangles it has on main: heavier to show, export and print, with nothing gained.",
@@ -358,7 +444,8 @@ fn explain(failing: &[&Finding]) -> String {
                 .replace("{SLOWDOWN_MIN_S}", &SLOWDOWN_MIN_S.to_string())
                 .replace("{WORK_FACTOR}", &WORK_FACTOR.to_string())
                 .replace("{DENSER_FACTOR}", &DENSER_FACTOR.to_string())
-                .replace("{FACES_FACTOR}", &FACES_FACTOR.to_string());
+                .replace("{FACES_FACTOR}", &FACES_FACTOR.to_string())
+                .replace("{OPEN_FACTOR}", &OPEN_FACTOR.to_string());
             let _ = writeln!(md, "- {meaning}");
         }
     }
@@ -374,7 +461,7 @@ fn explain(failing: &[&Finding]) -> String {
          2. Look in the functions the message names, fix the cause and push: the check runs again. Re-running CI without a change \
          gives the same result, as each failure is already confirmed.\n\
          3. If the slowdown is the point of your change (an exact result where an approximate one was, a model that used to be refused), \
-         add `<case> <why>` to `{ACCEPTED}` and say why in the pull request. That line is a request: a maintainer decides, \
+         add `<case> <limit> <why>` to `{ACCEPTED}` (the limit is how many times as slow it may get, like `3x`) and say why in the pull request. That line is a request: a maintainer decides, \
          and adds the `slowdown-accepted` label if they agree. Nothing else is needed from you.\n\n\
          More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
     );
@@ -441,7 +528,19 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
             let _ = writeln!(file, "{md}");
         }
     }
-    if pass { Ok(md) } else { Err(md) }
+    enforce(md, pass, std::env::var("KERNEL_PERF_GATE").ok().as_deref())
+}
+
+/// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
+/// rollout that reports before it blocks) passes a failing verdict, saying so; anything else fails it.
+pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<String, String> {
+    match (pass, mode) {
+        (true, _) => Ok(md),
+        (false, Some("warn")) => {
+            Ok(format!("{md}\n_The gate is in its warning-only rollout (KERNEL_PERF_GATE=warn): this would fail the check, and does not yet._\n"))
+        }
+        (false, _) => Err(md),
+    }
 }
 
 /// `cargo xtask perf`: the gate before pushing, as CI runs it. Picks the rig areas this change
@@ -659,7 +758,7 @@ pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, Stri
     let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
     findings
         .iter()
-        .filter(|f| !f.fails.is_empty() && !accepted.contains_key(&f.case))
+        .filter(|f| !f.fails.is_empty() && !covered(f, accepted))
         .map(|f| {
             // A property (the title) also escapes the colon and the comma that end it.
             let title = escape(&format!("Speed and quality gate: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
@@ -787,7 +886,7 @@ echo 'RESULT'
         assert!(v.contains("| ladder/01-primitives/001-box | **FAIL** | mesh no longer closed: 4 open"), "{v}");
         assert!(v.contains("| ladder/01-primitives/002-cylinder | **FAIL** |"), "{v}");
         assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("2", "2"), "an exact failure needs no confirming");
-        let both = "ladder/01-primitives/001-box the mesh is open on purpose\nladder/01-primitives/002-cylinder likewise\n";
+        let both = "ladder/01-primitives/001-box 1x the mesh is open on purpose\nladder/01-primitives/002-cylinder 1x likewise\n";
         let (v, ..) = run("accepted", &open, &json!({}), both, "");
         let v = v.unwrap();
         assert!(v.contains("2 accepted"), "{v}");
@@ -795,10 +894,10 @@ echo 'RESULT'
         let (v, ..) = run("history", &open, &json!({}), both, both);
         assert!(v.unwrap_err().contains("**FAIL**"));
         // An acceptance the change does not need fails, so the list holds only what it needs.
-        let (v, ..) = run("needless", &json!({}), &json!({}), "ladder/01-primitives/001-box no reason left\n", "");
+        let (v, ..) = run("needless", &json!({}), &json!({}), "ladder/01-primitives/001-box 2x no reason left\n", "");
         assert!(v.unwrap_err().contains("not slower or worse: remove its line"));
         // An acceptance of no case at all fails too.
-        let (v, ..) = run("typo", &json!({}), &json!({}), "ladder/01-primitives/999-none why\n", "");
+        let (v, ..) = run("typo", &json!({}), &json!({}), "ladder/01-primitives/999-none 2x why\n", "");
         assert!(v.unwrap_err().contains("which is not a case under tests/kernel-cases/"));
         // Crashed on this build: nothing to compare, and the base is not run for it.
         let (v, pr_runs, base_runs) = run("crash", &json!({"status": "crash"}), &json!({}), "", "");
@@ -890,16 +989,16 @@ echo 'RESULT'
         assert!(fails(case(2.0001, 10, 100, 6), case(1.0, 10, 100, 6)));
         assert!(fails(case(0.45, 10, 100, 6), case(0.2, 10, 100, 6)));
         assert!(!fails(case(0.449, 10, 100, 6), case(0.2, 10, 100, 6)));
-        // Kernel calls: more than 2x, and 100 or more.
-        assert!(!fails(case(1.0, 200, 100, 6), case(1.0, 100, 100, 6)));
-        assert!(fails(case(1.0, 201, 100, 6), case(1.0, 100, 100, 6)));
-        assert!(fails(case(1.0, 150, 100, 6), case(1.0, 50, 100, 6)));
-        assert!(!fails(case(1.0, 149, 100, 6), case(1.0, 50, 100, 6)));
-        // Triangles: more than 2x, and 5,000 or more.
+        // Kernel calls: more than 2x, and 100 or more (with the case 1.3x slower, which they confirm).
+        assert!(!fails(case(1.3, 200, 100, 6), case(1.0, 100, 100, 6)));
+        assert!(fails(case(1.3, 201, 100, 6), case(1.0, 100, 100, 6)));
+        assert!(fails(case(1.3, 150, 100, 6), case(1.0, 50, 100, 6)));
+        assert!(!fails(case(1.3, 149, 100, 6), case(1.0, 50, 100, 6)));
+        // Triangles: more than 2x, and 1,000 or more (a fine thread counts about 3,500 at 0.1 mm).
         assert!(!fails(case(1.0, 10, 10_000, 6), case(1.0, 10, 5_000, 6)));
         assert!(fails(case(1.0, 10, 10_001, 6), case(1.0, 10, 5_000, 6)));
-        assert!(fails(case(1.0, 10, 6_000, 6), case(1.0, 10, 1_000, 6)));
-        assert!(!fails(case(1.0, 10, 5_999, 6), case(1.0, 10, 1_000, 6)));
+        assert!(fails(case(1.0, 10, 1_999, 6), case(1.0, 10, 900, 6)));
+        assert!(!fails(case(1.0, 10, 1_899, 6), case(1.0, 10, 900, 6)));
         // Faces: more than 2x, and 10 or more.
         assert!(fails(case(1.0, 10, 100, 16), case(1.0, 10, 100, 6)));
         assert!(!fails(case(1.0, 10, 100, 15), case(1.0, 10, 100, 6)));
@@ -917,7 +1016,7 @@ echo 'RESULT'
         let old = json!({"status": "pass", "seconds": 1.0, "measured": {"faces": 6}});
         let mut open = case(1.0, 100_000, 900_000, 6);
         open["mesh"]["open_edges"] = json!(7);
-        assert_eq!(cmp(&open, &old), Finding { case: "a/x".into(), ..Finding::default() });
+        assert_eq!(cmp(&open, &old), Finding { case: "a/x".into(), ratio: Some(1.0), ..Finding::default() });
         assert_eq!(cmp(&case(3.0, 10, 100, 6), &old).fails.len(), 1);
         assert_eq!(cmp(&case(1.0, 10, 100, 30), &old).fails, ["more faces: 30 vs 6"]);
         // A result with no time at all compares no time.
@@ -948,13 +1047,13 @@ echo 'RESULT'
     /// The list reads comments, blank lines, tabs and Windows line ends.
     #[test]
     fn the_accepted_list_reads_any_layout() {
-        let list = "# c\r\n\r\n  ladder/a/b\tthe reason, with words\r\n# another\nareas/x  two  spaces\n";
+        let list = "# c\r\n\r\n  ladder/a/b\t3x the reason, with words\r\n# another\nareas/x  1.5×  two  spaces\n";
         let got = accepted(list).unwrap();
-        assert_eq!(got.get("ladder/a/b").map(String::as_str), Some("the reason, with words"));
-        assert_eq!(got.get("areas/x").map(String::as_str), Some("two  spaces"));
+        assert_eq!(got.get("ladder/a/b").map(String::as_str), Some("3x the reason, with words"));
+        assert_eq!(got.get("areas/x").map(String::as_str), Some("1.5×  two  spaces"));
         assert_eq!(got.len(), 2);
         assert!(accepted("").unwrap().is_empty());
-        assert!(new_acceptances("a/x why\n", "a/x").is_err(), "a base list with a bad line is an error too");
+        assert!(new_acceptances("a/x 2x why\n", "a/x").is_err(), "a base list with a bad line is an error too");
     }
 
     /// The verdict's summary counts every kind once.
@@ -1110,6 +1209,112 @@ echo 'RESULT'
         assert!(pass && !md.contains("Why"), "{md}");
     }
 
+    /// A fix is never failed for doing more: a case that was refused or failed its checks on main
+    /// and passes now is reported as better, whatever its time and output; one that breaks is the
+    /// rig's own gate's. Neither asks for confirming runs.
+    #[test]
+    fn a_case_whose_status_changed_is_not_compared() {
+        let mut refused = case(0.1, 5, 0, 0);
+        refused["status"] = json!("fail");
+        let builds = case(5.0, 500, 90_000, 50);
+        let fixed = cmp(&builds, &refused);
+        assert!(fixed.fails.is_empty() && fixed.warns.is_empty(), "{fixed:?}");
+        assert_eq!(fixed.better, ["now passes its checks (main: fail)"]);
+        assert!(!needs_confirming(&builds, &refused));
+        // Broken by the change: the rig fails it; nothing is compared, and no confirming runs.
+        let broke = cmp(&refused, &builds);
+        assert_eq!(broke, Finding { case: "a/x".into(), ..Finding::default() });
+        assert!(!needs_confirming(&refused, &builds));
+        // Broken and slower (#25994: refused, and 6.4x slower to get there): a warning says both.
+        let mut slow_refusal = case(22.7, 5, 0, 0);
+        slow_refusal["status"] = json!("fail");
+        let f = cmp(&slow_refusal, &case(3.5, 5, 100, 16));
+        assert!(f.fails.is_empty(), "{f:?}");
+        assert_eq!(f.warns.len(), 1);
+        assert!(f.warns[0].starts_with("now fails its checks (main: pass), and slower: 22.70 s vs 3.50 s (6.5×)"), "{f:?}");
+    }
+
+    /// A mesh already open on main fails when its holes spread (2× and 10 more edges), not when
+    /// they move; more bodies that no longer mesh fail; triangles of a body meshed only now do not.
+    #[test]
+    fn an_open_or_unmeshed_base_still_guards_its_mesh() {
+        let with = |open: u64, unmeshed: u64, triangles: u64| {
+            let mut r = case(1.0, 10, triangles, 6);
+            r["mesh"]["open_edges"] = json!(open);
+            r["mesh"]["unmeshed"] = json!(unmeshed);
+            r
+        };
+        assert_eq!(cmp(&with(30, 0, 100), &with(4, 0, 100)).fails, ["mesh more open: 30 open, 0 over-shared edges (base: 4 open, 0 over-shared)"]);
+        assert!(cmp(&with(13, 0, 100), &with(4, 0, 100)).fails.is_empty(), "below 10 more edges");
+        assert!(cmp(&with(8, 0, 100), &with(4, 0, 100)).fails.is_empty(), "not past 2x");
+        assert!(cmp(&with(4, 0, 100), &with(30, 0, 100)).fails.is_empty());
+        assert_eq!(cmp(&with(0, 3, 100), &with(0, 1, 100)).fails, ["3 body(ies) no longer mesh (base: 1)"]);
+        // The body that did not mesh on main meshes now: its triangles are not a denser mesh.
+        let fixed = cmp(&with(0, 0, 90_000), &with(0, 1, 100));
+        assert!(fixed.fails.is_empty(), "{fixed:?}");
+        // The kinds of failure explain themselves.
+        let f = Finding { case: "a/b".into(), fails: vec!["mesh more open: 30 open".into()], ..Finding::default() };
+        assert!(explain(&[&f]).contains("**mesh more open**: the result already had holes on main"));
+    }
+
+    /// A limit is a number of times, `x` or `×`, one or more; anything else is no limit.
+    #[test]
+    fn an_acceptance_limit_reads_only_a_factor() {
+        assert_eq!(limit("3x the exact fit"), Some((3.0, "the exact fit")));
+        assert_eq!(limit("1.5×  two words"), Some((1.5, "two words")));
+        assert_eq!(limit("10X"), Some((10.0, "")));
+        for bad in ["", "x why", "0.5x why", "-2x why", "infx why", "NaNx why", "3 why", "3xwhy", "three-x why", "the reason 3x"] {
+            assert_eq!(limit(bad), None, "{bad}");
+        }
+    }
+
+    /// An acceptance lets its case be as slow as its limit and no slower: past it, the case fails
+    /// again, saying so, and the author is told how to see it.
+    #[test]
+    fn an_acceptance_covers_only_up_to_its_limit() {
+        let slow = |ratio: f64| Finding { case: "a/x".into(), fails: vec!["slower".into()], ratio: Some(ratio), ..Finding::default() };
+        let ok = BTreeMap::from([("a/x".to_string(), "4x the exact fit".to_string())]);
+        assert!(verdict("a", &[slow(3.9)], &ok, 1).1);
+        assert!(verdict("a", &[slow(4.0)], &ok, 1).1, "the limit itself is accepted");
+        let (md, pass) = verdict("a", &[slow(40.0)], &ok, 1);
+        assert!(!pass);
+        assert!(md.contains("past its accepted limit of 4×"), "{md}");
+        assert!(md.contains("1. See it on your machine"), "{md}");
+        assert_eq!(annotations(&[slow(40.0)], &ok).len(), 1);
+        assert!(annotations(&[slow(3.0)], &ok).is_empty());
+        // A failure with no time to compare (a worse output) is covered by the line alone.
+        let open = Finding { case: "a/x".into(), fails: vec!["mesh no longer closed".into()], ..Finding::default() };
+        assert!(verdict("a", &[open], &ok, 1).1);
+    }
+
+    /// More kernel calls fail with a slowdown they prove real, and only warn when the case is not
+    /// slower: a cheaper algorithm may make more, cheaper calls.
+    #[test]
+    fn more_calls_fail_only_with_a_slowdown() {
+        let calls = |seconds: f64| cmp(&case(seconds, 500, 100, 6), &case(1.0, 100, 100, 6));
+        assert_eq!(calls(1.0).fails, Vec::<String>::new());
+        assert_eq!(calls(1.0).warns.len(), 1);
+        assert!(calls(1.0).warns[0].ends_with(", but not slower"), "{:?}", calls(1.0).warns);
+        assert!(calls(0.5).fails.is_empty(), "faster with more calls is no failure");
+        // From the warning's factor on, the calls prove the slowdown: a failure.
+        assert!(calls(1.3).fails.iter().any(|m| m.starts_with("more kernel calls")));
+        // No time on one side: the calls alone decide.
+        let mut timeless = case(1.0, 500, 100, 6);
+        timeless.as_object_mut().unwrap().remove("seconds");
+        assert!(cmp(&timeless, &case(1.0, 100, 100, 6)).fails.iter().any(|m| m.starts_with("more kernel calls")));
+    }
+
+    /// The rollout mode passes a failing verdict and says so; any other mode, or none, fails it.
+    #[test]
+    fn the_warning_only_rollout_reports_without_failing() {
+        assert_eq!(enforce("ok".into(), true, Some("warn")), Ok("ok".into()));
+        let warned = enforce("bad".into(), false, Some("warn")).unwrap();
+        assert!(warned.starts_with("bad") && warned.contains("warning-only rollout"), "{warned}");
+        assert_eq!(enforce("bad".into(), false, None), Err("bad".into()));
+        assert_eq!(enforce("bad".into(), false, Some("fail")), Err("bad".into()));
+        assert_eq!(enforce("bad".into(), false, Some("WARN ")), Err("bad".into()), "only the exact word");
+    }
+
     #[test]
     fn the_plan_gives_its_shards() {
         assert_eq!(shards("shards=[\"booleans\", \"ladder\"]\nbuild=true\n").unwrap(), ["booleans", "ladder"]);
@@ -1120,7 +1325,7 @@ echo 'RESULT'
     #[test]
     fn the_same_build_finds_nothing() {
         let b = case(3.0, 500, 20_000, 40);
-        assert_eq!(cmp(&b, &b), Finding { case: "a/x".into(), ..Finding::default() });
+        assert_eq!(cmp(&b, &b), Finding { case: "a/x".into(), ratio: Some(1.0), ..Finding::default() });
         // Within the noise measured in phase 0 (up to 1.45× between two runs of one build).
         let noisy = case(3.0 * 1.29, 500, 20_000, 40);
         assert!(cmp(&noisy, &b).fails.is_empty() && cmp(&noisy, &b).warns.is_empty());
@@ -1157,15 +1362,16 @@ echo 'RESULT'
 
     #[test]
     fn more_kernel_calls_fail_with_where_they_are() {
+        // Slower by the warning's factor too: the calls prove it is no noise.
         let base = case(0.01, 100, 100, 6);
-        let mut pr = case(0.01, 400, 100, 6);
+        let mut pr = case(0.02, 400, 100, 6);
         pr["work"]["spans"] = json!({"solidcore smlib_boolean": 350, "solidcore check": 50, "kernel boolean": 3});
         let f = cmp(&pr, &base);
         assert_eq!(f.fails, ["more kernel calls: 400 vs 100 (most: smlib_boolean 350 vs 100, check 50 vs 0)"]);
         // Twice as many but fewer than WORK_MIN more: a small case's change, not a blow-up.
         assert!(cmp(&case(0.01, 30, 100, 6), &case(0.01, 10, 100, 6)).fails.is_empty());
         // No counts (a build without the profiler): nothing to compare.
-        let mut bare = case(0.01, 400, 100, 6);
+        let mut bare = case(0.02, 400, 100, 6);
         bare["work"] = Value::Null;
         assert!(cmp(&bare, &base).fails.is_empty());
     }
@@ -1213,14 +1419,16 @@ echo 'RESULT'
 
     #[test]
     fn the_accepted_list_needs_a_reason_each_and_counts_only_new_lines() {
-        let list = "# header\nladder/06/018-x the thread is now exact, 2x slower\n";
-        assert_eq!(accepted(list).unwrap().get("ladder/06/018-x").map(String::as_str), Some("the thread is now exact, 2x slower"));
-        assert!(accepted("a/x\n").unwrap_err().contains("gives no reason"));
-        assert!(accepted("a/x one\na/x two\n").unwrap_err().contains("listed twice"));
+        let list = "# header\nladder/06/018-x 3x the thread is now exact\n";
+        assert_eq!(accepted(list).unwrap().get("ladder/06/018-x").map(String::as_str), Some("3x the thread is now exact"));
+        assert!(accepted("a/x\n").unwrap_err().contains("needs a limit and a reason"));
+        assert!(accepted("a/x the reason but no limit\n").unwrap_err().contains("needs a limit and a reason"));
+        assert!(accepted("a/x 3x\n").unwrap_err().contains("gives no reason"));
+        assert!(accepted("a/x 2x one\na/x 2x two\n").unwrap_err().contains("listed twice"));
         // A line the base has is history; a new or changed line counts.
         assert!(new_acceptances(list, list).unwrap().is_empty());
         assert_eq!(new_acceptances(list, "").unwrap().len(), 1);
-        assert_eq!(new_acceptances("a/x newer reason\n", "a/x old reason\n").unwrap().len(), 1);
+        assert_eq!(new_acceptances("a/x 2x newer reason\n", "a/x 2x old reason\n").unwrap().len(), 1);
     }
 
     #[test]

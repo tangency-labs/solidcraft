@@ -205,29 +205,35 @@ job runs for this check on any change to `crates/engine/src/cmd/`, a recipe or `
 
 A case can keep its right answer and still get much worse: 10 times slower, or with a mesh 15
 times as dense and no longer closed (#25995). The rig grades answers, so such a change merged
-green; about 15 did in six weeks (#26304). On pull requests and merge groups, the rig also runs
-every case of its areas, and the ladder, on the **base's build** (the main commit the change is
-merged onto; the build job builds both) and compares the two (`xtask/src/kernel_perf.rs`):
+green; 15 were reported in one month (#26304). On pull requests and merge groups, the rig also
+runs every case of its areas, and the ladder, on the **base's build** (the main commit the change
+is merged onto; the build job builds both) and compares the two (`xtask/src/kernel_perf.rs`):
 
 | A case fails when the change makes it | Measured |
 |---|---|
 | more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on each build, alternating, and fails only when the fastest runs still differ that much |
-| call into the kernel 2× as often, and 100 calls more | `work`: how many times each kernel span ran (calls into solidcore, kernel operations), counted by the profiler; exact, whatever the machine |
-| open its mesh, or leave a body unmeshed | `mesh`: each body's mesh at 0.01 mm chord, its open and over-shared edges, where the base had none |
-| 2× as dense (and 5,000 triangles more), or 2× the faces (and 10 more) | `mesh.triangles`, `measured.faces` |
+| open its mesh (closed on the base), its holes 2× as many edges and 10 more, or more bodies unmeshed | `mesh`: each body's mesh (at the case's `tolerance.mesh_mm`, else 0.01 mm when it asks for `watertight`, else 0.1 mm), its open and over-shared edges |
+| 2× as dense (and 1,000 triangles more), or 2× the faces (and 10 more) | `mesh.triangles` (when the same bodies meshed on both), `measured.faces` |
+| call into the kernel 2× as often (and 100 calls more) **and** be 1.3× slower | `work`: how many times each profiler span ran; `calls.solidcore` is the calls into the kernel. The counts are the same in every run, so they prove a slowdown real; more calls alone (a cheaper algorithm may make more) is a warning |
 
-From 1.3× slower (and 0.25 s more) it is a warning; a case 2× faster or with a mesh half as dense
-is reported as better. The verdict goes to the shard's job summary, every case's numbers to
-`perf.json` beside `results.json`.
+From 1.3× slower (and 0.25 s more) it is a warning; a case 2× faster or with a mesh half as dense,
+or one that now passes checks it failed, is reported as better. A case whose status changed is not
+compared: one that now fails is the rig's own gate's, and one that now passes does more by design.
+Every failure says where the time or the calls went, what it means and what to do; the verdict goes
+to the shard's job summary and, on GitHub, an annotation per case; every case's numbers go to
+`perf.json` beside `results.json`. The repository variable `KERNEL_PERF_GATE=warn` reports without
+failing, for a rollout.
 
-The thresholds are far outside the noise. Two runs of one build on one machine differed by up to
-1.45× on the ladder's cases of 0.25 s or more, and by up to 1.18× on those of 1 s or more (170
-cases, #26304). So a failure is the change's, not the runner's. Smaller slowdowns are left to a
-comparison with the best version over many changes.
+The thresholds are far outside the noise. The gate on one build against itself, on a quiet
+machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
+by at most 1.45× on a machine busy with other work (170 cases, #26304). So a failure is the
+change's, not the runner's. Smaller slowdowns are left to a comparison with the best version over
+many changes.
 
 **A slowdown worth its price** (an exact result where an approximate one was, a case that used to
-be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <why>`, one line a
-case. The line is the author's request; **a maintainer decides**, as they decide what goes into
+be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <limit> <why>`, one
+line a case, where the limit is how many times as slow the case may get (`3x`): past it, it fails
+again. The line is the author's request; **a maintainer decides**, as they decide what goes into
 main: the PR checks fail a pull request that adds a line until a maintainer adds the
 `slowdown-accepted` label (the check re-runs when the label is added, and fails again if it is
 taken off). A line counts only for the change that adds it (the gate compares the list with the base's);

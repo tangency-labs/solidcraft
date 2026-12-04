@@ -59,6 +59,10 @@ fn scratch(area: &str, name: &str) -> Result<String, String> {
 
 /// Chord tolerance of the mesh a `watertight` case is checked on (mm).
 const MESH_TOL: f64 = 0.01;
+/// Chord tolerance of the mesh counted in `mesh` for a case that does not ask for `watertight` and
+/// names no `tolerance.mesh_mm` (mm). Two builds are compared on the same tolerance, so it only has
+/// to show a mesh opening up or growing many times; 0.01 mm costs a fine thread a second or more.
+const TALLY_TOL: f64 = 0.1;
 
 /// The meshes of a case's bodies, summed: how many triangles they have, their open and
 /// over-shared edges (as `open_edges` counts them) and how many bodies could not be meshed.
@@ -899,7 +903,10 @@ fn check_case_in(
         // Every body's mesh, graded by `watertight` where the case asks and always counted in
         // `mesh`: how dense the output is and whether it is closed, which a comparison of two
         // builds reads (a mesh that turns 15 times denser or opens up is a regression, #25995).
-        let tol = want["tolerance"]["mesh_mm"].as_f64().unwrap_or(MESH_TOL);
+        // One mesh serves both, at the case's tolerance, else the watertight check's, else a
+        // coarser one that is enough to compare.
+        let default_tol = if want["watertight"].as_bool() == Some(true) { MESH_TOL } else { TALLY_TOL };
+        let tol = want["tolerance"]["mesh_mm"].as_f64().unwrap_or(default_tol);
         let meshed = b.body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(tol)).map(|mesh| {
             let (open, over) = open_edges(&mesh.positions, &mesh.triangles, want["tolerance"]["weld_mm"].as_f64().unwrap_or(1e-4));
             (mesh.triangles.len(), open, over)
@@ -1211,6 +1218,31 @@ mod tests {
         if solidcraft_engine::profile::COMPILED {
             assert!(r["work"]["calls"].is_object() && r["work"]["spans"].is_object(), "{r}");
         }
+    }
+
+    /// The mesh counted for a case is at the case's own tolerance when it names one, at the
+    /// watertight check's when it asks for one (one mesh serves both), and coarser otherwise, so
+    /// counting costs little: the same cylinder gives fewer triangles without `watertight`.
+    #[test]
+    fn the_counted_mesh_is_coarse_unless_the_case_asks() {
+        let root = std::env::temp_dir().join(format!("kc-tally-{}", std::process::id()));
+        let triangles = |name: &str, want: Value| {
+            let dir = case_dir(
+                &root,
+                name,
+                &json!({"commands": [{"command": "solid.cylinder", "params": {"base": [0, 0, 0], "radius": 20, "height": 10}}]}),
+            );
+            std::fs::write(format!("{dir}/expected.json"), want.to_string()).unwrap();
+            let r = check_case(&dir, None, solidcraft_engine::kernel::Validation::default(), None);
+            assert_eq!(r["mesh"]["open_edges"], 0, "{r}");
+            r["mesh"]["triangles"].as_u64().unwrap()
+        };
+        let coarse = triangles("coarse", json!({"source": "analytic", "faces": 3}));
+        let watertight = triangles("watertight", json!({"source": "analytic", "faces": 3, "watertight": true}));
+        let named = triangles("named", json!({"source": "analytic", "faces": 3, "tolerance": {"mesh_mm": 0.1}}));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(coarse < watertight, "{coarse} vs {watertight}");
+        assert_eq!(named, coarse, "0.1 mm named is the default's 0.1 mm");
     }
 
     #[test]

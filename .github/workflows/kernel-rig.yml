@@ -230,16 +230,21 @@ jobs:
       # The speed and quality gate's base: the main commit the pull request is merged onto (HEAD~1
       # of the merge), or a merge group's base. Built first, in this same checkout, so the warm
       # build directory serves both builds: this one rebuilds what main changed since the disk's
-      # tree, and the next only what the change itself touches. A base that does not build leaves
-      # the gate out of this run (with a warning) rather than failing the change for it.
+      # tree, and the next only what the change itself touches. A base that does not build, fetch or
+      # check out leaves the gate out of this run (with a warning) rather than failing the change for
+      # it; whatever happens, the checkout goes back to the change (the trap, and the next step checks).
       - name: Build the base's CLI (release), for the speed and quality gate
         if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        continue-on-error: true
         env:
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event.merge_group.base_sha }}
         run: |
           head=$(git rev-parse HEAD)
-          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          git checkout -q --detach "$BASE_SHA"
+          echo "CHANGE_HEAD=$head" >> "$GITHUB_ENV"
+          trap 'git checkout -q --detach "$head"' EXIT
+          warn() { echo "::warning::The speed and quality gate is left out of this run: $1"; exit 0; }
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA" || warn "the base ($BASE_SHA) could not be fetched"
+          git checkout -q --detach "$BASE_SHA" || warn "the base ($BASE_SHA) could not be checked out"
           if cargo build --release --locked -p solidcraft-cli; then
             mkdir -p "$RUNNER_TEMP/bin/base"
             cp target/release/solidcraft-cli "$RUNNER_TEMP/bin/base/"
@@ -247,11 +252,12 @@ jobs:
             git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$RUNNER_TEMP/bin/base/SLOWDOWNS_ACCEPTED" 2>/dev/null \
               || : > "$RUNNER_TEMP/bin/base/SLOWDOWNS_ACCEPTED"
           else
-            echo "::warning::The base ($BASE_SHA) did not build: the speed and quality gate is left out of this run"
+            warn "the base ($BASE_SHA) did not build"
           fi
-          git checkout -q --detach "$head"
       - name: Build the CLI (release) and the rig's runner
         run: |
+          # The change, never the base: the step above returns to it, and this makes sure.
+          if [ -n "${CHANGE_HEAD:-}" ] && [ "$(git rev-parse HEAD)" != "$CHANGE_HEAD" ]; then git checkout -q --detach "$CHANGE_HEAD"; fi
           cargo build --release --locked -p solidcraft-cli
           cargo build --locked -p xtask
       # A tar keeps the executable bits, which an artifact drops. xtask finds the repository from
@@ -319,6 +325,9 @@ jobs:
       - name: Run the cases against the known-failing list (the ladder against its golden)
         env:
           AREAS: ${{ matrix.group.areas }}
+          # `warn` (a repository variable) reports the speed and quality gate without failing, for
+          # a rollout that watches before it blocks; unset, the gate fails what it finds.
+          KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
         run: |
           # The speed and quality gate, when the build job built the base (target/base/).
           perf=()
