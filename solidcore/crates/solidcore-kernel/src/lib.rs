@@ -62,6 +62,7 @@ pub mod mass;
 pub mod mesh_reduce;
 pub mod nurbs;
 pub mod offset;
+pub mod open_direction;
 pub mod primitive;
 pub mod prism;
 pub mod profile;
