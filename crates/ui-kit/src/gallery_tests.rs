@@ -1862,11 +1862,12 @@ pub const ELEMENTS: &[Element] = &[
                     current: "One",
                     current_value: "one",
                     hint: "Search",
-                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None }],
+                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None, ..Default::default() }],
                     custom: true,
                     note: None,
                     open_group: None,
                     enabled: true,
+                    ..Default::default()
                 },
             );
         });

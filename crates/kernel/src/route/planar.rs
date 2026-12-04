@@ -1,5 +1,5 @@
 //! The router's planar helpers ([`solidcraft_kernel_api::Planar`]), as `solidcraft_kernel::planar`:
-//! the arcs a sketch tool draws from its picks, the side of a sketch curve a region lies on, the turn
+//! the arcs a sketch tool draws from its picks, the circle a curve drawn as short lines lies on, the side of a sketch curve a region lies on, the turn
 //! between two path directions, a frame section's corners, paper strokes and the runs a round-joined
 //! line is stroked in, where a board's drilled hole reaches, whether a path runs through a
 //! profile's inside, and a sketch plane's normal and points
@@ -71,6 +71,18 @@ pub fn on_line(p: [f64; 2], origin: [f64; 2], dir: [f64; 2], tol: f64) -> bool {
 pub fn circumcentre(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
         Which::Solidcore => Solidcore.circumcentre(a, b, c),
+    }
+}
+
+/// The circle the short lines `lines` (each its two ends) all lie on, as a curve drawn as its
+/// chords does, such as a spline edge on paper: its centre and radius. `None` unless there are
+/// at least three lines, every end lies on one circle within `tol` times one more than the
+/// lines' span, and no line is longer than the radius, so that a few lines meeting at corners
+/// on one circle are no arc.
+#[must_use]
+pub fn lines_on_circle(lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)> {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.lines_on_circle(lines, tol),
     }
 }
 
@@ -241,6 +253,9 @@ mod tests {
     fn routed_planar_helpers_are_solidcores() {
         let (a, b, c) = ([0.0, 0.0], [4.0, 0.0], [2.0, 2.0]);
         assert_eq!(circumcentre(a, b, c), sketch_arc::circumcentre(a, b, c));
+        let arc = [[[5.0, 0.0], [4.0, 3.0]], [[4.0, 3.0], [3.0, 4.0]], [[3.0, 4.0], [0.0, 5.0]]];
+        assert_eq!(lines_on_circle(&arc, 1e-9), sketch_arc::lines_on_circle(&arc, 1e-9));
+        assert!(lines_on_circle(&arc, 1e-9).is_some_and(|(centre, r)| distance(centre, a) < 1e-9 && (r - 5.0).abs() < 1e-9));
         assert_eq!(three_point_circle(a, b, c), sketch_arc::three_point_circle(a, b, c));
         assert_eq!(arc_third_point(a, b, c, Some(3.0), None), sketch_arc::arc_third_point(a, b, c, Some(3.0), None));
         assert_eq!(tangent_arc_centre(a, b, [0.0, 1.0]), sketch_arc::tangent_arc_centre(a, b, [0.0, 1.0]));

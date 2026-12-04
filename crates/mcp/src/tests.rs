@@ -634,7 +634,10 @@ fn handshake_and_tools_list() {
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 
     let res = call(&mut s, 5, "resources/list", json!({}));
-    assert_eq!(res["result"]["resources"].as_array().unwrap().len(), 2);
+    let resources = res["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 3, "{res}");
+    let uris: Vec<&str> = resources.iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert!(uris.contains(&"solidcraft://selection"), "{uris:?}");
     let d = call(&mut s, 6, "resources/read", json!({"uri": "solidcraft://design"}));
     assert!(d["result"]["contents"][0]["text"].as_str().unwrap().contains("timeline"));
     assert_eq!(call(&mut s, 7, "resources/read", json!({"uri": "solidcraft://nope"}))["error"]["code"], -32002);
@@ -6399,6 +6402,57 @@ fn every_reply_carries_the_selection_and_none_when_nothing_is_selected() {
     tool(&mut s, "execute", json!({"command": "select.set", "params": {"items": []}}));
     let r = raw_tool(&mut s, "list_commands", json!({}));
     assert_eq!(r["result"]["content"].as_array().unwrap().len(), 1, "{r}");
+}
+
+/// `solidcraft://selection` reads `document.selection`, and bridged tool replies automatically
+/// carry picked Assistant composer context returned by `document.selection`.
+#[test]
+fn selection_resource_and_bridged_tool_calls_expose_picked_composer_context() {
+    let mut s = server();
+    let empty_res = call(&mut s, 1, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let empty_json: Value = serde_json::from_str(empty_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(empty_json, json!({"selection": null}), "{empty_json}");
+
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box1"}}));
+    tool(&mut s, "execute", json!({"command": "select.set", "params": {"items": [{"type": "body", "name": "Box1"}]}}));
+    let body_res = call(&mut s, 2, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let body_json: Value = serde_json::from_str(body_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body_json["selection"].as_str().is_some_and(|t| t.contains("Bodies:\n- Box1")), "{body_json}");
+
+    let picked_block = "Picked context in Assistant composer:\n[Selected in SolidCraft when this message was sent: 1 item(s).]\n«1: Flat face · Box1»\nElements:\n- Flat face · Box1: name F1, planar, index 0";
+    let picked_json = json!([
+        {
+            "id": 1,
+            "label": "Flat face · Box1",
+            "items": [{"label": "Flat face · Box1", "detail": "name F1, planar, index 0", "names": ["F1"]}],
+        }
+    ]);
+    let (addr, _seen) = scripted_app({
+        let picked_json = picked_json.clone();
+        move |req| match req["method"].as_str() {
+            Some("mcp.options") => json!({"ok": true, "result": {"compact": false}}),
+            Some("document.selection") => json!({
+                "ok": true,
+                "result": {
+                    "selection": picked_block,
+                    "picked_context": picked_json,
+                }
+            }),
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let mut bridged = Server::new(Box::new(remote));
+
+    let reply = raw_tool(&mut bridged, "new_design", json!({}));
+    let content = reply["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{reply}");
+    assert_eq!(content[1]["text"], picked_block, "{reply}");
+
+    let res = call(&mut bridged, 3, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let parsed: Value = serde_json::from_str(res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["selection"], picked_block, "{parsed}");
+    assert_eq!(parsed["picked_context"], picked_json, "{parsed}");
 }
 
 /// The server's instructions tell the agent to use the selection it is sent.
