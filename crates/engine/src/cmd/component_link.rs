@@ -1386,6 +1386,9 @@ struct SourceProperties {
     threads: Vec<solidcraft_doc::ThreadInfo>,
     /// The design shows this body hidden: Insert Design places it hidden too (#25107).
     hidden: bool,
+    /// Names of the browser body groups from the top of the body's component folder down to the
+    /// group holding it (empty when ungrouped), carried into the linked component (#26207).
+    folder: Vec<String>,
 }
 
 /// What a linked file last gave, by the file: digests of its bytes, of the STEP text it gave and
@@ -2453,7 +2456,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 .collect();
             let faces = carried.iter().enumerate().filter_map(|(index, name)| authored.get(name).map(|look| (index, look.clone()))).collect();
             let hidden = !part.body_visible(&source.name);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden }
+            let folder = part.doc.model_body_group_path(source);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, folder }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -2933,6 +2937,107 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     }
     if has_linked_material_copy(&s.doc) {
         changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
+    }
+    changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited)?;
+    Ok(changed)
+}
+
+/// Place each newly linked body into the browser body-group hierarchy its source design had,
+/// inside the host component that owns that body (`component` for a flat link, or the body's
+/// subcomponent when `structure: true`) (#26207). Existing bodies keep their local grouping
+/// (including bodies the user removed from an inherited group) across Update Links and relink,
+/// unless `link_mode` moved a still-grouped body between components of this linked subtree.
+fn inherit_body_groups(
+    s: &mut Session,
+    component: u64,
+    body_slots: &[(String, usize)],
+    sources: &[SourceProperties],
+    previous_inherited: &[LinkedBodyProperties],
+) -> Result<bool> {
+    let state = s.model.state();
+    let placed: Vec<(&str, u64, &[String])> = body_slots
+        .iter()
+        .filter_map(|(name, slot)| {
+            let folder = &sources.get(*slot)?.folder;
+            if folder.is_empty() {
+                return None;
+            }
+            let body_comp = state.body(name).map_or(component, |body| s.doc.model_body_component(body));
+            if s.doc.group_of_item(body_comp, "bodies", name).is_some() {
+                return None;
+            }
+            let is_new_slot =
+                previous_inherited.get(*slot).is_none_or(|old| old.material.is_empty() && old.appearance.is_none() && old.faces.is_none());
+            let moved_in_subtree = !is_new_slot
+                && s.doc
+                    .browser_groups
+                    .iter()
+                    .any(|g| g.folder == "bodies" && g.component != body_comp && s.doc.component_within(g.component, component) && g.has_item(name));
+            if !is_new_slot && !moved_in_subtree {
+                return None;
+            }
+            Some((name.as_str(), body_comp, folder.as_slice()))
+        })
+        .collect();
+    if placed.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for (name, body_comp, folder) in placed {
+        let mut parent = None;
+        for part in folder.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).take(solidcraft_doc::MAX_GROUP_NESTING) {
+            let part: String = part.chars().take(128).collect();
+            let found = s
+                .doc
+                .browser_groups
+                .iter()
+                .find(|g| g.component == body_comp && g.folder == "bodies" && g.parent == parent && g.name == part)
+                .map(|g| g.id);
+            let id = match found {
+                Some(id) => id,
+                None => {
+                    let d = s.doc_mut();
+                    let id = d.allocate_id()?;
+                    d.browser_groups.push(solidcraft_doc::BrowserGroup {
+                        id,
+                        name: part,
+                        component: body_comp,
+                        folder: "bodies".into(),
+                        parent,
+                        items: Vec::new(),
+                    });
+                    changed = true;
+                    id
+                }
+            };
+            parent = Some(id);
+        }
+        if let Some(target_id) = parent {
+            // If `link_mode` moved a body from another component in this linked subtree into
+            // `body_comp`, drop the stale item reference from the previous component's group.
+            let stale_in_subtree = s
+                .doc
+                .browser_groups
+                .iter()
+                .any(|g| g.folder == "bodies" && g.component != body_comp && s.doc.component_within(g.component, component) && g.has_item(name));
+            if stale_in_subtree {
+                let d = s.doc_mut();
+                let owned: std::collections::BTreeSet<u64> =
+                    d.browser_groups.iter().map(|g| g.component).filter(|c| *c != body_comp && d.component_within(*c, component)).collect();
+                for g in &mut d.browser_groups {
+                    if g.folder == "bodies" && owned.contains(&g.component) {
+                        g.items.retain(|e| e.as_item() != Some(name));
+                    }
+                }
+                changed = true;
+            }
+            if let Some(g) = s.doc_mut().browser_groups.iter_mut().find(|g| g.id == target_id)
+                && !g.has_item(name)
+            {
+                g.items.push(solidcraft_doc::BrowserEntry::item(name));
+                changed = true;
+            }
+        }
     }
     Ok(changed)
 }
@@ -4947,6 +5052,9 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));
+    for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
+        g.items.retain(|entry| entry.as_item().is_none_or(|name| !stale.contains(name)));
+    }
 }
 
 /// `component.relink`: a linked component shows the design at `path` instead, in all its
