@@ -188,12 +188,23 @@ fn run(app: &mut SolveApp, params: &Value, kept: Option<Arc<KeptResults>>) {
             app.tree.picked_components.clear();
             app.tree.picked_canvases.clear();
             app.tree.picked_joints.clear();
-            if let Some(s) = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str) {
-                app.set_status(format!("deleted; {s}"), false);
+            // What was skipped, and what a Delete Face took beyond the faces picked.
+            let skipped = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(|s| format!("deleted; {s}"));
+            let grown = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
+            let lines: Vec<String> = skipped.into_iter().chain(grown).collect();
+            if !lines.is_empty() {
+                app.set_status(lines.join(" "), false);
             }
         }
         Err(e) => app.set_status(e.replace("selection.delete: ", ""), true),
     }
+}
+
+/// What the Delete Face a reply made or edited (`face.delete`, `timeline.redefine`) deleted beyond
+/// its pick, for the status line.
+pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
+    let id = reply.get("feature").and_then(Value::as_u64)?;
+    app.session.model.result(id)?.state.grown_faces(id).map(solidcraft_engine::doc::GrownFaces::notice)
 }
 
 /// Answer the confirmation (also `ui.confirm`): delete, or keep everything.

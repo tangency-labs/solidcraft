@@ -103,6 +103,8 @@ pub struct Stats {
     pub segments: usize,
     /// Bodies the view prepared for its exact lines; an earlier view of its sheet lent it the rest.
     pub prepared: usize,
+    /// Scenes the view had `hlr` draw for its exact lines; it took the rest as drawn before.
+    pub scenes: usize,
     pub prepare_ms: f64,
     pub projection_ms: f64,
     pub occlusion_ms: f64,
@@ -170,6 +172,7 @@ fn lines_with(
     let mut stats = Stats {
         bodies: placed.len(),
         prepared: drawn.prepared,
+        scenes: drawn.scenes,
         prepare_ms: drawn.prepare_ms,
         projection_ms: drawn.projection_ms,
         occlusion_ms: drawn.occlusion_ms,

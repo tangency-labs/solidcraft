@@ -117,6 +117,7 @@ drawing_base_view	false
 drawing_centre_mark	false
 drawing_chamfer_note	false
 drawing_check	false
+drawing_datum	false
 drawing_detail_view	false
 drawing_dimension	false
 drawing_dimension_chain	false
@@ -167,6 +168,7 @@ export	false
 export_tray	false
 extend	false
 extrude	false
+extrude_cut	false
 eye	false
 fastener	false
 feature_group	false
