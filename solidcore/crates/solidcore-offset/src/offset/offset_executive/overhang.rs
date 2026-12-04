@@ -30,9 +30,9 @@
 //! Another construction, carrying the wall on under the feature, could build it as one body.
 //!
 //! **How it is decided.** From the input's topology and its faces' normals at the points
-//! where P, O and N (or S, O and N) meet, N's vertices off O's plane, and the certified box
-//! of the edge S shares with N, whose corners bound its distance from O's plane, before
-//! anything is offset.
+//! where P, O and N (or S, O and N) meet, N's vertices off O's plane, and the hull points of
+//! the edge S shares with N (or its certified box's corners), which bound its distance from
+//! O's plane, before anything is offset.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the search is bounded by the open
 //! faces' vertices and the faces at each.
@@ -99,35 +99,49 @@ fn share_an_edge(brep: &Brep, a: FaceId, b: FaceId) -> Result<bool> {
 }
 
 /// Whether edge `e` of `b` lies on the plane through `on` of unit normal `n`, within `tol` or
-/// the edge's own tolerance, the larger: the curve's certified box over the edge's interval
-/// encloses the edge, a point's distance from the plane is linear in the point, so the box's
-/// corners bound it, each with the rounding of its distance. `false` for an edge without a
-/// curve or whose curve has no certified box.
+/// the edge's own tolerance, the larger. A point's distance from the plane is linear in the
+/// point, so the points whose convex hull holds the edge bound it: the piece's hull points
+/// (a line's ends, a B-spline's or conic's control points over the edge's interval) where the
+/// curve has them, which follow the plane at any angle; else the corners of the curve's
+/// certified box. `false` for an edge without a curve or with neither.
 fn edge_on_plane(k: &Kernel, b: &Brep, e: EdgeId, on: Point3, n: Vec3, tol: f64) -> Result<bool> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(false);
     };
-    let Some(bounds) = curve.certified_bounding_box(k, &edge::interval(b, e)?)? else {
+    let interval = edge::interval(b, e)?;
+    let tol = tol.max(edge::tolerance(b, e)?);
+    if let Some(points) = curve.piece_hull_points(&interval) {
+        return Ok(!points.is_empty() && points_on_plane(&points, on, n, tol));
+    }
+    let Some(bounds) = curve.certified_bounding_box(k, &interval)? else {
         return Ok(false);
     };
-    let tol = tol.max(edge::tolerance(b, e)?);
     let (lo, hi) = (bounds.min(), bounds.max());
-    for corner in 0..8_u8 {
-        let c = Point3::new(
-            if corner & 1 == 0 { lo.x } else { hi.x },
-            if corner & 2 == 0 { lo.y } else { hi.y },
-            if corner & 4 == 0 { lo.z } else { hi.z },
-        );
-        let d = c - on;
-        // a difference and a three-term dot product: gamma(4) of the terms' magnitudes
+    let corners: Vec<(Point3, f64)> = (0..8_u8)
+        .map(|corner| {
+            let c = Point3::new(
+                if corner & 1 == 0 { lo.x } else { hi.x },
+                if corner & 2 == 0 { lo.y } else { hi.y },
+                if corner & 4 == 0 { lo.z } else { hi.z },
+            );
+            (c, 0.0)
+        })
+        .collect();
+    Ok(points_on_plane(&corners, on, n, tol))
+}
+
+/// Whether every point of `points`, each with the error bound of its coordinates, is within
+/// `tol` of the plane through `on` of unit normal `n`: its distance, plus the point's error
+/// along `n`, plus the rounding of the distance (a difference and a three-term dot product,
+/// gamma(4) of the terms' magnitudes). A NaN is off the plane.
+fn points_on_plane(points: &[(Point3, f64)], on: Point3, n: Vec3, tol: f64) -> bool {
+    let reach = n.x.abs() + n.y.abs() + n.z.abs();
+    points.iter().all(|&(p, err)| {
+        let d = p - on;
         let rounding =
             gamma(4) * (d.x.abs() * n.x.abs() + d.y.abs() * n.y.abs() + d.z.abs() * n.z.abs());
-        #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN is off the plane
-        if !(d.dot(n).abs() + rounding <= tol) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+        d.dot(n).abs() + err * reach + rounding <= tol
+    })
 }
 
 /// Whether face `f` of `b` has a vertex off the plane through `on` of unit normal `n` by more
@@ -231,4 +245,42 @@ pub(super) fn overhang_on_opening(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The segment from (0, 0, 0) to (1, 1, 0), by its two ends as a line's hull points, lies
+    /// on the plane x = y, square to the XY plane at 45 degrees: its axis-aligned box would
+    /// reach (1, 0, 0), 1/sqrt(2) off that plane, but its ends are on it. Moved 0.001 off the
+    /// plane it is off by 0.001, outside a tolerance of 1e-6 and inside one of 0.01.
+    #[test]
+    fn a_line_on_an_oblique_plane_is_on_it_by_its_ends() {
+        let n = Vec3::new(1.0, -1.0, 0.0) * std::f64::consts::FRAC_1_SQRT_2;
+        let on = Point3::new(0.0, 0.0, 0.0);
+        let ends = [
+            (Point3::new(0.0, 0.0, 0.0), 0.0),
+            (Point3::new(1.0, 1.0, 0.0), 0.0),
+        ];
+        assert!(points_on_plane(&ends, on, n, 1e-6));
+        let off = n * 0.001;
+        let moved = ends.map(|(p, e)| (p + off, e));
+        assert!(!points_on_plane(&moved, on, n, 1e-6));
+        assert!(points_on_plane(&moved, on, n, 0.01));
+        // a point's own error counts along the normal
+        assert!(!points_on_plane(
+            &[(Point3::new(0.5, 0.5, 0.0), 1e-6)],
+            on,
+            n,
+            1e-6
+        ));
+        // a NaN is off the plane
+        assert!(!points_on_plane(
+            &[(Point3::new(f64::NAN, 0.0, 0.0), 0.0)],
+            on,
+            n,
+            1.0
+        ));
+    }
 }
