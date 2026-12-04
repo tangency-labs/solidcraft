@@ -6875,6 +6875,8 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     for (step, expected_cmd) in [
         (json!({"command": "save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
         (json!({"command": "file.save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
+        (json!({"command": "file.save_all", "params": {}}), "file.save_all"),
+        (json!({"command": "file.future_unknown_save", "params": {}}), "file.future_unknown_save"),
         (json!({"command": "file.save_as", "params": {"path": sc_path.to_string_lossy()}}), "file.save_as"),
         (json!({"command": "export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
         (json!({"command": "file.export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
