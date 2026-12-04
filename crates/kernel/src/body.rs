@@ -296,7 +296,7 @@ pub struct Body {
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
-pub(crate) type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
+pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
 /// [`Body::kernel_forms_snapshot`] and consumed by [`Body::release_kernel_forms_since`].
@@ -933,7 +933,7 @@ impl Body {
     }
 
     /// A body with `record` and nothing else set.
-    fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
+    pub(crate) fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
         let size = span_of(&record);
         Body {
             record: std::sync::Arc::new(record).into(),
@@ -3061,17 +3061,28 @@ impl Body {
 
     /// Edges with polylines (index = the record's edge index).
     pub fn edges(&self, tol: f64) -> Result<Vec<EdgeInfo>> {
+        self.each_edge(tol, |index, edge, points| {
+            let (mid, length) = match edge {
+                Some(edge) => edge_mid_length(edge, &points),
+                None => polyline_mid(&points),
+            };
+            EdgeInfo { index, points, mid, length }
+        })
+    }
+
+    /// Each edge's polyline (index = the record's edge index), the points [`Body::edges`] gives,
+    /// without the exact midpoint and arc length it measures on every curved edge: for callers
+    /// that read only the points (picking an edge, its ends), which run on every pick.
+    pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
+        self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// `make(index, edge, polyline)` for each edge in record order; `edge` is the B-rep edge the
+    /// polyline was sampled from (none for a mesh body's edges).
+    fn each_edge<T>(&self, tol: f64, mut make: impl FnMut(usize, Option<&brep::Edge>, Vec<Vec3>) -> T) -> Result<Vec<T>> {
         if let Some(mb) = &self.mesh {
             let m = mb.to_mesh();
-            return Ok(m
-                .edges
-                .into_iter()
-                .enumerate()
-                .map(|(index, points)| {
-                    let (mid, length) = polyline_mid(&points);
-                    EdgeInfo { index, points, mid, length }
-                })
-                .collect());
+            return Ok(m.edges.into_iter().enumerate().map(|(index, points)| make(index, None, points)).collect());
         }
         // A body another kernel holds: each edge on the exact curve its kernel gives
         // ([`Body::edge_exact`]), in canonical order.
@@ -3081,9 +3092,9 @@ impl Body {
             let mut out = Vec::with_capacity(topology.edges.len());
             for index in 0..topology.edges.len() {
                 let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
-                let points = edge_points(&edge_of_exact(exact), tol)?;
-                let (mid, length) = polyline_mid(&points);
-                out.push(EdgeInfo { index, points, mid, length });
+                let edge = edge_of_exact(exact);
+                let points = edge_points(&edge, tol)?;
+                out.push(make(index, Some(&edge), points));
             }
             return Ok(out);
         }
@@ -3091,8 +3102,7 @@ impl Body {
         let mut out = Vec::with_capacity(rec.edges.len());
         for (index, edge) in rec.edges.iter().enumerate() {
             let points = edge_points(edge, tol)?;
-            let (mid, length) = polyline_mid(&points);
-            out.push(EdgeInfo { index, points, mid, length });
+            out.push(make(index, Some(edge), points));
         }
         Ok(out)
     }
@@ -3123,7 +3133,18 @@ impl Body {
     /// in a plane parallel to `plane`, except a cylinder's rim read along its axis
     /// ([`Body::cylinder_edge_projection`]). Nonparallel curves, unreadable edges and mesh
     /// bodies return `None`; drawing measurements must not measure a flattened image.
+    ///
+    /// The big nets (more than 4096 controls) of all `indices` share one budget
+    /// ([`crate::projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
     pub fn planar_edges(&self, plane: &solidcore_record::Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        self.planar_edges_within(plane, indices, &mut { crate::projection::NET_WORK })
+    }
+
+    /// [`Body::planar_edges`] where the big nets draw on `nets`, the body's budget a caller that
+    /// reads its edges in several calls starts at [`crate::projection::NET_WORK`] and passes to
+    /// each. `&mut 0` reads no big net (a caller with one edge per call, which has no budget to
+    /// share).
+    pub fn planar_edges_within(&self, plane: &solidcore_record::Plane, indices: &[usize], nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
         if self.is_mesh() {
             return vec![None; indices.len()];
         }
@@ -3132,8 +3153,8 @@ impl Body {
             .iter()
             .map(|&i| {
                 let (record, index) = self.projection_record(i);
-                if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
-                    solidcore_ops::spline_projection::project_edges(&record, plane, &[index], tol).pop().flatten()
+                if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, nets) {
+                    solidcore_ops::spline_projection::project_edges_within(&record, plane, &[index], tol, nets).pop().flatten()
                 } else {
                     self.cylinder_projection_in(&record, plane, index, tol)
                 }
@@ -3154,19 +3175,33 @@ impl Body {
         limit: usize,
         max_coord: f64,
     ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+        self.projected_edge_within(plane, edge, limit, max_coord, &mut 0)
+    }
+
+    /// [`Body::projected_edge`] where the edge's big net (more than 4096 controls) draws on
+    /// `nets`, the budget a caller that reads many edges of one body starts at
+    /// [`crate::projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
+    pub fn projected_edge_within(
+        &self,
+        plane: &solidcore_record::Plane,
+        edge: usize,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
         if self.is_mesh() {
             return Ok(None);
         }
         let tol = self.planar_edges_tolerance();
         let (record, index) = self.projection_record(edge);
-        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
+        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, nets) {
             solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
         } else {
             self.cylinder_projection_in(&record, plane, index, tol)
         };
         match cylinder {
             Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
-            None => crate::projection::projected_edge(&record, plane, index, tol, limit, max_coord),
+            None => crate::projection::projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
         }
     }
 
@@ -3323,14 +3358,14 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.edges(tol)?;
+        let edges = self.edge_polylines(tol)?;
         let mut best: Option<(usize, f64)> = None;
-        for e in &edges {
-            for w in e.points.windows(2) {
+        for (index, points) in edges.iter().enumerate() {
+            for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
                     if best.is_none_or(|(_, bd)| d < bd) {
-                        best = Some((e.index, d));
+                        best = Some((index, d));
                     }
                 }
             }
@@ -3373,6 +3408,25 @@ impl Body {
         }
         let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| KernelError::smlib("SMLib point classification", e))?;
         Ok(point_class(class))
+    }
+
+    /// The point of face `face_index` nearest `point`, when `point` lies within `tolerance` of the
+    /// face's surface inside its outer boundary or on it, else `None`: [`Self::point_lies_on_face`]
+    /// against the face's outer trim loop alone ([`solidcore_ops::Body::point_within_face_outline`]),
+    /// so over an opening in the face (the mouth of a bore) but not past its edge, decided exactly,
+    /// no mesh. `None` too for a mesh body, an index out of range, a point or tolerance that is not
+    /// usable; `Err` for the kernel's failure.
+    pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.point_within_face_outline(order, face_index, [point.x, point.y, point.z], tolerance) {
+            Ok(found) => Ok(found.map(|p| Vec3::new(p[0], p[1], p[2]))),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("point within face outline: {e}"))),
+        }
     }
 
     /// The point of face `face_index` nearest `point`, when `point` lies on that face itself
@@ -3463,6 +3517,33 @@ impl Body {
             Err(solidcore_ops::Error::Degenerate) => Err(KernelError::Invalid("the face has no normal at that point".into())),
             Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
             Err(e) => Err(KernelError::Failed(format!("face normal: {e}"))),
+        }
+    }
+
+    /// The principal curvatures `[k1, k2]` (`k1 >= k2`, 1/mm) of face `face_index` at `point`, a
+    /// point of that face (within the body's modelling tolerance), signed by the face's outward
+    /// normal, the sense of [`Body::face_normal_at`]: positive where the surface bends away from
+    /// that normal, round the material. A solid cylinder's side of radius `r` reads `[1/r, 0]`, a
+    /// bore's `[0, -1/r]`, a plane `[0, 0]`, the inner side of a torus one of each sign. Exact,
+    /// from the face's own surface ([`solidcore_ops::Body::face_principal_curvatures_at`]), no
+    /// mesh. `None` for a point off the face, a mesh body, an index out of range, a point that is
+    /// not finite, and where the kernel has none (a pole, an apex).
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] where the face has no side that faces out (material on both
+    /// sides); [`KernelError::Failed`] for the kernel's failure.
+    pub fn face_principal_curvatures_at(&self, face_index: usize, point: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_principal_curvatures_at(order, face_index, [point.x, point.y, point.z]) {
+            Ok(found) => Ok(found.map(|p| [p.k1, p.k2])),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
+            Err(e) => Err(KernelError::Failed(format!("face curvature: {e}"))),
         }
     }
 
@@ -4010,6 +4091,26 @@ impl Body {
         )
     }
 
+    /// Where the ray from `origin` along `dir` first meets the body and how far along it, decided
+    /// exactly as [`Self::fire_ray`] decides it (solidcore's ray fire at the body's own
+    /// tolerance, no mesh; a mesh body's triangles are its exact shape), without the face normal
+    /// there: so a ray through a point where a face has no normal (a sphere's pole, a cone's apex)
+    /// still meets the body. `None` where it meets nothing in front of its origin.
+    pub fn ray_meeting(&self, origin: Vec3, dir: Vec3) -> Result<Option<(Vec3, f64)>> {
+        let (o, d) = ([origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z]);
+        let unit = solidcore_ops::unit_direction(d)
+            .filter(|_| o.iter().all(|x| x.is_finite()))
+            .ok_or_else(|| KernelError::Invalid(format!("ray: the origin {origin} and direction {dir} must be finite, the direction not zero")))?;
+        let at = |t: f64| solidcore_ops::point_along_line(o, unit, t).map(|p| (Vec3::new(p[0], p[1], p[2]), t));
+        if let Some(m) = &self.mesh {
+            return Ok(crate::meshbody::mesh_ray(m, origin, Vec3::new(unit[0], unit[1], unit[2])).and_then(|(t, _)| at(t)));
+        }
+        let form = self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into()))?;
+        let (ops, order) = &*form;
+        let hit = ops.fire_ray(order, o, unit).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
+        Ok(hit.and_then(|h| at(h.distance)))
+    }
+
     /// B-rep faces (a mesh body is one face; [`crate::measure`] counts its triangles).
     pub fn face_count(&self) -> usize {
         if let Some((faces, _)) = self.held_answer(|h| h.counts()) {
@@ -4425,6 +4526,29 @@ impl EdgeCurveKind {
     }
 }
 
+/// Exact midpoint (at half arc length) and arc length of a B-rep edge's curve via solidcore
+/// ([`solidcore_ops::curve::samples_at_fractions`]), falling back to the sampled polyline only
+/// when the curve is a straight line (already exact from its two endpoints) or cannot be measured
+/// directly.
+fn edge_mid_length(edge: &brep::Edge, points: &[Vec3]) -> (Vec3, f64) {
+    let curve = edge.parameters();
+    if matches!(curve, Curve::Line { .. }) {
+        return polyline_mid(points);
+    }
+    let [t0, t1] = edge.interval;
+    if t0.is_finite() && t1.is_finite() {
+        let range = if t0 <= t1 { [t0, t1] } else { [t1, t0] };
+        if range[1] > range[0]
+            && let Ok((length, samples)) = solidcore_ops::curve::samples_at_fractions(curve, Some(range), &[0.5])
+            && length.is_finite()
+            && let Some(mid) = samples.first().map(|s| v3(s.point)).filter(|p| p.is_finite())
+        {
+            return (mid, length);
+        }
+    }
+    polyline_mid(points)
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
 fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
@@ -4435,14 +4559,21 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
-    // Halve until every chord's midpoint is within `chord` of the curve.
+    // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
+    // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
+    // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
         let (a, b) = (ts[k], ts[k + 1]);
         let m = 0.5 * (a + b);
         let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
-        if pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let (first, second) = (pa.dist(pm), pm.dist(pb));
+        // The turn between the two half chords, by the law of cosines: half the segment's own.
+        let across = pa.dist(pb);
+        let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
             ts.insert(k + 1, m);
         } else {
             k += 1;
