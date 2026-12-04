@@ -6872,6 +6872,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-testkit",
  "thiserror 2.0.21",
  "ttf-parser",
  "unicode-bidi",
@@ -6902,6 +6903,9 @@ dependencies = [
 [[package]]
 name = "solidcraft-testkit"
 version = "0.54.0"
+dependencies = [
+ "rustix 1.1.6",
+]
 
 [[package]]
 name = "solidcraft-theme"
