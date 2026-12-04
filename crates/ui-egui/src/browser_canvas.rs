@@ -1027,7 +1027,7 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
     let mut resolution = resolutions.iter().position(|r| *r == panel.trace_state.resolution).unwrap_or(4);
     ui_kit::choice_row(
         ui,
-        crate::tr!("browser.trace_state.resolution"),
+        crate::tr!("browser.trace_resolution"),
         "trace_resolution",
         &mut resolution,
         &["512 px", "1024 px", "2048 px", "4096 px", crate::tr!("browser.trace_resolution_source")],
