@@ -550,7 +550,7 @@ fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
     assert!(doc.configuration_face_indices(original, &inner).is_err());
     let mut wrong = outer.clone();
     if let Some(FaceCertificate::ShellPlanar { source, .. }) = &mut wrong.certificate {
-        *source = Box::new(FaceCertificate::Box { axis: 0, high: false });
+        **source = FaceCertificate::Box { axis: 0, high: false };
     }
     // The saved role must agree with the certificate, rather than selecting another side.
     assert!(doc.configuration_face_indices(original, &wrong).is_err());
