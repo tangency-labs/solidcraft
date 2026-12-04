@@ -6620,6 +6620,7 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.55.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",

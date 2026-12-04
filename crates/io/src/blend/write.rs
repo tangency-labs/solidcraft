@@ -591,7 +591,7 @@ mod tests {
     use super::*;
     use crate::blend::dna::File;
     use solidcraft_geom::{Mesh, Vec3Geom};
-    use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_kernel::api::Vec3;
 
     #[test]
     fn import_reports_unsupported_boundary_smoothing_and_saved_levels_without_changing_the_object() {

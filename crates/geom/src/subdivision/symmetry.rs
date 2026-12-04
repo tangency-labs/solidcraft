@@ -2,7 +2,7 @@
 use super::{Cage, Result, bad, key as edge_key};
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PARTNER_TOLERANCE: f64 = 2e-6;

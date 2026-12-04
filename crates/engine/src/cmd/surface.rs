@@ -2141,7 +2141,7 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::Vec3;
         use solidcraft_kernel::history::{BodyHistory, FaceOrigin};
         use std::collections::BTreeSet;
 
@@ -2294,7 +2294,7 @@ mod tests {
 
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::Vec3;
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
         use std::collections::BTreeSet;
 

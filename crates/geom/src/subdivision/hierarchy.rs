@@ -3,7 +3,7 @@
 use super::{Cage, EdgeCrease, Result, SurfacePreview, VertexCrease, bad, key};
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod extrusion;

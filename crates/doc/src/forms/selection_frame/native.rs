@@ -1,7 +1,7 @@
 //! Directed stations on the accepted native Form Surface routes and cells.
 use super::*;
 use crate::kernel::{Body, DisplayGuidePoint};
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, Shell, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_geom::{
     brep::eval::{CurveEval, SurfaceEval},
     tess::EvalSurface,

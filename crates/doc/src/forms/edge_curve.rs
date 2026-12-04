@@ -4,7 +4,7 @@ use solidcraft_geom::{
     bspline::NurbsSurface,
     subdivision::fitting::{EdgeChart, PatchChart},
 };
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -168,7 +168,7 @@ impl EdgeCurve {
         let traversal = [reversed(self, directed)?, !reversed(other, other_directed)?];
         let first = self.rational_pieces_bounded(remaining)?;
         let second = other.rational_pieces_bounded(remaining)?;
-        solidcraft_geom::bspline::rational_rim_gap(&first, &second, traversal, tolerance, remaining).map_err(|error| invalid(error.to_string()))
+        solidcraft_kernel::curves::rational_rim_gap(&first, &second, traversal, tolerance, remaining).map_err(|error| invalid(error.to_string()))
     }
     pub fn with_placement(&self, placement: &Placement) -> Result<Self> {
         placement.validate()?;
