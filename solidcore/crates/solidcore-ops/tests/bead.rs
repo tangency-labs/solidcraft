@@ -885,9 +885,11 @@ fn joints_found_from_both_faces_do_not_depend_on_which_is_named_first() {
         make_box([0.0, 50.0, 0.0], [100.0, 50.0, 10.0]).unwrap(),
     ])
     .unwrap();
-    let before = [web.to_smb(false).unwrap(), plate.to_smb(false).unwrap()];
     let (side, web_order) = record_face_at(&web, [45.0, 25.0, 35.0]);
     let (top, plate_order) = record_face_at(&plate, [20.0, 75.0, 10.0]);
+    // after the records: a union's faces lack the UV trims a box's have, and reading its record
+    // attaches them (`Body::to_record` edits the body so); the weld must change nothing more
+    let before = [web.to_smb(false).unwrap(), plate.to_smb(false).unwrap()];
     let parts = [(&web, &web_order), (&plate, &plate_order)];
     for (name, meet) in [
         (
