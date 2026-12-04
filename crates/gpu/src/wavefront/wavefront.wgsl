@@ -11,7 +11,7 @@ struct Camera {
     sun: vec4<f32>, sun_rgb: vec4<f32>, environment: vec4<f32>,
     dims: vec4<u32>, // width, height, seed, ordinal
     optical_meta: vec4<u32>, // count, dispersion, number of mesh shells, straight-shadow slot mask
-    optical: array<OpticalVolume, 4>,
+    optical: array<OpticalVolume, 32>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
 
@@ -54,7 +54,7 @@ struct Queue { size: atomic<u32>, ids: array<u32> };
 // PENUMBRA_TEXTURE_BINDING
 const MISS: u32 = 0xffffffffu;
 const EMITTER: u32 = 0xfffffffeu;
-const GLASS_SIDE_BASE: u32 = 0xffffffd0u;
+const GLASS_SIDE_BASE: u32 = 0xffffff00u;
 const EPS: f32 = 1e-5;
 const PI: f32 = 3.141592653589793;
 const FAR: f32 = 1e30;
