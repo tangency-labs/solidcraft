@@ -95,6 +95,27 @@ After producing a fresh private pair receipt using the commands below, run
 the contact receipt and a new private component receipt. It refuses using a
 receipt for different input bytes.
 
+### Capacity of the native optical volume table
+
+An isolated host now verifies up to 32 entries in the GPU optical table.
+Both Radeon and software Vulkan completed 30 disjoint closed-mesh objects
+and 32 analytic boxes; reversing the capture order preserved exact EXR
+bytes. Changing absorption in entry 29 produced the expected local color
+change. The isolated straight-shadow control also tested entry 31: its high
+bit changed the local hard-directional shadow, and moving the marked body
+from the last slot to the first preserved identical bytes. Coverage did
+not change in these A/B renders.
+
+The qualification host still refuses 33 entries, touching boundaries and
+straight-shadow compatibility with finite emitters. The production host
+still admits at most four optical volumes. This only tests capacity and
+indexing on synthetic boundaries; it does not qualify 32 full-sized Opus
+shells, nested media, or the real light rig.
+
+![Native capacity checks on Radeon](gallery/optical-slot-capacity.jpg)
+
+[Capacity evidence](../../tools/penumbra/evidence/optical-slot-capacity.json)
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

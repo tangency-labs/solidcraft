@@ -297,6 +297,7 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, can
 
 /// Diagnose already placed coordinates in exactly the input precision,
 /// without re-centering, tolerance welding or lifting render admission.
+#[allow(dead_code, reason = "called by the standalone placed-shell audit example")]
 pub fn certify_placed_optical_shell(input: &[[Vec3; 3]], cancel: &CancelToken) -> Result<()> {
     cancel.check()?;
     if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
