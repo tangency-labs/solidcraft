@@ -3003,6 +3003,10 @@ fn path_performance() {
     );
     assert_eq!(centre[3], 1.0);
     assert!(centre[0] > 0.01, "benchmark must actually shade the sphere: {centre:?}");
+    if let Ok(path) = std::env::var("SOLIDCRAFT_PATH_BENCH_DUMP") {
+        let bytes: Vec<u8> = linear.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
     eprintln!("PATH_BENCH_IMAGE coverage={coverage:.6} centre={centre:?}");
     eprintln!(
         "PATH_BENCH input_triangles={} resolution=1920x1080 spp={} bvh_ms={:.3} upload_bytes={} upload_ms={:.3} admitted_bytes={} render_seconds={:.6} ms_per_spp={:.3}",
