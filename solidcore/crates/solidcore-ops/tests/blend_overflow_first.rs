@@ -270,6 +270,33 @@ fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickne
     assert_eq!(b.solid_count().unwrap(), 1);
 }
 
+/// A single corner arc on the same plate should give the usable radius when the
+/// rolling ball would carry its rail past the bottom.
+#[test]
+fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
+    use solidcore_ops::{Error, FitKind, RoomReason};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let arc = edges[4];
+    let size = match blend(&b, Blend::Round, &[arc], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
+    assert!((size - (h - margin)).abs() <= 1e-12, "size {size}");
+    assert!((size - 1.09).abs() <= 1e-12, "size {size}");
+    let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
 /// A round whose G^n section certificate starts with every first span unproved builds within
 /// its work budget (SolidCraft's fuzz `atomic_commands`, seed 2: its body `b27` as the rig's
 /// export gives it, edges 28 and 22 of the five-edge tangent chain at their record indices,
