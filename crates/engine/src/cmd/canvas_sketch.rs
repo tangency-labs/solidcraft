@@ -1004,11 +1004,11 @@ mod tests {
         let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
         assert_eq!((&r["outlines"], &r["holes"]), (&json!(2), &json!(1)), "{r}");
         let ss = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
-        let span = |along: fn(&solidcore_record::Vec2) -> f64| {
-            let values: Vec<f64> = ss.sketch.points.iter().map(|p| along(&p.pos)).collect();
-            values.iter().copied().fold(f64::NEG_INFINITY, f64::max) - values.iter().copied().fold(f64::INFINITY, f64::min)
-        };
-        let (wide, high) = (span(|p| p.x), span(|p| p.y));
+        let extent =
+            |values: Vec<f64>| values.iter().copied().fold(f64::NEG_INFINITY, f64::max) - values.iter().copied().fold(f64::INFINITY, f64::min);
+        let points = &ss.sketch.points;
+        let wide = extent(points.iter().map(|p| p.pos.x).collect());
+        let high = extent(points.iter().map(|p| p.pos.y).collect());
         // 80 by 170 pixels of drawing at 0.5 mm a pixel.
         assert!(high > 1.5 * wide, "upright: {wide} mm wide, {high} mm high");
     }
