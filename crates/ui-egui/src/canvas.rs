@@ -2135,7 +2135,9 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 /// A finger or a pen without hover first supplies its position with the press itself.
 fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
     let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
-    if !hit || !r.enabled() || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
+    let origin_visible =
+        ui.input(|i| i.pointer.press_origin()).is_some_and(|p| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    if !hit || !origin_visible || !r.enabled() || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
         return r;
     }
     ui.ctx().set_dragged_id(r.id);
@@ -2418,14 +2420,19 @@ fn drag_arrow_to(
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some());
+    let press_on_stem = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(ts), ts) <= ARROW_STEM_REACH);
+    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem);
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");
+    let moved = id.with("stem moved");
     if r.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos());
         let gap = press.filter(|p| !at_tip.contains(*p)).and_then(|p| along(proj, p, base, n)).map(|v| v - l);
         ui.data_mut(|d| {
+            d.insert_temp(moved, false);
             if let Some(g) = gap.filter(|g| g.is_finite()) {
                 d.insert_temp(grab, g);
             } else {
@@ -2435,8 +2442,10 @@ fn drag_arrow_to(
     }
     if r.dragged()
         && let Some(p) = r.interact_pointer_pos()
+        && (ui.input(|i| i.pointer.press_origin() != Some(p)) || ui.data(|d| d.get_temp::<bool>(moved)).unwrap_or(false))
         && let Some(v) = along(proj, p, base, n)
     {
+        ui.data_mut(|d| d.insert_temp(moved, true));
         crate::tool_modifiers::set_manipulator_dragging(true);
         let v = v - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
         let free = crate::tool_modifiers::manipulator_free();

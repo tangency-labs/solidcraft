@@ -838,7 +838,7 @@ fn a_touch_press_on_the_extrude_arrow_stem_drags_it() {
 /// the first the view hears of it, with no hover before it to put the stem's grab under it.
 #[test]
 fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
-    let mut h = make(json!({"distance":10}));
+    let mut h = make(json!({"distance":10.3}));
     open(&mut h);
     let screen = |h: &mut Harness, at: Value| {
         let p = h.at(&at).unwrap();
@@ -851,8 +851,8 @@ fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     let camera = h.app.cam;
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.app.synthetic.push(button(from, true));
-    h.frame();
-    assert_eq!(dialog_distance(&h), 10.0, "pressing the stem keeps the grab offset");
+    h.frames(3);
+    assert_eq!(dialog_distance(&h), 10.3, "pressing the stem keeps the grab offset");
     for k in 1..=4 {
         h.app.synthetic.push(egui::Event::PointerMoved(from.lerp(to, k as f32 / 4.0)));
         h.frame();
@@ -861,6 +861,25 @@ fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     h.frames(2);
     assert_eq!(h.app.cam, camera, "the press drags the arrow rather than the camera");
     assert!((dialog_distance(&h) - 15.0).abs() < 1e-6, "{}", dialog_distance(&h));
+}
+
+#[test]
+fn a_press_outside_the_stem_cannot_claim_it_by_moving_in_the_same_frame() {
+    let mut h = make(json!({"distance":10.3}));
+    open(&mut h);
+    let world = on_arrow(&h, 4.0);
+    let at = h.at(&world).unwrap();
+    let stem = egui::pos2(at[0] as f32, at[1] as f32);
+    let origin = stem + egui::vec2(30.0, 0.0);
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.frames(2);
+    h.app.synthetic.extend([
+        egui::Event::PointerButton { pos: origin, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(stem),
+    ]);
+    h.frame();
+    assert!(!h.ctx.is_being_dragged(egui::Id::unique("sc_manipulator")));
+    assert_eq!(dialog_distance(&h), 10.3);
 }
 
 /// A click on the arrow's stem is the arrow's (#1740): a new extrude of a square sketched on a
