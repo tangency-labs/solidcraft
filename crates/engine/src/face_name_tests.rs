@@ -1092,10 +1092,7 @@ fn model_faces_reuses_exact_areas_until_a_blind_hole_changes_the_body() {
 
     let top_area = |all: &[Value]| {
         all.iter()
-            .find(|f| {
-                f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99)
-                    && f["point"][2].as_f64().is_some_and(|z| (z - 18.0).abs() < 1e-6)
-            })
+            .find(|f| f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99) && f["point"][2].as_f64().is_some_and(|z| (z - 18.0).abs() < 1e-6))
             .unwrap()["area"]
             .as_f64()
             .unwrap()
