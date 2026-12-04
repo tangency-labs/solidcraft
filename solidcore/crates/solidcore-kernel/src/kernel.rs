@@ -260,6 +260,7 @@ pub struct WorkCounters {
     coincident_curves_classified: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
+    loop_walk_edge_uses: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -443,6 +444,12 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walks(&self) -> u64 {
         self.loop_walks.get()
+    }
+
+    /// Edge uses the loop walks ([`Self::loop_walks`]) step along. Not the fork's.
+    #[must_use]
+    pub fn loop_walk_edge_uses(&self) -> u64 {
+        self.loop_walk_edge_uses.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -823,6 +830,7 @@ impl WorkCounters {
         self.coincident_curves_classified.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
+        self.loop_walk_edge_uses.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -1078,6 +1086,12 @@ impl WorkCounters {
     /// Counts one walk of a loop around a point.
     pub(crate) fn add_loop_walk(&self) {
         self.loop_walks.set(self.loop_walks.get().saturating_add(1));
+    }
+
+    /// Counts one edge use a loop walk steps along.
+    pub(crate) fn add_loop_walk_edge_use(&self) {
+        self.loop_walk_edge_uses
+            .set(self.loop_walk_edge_uses.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.
@@ -2001,7 +2015,7 @@ impl Kernel {
     /// A file's translation builds every trim of every face it reads, and proving each one
     /// cost many times the translation (a 561-part assembly opened in 126 s instead of
     /// 20 s). Its trims are then raised as before #18166. A panic instead drops the kernel
-    /// (`solidcore_ops::isolated`'s `call_on` never reuses a kernel a panic interrupted), so no
+    /// (solidcraft-smlib's `call_on` never reuses a kernel a panic interrupted), so no
     /// kernel keeps sampled trims past the import.
     ///
     /// Do not call this outside file import: https://github.com/tangency-labs/solidcore/issues/3368

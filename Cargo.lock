@@ -5979,10 +5979,11 @@ dependencies = [
 
 [[package]]
 name = "smed-client"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a18c5f0afc3df72c50e75d1b365fc086502453fb4bccdafec03e236ad5db7be"
+checksum = "1ef216dcf6e2ab7d25902a43d617796dfeedc685b8a96bfb2fc413a6e18cc6e7"
 dependencies = [
+ "base64 0.23.1",
  "serde",
  "serde_json",
 ]
@@ -6139,9 +6140,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
- "log",
  "serde",
- "serde_json",
  "solidcore",
  "solidcore-convert",
  "solidcore-record",
@@ -6216,6 +6215,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-bookmarks",
  "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
@@ -6243,16 +6243,27 @@ name = "solidcraft-3dx-client"
 version = "0.54.0"
 
 [[package]]
+name = "solidcraft-bookmarks"
+version = "0.54.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "solidcraft-cadmpeg"
 version = "0.54.0"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
+ "png",
  "serde_json",
  "solidcore-cadir",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-profile",
  "thiserror 2.0.21",
@@ -6374,6 +6385,7 @@ dependencies = [
  "backtrace",
  "craft-plugin",
  "craft-plugin-wasm",
+ "craft-script",
  "crc32fast",
  "flate2",
  "image",
@@ -6390,6 +6402,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-derive",
@@ -6403,6 +6416,7 @@ dependencies = [
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
@@ -6420,6 +6434,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
+ "toml 1.1.8+spec-1.1.0",
  "toml_edit",
  "ureq",
  "wat",
@@ -6467,7 +6482,6 @@ name = "solidcraft-feature-drawing"
 version = "0.54.0"
 dependencies = [
  "cad-values",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6479,11 +6493,8 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore",
- "solidcore-convert",
  "solidcore-record",
  "solidcraft-feature-holes",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6497,7 +6508,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6523,11 +6533,16 @@ name = "solidcraft-feature-mesh-fit"
 version = "0.54.0"
 dependencies = [
  "cad-values",
+ "rayon",
  "serde",
- "solidcraft-geom",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "spade",
  "thiserror 2.0.21",
 ]
 
@@ -6545,6 +6560,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-route"
+version = "0.54.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
+]
+
+[[package]]
 name = "solidcraft-feature-shaft-spline"
 version = "0.54.0"
 dependencies = [
@@ -6552,7 +6575,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6567,7 +6589,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6646,9 +6667,6 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.54.0"
 dependencies = [
- "cadmpeg-core",
- "cadmpeg-ir",
- "cadmpeg-registry",
  "cavalier_contours",
  "chardetng",
  "ciborium",
@@ -6712,6 +6730,7 @@ dependencies = [
  "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
  "solidcraft-profile",
+ "solidcraft-smlib",
  "spade",
  "sysinfo",
  "thiserror 2.0.21",
@@ -6854,10 +6873,25 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-testkit",
  "thiserror 2.0.21",
  "ttf-parser",
  "unicode-bidi",
  "winreg",
+]
+
+[[package]]
+name = "solidcraft-smlib"
+version = "0.54.0"
+dependencies = [
+ "flate2",
+ "log",
+ "serde_json",
+ "solidcore",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-geom",
+ "solidcraft-profile",
 ]
 
 [[package]]
@@ -6870,6 +6904,9 @@ dependencies = [
 [[package]]
 name = "solidcraft-testkit"
 version = "0.54.0"
+dependencies = [
+ "rustix 1.1.6",
+]
 
 [[package]]
 name = "solidcraft-theme"
@@ -6907,6 +6944,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-control-egui",

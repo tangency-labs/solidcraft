@@ -1186,6 +1186,18 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     crate::blend_smlib::chamfer(body, edges, distance)
 }
 
+/// A tangent conic fillet with a setback on each adjacent face.
+pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    body.require_brep("fillet")?;
+    if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
+        return Err(KernelError::Invalid("fillet distances must be positive".into()));
+    }
+    if edges.is_empty() || edges.len() > 1000 {
+        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    }
+    crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
+}
+
 pub use solidcraft_kernel_api::ChamferSide;
 
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
@@ -1265,7 +1277,7 @@ const LEANS_APART: f64 = 1e-9;
 
 /// Whether the second of an edge's two faces takes a two-sided chamfer's first distance, from
 /// how far each leans along the chooser's direction, as SMLib decides it
-/// (`solidcore_ops::isolated::Brep::chamfer_sides`): the second only where it leans more, so the first
+/// (`solidcraft_smlib::Brep::chamfer_sides`): the second only where it leans more, so the first
 /// where they lean alike. `None` where the leans differ by less than [`LEANS_APART`]: rounding
 /// decides there, and SMLib's own copy of the body need not round as the copy asked here.
 fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
@@ -2636,6 +2648,20 @@ mod tests {
         assert_eq!(across_x, 4, "two of the four edges, for either flip");
     }
 
+    /// (#25844) A two-distance chamfer on two symmetric upright edges sharing the front face of a
+    /// box removes the exact prism volume `2 * (1/2 * d1 * d2 * h)` and keeps the body symmetric
+    /// across x = 0 (`center_of_mass.x == 0`), instead of applying d1 on the front face on one
+    /// edge and d2 on the other.
+    #[test]
+    fn two_distance_chamfer_on_symmetric_upright_edges_is_symmetric() {
+        let body = crate::box_solid(Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(-10.0, 0.0, 5.0), Vec3::new(10.0, 0.0, 5.0)];
+        let out = chamfer_sides(&body, &edges, 3.0, ChamferSide::Distance(1.0), false).unwrap();
+        let m = crate::measure(&out).unwrap();
+        assert!((m.volume - 1970.0).abs() < 1e-6, "volume {} vs 1970.0", m.volume);
+        assert!(m.centroid.x.abs() < 1e-9, "asymmetric chamfer: centroid {:?}", m.centroid);
+    }
+
     /// With 5 along the boss, 6.38 along the plate is the largest that fits the plate's face (its
     /// contact at x 32.4994) and is SMLib's body; 6.4 SMLib fails as an operation and 6.45 it
     /// refuses as too large. Carried on they build, and the chamfer grows with its first distance
@@ -2859,17 +2885,17 @@ mod tests {
         assert_eq!(std::mem::discriminant(&kept), std::mem::discriminant(&plain));
     }
 
-    /// One error of each kind the solidcore wrapper gives ([`solidcore_ops::isolated::Error`]), the
+    /// One error of each kind the solidcore wrapper gives ([`solidcraft_smlib::Error`]), the
     /// statuses its words name among them, and the blend failure SMLib gives the two-sided chamfer
     /// of [`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`] (its status 1001).
-    fn wrapper_errors() -> Vec<solidcore_ops::isolated::Error> {
+    fn wrapper_errors() -> Vec<solidcraft_smlib::Error> {
         use solidcore_ops::Error as Ops;
-        use solidcore_ops::isolated::Error as E;
+        use solidcraft_smlib::Error as E;
         let body = boss_on_rounded_plate();
         let (sb, _) = crate::native::smlib_body_ordered(&body).unwrap();
         let tol = body.size() * 0.05 + 1e-3;
         let pick = [BOSS_EDGE.x, BOSS_EDGE.y, BOSS_EDGE.z];
-        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcore_ops::isolated::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
+        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcraft_smlib::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
         let E::Refused(refusal) = &blend_failed else { panic!("{blend_failed:?}") };
         let at = [1.0, 2.0, 3.0];
         vec![
@@ -2886,9 +2912,9 @@ mod tests {
             E::NoRoom,
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcore_ops::isolated::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
-            E::WallFolds { largest: Some(0.25) },
+            E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },
             E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },
@@ -2899,9 +2925,9 @@ mod tests {
             E::NoEffect,
             E::ToolStopsShort,
             E::NotExact,
-            E::Corner { why: solidcore_ops::isolated::sweeps::CornerRefusal::Apart, at },
+            E::Corner { why: solidcraft_smlib::sweeps::CornerRefusal::Apart, at },
             E::Exception,
-            E::Record(solidcore_ops::isolated::import::Unsupported::NotYet("a part")),
+            E::Record(solidcraft_smlib::import::Unsupported::NotYet("a part")),
             E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
             E::Refused(Ops::Status(1001)),
             E::Refused(Ops::NoRoom),
@@ -2927,7 +2953,7 @@ mod tests {
         for e in errors {
             let made = KernelError::smlib(CALL, e.clone());
             let text = match &e {
-                solidcore_ops::isolated::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
+                solidcraft_smlib::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
                 e => KernelError::Failed(format!("{CALL}: {e}")),
             };
             assert_eq!(made.to_string(), text.to_string(), "{e:?}");
@@ -2944,11 +2970,11 @@ mod tests {
     #[test]
     fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
-        let text = KernelError::smlib(CALL, solidcore_ops::isolated::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
+        let text = KernelError::smlib(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
         assert_eq!(text.wrapper_status(), None);
         for e in wrapper_errors() {
             let made = KernelError::smlib(CALL, e.clone());
-            if let solidcore_ops::isolated::Error::Internal(_) = e {
+            if let solidcraft_smlib::Error::Internal(_) = e {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
             }
@@ -2975,16 +3001,16 @@ mod tests {
                 "the operation failed: the blend runs off the flat face beside its edge, and building it with that face carried on failed {WHAT}: {why}"
             )
         };
-        let step = KernelError::smlib("SMLib boolean: union", solidcore_ops::isolated::Error::Status(1001));
+        let step = KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
         let why = step.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
         assert_eq!(failed.wrapper_status(), Some(1001));
-        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcore_ops::isolated::Error::Status(1001)), Some(Vec3::ZERO));
+        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
         let why = noted.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
         assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
-        let fit = solidcore_ops::isolated::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
+        let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
         let step = KernelError::smlib("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
         assert!(!why.contains("2 mm"), "{why}");

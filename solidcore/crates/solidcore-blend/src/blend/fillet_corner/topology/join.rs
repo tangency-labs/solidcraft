@@ -463,11 +463,12 @@ fn join_sides(target: &Brep, solver_eus: &[EdgeuseId], all_eus: &[EdgeuseId]) ->
 }
 
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): on each side
-/// (`side`, `sm_JoinSides`'s faces), where the one edge between the two blends there is a
-/// smooth far edge of one blend's face that its rail rolls over onto the face beyond, and the
-/// other blend's face there is that face, the face both blends roll on: nothing stands between
-/// them there, so that side's edge is taken out of `between` and the section's end there lies
-/// on that face, through the vertex. `None` on every other side.
+/// (`side`, `sm_JoinSides`'s faces), where two blends meet and the one (or two) edges between
+/// them are the smooth far edge(s) a rail rolls over onto the common face beyond, that face is
+/// returned and the rolled-over edge(s) are taken out of `between`. For one closed blend meeting
+/// itself (`ids.len() == 1`) with no edge between its ends on a side whose rail rolled onto a
+/// face beyond, that rolled face is returned so the section's end there is classified on it
+/// instead of the rolled-off face. `None` on every other side.
 ///
 /// # Errors
 /// A reviewed `Defect` (`SM_ERR_NULL_POINTER`) without a solver surface; those of the
@@ -480,6 +481,27 @@ fn rolled_sides(
     between: &mut [Vec<EdgeuseId>; 2],
 ) -> Result<[Option<FaceId>; 2]> {
     let mut out = [None, None];
+    if ids.len() == 1 {
+        let solver = live(solvers, ids.first().copied().flatten())?;
+        if solver.rolled_faces.iter().any(Option::is_some) {
+            for ((slot, own), between) in out.iter_mut().zip(side).zip(between.iter()) {
+                if !between.is_empty() {
+                    continue;
+                }
+                let Some(face) = own.first().copied().flatten() else {
+                    continue;
+                };
+                let rail = solver.find_index_of_rail_on_face(target, Some(face))?;
+                if solver.rolled_edges.get(rail).is_some_and(Option::is_some) {
+                    continue;
+                }
+                if let Some(onto) = solver.rolled_faces.get(rail).copied().flatten() {
+                    *slot = Some(onto);
+                }
+            }
+        }
+        return Ok(out);
+    }
     if ids.len() != 2 {
         return Ok(out);
     }

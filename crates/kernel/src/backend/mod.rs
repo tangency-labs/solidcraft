@@ -18,7 +18,6 @@ pub(crate) mod exchange;
 mod foot_blend;
 mod hatch;
 mod lines;
-mod mesh;
 mod modelling;
 #[cfg(feature = "backend-occt")]
 mod occt;
@@ -101,7 +100,8 @@ impl From<KernelError> for BackendError {
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
-            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
+            KernelError::WallFolds { op, largest, at } => BackendError::Invalid(crate::fold_words(&op, &largest, &at)),
+            KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
         }
     }
 }

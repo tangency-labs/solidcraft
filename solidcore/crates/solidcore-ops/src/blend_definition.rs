@@ -5,10 +5,10 @@
 
 use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::convert::{
-    adopt_definitions, adopt_unchecked_definitions, face_definition,
+    adopt_definitions, adopt_unchecked_definitions, face_definition, offset_record_bound,
 };
 use solidcore::{Brep, SolidError};
-use solidcore_record::brep::blend::BlendDefinition;
+use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
 
 use crate::error::{status, Error, Result};
 
@@ -57,6 +57,31 @@ pub fn adopt(k: &Kernel, b: &mut Brep, faces: &[(usize, &BlendDefinition)]) -> R
     Ok(())
 }
 
+/// The bound a record stores for an offset face whose definition is `definition` and whose net
+/// (its NURBS form, the face's `nurbs`) is `net`: the distance the record's reader proves on these
+/// very numbers (`offset_record_bound`), so a record moved outside the kernel, its numbers moved
+/// by the mover's own rounding, reads as the kernel's writer would have written it. The proof is
+/// kept in the memos the session shares, where the reader finds it.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a net that is no spline; the kernel's refusals of the definition and
+/// of the proof, as the operation's (a cancel included).
+pub fn offset_bound(
+    definition: &OffsetDefinitionRecord,
+    net: &solidcore_record::brep::Surface,
+) -> Result<f64> {
+    let net = solidcore_convert::blend::net(net).ok_or(Error::Argument)?;
+    let solidcore::surface::procedural_blend::record::FaceDefinition::Offset(definition) =
+        solidcore_convert::blend::blend(&BlendDefinition::Offset(Box::new(definition.clone())))
+    else {
+        return Err(Error::Argument);
+    };
+    crate::session::run("offset_bound", |k| {
+        offset_record_bound(k, &definition, &net)
+    })
+}
+
 /// [`adopt`] for faces built with "Certify geometry" off: a procedural blend is given its
 /// definition with its stated bound, marked and never refused for want of a proof
 /// (`adopt_unchecked_definitions`); any other definition as [`adopt`] gives it.
@@ -93,19 +118,22 @@ pub enum FaceProof {
 
 impl crate::session::Answer for Vec<(usize, FaceProof)> {}
 
-/// Whether face `f` of `b` is a blend built with "Certify geometry" off.
+/// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off.
 fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
     Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
         matches!(
             s.kind(),
             solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()
-        )
+        ) || s
+            .offset_definition()
+            .is_some_and(solidcore::surface::offset_definition::OffsetDefinition::is_uncertified)
     }))
 }
 
 impl crate::body::Body {
     /// The body's faces (indices in its face order, which a record's import keeps) that are
-    /// blends built with "Certify geometry" off: their bounds sampled, not proved.
+    /// blends or offset sheets built with "Certify geometry" off: their bounds sampled, not
+    /// proved.
     ///
     /// # Errors
     ///
@@ -142,12 +170,19 @@ impl crate::body::Body {
                 let Some(surface) = b.face_mut(f)?.surface.as_mut() else {
                     continue;
                 };
-                let solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) =
-                    surface.kind_mut()
-                else {
-                    continue;
+                // an offset sheet built with the setting off is proved against its definition
+                let sheet = surface.prove_offset_in_place(k)?;
+                let proof = if let Some(proof) = sheet {
+                    proof
+                } else {
+                    let solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) =
+                        surface.kind_mut()
+                    else {
+                        continue;
+                    };
+                    pb.prove_in_place(k)?
                 };
-                let proof = match pb.prove_in_place(k)? {
+                let proof = match proof {
                     solidcore::surface::procedural_blend::Proof::Proved(_) => FaceProof::Proved,
                     solidcore::surface::procedural_blend::Proof::Rebounded(_) => {
                         FaceProof::Rebounded

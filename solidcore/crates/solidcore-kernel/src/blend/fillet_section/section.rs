@@ -2299,7 +2299,10 @@ impl GnSectionFsg {
         let input = BlendDefinitionInput {
             supports: faces,
             sides: side,
-            offsets: r,
+            offsets: match chamfer {
+                Some(c) => c.signed_lengths(r)?,
+                None => r,
+            },
             law: law_round.map(|l| l.law),
             order: n as u32,
             thumbweight: self.thumbweight,
