@@ -2596,10 +2596,11 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// (`given`: the facets as given, over the same corners): a shell inside no other looks out of
 /// its material; a shell inside others keeps the way the file gave it, so a cavity stays a
 /// cavity and a solid given inside another (material over material) stays a solid. The way a
-/// shell was given is the sign of the volume its given facets enclose: those whose corners are
-/// all its own, which a split, a merge elsewhere or a dropped copy leave in place (copies given
-/// both ways cancel, so the way most copies run counts). Only a nested shell with no such
-/// volume is turned by parity: inside an odd number of shells it looks in. Whether one shell
+/// shell was given is the way most of its given facets run: each counts once, against the
+/// shell's facet that shares one of its sides and lies in its plane, so a facet split at a
+/// T-junction still counts, and copies given both ways cancel. Only a nested shell with no
+/// given facet left to count, or a tie, is turned by parity: inside an odd number of shells it
+/// looks in. Whether one shell
 /// lies inside another is its [`winding`] number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
@@ -2649,36 +2650,50 @@ fn by_nesting(
         a.0.iter().zip(&b.0).all(|(x, lo)| lo <= x) && a.1.iter().zip(&b.1).all(|(x, hi)| x <= hi)
     };
     let mut work = 0u64;
-    // Each shell's given volume: the given facets whose corners are all its own, about the
-    // centre of its bounds (a closed shell's volume is the same about any point).
-    let mut of_corner: HashMap<u32, Vec<usize>> = HashMap::new();
+    // Each shell's vote on the way it was given: every given facet counts once, + where it
+    // runs as the shell's facet that shares one of its sides and lies in its plane runs now
+    // (outward after `orient`), - where it runs against it. A facet split at a T-junction keeps
+    // its unsplit sides, so its vote is still counted; one with no such facet left has none.
+    let normal = |t: &Tri| {
+        let [Some(p), Some(q), Some(r)] = t.map(|i| points.get(i as usize)) else {
+            return [0.0; 3];
+        };
+        cross(sub(*q, *p), sub(*r, *p))
+    };
+    let mut by_side: HashMap<(u32, u32), Vec<(usize, V3)>> = HashMap::new();
     for (me, (_, mine)) in shell_tris.iter().enumerate() {
-        for c in mine.iter().flatten() {
-            let list = of_corner.entry(*c).or_default();
-            if list.last() != Some(&me) && !list.contains(&me) {
-                list.push(me);
+        for t in mine {
+            charge(&mut work, 1, cancelled)?;
+            let n = normal(t);
+            for (x, y) in sides(*t) {
+                by_side
+                    .entry((x.min(y), x.max(y)))
+                    .or_default()
+                    .push((me, n));
             }
         }
     }
-    let mut given_volume = vec![0.0; shell_tris.len()];
+    let mut given_votes = vec![0i64; shell_tris.len()];
     for g in given {
         charge(&mut work, 1, cancelled)?;
-        let [Some(a), Some(b), Some(c)] = g.map(|i| of_corner.get(&i)) else {
-            continue;
-        };
-        let mut own = a.iter().filter(|s| b.contains(s) && c.contains(s));
-        let (Some(me), None) = (own.next(), own.next()) else {
-            continue;
-        };
-        let (Some((lo, hi)), Some(slot)) = (bounds.get(*me), given_volume.get_mut(*me)) else {
-            continue;
-        };
-        let o = [0, 1, 2]
-            .map(|i| (lo.get(i).copied().unwrap_or(0.0) + hi.get(i).copied().unwrap_or(0.0)) * 0.5);
-        let [Some(p), Some(q), Some(r)] = g.map(|i| points.get(i as usize)) else {
-            continue;
-        };
-        *slot += dot(sub(*p, o), cross(sub(*q, o), sub(*r, o)));
+        let n = normal(g);
+        let size = dot(n, n);
+        let found = sides(*g).into_iter().find_map(|(x, y)| {
+            by_side
+                .get(&(x.min(y), x.max(y)))?
+                .iter()
+                .find_map(|(me, m)| {
+                    let c = cross(n, *m);
+                    (size > 0.0 && dot(c, c) <= 1e-18 * size * dot(*m, *m))
+                        .then_some((*me, dot(n, *m)))
+                })
+        });
+        if let Some(slot) =
+            found.and_then(|(me, along)| given_votes.get_mut(me).map(|s| (s, along)))
+        {
+            let (slot, along) = slot;
+            *slot += if along > 0.0 { 1 } else { -1 };
+        }
     }
     let grid = ShellGrid::new(&bounds);
     let mut flip: BTreeSet<usize> = BTreeSet::new();
@@ -2731,16 +2746,8 @@ fn by_nesting(
                 depth += 1;
             }
         }
-        // The way it was given: + where its given facets enclose a positive volume, as the
-        // shell does now (outward after `orient`).
-        let votes = given_volume.get(me).copied().unwrap_or(0.0);
-        let votes = if votes > 0.0 {
-            1
-        } else if votes < 0.0 {
-            -1
-        } else {
-            0
-        };
+        // The way it was given: most of its given facets, against the way it runs now.
+        let votes = given_votes.get(me).copied().unwrap_or(0).signum();
         let inward = match (depth, votes) {
             // Inside no other shell, or given looking out: out.
             (0, _) | (_, 1) => false,

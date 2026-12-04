@@ -1644,7 +1644,7 @@ fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
     // facet A-B-C meets two facets that run to M, halfway along A-B, so the repair splits it. The
     // halves are not facets as given, but their corners are the tetrahedron's: it stays a solid,
     // its volume added, not taken away.
-    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let (mut points, triangles) = cuboid([0.0; 3], [10.0; 3]);
     let base = points.len() as u32;
     let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
     points.extend([
@@ -1660,9 +1660,20 @@ fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
             t.swap(1, 2);
         }
     }
-    triangles.extend(tetra);
-    let r = repaired(&points, &triangles);
-    assert_solid(&r, 1000.0 + 8.0 / 6.0, 1e-9);
+    // As given, or with two of its five facets given the other way (A-M-D and C-A-D): most of
+    // them still look out, so the tetrahedron stays a solid either way.
+    for reversed in [false, true] {
+        let mut tetra = tetra.clone();
+        if reversed {
+            for t in tetra.iter_mut().skip(1).step_by(3) {
+                t.swap(1, 2);
+            }
+        }
+        let mut all = triangles.clone();
+        all.extend(tetra);
+        let r = repaired(&points, &all);
+        assert_solid(&r, 1000.0 + 8.0 / 6.0, 1e-9);
+    }
 }
 
 #[test]
