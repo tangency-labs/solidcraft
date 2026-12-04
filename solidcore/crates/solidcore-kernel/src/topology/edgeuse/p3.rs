@@ -2293,6 +2293,9 @@ fn refit_raising_trim(
 /// B-rep check's limit: never decreasing in `B`, and at least `B`, up to that limit (past it,
 /// `2 * upstream`, below `B`: the unproved fallback below).
 ///
+/// If doubling `upstream` would take a recordable edge past the record limit, keep its zone
+/// when it is proved to cover the new trim, rounding, and the other uses of the edge.
+///
 /// A `B` above twice `upstream` raises the edge only where the B-rep check accepts the
 /// tolerance it leaves ([`within_edge_tolerance_limit`]); past that, upstream's raise. A bound
 /// that far above upstream's sampled distance is where the enclosure did not converge (a
@@ -2326,6 +2329,9 @@ pub fn trim_raise_distance(
     if !raises || !k.caches.prove_lazy_trim_raise {
         return Ok(upstream);
     }
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
+    let crosses_record_limit = tol <= record_zone_limit && 2.0 * upstream > record_zone_limit;
     // (the bounds are as tight as the tolerance the trim is fitted at asks: a tolerance the
     // healer raised to cover a gap leaves them as they are, as it leaves the fit)
     let fit = fit_tolerance(k, b, e)?;
@@ -2336,7 +2342,10 @@ pub fn trim_raise_distance(
     // (a UV line, as `MateEdges` attaches between two planes (WR-495), is bounded as its NURB
     // plus its evaluation's slack, as the stitch's cover bounds it: [`line_trim_bound`])
     let over = (crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()).max(2.0 * upstream);
-    let bounds = [0.5 * tol, over];
+    // Where the raise would make the record unreadable, a bound inside the current
+    // zone suffices to keep it. The other uses and rounding are checked below.
+    let enough = if crosses_record_limit { tol } else { 0.5 * tol };
+    let bounds = [enough, over];
     let bound = match trim.kind() {
         CurveKind::Line(l) => line_trim_bound(k, b, eu, l, fit, bounds)?,
         _ => trim_deviation_bound(k, b, eu, trim, fit, bounds, None)?,
@@ -2356,15 +2365,17 @@ pub fn trim_raise_distance(
         // any `B` of at least `2 * f64::MIN_POSITIVE` (normal halves), far below a tolerance)
         return Ok(0.5 * raise_by);
     }
-    if raise_by >= upstream {
+    let keep_zone = crosses_record_limit && raise_by <= tol;
+    if raise_by >= upstream && !keep_zone {
         return Ok(upstream);
     }
+    let raise_distance = if keep_zone { 0.0 } else { raise_by };
     // A smaller raise than upstream's must still leave the edge covering its other trims:
     // a trim set without a raise (read from a file, or attached by an operation that does
     // not raise) may be covered by upstream's larger raise only, and the smaller one must
     // not uncover it. Where the lowered tolerance does not cover each other trim's proved
     // distance (or one is not enclosed), the raise is upstream's.
-    let lowered = tol.max(2.0 * raise_by);
+    let lowered = tol.max(2.0 * raise_distance);
     // The lowered tolerance must also cover what an evaluation of the edge curve can observe:
     // `B` plus the evaluation's own rounding where the curve lies (`sqrt 3` times
     // [`Curve::point_error_bound`] at its interval's ends, the larger: a line's grows with its
@@ -2374,7 +2385,7 @@ pub fn trim_raise_distance(
         return Ok(upstream);
     }
     match other_trims_bound(k, b, eu, fit, lowered)? {
-        Some(others) if others <= lowered => Ok(raise_by),
+        Some(others) if others <= lowered => Ok(raise_distance),
         _ => Ok(upstream),
     }
 }
@@ -2885,7 +2896,12 @@ fn other_trims_bound(
         let Some(other) = b.edgeuse(x)?.uv_trim_curve.as_ref() else {
             continue;
         };
-        match trim_deviation_bound_exact(k, b, x, other, fit, [lowered, lowered], None)? {
+        let bounds = [lowered, lowered];
+        let bound = match other.kind() {
+            CurveKind::Line(line) => line_trim_bound(k, b, x, line, fit, bounds)?,
+            _ => trim_deviation_bound_exact(k, b, x, other, fit, bounds, None)?,
+        };
+        match bound {
             Some(bound) if bound.is_finite() => worst = worst.max(bound),
             _ => return Ok(None),
         }
