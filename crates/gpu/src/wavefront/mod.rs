@@ -217,12 +217,46 @@ pub fn conducting_contact_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
-/// Native single-scatter GGX for the synthetic explicitly indexed bonded box.
+/// Explicit material for the experimental, certified inset-bond executor.
 #[doc(hidden)]
-pub fn rough_bonded_contact_benchmark_host() -> Result<ImageHost> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RoughBondConductor {
+    // All values are finite and positive; bitwise storage retains exact
+    // provided Float32 values and lets the workload remain Eq.
+    eta: [u32; 3],
+    extinction: [u32; 3],
+    alpha: u32,
+}
+
+impl RoughBondConductor {
+    /// Absolute complex index n+i*k per channel, and GGX alpha (not
+    /// perceptual roughness). This is not a conversion from an air RGB F0.
+    pub fn new(eta: [f32; 3], extinction: [f32; 3], alpha: f32) -> Result<Self> {
+        if !eta.iter().all(|v| (0.01..=12.0).contains(v))
+            || !extinction.iter().all(|v| (0.01..=20.0).contains(v))
+            || !(0.01..=1.0).contains(&alpha)
+        {
+            return Err(invalid("Penumbra rough bond needs explicit finite n in [0.01, 12], k in [0.01, 20], and GGX alpha in [0.01, 1]"));
+        }
+        Ok(Self {
+            eta: eta.map(f32::to_bits),
+            extinction: extinction.map(f32::to_bits),
+            alpha: alpha.to_bits(),
+        })
+    }
+
+    fn gpu_planes(self) -> [[f32; 4]; 2] {
+        let [n0, n1, n2] = self.eta.map(f32::from_bits);
+        let [k0, k1, k2] = self.extinction.map(f32::from_bits);
+        [[n0, n1, n2, f32::from_bits(self.alpha)], [k0, k1, k2, 0.]]
+    }
+}
+
+#[doc(hidden)]
+pub fn rough_bonded_contact_benchmark_host(material: RoughBondConductor) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
     ImageHost::with_executor(Arc::new(Executor {
-        gpu, caustic: None, workload: Workload::RoughBondedContact, brush: Vec::new(), layout: None,
+        gpu, caustic: None, workload: Workload::RoughBondedContact(material), brush: Vec::new(), layout: None,
     }))
 }
 
@@ -449,7 +483,7 @@ enum Workload {
     AbsorbingContact,
     ReflectingContact,
     ConductingContact,
-    RoughBondedContact,
+    RoughBondedContact(RoughBondConductor),
     CrossingAbsorber,
     CrossingConductor,
     CrossingReflector,
@@ -465,7 +499,7 @@ impl Workload {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
             Self::FiniteSlabTransmission => 14,
-            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
+            Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor => 24,
             Self::CombinedOpticalPlacement => 208_000,
             Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
@@ -488,7 +522,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::ExtendedOpticalPlacement | Self::CombinedOpticalPlacement | Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor | Self::FiniteSlabTransmission | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -501,7 +535,7 @@ impl Workload {
     }
 
     fn ideal_contact(self) -> bool {
-        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor)
+        matches!(self, Self::AbsorbingContact | Self::ReflectingContact | Self::ConductingContact | Self::RoughBondedContact(_) | Self::CrossingAbsorber | Self::CrossingReflector | Self::CrossingConductor)
     }
 
     fn ideal_crossing(self) -> bool {
@@ -513,7 +547,7 @@ impl Workload {
             Self::AbsorbingContact | Self::CrossingAbsorber => 1,
             Self::ReflectingContact | Self::CrossingReflector => 2,
             Self::ConductingContact | Self::CrossingConductor => 3,
-            Self::RoughBondedContact => 4,
+            Self::RoughBondedContact(_) => 4,
             _ => 0,
         }
     }
@@ -915,6 +949,7 @@ struct OpticalVolume {
     prism_planes: Option<[[f32; 4]; 5]>,
     ideal_opaque_box: Option<[V3; 2]>,
     ideal_contact_mode: u8,
+    rough_bond_material: Option<RoughBondConductor>,
     crossing_opaque_occurrence: Option<u32>,
     mesh: bool,
     straight_shadow: bool,
@@ -1033,6 +1068,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         prism_planes: None,
         ideal_opaque_box: None,
         ideal_contact_mode: 0,
+        rough_bond_material: None,
         crossing_opaque_occurrence: None,
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
@@ -1189,7 +1225,9 @@ fn lower_scene_profile(
 }
 
 fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
-    glass:&mut [OpticalVolume], origin:Vec3, mode:u8, crossing:bool)->Result<()> {
+    glass:&mut [OpticalVolume], origin:Vec3, workload:Workload)->Result<()> {
+    let mode=workload.ideal_contact_mode();
+    let crossing=workload.ideal_crossing();
     let [g] = glass else { return Err(scene_error("Penumbra absorber fixture needs one glass box")); };
     if scene.meshes.len()==1 { return Ok(()); } // no-absorber control
     let idx=1-g.body;
@@ -1228,6 +1266,9 @@ fn certify_ideal_contact(scene:&ProductScene, geometry:&mut [Triangle],
     }
     g.ideal_opaque_box=Some([lo,hi]);
     g.ideal_contact_mode=mode;
+    if let Workload::RoughBondedContact(material)=workload {
+        g.rough_bond_material=Some(material);
+    }
     for t in geometry.iter_mut().filter(|t|t.occurrence==occurrence) {
         t.color[3]=-f32::from(mode); // only the paired analytic box owns interior hits
     }
@@ -1455,9 +1496,13 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
                     2 => planes[2]=[0.25,0.5,0.75,0.0],
                     // Explicit synthetic absolute complex indices n+i*k, not
                     // a reconstruction from a material's existing RGB F0.
-                    3 | 4 => {
-                        planes[2]=[0.20,0.82,1.35,if g.ideal_contact_mode==4 {0.36} else {0.0}];
+                    3 => {
+                        planes[2]=[0.20,0.82,1.35,0.0];
                         planes[3]=[3.1,2.4,1.9,0.0];
+                    }
+                    4 => {
+                        let material=g.rough_bond_material.ok_or_else(|| scene_error("Penumbra rough bond has no explicit optical material"))?;
+                        [planes[2],planes[3]]=material.gpu_planes();
                     }
                     _ => {}
                 }
@@ -1748,7 +1793,7 @@ impl ImageExecutor for Executor {
         let mut geometry = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, cancel, self.workload.recover_opaque_triangle())?;
         if self.workload.ideal_contact() {
-            certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode(), self.workload.ideal_crossing())?;
+            certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
@@ -1769,7 +1814,7 @@ impl ImageExecutor for Executor {
         let mut geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
             &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
         if self.workload.ideal_contact() {
-            certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload.ideal_contact_mode(), self.workload.ideal_crossing())?;
+            certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
             retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;

@@ -122,7 +122,14 @@ fn main() -> R<()> {
     let out = Path::new(&arg);
     fs::create_dir(out)?;
     let bonded = cuboid([-7., 8., -5.], [7., 12., 5.], [0; 3]);
-    let rough = wavefront::rough_bonded_contact_benchmark_host()?;
+    let descriptor = wavefront::RoughBondConductor::new([0.20, 0.82, 1.35], [3.1, 2.4, 1.9], 0.36)?;
+    let rough = wavefront::rough_bonded_contact_benchmark_host(descriptor)?;
+    let higher_alpha = wavefront::rough_bonded_contact_benchmark_host(
+        wavefront::RoughBondConductor::new([0.20, 0.82, 1.35], [3.1, 2.4, 1.9], 0.72)?,
+    )?;
+    let different_index = wavefront::rough_bonded_contact_benchmark_host(
+        wavefront::RoughBondConductor::new([1.4, 0.36, 0.68], [0.65, 1.6, 2.2], 0.36)?,
+    )?;
     let polished = wavefront::conducting_contact_benchmark_host()?;
     let absorption = wavefront::absorbing_contact_benchmark_host()?;
     let ordinary = wavefront::host()?;
@@ -155,6 +162,24 @@ fn main() -> R<()> {
         &normal,
         opt,
         "requires one exact inset bonded face",
+    )?;
+    capture(
+        &higher_alpha,
+        out,
+        10,
+        "explicit-higher-alpha",
+        scene(Some(bonded.clone()), false, 1., false)?,
+        &oblique,
+        opt,
+    )?;
+    capture(
+        &different_index,
+        out,
+        11,
+        "explicit-different-index",
+        scene(Some(bonded.clone()), false, 1., false)?,
+        &oblique,
+        opt,
     )?;
     let a = capture(
         &rough,
@@ -239,4 +264,26 @@ fn main() -> R<()> {
         opt,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use solidcraft_gpu::wavefront::RoughBondConductor;
+
+    #[test]
+    fn rejects_nonfinite_nonphysical_and_unqualified_parameter_values() {
+        for (n, k, alpha) in [
+            ([f32::NAN, 0.5, 0.5], [1.; 3], 0.5),
+            ([0.; 3], [1.; 3], 0.5),
+            ([0.5; 3], [f32::INFINITY, 1., 1.], 0.5),
+            ([0.5; 3], [1., 0., 1.], 0.5),
+            ([0.5; 3], [1.; 3], 0.),
+            ([0.5; 3], [1.; 3], 1.01),
+            ([0.5; 3], [1.; 3], f32::NAN),
+        ] {
+            assert!(RoughBondConductor::new(n, k, alpha).is_err());
+        }
+        assert!(RoughBondConductor::new([0.01; 3], [0.01; 3], 0.01).is_ok());
+        assert!(RoughBondConductor::new([12.; 3], [20.; 3], 1.).is_ok());
+    }
 }

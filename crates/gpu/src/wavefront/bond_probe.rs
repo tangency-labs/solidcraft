@@ -194,6 +194,7 @@ pub fn probe_bonded_native_hits(
         prism_planes: None,
         ideal_opaque_box: None,
         ideal_contact_mode: 0,
+        rough_bond_material: None,
         crossing_opaque_occurrence: None,
         mesh: true,
         straight_shadow: false,

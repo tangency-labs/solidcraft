@@ -576,6 +576,28 @@ Opus bond or enable any production preflight.
 
 ![Native synthetic controls: absorber, polished conductor, rough conductor](gallery/optical-contact-rough-conductor-native.png)
 
+### Explicit rough-conductor material descriptor
+
+The isolated rough bonded ImageHost job now requires an explicit,
+validated RoughBondConductor descriptor. Three absolute complex index
+samples and GGX alpha are supplied independently and reach the GPU
+without reconstructing material properties from air RGB F0. Nonfinite,
+zero and out-of-qualified-range parameters are refused before GPU use.
+The material still applies only to the fixture's certified exact inset
+bond; the normal renderer, original Opus and application admission
+are unchanged.
+
+At a fixed oblique view, changing only alpha from 0.36 to 0.72 lowered
+all three channel returns, while changing only the complex index
+changed the hue. The four new native renders across both backends
+matched the independently integrated hemisphere within 0.000237 linear
+RGB. All 140 previous PNG/EXR files and both backends' original
+oblique-bond diagnostic outputs were unchanged.
+
+[Numeric evidence](../../tools/penumbra/evidence/rough-bond-explicit-material-native.json).
+
+![Independent native effects from GGX alpha and complex index in a synthetic bond](gallery/optical-contact-explicit-conductors.png)
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

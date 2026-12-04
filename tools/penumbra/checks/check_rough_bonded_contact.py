@@ -16,7 +16,7 @@ K = np.array([3.1, 2.4, 1.9], dtype=np.float64)
 ALPHA = 0.36
 
 
-def integrate(theta, points, azimuths):
+def integrate(theta, points, azimuths, eta, k, alpha):
     mu, weights = np.polynomial.legendre.leggauss(points)
     nl = (mu[:, None] + 1) / 2
     phi = (np.arange(azimuths) + 0.5) * (2 * np.pi / azimuths)
@@ -28,15 +28,15 @@ def integrate(theta, points, azimuths):
     half /= np.linalg.norm(half, axis=-1, keepdims=True)
     nh = half[..., 2]
     vh = (half @ view)[..., None]
-    index = ETA + 1j * K
+    index = np.array(eta) + 1j * np.array(k)
     transmitted_cosine = np.sqrt(1 - (1 - vh**2) / index**2)
     rs = (vh - index * transmitted_cosine) / (vh + index * transmitted_cosine)
     rp = (index * vh - transmitted_cosine) / (index * vh + transmitted_cosine)
     fresnel = (np.abs(rs)**2 + np.abs(rp)**2) / 2
-    distribution = ALPHA**2 / (np.pi * (1 + nh**2 * (ALPHA**2 - 1))**2)
+    distribution = alpha**2 / (np.pi * (1 + nh**2 * (alpha**2 - 1))**2)
 
     def g1(mu):
-        return 2 / (1 + np.sqrt(1 + ALPHA**2 * (1 / mu**2 - 1)))
+        return 2 / (1 + np.sqrt(1 + alpha**2 * (1 / mu**2 - 1)))
 
     brdf_times_cosine = fresnel * (distribution * g1(view[2]) * g1(nl) / (4 * view[2]))[..., None]
     return np.einsum("i,ijc->c", weights / 2, brdf_times_cosine) * (2 * np.pi / azimuths)
@@ -52,15 +52,25 @@ def read(path):
 def verify(folder):
     env = read(folder / "environment-control.exr")[..., :3].mean(axis=(0, 1), dtype=np.float64)
     results = {}
-    for stem, angle in (("matched-normal", 0.0), ("matched-oblique", 0.42)):
-        fine = integrate(angle, 96, 512)
-        medium = integrate(angle, 64, 256)
+    for stem, angle, eta, k, alpha in (
+        ("matched-normal", 0.0, ETA, K, ALPHA),
+        ("matched-oblique", 0.42, ETA, K, ALPHA),
+        ("explicit-higher-alpha", 0.42, ETA, K, 0.72),
+        ("explicit-different-index", 0.42, [1.4, 0.36, 0.68], [0.65, 1.6, 2.2], ALPHA),
+    ):
+        fine = integrate(angle, 96, 512, eta, k, alpha)
+        medium = integrate(angle, 64, 256, eta, k, alpha)
         assert np.max(np.abs(fine - medium)) < 1e-10
         assert np.all((0 < fine) & (fine < 1))
         actual = read(folder / f"{stem}.exr")[..., :3].mean(axis=(0, 1), dtype=np.float64)
         error = float(np.max(np.abs(actual - fine * env)))
         assert error < 0.003, (stem, actual, fine * env, error)
         results[stem] = {"observed": actual.tolist(), "expected": (fine * env).tolist(), "max_absolute_error": error}
+    base = np.array(results["matched-oblique"]["observed"])
+    changed_alpha = np.array(results["explicit-higher-alpha"]["observed"])
+    changed_index = np.array(results["explicit-different-index"]["observed"])
+    assert np.all(changed_alpha < base - 0.10)
+    assert changed_index[0] < base[0] - 0.3 and changed_index[2] > base[2] + 0.05
     clean, absorbing = [read(folder / f"glass-{stem}.exr") for stem in ("lossless", "absorbing")]
     assert np.array_equal(clean[..., 3], absorbing[..., 3])
     delta = clean[..., :3] - absorbing[..., :3]
