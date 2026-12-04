@@ -297,13 +297,12 @@ fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> Option<Axis> 
         }
         _ => return None,
     };
-    let at = |along: f64, other: f64| if dir == 0 { eval.point([along, other]) } else { eval.point([other, along]) };
-    // An end of the other parameter is a pole where the surface's points across the closed one
-    // there are one point.
+    // The entire boundary must stay within reach of its point at the seam.
     let pole = |o: f64| {
-        let p = at(s0, o)?;
-        let across = (1..8).filter_map(|k| at(s0 + (s1 - s0) * k as f64 / 8.0, o)).map(|q| q.dist(p)).fold(0.0, f64::max);
-        (across <= 1e-9 * (1.0 + p.len())).then_some(p)
+        let uv = if dir == 0 { [s0, o] } else { [o, s0] };
+        let p = eval.point(uv)?;
+        let reach = 1e-9 * (1.0 + p.len());
+        matches!(eval.iso_within(uv, dir, (s0, s1), p, reach), Ok(true)).then_some(p)
     };
     Some(Axis {
         origin: Vec3::new(0.0, 0.0, 0.0),
