@@ -556,6 +556,29 @@ fn profile_fallback_crosses_note(between: &str) -> bool {
     between.contains("; no profile of ") || between.contains("; the profile of ")
 }
 
+/// The structural ` that lies ` starts a side clause only outside backticks. Curve ids are
+/// entered as given, so one may itself contain that phrase inside its quotes. A sketch name may
+/// also contain it unquoted; only the last structural clause belongs to the note.
+fn profile_fallback_sided_at(text: &str) -> Option<usize> {
+    let needle = " that lies ";
+    let mut quoted = false;
+    let bytes = text.as_bytes();
+    let mut found = None;
+    let mut at = 0;
+    while at + needle.len() <= bytes.len() {
+        if bytes[at] == b'`' {
+            quoted = !quoted;
+            at += 1;
+        } else if !quoted && &text[at..at + needle.len()] == needle {
+            found = Some(at);
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
 /// Read a cut / sided-cut note that starts at `start`. Every terminator is tried in order so a
 /// phrase inside a sketch name cannot steal the structural one.
 fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
@@ -571,7 +594,8 @@ fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallback
         }
         // Choose the structural clause nearest the cut terminator: a sketch name can itself
         // contain ` bounded by ` / ` that lies ` wording, and only the last one is structural.
-        let (kind, sketch, curves, sides) = match (between.rfind(" bounded by "), between.rfind(" that lies ")) {
+        let sided = profile_fallback_sided_at(between);
+        let (kind, sketch, curves, sides) = match (between.rfind(" bounded by "), sided) {
             (bounded, Some(sided)) if bounded.is_none_or(|b| sided > b) => {
                 let (sketch, sides) = between.split_at(sided);
                 let sides = &sides[" that lies ".len()..];
@@ -583,7 +607,7 @@ fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallback
             (Some(bounded), _) => {
                 let (sketch, curves) = between.split_at(bounded);
                 let curves = &curves[" bounded by ".len()..];
-                if sketch.is_empty() || !curves.starts_with('`') || curves.contains(" that lies ") {
+                if sketch.is_empty() || !curves.starts_with('`') {
                     continue;
                 }
                 (ProfileFallbackKind::CutByCurve, sketch, curves, "")
