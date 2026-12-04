@@ -201,6 +201,13 @@ pub struct JobOptions {
     /// Trace at this multiple of both output dimensions, then resolve in linear light.
     #[serde(skip_serializing_if = "single_supersample")]
     pub supersampling: u32,
+    /// Interactive viewport mode, set by the live canvas on its private session and never
+    /// part of a request, a saved setup or the wire format. An executor that supports it
+    /// may publish provisional passes as raw RGBA8 ([`ImageWork::take_raw_preview`]) at
+    /// a time-based cadence instead of a hashed PNG after every pass. The final image of
+    /// the job keeps its PNG and digest, and so does every job without this flag.
+    #[serde(skip)]
+    pub live_preview: bool,
 }
 
 /// Bounds of [`JobOptions::clamp_indirect`]. Both ends are normal `f32` values, so the shader
@@ -233,6 +240,7 @@ impl Default for JobOptions {
             denoise_settings: DenoiseSettings::default(),
             denoise_diagnostics: false,
             supersampling: 1,
+            live_preview: false,
         }
     }
 }
@@ -344,6 +352,17 @@ pub struct ImageWorkPreview {
     pub samples_per_pixel: u32,
 }
 
+/// Provisional straight-alpha sRGB RGBA8 pixels of a complete pass, for the live viewport only
+/// (see [`JobOptions::live_preview`]). The host publishes it without PNG encoding or hashing.
+pub struct ImageWorkRawPreview {
+    /// `width * height * 4` bytes at the requested output dimensions, row-major from the top.
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Same meaning as [`ImageWorkPreview::samples_per_pixel`]. A live job may skip passes.
+    pub samples_per_pixel: u32,
+}
+
 /// One bounded quantum of image work. Implementations check cancellation between quanta.
 pub trait ImageWork: Send {
     /// Bounded guide counts on the internal trace grid.
@@ -363,6 +382,11 @@ pub trait ImageWork: Send {
 
     /// Called after each step. The host hashes and publishes this separately from final output.
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
+        None
+    }
+    /// Raw alternative to [`Self::take_preview`], only for a job whose options set
+    /// [`JobOptions::live_preview`]. The host refuses it for every other job.
+    fn take_raw_preview(&mut self) -> Option<ImageWorkRawPreview> {
         None
     }
     fn sampling_report(&self) -> Option<adaptive::SamplingReport> {
