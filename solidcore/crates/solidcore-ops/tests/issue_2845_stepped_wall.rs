@@ -20,6 +20,8 @@ mod common;
 use common::{all_fixes, built, edge_at, kernel_copy, volume};
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::kernel::Kernel;
+use solidcore::surface::procedural_blend::BlendRef;
+use solidcore::topology::face;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{blend, make_box, session, Blend, Body, BooleanOp, CheckLevel, Corners};
 use solidcore_record::brep::Brep as Record;
@@ -156,4 +158,45 @@ fn the_recorded_wall_and_ledge_past_the_ledge_build() {
         let want = trimmed_at_its_crease(r) - ledge;
         assert!((v - want).abs() <= 1e-9 * v, "r {r}: {v} against {want}");
     }
+}
+
+/// At 3 < r <= 4, only the ledge round overflows its support. Each round cuts a
+/// full quarter section over its own height. At the step, the wall's cut reaches
+/// farther in y at each x where the ledge's cut extends under it: the circles have
+/// the same y centre, and the wall circle's centre is 3 mm farther inboard in x.
+fn check_pair_at_the_step(r: f64, expected_counts: [usize; 3]) {
+    let b = recorded_stepped_wall();
+    let edges = [edge_at(&b, WALL), edge_at(&b, LEDGE)];
+    blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "r {r}: {report}");
+    let want = closed_form(r);
+    let v = volume(&b);
+    assert!((v - want).abs() <= 1e-9 * want, "r {r}: {v} against {want}");
+    assert_eq!(b.counts().unwrap(), expected_counts);
+    let brep = b.kernel();
+    assert_eq!(brep.shells().len(), 1);
+    let rounds = brep
+        .faces()
+        .ids()
+        .filter(|&f| {
+            let s = face::surface(&brep, f).unwrap().unwrap();
+            matches!(s.procedural_blend(), Some(BlendRef::Exact { .. }))
+        })
+        .count();
+    assert_eq!(rounds, 2);
+}
+
+#[test]
+fn pair_at_the_step_with_only_the_ledge_round_past_its_face() {
+    // Five vertices on each outer section and six at the step. The two round
+    // faces bring the total to ten. Euler gives 24 edges for the single shell.
+    check_pair_at_the_step(3.5, [10, 24, 16]);
+}
+
+#[test]
+fn pair_at_the_step_with_the_wall_round_reaching_its_rim() {
+    // The top section at R4 has four vertices: the back segment vanishes.
+    check_pair_at_the_step(4.0, [10, 23, 15]);
 }
