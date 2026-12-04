@@ -660,6 +660,13 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     _ => None,
                 })
             };
+            // Coincident at a sketch line's middle takes that middle, as the model edge's below
+            // (#26244): the line's middle goes onto the other pick instead of the two lines
+            // becoming collinear. A point there keeps the pick.
+            let entity = match (tool.cmd == "sketch.constraint.coincident", midpoint_of(app, proj, &hits, pos, LINE_MIDDLE_PX)) {
+                (true, Some((_, line))) if entity.as_deref() == Some(line.as_str()) => Some(json!({"midpoint": line}).to_string()),
+                _ => entity,
+            };
             // Fix never projects model or foreign-sketch geometry.
             let projects = tool.cmd != "sketch.constraint.fix";
             // With nothing of the sketch there, a body's edge or vertex is picked (kept as its
@@ -1213,6 +1220,10 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
                 Some(json!({"sketch": s, "curve": id}).to_string())
             }
             SketchPoint { id } if takes_points => Some(id.clone()),
+            // A line's middle is Coincident's point: the line it meets goes with `{midpoint}` (#26244).
+            SketchMidpoint { id } if tool.cmd == "sketch.constraint.coincident" && is_line_curve(sketch, id) => {
+                Some(json!({"midpoint": id}).to_string())
+            }
             Edge { body, point, .. } if takes_external => Some(json!({"edge": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchCurve { sketch: s, id }
                 if takes_external && curve_compatible_with_constraint(tool.cmd, state.sketch(*s).map(|ss| &ss.sketch), id) =>
