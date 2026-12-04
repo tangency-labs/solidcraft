@@ -188,33 +188,6 @@ impl From<f64> for Ivl {
     }
 }
 
-/// Absolute rounding error of each linear B-spline basis quotient on one span.
-/// `basis_eval_into` computes L=t-k0, R=k1-t, D=L+R, then L/D and R/D.
-/// For t in [k0,k1], nonnegative operands give
-/// `E_D <= gamma_2*width+4*eta` and `E_numerator <= UNIT*width+eta`,
-/// where eta is the smallest subnormal (including propagated underflow).
-/// The quotient perturbation and its final rounding give the returned bound.
-/// A denominator not proved finite, normal and positive returns the whole line.
-pub(crate) fn linear_basis_quotient_rounding(width: Ivl) -> Ivl {
-    use crate::nurbs::math::{gamma, UNIT};
-
-    if width.lo <= 0.0 || !width.lo.is_finite() || !width.hi.is_finite() {
-        return Ivl::whole();
-    }
-    let tiny = Ivl::from(f64::from_bits(1));
-    let unit = Ivl::from(UNIT);
-    // For n=2 the shared gamma's numerator and denominator are exact; enclose
-    // its single rounded division before using it in interval arithmetic.
-    let g = gamma(2);
-    let edelta = Ivl::checked(g, g) * width + Ivl::from(4.0) * tiny;
-    let numerator = unit * width + tiny;
-    let delta = width - edelta;
-    if delta.lo < f64::MIN_POSITIVE || !(width + edelta).hi.is_finite() {
-        return Ivl::whole();
-    }
-    (numerator + edelta) / delta + unit * (width + numerator) / delta + tiny
-}
-
 /// Tangent on an interval inside [-1.5,1.5]. Monotonic endpoint evaluation uses
 /// the same Taylor primitive as sine/cosine and proves the denominator positive.
 /// An unproved finite tangent returns the whole line.

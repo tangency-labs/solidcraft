@@ -9,6 +9,7 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::knots::linear_basis_quotient_rounding;
 
 const OP: &str = "surface::procedural_sweep::meridian_separator";
 
@@ -334,9 +335,7 @@ pub fn build_meridian_separator(
         let [a, b] = *pair else {
             return Ok(None);
         };
-        let error = crate::blend::fillet_section::interval::linear_basis_quotient_rounding(
-            Ivl::from(b) - Ivl::from(a),
-        );
+        let error = linear_basis_quotient_rounding(Ivl::from(b) - Ivl::from(a));
         if !error.hi.is_finite() || error.hi >= 0.5 {
             return Ok(None);
         }

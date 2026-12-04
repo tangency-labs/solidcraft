@@ -378,7 +378,7 @@ pub(super) fn build(
 /// are products of two quotients, and the middle is their two-product sum.
 /// The returned bound is physical distance, including rational division.
 fn net_evaluation_rounding(net: &BSplineSurface) -> Result<f64> {
-    use crate::blend::fillet_section::interval::linear_basis_quotient_rounding;
+    use crate::nurbs::knots::linear_basis_quotient_rounding;
     use crate::nurbs::math::{gamma, UNIT};
     let bad = |reason| SolidError::invalid_input(OP, reason);
     let c = net.canonical()?;
