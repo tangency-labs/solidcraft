@@ -1272,12 +1272,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     };
     // FreeCAD's Blender style pans when the left and right buttons are dragged together. The
     // Blender preset binds neither button to pan, so add the chord only in arcball mode.
-    let left_right_pan = app.preferences.arcball_orbit
-        && app.preferences.nav == "blender"
-        && right_drag
-        && primary_down
-        && !middle
-        && dragging;
+    let left_right_pan = app.preferences.arcball_orbit && app.preferences.nav == "blender" && right_drag && primary_down && !middle && dragging;
     let button_mode = if left_right_pan { Some(NavMode::Pan) } else { button_mode };
     // Without orbit (a flat page), bindings that orbit do nothing.
     let allowed = |m: NavMode| caps.orbit || m != NavMode::Orbit;
@@ -1983,10 +1978,7 @@ const UNROLL_TRAVEL: f64 = 240.0;
 /// cannot see (the origin, the model point under the cursor; the view's centre is what the eye
 /// already holds still) and Mark the orbit point is on (#17474).
 fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
-    pivot.filter(|_| {
-        app.preferences.mark_orbit_point
-            && (app.preferences.arcball_orbit || app.preferences.orbit_around != OrbitAround::ViewCentre)
-    })
+    pivot.filter(|_| app.preferences.mark_orbit_point && (app.preferences.arcball_orbit || app.preferences.orbit_around != OrbitAround::ViewCentre))
 }
 
 /// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, or the
