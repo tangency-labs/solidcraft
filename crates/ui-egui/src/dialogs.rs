@@ -1778,7 +1778,7 @@ impl Dialog {
             }
             // Planar-only inputs take planar faces only.
             let planar_ok = match sel {
-                Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
+                Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_face_ok(s, body, *index),
                 Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
                 _ => true,
             };
@@ -2383,7 +2383,7 @@ impl Dialog {
         let sketch = matches!(self.kind, Kind::Sketch);
         let sel = inp.accepts(h, s.active_sketch, |body, face| {
             snap.and_then(|f| f.planar(body, face))
-                .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
+                .unwrap_or_else(|| if sketch { sketch_face_ok(s, body, face) } else { planar_face(s, body, face).is_some() })
         })?;
         if inp.rejects(&sel) {
             return None;
@@ -3863,6 +3863,22 @@ pub(crate) fn sketch_plane_face(s: &Session, body: &str, face: usize) -> Option<
         c.1.insert(key, found);
     });
     found
+}
+
+/// Whether a face can take a New Sketch: a flat face as before, or any other face of a solid
+/// body — a curved face gets a chart when the sketch is made, and `sketch.create` refuses one
+/// the evaluator cannot take (with the reason). A face whose flatness the kernel did not decide
+/// is refused rather than guessed.
+fn sketch_face_ok(s: &Session, body: &str, face: usize) -> bool {
+    let world = crate::open_meshing::session_world(s);
+    let Some(b) = world.body(body) else {
+        return false;
+    };
+    match sketch_plane(b, face) {
+        Some(Some(_)) => true,
+        Some(None) => !b.body.is_mesh(),
+        None => false,
+    }
 }
 
 /// [`sketch_plane_face`] of one body, without the cache. The outer `None` is an undecided answer.
