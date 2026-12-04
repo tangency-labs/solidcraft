@@ -2935,9 +2935,11 @@ fn partial_save_cache_note(s: &Session, cache: bool, reader: Option<&DesignConta
     }
 }
 
-/// The part of [`partial_save_cache_note`] for features with errors, left out of the cache.
+/// The part of [`partial_save_cache_note`] for features with errors left out of the cache: a
+/// failing feature is kept with its error ([`solidcraft_doc::FeatureResult::failure_saved`]), except
+/// a kernel panic and a repair's report.
 fn errored_cache_note(s: &Session) -> Option<String> {
-    let mut errored = s.model.results.iter().filter(|r| r.error.is_some());
+    let mut errored = s.model.results.iter().filter(|r| r.error.is_some() && !r.failure_saved());
     let first = errored.next()?;
     let count = 1 + errored.count();
     let feature = s.doc.feature(first.id).map_or("a timeline feature", |f| f.name.as_str());
@@ -6988,10 +6990,9 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(saved_geometry(&editing, &editing.doc).is_none());
     }
 
-    /// A save with a failing downstream feature keeps a partial model cache for all valid
-    /// features and notes which failing feature was excluded; reopening adopts the valid features
-    /// without rebuilding them and reproduces the exact error. Plain JSON and explicit
-    /// `cache: false` are unchanged; an ordinary cache is still silent (#18815).
+    /// A save with a failing downstream feature keeps the model cache, the failing feature with
+    /// its error; reopening rebuilds nothing and shows the exact error. Plain JSON and explicit
+    /// `cache: false` are unchanged; an ordinary cache is silent (#18815).
     #[test]
     fn saving_a_failed_feature_reports_missing_cache_without_losing_the_design() {
         let path = std::env::temp_dir().join(format!("solidcraft-cache-error-{}.sc", std::process::id()));
@@ -7003,16 +7004,16 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("timeline.suppress", &json!({"feature":"Pocket","suppressed":true})).unwrap();
         assert!(s.model.results.iter().any(|r| r.error.is_some()), "the suppressed Pocket leaves Round invalid");
         let saved = s.execute("file.save", &json!({"path":path})).unwrap();
-        assert!(saved.get("cache_not_saved").is_none(), "partial cache is saved around the failing feature: {saved}");
-        let notice = saved["warnings"][0].as_str().expect("partial cache note must name the excluded failing feature");
-        assert!(notice.contains("partially") && notice.contains("Round") && notice.contains("error"), "{notice}");
+        assert!(saved.get("cache_not_saved").is_none(), "the cache is saved with the failing feature: {saved}");
+        // Round is kept with its error, so the cache is whole: no "saved partially" note.
+        assert!(saved.get("warnings").is_none(), "{saved}");
         let bytes = std::fs::read(&path).unwrap();
         assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache());
         assert_eq!(solidcraft_io::read_design(&bytes).unwrap().to_json(), s.doc.to_json(), "the authoritative design is saved");
 
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
-        assert_eq!(reopened.model.recomputed, 1, "reopening re-evaluates only Round, reusing Block and Extra");
+        assert_eq!(reopened.model.recomputed, 0, "reopening takes Round's failure from the cache, and Block and Extra");
         let block_id = s.doc.find_feature("Block").unwrap().id;
         let round_id = s.doc.find_feature("Round").unwrap().id;
         let extra_id = s.doc.find_feature("Extra").unwrap().id;
