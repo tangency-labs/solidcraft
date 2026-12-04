@@ -2563,18 +2563,24 @@ impl OffsetExecutive {
                             .any(|eu| self.unmated_edgeuses.contains(eu));
                         // (not upstream: a kept edge's offsets keep their own curves)
                         let kept = self.kept_edges.contains(&edge_id);
+                        // (not upstream, solidcraft#26414) whether the edge is a smooth seam by
+                        // the tangency test itself, not taken as mated for another reason
+                        let mut smooth = false;
                         if kept
                             || relates_mated_offsets(self.extend_convex_edges(), unmated, || {
-                                eu2::is_tangent_sector(
+                                smooth = eu2::is_tangent_sector(
                                     kernel,
                                     original,
                                     primary,
                                     self.tangency_tol_degrees(),
                                     false,
                                     true,
-                                )
+                                )?;
+                                Ok(smooth)
                             })?
                         {
+                            let start = edge::vertex(original, edge_id)?;
+                            let end = edge::other_vertex(original, edge_id, start)?;
                             for edgeuse in edge::edgeuses(original, edge_id, None, None)? {
                                 if eu::faceuse(original, edgeuse)? == Some(faceuse) {
                                     let radial = input_edgeuse_radial(original, edgeuse)?;
@@ -2588,28 +2594,28 @@ impl OffsetExecutive {
                                             radial_face,
                                         )?;
                                     }
-                                }
-                            }
-                            // (not upstream, solidcraft#26414) at an end of this smooth
-                            // seam where no vertex face is built, the offset meets the
-                            // faces of the other edges there only at that end
-                            let start = edge::vertex(original, edge_id)?;
-                            let end = edge::other_vertex(original, edge_id, start)?;
-                            for v in [start, end].into_iter().flatten() {
-                                if self.vertex_to_faces.second(v).is_some() {
-                                    continue;
-                                }
-                                for other in vertex::edges(original, v, None)? {
-                                    if other == edge_id {
+                                    if !smooth {
                                         continue;
                                     }
-                                    for edge_face in self.edge_to_faces.seconds(other) {
-                                        relate_surface_pair(
-                                            result,
-                                            &mut no_ssi,
-                                            offset_face,
-                                            edge_face,
-                                        )?;
+                                    // (not upstream, solidcraft#26414) at an end of a smooth
+                                    // seam where no vertex face is built, the offset and the
+                                    // edge faces of the face across the seam continue each
+                                    // other's neighbours and meet only at that end
+                                    let across = input_faceuse_face(original, radial_faceuse)?;
+                                    for v in [start, end].into_iter().flatten() {
+                                        if self.vertex_to_faces.second(v).is_some() {
+                                            continue;
+                                        }
+                                        for other in vertex::edges(original, v, Some(across))? {
+                                            for edge_face in self.edge_to_faces.seconds(other) {
+                                                relate_surface_pair(
+                                                    result,
+                                                    &mut no_ssi,
+                                                    offset_face,
+                                                    edge_face,
+                                                )?;
+                                            }
+                                        }
                                     }
                                 }
                             }
