@@ -3510,11 +3510,13 @@ mod wr664_near_knot_trims {
     /// started 9.5e-7 to 9.8e-7 short of their knot at 0.004 (a span of 9.5e-7 to 9.6e-7),
     /// their control points coinciding there.
     ///
-    /// Their other ends are not checked here: there the trace's own last span, from knot to
-    /// knot, is 9.5e-7 long on the `sphere_diff` rails, and no trim at a knot can lengthen
-    /// it (on main one of them ended 2.2e-8 past that knot; the snap moves it onto it). The
-    /// snap of an end is `blend::fillet_geom::p5`'s
-    /// `rail_end_snaps_to_a_knot_within_the_zone_tolerance`. The bottle's rails start in long
+    /// Their other ends are checked with every other span in
+    /// [`rail_spans_reach_the_zone_tolerance`]: there two knots of the rail lie 2^-20 apart
+    /// (the traced stations have no such span; the rails the round's surface rebuilds on
+    /// its stations do), the drop lies within the zone tolerance of both, and the trim goes
+    /// past both (#19075). The snap of an end is
+    /// `blend::fillet_geom::p5`'s `rail_end_snaps_to_a_knot_within_the_zone_tolerance` and
+    /// `rail_end_snaps_past_every_knot_within_the_zone_tolerance`. The bottle's rails start in long
     /// spans on main too; its golden pins what the snap moves there.
     fn check(name: &str, expected: [i64; 4], rails: usize) {
         let input = inputs(name).real_solid.expect("a real solid");
@@ -4519,17 +4521,19 @@ mod wr459_sphere_rows {
 
         // the kept boundary adds no failure: main's, less every seam near miss (the sphere
         // face vertices above, now on the seam per #21421, and the swapped-UV cone faces'
-        // false seam near misses cleared by `cf933eb06a`), leaving only main's "Bad Repeated
-        // CPts" entries on the round's rails
+        // false seam near misses cleared by `cf933eb06a`) and less main's "Bad Repeated
+        // CPts" entries on the round's rails, whose short end span the trim no longer
+        // leaves (#19075, `rail_spans_reach_the_zone_tolerance`)
+        const REPEATED: &str = "Bad Repeated CPts";
         let mut want: Vec<Failure> = row
             .main_failures
             .iter()
             .copied()
-            .filter(|&(label, _)| label != SEAM)
+            .filter(|&(label, _)| label != SEAM && label != REPEATED)
             .collect();
         want.sort();
-        let removed = row.main_failures.len() - want.len();
-        assert_eq!(removed, 3, "{name}: main's seam failures");
+        let seams = row.main_failures.iter().filter(|&&(label, _)| label == SEAM).count();
+        assert_eq!(seams, 3, "{name}: main's seam failures");
         if name.contains("-e4-") {
             let (cone, target_cone) = (FaceId::from_index(9), FaceId::from_index(5));
             assert_eq!(

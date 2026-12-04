@@ -46,7 +46,9 @@
 //! - **Near-knot rail trims (not upstream).** As the fork does (WR-664,
 //!   tangency-labs/smlib@7d79866), `TrimRailCurves` trims a rail at its knot next to a
 //!   vertex's drop when the rail between the two is no longer than the target B-rep's zone
-//!   tolerance (`snap_rail_end_to_knot`). The fork reads that tolerance through the solver's
+//!   tolerance (`snap_rail_end_to_knot`), and past every further knot within it (not the
+//!   fork's: the fork's nearest knot can leave the span to the next one as the rail's end
+//!   span, shorter than the tolerance). The fork reads that tolerance through the solver's
 //!   first edge use; it is read from `target`, where those edge uses live, so a solver
 //!   without edge uses trims too. Where the snap moves a rail end, the geometry's end
 //!   curves at that vertex follow it (`end_curves_follow_rail_end`); upstream's end curves
@@ -3849,11 +3851,14 @@ fn user_surface(
 /// to find degenerate end spans to remove.
 /// The fork's `sm_SnapRailEndToKnot` (tangency-labs/smlib@7d79866, WR-664), not
 /// upstream: where a rail is trimmed
-/// at an end vertex, the parameter `param` found for the vertex, or the rail's knot next
-/// to it inside `trim_ivl` (above it for the trim's start, below it for its end) when the
-/// rail between the two is no longer than `zone_tol`. A trim there would leave an end span
-/// shorter than the zone tolerance with coincident control points: an internal point
-/// singularity of the rail and of the face curves trimmed with it. `rail_tol` is the rail
+/// at an end vertex, the parameter `param` found for the vertex, or the farthest of the
+/// rail's knots inside `trim_ivl` past it (above it for the trim's start, below it for its
+/// end) that the rail reaches from `param` within `zone_tol`. A trim at `param` would leave
+/// an end span shorter than the zone tolerance with coincident control points: an internal
+/// point singularity of the rail and of the face curves trimmed with it. The fork takes the
+/// nearest such knot only; where a second one lies within the zone tolerance (two
+/// stations of the round's surface 2^-20 apart on `sphere_diff_3cylinders`' rails), that
+/// left the span between them as the end span (#19075). `rail_tol` is the rail
 /// edge's zone tolerance, read by the length (`SmTol::GetZoneTol3d` of the curve).
 ///
 /// # Errors
@@ -3870,37 +3875,40 @@ fn snap_rail_end_to_knot(
     param: f64,
 ) -> Result<f64> {
     let (knots, _) = rail.knots(k, None)?;
-    // the rail's knot next to param inside the trim
-    let mut knot = param;
-    let mut found = false;
-    for &kn in &knots {
-        let next = if start {
-            kn > param && kn < trim_ivl.max() && (!found || kn < knot)
-        } else {
-            kn < param && kn > trim_ivl.min() && (!found || kn > knot)
-        };
-        if next {
-            knot = kn;
-            found = true;
+    // the rail's knots inside the trim past param, nearest first
+    let mut inward: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|&kn| {
+            if start {
+                kn > param && kn < trim_ivl.max()
+            } else {
+                kn < param && kn > trim_ivl.min()
+            }
+        })
+        .collect();
+    inward.sort_by(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
+    inward.dedup();
+    // (not the fork's, #19075) the farthest of them the rail reaches from param within the
+    // zone tolerance: a knot within it of the one the fork takes would leave the span
+    // between the two, shorter than the zone tolerance, as the rail's end span. The length
+    // grows with the distance from param, so the first knot past the tolerance ends the
+    // walk.
+    let mut snapped = param;
+    for kn in inward {
+        let mut between = Extent1d::default();
+        // smos_Min / smos_Max
+        let (lo, hi) = if param < kn { (param, kn) } else { (kn, param) };
+        between.set_min_max(lo, hi)?;
+        let length = rail.length_with_zone_tol(k, &between, 0.01 * zone_tol, Some(rail_tol))?;
+        // (written to accept: a NaN length takes no knot)
+        let within = length <= zone_tol;
+        if !within {
+            break;
         }
+        snapped = kn;
     }
-    if !found {
-        return Ok(param);
-    }
-    // the rail between them, as long as the zone tolerance at most
-    let mut between = Extent1d::default();
-    // smos_Min / smos_Max
-    let (lo, hi) = if param < knot {
-        (param, knot)
-    } else {
-        (knot, param)
-    };
-    between.set_min_max(lo, hi)?;
-    let length = rail.length_with_zone_tol(k, &between, 0.01 * zone_tol, Some(rail_tol))?;
-    if length > zone_tol {
-        return Ok(param);
-    }
-    Ok(knot)
+    Ok(snapped)
 }
 
 pub(super) fn held_curve_zone_tol_3d(k: &Kernel, b: &Brep, holder: Option<EdgeId>) -> Result<f64> {
@@ -4641,6 +4649,53 @@ mod tests {
         assert_eq!(snap(&to_knot, true, 1.0 - 1e-8), 1.0 - 1e-8);
         let from_knot = Extent1d::from_min_max(1.0, 2.0);
         assert_eq!(snap(&from_knot, false, 1.0 + 1e-8), 1.0 + 1e-8);
+    }
+
+    /// The degree-1 rail along x through x = 0, 1, 1 + `gap` and 2, knots at those x: its
+    /// parameter is its arc length.
+    fn two_knot_rail(gap: f64) -> Curve {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let xs = [0.0, 1.0, 1.0 + gap, 2.0];
+        let control = xs.map(|x| Point3::new(x, 0.0, 0.0));
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &control,
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &[2, 1, 1, 2],
+                knots: &xs,
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// #19075: where two knots lie within the zone tolerance of the drop (two stations
+    /// 2^-20 apart, as on `sphere_diff_3cylinders`' rails), the trim goes to the farther
+    /// one, so that the rail keeps no end span shorter than the zone tolerance; snapping to
+    /// the nearer one left the 2^-20 span between them as the rail's end span. A drop
+    /// 2.2e-8 past the second knot trims at x = 1 for an end, and one 2.2e-8 before the
+    /// first knot at x = 1 + 2^-20 for a start: the rail from the drop to either knot is at
+    /// most 9.8e-7 long, below the zone tolerance 1e-5. Where the farther knot is past the
+    /// zone tolerance (2e-5 away) the trim stays on the nearer one, as before.
+    #[test]
+    fn rail_end_snaps_past_every_knot_within_the_zone_tolerance() {
+        let k = kernel();
+        let gap = 2.0_f64.powi(-20);
+        let close = two_knot_rail(gap);
+        let whole = Extent1d::from_min_max(0.0, 2.0);
+        let zone = 1e-5;
+        let snap = |rail: &Curve, start: bool, t: f64| {
+            snap_rail_end_to_knot(&k, rail, 0.0, &whole, zone, start, t).unwrap()
+        };
+        assert_eq!(snap(&close, false, 1.0 + gap + 2.2e-8), 1.0);
+        assert_eq!(snap(&close, true, 1.0 - 2.2e-8), 1.0 + gap);
+        let apart = two_knot_rail(2e-5);
+        assert_eq!(snap(&apart, false, 1.0 + 2e-5 + 2.2e-8), 1.0 + 2e-5);
+        assert_eq!(snap(&apart, true, 1.0 - 2.2e-8), 1.0);
     }
 
     /// The read-only pre-filter of the tangent-seam check on an extended edge: a box's
