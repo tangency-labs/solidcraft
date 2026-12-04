@@ -1538,24 +1538,121 @@ fn a_held_u_round_a_separate_box_keeps_looking_out() {
 }
 
 #[test]
-fn turning_separate_shells_out_is_held_to_its_work_limit() {
-    // A needle given inside out, alone: within the limit it is turned to look out; past it
-    // (no work allowed), it keeps the way it was given.
+fn a_separate_held_needle_given_inside_out_is_turned_out() {
+    // A needle given inside out, alone: it lies inside no other shell, so it is turned to
+    // look out.
     let (points, mut triangles) = needle(0.005);
     let whole = volume(&points, &triangles);
     for t in &mut triangles {
         t.swap(1, 2);
     }
-    let given = Mesh {
-        positions: points,
-        triangles,
-    };
-    let mut held = given.clone();
-    turn_out_separate_shells(&mut held, 0).unwrap();
-    assert!((held.volume_mm3() + whole).abs() < 1e-15);
-    let mut turned = given;
-    turn_out_separate_shells(&mut turned, MOST_FILL_WORK).unwrap();
-    assert!((turned.volume_mm3() - whole).abs() < 1e-15);
+    let r = repaired(&points, &triangles);
+    assert!(
+        (r.mesh.volume_mm3() - whole).abs() < 1e-15,
+        "{:?}",
+        r.report
+    );
+}
+
+#[test]
+fn held_pieces_nested_with_the_outer_one_inside_out_keep_their_cavity() {
+    // The plate and cavity of `held_pieces_nested_in_each_other_keep_their_cavity`, the plate
+    // given inside out too: the plate is turned out, and the cavity, given looking in, stays a
+    // cavity (0.0308 mm³, not both turned out to 0.0692).
+    let (mut points, triangles) = cuboid([0.0; 3], [10.0, 10.0, 0.0005]);
+    let mut triangles: Vec<Tri> = triangles.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    let (inner_points, inner_triangles) = cuboid([1.0, 1.0, 0.0001], [9.0, 9.0, 0.0004]);
+    points.extend(inner_points);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|t| [t[0] + 8, t[2] + 8, t[1] + 8]),
+    );
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 0.05 - 0.0192, 1e-12);
+}
+
+#[test]
+fn a_cavity_of_the_rest_inside_a_held_plate_stays_a_cavity() {
+    // A plate 0.5 µm thick, held, and inside it a tetrahedron given looking in, repaired with
+    // the rest. On its own the rest's tetrahedron lies inside nothing; with the plate put back
+    // it lies inside it, so it is the plate's cavity: 0.05 - 0.0008 mm³.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 0.0005]);
+    let base = points.len() as u32;
+    points.extend([
+        [1.0, 1.0, 0.0001],
+        [5.0, 1.0, 0.0001],
+        [1.0, 5.0, 0.0001],
+        [2.0, 2.0, 0.0004],
+    ]);
+    let mut tetra: Vec<Tri> = vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    if volume(&points[base as usize..], &tetra) > 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    triangles.extend(tetra.iter().map(|t| t.map(|i| i + base)));
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 0.05 - 0.0008, 1e-12);
+}
+
+#[test]
+fn the_way_a_facet_was_given_is_the_way_most_copies_run() {
+    // Two copies one way and one the other: the way of the two, as `drop_doubles` keeps it,
+    // whatever order they come in. As many each way: none, as `drop_doubles` keeps none.
+    let (a, b) = ([0, 1, 2], [0, 2, 1]);
+    for order in [[a, a, b], [b, a, a], [a, b, a]] {
+        let ways = given_ways(&order);
+        assert_eq!(ways.get(&[0, 1, 2]), Some(&runs_forward(a)), "{order:?}");
+        let mut kept = order.to_vec();
+        drop_doubles(&mut kept);
+        assert_eq!(kept, [a]);
+    }
+    assert!(given_ways(&[a, b]).is_empty());
+}
+
+#[test]
+fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
+    // 20,000 separate tetrahedra: the grid keeps each to the few shells near it, so the work
+    // is about one unit a shell, not one a pair (400 million), and a cancel is seen on the way.
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..20_000u32 {
+        let o = [f64::from(i % 200) * 3.0, f64::from(i / 200) * 3.0, 0.0];
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + 1.0, o[1], o[2]],
+            [o[0], o[1] + 1.0, o[2]],
+            [o[0], o[1], o[2] + 1.0],
+        ]);
+        triangles
+            .extend([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t: Tri| t.map(|c| c + base)));
+    }
+    let mut tris = triangles.clone();
+    let ways = given_ways(&tris);
+    by_nesting(&points, &mut tris, &ways, NEVER).unwrap();
+    assert!((volume(&points, &tris) - 20_000.0 / 6.0).abs() < 1e-6);
+    let mut tris = triangles;
+    assert_eq!(
+        by_nesting(&points, &mut tris, &ways, &|| true),
+        Err(RepairError::Cancelled)
+    );
+}
+
+#[test]
+fn the_nesting_work_is_held_to_its_limit_and_polled() {
+    let mut work = 0;
+    assert_eq!(charge(&mut work, MOST_FILL_WORK, NEVER), Ok(()));
+    assert_eq!(charge(&mut work, 1, NEVER), Err(RepairError::Limit));
+    let mut work = WINDING_POLL - 1;
+    assert_eq!(charge(&mut work, 1, &|| true), Err(RepairError::Cancelled));
+    let mut work = 0;
+    assert_eq!(
+        charge(&mut work, 1, &|| true),
+        Ok(()),
+        "asked only every WINDING_POLL units"
+    );
 }
 
 #[test]
