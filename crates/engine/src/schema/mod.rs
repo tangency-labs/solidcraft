@@ -88,6 +88,7 @@ pub mod drawing_hardware_callout;
 pub mod drawing_image;
 pub mod drawing_model_dimensions;
 pub mod drawing_note;
+pub mod drawing_object;
 pub mod drawing_revision;
 pub mod drawing_scene;
 pub mod drawing_sheet;
