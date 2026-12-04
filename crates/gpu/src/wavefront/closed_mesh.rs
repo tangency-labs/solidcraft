@@ -13,7 +13,7 @@ use robust::{Coord3D, orient3d};
 
 pub(super) const MAX_FACES: usize = 128;
 pub(super) const LARGE_FACES: usize = 5120;
-const AUDIT_MAX_FACES: usize = 100_000;
+pub(super) const AUDIT_MAX_FACES: usize = 100_000;
 
 /// Receipt is for one retained shell only. It is not a render admission, an
 /// inter-object separation test, or a nested optical-medium certificate.
@@ -254,6 +254,19 @@ pub(super) fn certify_large(
     certify_topology(input, eye, lo, hi, false, cancel)?;
     lattice_plane_ids(input, cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
         "Penumbra large glass requires the bounded exact interface-plane lattice"))
+}
+
+/// An explicitly budgeted authoring-scale fixture. No approximate plane
+/// keys or relaxed seam/contact policy. Not used by the production profiles.
+pub(super) fn certify_authored_large_mesh(
+    input:&[[V3;3]], eye:V3, lo:V3, hi:V3, cancel:&CancelToken,
+)->Result<Vec<f32>> {
+    if !(LARGE_FACES+1..=AUDIT_MAX_FACES).contains(&input.len()) {
+        return Err(invalid("authored-scale mesh requires 5121..100000 retained triangles"));
+    }
+    certify_topology(input,eye,lo,hi,true,cancel)?;
+    lattice_plane_ids(input,cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
+        "Penumbra authored-scale mesh requires bounded exact interface-plane keys"))
 }
 
 /// Audit a single retained-coordinate shell without lifting production

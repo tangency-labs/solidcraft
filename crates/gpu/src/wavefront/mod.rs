@@ -153,6 +153,16 @@ pub fn large_polished_glass_benchmark_host() -> Result<ImageHost> {
     }))
 }
 
+/// Authored-scale qualification only: a single large, polished and
+/// independently certified mesh with an isolated lighting rig.
+#[doc(hidden)]
+pub fn authored_large_glass_benchmark_host() -> Result<ImageHost> {
+    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    ImageHost::with_executor(Arc::new(Executor {
+        gpu, caustic: None, workload: Workload::AuthoredLargeOpticalMesh, brush: Vec::new(), layout: None,
+    }))
+}
+
 /// One certified closed mesh carrying polished C/d/F band dispersion.
 #[doc(hidden)]
 pub fn dispersive_closed_mesh_benchmark_host() -> Result<ImageHost> {
@@ -334,6 +344,7 @@ enum Workload {
     RoughClosedMesh,
     DisjointPolishedGlass,
     ManyPolishedOptics,
+    AuthoredLargeOpticalMesh,
     CompatibilityShadows,
     MixedAuthoredGlass,
     MixedAuthoredQuality,
@@ -344,6 +355,7 @@ impl Workload {
         match self {
             Self::Standard => LIMIT_TRIANGLES,
             Self::ManyPolishedOptics => 8192,
+            Self::AuthoredLargeOpticalMesh => (closed_mesh::AUDIT_MAX_FACES + 512) as u64,
             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
@@ -364,7 +376,7 @@ impl Workload {
         match self {
             Self::ExtendedAuthored | Self::MixedAuthoredGlass | Self::MixedAuthoredQuality => textured::AtlasPolicy::ExtendedAuthored,
             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
-            Self::Standard | Self::ManyPolishedOptics | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
+            Self::Standard | Self::ManyPolishedOptics | Self::AuthoredLargeOpticalMesh | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass | Self::CompatibilityShadows | Self::DispersiveClosedMesh | Self::RoughClosedMesh => textured::AtlasPolicy::Standard,
         }
     }
 
@@ -769,6 +781,7 @@ struct OpticalVolume {
     prism_planes: Option<[[f32; 4]; 5]>,
     mesh: bool,
     straight_shadow: bool,
+    authored_large: bool,
 }
 // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
@@ -821,7 +834,9 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
     }
 
     let n = b.mesh.triangles.len();
-    let mesh_cap = if workload.wide_glass() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
+    let authored_large = workload == Workload::AuthoredLargeOpticalMesh;
+    let mesh_cap = if authored_large { closed_mesh::AUDIT_MAX_FACES }
+        else if workload.wide_glass() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
     let mesh = (13..=mesh_cap).contains(&n);
     if !mesh && !matches!(n, 8 | 12) {
         return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
@@ -835,7 +850,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         || o.lens.is_some()
         || o.max_depth < 3
         || dielectric.thin_wall_thickness_mm().is_some()
-        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics) || !mesh))
+        || (dielectric.shadow_transmission() && (!matches!(workload,Workload::CompatibilityShadows | Workload::ManyPolishedOptics | Workload::AuthoredLargeOpticalMesh) || !mesh))
         || dielectric.subsurface().is_some()
         || b.faces.iter().any(|f| f.transmission != Some(dielectric) || f.surface.is_none_or(|fs| !valid_surface(fs) || fs.dielectric_ior() != ior))
     {
@@ -874,6 +889,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         prism_planes: None,
         mesh,
         straight_shadow: dielectric.shadow_transmission(),
+        authored_large,
     })
 }
 /// A rare F32 cross product can become zero by subtracting two long
@@ -996,7 +1012,9 @@ fn lower_scene_profile(
         if let Some(glass) = glass_here {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
             if glass.mesh {
-                let plane_ids = if vertices.len() > closed_mesh::MAX_FACES {
+                let plane_ids = if glass.authored_large {
+                    closed_mesh::certify_authored_large_mesh(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
+                } else if vertices.len() > closed_mesh::MAX_FACES {
                     closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
                 } else {
                     closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
@@ -1275,6 +1293,18 @@ impl ImageExecutor for Executor {
             return Err(JobError::new(ErrorCode::LimitExceeded,
                 "Penumbra optical-array fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps or HDRI"));
         }
+        if self.workload == Workload::AuthoredLargeOpticalMesh {
+            if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
+                || scene.meshes.len() > 8 || request.textures.is_some() || request.environment.is_some() || o.aging.active() {
+                return Err(JobError::new(ErrorCode::LimitExceeded,
+                    "Penumbra authored-scale shell fixture needs at most eight bodies, 131072 pixels, 48 samples, 12 bounces, no maps, HDRI or aging"));
+            }
+            let mut volumes=scene.meshes.iter().filter(|b|b.transmission.is_some());
+            if !volumes.next().is_some_and(|b|(closed_mesh::LARGE_FACES+1..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangles.len()))
+                || volumes.next().is_some() {
+                return Err(scene_error("Penumbra authored-scale shell fixture requires exactly one 5121..100000 triangle optical body"));
+            }
+        }
         if self.workload.enlarged_meshes() {
             if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
                 || o.lens.is_some() || request.textures.is_some() || scene.meshes.len() > 16 {
@@ -1320,6 +1350,7 @@ impl ImageExecutor for Executor {
         let pixel_scratch_bytes = pixels * 240;
         let adaptive_bytes=if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() {pixels*5} else {0};
         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
+            else if self.workload == Workload::AuthoredLargeOpticalMesh { 128 << 20 }
             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
             else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh | Workload::RoughClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
         let texture_bytes = if let Some(maps)=request.textures.as_deref() {

@@ -116,6 +116,32 @@ shells, nested media, or the real light rig.
 
 [Capacity evidence](../../tools/penumbra/evidence/optical-slot-capacity.json)
 
+### Render of the largest original shell in isolation
+
+The highest-density original Opus optical shell (**89,600 triangles**) now
+renders natively by itself. The witness reads the original hashed retained
+coordinates and recenters them without retessellating or substituting a
+primitive. The fixture still checks closed topology, exact self-contact and
+exact retained interface-plane IDs before uploading. It keeps the authored
+IOR, Beer absorption and shadow request and uses a separate striped
+radiometry chart. This is not a crop of a full Opus render.
+
+The authored-scale host is deliberately separate: one 5,121–100,000 triangle
+polished shell, at most eight total bodies, a bounded image and a fixed
+preparation budget. The old 5,120-triangle compatibility host still refuses
+the same input. Radeon and software Vulkan both completed the 384×248,
+24 spp shadow A/B with exact alpha. The native Radeon fixture took 2.199 s
+end-to-end for the authored shadow arm (0.594 s for preflight). As before,
+this confirms the **hard-directional straight-shadow compatibility** path,
+not refracted shadowing or caustics in the authored mixed light rig.
+
+![Actual largest authored glass shell, native Radeon isolated witness](gallery/authored-large-glass-native.jpg)
+
+[Native large-shell evidence](../../tools/penumbra/evidence/authored-large-glass-native.json).
+Run `penumbra_authoring_scale_glass SOURCE.tri SOURCE_OPTICS.json NEW_OUT`
+using the private single-body output of the hash-verified preparer and its
+exact saved optical record; no source payloads are redistributed.
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.
