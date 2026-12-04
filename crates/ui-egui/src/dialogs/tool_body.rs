@@ -192,7 +192,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     crate::sheet_rule_library::rows(host, d, &app.session.doc, can_export);
     crate::personal_sheet_rules::rows(host, d, &mut app.preferences.personal_sheet_rules, &app.session.doc);
     if matches!(d.kind, Kind::Weld(_)) {
-        crate::dialogs_weld::rows(app, d, host);
+        with_picks(app, d, host, |app, d, host| crate::dialogs_weld::rows(app, d, host));
         return false;
     }
     if !matches!(d.kind, Kind::CapturePosition(_) | Kind::Part(_) | Kind::Sheet(Sm::Flange { .. })) {
@@ -201,7 +201,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     let range = 0..d.inputs.len();
     picks_range(host, d, &app.session, range, PickLayout::Group);
     host.advance_focus(d);
-    match &mut d.kind {
+    with_picks(app, d, host, |app, d, host| match &mut d.kind {
         Kind::CapturePosition(capture) => crate::dialogs_capture::fields(capture, host),
         Kind::Part(part) => crate::dialogs_parts::fields(app, part, &d.inputs, host),
         Kind::Sheet(Sm::Flange { .. }) => {
@@ -214,6 +214,18 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
             }
         }
         _ => {}
-    }
+    });
     super::dense::edit_name_row(d, host)
+}
+
+/// Present a dialog's own rows with the host holding the pick boxes its controls show, each
+/// right under the field that reveals it, then finish them ([`super::PickSlots::finish`]).
+fn with_picks<H: ToolBody, R>(app: &mut SolveApp, d: &mut Dialog, host: &mut H, rows: impl FnOnce(&mut SolveApp, &mut Dialog, &mut H) -> R) -> R {
+    let picks = super::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let mut picks = host.hold_picks(picks);
+    let result = rows(app, d, host);
+    if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
+        picks.finish(d, host, &app.session);
+    }
+    result
 }
