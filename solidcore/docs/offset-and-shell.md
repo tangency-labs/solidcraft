@@ -573,6 +573,16 @@ a face that stays (a step's lower top raised with the floor reaches the upper to
 closes): moved there first, the two tops would merge and the next pass would carry the upper top
 on.
 
+**A hole the moved face's wall passes through** (#24675). A cone's top raised with a hole in it
+or in its round: the narrowing wall reaches inside the hole on the way, so the hole's rim and the
+top's outer rim cross (`LoopCrossing::Unmerged`), or the put-back round no longer finds its edge.
+The part as modelled, the move made before the hole was drilled, is built instead: the rounds
+taken off, the hole filled (its mouth capped with the plane, the cap run into it), the faces
+moved and the rounds put back, and the hole drilled again along its own wall from its floor up
+past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cylinder wall about
+an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
+that failing too, the first refusal stands.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
 pull moves each control point radially, keeping its parameters. The hinge, the lean and a cone's
