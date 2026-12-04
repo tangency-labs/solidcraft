@@ -694,6 +694,35 @@ impl PolarBox {
         }
     }
 
+    /// [`PolarBox::add_vector`] with a memo of the region the box last was: the same box, bit
+    /// for bit, after the same vectors. A vector a region holds with room to spare changes
+    /// nothing in [`PolarBox::add_vector`] (its angles fall inside the domain), and here it
+    /// is passed over without its angles worked out: [`Clearance`] decides it from the
+    /// vector's tangents along the basis (two dot products and a division each, no `acos`).
+    /// Every other vector is added by [`PolarBox::add_vector`]. Keep one memo per box.
+    pub(crate) fn add_vector_memo(
+        &mut self,
+        v: Vec3,
+        opt_basis2: Option<Vec3>,
+        memo: &mut AddMemo,
+    ) {
+        if self.state == PolarBoxState::Region {
+            let now = self.bits();
+            let clear = match memo.0 {
+                Some((at, clear)) if at == now => clear,
+                _ => {
+                    let clear = Clearance::of(self);
+                    memo.0 = Some((now, clear));
+                    clear
+                }
+            };
+            if clear.is_some_and(|c| c.holds(self, v)) {
+                return;
+            }
+        }
+        self.add_vector(v, opt_basis2);
+    }
+
     /// The 1 (point), 2 (arc) or 4 (region, counter-clockwise from the domain minimum)
     /// corner directions of the box (`GetBoundaryVectors`).
     ///
@@ -880,6 +909,97 @@ impl PolarBox {
     }
 }
 
+/// What [`PolarBox::add_vector_memo`] remembers of a box: the box (bit for bit) and its
+/// [`Clearance`], worked out again only when the box has changed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AddMemo(Option<([u64; 14], Option<Clearance>)>);
+
+/// The tangents of the angle ranges of a region box shrunk by [`Clearance::MARGIN`] on
+/// every side: a vector whose tangents along the basis lie inside them has its polar angles
+/// inside the domain, so [`PolarBox::add_vector`] would leave the box as it is.
+///
+/// Why: with a right-handed orthonormal basis and `x0 = b0.v > 0`, the angles
+/// [`PolarBox::compute_polar_coord`] works out (with `acos` and a sign) are
+/// `atan(-x2 / x0)` and `atan(x1 / x0)`. `atan` and `tan` increase on `(-PI/2, PI/2)`,
+/// so a tangent between the tangents of two angles means an angle between them. The `acos`
+/// route is off by at most about `2e-8` (and snaps angles under about `1.5e-6` to `0`),
+/// far inside the margin, so a vector this passes over lies inside the domain however
+/// [`PolarBox::add_vector`] rounds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Clearance {
+    x: (f64, f64),
+    y: (f64, f64),
+}
+
+impl Clearance {
+    /// How far inside the domain a vector's angles must be to be passed over: 500 times the
+    /// largest error of the `acos` route, still tiny next to any region worth a pass.
+    const MARGIN: f64 = 1e-5;
+    /// The largest angle a shrunk range may reach: away from `PI/2`, where the tangent
+    /// runs off and `x0` gets small next to the vector.
+    const MAX_ANGLE: f64 = 1.4;
+    /// The smallest squared length of a vector passed over (far above the zero vectors
+    /// [`PolarBox::add_vector`] ignores, so its projections are never cut to zero).
+    const MIN_LENGTH_SQ: f64 = 1e-18;
+    /// How far from unit length and from square the basis may be.
+    const BASIS_TOL: f64 = 1e-12;
+
+    /// The clearance of a region box, `None` when there is none: another state, a domain an
+    /// arc would be relabelled from, a basis that is not right-handed orthonormal, or a
+    /// domain narrower than twice the margin or reaching past [`Clearance::MAX_ANGLE`].
+    fn of(b: &PolarBox) -> Option<Self> {
+        if b.state != PolarBoxState::Region {
+            return None;
+        }
+        // add_vector relabels a region this thin as an arc after each vector
+        let width = b.domain.x_length().abs();
+        if width.is_nan() || width < EFF_ZERO_SQRT {
+            return None;
+        }
+        let [b0, b1, b2] = b.basis;
+        let unit = |w: Vec3| (w.length_squared() - 1.0).abs() <= Self::BASIS_TOL;
+        let square = |p: Vec3, q: Vec3| p.dot(q).abs() <= Self::BASIS_TOL;
+        let orthonormal =
+            unit(b0) && unit(b1) && unit(b2) && square(b0, b1) && square(b0, b2) && square(b1, b2);
+        if !orthonormal || b0.cross(b1).dot(b2) <= 1.0 - Self::BASIS_TOL {
+            return None;
+        }
+        let side = |lo: f64, hi: f64| {
+            let (a, c) = (lo + Self::MARGIN, hi - Self::MARGIN);
+            if a < c && a.abs() < Self::MAX_ANGLE && c.abs() < Self::MAX_ANGLE {
+                Some((det::tan(a), det::tan(c)))
+            } else {
+                None
+            }
+        };
+        let (lo, hi) = (b.domain.min(), b.domain.max());
+        Some(Self {
+            x: side(lo.x, hi.x)?,
+            y: side(lo.y, hi.y)?,
+        })
+    }
+
+    /// Whether the region `b` (the box this was worked out for) holds `v` with room to
+    /// spare: `v` faces along `basis[0]` as [`PolarBox::add_vector`] tests it, and both
+    /// its tangents lie inside the shrunk ranges.
+    fn holds(self, b: &PolarBox, v: Vec3) -> bool {
+        let length_sq = v.length_squared();
+        if length_sq.is_nan() || length_sq < Self::MIN_LENGTH_SQ {
+            return false;
+        }
+        let [b0, b1, b2] = b.basis;
+        // add_vector's own test for an unbounded box, to the bit
+        let dot = b0.dot(v);
+        let scaled_zero = EFF_ZERO * (1.0 + v.max_dimension());
+        if dot.is_nan() || dot < scaled_zero {
+            return false;
+        }
+        let tx = -b2.dot(v) / dot;
+        let ty = b1.dot(v) / dot;
+        self.x.0 <= tx && tx <= self.x.1 && self.y.0 <= ty && ty <= self.y.1
+    }
+}
+
 /// Signed angle from `b0` of the unit projection `proj` about `axis`
 /// (`ComputePolarCoord`'s inlined `CCWAngleBetween`).
 fn projected_angle(b0: Vec3, axis: Vec3, proj: Vec3) -> f64 {
@@ -906,6 +1026,92 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    /// A small deterministic generator for the vectors below (no seed from outside).
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        // the top 53 bits, in [-1, 1)
+        ((*state >> 11) as f64) / ((1u64 << 52) as f64) - 1.0
+    }
+
+    #[test]
+    fn region_angles_are_the_tangents_along_the_basis() {
+        // the formula Clearance rests on: in a region box, x = atan(-x2 / x0) and
+        // y = atan(x1 / x0), with x_i = v . basis[i]
+        let mut b = PolarBox::new();
+        for w in [
+            v(0.0, 0.0, 1.0),
+            v(0.3, 0.0, 1.0),
+            v(0.0, 0.4, 1.0),
+            v(-0.2, -0.3, 1.0),
+        ] {
+            b.add_vector(w, None);
+        }
+        assert_eq!(b.state(), PolarBoxState::Region);
+        let [b0, b1, b2] = *b.basis();
+        let mut s = 7;
+        for _ in 0..1000 {
+            let w = v(lcg(&mut s), lcg(&mut s), 1.5 + lcg(&mut s));
+            let (x0, x1, x2) = (b0.dot(w), b1.dot(w), b2.dot(w));
+            let p = b.compute_polar_coord(w).unwrap_or(Vec2::UNDEF);
+            assert!((p.x - det::atan(-x2 / x0)).abs() < 1e-7, "{w:?} {p:?}");
+            assert!((p.y - det::atan(x1 / x0)).abs() < 1e-7, "{w:?} {p:?}");
+        }
+    }
+
+    #[test]
+    fn add_vector_memo_grows_the_box_add_vector_grows_bit_for_bit() {
+        // boxes grown both ways from the same vectors stay the same to the bit after
+        // every vector: wide and thin spreads, an arc that stays one, vectors behind the
+        // basis (unbounded), tiny and zero vectors, with and without a basis hint
+        let mut s = 11;
+        let mut held = 0usize;
+        for case in 0..400 {
+            let spread = [1e-9, 1e-7, 1e-4, 0.05, 0.5, 2.0][case % 6];
+            let thin = case % 5 == 0;
+            let hint = (case % 3 == 0).then(|| v(0.0, 1.0, 0.0));
+            let centre = v(lcg(&mut s), lcg(&mut s), lcg(&mut s));
+            let (mut plain, mut fast, mut memo) =
+                (PolarBox::new(), PolarBox::new(), AddMemo::default());
+            for i in 0..300 {
+                let scale = [1.0, 1e3, 1e-6, 1e-12, 0.0][i % 5];
+                let off = v(
+                    lcg(&mut s),
+                    if thin { 0.0 } else { lcg(&mut s) },
+                    lcg(&mut s),
+                );
+                let w = (centre + off * spread) * scale;
+                plain.add_vector(w, hint);
+                let before = fast.bits();
+                fast.add_vector_memo(w, hint, &mut memo);
+                assert_eq!(plain.bits(), fast.bits(), "case {case} vector {i}: {w:?}");
+                if fast.state() == PolarBoxState::Region && before == fast.bits() {
+                    held += 1;
+                }
+            }
+        }
+        // the cases do reach regions that hold vectors
+        assert!(held > 1000, "{held}");
+    }
+
+    #[test]
+    fn clearance_needs_a_region_with_room() {
+        let mut b = PolarBox::new();
+        b.add_vector(v(0.0, 0.0, 1.0), None);
+        assert!(Clearance::of(&b).is_none());
+        for w in [v(0.3, 0.0, 1.0), v(0.0, 0.4, 1.0), v(-0.2, -0.3, 1.0)] {
+            b.add_vector(w, None);
+        }
+        let c = Clearance::of(&b);
+        assert!(c.is_some_and(|c| c.holds(&b, v(0.0, 0.0, 1.0))));
+        // a vector on the domain's edge is left to add_vector
+        assert!(c.is_some_and(|c| !c.holds(&b, v(0.3, 0.0, 1.0))));
+        // behind the basis, and tiny: left to add_vector
+        assert!(c.is_some_and(|c| !c.holds(&b, v(0.0, 0.0, -1.0))));
+        assert!(c.is_some_and(|c| !c.holds(&b, v(0.0, 0.0, 1e-10))));
     }
 
     #[test]
