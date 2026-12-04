@@ -151,7 +151,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             if stamp != shown {
                 form.stamp = Some(stamp == 1);
             }
-            ui_kit::text(ui, tr("ui.drawing_export.stamp_note"), ui_kit::Text::Note("ui.drawing_export.stamp_note"));
+            ui_kit::text(ui, tr!("ui.drawing_export.stamp_note"), ui_kit::Text::Note("ui.drawing_export.stamp_note"));
         }
         ui.separator();
         ui.horizontal(|ui| {
