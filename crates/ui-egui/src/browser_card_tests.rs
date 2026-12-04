@@ -2681,3 +2681,65 @@ fn activating_a_component_folds_the_others_when_the_preference_is_on() {
     h.frames(3);
     assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
 }
+
+/// A pointer of `source` pressed at `at`, held still for `frames` frames, then lifted.
+fn hold(h: &mut Harness, source: crate::input_sources::Source, at: Pos2, frames: usize) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame};
+    let platform = |phase, buttons| {
+        let mut event = PointerEvent::new(source, 7, phase, at, 0.0);
+        (event.buttons, event.button) = (buttons, Some(0));
+        let mut frame = PointerFrame::default();
+        frame.push(event);
+        frame
+    };
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(at)], PointerFrame::default());
+    h.frame_with_input(vec![press(true)], platform(Phase::Down, 1));
+    for _ in 0..frames {
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+    }
+    h.frame_with_input(vec![press(false)], platform(Phase::Up, 0));
+    h.frames(2);
+}
+
+/// A pen held still on a row opens the row's menu, as a finger's hold and a right-click do. A
+/// mouse held there does not, and a pen held in the view opens no menu (a hold there is Select Other).
+#[test]
+fn a_pen_held_on_a_row_opens_its_menu() {
+    use crate::input_sources::Source;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
+    h.settle();
+    let row = handle_at("row:One").unwrap();
+    hold(&mut h, Source::Mouse, row, 72);
+    assert_eq!(h.app.menu.target, Target::Viewport, "a mouse's hold is a press");
+    hold(&mut h, Source::Pen, row, 72);
+    assert_eq!(h.app.menu.target, Target::Body { name: "One".into() });
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    let view = h.app.viewport.rect.unwrap();
+    hold(&mut h, Source::Pen, view.right_center() - egui::vec2(80.0, 0.0), 72);
+    assert!(h.app.viewport.context_menu.is_none(), "no menu from a hold in the view");
+}
+
+/// The pen's hold ends its press with a right-click, not a click or a drag: the row stays where it
+/// was, the menu stays open when the tip lifts, and the next pen tap on a row is a plain click.
+#[test]
+fn a_pen_hold_menu_outlives_the_lift_and_the_next_tap_clicks() {
+    use crate::input_sources::Source;
+    let mut h = Harness::new();
+    for (name, x) in [("One", 0), ("Two", 20)] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    h.settle();
+    let (one, two) = (handle_at("row:One").unwrap(), handle_at("row:Two").unwrap());
+    hold(&mut h, Source::Pen, two, 72);
+    assert!(h.app.viewport.context_menu.is_some(), "the lift leaves the menu open");
+    assert_eq!(h.app.menu.target, Target::Body { name: "Two".into() });
+    assert_eq!((handle_at("row:One"), handle_at("row:Two")), (Some(one), Some(two)), "nothing was dragged");
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    hold(&mut h, Source::Pen, one, 3);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "One".into() }], "a short tap selects");
+    assert!(h.app.viewport.context_menu.is_none());
+}

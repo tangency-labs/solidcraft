@@ -265,6 +265,8 @@ pub struct Pointers {
     latest: Option<(Source, Pos2)>,
     /// This frame's events, kept for tools to read.
     frame: PointerFrame,
+    /// A pen hold opened a row's menu: the tip's lift is dropped (`pencil::pen_hold_menu`).
+    pub(crate) hold_menu: bool,
     /// What the pens used since the app started have shown they can do.
     pen_caps: PenCaps,
     /// The latest pen or eraser event, as the platform reported it, for Preferences' readout.
