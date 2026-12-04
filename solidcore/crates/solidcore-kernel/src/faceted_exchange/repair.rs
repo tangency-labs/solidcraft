@@ -302,11 +302,16 @@ fn keep_whole(
     // as a cavity stays one, beside the repaired mesh or inside another held piece; a shell of
     // the repaired mesh that lies inside a held piece is a cavity of it; and an outer shell
     // given inside out is turned whatever its cavities.
+    // When the rest stays open, the held pieces (closed) are turned among themselves alone.
+    let held_given = held_tris.clone();
     given.extend(held_tris.iter().copied());
+    let start = mesh.triangles.len();
     mesh.positions.extend(held_points);
     mesh.triangles.extend(held_tris);
     if edge_uses(&mesh.triangles).values().all(|n| *n == 2) {
         by_nesting(&mesh.positions, &mut mesh.triangles, &given, cancelled)?;
+    } else if let Some(held) = mesh.triangles.get_mut(start..) {
+        by_nesting(&mesh.positions, held, &held_given, cancelled)?;
     }
     // The report of the mesh as it comes back.
     let uses = edge_uses(&mesh.triangles);
@@ -439,12 +444,16 @@ fn attempt(
             *slot = f64::max(*slot, dot(sub(*at, *p), sub(*at, *p)).sqrt());
         }
     }
+    // Which corner each corner the passes took out became (a sliver's short edge collapsed, a
+    // crowded fold merged): the facets as given are followed through it to step 7.
+    let mut names: HashMap<u32, u32> = HashMap::new();
     one_pass(
         &points,
         &mut tris,
         &mut report,
         &mut work,
         &mut reach,
+        &mut names,
         &stop,
     )?;
     // Where the surface still folds over itself in one plane, its corners crowd within a few
@@ -456,7 +465,8 @@ fn attempt(
         if report.sheets_left_open > 0 {
             break;
         }
-        let (tris_before, report_before) = (tris.clone(), report.clone());
+        let (tris_before, report_before, names_before) =
+            (tris.clone(), report.clone(), names.clone());
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
@@ -485,19 +495,21 @@ fn attempt(
             break;
         }
         report.corners_merged += merged.len();
+        names.extend(merged.iter().map(|(from, to)| (*from, *to)));
         match one_pass(
             &points,
             &mut tris,
             &mut report,
             &mut work,
             &mut reach,
+            &mut names,
             &stop,
         ) {
             Ok(()) => {}
             // The whole mesh was one fold (a solid of next to no thickness): merging its corners
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
             Err(RepairError::Invalid) => {
-                (tris, report) = (tris_before, report_before);
+                (tris, report, names) = (tris_before, report_before, names_before);
                 break;
             }
             Err(other) => return Err(other),
@@ -509,6 +521,7 @@ fn attempt(
     let uses = edge_uses(&tris);
     report.open_edges = uses.values().filter(|n| **n == 1).count();
     report.crowded_edges = uses.values().filter(|n| **n > 2).count();
+    let given_turn = renamed(&given_turn, &names);
     if report.closed() {
         by_nesting(&points, &mut tris, &given_turn, cancelled)?;
     }
@@ -528,6 +541,7 @@ fn one_pass(
     report: &mut RepairReport,
     work: &mut u64,
     reach: &mut [f64],
+    names: &mut HashMap<u32, u32>,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<(), RepairError> {
     let doubled = drop_doubles(tris);
@@ -615,12 +629,13 @@ fn one_pass(
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
     // checks.
     stop()?;
-    report.slivers_removed += remove_slivers(points, tris, reach, &mut report.triangles_removed);
+    report.slivers_removed +=
+        remove_slivers(points, tris, reach, &mut report.triangles_removed, names);
     let laid = unfold(points, tris, &mut report.triangles_removed);
     report.folds_laid_flat += laid;
     if laid > 0 {
         report.slivers_removed +=
-            remove_slivers(points, tris, reach, &mut report.triangles_removed);
+            remove_slivers(points, tris, reach, &mut report.triangles_removed, names);
     }
     Ok(())
 }
@@ -2056,6 +2071,7 @@ fn remove_slivers(
     tris: &mut Vec<Tri>,
     reach: &mut [f64],
     dropped: &mut usize,
+    names: &mut HashMap<u32, u32>,
 ) -> usize {
     let mut removed = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
@@ -2247,6 +2263,7 @@ fn remove_slivers(
                 }
             }
         }
+        names.extend(renamed);
         // The two facets on a collapsed edge are left with a corner twice.
         let before = tris.len();
         tris.retain(|[a, b, c]| a != b && b != c && c != a);
@@ -2783,6 +2800,11 @@ fn by_nesting(
     let grid = ShellGrid::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     for (me, ((k, mine), my_bounds)) in shell_tris.iter().zip(&bounds).enumerate() {
+        // Given looking out: it stays so wherever it lies, so where it lies is not looked for
+        // (it is still in the grid, as a shell that may hold others).
+        if given_votes.get(me).is_some_and(|v| *v > 0) {
+            continue;
+        }
         let mut depth = 0;
         for other in grid.holding(my_bounds.0) {
             charge(&mut work, 1, cancelled)?;
@@ -2850,6 +2872,26 @@ fn by_nesting(
         }
     }
     Ok(work)
+}
+
+/// `given` with each corner the passes took out put as the corner it became (`names`, followed
+/// to its end), and the facets that left with two corners one dropped.
+fn renamed(given: &[Tri], names: &HashMap<u32, u32>) -> Vec<Tri> {
+    let end = |mut c: u32| {
+        // A corner is renamed only to one still in use, so a chain is no longer than the map.
+        for _ in 0..=names.len() {
+            match names.get(&c) {
+                Some(to) if *to != c => c = *to,
+                _ => break,
+            }
+        }
+        c
+    };
+    given
+        .iter()
+        .map(|t| t.map(end))
+        .filter(|[a, b, c]| a != b && b != c && c != a)
+        .collect()
 }
 
 /// `n` more units of work for [`by_nesting`]: past [`MOST_FILL_WORK`] the repair refuses, and

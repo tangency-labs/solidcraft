@@ -658,7 +658,13 @@ fn a_needle_whose_collapse_would_double_a_facet_stays() {
     let mut dropped = 0;
     let mut reach = vec![0.0; points.len()];
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped),
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut HashMap::new()
+        ),
         0
     );
     assert_eq!(tris, triangles);
@@ -817,14 +823,26 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     reach[8] = 0.006;
     let mut tris = triangles.clone();
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped),
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut HashMap::new()
+        ),
         0
     );
     assert_eq!(tris, triangles);
     // From where it was, the collapse is made, and corner 4 now reaches 5 µm.
     let mut reach = vec![0.0; points.len()];
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped),
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut HashMap::new()
+        ),
         1
     );
     assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
@@ -1056,6 +1074,38 @@ fn a_small_flat_part_beside_a_solid_is_kept_and_reported_not_taken_out() {
             r.report.sheets_left_open
         ),
         (14, 0, 1)
+    );
+    // With a held needle given inside out beside them: the rest stays open, and the needle is
+    // turned out among the held pieces alone.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.extend([
+        [20.0, 0.0, 0.0],
+        [20.1, 0.0, 0.0],
+        [20.1, 0.1, 0.0],
+        [20.0, 0.1, 0.0],
+    ]);
+    triangles.extend([[8, 9, 10], [8, 10, 11]]);
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let base = points.len() as u32;
+    points.extend(needle_points.iter().map(|p| [p[0] + 30.0, p[1], p[2]]));
+    triangles.extend(
+        needle_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let r = repaired(&points, &triangles);
+    assert!(!r.report.closed());
+    let needle_facets: Vec<Tri> = r
+        .mesh
+        .triangles
+        .iter()
+        .filter(|t| t.iter().all(|c| r.mesh.positions[*c as usize][0] >= 29.0))
+        .copied()
+        .collect();
+    assert_eq!(needle_facets.len(), 4);
+    assert!(
+        volume(&r.mesh.positions, &needle_facets) > 0.0,
+        "the needle looks out"
     );
     // Loose debris that is no such part still goes.
     let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
@@ -1675,6 +1725,65 @@ fn a_facet_split_on_all_three_sides_still_counts_its_way() {
 }
 
 #[test]
+fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
+    // A tetrahedron inside a box, as the passes leave it, and its facets as given: two of them
+    // named corner E, 5.7 µm from D, which a collapse made D (`names`). Moved to D they lie up
+    // to 4.6 µm off the planes they were given in, too far to be found there; followed through
+    // the renaming, they are found whole and keep their votes. A-C-B, B-C-E and C-A-E look out
+    // and A-B-D looks in, so the tetrahedron stays a solid; without B-C-E and C-A-E the vote
+    // would tie and its nesting would turn it inward.
+    let (mut points, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, e) = (base, base + 1, base + 2, base + 3, base + 4);
+    points.extend([
+        [4.0, 4.0, 4.0],
+        [6.0, 4.0, 4.0],
+        [4.0, 6.0, 4.0],
+        [4.0, 4.0, 6.0],
+        [3.996, 4.0, 5.996],
+    ]);
+    let mut tetra = vec![[a, c, b], [a, b, d], [b, c, d], [c, a, d]];
+    if volume(&points, &tetra) < 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    let mut given = triangles.clone();
+    for (k, t) in tetra.iter().enumerate() {
+        let t = t.map(|x| if x == d && k >= 2 { e } else { x });
+        given.push(if k == 1 { [t[0], t[2], t[1]] } else { t });
+    }
+    let mut mesh = triangles;
+    mesh.extend(tetra.iter().copied());
+    let names = HashMap::from([(e, d)]);
+    let solid = volume(&points, &tetra);
+    let mut tris = mesh.clone();
+    by_nesting(&points, &mut tris, &renamed(&given, &names), NEVER).unwrap();
+    assert!(
+        (volume(&points, &tris) - (1000.0 + solid)).abs() < 1e-9,
+        "{}",
+        volume(&points, &tris)
+    );
+    // Not followed, the two facets have no vote and the tetrahedron turns inward.
+    let mut tris = mesh;
+    by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(
+        (volume(&points, &tris) - (1000.0 - solid)).abs() < 1e-9,
+        "{}",
+        volume(&points, &tris)
+    );
+}
+
+#[test]
+fn renaming_follows_a_chain_and_drops_what_it_folds() {
+    let names = HashMap::from([(7, 5), (5, 2)]);
+    assert_eq!(
+        renamed(&[[7, 3, 4], [5, 2, 9], [1, 3, 4]], &names),
+        vec![[2, 3, 4], [1, 3, 4]]
+    );
+}
+
+#[test]
 fn a_narrow_facet_split_off_its_plane_keeps_its_way() {
     // CodeRabbit's case: the base A-C-B is 0.2 µm wide (C 0.2 µm off A-B) and is split at M,
     // half the weld above A-B. Its pieces lean far off its plane, yet they run its way, so it
@@ -1814,6 +1923,55 @@ fn a_far_part_makes_no_cell_larger() {
 }
 
 #[test]
+fn shells_given_looking_out_are_not_looked_for() {
+    // CodeRabbit's case: 25,000 long tetrahedra (100 × 1 × 1 mm, so each covers more than 64
+    // cells and is large), 25,000 unit ones beside them, all given looking out, and one cavity
+    // given looking in inside the first long one. Only the cavity is looked for, so the work
+    // stays far below the 625 million that weighing every shell against every large one would
+    // take, and the cavity stays one.
+    let tetra = |o: V3, long: f64, points: &mut Vec<V3>, triangles: &mut Vec<Tri>| {
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + long, o[1], o[2]],
+            [o[0], o[1] + 1.0, o[2]],
+            [o[0], o[1], o[2] + 1.0],
+        ]);
+        triangles
+            .extend([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t: Tri| t.map(|c| c + base)));
+    };
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..25_000u32 {
+        tetra(
+            [f64::from(i) * 110.0, 0.0, 0.0],
+            100.0,
+            &mut points,
+            &mut triangles,
+        );
+        tetra(
+            [f64::from(i) * 110.0, 3.0, 0.0],
+            1.0,
+            &mut points,
+            &mut triangles,
+        );
+    }
+    let base = points.len() as u32;
+    points.extend([
+        [1.0, 0.1, 0.1],
+        [2.0, 0.1, 0.1],
+        [1.0, 0.2, 0.1],
+        [1.0, 0.1, 0.2],
+    ]);
+    triangles
+        .extend([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]].map(|t: Tri| t.map(|c| c + base)));
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
+    assert!(tris == triangles, "a shell was turned");
+    assert!(work < 5_000_000, "{work}");
+}
+
+#[test]
 fn the_grid_is_polled_while_it_is_built() {
     // 30,000 parts: building the grid charges every part and every cell, so a cancel asked
     // for at the second poll stops it, before any containment search.
@@ -1848,8 +2006,9 @@ fn the_grid_is_polled_while_it_is_built() {
 
 #[test]
 fn parts_in_a_long_row_are_told_apart_cheaply() {
-    // 25,000 separate tetrahedra in one row along x: each covers a cell or two of the grid, not
-    // the whole of it, so the repair keeps them all, looking out, within its work limit.
+    // 25,000 separate tetrahedra in one row along x, given inside out: each is looked for
+    // among the others, and covers a cell or two of the grid, not the whole of it, so the
+    // repair turns them all out within its work limit.
     let mut points = Vec::new();
     let mut triangles = Vec::new();
     for i in 0..25_000u32 {
@@ -1864,7 +2023,7 @@ fn parts_in_a_long_row_are_told_apart_cheaply() {
         let mut tetra: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
             .map(|t: Tri| t.map(|c| c + base))
             .to_vec();
-        if volume(&points, &tetra) < 0.0 {
+        if volume(&points, &tetra) > 0.0 {
             for t in &mut tetra {
                 t.swap(1, 2);
             }
@@ -1881,8 +2040,10 @@ fn parts_in_a_long_row_are_told_apart_cheaply() {
 
 #[test]
 fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
-    // 20,000 separate tetrahedra: the grid keeps each to the few shells near it, so the work
-    // is about one unit a shell, not one a pair (400 million), and a cancel is seen on the way.
+    // 20,000 separate tetrahedra, every one given inside out, so each is looked for among the
+    // others: the grid keeps each to the few shells near it, so the work is about one unit a
+    // shell, not one a pair (400 million), and a cancel at the last poll (in that search) is
+    // seen.
     let mut points = Vec::new();
     let mut triangles = Vec::new();
     for i in 0..20_000u32 {
@@ -1895,15 +2056,31 @@ fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
             [o[0], o[1], o[2] + 1.0],
         ]);
         triangles
-            .extend([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t: Tri| t.map(|c| c + base)));
+            .extend([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]].map(|t: Tri| t.map(|c| c + base)));
     }
+    assert!(
+        (volume(&points, &triangles) + 20_000.0 / 6.0).abs() < 1e-6,
+        "given inside out"
+    );
     let mut tris = triangles.clone();
     let ways = tris.clone();
-    by_nesting(&points, &mut tris, &ways, NEVER).unwrap();
+    let polls = std::cell::Cell::new(0u64);
+    let counting = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    let work = by_nesting(&points, &mut tris, &ways, &counting).unwrap();
     assert!((volume(&points, &tris) - 20_000.0 / 6.0).abs() < 1e-6);
+    assert!(work < 2_000_000, "{work}");
+    let last = polls.get();
+    let asked = std::cell::Cell::new(0u64);
+    let cancel_at_last = || {
+        asked.set(asked.get() + 1);
+        asked.get() >= last
+    };
     let mut tris = triangles;
     assert_eq!(
-        by_nesting(&points, &mut tris, &ways, &|| true),
+        by_nesting(&points, &mut tris, &ways, &cancel_at_last),
         Err(RepairError::Cancelled)
     );
 }
@@ -2101,7 +2278,13 @@ fn two_caps_in_one_round_never_share_a_diagonal() {
     let mut tris = vec![[0, 1, 2], [1, 0, 3], [4, 5, 2], [5, 4, 3]];
     let mut reach = vec![0.0; points.len()];
     let mut dropped = 0;
-    remove_slivers(&points, &mut tris, &mut reach, &mut dropped);
+    remove_slivers(
+        &points,
+        &mut tris,
+        &mut reach,
+        &mut dropped,
+        &mut HashMap::new(),
+    );
     assert!(edge_uses(&tris).values().all(|n| *n <= 2), "{tris:?}");
 }
 
