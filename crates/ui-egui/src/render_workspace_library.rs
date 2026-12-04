@@ -661,6 +661,12 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(reason) = &reason {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:light:reason"));
         }
+        if view.kind == "hdr"
+            && view.details.as_ref().is_some_and(|d| d["projection"]["status"] != "blocked")
+            && let Some(id) = view.selected.clone()
+        {
+            source_preview(app, ui, &mut view, &id);
+        }
         let apply = ui_kit::button(ui, tr!(app, "render.stage_panels.apply"), ui_kit::Button::Enabled(view.selected.is_some() && reason.is_none()));
         crate::scenario::publish_target("render:light:review", apply.rect);
         if apply.clicked()
@@ -1403,7 +1409,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if view.kind == "surfaces" {
+        if matches!(view.kind.as_str(), "surfaces" | "hdr") {
             source_preview(app, ui, &mut view, &id);
         }
         if !native_composition {
@@ -1428,6 +1434,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &str) {
     if view.preview.as_ref().is_none_or(|preview| preview.id != id) && view.preview_error.is_none() {
+        view.preview = None;
         let result = (|| -> Result<SourcePreview, String> {
             let reply = app.run("render.library.preview", json!({"id":id}))?;
             let bytes: Vec<u8> = serde_json::from_value(reply["bytes"].clone()).map_err(|e| e.to_string())?;
@@ -1455,7 +1462,8 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
         }
     }
     if let Some(preview) = &view.preview {
-        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), 64.0)).shrink_to_fit());
+        let height = if view.kind == "hdr" { 128.0 } else { 64.0 };
+        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), height)).shrink_to_fit());
     }
     if let Some(error) = &view.preview_error {
         ui.small(error);

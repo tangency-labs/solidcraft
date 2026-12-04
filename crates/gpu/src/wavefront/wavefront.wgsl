@@ -12,7 +12,12 @@ struct Camera {
     dims: vec4<u32>, // width, height, seed, ordinal
     optical_meta: vec4<u32>, // count, dispersion, number of mesh shells, straight-shadow slot mask
     optical: array<OpticalVolume, 4>,
+    film_window: vec4<u32>, // full sampled width/height, tile x/y
+    aging: array<vec4<f32>,40>,
+
 };
+const HDR_ENABLED: bool = false;
+const AGING_ENABLED: bool = false;
 struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
     color: vec4<f32>, // w is emitted radiance multiplier
@@ -21,6 +26,7 @@ struct Triangle {
     glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
+struct HdrDraw { direction: vec3<f32>, radiance: vec3<f32>, pdf: f32 };
 struct Ray {
     o: vec4<f32>, d: vec4<f32>, weight: vec4<f32>, value: vec4<f32>,
     hit: vec4<f32>, shadow: vec4<f32>,
@@ -68,7 +74,8 @@ fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32
         let area=max(0.0,e.position.w);
         let peak=max(e.rgb.x,max(e.rgb.y,e.rgb.z));
         let geometry=max(1e-12,dot(displacement,displacement)+0.25*area);
-        let w=peak*area/geometry;
+        // A point has radiant intensity rather than emitting area.
+        let w=select(peak*e.v.x/max(e.u.w,geometry),peak*area/geometry,area>0.0);
         proxy[i]=w;
         total+=w;
         if w>dominant_weight {dominant=i;dominant_weight=w;}
@@ -85,7 +92,7 @@ fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32
         // Can still miss narrow apertures; never zero the original support.
         for (var k=0u;k<5u;k++){
             var target_pos=p.position.xyz;
-            if k>0u {
+            if k>0u && p.position.w>0.0 {
                 let corner=k-1u;
                 let u=select(-0.88,0.88,(corner&1u)!=0u);
                 let v=select(-0.88,0.88,(corner&2u)!=0u);
@@ -626,11 +633,13 @@ fn camera_band(i: u32) -> u32 {
 @compute @workgroup_size(64)
 fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}
-    var rng=i^camera.dims.z^(camera.dims.w*0x9e3779b9u);
+    let xy=vec2(i%camera.dims.x,i/camera.dims.x)+camera.film_window.zw;
+    let global_pixel=xy.y*camera.film_window.x+xy.x;
+    var rng=global_pixel^camera.dims.z^(camera.dims.w*0x9e3779b9u);
     var offsets=vec2<f32>(random(&rng),random(&rng));
-    if camera.right.w>0.0 {offsets=camera_sobol(camera.dims.z,i,camera.dims.w);}
-    let uv=vec2<f32>((f32(i%camera.dims.x)+offsets.x)/f32(camera.dims.x)*2.0-1.0,
-                    1.0-(f32(i/camera.dims.x)+offsets.y)/f32(camera.dims.y)*2.0);
+    if camera.right.w>0.0 {offsets=camera_sobol(camera.dims.z,global_pixel,camera.dims.w);}
+    let uv=vec2<f32>((f32(xy.x)+offsets.x)/f32(camera.film_window.x)*2.0-1.0,
+                    1.0-(f32(xy.y)+offsets.y)/f32(camera.film_window.y)*2.0);
     let offset=camera.right.xyz*uv.x+camera.up.xyz*uv.y;
     var o=camera.eye.xyz+offset;
     var d=-camera.back.xyz;
@@ -640,7 +649,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
         d=normalize(pinhole);
         let radius=camera.sun_rgb.w;
         if radius>0.0 {
-            var lens_rng=hash32(i^hash32(camera.dims.z)^hash32(camera.dims.w^0x4c454e53u));
+            var lens_rng=hash32(global_pixel^hash32(camera.dims.z)^hash32(camera.dims.w^0x4c454e53u));
             let disk=pupil_disk(vec2(random(&lens_rng),random(&lens_rng)))*radius;
             let aperture=normalize(camera.right.xyz)*disk.x+normalize(camera.up.xyz)*disk.y;
             o+=aperture;
@@ -649,7 +658,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var initial=vec4(1.0);
     if dispersive() {
-        let lane=camera_band(i);
+        let lane=camera_band(global_pixel);
         initial=vec4(0.0,0.0,0.0,1.0);
         initial[lane]=3.0;
     }
@@ -670,6 +679,7 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.d.w>0.0 && ray.medium.w==0.0 {
         for (var k=0u;k<u32(camera.back.w);k++) {
             let light=studio.lights[k];
+            if light.position.w<=0.0 {continue;}
             let rect=hit_analytic_rect(ray.o.xyz,ray.d.xyz,light);
             let d=dot(rect.xyz-ray.o.xyz,ray.d.xyz);
             if rect.w>0.0 && d<ray.hit.w {
@@ -897,7 +907,13 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.state.y==MISS {
         if ray.medium.w>0.0 {ray.state.w|=4u;rays[i]=ray;return;}
         if ray.value.w>0.0 || camera.environment.w==0.0 {
-            ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.environment.xyz,ray.value.w);
+            if HDR_ENABLED {
+                // Lambert already saw the entire HDR source through NEE; a
+                // continuation may still see geometry, but not count escape twice.
+                if ray.weight.w>0.0 {ray.value=vec4(ray.value.xyz+ray.weight.xyz*evaluate_hdr(ray.d.xyz),ray.value.w);}
+            } else {
+                ray.value=vec4(ray.value.xyz+ray.weight.xyz*camera.environment.xyz,ray.value.w);
+            }
         }
         rays[i]=ray;return;
     }
@@ -1045,16 +1061,30 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     var ggx=t.b.w;
     let dielectric_f0=t.na.w;
     let opaque_dielectric=dielectric_f0>0.0;
-    let opaque_coat=t.glass.w==0.0 && t.glass.x>0.0;
     var metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
     var albedo=t.color.xyz;
     let v=-ray.d.xyz;
     // PENUMBRA_TEXTURE_SHADE
+    var evaluated_coat=t.glass.xyz;
+    var aged=false;
+    if AGING_ENABLED {
+        let closure=weathered_material(ray.hit.xyz,unflipped,t.a.w,t.nb.w>0.0,albedo,metallic,ggx,evaluated_coat);
+        if closure.applied {
+            aged=true;
+            albedo=closure.color;
+            metallic=closure.metallic;
+            let roughness=max(0.02,closure.roughness);
+            ggx=roughness*roughness;
+            evaluated_coat=closure.coat;
+        }
+    }
+    let opaque_coat=t.glass.w==0.0 && evaluated_coat.x>0.0;
+    let weather_f0=select(0.04,dielectric_f0,opaque_dielectric);
     // PENUMBRA_FIXTURE_SHADE
     let mixed_metal=metallic>0.0 && metallic<1.0;
     // Keep endpoint programs and RNG draws unchanged. The conductor and
     // Lambert terms share the final authored normal and geometry gates.
-    if metallic==0.0 && !opaque_dielectric {ggx=0.0;}
+    if metallic==0.0 && !opaque_dielectric && !aged {ggx=0.0;}
     let ms_blend=select(0.0,smoothstep(0.20,0.30,sqrt(ggx)),t.c.w>0.0);
     var ggx_frame=SurfaceFrame(n,n,n,vec2<f32>(0));
     // Build the microfacet frame AFTER the normal map. The world-space
@@ -1065,7 +1095,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let to_scene=ray.hit.xyz+ng*(4.0*EPS);
     ray.o=vec4(to_scene,ray.o.w);
     let count=u32(camera.back.w);
-    if count>0u {
+    let hdr_diffuse=HDR_ENABLED && ggx==0.0;
+    let analytic=count>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
+    var hdri_rng=hash32(ray.state.x ^ 0x48445249u);
+    let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
+    let inv_source=select(1.0,2.0,hdr_diffuse && analytic);
+    if sample_map {
+        let pick=sample_hdr(&hdri_rng);
+        let c=max(0.0,dot(n,pick.direction));
+        if c>0.0 && pick.pdf>0.0 && (!use_normals || dot(ng,pick.direction)>0.0) {
+            ray.shadow_segment=vec4(pick.direction,FAR);
+            ray.shadow=vec4(ray.weight.xyz*pick.radiance*(inv_source*c/(PI*pick.pdf)),0);
+            ray.state.z=1u;
+        }
+    } else if count>0u {
         // Independent PCG stream; transport dimensions and the legacy branch are unchanged.
         var direct_rng=hash32(ray.state.x ^ 0x4c494748u);
         let draw=random(&direct_rng);
@@ -1074,13 +1117,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let area=light.position.w;
         let ab=vec2<f32>(random(&direct_rng),random(&direct_rng))*2.0-1.0;
         var destination=vec4(light.position.xyz+light.u.xyz*ab.x+light.v.xyz*ab.y,1.0);
+        if area<=0.0 {destination=vec4(light.position.xyz,1.0);}
         var proposal_weight=0.0;
         var proposal_frame=ggx_frame;
         var glossy_weight=0.0;
         // A narrow coat proposal shares the uniform panel's support. It is
         // sampled only when the mirror direction lands on the chosen panel.
         // Leave the previous pure glossy-conductor lane and its RNG intact.
-        if opaque_coat && t.glass.y<=0.0625 {
+        if opaque_coat && evaluated_coat.y<=0.0625 {
             proposal_frame=SurfaceFrame(ggx_frame.n,ggx_frame.t,ggx_frame.b,vec2(t.glass.y));
             glossy_weight=t.glass.x*0.5;
         } else if !opaque_dielectric && !mixed_metal && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
@@ -1106,6 +1150,11 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             if area>0.0 {
                 let light_normal=normalize(cross(light.u.xyz,light.v.xyz));
                 geometry*=area*max(0.0,dot(light_normal,-omega));
+            } else {
+                // Inverse square at the authored reference distance. Near
+                // samples and outside-spot samples contribute exactly zero.
+                let cone=select(1.0,smoothstep(light.v.y,light.v.z,dot(light.u.xyz,-omega)),light.v.w>0.0);
+                geometry=select(0.0,geometry*light.v.x*cone,r2>=light.u.w);
             }
             if cs>0.0 && geometry>0.0 && (!use_normals || dot(ng,omega)>0.0) {
                 if proposal_weight>0.0 {
@@ -1119,7 +1168,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 let end=length(segment);
                 if end>2.0*EPS {
                     ray.shadow_segment=vec4(segment/end,end-EPS);
-                    if opaque_coat {
+                    if aged {
+                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*evaluate_weathered(ggx_frame,v,omega,albedo,metallic,weather_f0,evaluated_coat,ms_blend)*(pick.inverse_pmf*geometry),0);
+                    } else if opaque_coat {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_coated_opaque(ggx_frame,v,omega,albedo,dielectric_f0,t.glass.xyz,ms_blend)*(pick.inverse_pmf*geometry),0);
                     } else if opaque_dielectric {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_opaque_dielectric(ggx_frame,v,omega,albedo,dielectric_f0)*(pick.inverse_pmf*geometry),0);
@@ -1140,7 +1191,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
-            if opaque_coat {
+            if aged {
+                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
+            } else if opaque_coat {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_coated_opaque(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
             } else if opaque_dielectric {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_opaque_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0),0);
@@ -1156,15 +1209,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.state.z=1u;
         }
     }
+    if hdr_diffuse && !sample_map && ray.state.z==1u {ray.shadow=vec4(ray.shadow.xyz*inv_source,0);}
     var rng=ray.state.x;
-    var sample_conductor=ggx>0.0;
+    var sample_conductor=select(ggx>0.0,metallic==1.0,aged);
     if mixed_metal {
         // Sample the weighted sum by selecting a closure with its own weight
         // as probability. The selected closure's coefficient cancels its
         // selection PDF; its internal directional PDF remains unchanged.
         sample_conductor=random(&rng)<metallic;
     }
-    if opaque_coat {
+    if aged {
+        let draw=sample_weathered(ggx_frame,v,albedo,sample_conductor,weather_f0,evaluated_coat,ms_blend,&rng);
+        ray.d=vec4(draw.direction,0.0);
+        ray.weight=vec4(incoming_weight*draw.weight,1.0);
+    } else if opaque_coat {
         let draw=sample_coated_opaque(ggx_frame,v,albedo,dielectric_f0,t.glass.xyz,ms_blend,&rng);
         ray.d=vec4(draw.direction,0.0);
         ray.weight=vec4(incoming_weight*draw.weight,1.0);
@@ -1205,6 +1263,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if mixed_metal {ray.weight=vec4(incoming_weight*albedo,1);}
         ray.d=vec4(cosine_direction(n,&rng),0);
     }
+    if hdr_diffuse {ray.weight.w=0.0;}
     ray.state.x=rng;
     if (!use_normals || dot(ng,ray.d.xyz)>0.0) && any(ray.weight.xyz>vec3<f32>(0)) {
         let q=atomicAdd(&outgoing.size,1u);

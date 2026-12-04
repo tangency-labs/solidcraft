@@ -101,7 +101,9 @@ pub fn capture_matched_matte_preview(
     let gpu = Arc::new(core::Device::open().map_err(device_error)?);
     let guide = gpu.capture_guide(&params, matched, pixels as u32).map_err(device_error)?;
     cancel.check()?;
-    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None, None).map_err(device_error)?;
+    if request.environment.is_some() { return Err(invalid("matched matte guide does not support HDRI")); }
+    if o.aging.active() { return Err(invalid("matched matte guide does not support aging")); }
+    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None, None, false, None).map_err(device_error)?;
     for _ in 0..o.samples {
         cancel.check()?;
         run.pass().map_err(device_error)?;
