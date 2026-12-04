@@ -6,7 +6,7 @@
 //! feature's, a revision tag's and a placed symbol's point, a table's corner (an anchored table keeps
 //! its anchor, its offset moved), an image's rectangle and a view label's middle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -39,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(MOVE, "Move on Sheet", 
          feature control frames, datum features, tables, revision tags, placed symbols, images; labels?: ids of views whose label moves \
          (the view stays); by_mm: [x, y] on paper → {moved: [ids], not_moved?: [{object, why}]}. Each moves its own place by by_mm: a \
          view its centre (a view lined up with its parent moves along the line only, and the views lined up with it follow); what sits on \
-         a view that moves goes with it, once; a dimension its text, as drawing.dimension.edit's text_to_mm drags it; an anchored table \
+         a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it; an anchored table \
          keeps its anchor. What can't move stays and says why in not_moved: a centre mark or line sits on what it marks, a sheet sketch \
          or fill moves by editing its sketch, a chain's or a set's texts sit on its members. One undo step for them all, none when \
          nothing moves; no model is evaluated.",
@@ -79,9 +79,10 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut not_moved = Vec::new();
     let mut stays = |object: u64, why: &str| not_moved.push(NotMoved { object: ids::encode(object), why: why.to_owned() });
 
-    // Views first: what sits on a view goes with it, and the views lined up with one follow it.
+    // Views first: what sits on a view asked for goes with it, and the views lined up with one follow it.
+    let listed: BTreeSet<u64> = objects.iter().copied().filter(|id| original.view(*id).is_some()).collect();
     let mut views: BTreeSet<u64> = BTreeSet::new();
-    for &id in objects.iter().filter(|id| original.view(**id).is_some()) {
+    for &id in &listed {
         if views.contains(&id) {
             continue;
         }
@@ -90,7 +91,21 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         views.extend(went.iter().copied());
         moved.extend(went);
     }
-    let on_moved = |view: Option<u64>| view.is_some_and(|view| views.contains(&view));
+    // How far each view went: one that only followed a view asked for still went some way, which what
+    // sits on it and is asked for itself makes up, so it ends `by` from where it was on paper.
+    let mut view_moves: BTreeMap<u64, Vec2> = BTreeMap::new();
+    for &view in &views {
+        if let (Ok(after), Ok(before)) = (d.view_centre(view), original.view_centre(view)) {
+            view_moves.insert(view, after - before);
+        }
+    }
+    // The way a thing on `view` (none: on the sheet) moves from its view: none when it goes with a view asked for.
+    let way = |view: Option<u64>| match view {
+        Some(view) if listed.contains(&view) => None,
+        Some(view) => Some(by - view_moves.get(&view).copied().unwrap_or(Vec2::ZERO)),
+        None => Some(by),
+    };
+    let staged = d.clone();
 
     let mut texts = Vec::new();
     for &id in objects.iter().filter(|id| original.view(**id).is_none()) {
@@ -98,10 +113,9 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let went = if let Some(dimension) = original.dimension(id) {
-            if on_moved(Some(dimension.view)) {
-                true
-            } else {
-                match super::drawing_dimension::text_moved(s, &original, id, by, MOVE) {
+            match way(Some(dimension.view)) {
+                None => true,
+                Some(way) => match super::drawing_dimension::text_moved(s, &staged, id, way, MOVE) {
                     Ok(placed) => {
                         texts.push((id, placed));
                         true
@@ -111,18 +125,21 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
                         continue;
                     }
                     Err(other) => return Err(other),
-                }
+                },
             }
         } else if let Some(note) = original.notes.by_id(id) {
-            on_moved(note.anchor.view()) || nudge(&mut d.notes, original.notes.index_of(id), |n| n.at = shifted(n.at, by))
+            way(note.anchor.view()).is_none_or(|way| nudge(&mut d.notes, original.notes.index_of(id), |n| n.at = shifted(n.at, way)))
         } else if let Some(balloon) = original.balloons.by_id(id) {
-            on_moved(Some(balloon.view)) || nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, by))
+            way(Some(balloon.view)).is_none_or(|way| nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, way)))
         } else if let Some(frame) = original.feature_frame(id) {
-            on_moved(Some(frame.view)) || nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, by))
+            way(Some(frame.view))
+                .is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
         } else if let Some(datum) = original.datum_feature(id) {
-            on_moved(Some(datum.view)) || nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, by))
+            way(Some(datum.view))
+                .is_none_or(|way| nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, way)))
         } else if let Some(placed) = original.placed_symbols.by_id(id) {
-            on_moved(placed.anchor.view()) || nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, by))
+            way(placed.anchor.view())
+                .is_none_or(|way| nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, way)))
         } else if original.tables.by_id(id).is_some() {
             nudge(&mut d.tables, original.tables.index_of(id), |table| {
                 table.place = match table.place {
@@ -160,7 +177,7 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(label) = original.view(view).and_then(|record| record.label.as_ref()) else {
             return Err(bad(MOVE, format!("the drawing open has no view {} with a label", ids::encode(view))));
         };
-        if views.contains(&view) {
+        if listed.contains(&view) {
             continue;
         }
         let from = match label.offset {
@@ -178,7 +195,7 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         };
-        let to = from + by;
+        let to = from + by - view_moves.get(&view).copied().unwrap_or(Vec2::ZERO);
         nudge(&mut d.views, original.view_index(view), |record| {
             if let Some(label) = record.label.as_mut() {
                 label.offset = Some([to.x, to.y]);
