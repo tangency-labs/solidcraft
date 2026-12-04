@@ -98,6 +98,29 @@ fn loft_in_a_moved_component_keeps_a_section_of_another_component_in_place() {
     let b = s.world_state().unwrap().body("Duct").unwrap().mesh().bounds();
     let near = |a: f64, e: f64| (a - e).abs() < 1e-6;
     assert!(near(b.min.x, 0.0) && near(b.max.x, 75.0), "the circle stays at x 0, the rectangle moves to x 75: {b:?}");
+    // Moving A afterwards takes its section along.
+    run(&mut s, "occurrence.move", json!({"occurrence": "A", "translate": [0, 0, 10]}));
+    let b = s.world_state().unwrap().body("Duct").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 0.0) && near(b.max.x, 75.0) && near(b.max.z, 30.0), "the circle follows A up: {b:?}");
+
+    // A loft to a point of another component: the apex is where that component shows it.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Top"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "B", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B", "translate": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "apex"}], "body_name": "Spire"}));
+    let b = s.world_state().unwrap().body("Spire").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 0.0) && near(b.max.x, 50.0) && near(b.max.z, 30.0), "the apex stays at the origin: {b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": "A", "translate": [0, 0, 10]}));
+    let b = s.world_state().unwrap().body("Spire").unwrap().mesh().bounds();
+    assert!(near(b.max.z, 40.0), "the apex follows A up: {b:?}");
 }
 
 /// To Object in a moved component: the picked face is a world point, kept in the feature's own
