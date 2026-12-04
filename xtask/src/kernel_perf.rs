@@ -432,7 +432,7 @@ pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<Stri
 
 /// What a failure means, in words for someone who does not know the gate: one line per kind of
 /// failure among `failing`, by the start of its message.
-const MEANINGS: [(&str, &str); 7] = [
+const MEANINGS: &[(&str, &str)] = &[
     (
         "slower",
         "**slower**: the case takes more than {SLOWDOWN_FACTOR}× as long as on main (and {SLOWDOWN_MIN_S} s more). The message names the kernel functions that took the extra time.",
@@ -472,7 +472,7 @@ fn explain(failing: &[&Finding]) -> String {
          reached main before and took weeks to find (#25995).\n\n**What it means:**\n\n",
         if n == 1 { "1 case".to_string() } else { format!("{n} cases") }
     );
-    for (start, meaning) in MEANINGS {
+    for &(start, meaning) in MEANINGS {
         if failing.iter().any(|f| f.fails.iter().any(|m| m.starts_with(start) || (start == "body" && m.contains("no longer mesh")))) {
             let meaning = meaning
                 .replace("{SLOWDOWN_FACTOR}", &SLOWDOWN_FACTOR.to_string())
