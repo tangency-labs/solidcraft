@@ -7,7 +7,7 @@ use solidcraft_engine::doc::drawing::{
     measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
@@ -220,6 +220,8 @@ pub(super) struct ViewEdit {
     view: u64,
     scale: String,
     style: VisualStyle,
+    /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
+    tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
     /// The components and bodies the view's source places, each ticked when the view draws it
@@ -381,11 +383,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            (view.id, settings.scale.value, settings.visual_style.value, from, inherited, settings.flat.is_some(), has_parent, exploded)
+            let display = (settings.visual_style.value, settings.tangent_edges.value);
+            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, style, from, inherited, flat, has_parent, exploded)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -400,6 +403,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         view,
         scale: scale.to_string(),
         style,
+        tangent,
         exploded,
         bodies: None,
         inherited: false,
@@ -430,6 +434,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         crate::scenario::publish_handle("drawing:edit:style", row.rect.right_center() - egui::vec2(12.0, 0.0));
         if let Some(value) = styles.get(index) {
             edit.style = *value;
+        }
+        // A flat pattern view draws outlines and bend lines: it has no tangent edges to show.
+        if !flat {
+            let mut shown = edit.tangent == TangentEdges::Show;
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
+            edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -515,6 +525,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     }
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
+    }
+    if edit.tangent != tangent {
+        settings.insert("tangent_edges".into(), json!(edit.tangent));
     }
     if edit.exploded != exploded {
         let value = match edit.exploded {
