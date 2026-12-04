@@ -123,6 +123,16 @@ fn comparable(pr: &Value, base: &Value) -> bool {
 }
 
 /// Whether a case's first run (`pr`, `base`) asks for more runs before it can fail.
+/// A confirming run's time, when the run did the same work as the first: it ran to its end with the
+/// same status, and the same error or refusal. `fail` alone can be a command that stopped early or
+/// checks that failed after every command ran; the kernel is deterministic, so the same work stops
+/// with the same message, and a run that stopped elsewhere (a crash, a timeout, another error) gives
+/// no time, which leaves the slowdown unconfirmed.
+pub(crate) fn confirming_time(again: &Value, first: &Value) -> Option<f64> {
+    let same = |key: &str| again.get(key) == first.get(key);
+    (ran(again) && same("status") && same("error") && same("refused_with")).then(|| f(again, "seconds")).flatten()
+}
+
 pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
     if !comparable(pr, base) {
         return false;
@@ -523,12 +533,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
         if needs_confirming(pr, b) && o.cli.is_some() {
             println!("speed and quality: {} looks slower, confirming", rel(case));
-            // A confirming run's time counts only when it did the same work as the first run: it
-            // ended with the same status. A run that crashed or failed partway is no time for it.
-            let same = |again: &Value, first: &Value| (ran(again) && again["status"] == first["status"]).then(|| f(again, "seconds")).flatten();
             for _ in 0..CONFIRM_RUNS {
-                base_runs.extend(same(&crate::kernel_cases::run_case_once(&base_one, case), b));
-                pr_runs.extend(same(&crate::kernel_cases::run_case_once(&pr_one, case), pr));
+                base_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(&base_one, case), b));
+                pr_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(&pr_one, case), pr));
             }
         }
         let finding = compare(&rel(case), pr, b, &pr_runs, &base_runs);
@@ -1431,6 +1438,20 @@ echo 'RESULT'
             assert_eq!(partial.warns.len(), 1, "{partial:?}");
             assert!(partial.warns[0].contains("not confirmed:") && partial.warns[0].contains("of 4 runs on this build"), "{partial:?}");
         }
+        // A confirming run counts only when it did the first run's work. A case failing its checks
+        // on both builds: a rerun with the same failure counts; one that stopped early with a
+        // command error (also `fail`, and quicker) does not, nor a crash or another refusal.
+        let checks = json!({"status": "fail", "seconds": 3.0, "error": "faces: 46, expected 44"});
+        let again = |extra: Value| {
+            let mut r = checks.clone();
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        assert_eq!(confirming_time(&again(json!({"seconds": 2.9})), &checks), Some(2.9));
+        assert_eq!(confirming_time(&again(json!({"seconds": 0.05, "error": "extrude: profile not closed"})), &checks), None);
+        assert_eq!(confirming_time(&again(json!({"seconds": 0.05, "status": "crash"})), &checks), None);
+        assert_eq!(confirming_time(&again(json!({"refused_with": "Control Net doubles back"})), &checks), None);
+        assert_eq!(confirming_time(&json!({"status": "pass", "seconds": 1.0}), &json!({"status": "pass", "seconds": 1.2})), Some(1.0));
         // Output failures are graded whatever the confirming runs did: they need no repeating.
         let mut opened = case(3.0, 10, 100, 6);
         opened["mesh"]["open_edges"] = json!(4);
