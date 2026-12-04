@@ -600,7 +600,13 @@ fn a_bare_surface_whose_de_number_is_a_curves_degree_is_still_imported() {
 #[test]
 fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
     let mut ents: Vec<(i64, i64, String)> = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
-    let outer = trim_loop(&mut ents, 1, &[[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]], &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], &[]);
+    let outer = trim_loop(
+        &mut ents,
+        1,
+        &[[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]],
+        &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        &[],
+    );
     ents.push((144, 0, format!("1,1,0,{outer}")));
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert!(rel(imported_area(&imp), 100.0) < 1e-6, "area {}", imported_area(&imp));
@@ -609,10 +615,7 @@ fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
 /// A root surface of a kind the reader cannot take on its own is named in a warning.
 #[test]
 fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
-    let ents = vec![
-        bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
-        (118, 1, "1,1,0,0,0".into()),
-    ];
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
 }

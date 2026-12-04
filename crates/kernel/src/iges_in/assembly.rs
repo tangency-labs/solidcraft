@@ -193,7 +193,10 @@ impl Assembly {
                     // Used as another entity's surface: it is imported through that entity.
                     128 => {}
                     typ if UNREAD_SURFACES.contains(&typ) && !self.surface_references.contains(&s) => {
-                        t.warn(format!("{}: not imported: only trimmed, bounded and B-spline surfaces are read as surfaces of their own", t.describe(s)));
+                        t.warn(format!(
+                            "{}: not imported: only trimmed, bounded and B-spline surfaces are read as surfaces of their own",
+                            t.describe(s)
+                        ));
                     }
                     _ => {}
                 }
