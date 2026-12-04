@@ -2785,7 +2785,8 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 /// pick the adapter (a high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default
 /// limits, flags and present mode. The backends are wgpu's (`WGPU_BACKEND`, else every one it
 /// was built with), except on Windows, where Automatic starts D3D12 alone, as Firefox's WebGPU
-/// does there (`startup::window_backends`). Otherwise only two things are ours, both the user's
+/// does there (`startup::window_backends`). The D3D12 compiler uses viewport-gpu's shared
+/// bundle policy, including for software recovery. Otherwise only two things are ours, both the user's
 /// choice:
 /// - `preference` (`graphics.json`'s `backend`, Preferences › Graphics › Graphics API: `dx12`,
 ///   `vulkan`, `gl` or a comma list) starts those backends, unless `WGPU_BACKEND` names others;
@@ -2797,8 +2798,9 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration {
     let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
-        // Use the same compiler policy as headless devices, including safe-mode WARP.
-        // wgpu's Auto can otherwise load an incomplete DXC installation from PATH.
+        // egui-wgpu reads BackendOptions straight from the environment. Override only the
+        // compiler so the main window and software recovery share the headless/probe policy:
+        // Windows must never load an unrelated DXC from PATH.
         setup.instance_descriptor.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
         let env_set = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
         if let Some(backends) = startup::window_backends(cfg!(target_os = "windows"), env_set, cpu, preference) {
@@ -3693,11 +3695,6 @@ mod viewport_tests {
 
 #[cfg(test)]
 mod msaa_tests {
-    /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
-    /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
-    /// choice of API names the backends. The device request is egui-wgpu's with
-    /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
-    /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
     #[test]
     fn window_and_safe_mode_use_the_shared_shader_compiler() {
         let expected = format!("{:?}", solidcraft_viewport_gpu::dx12_compiler());
@@ -3709,6 +3706,11 @@ mod msaa_tests {
         }
     }
 
+    /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
+    /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
+    /// choice of API names the backends. The device request is egui-wgpu's with
+    /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
+    /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
         let stock = eframe::egui_wgpu::WgpuConfiguration::default();
