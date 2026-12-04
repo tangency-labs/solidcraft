@@ -1604,4 +1604,106 @@ mod tests {
             "8 quadratic path spans need 17 u control points"
         );
     }
+
+    /// SolidCraft #26253: the exact net of a 6 x 20 rectangle swept round a closed cross of
+    /// lines and twelve R6 quarter arcs certifies within `ZONE_TOL_3D` wherever the cross sits.
+    /// The path's derivative bounds are taken about a point of each span and the cells are
+    /// refined against the part's own size, so the cross 100 mm out and the same cross moved
+    /// a further 1000 mm certify the same bound, up to the rounding floor that grows with the
+    /// coordinates.
+    #[test]
+    fn path_exact_bound_does_not_grow_with_the_paths_distance_from_the_origin() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::tol::ZONE_TOL_3D;
+        use crate::kernel::KernelOptions;
+
+        let k = Kernel::new(&KernelOptions::default());
+        let r = 6.0_f64;
+        let (a, b) = (20.0_f64, 60.0_f64);
+        // a plus sign, arms 2a wide reaching b from its centre, counter-clockwise from the
+        // start of its first edge (+X): four concave and eight convex corners
+        let corners = [
+            [a, -a],
+            [b, -a],
+            [b, a],
+            [a, a],
+            [a, b],
+            [-a, b],
+            [-a, a],
+            [-b, a],
+            [-b, -a],
+            [-a, -a],
+            [-a, -b],
+            [a, -b],
+        ];
+        let sweep_at = |cx: f64| {
+            let p = |x: f64, y: f64| Point3::new(cx + x, y, 0.0);
+            let line = |s: Point3, e: Point3| BSplineCurve::create_line_segment(3, s, e).unwrap();
+            let n = corners.len();
+            let corner = |i: usize| corners[i % n];
+            let dir = |i: usize| {
+                let (s, e) = (corner(i), corner(i + 1));
+                let l = (e[0] - s[0]).hypot(e[1] - s[1]);
+                [(e[0] - s[0]) / l, (e[1] - s[1]) / l]
+            };
+            let mut parts = Vec::new();
+            for i in 0..n {
+                // edge i, trimmed by r at both ends, then the arc round corner i + 1
+                let (s, e, d1, d2) = (corner(i), corner(i + 1), dir(i), dir(i + 1));
+                parts.push(line(
+                    p(s[0] + r * d1[0], s[1] + r * d1[1]),
+                    p(e[0] - r * d1[0], e[1] - r * d1[1]),
+                ));
+                let c = p(e[0] - r * (d1[0] - d2[0]), e[1] - r * (d1[1] - d2[1]));
+                let arc = Ellipse::new_circle(
+                    &k,
+                    c,
+                    Vec3::new(-d2[0], -d2[1], 0.0),
+                    Vec3::new(d1[0], d1[1], 0.0),
+                    Extent1d::from_min_max(0.0, 90.0),
+                    r,
+                    &EllipseOptions::default(),
+                )
+                .unwrap();
+                parts.push(arc.base);
+            }
+            let path = BSplineCurve::create_by_joining(&mut parts, None).unwrap();
+            // the 6 x 20 rectangle across the path's start, which runs along +X, in the
+            // coordinates of the frame there (as `curve_sweep` gives it)
+            let q = |u: f64, v: f64| Point3::new(0.0, u, v);
+            let mut sides = vec![
+                line(q(-3.0, 0.0), q(3.0, 0.0)),
+                line(q(3.0, 0.0), q(3.0, 20.0)),
+                line(q(3.0, 20.0), q(-3.0, 20.0)),
+                line(q(-3.0, 20.0), q(-3.0, 0.0)),
+            ];
+            let profile = BSplineCurve::create_by_joining(&mut sides, None).unwrap();
+            ProceduralSweep::create_path_exact(&profile, &path, Vec3::new(0.0, 0.0, 1.0)).unwrap()
+        };
+
+        let (near, net) = sweep_at(100.0);
+        let (far, _) = sweep_at(1100.0);
+        assert_eq!(
+            net.control_point_net().unwrap().u_count,
+            49,
+            "24 quadratic path spans need 49 u control points"
+        );
+        for (at, s) in [("100 mm", &near), ("1100 mm", &far)] {
+            assert!(
+                s.bound() <= ZONE_TOL_3D,
+                "the cross {at} out certifies within ZONE_TOL_3D ({ZONE_TOL_3D:e}), got {:e}",
+                s.bound()
+            );
+        }
+        // what moving may add: the far net's rounding floor (coordinates under 1200 mm, the
+        // profile within 21 mm of the path) and as much again for rounding its cells' terms
+        let floor = path::rounding_floor(2.0 * 1200.0, 2.0 * 21.0);
+        assert!(
+            far.bound() <= near.bound() + floor,
+            "moving the cross 1000 mm keeps its bound: {:e} near, {:e} far",
+            near.bound(),
+            far.bound()
+        );
+    }
 }
