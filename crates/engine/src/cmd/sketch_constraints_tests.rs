@@ -344,6 +344,31 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
 }
 
 #[test]
+fn auto_constrain_dimensions_keep_the_measured_values() {
+    for units in ["mm", "in", "m"] {
+        let mut s = new_sketch();
+        s.doc_mut().units = units.into();
+        let id = s.active_sketch.unwrap();
+        let points = json!([[0, 0], [40.123456789, 0.000004321], [40.2, 25.987654321], [0.000007, 26], [0, 0]]);
+        run(&mut s, "sketch.line", json!({"points": points, "infer": false}));
+        let drawn = sketch(&s);
+        let r = run(&mut s, "sketch.auto_constrain", json!({"tolerance": 1e-6, "angle_tolerance": 0.0001}));
+        assert_eq!(r["dof"], 0, "{units}: {r}");
+        let state = s.model.state();
+        let after = &state.sketch(id).unwrap().sketch;
+        // Horizontal and Vertical level the bottom and left lines (4.3 and 7 µm), as the angle
+        // tolerance asks; the dimensions move nothing else.
+        for i in 0..drawn.points.len() {
+            let (a, b) = (drawn.point(i).unwrap(), after.point(i).unwrap());
+            let x = if a.x < 1e-5 { 0.0 } else { a.x };
+            assert!((x - b.x).abs() < 1e-8, "{units}, point {i}: {a:?} -> {b:?}");
+        }
+        let top = |sk: &solidcraft_sketch::Sketch| sk.point(sk.points.len() - 1).unwrap().y;
+        assert!((top(&drawn) - top(after)).abs() < 1e-8, "{units}");
+    }
+}
+
+#[test]
 fn auto_constrain_dimensions_construction_curves_without_moving_them() {
     for command in ["sketch.auto_constrain", "sketch.auto_constrain_from_datum", "sketch.finish_auto_constrain"] {
         for (create, params, dimension) in [
