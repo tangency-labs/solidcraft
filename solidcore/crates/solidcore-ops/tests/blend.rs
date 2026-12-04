@@ -3645,6 +3645,63 @@ fn a_records_blend_faces_keep_their_uv_trims_on_read() {
     );
 }
 
+/// [`a_records_blend_faces_keep_their_uv_trims_on_read`] for a record whose blend faces were built
+/// with "Certify geometry" off, read as such (`to_kernel_unchecked`, `adopt_unchecked_definitions`):
+/// the blend is still its net with the definition over it, so its uses keep the record's trims.
+/// The fast path dropped them, and the first check, bounds or measure of every body read made each
+/// again on the definition S (T-120: about 400 ms of a fillet feature's work after `blend_call`).
+#[test]
+fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let unchecked: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !unchecked.is_empty(),
+        "the variable round's record holds no blend face"
+    );
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut made, _) =
+        solidcore_convert::brep::to_kernel_unchecked(&mut k, &record, true, &unchecked).unwrap();
+    let blends: Vec<FaceId> = made
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            made.face(f).unwrap().surface.as_ref().is_some_and(
+                |s| matches!(s.kind(), SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blends.len(),
+        unchecked.len(),
+        "the variable round was read without its unchecked definitions"
+    );
+    let before = k.work_counters.uv_trim_builds();
+    for f in blends {
+        solidcore::topology::face::p3::create_uv_trim_curves(&k, &mut made, f, false, None)
+            .unwrap();
+    }
+    assert_eq!(
+        k.work_counters.uv_trim_builds() - before,
+        0,
+        "an unchecked blend face read from its record made its UV trims again"
+    );
+}
+
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
 /// "Corners in a radius law"): at a peak the two sides' rounds cross and end on their crossing,
 /// at a dip the corner ball's zone lies between them. Each removes its balls' union, integrated
@@ -11984,6 +12041,84 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
         vec![48.13],
         "the band where the cap would be thinner than the tolerance"
     );
+}
+
+/// #23834's part: a base 40 x 30 x 3, a wall 2 thick and 17 tall from x = 18 to 20, and a rib
+/// 3.5 x 1.2 standing out from the wall's face to x = 14.5, from z = 3 up to its top at z = 15.
+/// The two edges where the rib meets the wall are rounded r 1.25 first (concave: each round
+/// adds a fillet beside the rib). Returns the part and the rib's top front edge.
+fn rib_on_wall_with_rounded_feet() -> (Body, usize) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let base = make_box([-20.0, -15.0, 0.0], [40.0, 30.0, 3.0]).unwrap();
+    let wall = make_box([18.0, -15.0, 3.0], [2.0, 30.0, 17.0]).unwrap();
+    let rib = make_box([14.5, -0.6, 3.0], [3.5, 1.2, 12.0]).unwrap();
+    let b = boolean(base, wall, BooleanOp::Union).unwrap().unwrap();
+    let b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+    let feet = [
+        nearest_edge(&b, [18.0, 0.6, 9.0]),
+        nearest_edge(&b, [18.0, -0.6, 9.0]),
+    ];
+    blend(&b, Blend::Round, &feet, &[1.25], &[], Corners::Filled).unwrap();
+    let top = nearest_edge(&b, [14.5, 0.0, 15.0]);
+    (b, top)
+}
+
+/// #23834: the rib's top front edge rounded r after the rib's feet are rounded 1.25. The rib's
+/// sides (y = +-0.6) run on tangentially into the feet's fillets at x = 16.75, where each
+/// fillet's rim on the rib's top starts to widen the top. Up to r = 2.25 the round's rail on the
+/// top (x = 14.5 + r) stays short of that; past it the rail ends on the fillets' rims, and the
+/// round takes off the slivers of the fillets above its surface. Before the fix it failed there
+/// with status 1001 (`trim_leaks`).
+///
+/// The removed volume is in closed form. The rib's own part is the round's section,
+/// r^2 (1 - pi/4), along the rib's width 1.2. Each fillet's sliver lies over
+/// x in [16.75, 14.5 + r]: it is the fillet's width there, w(x) = 1.25 - sqrt(1.25^2 -
+/// (x - 16.75)^2), times the round's depth below the top, h(x) = r - sqrt(r^2 - (x - 14.5 -
+/// r)^2) (both the fillet and the round are cylinders, the one upright and the other along y).
+/// Its integral is taken by Simpson's rule on 20 000 intervals: w and h are smooth there and
+/// below 1.25 and r with bounded fourth derivatives, so the rule's error is under 1e-15.
+#[test]
+fn a_rib_s_top_round_past_its_rounded_feet_takes_off_their_slivers() {
+    let simpson = |f: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+        let n = 20_000;
+        let h = (b - a) / f64::from(n);
+        let mut s = f(a) + f(b);
+        for i in 1..n {
+            s += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h);
+        }
+        s * h / 3.0
+    };
+    for r in [2.2, 2.3, 2.5, 3.0] {
+        let (b, top) = rib_on_wall_with_rounded_feet();
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Round, &[top], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: the rib's top does not round: {e:?}"));
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let (start, rail) = (16.75, 14.5 + r);
+        let slivers = if rail > start {
+            2.0 * simpson(
+                &|x: f64| {
+                    let w = 1.25 - (1.25 * 1.25 - (x - start).powi(2)).max(0.0).sqrt();
+                    let h = r - (r * r - (x - rail).powi(2)).max(0.0).sqrt();
+                    w * h
+                },
+                start,
+                rail,
+            )
+        } else {
+            0.0
+        };
+        let removed = 1.2 * r * r * (1.0 - PI / 4.0) + slivers;
+        assert!(
+            rel(before - b.volume(1e-10).unwrap(), removed) < 1e-9,
+            "r {r}: removed {} against {removed}",
+            before - b.volume(1e-10).unwrap()
+        );
+    }
 }
 
 /// A box 35.7 x 14.7 x 4.3 at `corner` with the three edges at its corner (`corner` + (35.7,

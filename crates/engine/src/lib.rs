@@ -1269,6 +1269,13 @@ pub struct Session {
     /// The curvature combs `inspect.curvature_comb` shows, for the viewport to draw; `None` when
     /// the analysis is off. View state: not part of the design and not an undo step.
     pub comb: Option<CombView>,
+    /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
+    /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
+    pub(crate) thickness: std::sync::Mutex<Vec<Arc<ThicknessMap>>>,
+    /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
+    /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
+    /// number or no limit.
+    pub(crate) thickness_limits: [Option<String>; 2],
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -1405,6 +1412,11 @@ pub enum SurfaceAnalysis {
     /// Green where a tool coming along `dir` reaches the face (facing it, nothing above), red
     /// elsewhere.
     Access { dir: Vec3 },
+    /// Colour each solid body by the thickness of material behind its faces, measured into the
+    /// body along each face's inward normal to the face across ([`Session::thickness_map`]):
+    /// red at `min` mm and thinner, through green, to blue at `max` mm and thicker (twice `min`
+    /// without a `max`).
+    Thickness { min: f64, max: Option<f64> },
 }
 
 /// One plane of a Section Analysis: what lies on its normal's side is hidden, whatever the other
@@ -1502,6 +1514,30 @@ pub struct ContinuitySeam {
     pub order: Option<kernel::Continuity>,
     /// Successful measurement settings and diagnostics, owned by this particular seam.
     pub details: status_details::ContinuityDetail,
+}
+
+/// The thickness of material behind each point of a body's display mesh, as a Thickness
+/// analysis measures it ([`Session::thickness_map`]): exact, from the body's faces, at the mesh's
+/// positions. View state only: the design is untouched.
+#[derive(Debug)]
+pub struct ThicknessMap {
+    /// The body measured.
+    pub body: String,
+    /// The display mesh measured at, kept so that its address names this map while it lives.
+    pub mesh: Arc<solidcraft_geom::Mesh>,
+    /// At each of the mesh's positions, in order: the thickness (mm), measured from the position
+    /// into the body along its face's inward normal to the face across; NaN where it could not
+    /// be measured.
+    pub thickness: Vec<f64>,
+    /// At each position, the face it was measured from (the face of the first triangle that uses
+    /// it); `u32::MAX` for a position no triangle uses.
+    pub face: Vec<u32>,
+    /// [`ThicknessMap::thickness`] negated, as the viewport colours by
+    /// ([`solidcraft_viewport::AnalysisMode::Values`]): NaN where none was measured.
+    pub values: Arc<Vec<f32>>,
+    /// Why the body has no thicknesses at all, if it has none: a surface body, a mesh body, too
+    /// many positions.
+    pub skipped: Option<&'static str>,
 }
 
 /// A face Isocurve Analysis shows: the body, the picked point on the face (its face is found
@@ -1603,8 +1639,17 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Curvature { radius } => M::Curvature { radius },
             SurfaceAnalysis::Environment => M::Environment,
             SurfaceAnalysis::Access { dir } => M::Access { dir },
+            // The values are the thickness negated ([`Session::thickness_map`]), so the thinnest
+            // reads as the ramp's tight end (red) and the thickest as its flat end (blue).
+            SurfaceAnalysis::Thickness { min, max } => M::Values { low: -thickness_far(min, max), high: -min },
         }
     }
+}
+
+/// Where a Thickness analysis's colour ramp ends on the thick side (mm): its `max`, else twice its
+/// `min`.
+pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
+    max.unwrap_or(2.0 * min)
 }
 
 /// Why a [`Session::provisional`] design refuses a command that would change, save or export it.
@@ -1847,6 +1892,8 @@ impl Session {
             continuity: Vec::new(),
             isocurves: Vec::new(),
             comb: None,
+            thickness: std::sync::Mutex::new(Vec::new()),
+            thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -2932,6 +2979,8 @@ impl Session {
         }
         self.revision += 1;
         self.prune_occurrence_state();
+        // A Thickness analysis's limits given as expressions follow the parameters they name.
+        self.follow_thickness_limits();
         // Looked at only when what the groups can name has changed, not on every refresh.
         let stamp = self.doc.browser_stamp();
         if stamp != self.browser_stamp {
@@ -3335,7 +3384,9 @@ impl Session {
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
-            let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty());
+            // An Endplate Connector keeps its names by end, past the ends it skipped.
+            let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
+                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. });
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
                     continue;
@@ -3357,7 +3408,7 @@ impl Session {
                 }
                 continue;
             }
-            let slots = f.body_name_slots(made.len());
+            let slots = f.body_name_slots_left_out(made.len(), left_out);
             if slots.iter().zip(&made).all(|(&slot, &name)| f.body_names.get(slot).is_some_and(|s| s == name)) {
                 continue;
             }
@@ -3494,7 +3545,10 @@ impl Session {
 
     fn inferred_body_rename(&self, previous: &Document) -> Option<(String, String)> {
         self.doc.body_rename_from(previous, |id| {
-            self.model.result(id).map(|r| r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect()).unwrap_or_default()
+            self.model
+                .result(id)
+                .map(|r| (r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect(), r.state.pattern_left_out(id).to_vec()))
+                .unwrap_or_default()
         })
     }
 
@@ -4000,7 +4054,7 @@ impl Session {
         // A disabled command must not evaluate a stale model merely because it was tried from a
         // drawing. Shared sheet tools read only drawing data.
         if self.open_drawing.is_some() {
-            spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+            spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         }
         let reads_model = spec.reads_model
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
@@ -4022,7 +4076,7 @@ impl Session {
                 self.background_checks = background;
             }
         }
-        spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
+        spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
         let working_before = match spec.id {
@@ -4764,6 +4818,8 @@ impl Session {
             continuity: Vec::new(),
             isocurves: Vec::new(),
             comb: None,
+            thickness: std::sync::Mutex::new(Vec::new()),
+            thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,
@@ -5986,6 +6042,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         timeline_groups,
         browser_order,
         named_views,
+        named_selections,
         home_view,
         saved_sections,
         notes,
@@ -6039,6 +6096,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *timeline_groups == b.timeline_groups
         && *browser_order == b.browser_order
         && *named_views == b.named_views
+        && *named_selections == b.named_selections
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes

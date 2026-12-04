@@ -143,6 +143,18 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::tool_form::shaft_figure::show(self.ui, target, preview, view, look);
     }
 
+    fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+        crate::end_plate_canvas::ends_buttons(self.ui, labels, enabled)
+    }
+
+    fn end_plate_plates(&mut self, label: &str, names: &[String], open: &mut bool) {
+        crate::end_plate_canvas::plates_row(self.ui, label, names, open);
+    }
+
+    fn end_plate_preview(&mut self, app: &mut crate::SolveApp, k: &mut crate::dialogs_end_plate::EndPlate) {
+        crate::end_plate_canvas::show(app, self.ui, k);
+    }
+
     fn popup_visible(&mut self, id: &'static str) {
         let ctx = self.ui.ctx();
         ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), ctx.cumulative_frame_nr()));

@@ -101,6 +101,22 @@ pub trait ToolBody {
     ) {
     }
 
+    /// The Endplate Connector's Apply to N | Remove from N pair: which was clicked.
+    fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+        let (mut apply, mut remove) = (false, false);
+        let buttons = vec![("end_plate_apply", labels[0], enabled[0], &mut apply), ("end_plate_remove", labels[1], enabled[1], &mut remove)];
+        self.show([Field::control("end_plate_ends", solidcraft_panel_layout::form::Control::Actions { buttons })]);
+        [apply, remove]
+    }
+
+    /// The Endplate Connector's Plates line, folded to `first … last (n)` unless `open`.
+    fn end_plate_plates(&mut self, label: &str, names: &[String], _open: &mut bool) {
+        self.show([Field::value("end_plate_plates", label, &names.join(", "))]);
+    }
+
+    /// The Endplate Connector's Edit Plate… button and plate preview.
+    fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {}
+
     fn popup_visible(&mut self, _id: &'static str) {}
     fn start_drag<T: Send + Sync + 'static>(&mut self, _value: T) {}
     fn take_drop<T: Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
