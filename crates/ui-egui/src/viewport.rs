@@ -464,6 +464,10 @@ pub struct ViewportState {
     /// be saved as the snap point it is after other points have woken (`snap_wake::snapped`).
     pub snapped: Vec<(Sel, solidcraft_engine::snap::SnapPoint)>,
     pub mouse: Option<Pos2>,
+    /// The live pointer while a camera drag is captured, including outside the viewport. Unlike
+    /// `mouse` (cleared when the pointer leaves), this stays valid for arcball projection, where
+    /// `previous = current - delta` must use the pointer's real position, not the press origin.
+    pub nav_pointer: Option<Pos2>,
     /// Box selection being dragged.
     pub boxsel: Option<BoxSel>,
     /// Timeline item or browser feature row under the cursor: its bodies or resulting faces

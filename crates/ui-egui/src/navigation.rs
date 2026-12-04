@@ -913,6 +913,15 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_some_and(crate::ui_kit::container::is_canvas)
             }));
     app.viewport.mouse = hover.filter(|_| inside);
+    // Arcball needs the live pointer even when the drag leaves the view: `mouse` is cleared
+    // outside, and falling back to the press origin would project the wrong sphere points.
+    let drag_pointer = ui.input(|i| {
+        let dragging = i.pointer.button_down(egui::PointerButton::Middle)
+            || i.pointer.button_down(egui::PointerButton::Secondary)
+            || i.pointer.button_down(egui::PointerButton::Primary);
+        dragging.then(|| i.pointer.latest_pos()).flatten()
+    });
+    app.viewport.nav_pointer = drag_pointer;
     // Sketch snap suppression is set once in `viewport::show` from preferences.
     middle_double_click(app, ui, rect, inside, hover);
     // The 3D mouse's motion this frame, with what this page's camera may do.
@@ -1350,11 +1359,22 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), at);
                 (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
                 app.viewport.orbit_mark = orbit_mark(app, pivot);
-                if let Some(pivot) = pivot {
-                    params["pivot"] = json!(pivot);
+                if app.preferences.arcball_orbit {
+                    // Pointer-motion orbits (a navigation-bar mode or a modifier without a
+                    // captured button) must use the same arcball projection as a drag; the
+                    // view.navigate command below only knows the two axis-based styles.
+                    app.cancel_view_animation();
+                    let current = app.viewport.nav_pointer.or(hover).unwrap_or(rect.center());
+                    arcball_camera_styled(app, rect, f64::from(delta.x), f64::from(delta.y), current, pivot);
+                } else {
+                    if let Some(pivot) = pivot {
+                        params["pivot"] = json!(pivot);
+                    }
+                    camera_motion(app, rect, params);
                 }
+            } else {
+                camera_motion(app, rect, params);
             }
-            camera_motion(app, rect, params);
         }
     } else if mode == Some(NavMode::Orbit) {
         let press = ui.input(|i| i.pointer.press_origin());
@@ -1823,7 +1843,7 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     if around_cursor {
         orbit_styled(app, rect, dx, dy, press, free_style);
     } else if app.preferences.arcball_orbit {
-        let current = app.viewport.mouse.or(press).unwrap_or(rect.center());
+        let current = app.viewport.nav_pointer.or(app.viewport.mouse).or(press).unwrap_or(rect.center());
         arcball_camera_styled(app, rect, dx, dy, current, None);
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
@@ -1919,7 +1939,7 @@ fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: O
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
     if app.preferences.arcball_orbit {
-        let current = app.viewport.mouse.or(press).unwrap_or(rect.center());
+        let current = app.viewport.nav_pointer.or(app.viewport.mouse).or(press).unwrap_or(rect.center());
         arcball_camera_styled(app, rect, dx, dy, current, pivot);
         return;
     }
@@ -2460,7 +2480,10 @@ fn arcball_centre(app: &SolveApp, rect: Rect, pivot: Option<Vec3>) -> ((f64, f64
     let w = rect.width().max(1.0) as f64;
     let h = rect.height().max(1.0) as f64;
     if let Some(p) = pivot {
-        if let Some((x, y, _)) = app.cam.to_screen(p, w, h, 0.0) {
+        // Use the camera the picture is actually drawn with: `view_fov()` differs from
+        // `app.cam.fov` when the perspective switch is on, and a projection at the wrong fov
+        // puts the sphere centre and its sensitivity scale at the wrong screen position.
+        if let Some((x, y, _)) = crate::viewport::drawn_camera(app).to_screen(p, w, h, 0.0) {
             let cx = 2.0 * x / w - 1.0;
             let cy = 1.0 - 2.0 * y / h;
             return ((cx, cy), 1.0 + cx.hypot(cy));
