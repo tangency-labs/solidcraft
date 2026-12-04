@@ -307,7 +307,7 @@ fn column(p: &mut Probe<'_>, f: &mut Frame, at: [f64; 2]) -> Option<Column> {
     let start = point_along_line(on, f.z, minus(f.front))?;
     let hits = crossings(p, f, start)?;
     let Some(first) = hits.first() else {
-        return open_or_off(p, f, on);
+        return open_or_off(p, f, on, None);
     };
     if !first.entering {
         return Some(only(WallVerdict::Proud));
@@ -324,7 +324,7 @@ fn column(p: &mut Probe<'_>, f: &mut Frame, at: [f64; 2]) -> Option<Column> {
     if depth > f.tol {
         return match bend(p, f, first, depth) {
             Some(WallVerdict::CornerRadius) => Some(only(WallVerdict::CornerRadius)),
-            _ => open_or_off(p, f, on),
+            _ => open_or_off(p, f, on, Some(depth)),
         };
     }
     if first.face != f.face && !p.lies_on_face(f.face, on, f.tol) {
@@ -469,9 +469,12 @@ fn bend(p: &mut Probe<'_>, f: &Frame, c: &Crossing, depth: f64) -> Option<WallVe
 /// A point the ray misses the face at: in one of the face's holes when rays along the plane,
 /// halfway through the wall there (just behind the plane when the face has no back face), meet
 /// the body every way, else off the face. Halfway, the rays keep clear of the face itself and
-/// the radii tangent to it, which the kernel's ray query is slow to graze.
-fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3]) -> Option<Column> {
-    let depth = nearest_back(f, on).map_or(skin(f.tol), |(d, _)| middle(0.0, d));
+/// the radii tangent to it, which the kernel's ray query is slow to graze. When the ray first
+/// meets the body `entry` behind the plane (a chamfer, a lower step), they start no deeper than
+/// halfway to it, outside the material: from inside it every ray would meet the body.
+fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], entry: Option<f64>) -> Option<Column> {
+    let wall = nearest_back(f, on).map_or(skin(f.tol), |(d, _)| middle(0.0, d));
+    let depth = entry.map_or(wall, |e| wall.min(middle(0.0, e)));
     let behind = point_along_line(on, f.z, depth)?;
     for (s, t) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let dir = parallelogram_point([0.0; 3], f.x, f.y, s, t);

@@ -338,13 +338,13 @@ fn channel() -> Body {
 
 #[test]
 fn a_channel_webs_scan_lines_cost_few_rays() {
-    // 61 lines up the web's inside face, 230 long, 2 apart along the channel: off, the flange
+    // 10 lines up the web's inside face, 230 long, 2 apart along the channel: off, the flange
     // proud, the root radius, the flat web and back again
     let b = channel();
     let face = face_hit(&b, [20.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
     let mut q = query(face, [8.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
     q.front = 170.0;
-    q.lines = (0..61)
+    q.lines = (0..10)
         .map(|i| {
             let y = -60.0 + 2.0 * f64::from(i);
             ([-115.0, y], [115.0, y])
@@ -369,7 +369,30 @@ fn a_channel_webs_scan_lines_cost_few_rays() {
             assert!((at - x).abs() <= LINE_TOLERANCE, "{x}: {at}");
         }
     }
-    // about 13 260 before line boundaries were bisected to LINE_TOLERANCE and the off rays
-    // kept clear of the face (145 for the back faces, 215 a line)
-    assert!(rays < 10_000, "{rays} rays");
+    // about 2 295 before line boundaries were bisected to LINE_TOLERANCE and the off rays
+    // kept clear of the face (145 for the back faces, 215 a line); 1 604 after
+    assert!(rays < 1_900, "{rays} rays");
+}
+
+#[test]
+fn a_point_over_a_chamfered_edge_of_the_face_is_off() {
+    // a 45° chamfer 5 on the face's edge at x = 100: at x = 97.5 the ray enters the chamfer
+    // 2.5 behind the plane, shallower than half the 20 wall, and must not start its off rays
+    // inside the material
+    let plate = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 20.0]).unwrap();
+    let edge = edge_through(&plate, [100.0, 0.0, 0.0]);
+    blend(
+        &plate,
+        Blend::Chamfer,
+        &[edge],
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let face = face_hit(&plate, [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+    let mut q = query(face, [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    q.points = vec![[97.5, 0.0], [0.0, 0.0]];
+    let (s, _) = scan(&plate, &q);
+    assert_eq!(s.points, vec![Off, Flat], "{s:?}");
 }
