@@ -3242,6 +3242,10 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
+    /// Trace Region: transient command values, synchronised with the shared interactive tolerance.
+    pub(crate) trace_tolerances: Vec<f64>,
+    /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
+    pub(crate) trace_active: Option<usize>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
     pub a: [f64; 2],
@@ -3276,6 +3280,8 @@ impl CanvasPanel {
             trace: false,
             points: Vec::new(),
             tolerance: 20.0,
+            trace_tolerances: Vec::new(),
+            trace_active: None,
             depth: app.session.undo.len(),
             a,
             b,

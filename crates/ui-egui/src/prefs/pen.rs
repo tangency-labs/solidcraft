@@ -295,7 +295,8 @@ mod tests {
         app.pointers.begin_frame(frame, &[]);
 
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        let mut output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()
