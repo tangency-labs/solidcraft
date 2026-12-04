@@ -10428,7 +10428,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
-    let held =
+    let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
@@ -11077,7 +11077,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A right click while the middle button is held is the preset's middle + right chord (NX's
         // pan, #22063), not a click of its own.
         let chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some();
-        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord {
+        // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
+        let finger_hold = crate::select_other::holding(app);
+        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
             if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);
@@ -11428,10 +11430,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
-    // Box selection: a primary drag on the model when no navigation mode is on.
-    if app.tool.is_none()
-        && !ink_drag
-        && !held
+    // Box selection: a primary drag on the model when no navigation mode is on, or a pen's or a
+    // finger's moved on after a hold (in a tool too).
+    if (hold_box || app.tool.is_none() && !ink_drag && !held)
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -11460,10 +11461,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 _ => app.viewport.boxsel = Some(BoxSel::from_drag(a, b)),
             }
         }
+        // A held pen or finger can lift inside the view and send PointerGone in the same frame.
+        let held_release_in_view = hold_box
+            && ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } if rect.contains(*pos))
+                })
+            });
         // A shell card disables its underlying widgets. The release still ends a
         // rubber band even when egui no longer sends drag_stopped to the viewport;
         // a release over a panel inside the view applies it.
-        if !primary_down && !inside && !(over_panel && resp.drag_stopped()) {
+        if !primary_down && !inside && !((over_panel || held_release_in_view) && resp.drag_stopped()) {
             app.viewport.boxsel = None;
         }
         if resp.drag_stopped()
