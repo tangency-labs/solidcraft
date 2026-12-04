@@ -20,7 +20,7 @@
 //!    overload (untouched here) builds for this very request;
 //! 2. requires the line of the case with its cone given as upstream built it, `cone_bounded
 //!    {bot, top, 0, 360, h, swap, inside: false, make_nurb_gen: true}`, to agree with the
-//!    inventory's `old` under the goldens' own rule (`golden::diff`, 1e-9 relative, the unit's
+//!    inventory's `old` under the format-1 goldens' rule (`golden_format1::diff`, 1e-9 relative, the unit's
 //!    floors), and `old` and `new` to disagree under it: so the old row is the outward cone,
 //!    nothing else moved, no success became a failure and no failure a success.
 //!
@@ -47,7 +47,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goldens::case::repo_root;
-use goldens::{golden, registry, Case, CaseContext};
+use goldens::{golden, golden_format1, registry, Case, CaseContext};
 use serde_json::{json, Map, Value};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::math::det;
@@ -182,7 +182,7 @@ fn moved_rows_are_the_inside_out_cones_asked_for() {
                 continue;
             };
             let built = with_cone(case, &upstream).unwrap();
-            let line = |c: &Case| golden::encode(&case.name, &unit.run_rust(c).unwrap());
+            let line = |c: &Case| golden_format1::encode(&case.name, &unit.run_rust(c).unwrap());
             let now = line(case);
             assert_eq!(
                 now,
@@ -192,7 +192,8 @@ fn moved_rows_are_the_inside_out_cones_asked_for() {
                 case.name
             );
             let before = line(&built);
-            let agree = |a: &Value, b: &Value| golden::diff(a, b, unit.abs_floors()).is_none();
+            let agree =
+                |a: &Value, b: &Value| golden_format1::diff(a, b, unit.abs_floors()).is_none();
             if let Some((old, new)) = listed.get(&case.name) {
                 assert_eq!(&now, new, "{} {}: not the new row", unit.id(), case.name);
                 assert!(
