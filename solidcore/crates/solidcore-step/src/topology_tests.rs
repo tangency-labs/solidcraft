@@ -815,6 +815,67 @@ fn an_edge_with_no_curve_is_where_its_two_faces_meet() {
     }
 }
 
+/// A cone frustum (bottom radius 20, top radius 10, height 10, in a file stating 1e-6 mm) whose
+/// rims are each two half circles, one half of the top rim written with no curve (`$`), found
+/// while testing a synthetic part. The half rim's two vertices lie at the ends of a diameter, so
+/// both halves of the circle where the cone meets the top plane join them, and the trace towards
+/// the far vertex stopped a quarter turn in ("the trace ends 14.142 mm from the far vertex"),
+/// leaving the top and the cone out. Only the loops say which half is meant: the other half is
+/// the top's other edge. The frustum reads closed with 3 faces and the volume
+/// pi h (R^2 + R r + r^2) / 3 = 7000 pi / 3, whichever half has no curve.
+#[test]
+fn a_half_rim_with_no_curve_between_opposite_vertices_is_the_half_its_loops_leave() {
+    let (big, small, h) = (20.0, 10.0, 10.0);
+    let volume = PI * h * (big * big + big * small + small * small) / 3.0;
+    for curveless in [None, Some(0), Some(1)] {
+        let mut w = W::default();
+        let vb = [w.vertex([big, 0.0, 0.0]), w.vertex([-big, 0.0, 0.0])];
+        let vt = [w.vertex([small, 0.0, h]), w.vertex([-small, 0.0, h])];
+        let cb = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], big);
+        let ct = w.circle([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], small);
+        let b1 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[0], vb[1]));
+        let b2 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[1], vb[0]));
+        let top = |k: usize| if curveless == Some(k) { "$".to_string() } else { format!("#{ct}") };
+        let t1 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[0], vt[1], top(0)));
+        let t2 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[1], vt[0], top(1)));
+        let (o, d) = (w.pt([big, 0.0, 0.0]), w.dir([small - big, 0.0, h]));
+        let v = w.add(format!("VECTOR('',#{d},1.)"));
+        let l = w.add(format!("LINE('',#{o},#{v})"));
+        let seam = w.add(format!("EDGE_CURVE('',#{},#{},#{l},.T.)", vb[0], vt[0]));
+        let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+            let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+            let bound = w.bound(&oes, true, true);
+            w.face(&[bound], surface, true)
+        };
+        let bottom = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let lid = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let axis = w.axis([0.0, 0.0, h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let cone = w.add(format!("CONICAL_SURFACE('',#{axis},{},{})", real(small), real(det::atan2(big - small, h))));
+        let faces = [
+            face(&mut w, &[(b2, false), (b1, false)], bottom),
+            face(&mut w, &[(t1, true), (t2, true)], lid),
+            face(&mut w, &[(b1, true), (b2, true), (seam, true), (t2, false), (t1, false), (seam, false)], cone),
+        ];
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('frustum',#{shell})"));
+        let r = read_solids_with(&w.file_with_uncertainty(&[solid], 1e-6), &FoldedTrims);
+        assert!(r.failures.is_empty(), "{curveless:?}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "{curveless:?}");
+        let s = &r.solids[0];
+        assert!(!s.sheet, "{curveless:?}: {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("do not meet")), "{curveless:?}: {:?}", s.notes);
+        if curveless.is_some() {
+            assert!(s.notes.iter().any(|n| n == "1 edges with no curve rebuilt from their faces' intersection"), "{curveless:?}: {:?}", s.notes);
+        }
+        assert_eq!(counts(&s.brep)[2], 3, "{curveless:?}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{curveless:?}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - volume).abs() < 1e-6 * volume, "{curveless:?}: volume {} vs {volume}", mass.volume);
+    }
+}
+
 /// An edge with no curve whose two faces do not meet along it cannot be rebuilt: its face is
 /// refused with that cause, not as an unreadable reference. Here the wall line runs between the
 /// wall and a plane y = 0 moved to y = -1, which the wall's cylinder meets only at x = sqrt(24);

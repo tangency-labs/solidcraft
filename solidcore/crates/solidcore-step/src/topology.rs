@@ -49,7 +49,7 @@ use crate::assembly::{
     Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, reverse, spline_curve,
     spline_surface, transposed, unsupported, v3,
 };
-use crate::kernel::{CurveEval, SurfaceEval};
+use crate::kernel::{CurveEval, CurveNearest, SurfaceEval};
 use solidcore_ops::pcurve::Trims;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
@@ -825,7 +825,41 @@ impl<'b, 'a> Builder<'b, 'a> {
         let [sa, sb] = surfaces.as_slice() else { return Err(format!("edge #{id}: its faces' surfaces")) };
         let tol = self.asm.tol;
         let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
-        let traced = crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?;
+        let trace = |start: Option<Vec3>| {
+            crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), start, tol, reach).map_err(|m| format!("edge #{id}: {m}"))
+        };
+        let traced = trace(None)?;
+        // Where the surfaces meet in a closed curve, both of its arcs join the vertices: the
+        // chord's way may run the wrong way round, or (vertices at the ends of a diameter) be
+        // no way at all. The edge is the arc the faces' other edges do not already run along,
+        // so an arc whose middle lies on one of them is the wrong one; the trace then sets out
+        // along the curve's tangent at the start vertex, each way.
+        let others = self.other_loop_curves(id, &[*fa, *fb]);
+        let covered = |(curve, interval): &(BCurve, [f64; 2])| {
+            let middle = CurveEval::new(curve).ok().and_then(|e| e.point(0.5 * (interval[0] + interval[1])));
+            middle.is_some_and(|m| others.iter().any(|o| o.nearest(m, tol).is_some_and(|(_, d)| d <= 2.0 * reach)))
+        };
+        let traced = match traced {
+            Ok(arc) if !covered(&arc) => Ok(arc),
+            first => {
+                let mut other_way = None;
+                if let Some(d) = intersection_tangent(sa, sb, v3(ps), reach) {
+                    for start in [d, Vec3::new(-d.x, -d.y, -d.z)] {
+                        if let Ok(arc) = trace(Some(start))?
+                            && !covered(&arc)
+                        {
+                            other_way = Some(arc);
+                            break;
+                        }
+                    }
+                }
+                match (other_way, first) {
+                    (Some(arc), _) => Ok(arc),
+                    (None, Err(why)) => Err(why),
+                    (None, Ok(_)) => Err("its faces' other edges run along each way round".to_string()),
+                }
+            }
+        };
         let (curve, interval) =
             traced.map_err(|why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})"))?;
         let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
@@ -834,6 +868,32 @@ impl<'b, 'a> Builder<'b, 'a> {
         let with_step = start.dist(v3(ps)) <= start.dist(v3(pe));
         self.asm.curves_rebuilt += 1;
         Ok(Mapped { curve, interval, with_step, sense_mismatch: false })
+    }
+
+    /// The curves of the EDGE_CURVEs other than `id` that the loops of `faces` use and that the
+    /// file gives a curve, each over the interval between its vertices, ready to drop points
+    /// onto. Read from the file as they stand, without adding them to the assembly; an edge
+    /// that cannot be read so is left out.
+    fn other_loop_curves(&mut self, id: u64, faces: &[u64]) -> Vec<CurveNearest> {
+        let ex = self.ex;
+        let mut edges: Vec<u64> = faces.iter().filter_map(|&f| ex.get(f)).flat_map(|f| loop_edge_curves(ex, f)).filter(|&e| e != id).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut out = Vec::new();
+        for e in edges {
+            let Some(p) = ex.get(e).filter(|e| e.name() == "EDGE_CURVE").map(Entity::params) else { continue };
+            let Some(curve_id) = p.get(3).and_then(Param::as_ref_id) else { continue };
+            let at =
+                |v: Option<&Param>| v.and_then(Param::as_ref_id).and_then(|v| ex.get(v)).and_then(|v| v.params().get(1)).and_then(Param::as_ref_id);
+            let (Some(a), Some(z)) = (at(p.get(1)), at(p.get(2))) else { continue };
+            let (Ok(pa), Ok(pz)) = (self.reader.point(a), self.reader.point(z)) else { continue };
+            let Ok(same_sense) = flag(p.get(4), "edge same_sense") else { continue };
+            let Ok(curve) = self.edge_geometry(curve_id, 0) else { continue };
+            let closed = pa == pz;
+            let Ok(mapped) = map_edge(&curve, pa, pz, same_sense, closed, closed, self.asm.tol) else { continue };
+            out.extend(CurveNearest::new(&mapped.curve, mapped.interval));
+        }
+        out
     }
 
     /// Vertex `v`'s tolerance as read so far.
@@ -858,28 +918,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
                     continue;
                 }
-                let bounds = e.params().get(1).and_then(Param::as_list).unwrap_or_default();
-                for bound in bounds.iter().filter_map(Param::as_ref_id) {
-                    let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else { continue };
-                    if lp.name() != "EDGE_LOOP" {
-                        continue;
-                    }
-                    let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
-                    for u in uses.iter().filter_map(Param::as_ref_id) {
-                        // Through nested ORIENTED_EDGEs to the EDGE_CURVE.
-                        let mut edge = u;
-                        for _ in 0..=MAX_NESTING {
-                            match ex.get(edge) {
-                                Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
-                                    Some(inner) => edge = inner,
-                                    None => break,
-                                },
-                                _ => break,
-                            }
-                        }
-                        if curveless.contains(&edge) {
-                            index.entry(edge).or_default().push(face);
-                        }
+                for edge in loop_edge_curves(ex, e) {
+                    if curveless.contains(&edge) {
+                        index.entry(edge).or_default().push(face);
                     }
                 }
             }
@@ -1990,6 +2031,47 @@ pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve>
         Curve::Replica { parent, transform } => replicate(&replicate(parent, transform, depth + 1)?, t, depth + 1)?,
         Curve::OffsetCurve3d { .. } => return Err(unsupported("a CURVE_REPLICA of an OFFSET_CURVE_3D")),
     })
+}
+
+/// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
+/// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
+fn loop_edge_curves(ex: &Exchange, face: &Entity) -> Vec<u64> {
+    let mut out = Vec::new();
+    let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
+    for bound in bounds.iter().filter_map(Param::as_ref_id) {
+        let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else { continue };
+        if lp.name() != "EDGE_LOOP" {
+            continue;
+        }
+        let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+        for u in uses.iter().filter_map(Param::as_ref_id) {
+            let mut edge = u;
+            for _ in 0..=MAX_NESTING {
+                match ex.get(edge) {
+                    Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
+                        Some(inner) => edge = inner,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            out.push(edge);
+        }
+    }
+    out
+}
+
+/// The unit tangent of the curve where surfaces `a` and `b` meet, at `p` (within `reach` of
+/// both): the cross product of their normals there. `None` where `p` is off either, a normal
+/// cannot be found, or the surfaces touch there (their normals parallel).
+fn intersection_tangent(a: &BSurface, b: &BSurface, p: Vec3, reach: f64) -> Option<Vec3> {
+    let normal = |s: &BSurface| {
+        let eval = SurfaceEval::new(s).ok()?;
+        let uv = eval.project(p, None, reach)?;
+        let (_, su, sv) = eval.derivs(uv[0], uv[1])?;
+        su.cross(sv).normalized()
+    };
+    normal(a)?.cross(normal(b)?).normalized()
 }
 
 /// An edge on its schema curve.
