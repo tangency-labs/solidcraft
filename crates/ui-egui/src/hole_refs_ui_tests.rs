@@ -328,7 +328,7 @@ fn a_cylinder_started_first_takes_its_face_then_its_edges() {
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
     let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).collect();
-    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
     assert!(matches!(d.kind, Kind::Primitive { at: None, .. }), "nothing picked: at the origin");
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
     h.step(&json!({"click": at})).unwrap();
@@ -365,7 +365,7 @@ fn a_cone_is_placed_by_its_distances_from_two_edges() {
     h.step(&json!({"start": "solid.cone"})).unwrap();
     h.frames(2);
     let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
-    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
     h.step(&json!({"click": at})).unwrap();
     h.frames(2);
