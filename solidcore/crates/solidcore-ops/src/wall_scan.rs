@@ -3,7 +3,9 @@
 //! plane, each answered exactly on the B-rep by the body's probe ([`Probe`]): which face the ray
 //! enters by, how that face bends, where the material it enters ends and on what face, and
 //! whether the space after a wall is a tube's enclosed hollow. Along scan lines the places where
-//! the answer changes are found by bisection to the body's zone tolerance.
+//! the answer changes are found by bisection to [`LINE_TOLERANCE`].
+
+use std::collections::HashMap;
 
 use crate::affine::{direction_cosine, parallelogram_point, span_along};
 use crate::form_curves::selection_normal;
@@ -26,6 +28,9 @@ const PARALLEL_COS: f64 = 0.999_999_999;
 const GRAZE_COS: f64 = 1e-9;
 /// The curvature (1/mm) at or below which a face is flat.
 const FLAT_CURVATURE: f64 = 1e-6;
+/// How closely a scan line's boundaries are bisected, mm (drawing precision): the body's zone
+/// tolerance when that is coarser.
+pub const LINE_TOLERANCE: f64 = 0.01;
 /// The segments each scan line is sampled in before its boundaries are bisected.
 const LINE_SEGMENTS: usize = 64;
 /// The most bisection steps per boundary.
@@ -125,6 +130,11 @@ struct Frame {
     tol: f64,
     /// The face's back faces.
     backs: Vec<Back>,
+    /// The faces met so far: a planar one's outward normal, `None` for a curved one.
+    planes: HashMap<usize, Option<[f64; 3]>>,
+    /// Whether the space between a wall's back face and the next face entered is enclosed, by
+    /// that pair of faces.
+    hollows: HashMap<(usize, usize), bool>,
 }
 
 /// A back face of the mating face: a planar face of the body facing `z` within a 14% slope,
@@ -166,7 +176,7 @@ fn only(verdict: WallVerdict) -> Column {
 
 /// What a ray along the hole axis meets in the probed body at `q`'s points and along `q`'s
 /// lines: per point a [`WallVerdict`], per line the runs where its verdict holds (boundaries
-/// bisected to the body's zone tolerance), the first wall's thickness and whether the member is
+/// bisected to [`LINE_TOLERANCE`]), the first wall's thickness and whether the member is
 /// a tube or its wall tapers. The wall is the body's own: a ray that enters by the face is
 /// [`WallVerdict::Flat`] when its material ends on the face's nearest back face there (a planar
 /// face facing `z` within a 14% slope, behind the face and overlapping it in the plane, found by
@@ -179,20 +189,20 @@ fn only(verdict: WallVerdict) -> Column {
 /// points or [`MAX_LINES`] lines, or a ray the kernel cannot cast.
 pub fn wall_scan(p: &mut Probe<'_>, q: &WallQuery) -> Option<WallScan> {
     let mut f = frame(p, q)?;
-    f.backs = backs(p, &f)?;
+    f.backs = backs(p, &mut f)?;
     let wall = nearest_back(&f, f.origin);
     let thickness = wall.map_or(0.0, |(d, _)| d);
     let taper = wall.is_some_and(|(_, b)| b.cos < PARALLEL_COS);
     let mut tube = false;
     let mut points = Vec::with_capacity(q.points.len());
     for &at in &q.points {
-        let c = column(p, &f, at)?;
+        let c = column(p, &mut f, at)?;
         tube |= c.tube;
         points.push(c.verdict);
     }
     let mut lines = Vec::with_capacity(q.lines.len());
     for &line in &q.lines {
-        lines.push(runs(p, &f, line, &mut tube)?);
+        lines.push(runs(p, &mut f, line, &mut tube)?);
     }
     Some(WallScan {
         thickness,
@@ -235,13 +245,15 @@ fn frame(p: &mut Probe<'_>, q: &WallQuery) -> Option<Frame> {
         far: sum(q.front, q.reach),
         tol: p.zone_tolerance(),
         backs: Vec::new(),
+        planes: HashMap::new(),
+        hollows: HashMap::new(),
     })
 }
 
 /// The face's back faces, found by a grid of rays across the face's box: the planar faces
 /// facing `z` within a 14% slope by which the rays that enter by the face leave material behind
 /// it. `None` when the kernel refuses the box or a ray.
-fn backs(p: &mut Probe<'_>, f: &Frame) -> Option<Vec<Back>> {
+fn backs(p: &mut Probe<'_>, f: &mut Frame) -> Option<Vec<Back>> {
     let (lo, hi) = p.face_box(f.face)?;
     let sx = span_along(lo, hi, f.origin, f.x).ok()?;
     let sy = span_along(lo, hi, f.origin, f.y).ok()?;
@@ -253,7 +265,7 @@ fn backs(p: &mut Probe<'_>, f: &Frame) -> Option<Vec<Back>> {
             let t = fraction(2 * j + 1, 2 * BACK_GRID);
             let on = parallelogram_point(f.origin, f.x, f.y, along(sx, s), along(sy, t));
             let start = point_along_line(on, f.z, minus(f.front))?;
-            let hits = crossings(p, start, f.z, f.far)?;
+            let hits = crossings(p, f, start)?;
             if !hits.first().is_some_and(|c| c.entering && c.face == f.face) {
                 continue;
             }
@@ -262,7 +274,7 @@ fn backs(p: &mut Probe<'_>, f: &Frame) -> Option<Vec<Back>> {
                     && c.cos >= TAPER_COS
                     && less(c.distance, f.front) > f.tol
                     && !out.iter().any(|b| b.face == c.face);
-                if back && flat(p, c) {
+                if back && flat(p, f, c) {
                     out.push(Back {
                         face: c.face,
                         point: c.point,
@@ -290,10 +302,10 @@ fn nearest_back(f: &Frame, on: [f64; 3]) -> Option<(f64, &Back)> {
 }
 
 /// The ray along `z` through plane point `at`, from `front` in front of the plane.
-fn column(p: &mut Probe<'_>, f: &Frame, at: [f64; 2]) -> Option<Column> {
+fn column(p: &mut Probe<'_>, f: &mut Frame, at: [f64; 2]) -> Option<Column> {
     let on = parallelogram_point(f.origin, f.x, f.y, at[0], at[1]);
     let start = point_along_line(on, f.z, minus(f.front))?;
-    let hits = crossings(p, start, f.z, f.far)?;
+    let hits = crossings(p, f, start)?;
     let Some(first) = hits.first() else {
         return open_or_off(p, f, on);
     };
@@ -304,31 +316,37 @@ fn column(p: &mut Probe<'_>, f: &Frame, at: [f64; 2]) -> Option<Column> {
     // in front of the plane only a root radius rises out of the face (anything else standing
     // there, a round bar or a lug, is proud); behind it only a corner radius falls away
     if depth < minus(f.tol) {
-        return Some(only(match bend(p, first, depth) {
+        return Some(only(match bend(p, f, first, depth) {
             Some(WallVerdict::RootRadius) => WallVerdict::RootRadius,
             _ => WallVerdict::Proud,
         }));
     }
     if depth > f.tol {
-        return match bend(p, first, depth) {
+        return match bend(p, f, first, depth) {
             Some(WallVerdict::CornerRadius) => Some(only(WallVerdict::CornerRadius)),
             _ => open_or_off(p, f, on),
         };
     }
     if first.face != f.face && !p.lies_on_face(f.face, on, f.tol) {
-        return Some(only(bend(p, first, depth).unwrap_or(WallVerdict::Off)));
+        return Some(only(bend(p, f, first, depth).unwrap_or(WallVerdict::Off)));
     }
     Some(wall(p, f, on, start, &hits))
 }
 
 /// The wall entered at plane point `on` by `hits[0]` of the ray from `start`: flat when its
 /// material ends on the nearest back face there.
-fn wall(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], start: [f64; 3], hits: &[Crossing]) -> Column {
+fn wall(
+    p: &mut Probe<'_>,
+    f: &mut Frame,
+    on: [f64; 3],
+    start: [f64; 3],
+    hits: &[Crossing],
+) -> Column {
     let behind = only(WallVerdict::Behind);
     let Some(exit) = hits.get(1) else {
         return behind;
     };
-    if exit.cos < TAPER_COS || !flat(p, exit) {
+    if exit.cos < TAPER_COS || !flat(p, f, exit) {
         return behind;
     }
     let Some((depth, _)) = nearest_back(f, on) else {
@@ -341,15 +359,25 @@ fn wall(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], start: [f64; 3], hits: &[Cro
     let Some(next) = hits.get(2) else {
         return open;
     };
-    let hollow = point_along_line(start, f.z, middle(exit.distance, next.distance));
-    if !hollow.is_some_and(|h| enclosed(p, f, h)) {
+    // the hollow between one pair of faces is tested once a scan
+    let pair = (exit.face, next.face);
+    let enclosed = match f.hollows.get(&pair) {
+        Some(&e) => e,
+        None => {
+            let hollow = point_along_line(start, f.z, middle(exit.distance, next.distance));
+            let e = hollow.is_some_and(|h| enclosed(p, f, h));
+            f.hollows.insert(pair, e);
+            e
+        }
+    };
+    if !enclosed {
         return open;
     }
     // a tube: the far wall the same way, entered and left by faces parallel to the plane
     let Some(far) = hits.get(3) else {
         return behind;
     };
-    if next.cos > minus(TAPER_COS) || far.cos < TAPER_COS || !flat(p, next) || !flat(p, far) {
+    if next.cos > minus(TAPER_COS) || far.cos < TAPER_COS || !flat(p, f, next) || !flat(p, f, far) {
         return behind;
     }
     Column {
@@ -358,19 +386,20 @@ fn wall(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], start: [f64; 3], hits: &[Cro
     }
 }
 
-/// Where the ray from `from` along `dir` enters and leaves the material within `far` of
-/// `from`, nearest first; a graze, or a hit that neither enters from outside nor leaves from
-/// inside, is passed over. `None` when the kernel refuses the ray.
-fn crossings(p: &mut Probe<'_>, from: [f64; 3], dir: [f64; 3], far: f64) -> Option<Vec<Crossing>> {
+/// Where the ray from `from` along `z` enters and leaves the material within `far` of `from`,
+/// nearest first; a graze, or a hit that neither enters from outside nor leaves from inside, is
+/// passed over. `None` when the kernel refuses the ray.
+fn crossings(p: &mut Probe<'_>, f: &mut Frame, from: [f64; 3]) -> Option<Vec<Crossing>> {
+    let dir = f.z;
     let mut hits = p.ray_hits(from, dir)?;
-    hits.retain(|h| h.distance >= 0.0 && h.distance <= far);
+    hits.retain(|h| h.distance >= 0.0 && h.distance <= f.far);
     hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
     let mut out: Vec<Crossing> = Vec::new();
     for h in hits.iter().take(MAX_HITS) {
         let Some(face) = h.face else {
             continue;
         };
-        let Some(normal) = p.outward_normal(face, h.point) else {
+        let Some(normal) = outward(p, f, face, h.point) else {
             continue;
         };
         let Some(cos) = direction_cosine(normal, dir) else {
@@ -394,16 +423,38 @@ fn crossings(p: &mut Probe<'_>, from: [f64; 3], dir: [f64; 3], far: f64) -> Opti
     Some(out)
 }
 
+/// The outward normal of `face` at `at`: a planar face's asked once a scan.
+fn outward(p: &mut Probe<'_>, f: &mut Frame, face: usize, at: [f64; 3]) -> Option<[f64; 3]> {
+    if let Some(&Some(n)) = f.planes.get(&face) {
+        return Some(n);
+    }
+    let n = p.outward_normal(face, at)?;
+    if !f.planes.contains_key(&face) {
+        let plane = p.planar(face).then_some(n);
+        f.planes.insert(face, plane);
+    }
+    Some(n)
+}
+
+/// Whether `c`'s face is a plane, as [`outward`] found it.
+fn plane(f: &Frame, c: &Crossing) -> bool {
+    matches!(f.planes.get(&c.face), Some(Some(_)))
+}
+
 /// Whether the face the ray crosses at `c` is flat there.
-fn flat(p: &mut Probe<'_>, c: &Crossing) -> bool {
-    p.principal_curvatures(c.face, c.point)
-        .is_some_and(|(k1, k2)| k1.abs() <= FLAT_CURVATURE && k2.abs() <= FLAT_CURVATURE)
+fn flat(p: &mut Probe<'_>, f: &Frame, c: &Crossing) -> bool {
+    plane(f, c)
+        || p.principal_curvatures(c.face, c.point)
+            .is_some_and(|(k1, k2)| k1.abs() <= FLAT_CURVATURE && k2.abs() <= FLAT_CURVATURE)
 }
 
 /// A radius entered at `c`, `depth` from the plane: concave a root radius, convex a corner
 /// radius; `None` for a flat face, or one farther from the plane than its own radius (not a
 /// radius at the face's edge).
-fn bend(p: &mut Probe<'_>, c: &Crossing, depth: f64) -> Option<WallVerdict> {
+fn bend(p: &mut Probe<'_>, f: &Frame, c: &Crossing, depth: f64) -> Option<WallVerdict> {
+    if plane(f, c) {
+        return None;
+    }
     let (k1, k2) = p.principal_curvatures(c.face, c.point)?;
     let (verdict, k) = if k2 < minus(FLAT_CURVATURE) {
         (WallVerdict::RootRadius, k2.abs())
@@ -416,9 +467,12 @@ fn bend(p: &mut Probe<'_>, c: &Crossing, depth: f64) -> Option<WallVerdict> {
 }
 
 /// A point the ray misses the face at: in one of the face's holes when rays along the plane,
-/// just behind it, meet the body every way, else off the face.
+/// halfway through the wall there (just behind the plane when the face has no back face), meet
+/// the body every way, else off the face. Halfway, the rays keep clear of the face itself and
+/// the radii tangent to it, which the kernel's ray query is slow to graze.
 fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3]) -> Option<Column> {
-    let behind = point_along_line(on, f.z, skin(f.tol))?;
+    let depth = nearest_back(f, on).map_or(skin(f.tol), |(d, _)| middle(0.0, d));
+    let behind = point_along_line(on, f.z, depth)?;
     for (s, t) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let dir = parallelogram_point([0.0; 3], f.x, f.y, s, t);
         if !p.ray_hits(behind, dir)?.iter().any(|h| h.distance > 0.0) {
@@ -450,11 +504,11 @@ fn enclosed(p: &mut Probe<'_>, f: &Frame, at: [f64; 3]) -> bool {
 }
 
 /// The runs along line `(a, b)`, sampled in [`LINE_SEGMENTS`] and each change between
-/// neighbouring samples bisected to the zone tolerance; `tube` set when a sample crossed a
+/// neighbouring samples bisected to [`LINE_TOLERANCE`]; `tube` set when a sample crossed a
 /// tube's hollow.
 fn runs(
     p: &mut Probe<'_>,
-    f: &Frame,
+    f: &mut Frame,
     (a, b): ([f64; 2], [f64; 2]),
     tube: &mut bool,
 ) -> Option<Vec<WallRun>> {
@@ -464,6 +518,7 @@ fn runs(
     )
     .ok()?
     .value;
+    let bracket = LINE_TOLERANCE.max(f.tol);
     let first = column(p, f, a)?;
     *tube |= first.tube;
     let (mut from, mut now) = (0.0, first.verdict);
@@ -483,7 +538,7 @@ fn runs(
             }
             let (mut lo, mut hi, mut after) = (from, to, next);
             for _ in 0..BISECTION_STEPS {
-                if !wider(lo, hi, length, f.tol) {
+                if !wider(lo, hi, length, bracket) {
                     break;
                 }
                 let mid = middle(lo, hi);
@@ -571,7 +626,7 @@ fn lerp(a: [f64; 2], b: [f64; 2], s: f64) -> [f64; 2] {
 
 #[allow(
     clippy::float_arithmetic,
-    reason = "a bisection's bracket compared with the zone tolerance, not a geometric quantity (docs/layers.md)"
+    reason = "a bisection's bracket compared with a tolerance, not a geometric quantity (docs/layers.md)"
 )]
 fn wider(lo: f64, hi: f64, length: f64, tol: f64) -> bool {
     (hi - lo) * length > tol

@@ -11,7 +11,7 @@
 
 use crate::blend::{blend, Blend, Corners};
 use crate::boolean::boolean;
-use crate::wall_scan::{wall_scan, WallQuery, WallScan, WallVerdict, TAPER_COS};
+use crate::wall_scan::{wall_scan, WallQuery, WallScan, WallVerdict, LINE_TOLERANCE, TAPER_COS};
 use crate::{make_box, make_cylinder, session, Body, BooleanOp};
 
 use WallVerdict::{Behind, CornerRadius, Flat, Off, Open, Proud, RootRadius};
@@ -278,9 +278,9 @@ fn scan_line_runs_change_where_the_verdict_does() {
     let verdicts: Vec<WallVerdict> = runs.iter().map(|r| r.verdict).collect();
     assert_eq!(verdicts, vec![Off, Flat, Behind, Flat, Off], "{runs:?}");
     assert_eq!(runs[0].from, 0.0);
-    // the flange's edges at x = ±100 within two zone tolerances; the root radii's tangent
-    // edges at x = ±14 within the edge's own band, where the kernel names either face (about
-    // four, under the ten a run must span)
+    // bisected to the line tolerance: the flange's edges at x = ±100 within it and two zone
+    // tolerances; the root radii's tangent edges at x = ±14 within it and the edge's own band,
+    // where the kernel names either face (about four, under the ten a run must span)
     for (run, x, within) in [
         (1, -100.0, 2.0),
         (2, -14.0, 10.0),
@@ -289,7 +289,7 @@ fn scan_line_runs_change_where_the_verdict_does() {
     ] {
         let at = -150.0 + 300.0 * runs[run].from;
         assert!(
-            (at - x).abs() <= within * tol,
+            (at - x).abs() <= LINE_TOLERANCE + within * tol,
             "{x}: {at} (tolerance {tol})"
         );
     }
@@ -322,4 +322,54 @@ fn a_query_the_kernel_refuses_is_none() {
         })
         .unwrap();
     assert_eq!(refused, [true; 4]);
+}
+
+/// A channel along y from -150 to 150, 200 deep and 75 wide: its web 8 thick from x = 0, its
+/// flanges 12 thick reaching to x = 75, root radii 8. The web's inside face is at x = 8.
+fn channel() -> Body {
+    fixes();
+    let web = make_box([0.0, -150.0, -100.0], [8.0, 300.0, 200.0]).unwrap();
+    let low = make_box([8.0, -150.0, -100.0], [67.0, 300.0, 12.0]).unwrap();
+    let high = make_box([8.0, -150.0, 88.0], [67.0, 300.0, 12.0]).unwrap();
+    let body = union(union(web, low), high);
+    round(&body, &[[8.0, 0.0, -88.0], [8.0, 0.0, 88.0]], 8.0);
+    body
+}
+
+#[test]
+fn a_channel_webs_scan_lines_cost_few_rays() {
+    // 61 lines up the web's inside face, 230 long, 2 apart along the channel: off, the flange
+    // proud, the root radius, the flat web and back again
+    let b = channel();
+    let face = face_hit(&b, [20.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+    let mut q = query(face, [8.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    q.front = 170.0;
+    q.lines = (0..61)
+        .map(|i| {
+            let y = -60.0 + 2.0 * f64::from(i);
+            ([-115.0, y], [115.0, y])
+        })
+        .collect();
+    let (_, order) = b.to_record().unwrap();
+    let (s, rays) = b
+        .probe(&order, "wall_scan test", |p| {
+            (wall_scan(p, &q).unwrap(), p.rays())
+        })
+        .unwrap();
+    for runs in &s.lines {
+        let verdicts: Vec<WallVerdict> = runs.iter().map(|r| r.verdict).collect();
+        assert_eq!(
+            verdicts,
+            vec![Off, Proud, RootRadius, Flat, RootRadius, Proud, Off],
+            "{runs:?}"
+        );
+        // the flanges' tips at ±100 and inner faces at ±88 within 0.01
+        for (run, x) in [(1, -100.0), (2, -88.0), (5, 88.0), (6, 100.0)] {
+            let at = -115.0 + 230.0 * runs[run].from;
+            assert!((at - x).abs() <= LINE_TOLERANCE, "{x}: {at}");
+        }
+    }
+    // about 13 260 before line boundaries were bisected to LINE_TOLERANCE and the off rays
+    // kept clear of the face (145 for the back faces, 215 a line)
+    assert!(rays < 10_000, "{rays} rays");
 }
