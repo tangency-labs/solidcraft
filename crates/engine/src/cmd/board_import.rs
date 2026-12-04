@@ -60,7 +60,7 @@ fn read_set(cmd: &str, path: &str) -> Result<GerberSet> {
         return Err(bad(cmd, "a file path must be a path"));
     }
     // A KiCad board would otherwise stand for its folder, read as a set with no outline (#26309).
-    if std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb")) {
+    if path.to_ascii_lowercase().ends_with(".kicad_pcb") {
         return Err(bad(cmd, format!("{path} is a KiCad board, not a fabrication file: open it with File → Open (`doc.open`)")));
     }
     solidcraft_io::read_gerber_set(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))

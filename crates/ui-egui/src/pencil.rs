@@ -3,6 +3,8 @@
 //! With the preference on:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
+//! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
+//!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
 //! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out
@@ -30,7 +32,7 @@ use solidcraft_engine::Sel;
 /// The longest touch that still counts as a tap, in seconds.
 const TAP_TIME: f64 = 0.4;
 /// The farthest a finger may move and still tap, in points.
-const TAP_SLOP: f32 = 12.0;
+const TAP_SLOP: f32 = crate::navigation::TOUCH_DRAG_SLOP;
 /// The longest gap between the two taps of a double-tap, in seconds.
 const DOUBLE_TAP_TIME: f64 = 0.4;
 /// The farthest apart the two taps of a double-tap may be, in points.
@@ -212,6 +214,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             continue;
         }
         let starts_in_view = phase == TouchPhase::Start && in_view(app, ctx, pos);
+        let ends_in_view = phase == TouchPhase::End && in_view(app, ctx, pos);
         if palm(&mut app.viewport.fingers, device, id, phase, pos, taps.pen_down, starts_in_view, now) {
             continue;
         }
@@ -251,12 +254,17 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let end = if pos.is_finite() { pos } else { c.at };
                 let tap = !taps.lost
                     && phase == TouchPhase::End
+                    && ends_in_view
                     && fingers.holding
                     && !fingers.several
                     && !c.moved
                     && fingers.contacts.is_empty()
                     && now - c.since <= TAP_TIME
-                    && end.distance(c.start) <= TAP_SLOP;
+                    && solidcraft_kernel::points::point_distance(
+                        [f64::from(end.x), f64::from(end.y), 0.0],
+                        [f64::from(c.start.x), f64::from(c.start.y), 0.0],
+                    )
+                    .is_ok_and(|distance| distance.value <= f64::from(TAP_SLOP));
                 if tap {
                     clicks.push(end);
                     match fingers.last_tap.take() {
@@ -418,6 +426,17 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
         }
     }
     raw.events = kept;
+}
+
+/// A pen tap at `p`, while the Line tool's chain has drawn a segment, ends the chain when nothing
+/// snaps under the pen: no sketch point, crossing, midpoint or model vertex. The grid and
+/// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
+/// point still draws to it, so an outline can close.
+pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    app.preferences.pencil_mode
+        && is_pen_release(app.pen_release, p)
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
+        && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
 }
 
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on

@@ -1040,6 +1040,59 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
+
+A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
+grew with the fit points of its four outer curves, not with the surface. A canopy 1.1 m by
+1.78 m through 13 × 7 splines took 33.6 s, all but 0.1 s of it in one kernel query,
+`curve_face_gap_bound`, run 864 times.
+
+After the surface is built, each side's drawn curve is proved to lie within its edges'
+tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
+ran once for every line between two of them. A proof costs the same for a short line as for a
+whole span: 257 nearest-point searches on the surface, the first a global search over its
+control net, then the enclosure of the gap over at least 32 pieces. So one span, a single
+cubic, cost 24 proofs, and a network's proofs were 24 times the spans of its four sides.
+
+A side is now proved against the 3D sketch path's own curves (`CurveSource::Path`,
+`path_pieces`): each span of a drawn spline, each arc, each line, one proof a curve. The
+surface is fitted to the same points as before, and the kernel's proof is the same.
+
+`solidcraft-cli run` of a script that draws the splines and builds the surface, `profiling`
+builds of `main` (0796c7d6c6) and of this change run alternately, three runs each, on an Apple
+M3 Pro (11 cores, load average 6 to 12 from the system's file indexing). Medians and ranges of
+the `surface.boundary` command:
+
+| Network | Proofs before | Proofs now | `main` | Now |
+|---|---:|---:|---|---|
+| Canopy, 5 × 4 splines | 336 | 14 | 8.61 s (8.49–8.87) | 0.72 s (0.70–0.77) |
+| Canopy, 7 × 5 | 480 | 20 | 17.60 s (17.18–17.79) | 0.71 s (0.70–0.78) |
+| Canopy, 9 × 5 | 576 | 24 | 22.35 s (21.95–23.24) | 0.84 s (0.82–0.88) |
+| Canopy, 13 × 7 | 864 | 36 | 33.63 s (33.61–33.76) | 0.98 s (0.96–0.99) |
+| 200 mm panel, 4 × 3 splines, 14 spans on its sides | 336 | 14 | 3.54 s (3.44–3.54) | 0.25 s (0.18–0.26) |
+| 200 mm panel, 4 × 3 splines, 96 spans on its sides | 2,304 | 96 | 16.31 s (15.98–16.67) | 0.67 s (0.66–0.68) |
+
+The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
+the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
+run, 1,056 proofs to 44 (one run each).
+`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
+5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
+
+The surface is the same: one face each, the same area to the last digit printed
+(2,044,045.095397 mm² for 13 × 7), and a STEP export that matches line for line, the split
+of the canopy by a closed 3D spline included. What changes is what the edges' tolerance
+states. It was twice the proved distance of those lines from the surface, so it carried each
+line's sag from the spline. It is twice the proved distance of the spline itself: 0.110 mm
+became 0.015 mm for the 5 × 4 canopy, 0.0125 mm became 0.0021 mm for 13 × 7 (the one
+number that differs in the STEP files, their uncertainty), and 0.023 mm became 0.014 mm in
+the design that showed the problem.
+
+A split of such a face by a closed 3D spline is not faster (3.5 s for 23 fit points, 13.2 s
+for 89 on the 13 × 7 canopy, as on `main`): that is the surface intersection of each span's
+strip with the face, #26359.
+
 ## A modelled Thread on holes: every wall set to size in one face move, then one cut (2026-12-04)
 
 A modelled Thread feature on several holes took time that grew with the square of its faces. A
@@ -1698,3 +1751,36 @@ builds, display on, load average 8 to 23, medians with the range):
 The export's "before" was taken in a round with a load average over 65, and is high for that; the
 5 s of the section above is the calmer figure. The sheet exported as SVG has the same paths from
 both builds.
+
+## An assembly's views drawn from its meshes: no hidden pieces nobody draws (2026-12-04)
+
+Every view of an assembly of 2,244 bodies (194 distinct meshes) was refused with "the lines take
+more work than the limit allows", after 7 to 12 s. Its bodies are drawn from their meshes, and the
+mesh projection (`crates/engine/src/mesh_lines/scene.rs`) hit two of its limits:
+
+- It made every hidden piece of every line, and a view with hidden lines off drops them only
+  afterwards. Of the 2.0 to 2.1 million pieces a view of the assembly makes, 2.0 to 2.1 million are
+  hidden and 5,700 to 32,000 visible, against a limit of 1 million pieces.
+- Its occlusion work has a fixed limit of 200 million steps, whatever the scene's size. The
+  assembly's views need 223 to 378 million, about 100 to 180 for each of their 2.0 to 2.1 million
+  segments. With both limits lifted, the occlusion of a view takes 1.5 to 2.3 s.
+
+Now a view that draws no hidden lines makes no hidden pieces, and the work limit grows by 400
+for each segment (up to the 4 million segments allowed). The three views of the assembly are drawn:
+
+| View | Segments | Occlusion | Snapshot, all told |
+|---|---:|---:|---:|
+| front | 2,071,224 | 1.7 s | 11.4 s |
+| top | 2,032,004 | 2.0 s | 7.3 s |
+| iso | 2,138,838 | 2.9 s | 8.3 s |
+
+Most of the rest is meshing the bodies, 4.5 to 5.2 s, once for the views that follow. On the design
+of 104 bodies above, its four standard views take as long as before (3 runs each, alternating:
+2.21 to 2.50 s on main 3c0f5c97f2, 2.01 to 2.33 s with the change), and the sheet it exports as SVG
+draws the same lines: each straight line of it covers the same length in both, to 0.001 mm. A line
+two bodies' edges both lie on can be drawn by the other body's edge, in more pieces, because where
+lines lie on each other the mesh projection gave a stretch to the body with the nearest piece,
+hidden ones included. For the same reason a view without hidden lines reports fewer
+`covered_pieces`: a hidden piece under a visible one no longer counts.
+
+Apple M2 Max, `profiling` builds, display on.
