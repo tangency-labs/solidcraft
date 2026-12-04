@@ -4824,3 +4824,73 @@ fn reported_tangent_rollover_cases_still_build() {
     slot_roots_beside_a_hole_s_seam_have_their_bands_checked();
     slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapping();
 }
+
+/// Closed-form volume of a stepped cylinder (radius `r_small`, height `h_small` on `z >= 0`
+/// atop radius `r_big`, height `h_big` on `z <= 0`) with a concave round `r1` at `(r_small, 0)`
+/// followed by a convex round `r2` at `(r_big, 0)`. When `r2 > r_big - (r_small + r1)`, the
+/// convex round consumes the planar shoulder and rolls smoothly onto the concave torus.
+fn stepped_shaft_volume(
+    r_small: f64,
+    h_small: f64,
+    r_big: f64,
+    h_big: f64,
+    r1: f64,
+    r2: f64,
+) -> f64 {
+    let int_arc = |rc: f64, zc: f64, rad: f64, sgn: f64, z0: f64, z1: f64| -> f64 {
+        let eval = |u: f64| {
+            let s = (rad * rad - u * u).max(0.0).sqrt();
+            (rc * rc + rad * rad) * u - u * u * u / 3.0
+                + sgn * rc * (u * s + rad * rad * (u / rad).clamp(-1.0, 1.0).asin())
+        };
+        eval(z1 - zc) - eval(z0 - zc)
+    };
+    let rc1 = r_small + r1;
+    let zc1 = r1;
+    let rc2 = r_big - r2;
+    let dr = rc2 - rc1;
+    if dr >= 0.0 {
+        let v0 = PI * r_small * r_small * h_small + PI * r_big * r_big * h_big;
+        let v_f1 = PI * (int_arc(rc1, zc1, r1, -1.0, 0.0, r1) - r_small * r_small * r1);
+        let v_f2 = PI * (r_big * r_big * r2 - int_arc(rc2, -r2, r2, 1.0, -r2, 0.0));
+        v0 + v_f1 - v_f2
+    } else {
+        let dz = -((r1 + r2) * (r1 + r2) - dr * dr).sqrt();
+        let zc2 = zc1 + dz;
+        let zt = zc1 + (r1 / (r1 + r2)) * dz;
+        PI * (r_big * r_big * (zc2 + h_big)
+            + int_arc(rc2, zc2, r2, 1.0, zc2, zt)
+            + int_arc(rc1, zc1, r1, -1.0, zt, r1)
+            + r_small * r_small * (h_small - r1))
+    }
+}
+
+/// #26081: a convex round on a closed circular shoulder edge whose radius exceeds the narrow
+/// planar annulus left by an inner concave round rolls cleanly onto the concave torus, matching
+/// the exact Pappus volume even when the rollover is 0.00025 mm past the tangent seam (where the
+/// torus seam aligns with the cylinder seam and the rail sits 9.8 nm off the annulus's plane).
+#[test]
+fn closed_circular_shoulder_round_rolls_over_narrow_annulus_onto_torus() {
+    fixes();
+    let (r_small, h_small, r_big, h_big, r1) = (2.095, 10.0, 4.49475, 6.0, 1.8);
+    // Shoulder width is 4.49475 - (2.095 + 1.8) = 0.59975 mm.
+    for r2 in [0.59, 0.6, 0.61, 0.7, 1.0] {
+        let small = make_cylinder([0.0, 0.0, 0.0], r_small, h_small).unwrap();
+        let big = make_cylinder([0.0, 0.0, -h_big], r_big, h_big).unwrap();
+        let b = boolean(small, big, BooleanOp::Union).unwrap().unwrap();
+        let e1 = edge_at(&b, [0.0, r_small, 0.0]);
+        blend(&b, Blend::Round, &[e1], &[r1], &[], Corners::Filled).unwrap();
+        let e2 = edge_at(&b, [0.0, r_big, 0.0]);
+        blend(&b, Blend::Round, &[e2], &[r2], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r2={r2}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r2={r2}: {report}");
+        let got = b.volume(1e-9).unwrap();
+        let want = stepped_shaft_volume(r_small, h_small, r_big, h_big, r1, r2);
+        assert!(
+            (got - want).abs() < 1e-8,
+            "r2={r2}: volume {got}, expected {want} (diff {})",
+            (got - want).abs()
+        );
+    }
+}

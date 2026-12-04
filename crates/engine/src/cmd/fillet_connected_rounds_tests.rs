@@ -364,3 +364,23 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
     let after = volume(&mut s);
     assert!(after < before, "expected fillet material removal: {after} < {before}");
 }
+
+/// #26081: a revolved stepped shaft whose outer circular shoulder edge is rounded with a radius
+/// (`0.6 mm`) that exceeds the narrow planar annulus (`0.59975 mm`) left by an inner concave
+/// round (`1.8 mm`) rolls cleanly onto the concave torus instead of failing with a corner
+/// geometry error.
+#[test]
+fn revolved_shaft_shoulder_round_rolls_over_narrow_annulus_onto_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 2.095], [0, 2.095], [0, 4.49475], [-6, 4.49475], [-6, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "x", "angle": "360 deg", "name": "Rev", "body_name": "Shaft"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 2.095, 0.0]], "radius": 1.8, "name": "F1", "turn": "mitre"}));
+    let before = valid_volume(&mut s, "Shaft");
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 4.49475, 0.0]], "radius": 0.6, "name": "F2", "turn": "mitre"}));
+    let after = valid_volume(&mut s, "Shaft");
+    assert!(after < before, "expected material removal: {after} < {before}");
+    // Analytic Pappus volume for r_small=2.095, h_small=10, r_big=4.49475, h_big=6, r1=1.8, r2=0.6.
+    assert!((after - 527.490_965_506_658).abs() < 1e-6, "volume {after}");
+}
