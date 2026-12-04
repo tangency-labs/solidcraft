@@ -3883,7 +3883,7 @@ pub enum FeatureKind {
     },
 }
 
-pub use solidcraft_kernel::{ChamferLocation, FilletLocation};
+pub use solidcraft_feature_lighten::{ChamferLocation, FilletLocation};
 
 /// Parameters for the face-based `solid.lighten` weight-reduction pocketing feature.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]

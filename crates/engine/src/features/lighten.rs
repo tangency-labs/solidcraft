@@ -3,8 +3,8 @@
 use serde_json::Value;
 use solidcraft_doc::expr::Kind as ExprKind;
 use solidcraft_doc::{FeatureKind, LightenFeature};
+pub use solidcraft_feature_lighten::{ChamferLocation, FilletLocation, LightenConfig, ManufacturingMethod, PocketDepthSpec};
 use solidcraft_geom::prelude::*;
-pub use solidcraft_kernel::lighten::{ChamferLocation, FilletLocation, LightenConfig, ManufacturingMethod, PocketDepthSpec};
 
 use crate::cmd::CommandSpec;
 use crate::cmd::features::add_feature;
@@ -35,7 +35,7 @@ pub fn eval_lighten(body: &mut solidcraft_kernel::Body, feat: &LightenFeature) -
     };
     let fillet_loc = feat.auto_fillet.map(|(_, loc)| loc).unwrap_or_default();
     let chamfer_loc = feat.auto_chamfer.map(|(_, loc)| loc).unwrap_or_default();
-    solidcraft_kernel::lighten::auto_pocket_with_locations(body, feat.target_face, &config, fillet_loc, chamfer_loc)
+    solidcraft_feature_lighten::auto_pocket_with_locations(body, feat.target_face, &config, fillet_loc, chamfer_loc)
 }
 
 fn eval_expr_or_num(s: &Session, p: &Value, keys: &[&str], kind: ExprKind) -> Result<Option<f64>> {
@@ -281,7 +281,7 @@ pub fn preview_cut_state_for_command(
     let mut cut_body = mb.body.clone();
     let fillet_loc = parsed.feature.auto_fillet.map(|(_, loc)| loc).unwrap_or_default();
     let chamfer_loc = parsed.feature.auto_chamfer.map(|(_, loc)| loc).unwrap_or_default();
-    solidcraft_kernel::lighten::preview_cut_body_with_locations(&mut cut_body, parsed.target_face, &parsed.config, fillet_loc, chamfer_loc)?;
+    solidcraft_feature_lighten::preview_cut_body_with_locations(&mut cut_body, parsed.target_face, &parsed.config, fillet_loc, chamfer_loc)?;
     let mut after = before.clone();
     let mut next_mb = solidcraft_doc::ModelBody::new(mb.name.clone(), cut_body, mb.feature);
     next_mb.component = mb.component;
@@ -296,7 +296,7 @@ pub fn preview_pockets_for_command(s: &Session, p: &Value) -> std::result::Resul
     let mb = st.bodies.get(parsed.body_idx).ok_or_else(|| "no target body for lighten preview".to_string())?;
     let fillet_loc = parsed.feature.auto_fillet.map(|(_, loc)| loc).unwrap_or_default();
     let chamfer_loc = parsed.feature.auto_chamfer.map(|(_, loc)| loc).unwrap_or_default();
-    solidcraft_kernel::lighten::preview_pockets_with_locations(&mb.body, parsed.target_face, &parsed.config, fillet_loc, chamfer_loc)
+    solidcraft_feature_lighten::preview_pockets_with_locations(&mb.body, parsed.target_face, &parsed.config, fillet_loc, chamfer_loc)
 }
 
 /// Execute the `solid.lighten` command, pushing a non-destructive parametric `FeatureKind::Lighten` step onto the timeline.

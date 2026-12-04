@@ -1,70 +1,212 @@
-//! Lighten / Auto-Pocket kernel dispatch shim.
+//! Lighten / Auto-Pocket recipe in `solidcraft-feature-lighten`: configuration types and full
+//! B-rep pocket generation pipeline (loop extraction, offsetting, corner fillets, cutter
+//! extrusion, boolean subtraction, and edge fillet/chamfer blending).
 //!
-//! All pocket geometry solving (loop extraction, offsetting, corner fillets,
-//! region construction, cutter extrusion, boolean cuts, and edge blending) lives
-//! in `solidcore_ops::lighten`. This module bridges `solidcraft_kernel::Body`
-//! and `solidcore_ops::Body`.
+//! 2D geometric/trigonometric math is isolated in [`solver`]; this module sequences
+//! `solidcraft_kernel` primitives.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
 
-use solidcore_record::{Plane, Region2};
+use serde::{Deserialize, Serialize};
+use solidcraft_kernel::build::{extrude, extrude_tapered_between};
+use solidcraft_kernel::{Body, BoolOp, DraftCorner, boolean, chamfer, fillet, measure, union_all};
+use solidcraft_kernel_api::{Plane, Region2, Vec3};
 
-use crate::build::extrude_tapered_between;
-use crate::{Body, DraftCorner};
+mod solver;
 
-pub use solidcore_ops::ChamferLocation;
-pub use solidcore_ops::FilletLocation;
-pub use solidcore_ops::LightenConfig;
-pub use solidcore_ops::ManufacturingMethod;
-pub use solidcore_ops::PocketDepthSpec;
-
-fn ops_from_body(body: &Body) -> Result<solidcore_ops::Body, String> {
-    solidcore_ops::Body::from_record(body.record(), false).map(|(b, _)| b).map_err(|e| e.to_string())
+#[derive(Debug, Clone, Copy)]
+enum BlendKind {
+    Round,
+    Chamfer,
 }
 
-fn body_from_ops(ops_body: &solidcore_ops::Body) -> Result<Body, String> {
-    let (record, _) = ops_body.to_record().map_err(|e| e.to_string())?;
-    Body::from_record(record).map_err(|e| e.to_string())
+/// Manufacturing method preset controlling pocket corner and depth defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManufacturingMethod {
+    /// CNC endmill pocketing with rounded interior corners.
+    CncPocket,
+    /// Laser or waterjet through-cut pocketing.
+    LaserWaterjet,
+    /// Additive manufacturing weight-reduction pocket.
+    AdditiveWeightReduction,
 }
 
-fn kernel_taper_extrude(
-    plane: &Plane,
-    region: &Region2,
-    from: f64,
-    to: f64,
-    foot: f64,
-    dir_sign: f64,
-    taper: f64,
-) -> Result<solidcore_ops::Body, String> {
-    if taper.abs() < 1e-9 {
-        let mut bodies = crate::build::extrude(plane, std::slice::from_ref(region), from, to).map_err(|e| e.to_string())?;
-        let body = bodies.pop().ok_or_else(|| "extrude produced no body".to_string())?;
-        return ops_from_body(&body);
-    }
-    let body = extrude_tapered_between(plane, region, from, to, foot, dir_sign, taper, DraftCorner::Round).map_err(|e| e.to_string())?;
-    ops_from_body(&body)
+/// Pocket depth specification relative to the selected planar face.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PocketDepthSpec {
+    /// Cut to a fixed depth below the target face (mm).
+    BlindDepth(f64),
+    /// Leave a constant residual floor thickness (mm).
+    FloorThickness(f64),
+    /// Cut completely through the solid.
+    ThroughHole,
 }
 
-fn kernel_edge_blend(
-    ops_body: &solidcore_ops::Body,
-    pts: &[solidcore_record::Vec3],
-    kind: solidcore_ops::blend::Blend,
-    size: f64,
-) -> Result<solidcore_ops::Body, String> {
-    let body = body_from_ops(ops_body)?;
-    let blended = match kind {
-        solidcore_ops::blend::Blend::Round => crate::blend::fillet(&body, pts, size),
-        solidcore_ops::blend::Blend::Chamfer => crate::blend::chamfer(&body, pts, size),
-        solidcore_ops::blend::Blend::Curvature | solidcore_ops::blend::Blend::Chord => {
-            return Err("unsupported blend kind".into());
+/// Which pocket edge set receives the automatic fillet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FilletLocation {
+    /// Fillet only pocket floor edges.
+    #[default]
+    Bottom,
+    /// Fillet only pocket top entry edges.
+    Top,
+    /// Fillet both top and bottom pocket edges.
+    All,
+}
+
+/// Which pocket edge set receives the automatic chamfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferLocation {
+    /// Chamfer only pocket top entry edges.
+    #[default]
+    Top,
+    /// Chamfer only pocket floor edges.
+    Bottom,
+    /// Chamfer both top and bottom pocket edges.
+    All,
+}
+
+/// Parametric configuration for `solid.lighten` auto-pocketing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LightenConfig {
+    /// Inward offset from outer boundary and outward keep-out from holes (mm).
+    pub wall_offset: f64,
+    /// Cut depth mode and value.
+    pub depth_spec: PocketDepthSpec,
+    /// Interior pocket corner fillet radius (mm).
+    pub corner_radius: f64,
+    /// Side-wall draft angle (degrees).
+    pub draft_angle: f64,
+    /// Optional automatic pocket edge fillet radius (mm).
+    pub auto_fillet_radius: Option<f64>,
+    /// Optional automatic pocket edge chamfer size (mm).
+    pub auto_chamfer_size: Option<f64>,
+    /// Manufacturing process preset.
+    pub method: ManufacturingMethod,
+    /// Optional face IDs treated as keep-out islands.
+    pub island_faces: Vec<u64>,
+}
+
+impl Default for LightenConfig {
+    fn default() -> Self {
+        Self {
+            wall_offset: 4.0,
+            depth_spec: PocketDepthSpec::BlindDepth(7.0),
+            corner_radius: 3.0,
+            draft_angle: 0.0,
+            auto_fillet_radius: None,
+            auto_chamfer_size: None,
+            method: ManufacturingMethod::CncPocket,
+            island_faces: Vec::new(),
         }
     }
-    .map_err(|e| e.to_string())?;
-    ops_from_body(&blended)
+}
+
+impl LightenConfig {
+    /// Validate configuration parameters prior to geometry generation.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.wall_offset.is_finite() || self.wall_offset <= 0.0 {
+            return Err("wall_offset must be positive".into());
+        }
+        if !self.corner_radius.is_finite() || self.corner_radius < 0.0 {
+            return Err("corner_radius must be non-negative".into());
+        }
+        if !self.draft_angle.is_finite() || !(0.0..45.0).contains(&self.draft_angle) {
+            return Err("draft_angle must be in [0, 45) degrees".into());
+        }
+        match self.depth_spec {
+            PocketDepthSpec::BlindDepth(d) if !d.is_finite() || d <= 0.0 => {
+                return Err("blind pocket depth must be positive".into());
+            }
+            PocketDepthSpec::FloorThickness(t) if !t.is_finite() || t < 0.0 => {
+                return Err("floor thickness must be non-negative".into());
+            }
+            _ => {}
+        }
+        if let Some(r) = self.auto_fillet_radius
+            && (!r.is_finite() || r <= 0.0)
+        {
+            return Err("auto_fillet_radius must be positive".into());
+        }
+        if let Some(c) = self.auto_chamfer_size
+            && (!c.is_finite() || c <= 0.0)
+        {
+            return Err("auto_chamfer_size must be positive".into());
+        }
+        Ok(())
+    }
+}
+
+/// Subtract `cutters` from `target` in the kernel: when multiple cutters are given, union them
+/// first (falling back to sequential subtraction if the union is refused).
+pub fn cut_pockets(target: &Body, cutters: &[Body]) -> Result<Option<Body>, String> {
+    if cutters.is_empty() {
+        return Err("cut_pockets requires at least one cutter".into());
+    }
+    if cutters.len() > 1 {
+        let cutter_refs: Vec<&Body> = cutters.iter().collect();
+        if let Ok(combined) = union_all(&cutter_refs)
+            && let Ok(cut_body) = boolean(target, &combined, BoolOp::Cut)
+        {
+            return Ok(cut_body);
+        }
+    }
+    let mut acc = Some(target.clone());
+    for cutter in cutters {
+        let Some(current) = acc else {
+            return Ok(None);
+        };
+        acc = boolean(&current, cutter, BoolOp::Cut).map_err(|e| e.to_string())?;
+    }
+    Ok(acc)
 }
 
 /// Resolve the pocket cut depth (in mm) along `-face_normal` for `depth_spec`.
 pub fn resolve_cut_depth(body: &Body, plane: &Plane, depth_spec: PocketDepthSpec) -> Result<f64, String> {
-    let ops_body = ops_from_body(body)?;
-    solidcore_ops::resolve_cut_depth(&ops_body, plane, depth_spec)
+    solver::resolve_cut_depth(body.record(), plane, depth_spec)
+}
+
+/// Build the 2D pocket regions on `face_id` for `config`.
+pub fn build_pocket_regions(body: &Body, face_id: u64, config: &LightenConfig) -> Result<Vec<Region2>, String> {
+    let record = body.record();
+    let face_idx = usize::try_from(face_id).map_err(|_| "face_id overflow".to_string())?;
+    let plane = solver::body_planar_face(record, face_idx).ok_or_else(|| format!("target face {face_id} is not planar"))?;
+    solver::build_pocket_regions(body, record, face_idx, &plane, config)
+}
+
+/// Extrude all 2D pocket regions into cutter prism bodies.
+fn extrude_pocket_prisms(plane: &Plane, pocket_regions: &[Region2], cut_depth: f64, draft_angle: f64) -> Result<Vec<Body>, String> {
+    if solver::is_zero_angle(draft_angle) {
+        let mut out = Vec::with_capacity(pocket_regions.len());
+        let neg_depth = solver::negate(cut_depth);
+        for region in pocket_regions {
+            let mut bodies = extrude(plane, std::slice::from_ref(region), neg_depth, 0.02).map_err(|e| e.to_string())?;
+            let body = bodies.pop().ok_or_else(|| "extrude produced no body".to_string())?;
+            out.push(body);
+        }
+        return Ok(out);
+    }
+    let taper_rad = solver::deg_to_rad(draft_angle);
+    let total_height = solver::prism_total_height(cut_depth);
+    let mut cutters = Vec::with_capacity(pocket_regions.len());
+    for region in pocket_regions {
+        let body = extrude_tapered_between(plane, region, 0.0, total_height, 0.0, -1.0, taper_rad, DraftCorner::Round).map_err(|e| e.to_string())?;
+        cutters.push(body);
+    }
+    Ok(cutters)
+}
+
+/// Pick edges near `pts` and apply `BlendKind::Round` or `BlendKind::Chamfer`.
+fn apply_edge_blend(body: &Body, pts: &[Vec3], kind: BlendKind, size: f64) -> Result<Body, String> {
+    match kind {
+        BlendKind::Round => fillet(body, pts, size),
+        BlendKind::Chamfer => chamfer(body, pts, size),
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// Build raw cutter prism bodies for live 3D preview without mutating `body`.
@@ -80,10 +222,49 @@ pub fn preview_pockets_with_locations(
     fillet_loc: FilletLocation,
     chamfer_loc: ChamferLocation,
 ) -> Result<Vec<Body>, String> {
-    let ops_body = ops_from_body(body)?;
-    let ops_cutters =
-        solidcore_ops::preview_pockets_with_locations(&ops_body, face_id, config, fillet_loc, chamfer_loc, Some(&kernel_taper_extrude))?;
-    ops_cutters.iter().map(body_from_ops).collect()
+    config.validate()?;
+    let record = body.record();
+    let face_idx = usize::try_from(face_id).map_err(|_| "face_id overflow".to_string())?;
+    if face_idx >= record.faces.len() {
+        return Err(format!("face_id {face_id} out of range (body has {} faces)", record.faces.len()));
+    }
+    let plane = solver::body_planar_face(record, face_idx).ok_or_else(|| format!("target face {face_id} is not planar"))?;
+    let pocket_regions = solver::build_pocket_regions(body, record, face_idx, &plane, config)?;
+    let cut_depth = solver::resolve_cut_depth(record, &plane, config.depth_spec)?;
+
+    let top_bevel = solver::top_bevel_size(config, fillet_loc, chamfer_loc);
+    let bottom_bevel = solver::bottom_bevel_size(config, fillet_loc, chamfer_loc);
+
+    if top_bevel.is_none() && bottom_bevel.is_none() {
+        return extrude_pocket_prisms(&plane, &pocket_regions, cut_depth, config.draft_angle);
+    }
+
+    let mut cutters = Vec::with_capacity(pocket_regions.len());
+    for region in &pocket_regions {
+        let mut pieces = extrude_pocket_prisms(&plane, std::slice::from_ref(region), cut_depth, config.draft_angle)?;
+        if let Some(top_s) = top_bevel
+            && let Some((dilated, bevel_h, taper)) = solver::top_bevel_params(region, top_s, cut_depth)
+            && let Ok(flare) = extrude_tapered_between(&plane, &dilated, 0.0, bevel_h, 0.0, -1.0, taper, DraftCorner::Round)
+        {
+            pieces.push(flare);
+        }
+        if let Some(bot_s) = bottom_bevel
+            && let Some((flare_region, start, end, taper)) = solver::bottom_bevel_params(region, bot_s, cut_depth, config.draft_angle)
+            && let Ok(flare) = extrude_tapered_between(&plane, &flare_region, start, end, 0.0, 1.0, taper, DraftCorner::Round)
+        {
+            pieces.push(flare);
+        }
+        if pieces.len() == 1 {
+            if let Some(one) = pieces.pop() {
+                cutters.push(one);
+            }
+        } else if !pieces.is_empty() {
+            let piece_refs: Vec<&Body> = pieces.iter().collect();
+            let joined = union_all(&piece_refs).map_err(|e| e.to_string())?;
+            cutters.push(joined);
+        }
+    }
+    Ok(cutters)
 }
 
 /// Execute `solid.lighten` auto-pocketing on `body` at `face_id` using default blend locations
@@ -113,7 +294,7 @@ pub fn preview_cut_body_with_locations(
     fillet_loc: FilletLocation,
     chamfer_loc: ChamferLocation,
 ) -> Result<(), String> {
-    crate::validation::validating(crate::validation::Validation::Off, || {
+    solidcraft_kernel::validating(solidcraft_kernel::Validation::Off, || {
         auto_pocket_with_warnings(body, face_id, config, fillet_loc, chamfer_loc).map(|_| ())
     })
     .0
@@ -127,32 +308,149 @@ pub fn auto_pocket_with_warnings(
     fillet_loc: FilletLocation,
     chamfer_loc: ChamferLocation,
 ) -> Result<Vec<String>, String> {
-    let ops_body = ops_from_body(body)?;
-    let (result_ops, warnings) = solidcore_ops::build_lighten_pockets(
-        &ops_body,
-        face_id,
-        config,
-        fillet_loc,
-        chamfer_loc,
-        Some(&kernel_taper_extrude),
-        Some(&kernel_edge_blend),
-    )?;
-    *body = body_from_ops(&result_ops)?;
+    let (result, warnings) = build_lighten_pockets(body, face_id, config, fillet_loc, chamfer_loc)?;
+    *body = result;
     Ok(warnings)
+}
+
+/// Execute the complete `solid.lighten` geometry pipeline on `body` at `face_id`
+/// (loop extraction -> offset -> corner fillets -> cutter extrusion -> boolean cut ->
+/// edge fillet/chamfer with fallbacks) and return `(resulting_body, warnings)`.
+pub fn build_lighten_pockets(
+    body: &Body,
+    face_id: u64,
+    config: &LightenConfig,
+    fillet_loc: FilletLocation,
+    chamfer_loc: ChamferLocation,
+) -> Result<(Body, Vec<String>), String> {
+    config.validate()?;
+    let record = body.record();
+    let face_idx = usize::try_from(face_id).map_err(|_| "face_id overflow".to_string())?;
+    if face_idx >= record.faces.len() {
+        return Err(format!("face_id {face_id} out of range (body has {} faces)", record.faces.len()));
+    }
+    let plane = solver::body_planar_face(record, face_idx).ok_or_else(|| format!("target face {face_id} is not planar"))?;
+
+    let pocket_regions = solver::build_pocket_regions(body, record, face_idx, &plane, config)?;
+    let cut_depth = solver::resolve_cut_depth(record, &plane, config.depth_spec)?;
+    let is_through = matches!(config.depth_spec, PocketDepthSpec::ThroughHole);
+
+    let cutters = extrude_pocket_prisms(&plane, &pocket_regions, cut_depth, config.draft_angle)?;
+    if cutters.is_empty() {
+        return Err("failed to build pocket cutter prisms".into());
+    }
+
+    let pre_edge_mids = solver::collect_face_edge_mids(record, face_idx);
+    let faces_before = record.faces.len();
+
+    let mut current = cut_pockets(body, &cutters)?.ok_or_else(|| "auto-pocketing boolean cut consumed the entire solid".to_string())?;
+
+    let faces_after = current.record().faces.len();
+    if faces_after <= faces_before {
+        let vol_before = measure(body).map(|m| m.volume).unwrap_or(0.0);
+        let vol_after = measure(&current).map(|m| m.volume).unwrap_or(0.0);
+        if solver::volume_unchanged(vol_before, vol_after) {
+            return Err("auto-pocketing cut removed no material".into());
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let has_fillet = config.auto_fillet_radius.is_some();
+    let has_chamfer = config.auto_chamfer_size.is_some();
+
+    let mut cached_tracked = if has_fillet || has_chamfer {
+        Some(solver::collect_tracked_pocket_edges(
+            current.record(),
+            &plane,
+            cut_depth,
+            config.draft_angle,
+            &pocket_regions,
+            &pre_edge_mids,
+            is_through,
+        ))
+    } else {
+        None
+    };
+
+    let min_arc_r = solver::min_pocket_arc_radius(&pocket_regions);
+    let mut fillet_applied = false;
+    if let Some(fillet_r) = config.auto_fillet_radius
+        && let Some(tracked) = cached_tracked.as_ref()
+    {
+        let pts = solver::select_fillet_edges(tracked, fillet_loc);
+        let is_bottom_fillet = matches!(fillet_loc, FilletLocation::Bottom | FilletLocation::All);
+        let primary_r = solver::primary_fillet_radius(fillet_r, min_arc_r, is_bottom_fillet);
+        if !pts.is_empty() {
+            match apply_edge_blend(&current, &pts, BlendKind::Round, primary_r) {
+                Ok(filleted) => {
+                    current = filleted;
+                    fillet_applied = true;
+                }
+                Err(err) => {
+                    let fallback_r = solver::fallback_fillet_radius(fillet_r, min_arc_r, cut_depth);
+                    if solver::can_retry_fillet(is_bottom_fillet, fillet_r, cut_depth, fallback_r, primary_r) {
+                        match apply_edge_blend(&current, &pts, BlendKind::Round, fallback_r) {
+                            Ok(filleted) => {
+                                current = filleted;
+                                fillet_applied = true;
+                            }
+                            Err(_) => {
+                                warnings.push(format!("Auto Fillet ({fillet_r:.2} mm) fell back to unfilleted pocket cut: {err}"));
+                            }
+                        }
+                    } else {
+                        warnings.push(format!("Auto Fillet ({fillet_r:.2} mm) fell back to unfilleted pocket cut: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(chamfer_s) = config.auto_chamfer_size {
+        let locations_overlap = (matches!(fillet_loc, FilletLocation::Top | FilletLocation::All)
+            && matches!(chamfer_loc, ChamferLocation::Top | ChamferLocation::All))
+            || (matches!(fillet_loc, FilletLocation::Bottom | FilletLocation::All)
+                && matches!(chamfer_loc, ChamferLocation::Bottom | ChamferLocation::All));
+        if fillet_applied && locations_overlap {
+            cached_tracked = Some(solver::collect_tracked_pocket_edges(
+                current.record(),
+                &plane,
+                cut_depth,
+                config.draft_angle,
+                &pocket_regions,
+                &pre_edge_mids,
+                is_through,
+            ));
+        }
+        if let Some(tracked) = cached_tracked.as_ref() {
+            let pts = solver::select_chamfer_edges(tracked, chamfer_loc);
+            if !pts.is_empty() {
+                match apply_edge_blend(&current, &pts, BlendKind::Chamfer, chamfer_s) {
+                    Ok(chamfered) => {
+                        current = chamfered;
+                    }
+                    Err(err) => {
+                        warnings.push(format!("Auto Chamfer ({chamfer_s:.2} mm) fell back to unchamfered pocket cut: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((current, warnings))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::{box_solid, cylinder, extrude};
-    use crate::{BoolOp, MeshTolerance, boolean, fillet, measure};
-    use solidcore_record::{Loop2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::build::{box_solid, cylinder, extrude};
+    use solidcraft_kernel::{BoolOp, MeshTolerance, boolean, fillet, measure};
+    use solidcraft_kernel_api::{Loop2, Seg2, Vec2, Vec3};
     use std::f64::consts::TAU;
 
     fn build_pocket_regions(body: &Body, face_idx: usize, _plane: &Plane, config: &LightenConfig) -> Result<Vec<Region2>, String> {
-        let ops_body = ops_from_body(body)?;
-        solidcore_ops::build_pocket_regions(&ops_body, face_idx as u64, config)
+        crate::build_pocket_regions(body, face_idx as u64, config)
     }
 
     #[test]

@@ -6351,6 +6351,7 @@ dependencies = [
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
+ "solidcraft-feature-lighten",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-shaft-spline",
@@ -6414,6 +6415,7 @@ dependencies = [
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
+ "solidcraft-feature-lighten",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
@@ -6524,6 +6526,18 @@ dependencies = [
  "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-lighten"
+version = "0.54.0"
+dependencies = [
+ "serde",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]

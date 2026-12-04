@@ -100,7 +100,6 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
-pub mod lighten;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -421,18 +420,6 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
-pub use lighten::ChamferLocation;
-pub use lighten::FilletLocation;
-pub use lighten::LightenConfig;
-pub use lighten::ManufacturingMethod;
-pub use lighten::PocketDepthSpec;
-pub use lighten::auto_pocket;
-pub use lighten::auto_pocket_with_locations;
-pub use lighten::auto_pocket_with_warnings;
-pub use lighten::preview_cut_body_with_locations;
-pub use lighten::preview_pockets;
-pub use lighten::preview_pockets_with_locations;
-pub use lighten::resolve_cut_depth;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_shape::{
