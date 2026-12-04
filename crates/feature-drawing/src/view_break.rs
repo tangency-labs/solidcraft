@@ -1,0 +1,153 @@
+//! The saved view break map applied around an existing affine view frame.
+//! Bands stay in the original model plane. The frame's centre and placement are
+//! restored after shortening, so drawing and inverse picks use the same origin.
+
+use cad_values::{Seg2, Vec2};
+use solidcraft_geom::Aabb2;
+use solidcraft_geom::drawing_break::BreakMap;
+use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_math::prelude::*;
+
+use crate::{Refused, Result};
+
+fn refused(reason: &'static str) -> Refused {
+    Refused { operation: "view break", reason }
+}
+
+fn shift(frame: &ViewFrame) -> Vec2 {
+    frame.paper_map().apply(Vec2::ZERO)
+}
+
+/// A point in the unbroken frame's paper coordinates, shortened on that same frame.
+pub fn paper_point(frame: &ViewFrame, map: &BreakMap, paper: Vec2) -> Result<Option<Vec2>> {
+    let by = shift(frame);
+    let model = (paper - by) / frame.scale().factor();
+    map.to_paper(model).map(|p| p.map(|p| p + by)).map_err(|e| refused(e.0))
+}
+
+/// A displayed point in the original model plane. An empty paper gap has no point.
+pub fn model_point(frame: &ViewFrame, map: Option<&BreakMap>, paper: Vec2) -> Result<Option<Vec2>> {
+    if !paper.is_finite() {
+        return Err(refused("a displayed point must be finite"));
+    }
+    let local = paper - shift(frame);
+    map.map_or_else(|| Ok(Some(local / frame.scale().factor())), |map| map.to_model(local).map_err(|e| refused(e.0)))
+}
+
+/// Retained pieces of an unbroken straight paper segment, in displayed paper coordinates.
+pub fn line(frame: &ViewFrame, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[Vec2; 2]>> {
+    if a == b {
+        return Ok(Vec::new());
+    }
+    let by = shift(frame);
+    let factor = frame.scale().factor();
+    map.line((a - by) / factor, (b - by) / factor).map(|parts| parts.into_iter().map(|[a, b]| [a + by, b + by]).collect()).map_err(|e| refused(e.0))
+}
+
+/// A conservative box after clipping the original paper box along the same breaks.
+pub fn boundary(frame: &ViewFrame, map: &BreakMap, bounds: Aabb2) -> Result<Aabb2> {
+    let corners = [bounds.min, Vec2::new(bounds.max.x, bounds.min.y), bounds.max, Vec2::new(bounds.min.x, bounds.max.y)];
+    let mut points = Vec::new();
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        points.extend(line(frame, map, a, b)?.into_iter().flatten());
+    }
+    let bounds: Aabb2 = points.into_iter().collect();
+    if bounds.is_empty() {
+        return Err(refused("the breaks remove the whole view"));
+    }
+    Ok(bounds)
+}
+
+/// A plane point's coordinate along the normal of a cut at angle in radians.
+pub fn cut_coordinate(angle_rad: f64, point: Vec2) -> f64 {
+    let (sin, cos) = angle_rad.sin_cos();
+    point.dot(Vec2::new(-sin, cos))
+}
+
+/// A pending cut clipped against the original model-plane box, then displayed
+/// through the current breaks. A line crossing a removed band can have several parts.
+pub fn marker(frame: &ViewFrame, map: Option<&BreakMap>, original_plane_box: Aabb2, angle_rad: f64, coordinate: f64) -> Result<Vec<[Vec2; 2]>> {
+    if !angle_rad.is_finite()
+        || !coordinate.is_finite()
+        || original_plane_box.is_empty()
+        || !original_plane_box.min.is_finite()
+        || !original_plane_box.max.is_finite()
+    {
+        return Err(refused("a marker needs a finite angle, coordinate and view box"));
+    }
+    let bounds = original_plane_box;
+    let corners = [bounds.min, Vec2::new(bounds.max.x, bounds.min.y), bounds.max, Vec2::new(bounds.min.x, bounds.max.y)];
+    let mut hits = Vec::new();
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        let start = cut_coordinate(angle_rad, a);
+        let step = cut_coordinate(angle_rad, b) - start;
+        if step != 0.0 {
+            let at = (coordinate - start) / step;
+            if (0.0..=1.0).contains(&at) {
+                let p = a + (b - a) * at;
+                if !hits.iter().any(|q: &Vec2| q.distance(p) <= 1e-9) {
+                    hits.push(p);
+                }
+            }
+        }
+    }
+    let Some((&a, &b)) = hits.first().zip(hits.get(1)) else { return Ok(Vec::new()) };
+    let (a, b) = (frame.paper_map().apply(a), frame.paper_map().apply(b));
+    map.map_or_else(|| Ok(vec![[a, b]]), |map| line(frame, map, a, b))
+}
+
+/// Break boundaries crossing retained strokes. Both ends of every band must meet
+/// the profile, so a band outside the part cannot silently move the whole view.
+pub fn end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]]) -> Result<Vec<[Vec2; 2]>> {
+    let normal = map.normal();
+    let tangent = normal.perp();
+    let by = shift(frame);
+    let mut markers = Vec::new();
+    for gap in map.paper_gaps() {
+        for coordinate in gap {
+            let mut low = f64::INFINITY;
+            let mut high = f64::NEG_INFINITY;
+            for p in parts.iter().flatten() {
+                let local = *p - by;
+                if (local.dot(normal) - coordinate).abs() <= 1e-7 {
+                    let along = local.dot(tangent);
+                    low = low.min(along);
+                    high = high.max(along);
+                }
+            }
+            if !low.is_finite() || !high.is_finite() || high - low <= 1e-9 {
+                return Err(refused("each break line must cross the view's retained profile"));
+            }
+            markers.push([normal * coordinate + tangent * low + by, normal * coordinate + tangent * high + by]);
+        }
+    }
+    Ok(markers)
+}
+
+/// A zigzag boundary, in paper millimetres, with fixed paper-sized teeth.
+pub fn zigzag([a, b]: [Vec2; 2]) -> Vec<Seg2> {
+    let delta = b - a;
+    let length = delta.length();
+    if !length.is_finite() || length <= 1e-9 {
+        return Vec::new();
+    }
+    let normal = delta.perp() / length;
+    let height = 0.7_f64.min(length / 24.0);
+    let points: Vec<_> = (0..=12)
+        .map(|i| {
+            let tooth = if i == 0 || i == 12 {
+                0.0
+            } else if i % 2 == 0 {
+                -height
+            } else {
+                height
+            };
+            a + delta * (f64::from(i) / 12.0) + normal * tooth
+        })
+        .collect();
+    points.windows(2).filter_map(|pair| Some(Seg2::Line { a: *pair.first()?, b: *pair.get(1)? })).collect()
+}
+
+#[cfg(test)]
+#[path = "view_break_tests.rs"]
+mod tests;

@@ -35,7 +35,18 @@ fn front() -> (Drawing, IdSource, u64) {
 fn add(d: &mut Drawing, id_source: &mut IdSource, kind: ViewKind, place: ViewPlace, settings: ViewOverrides) -> u64 {
     let id = d.allocate_id(id_source).unwrap();
     let sheet = d.sheets[0].id;
-    d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None, rotation: 0.0 })]);
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        breaks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
     id
 }
 
@@ -1667,4 +1678,144 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
         let got = with(bodies.clone());
         assert!(got.contains(why), "{bodies}: {got}");
     }
+}
+
+fn parallel_breaks() -> ViewBreaks {
+    ViewBreaks { line_angle: -std::f64::consts::FRAC_PI_2, shortening_axis: [1.0, 0.0], bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }] }
+}
+
+#[test]
+fn view_breaks_save_on_their_own_view_and_change_its_cache_identity() {
+    let (mut drawing, _, [base, right, top]) = three();
+    let older = drawing.to_json().unwrap();
+    assert!(!older.contains("\"breaks\""));
+    assert_eq!(Drawing::from_json(&older).unwrap().to_json().unwrap(), older);
+    let unbroken = drawing.resolve_view(base).unwrap();
+    let definition = parallel_breaks();
+    view_mut(&mut drawing, base).breaks = Some(definition.clone());
+    drawing.validate().unwrap();
+    let resolved = drawing.resolve_view(base).unwrap();
+    assert_ne!(resolved, unbroken, "editing a break invalidates the resolved-view cache");
+    assert_eq!(resolved.breaks, Some(definition));
+    for child in [right, top] {
+        assert!(drawing.resolve_view(child).unwrap().breaks.is_none());
+        assert!(drawing.view(child).unwrap().break_map(resolved.scale.value).unwrap().is_none());
+    }
+    let map = drawing.view(base).unwrap().break_map(resolved.scale.value).unwrap().unwrap();
+    assert_eq!(map.to_paper(Vec2::new(100.0, 10.0)).unwrap(), Some(Vec2::new(36.0, 5.0)));
+    assert!(map.to_paper(Vec2::new(60.0, 0.0)).unwrap().is_none());
+    let written = drawing.to_json().unwrap();
+    let reopened = Drawing::from_json(&written).unwrap();
+    assert_eq!(reopened, drawing);
+    assert_eq!(reopened.to_json().unwrap(), written);
+}
+
+#[test]
+fn view_breaks_validate_their_numbers_bands_and_resolved_scale() {
+    let scale = "1:2".parse().unwrap();
+    let good = parallel_breaks();
+    for angle in [f64::NAN, f64::INFINITY, 1_000_001.0] {
+        let mut bad = good.clone();
+        bad.line_angle = angle;
+        assert!(bad.map(scale).is_err());
+    }
+    for axis in [[0.0, 0.0], [f64::NAN, 1.0], [0.0, 1.0]] {
+        let mut bad = good.clone();
+        bad.shortening_axis = axis;
+        assert!(bad.map(scale).is_err());
+    }
+    for band in [
+        Band { start: 40.0, end: 40.0, gap_mm: 1.0 },
+        Band { start: f64::NAN, end: 80.0, gap_mm: 1.0 },
+        Band { start: 40.0, end: f64::INFINITY, gap_mm: 1.0 },
+        Band { start: 40.0, end: 80.0, gap_mm: 0.0 },
+        Band { start: 40.0, end: 80.0, gap_mm: f64::NAN },
+        Band { start: 40.0, end: 80.0, gap_mm: 20.0 },
+    ] {
+        let mut bad = good.clone();
+        bad.bands = vec![band];
+        assert!(bad.map(scale).is_err(), "{bad:?}");
+    }
+    let mut bad = good.clone();
+    bad.bands.clear();
+    assert!(bad.map(scale).is_err());
+    bad = good.clone();
+    bad.bands.push(Band { start: 70.0, end: 100.0, gap_mm: 1.0 });
+    assert!(bad.map(scale).is_err());
+    assert!(good.map("1:100".parse().unwrap()).is_err(), "a paper gap must fit at the resolved scale");
+    let (mut drawing, _, base) = front();
+    view_mut(&mut drawing, base).breaks = Some(good);
+    view_mut(&mut drawing, base).settings.scale = Some("1:100".parse().unwrap());
+    assert!(drawing.validate().is_err());
+}
+
+#[test]
+fn saved_view_breaks_bound_their_typed_band_list() {
+    let mut definition = parallel_breaks();
+    definition.bands = (0..MAX_BREAKS).map(|index| Band { start: index as f64 * 4.0, end: index as f64 * 4.0 + 2.0, gap_mm: 0.25 }).collect();
+    definition.map("1:2".parse().unwrap()).unwrap();
+    let at_cap = serde_json::to_value(&definition).unwrap();
+    assert_eq!(serde_json::from_value::<ViewBreaks>(at_cap).unwrap(), definition);
+    definition.bands.push(Band { start: 1000.0, end: 1002.0, gap_mm: 0.25 });
+    assert!(definition.map("1:2".parse().unwrap()).is_err());
+    let too_many = serde_json::to_string(&definition).unwrap();
+    assert!(serde_json::from_str::<ViewBreaks>(&too_many).unwrap_err().to_string().contains("at most 64"));
+    let before_decode = json!({
+        "line_angle": 0.0,
+        "shortening_axis": [1.0, 0.0],
+        "bands": vec![json!({"not_a_band": true}); MAX_BREAKS + 1],
+    });
+    assert!(serde_json::from_value::<ViewBreaks>(before_decode).unwrap_err().to_string().contains("at most 64"));
+}
+
+#[test]
+fn broken_view_static_limits_keep_future_edits_explicit() {
+    let (mut drawing, mut source, [base, right, _]) = three();
+    view_mut(&mut drawing, right).breaks = Some(parallel_breaks());
+    assert!(drawing.validate().unwrap_err().to_string().contains("other than a base view"));
+    view_mut(&mut drawing, right).breaks = None;
+    view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
+    for style in [VisualStyle::VisibleHidden, VisualStyle::Shaded, VisualStyle::ShadedVisible, VisualStyle::ShadedVisibleHidden] {
+        view_mut(&mut drawing, base).settings.visual_style = Some(style);
+        assert!(drawing.validate().unwrap_err().to_string().contains("hidden lines or shading"));
+    }
+    view_mut(&mut drawing, base).settings.visual_style = None;
+    view_mut(&mut drawing, base).settings.reference_style = Some(VisualStyle::VisibleHidden);
+    assert!(drawing.validate().unwrap_err().to_string().contains("hidden lines or shading"));
+    view_mut(&mut drawing, base).settings.reference_style = None;
+    view_mut(&mut drawing, base).rotation = 90.0;
+    assert!(drawing.validate().unwrap_err().to_string().contains("turned view"));
+    view_mut(&mut drawing, base).rotation = 0.0;
+    view_mut(&mut drawing, base).centre_marks = Some(AutoMarks::default());
+    assert!(drawing.validate().unwrap_err().to_string().contains("automatic centre marks"));
+    view_mut(&mut drawing, base).centre_marks = None;
+    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 } };
+    add(&mut drawing, &mut source, detail, ViewPlace::At([250.0, 50.0]), scaled("1:1"));
+    assert!(drawing.validate().unwrap_err().to_string().contains("section trace or detail marker"));
+}
+
+#[test]
+fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
+    use crate::drawing::note::{Anchor, Note};
+    use solidcraft_geom::cell::{Content, Part};
+
+    let (mut drawing, mut source, base) = front();
+    view_mut(&mut drawing, base).breaks = Some(parallel_breaks());
+    let note = drawing.allocate_id(&mut source).unwrap();
+    drawing.notes.add([Arc::new(Note {
+        id: note,
+        anchor: Anchor::Sheet(drawing.sheets[0].id),
+        at: [10.0, 10.0],
+        content: Content(vec![Part::Text("Inspect before finishing".into())]),
+        cap_mm: None,
+        align: None,
+        branches: Vec::new(),
+        hardware: None,
+    })]);
+    drawing.validate().unwrap();
+    let index = drawing.notes.index_of(note).unwrap();
+    Arc::make_mut(drawing.notes.get_mut(index).unwrap()).anchor = Anchor::View(base);
+    assert!(drawing.validate().unwrap_err().to_string().contains("annotations or sketches"));
+    view_mut(&mut drawing, base).breaks = None;
+    drawing.validate().unwrap();
 }
