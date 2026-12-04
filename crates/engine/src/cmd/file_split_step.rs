@@ -2,11 +2,12 @@
 //! part file, each assembly node as a design that `component.insert_design`s its children. Bodies
 //! owned directly by an assembly node stay in that assembly file alongside the child links.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use solidcraft_doc::{Document, IDENTITY, Mat};
+use solidcraft_doc::metadata::Owner;
+use solidcraft_doc::{Document, IDENTITY, Mat, Metadata};
 use solidcraft_kernel::{ExportBody, StepHeader, step_export_bodies};
 
 use super::StepOptions;
@@ -70,10 +71,14 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     // into the top assembly's child placements (and into a single-product leaf) when that file is written.
     let mut import_options = options.clone();
     import_options.y_up = false;
+    // Seed each imported component with the product metadata the file gives it; the split copies
+    // it into the `.sc` files it writes.
+    import_options.seed_metadata = true;
     let imported = super::add_step(&mut temp, path, None, &import_options, false)?;
     let top = imported["component"].as_u64().ok_or_else(|| EngineError::Other(format!("{path}: the import has no component")))?;
     let system = imported["system"].as_str().unwrap_or("").to_string();
     let content_sha256 = imported["content_sha256"].as_str().unwrap_or("").to_string();
+    let step_import = imported.get("step_import").cloned();
     let surface_bodies: Vec<Value> = imported["surface_bodies"].as_array().cloned().unwrap_or_default();
     let step_meta = |warnings: Vec<String>| Written {
         step_path: path.to_string(),
@@ -88,6 +93,9 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
 
     let mut warnings: Vec<String> =
         imported["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    if options.reader == solidcraft_io::StepReader::Cadmpeg {
+        warnings.push("the cadmpeg reader does not provide product metadata; the split files have none".into());
+    }
 
     let children_of = |doc: &Document, parent: u64| -> Vec<u64> { doc.components.iter().filter(|c| c.parent == parent).map(|c| c.id).collect() };
     let is_leaf = |doc: &Document, id: u64| children_of(doc, id).is_empty();
@@ -115,7 +123,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         let out = unique_path(&folder, &stem, overwrite, &HashSet::new(), &disk_names)?;
         let existed = classify_target(&out) == AtTarget::RegularFile;
         ensure_split_folder(&folder)?;
-        if let Err(e) = save_leaf(&temp, top, &out, options.y_up) {
+        if let Err(e) = save_leaf(&temp, top, &out, options.y_up, true, step_import.as_ref(), &content_sha256, &mut warnings) {
             if !existed {
                 let _ = solidcraft_io::vfs::remove(&out.to_string_lossy());
             }
@@ -169,10 +177,21 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
             replaced.push(out.clone());
         }
         let saved = if *leaf {
-            save_leaf(&temp, *id, out, false)
+            save_leaf(&temp, *id, out, false, false, None, &content_sha256, &mut warnings)
         } else {
             let stand_up = options.y_up && *id == top;
-            save_assembly(&temp, *id, &paths, out, stand_up)
+            let top_level = *id == top;
+            save_assembly(
+                &temp,
+                *id,
+                &paths,
+                out,
+                stand_up,
+                top_level,
+                top_level.then_some(step_import.as_ref()).flatten(),
+                &content_sha256,
+                &mut warnings,
+            )
         };
         if let Err(e) = saved {
             return Err(with_rollback(&created, &replaced, e));
@@ -513,20 +532,100 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
-    let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import))?;
+    let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
     Ok(())
 }
 
+/// The product metadata and free properties a split component carries (seeded from the STEP
+/// product).
+fn product_metadata(source: &Session, component: u64) -> (Metadata, BTreeMap<String, String>) {
+    source.doc.components.iter().find(|c| c.id == component).map(|c| (c.metadata.clone(), c.properties.clone())).unwrap_or_default()
+}
+
+/// Put the product's metadata on a split file's design and its own component, and the STEP
+/// header on the top-level file.
+fn apply_metadata(
+    doc: &mut Document,
+    component: Option<u64>,
+    metadata: &Metadata,
+    properties: &BTreeMap<String, String>,
+    top_level: Option<(&Value, &str)>,
+    warnings: &mut Vec<String>,
+) {
+    doc.metadata = metadata.clone();
+    if !properties.is_empty() && metadata.get("step.properties").is_none() {
+        warnings.push("the free properties are too large to mirror in the design metadata; they are kept on the component".into());
+    }
+    if let Some(component) = component
+        && let Some(c) = doc.components.iter_mut().find(|c| c.id == component)
+    {
+        c.metadata = metadata.clone();
+        c.properties = properties.clone();
+    }
+    let Some((header, content_sha256)) = top_level else { return };
+    add_header_metadata(doc, header, content_sha256, warnings);
+}
+
+/// Add the STEP header's author, organization, description (when the product has none) and
+/// `step.import` to the top-level design's metadata.
+fn add_header_metadata(doc: &mut Document, header: &Value, content_sha256: &str, warnings: &mut Vec<String>) {
+    let text = |key: &str| header.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let list = |key: &str| -> String {
+        header
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; "))
+            .unwrap_or_default()
+    };
+    let author = list("authors");
+    if !author.is_empty()
+        && let Err(e) = doc.metadata.set(Owner::Design, "author", json!(author))
+    {
+        warnings.push(format!("the STEP header's author was not kept: {e}"));
+    }
+    let organization = list("organizations");
+    if !organization.is_empty()
+        && let Err(e) = doc.metadata.set(Owner::Design, "organization", json!(organization))
+    {
+        warnings.push(format!("the STEP header's organization was not kept: {e}"));
+    }
+    if doc.metadata.text("description").is_none()
+        && let Some(description) = text("description")
+        && let Err(e) = doc.metadata.set(Owner::Design, "description", json!(description))
+    {
+        warnings.push(format!("the STEP header's description was not kept: {e}"));
+    }
+    let mut import = header.clone();
+    if let Some(object) = import.as_object_mut() {
+        object.insert("content_sha256".into(), json!(content_sha256));
+    }
+    if let Err(e) = doc.metadata.set(Owner::Design, "step.import", import) {
+        warnings.push(format!("the STEP header was not kept as `step.import`: {e}"));
+    }
+}
+
 /// Export the component's solids in its own frame and save them as a one-component design.
-fn save_leaf(source: &Session, component: u64, out: &Path, stand_up: bool) -> Result<()> {
+fn save_leaf(
+    source: &Session,
+    component: u64,
+    out: &Path,
+    stand_up: bool,
+    top_level: bool,
+    step_import: Option<&Value>,
+    content_sha256: &str,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
     #[cfg(test)]
     fail_hook::tick()?;
     refuse_non_regular(out)?;
     let name = source.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_else(|| "Part".into());
+    let (metadata, properties) = product_metadata(source, component);
+    let header = if top_level { step_import.map(|h| (h, content_sha256)) } else { None };
     let body_names = owned_body_names(source, component);
     if body_names.is_empty() {
         // An empty leaf (product with no solids): still write a named empty design so assemblies can link it.
         let mut part = Session::new(Document::new(&name));
+        apply_metadata(part.doc_mut(), None, &metadata, &properties, header, warnings);
         part.execute("file.save_as", &json!({"path": out.to_string_lossy(), "overwrite": true}))?;
         return Ok(());
     }
@@ -534,27 +633,44 @@ fn save_leaf(source: &Session, component: u64, out: &Path, stand_up: bool) -> Re
     let export = export_owned_bodies(source, &body_names, stand_up, &mut locals)?;
     let mut part = Session::new(Document::new(&name));
     add_exported_bodies(&mut part, &name, &export)?;
+    let root = part.doc.components.iter().find(|c| c.parent == 0).map(|c| c.id);
+    apply_metadata(part.doc_mut(), root, &metadata, &properties, header, warnings);
     part.execute("file.save_as", &json!({"path": out.to_string_lossy(), "overwrite": true}))?;
     Ok(())
 }
 
 /// Write an assembly design: owned bodies stay in the file; children are linked part/assembly files.
-fn save_assembly(source: &Session, component: u64, child_files: &HashMap<u64, PathBuf>, out: &Path, stand_up: bool) -> Result<()> {
+fn save_assembly(
+    source: &Session,
+    component: u64,
+    child_files: &HashMap<u64, PathBuf>,
+    out: &Path,
+    stand_up: bool,
+    top_level: bool,
+    step_import: Option<&Value>,
+    content_sha256: &str,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
     #[cfg(test)]
     fail_hook::tick()?;
     refuse_non_regular(out)?;
     let name = source.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_else(|| "Assembly".into());
+    let (metadata, properties) = product_metadata(source, component);
     let mut asm = Session::new(Document::new(&name));
     // So insert_design stores paths relative to this file's folder.
     asm.path = Some(out.to_string_lossy().into_owned());
 
     // Bodies owned by this assembly node (not by a child leaf) stay in this file.
     let body_names = owned_body_names(source, component);
+    let mut root = None;
     if !body_names.is_empty() {
         let mut locals = Vec::new();
         let export = export_owned_bodies(source, &body_names, stand_up, &mut locals)?;
         add_exported_bodies(&mut asm, &name, &export)?;
+        root = asm.doc.components.iter().find(|c| c.parent == 0).map(|c| c.id);
     }
+    let header = if top_level { step_import.map(|h| (h, content_sha256)) } else { None };
+    apply_metadata(asm.doc_mut(), root, &metadata, &properties, header, warnings);
 
     let turn = if stand_up { Some(super::quarter_turn_x()) } else { None };
     // Direct child placements: occurrences whose parent component is `component`.

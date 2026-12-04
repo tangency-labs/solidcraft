@@ -2564,7 +2564,10 @@ impl OffsetExecutive {
     /// finds nothing reads as no move, which keeps the vertex). (#24992) A touch whose walls
     /// on both sides (a wall the operation moves too: its new surface) pass within the
     /// vertex's tolerance of the point of the new surface nearest the vertex is kept whole,
-    /// and noted (`kept_pinches`) for the edges' trims.
+    /// and noted (`kept_pinches`) for the edges' trims. (not upstream) Then the same on the
+    /// faces that keep their surfaces, where a moved face takes one side's corner off the
+    /// vertex and leaves the other's on it
+    /// ([`crate::topology::brep::vertex_fans::split_kept_face_pinches`]).
     ///
     /// # Errors
     ///
@@ -2679,6 +2682,30 @@ impl OffsetExecutive {
             &mut walls_meet,
         )?;
         self.kept_pinches.extend(met);
+        // (not upstream) a face that keeps its surface, whose outline touches itself at a
+        // vertex where a moved face takes one side's corner off the vertex and leaves the
+        // other's on it (a boss's wall moved in, beside a notch's corner): the vertex is split
+        // there too, one per fan (`split_kept_face_pinches`)
+        let kept: Vec<FaceId> = faces
+            .iter()
+            .copied()
+            .filter(|f| !moved.contains(f))
+            .collect();
+        let mut parts = |k: &Kernel, b: &Brep, v: VertexId, sides: [&[FaceId]; 2]| {
+            let tolerance = b.vertex(v)?.tolerance;
+            let mut moves_side = [false; 2];
+            for (side, moves_it) in sides.iter().zip(&mut moves_side) {
+                for &g in *side {
+                    if moved.contains(&g) && moves(k, b, g, v)?.abs() > tolerance {
+                        *moves_it = true;
+                    }
+                }
+            }
+            Ok(moves_side[0] != moves_side[1])
+        };
+        crate::topology::brep::vertex_fans::split_kept_face_pinches(
+            kernel, original, &kept, &mut parts,
+        )?;
         Ok(())
     }
 

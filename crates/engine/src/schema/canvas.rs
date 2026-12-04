@@ -318,7 +318,7 @@ pub struct CanvasDeleteParams {
 /// holes. Give `at` to trace one region of one colour instead (a click-to-pick). The picture is
 /// read at up to 512 pixels on a side, at most 40 megapixels.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = trace_region_exclusivity)]
 pub struct CanvasToSketchParams {
     /// The canvas, by id or name. Default: the last canvas in the design.
     // `null` is the same as leaving it out, as `pick` in `cmd/canvas_sketch.rs` reads it, so the
@@ -341,6 +341,36 @@ pub struct CanvasToSketchParams {
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 100.0))]
     pub tolerance: Option<f64>,
+    /// Regions traced together with their own colour tolerances. Takes 1 to 64 regions.
+    /// Cannot be combined with `at` or `tolerance`.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64))]
+    pub regions: Option<Vec<TraceRegion>>,
+}
+
+fn trace_region_exclusivity(schema: &mut Schema) {
+    schema.insert(
+        "not".into(),
+        json!({
+            "required": ["regions"],
+            "properties": {"regions": {"not": {"type": "null"}}},
+            "anyOf": [
+                {"required": ["at"], "properties": {"at": {"not": {"type": "null"}}}},
+                {"required": ["tolerance"], "properties": {"tolerance": {"not": {"type": "null"}}}}
+            ]
+        }),
+    );
+}
+
+/// One connected colour region on the canvas plane.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceRegion {
+    /// Seed point on the canvas plane, in mm.
+    pub at: Point2,
+    /// Colour difference from the seed, from 0 to 100.
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub tolerance: f64,
 }
 
 /// `at` of `canvas.to_sketch`: one point, or a list of points (1 to 64) whose regions are traced
