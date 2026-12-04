@@ -880,10 +880,10 @@ fn face_visibility_memo_collisions_and_eviction_never_alias_root_path_or_depth()
     );
     // Tensor frontier storage was 4096 HPoints. The paged memo stays below
     // that same bound even when every compact slot has been allocated.
-    let memo_bytes = FaceVisibilitySearch::SLOTS * std::mem::size_of::<FaceVisibilityMemo>()
+    let memo_bytes = FaceVisibilitySearch::SLOTS * size_of::<FaceVisibilityMemo>()
         + (FaceVisibilitySearch::SLOTS / FaceVisibilitySearch::PAGE)
-            * std::mem::size_of::<Option<Vec<FaceVisibilityMemo>>>();
-    assert!(memo_bytes <= 4096 * std::mem::size_of::<HPoint>());
+            * size_of::<Option<Vec<FaceVisibilityMemo>>>();
+    assert!(memo_bytes <= 4096 * size_of::<HPoint>());
     let mut tiny_work = 2;
     let mut tiny = FaceVisibilitySearch {
         remaining: &mut tiny_work,
@@ -1076,9 +1076,16 @@ fn multitile_surface_restrictions_retain_their_native_parameters_and_axes() {
         points: us.map(|u| vs.map(|v| [u, v, u + 2. * v]).to_vec()).to_vec(),
     };
     let eval = SurfaceEval::new(&raw).unwrap();
-    let domain = [[0.125, 0.875], [0.25, 0.875]];
+    // Clip each outer span at its midpoint. Every degree-one knot insertion
+    // and every local sample below is then a binary-exact affine blend.
+    let domain = [[0.125, 0.625], [0.375, 0.875]];
     let (tiles, _) = surface_tiles(&eval, domain, &mut 1_000_000).unwrap();
     assert_eq!(tiles.len(), 4);
+    for u in [[0.125, 0.25], [0.25, 0.625]] {
+        for v in [[0.375, 0.75], [0.75, 0.875]] {
+            assert!(tiles.iter().any(|tile| tile.uv == [u, v]));
+        }
+    }
     for tile in &tiles {
         for local in [[0., 0.], [0.5, 0.5], [1., 1.]] {
             let [u, v] = std::array::from_fn(|axis| {
