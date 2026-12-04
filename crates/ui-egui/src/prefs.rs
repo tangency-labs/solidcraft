@@ -597,7 +597,7 @@ pub const PAGE_PLUGINS: usize = 13;
 pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
-const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
+pub(crate) const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_general"),
         label: "ui.general",

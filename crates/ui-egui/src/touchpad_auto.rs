@@ -218,4 +218,36 @@ mod tests {
         assert_eq!(app.preferences.nav, "fusion", "Cancel gives back the chosen preset");
         assert_eq!(saved_nav_in_file(&app), "fusion");
     }
+
+    /// Apply makes the preset chosen in the dialog the state a later Cancel goes back to: the file
+    /// gets the choice, and the snapshot Apply takes holds it rather than anything the touchpad
+    /// borrowed, so the dialog has nothing left to apply and a Cancel keeps the choice.
+    #[test]
+    fn applying_a_preset_chosen_in_the_dialog_is_what_a_later_cancel_goes_back_to() {
+        let mut app = app();
+        follow(&mut app, Some(Device::Touchpad), false);
+        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the touchpad has the preset borrowed");
+        crate::prefs::open_at(&mut app, crate::prefs::PAGE_NAVIGATION);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::prefs::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        // A preset picked in the dialog is a choice: the borrow ends, and the dialog sees a change.
+        app.preferences.nav = "blender".into();
+        follow(&mut app, Some(Device::Mouse), false);
+        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(saved_nav_in_file(&app), "fusion", "a change the dialog has not applied never reaches the file");
+        assert!(crate::prefs_window::apply_pending(&app), "a preset chosen in the dialog is a change");
+        // Apply, the way the dialog's footer button does it: the chosen preset is written and the
+        // settings as they are now become what Cancel goes back to.
+        crate::prefs_window::press(&mut app, crate::prefs::WINDOW_PAGES, crate::prefs_window::Button::Apply)
+            .expect("Apply commits the chosen preset");
+        assert_eq!(saved_nav_in_file(&app), "blender", "Apply writes the chosen preset");
+        assert!(!crate::prefs_window::apply_pending(&app), "Apply leaves nothing to apply");
+        // Cancel after Apply goes back to the applied choice, not to the preset the touchpad had
+        // borrowed before it: the choice ended that borrow, so nothing puts the borrowed one back.
+        crate::prefs_window::press(&mut app, crate::prefs::WINDOW_PAGES, crate::prefs_window::Button::Cancel).expect("Cancel goes back");
+        assert_eq!(app.preferences.nav, "blender", "Cancel keeps the applied choice");
+        assert_eq!(saved_nav_in_file(&app), "blender", "the file keeps the applied choice");
+        assert!(!app.prefs_window.shell.open, "Cancel closes the dialog");
+    }
 }
