@@ -27,3 +27,17 @@ checked segments total). Worst RGB vector error was 0.000003228 on Radeon and
 properties of the Opus glass. This is still a diagnostic: the actual cradle
 BRDF, Fresnel sampling, image integration and general crossing admission are
 not qualified.
+
+## Controlled conductor at the actual cradle hit
+
+The diagnostic evaluated the existing complex-conductor Fresnel WGSL function
+on each of the 33 actual glass-to-cradle events, using the native hit normal
+and the refracted incident direction. It compounded the return with Beer
+attenuation on the preceding segment. An independent Float64 complex-amplitude
+reference used the exact-reference event and a specified conductor with
+test-only RGB `n = (0.20, 0.65, 1.10)` and `k = (3.10, 2.40, 1.90)`.
+The 33 comparisons passed in both body orders on both Vulkan backends
+(132 checks); maximum RGB vector error was under 0.00000049. This is
+single-event arithmetic with a test material, not proof of the authored
+cradle material, physical BSDF sampling, continuation inside the medium,
+or rendered image. Production shading keeps its fail-closed contact guard.
