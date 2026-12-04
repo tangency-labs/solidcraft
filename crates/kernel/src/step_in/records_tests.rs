@@ -3,7 +3,7 @@
 //! records, then made into bodies from those records alone. Records from a file are hostile: a
 //! broken one fails its import with the reason, never a panic.
 
-use super::super::{IDENTITY, StepNode, step_import};
+use super::super::{IDENTITY, StepMetadata, StepNode, step_import};
 use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_import, records_noted, records_text};
 use crate::measure;
 use solidcore_record::brep::{self, Brep};
@@ -34,6 +34,7 @@ fn kept(text: &str) -> ImportRecords {
     let tree = vec![StepNode {
         name: "part".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..bodies.len()).collect(),
         items: Vec::new(),
         left_out: Vec::new(),
@@ -591,6 +592,7 @@ fn parallel_records_import_preserves_order_geometry_copies_and_placements() {
     let tree = vec![StepNode {
         name: "Asm".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..8).collect(),
         items: Vec::new(),
         left_out: Vec::new(),
@@ -759,6 +761,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
     combined.tree.push(StepNode {
         name: "assembly".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: indices,
         items: Vec::new(),
         left_out: Vec::new(),

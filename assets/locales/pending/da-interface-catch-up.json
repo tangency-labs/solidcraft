@@ -3872,8 +3872,6 @@
     "ui.fillet_error_too_large_fit": "Radius er for stor til fladerne ved disse kanter. Den største, der passer, er {size}.",
     "ui.fillet_fit": "Fladegrænser",
     "ui.fillet_fit_exact": "Nøjagtig radius",
-    "ui.fillet_fit_keep_edge": "Behold overkant",
-    "ui.fillet_fit_keep_edge_tip": "Behold overkant: En konkav kant, hvis væg er lavere end radius, afrundes med en afrunding, der kun er tangent til bunden og slutter ved væggens overkant. Topfladen og dens kant bevares dermed. Andre kanter afrundes som normalt.",
     "ui.fillet_fit_needs_constant": "Tilpasning af radius kræver Konstant radius.",
     "ui.fillet_fit_reduce": "Største radius",
     "ui.fillet_fit_taper": "Indsnævret afrunding",
