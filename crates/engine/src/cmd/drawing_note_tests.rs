@@ -2,8 +2,8 @@ use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
-use solidcraft_kernel::api::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec2;
 
 use super::*;
 use crate::drawing_scene::tests::in_the_model;
