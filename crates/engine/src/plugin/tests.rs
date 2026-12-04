@@ -2619,6 +2619,46 @@ mod native {
         assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })), "{error}");
     }
 
+    /// #26186: `component.links` is a read command (still gated by the `file` command group), so
+    /// a plugin entry with `"effect": "read"` can list links without adding an undo step or
+    /// modifying the design, while omitting the `file` group approval is still refused.
+    #[test]
+    fn a_read_entry_with_file_group_can_list_links_without_an_undo_step() {
+        let mut code = String::new();
+        for (base, text) in [(2200, "component.links"), (2400, "{}")] {
+            for (i, byte) in text.bytes().enumerate() {
+                code.push_str(&format!("i32.const {} i32.const {byte} i32.store8\n", base + i));
+            }
+        }
+        code.push_str("i32.const 2200 i32.const 15 i32.const 2400 i32.const 2 i32.const 0 call $run\n");
+        let f = Fixture::new(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["runtime"]["commands"] = json!(["component.links"]);
+        m["runtime"]["permissions"] = json!({"command_groups": ["file"]});
+        m["runtime"]["entries"] = json!([{"name": "make", "effect": "read", "input_schema": {"type": "object"}}]);
+        std::fs::write(&path, m.to_string()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+
+        // Without approving the `file` command group, `component.links` is still refused.
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })), "{error}");
+
+        // With `file` approved, the read entry runs `component.links` cleanly with no undo step.
+        let package = read_package(&f.path()).unwrap();
+        s.plugin_state.grants.insert(
+            "sample".into(),
+            Grants { package_hash: Some(package.approval), command_groups: BTreeSet::from(["file".into()]), ..Default::default() },
+        );
+        let before = s.doc.to_json();
+        let undo = s.undo.len();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["links"], json!([]), "read entry with file group must return links: {reply}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "read entry must leave doc and undo unchanged");
+    }
+
     #[test]
     fn plugin_run_dialog_hook_timeout_is_typed_and_never_runs_the_entry() {
         let f = dialog_fixture("(loop $forever br $forever)");
@@ -4490,9 +4530,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         user_data: None,
     };
     let catalog = host.command_catalog();
-    // `component.links` notes each linked file it looked at for the link-change events, so it is
-    // not a plain read.
-    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf", "component.links"] {
+    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf"] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Edit, "{command}");
     }
     for command in [
@@ -4506,7 +4544,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "sketch.inspect",
         "sketch.solve",
         "doc.info",
-        // Listings of the design that change nothing (#22038).
+        // Listings of the design that change nothing (#22038, #26186).
+        "component.links",
         "component.list",
         "component.metadata",
         "contact.list",
@@ -4518,6 +4557,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     ] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Read, "{command}");
     }
+    assert_eq!(command_group("component.links"), Some("file"));
     // A read listener has no command-group grants. It can query exact geometry anyway.
     host.session.execute("solid.box", &json!({"length":2, "width":3, "height":4, "body_name":"Block"})).unwrap();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
@@ -4737,6 +4777,37 @@ mod importers {
             assert!(refused.contains("one component"), "{refused}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_routes_an_importer_plugin_file_to_its_importer() {
+        let (mut s, root) = installed("insert-part-linked", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &design());
+        let direct = s.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let params = json!({"path": file, "format": "smp.convert", "options": {}, "name": "Part", "translate": [1, 2, 3]});
+        assert!(crate::cmd::runs_plugin_importer(&s, "file.insert_step", &params));
+        let part = s.execute("file.insert_step", &params).unwrap();
+        assert_eq!(part["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(part["bodies"].as_array().map(Vec::len), direct["bodies"].as_array().map(Vec::len));
+        let component = part["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().format, "smp.convert");
+        for extra in [json!({"body_index": 0}), json!({"up": "z"}), json!({"link": false})] {
+            let mut params = json!({"path": file});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let error = s.execute("file.insert_step", &params).unwrap_err().to_string();
+            assert!(error.contains("importer files"), "{error}");
+        }
+        let error = s.execute("file.insert_step", &json!({"path": root.join("unknown.unclaimed")})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_without_an_importer_explains_how_to_install_one() {
+        let mut s = Session::default();
+        let error = s.execute("file.insert_step", &json!({"path": "part.unclaimed"})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        assert!(error.contains("Workshop") && error.contains("Insert Part or Insert Design"), "{error}");
     }
 
     /// A design's file bytes with a box of the given size: what the fixture hands back.

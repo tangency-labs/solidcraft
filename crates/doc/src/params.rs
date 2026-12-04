@@ -552,12 +552,26 @@ impl Document {
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).
     pub fn design_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 6)
+    }
+
+    /// [`Document::design_length`] for a measured value that must not move its geometry (Auto
+    /// Constrain, #26188): kept to a picometre, which only drops floating-point noise.
+    pub fn measured_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 12)
+    }
+
+    /// `mm` as an expression in the design's units, to `places` decimal places of a millimetre.
+    fn design_length_to(&self, mm: f64, places: i32) -> (String, String) {
         let u = self.units.trim();
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
-            _ => return ("mm".into(), format!("{} mm", (mm * 1e6).round() / 1e6)),
+            _ => {
+                let scale = 10f64.powi(places);
+                return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
+            }
         };
-        let decimals = (-(1e-6 / per_unit).log10()).ceil().clamp(0.0, 12.0) as usize;
+        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };
@@ -1836,20 +1850,24 @@ impl Document {
     pub fn features_using_param(&self, name: &str) -> Vec<u64> {
         let defs = self.param_defs();
         let mut affected: BTreeSet<String> = BTreeSet::from([name.to_string()]);
-        let propagate = |affected: &mut BTreeSet<String>| {
-            for _ in 0..defs.len().min(MAX_PARAMS * 2) {
-                let before = affected.len();
-                for d in &defs {
-                    if expr::references(&d.expr).iter().any(|r| affected.contains(r)) {
-                        affected.insert(d.name.clone());
+        // Each parameter's readers, so a change walks only the parameters it reaches: one pass
+        // over the list per round took minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for d in &defs {
+            for r in expr::references(&d.expr) {
+                readers.entry(r).or_default().push(&d.name);
+            }
+        }
+        let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
+            while let Some(changed) = pending.pop() {
+                for reader in readers.get(&changed).into_iter().flatten() {
+                    if affected.insert((*reader).to_string()) {
+                        pending.push((*reader).to_string());
                     }
-                }
-                if affected.len() == before {
-                    break;
                 }
             }
         };
-        propagate(&mut affected);
+        propagate(&mut affected, vec![name.to_string()]);
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
@@ -1874,15 +1892,9 @@ impl Document {
                 out.push(f.id);
                 // Any driven dimension exposed by an affected sketch also propagates downstream (#14426).
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                    let mut added = false;
-                    for dp in sketch.driven_dimension_params() {
-                        if affected.insert(dp.clone()) {
-                            added = true;
-                        }
-                    }
-                    if added {
-                        propagate(&mut affected);
-                    }
+                    let added: Vec<String> =
+                        sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned().collect();
+                    propagate(&mut affected, added);
                 }
             }
         }

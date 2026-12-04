@@ -7130,3 +7130,107 @@ fn survey_of_shapes_that_crowd_the_crossing_grid() {
         run(&format!("stack of {n} discs, skew"), &washer, &stack, &skew);
     }
 }
+
+/// Crowded cells holding stacked collinear spline chords and wide lines spanning cells find the
+/// exact same crossings and split order as brute-force pairwise testing (Part of #860).
+#[test]
+fn crossings_past_with_wide_and_collinear_splines_matches_brute_force() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    // 24 identical straight cubic B-spline curves stacked along Z (adjacent chords touch and
+    // are collinear, exercising the sub-chord cache and AABB filter) plus wide crossing lines.
+    let mut curves: Vec<C3> = (0..24)
+        .map(|k| {
+            let z = k as f64 * 2.0;
+            let pts = [
+                [0., 0., z, 1.],
+                [20. / 3., 0., z, 1.],
+                [40. / 3., 0., z, 1.],
+                [20., 0., z, 1.],
+            ]
+            .to_vec();
+            let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+            C3::bounded(
+                &crate::eval::Curve::RationalSpline {
+                    knots,
+                    homogeneous: pts,
+                },
+                [0., 1.],
+            )
+            .unwrap()
+        })
+        .collect();
+    // Wide lines crossing all 24 splines across cell boundaries.
+    for x in [2.5, 10.0, 17.5] {
+        curves.push(C3::Line {
+            a: Vec3::new(x, -20., 0.),
+            b: Vec3::new(x, 20., 0.),
+        });
+    }
+    let make_tracks = || -> Vec<Track> {
+        curves
+            .iter()
+            .map(|curve| {
+                let mut t = Track {
+                    placement: 0,
+                    curve,
+                    range: curve.domain(),
+                    source: Source::Edge {
+                        edge: 0,
+                        tangent: false,
+                    },
+                    acc: CurveAccuracy::Analytic,
+                    own: Vec::new(),
+                    bound: 0.,
+                    own_eps: 1e-6,
+                    samples: Vec::new(),
+                    sags: Vec::new(),
+                    splits: Vec::new(),
+                };
+                let (samples, sags) = screen_samples(&t, &ctx).unwrap();
+                t.samples = samples;
+                t.sags = sags;
+                t
+            })
+            .collect()
+    };
+    let (mut fine, mut every) = (make_tracks(), make_tracks());
+    let (found, _) = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
+    let (found_every, _) = crossings_past(&mut every, &ctx, usize::MAX).unwrap();
+    assert_eq!(found, found_every);
+    assert!(
+        found >= 24 * 3,
+        "expected crossings with all 3 lines: {found}"
+    );
+    let splits = |tracks: &[Track]| -> Vec<Vec<u64>> {
+        tracks
+            .iter()
+            .map(|t| t.splits.iter().map(|s| s.to_bits()).collect())
+            .collect()
+    };
+    assert_eq!(splits(&fine), splits(&every));
+}
+
+/// `Trim::contains` with horizontal-only boundary loops (as on a sphere cap) and out-of-range `v`
+/// coordinates skips horizontal segments without changing classification (Part of #860).
+#[test]
+fn trim_contains_skips_horizontal_segments_without_changing_parity() {
+    let def = prepare(&cylinder(4., 10.), &Options::default()).unwrap();
+    let cyl = def
+        .faces
+        .iter()
+        .find(|f| matches!(f.analytic, Analytic::Cylinder { .. }))
+        .unwrap();
+    let (uv_lo, uv_hi) = cyl.trim.uv_bounds().unwrap();
+    let v_mid = 0.5 * (uv_lo[1] + uv_hi[1]);
+    let v_span = (uv_hi[1] - uv_lo[1]).max(1.0);
+    // Points inside the cylinder height range, and above/below its horizontal rims.
+    for u in [0.0, 1.0, std::f64::consts::PI, 5.5] {
+        assert_eq!(cyl.trim.contains([u, v_mid]), Some(true));
+        assert_eq!(cyl.trim.contains([u, uv_lo[1] - v_span]), Some(false));
+        assert_eq!(cyl.trim.contains([u, uv_hi[1] + v_span]), Some(false));
+    }
+}
