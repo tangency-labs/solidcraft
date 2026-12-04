@@ -2773,6 +2773,20 @@ fn extrude_auto_cut_from_a_hidden_bodys_face_leaves_it_alone() {
     }
 }
 
+/// With `all_bodies_touched` (the window's All), the Auto Cut down from a hidden body's face cuts
+/// that body too: the probe still goes by the shown cube, but All takes hidden bodies.
+#[test]
+fn extrude_auto_cut_at_all_from_a_hidden_bodys_face_cuts_it_too() {
+    let mut s = sketch_on_a_hidden_face("body", |s, at| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": at(8.0, 2.0), "p1": at(16.0, 8.0)}));
+    });
+    let feature = run(&mut s, "solid.extrude", json!({"distance": -3, "operation": "auto", "all_bodies_touched": true}))["feature"].as_u64().unwrap();
+    let f = s.doc.feature(feature).unwrap();
+    assert!(matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. }), "{:?}", f.kind);
+    assert!(body_volume(&s, "Stock") < 1000.0 - 1.0, "Stock {:.1}", body_volume(&s, "Stock"));
+    assert!(body_volume(&s, "Block") < 1000.0 - 1.0, "Block {:.1}", body_volume(&s, "Block"));
+}
+
 #[test]
 fn extrude_join_refuses_a_hidden_top_level_sketch_face_body() {
     let mut s = sketch_on_a_hidden_face("own", rectangle_over_both_cubes);
@@ -4401,6 +4415,41 @@ fn coil_cuts_from_end_face_sectors_make_helical_flutes() {
     assert_eq!(reopened.model.state().bodies.len(), 4, "four flutes after reopening");
 }
 
+/// A quarter disk on the top of a Ø10 × 100 shaft, with the axis picked from its rim
+/// (#23298). Across the axis this is a twisted extrusion, not an invalid axial section.
+/// Four turns at pitch 8 directed into the shaft remove area π·25/4 times height 32 = 200π.
+#[test]
+fn coil_quarter_disk_on_the_top_end_with_a_picked_rim_cuts_and_reopens() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 100, "body_name": "Shaft"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 100, "name": "Quarter"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [5, 0], "end": [0, 5]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 5], [0, 0], [5, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.coil",
+        json!({
+            "sketch": "Quarter", "profiles": [0], "exact_regions": true,
+            "axis": {"edge": [-5, 0, 100]}, "base": [0, 0, 100], "reversed": true,
+            "pitch": "8 mm", "revolutions": "4", "operation": "cut", "targets": ["Shaft"]
+        }),
+    );
+    // Rebuilding must execute the feature successfully; stale preview geometry is not success.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for session in [&mut s, &mut reopened] {
+        let errors: Vec<String> = session.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(session.model.state().bodies.len(), 1);
+        // Reference values, derived by hand: the shaft is a cylinder of radius 5 and height 100
+        // (2500 pi mm3), and the cut removes 200 pi mm3.
+        const SHAFT: f64 = 7853.981633974483;
+        const REMOVED: f64 = 628.3185307179587;
+        let removed = SHAFT - volume(session);
+        assert!(rel(removed, REMOVED) < 1e-3, "removed {removed}, expected {REMOVED}");
+    }
+}
+
 /// A shaft of radius `radius` (a parameter `r`) and height 40 standing on the origin, and the
 /// volume a Coil cut takes out of it: 3 turns of pitch 8 with a section of `section_size` 2 on
 /// the shaft's wall, from `start` (axis and base, with or without a diameter).
@@ -5666,6 +5715,45 @@ fn every_dome_refusal_is_a_command_error_and_changes_nothing() {
     assert!(ball.model.results.iter().all(|f| f.error.is_none()), "{:?}", ball.model.results);
 }
 
+/// #25861: doming one face of a cylinder or box leaves every other flat face attachable for
+/// `body.print_face` and `sketch.create`, and keeps a print face set before the dome alive.
+#[test]
+fn a_dome_keeps_other_flat_faces_attachable_for_print_face_and_sketch() {
+    // 1. Cylinder domed on its bottom: top face accepts both print_face and an attached sketch.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"name":"Foot","body_name":"Foot","base":[0,0,0],"diameter":26,"height":14,"operation":"new_body"}));
+    run(&mut s, "solid.dome", json!({"name":"Dome","body":"Foot","face":[0,0,0],"height":3}));
+    run(&mut s, "body.print_face", json!({"body":"Foot","point":[8,5,14]}));
+    run(&mut s, "sketch.create", json!({"name":"Top","plane":{"face":[8,5,14]}}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // 2. Print face set on the top face BEFORE doming the bottom stays live (not lost).
+    let mut pre = Session::default();
+    run(&mut pre, "solid.cylinder", json!({"name":"Foot","body_name":"Foot","base":[0,0,0],"diameter":26,"height":14,"operation":"new_body"}));
+    run(&mut pre, "body.print_face", json!({"body":"Foot","point":[8,5,14]}));
+    run(&mut pre, "solid.dome", json!({"name":"Dome","body":"Foot","face":[0,0,0],"height":3}));
+    let pf = run(&mut pre, "body.print_faces", json!({"bodies":["Foot"]}));
+    assert_eq!(pf["bodies"][0]["status"], "set", "{pf}");
+    assert_eq!(pf["all_set"], true, "{pf}");
+
+    // 3. Print face set on the domed face itself BEFORE doming becomes lost cleanly.
+    let mut on_domed = Session::default();
+    run(&mut on_domed, "solid.cylinder", json!({"name":"Foot","body_name":"Foot","base":[0,0,0],"diameter":26,"height":14,"operation":"new_body"}));
+    run(&mut on_domed, "body.print_face", json!({"body":"Foot","point":[0,0,0]}));
+    run(&mut on_domed, "solid.dome", json!({"name":"Dome","body":"Foot","face":[0,0,0],"height":3}));
+    let pf_lost = run(&mut on_domed, "body.print_faces", json!({"bodies":["Foot"]}));
+    assert_eq!(pf_lost["bodies"][0]["status"], "lost", "{pf_lost}");
+
+    // 4. Box domed on its bottom: both the top face and a side face accept print_face and sketch.
+    let mut bx = Session::default();
+    run(&mut bx, "solid.box", json!({"name":"Box","body_name":"Box","length":40,"width":30,"height":20,"operation":"new_body"}));
+    run(&mut bx, "solid.dome", json!({"name":"Dome","body":"Box","face":[20,15,0],"height":4}));
+    run(&mut bx, "body.print_face", json!({"body":"Box","point":[20,15,20]}));
+    run(&mut bx, "body.print_face", json!({"body":"Box","point":[20,0,10]}));
+    run(&mut bx, "sketch.create", json!({"name":"Side","plane":{"face":[20,0,10]}}));
+    run(&mut bx, "sketch.finish", json!({}));
+}
+
 /// A 3° draft on a pocket wall whose vertical corners carry 4 mm rounds drafts the wall with the
 /// rounds following, or refuses and says what to do; never a bare kernel status. With sharp
 /// corners it builds; with the rounds it is "SMLib failed (status 1001)" today
@@ -5877,6 +5965,70 @@ fn draft_accepts_slot_walls_from_near_semicircular_sketch_arcs() {
     assert!((vol - want).abs() < 1e-3, "got {vol}, want {want}");
     let state = s.model.state();
     let b = &state.body("Pad").unwrap().body;
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+#[test]
+fn fillet_between_drafted_plane_and_drafted_cylinder() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 16, "base": [0, -8, 0], "axis": "Y", "body_name": "Part"}));
+    run(
+        &mut s,
+        "timeline.add",
+        json!({
+            "feature": {
+                "id": 10,
+                "name": "WebSketch",
+                "type": "sketch",
+                "plane": {"name": "XZ", "type": "origin"},
+                "sketch": {
+                    "curves": [
+                        {"id": "l1", "type": "line", "a": 1, "b": 2},
+                        {"id": "l2", "type": "line", "a": 2, "b": 3},
+                        {"id": "l3", "type": "line", "a": 3, "b": 4},
+                        {"id": "l4", "type": "line", "a": 4, "b": 1}
+                    ],
+                    "points": [
+                        {"fixed": true, "id": "origin", "pos": [0, 0]},
+                        {"id": "p1", "pos": [0, -30]},
+                        {"id": "p2", "pos": [30, -30]},
+                        {"id": "p3", "pos": [10, -100]},
+                        {"id": "p4", "pos": [0, -100]}
+                    ],
+                    "constraints": [],
+                    "counters": {"a": 0, "k": 0, "l": 4, "p": 4}
+                }
+            }
+        }),
+    );
+    run(
+        &mut s,
+        "timeline.add",
+        json!({
+            "feature": {
+                "id": 11,
+                "name": "Web",
+                "type": "extrude",
+                "sketch": 10,
+                "operation": "join",
+                "targets": ["Part"],
+                "profiles": {"type": "all"},
+                "extent": {"convention": "total_distance", "direction": "symmetric", "distance": "3.2"}
+            }
+        }),
+    );
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces": [[35.14, 1.92, 35.57], [26.02, 0.04, 43.93]],
+            "angle": "1.5 deg",
+            "neutral": {"origin": [0, -8, 0], "normal": [0, 1, 0]}
+        }),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[26.45, 0, 42.43]], "radius": 5}));
+    let state = s.model.state();
+    let b = &state.body("Part").unwrap().body;
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 

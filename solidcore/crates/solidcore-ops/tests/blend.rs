@@ -45,6 +45,67 @@ use solidcore_ops::{
     Order, SetBack, Turn, Unblendable,
 };
 
+/// The two rails cut a triangle from the meridian of the revolved 35-degree lip (#25319).
+/// Its area times the circumference at its centroid is the volume removed.
+#[test]
+fn an_unequal_chamfer_of_a_sharp_lip_cuts_the_triangle_of_its_feet() {
+    all_fixes();
+    let wedge = 35_f64.to_radians();
+    let (bore, height) = (4.0, 8.0);
+    let width = height * det::tan(wedge);
+    let a = [0.0, bore, 0.0];
+    let b = [0.0, bore, -height];
+    let c = [0.0, bore + width, -height];
+    let meridian = [(a, b), (b, c), (c, a)].map(|(start, end)| Curve::Line { start, end });
+    let uncut = PI * height * width * (bore + width / 3.0);
+
+    for (along_cone, second) in [
+        (0.5, ChamferSecond::Angle(60_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(55_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(45_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(30_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(15_f64.to_radians())),
+        (0.5, ChamferSecond::Distance(0.5)),
+        // At this ratio the centre is on one support, while the two feet stay distinct.
+        (0.5, ChamferSecond::Distance(0.5 * det::cos(wedge))),
+        (0.5 * det::cos(wedge), ChamferSecond::Distance(0.5)),
+        (0.5, ChamferSecond::Distance(0.2)),
+        (0.2, ChamferSecond::Distance(0.5)),
+    ] {
+        let body =
+            solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+                .unwrap();
+        assert!((volume(&body) - uncut).abs() < 1e-9);
+        let edge = edge_at(&body, [bore, 0.0, 0.0]);
+        let along_bore = match second {
+            ChamferSecond::Distance(d) => d,
+            ChamferSecond::Angle(theta) => along_cone * det::sin(theta) / det::sin(wedge + theta),
+        };
+        let cut_area = 0.5 * along_cone * along_bore * det::sin(wedge);
+        let centroid = bore + along_cone * det::sin(wedge) / 3.0;
+        let expected = uncut - 2.0 * PI * centroid * cut_area;
+        // Only the cone's outward normal has a positive Z component.
+        chamfer_sides_facing(&body, &[edge], along_cone, second, [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{along_cone} / {second:?}: {e}"));
+        let (record, _) = body.to_record().unwrap();
+        // A new kernel must read the stored geometry without the writer's cached certificates.
+        let reopened = built(|fresh| {
+            Ok(solidcore_convert::brep::to_kernel(fresh, &record, true)
+                .unwrap()
+                .0)
+        });
+        for result in [&body, &reopened] {
+            result.check_solid().unwrap();
+            assert!(result.check(CheckLevel::All).unwrap().is_valid());
+            let actual = volume(result);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "{along_cone} / {second:?}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
 /// The block's top front edge, 30 long, between the top (z = 10) and the front (y = 0).
 fn top_front(b: &Body) -> usize {
     edge_at(b, [15.0, 0.0, 10.0])
@@ -2764,6 +2825,72 @@ fn slot_and_post() -> (Body, [usize; 4]) {
     ]
     .map(|p| nearest_edge(&b, p));
     (b, edges)
+}
+
+/// The block of the kernel case `report-chamfer-wider-than-a-round-the-edge-ends-on` (its body
+/// `b2`): its top edge at x = 14 ends on a 5 mm cove and a 5 mm round narrower than a 1.9 mm
+/// chamfer, which the blend executives refuse and the run-out builds. Under either contract it
+/// is built, to the case's analytic volume (its `method`: 14448 less 25.8 * 1.9^2 / 2), with
+/// the run-out's faces among those it reports made: under [`Contract::Proved`] its result is
+/// proved as the blend's own passes prove theirs. Picked through an order too, as the
+/// application picks (`blend_ordered`): the run-out reads a copy of the body, whose entities are
+/// numbered afresh, so the order's edges are mapped onto the copy's.
+#[test]
+fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contract() {
+    use solidcore_ops::Contract;
+    const V: f64 = 14_448.0 - 25.8 * 1.9 * 1.9 / 2.0;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "report-chamfer-wider-than-a-round-the-edge-ends-on.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b2"].clone()).unwrap();
+    for contract in [Contract::Closed, Contract::Proved] {
+        for ordered in [false, true] {
+            let (b, _) = Body::from_record(&record, true).unwrap();
+            let e = nearest_edge(&b, [14.0, 7.906_404_014_109_142_5, 29.0]);
+            let options = BlendOptions {
+                contract,
+                ..BlendOptions::default()
+            };
+            let made = if ordered {
+                let order = b.own_order();
+                blend_ordered(
+                    &b,
+                    &order,
+                    Blend::Chamfer,
+                    &[e],
+                    &[1.9],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            } else {
+                blend_with(
+                    &b,
+                    Blend::Chamfer,
+                    &[e],
+                    &[1.9],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            }
+            .unwrap();
+            assert!(!made.made.is_empty(), "{contract:?} ordered {ordered}");
+            assert!(
+                rel(volume(&b), V) < 1e-9,
+                "{contract:?} ordered {ordered}: {}",
+                volume(&b)
+            );
+        }
+    }
 }
 
 /// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
@@ -13093,6 +13220,37 @@ fn a_pocket_floor_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() 
             .collect();
         let before = b.volume(1e-10).unwrap();
         chamfer_sides(&b, &picks, &along, 1.0, ChamferSecond::Distance(0.5))
+            .unwrap_or_else(|e| panic!("{case}: the floor does not chamfer: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        seen.push((b.counts().unwrap(), b.volume(1e-10).unwrap() - before));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the counts");
+    assert!(
+        (seen[0].1 - seen[1].1).abs() <= bound,
+        "added {} and {}",
+        seen[0].1,
+        seen[1].1
+    );
+}
+
+/// #23833's plate with its floor loop chamfered 1 on both sides by `blend` (an equal chamfer):
+/// with the seam at 35.13 degrees the 0.70 mm piece between it and the pocket's corner is
+/// shorter than the chamfer reaches, and the seam split is joined and turned off the chain
+/// before the chamfer, as for the round and the unequal chamfer (solidcore#3474 gave the equal
+/// chamfer the seam pass). Both build a valid solid with the same counts and add the same
+/// volume (within the bound of the round's test above).
+#[test]
+fn a_pocket_floor_equal_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
+    let mut seen = Vec::new();
+    for seam in [35.13, 180.0] {
+        let case = format!("the boss's seam at {seam} degrees");
+        let (b, picks) = pocket_with_boss(-15.0, seam);
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Chamfer, &picks, &[1.0], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("{case}: the floor does not chamfer: {e:?}"));
         assert!(b.is_manifold_solid().unwrap(), "{case}");
         let report = b.check(CheckLevel::All).unwrap();
