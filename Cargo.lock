@@ -6214,6 +6214,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-bookmarks",
  "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
@@ -6239,6 +6240,15 @@ dependencies = [
 [[package]]
 name = "solidcraft-3dx-client"
 version = "0.54.0"
+
+[[package]]
+name = "solidcraft-bookmarks"
+version = "0.54.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "solidcraft-cadmpeg"
@@ -6391,6 +6401,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-derive",
@@ -6918,6 +6929,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-control-egui",
