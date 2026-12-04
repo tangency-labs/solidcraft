@@ -1562,12 +1562,17 @@ fn a_turned_views_rules_are_kept() {
     assert_eq!(why(&parent_turned), format!("view {}: a view lined up with its parent: its parent isn't turned", ids::encode(right)));
 
     view_mut(&mut d, top).rotation = 45.0;
-    let refusal = "not supported yet: a section, auxiliary or detail view of a turned view";
+    let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
     for kind in [section(top), auxiliary(top, [1.0, 0.0])] {
         let mut made = d.clone();
         let child = add(&mut made, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());
         assert_eq!(why(&made), format!("view {}: {refusal}", ids::encode(child)));
     }
+    // A view looking along a reference draws its side on the parent's paper too, as an auxiliary view does.
+    let mut looking = d.clone();
+    let kind = ViewKind::Looking { parent: top, toward: [1.0, 0.0], look: [0.0, 0.0, -1.0] };
+    let child = add(&mut looking, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());
+    assert_eq!(why(&looking), format!("view {}: {refusal}", ids::encode(child)));
     for kind in [projected(top, ProjectedSide::Left), pictorial(top, Diagonal::AboveLeft)] {
         let mut made = d.clone();
         add(&mut made, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());

@@ -549,6 +549,10 @@ answered within 60 seconds (3600 seconds for `engine.batch`) is replied to with
 `{"ok": false, "running": true, "error": "timeout: … is still running …"}`. The same 16 MiB line
 limit applies to the MCP server.
 
+A connection the app has no operating-system thread for (that process has reached its thread
+limit) is refused the same way, with `{"ok": false, "error": "no thread to serve this connection:
+try again"}`, its request unrun: send the call again later (#26214).
+
 A timed-out request has not failed: it is still running in the app, and a change still applies
 when it finishes (a long fillet, say), so don't simply send it again. The timeout's text says
 what it still does: a request that only reads (`ui.inspect`, `document.inspect`, an inspection
@@ -954,6 +958,37 @@ closes or is saved (#21184):
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which
   writes no file), or quitting the app, which closes the connection instead.
 
+A client that keeps its own copy of the design can ask which features changed, so that it reads
+only those (#25222). It subscribes with `{"changes": true}`, and each of its `design.changed`
+lines then also carries `changes`:
+
+```text
+{"id":1,"method":"control.subscribe","params":{"changes":true},"token":"…"}
+→ {"id":1,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":3}}
+{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"changes":{"since":3,"features":{"created":[{"id":12,"component":3}],"changed":[{"id":7,"component":0}],"deleted":[{"id":9,"component":3}]}}}}
+```
+
+- `since` is the revision the changes are counted from: the last one this connection was told
+  of.
+- `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
+  timeline order, deleted in the order the features had. Read each named feature with
+  `timeline.inspect`.
+- Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
+  for the root. A deleted feature carries the component it was in.
+- A feature is changed when its definition changed, or a parameter value it reads. A feature
+  moved to another component is changed, and carries its new component. A feature that only
+  rebuilds, because a feature before it changed, is not listed. Neither is a feature that only
+  moved in the timeline, nor a move of the rollback marker.
+- A line may carry three empty lists: the design changed in a way no feature definition shows,
+  such as what is shown or hidden.
+- `features` is the only kind of change in `changes` for now. Later versions may add other kinds
+  beside it. A client must ignore a kind it does not know.
+- `changes` is null when the app does not know the changes: the line names another design (a
+  tab switched or a design opened), or the connection fell more than 64 revisions behind. The
+  client then reads the design again, for example with `document.export`.
+- An app older than this sends no `changes`, whatever the client asked. A connection that did
+  not ask gets the lines as before.
+
 ### Example: driving a hinge and reading its angle (#17909)
 
 A local tool can set a joint's value and read it back, including after someone moves the joint
@@ -1183,7 +1218,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
