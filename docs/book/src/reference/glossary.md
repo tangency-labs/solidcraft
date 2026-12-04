@@ -346,6 +346,18 @@ A sketch entity that is not a point: a line, an arc, a circle, an ellipse, a spl
 - **Elsewhere:** curve, sketch curve, segment.
 - **For translators:** not an edge of a body.
 
+### datum identifier
+
+A letter designation that names a reference used in a geometrical tolerance specification.
+
+- **In SolidCraft:** `solidcraft_geom::gdt::DatumIdentifier` is a boxed label;
+  `DatumReference::identifier` names a reference in a frame. On a drawing, the **Datum Feature**
+  tool and `drawing.gdt.datum.add` attach one to what a view shows, with its filled triangle
+  (`solidcraft_doc::drawing::gdt::DatumFeature`); a frame's datum letters are those of the
+  drawing's datum features.
+- **Don't use:** construction plane (for the designation).
+- **For translators:** the letters identify the reference; they are not the reference geometry.
+
 ### design
 
 The model that is open in SolidCraft: its timeline, components, bodies, sketches, parameters and
@@ -450,6 +462,18 @@ construction plane.
 - **Elsewhere:** feature, operation.
 - **For translators:** French uses *fonction* for a timeline feature, so "AI features" had to
   become *fonctionnalités IA*. Translate "feature" only in the timeline sense.
+
+### feature control frame
+
+A compartmented indication of a geometrical characteristic, tolerance and any datum references.
+
+- **In SolidCraft:** `solidcraft_geom::gdt::Frame` stores the selected standard and edition,
+  characteristic, tolerance zone, supported modifiers and ordered datum references. It supplies
+  validated text and local geometry below the UI. On a drawing, the **Feature Control Frame** tool
+  and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
+  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`).
+- **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
+- **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
 ### finger joint
 
@@ -720,6 +744,19 @@ overlap are all multi-trims; `frame.multi_trim` sets how one corner of a frame i
 - **Don't use:** cope (one kind of cut it makes), trim on its own.
 - **Elsewhere:** member trim, coping, end fitting.
 - **For translators:** not a sketch's trim of a curve and not a surface trim.
+
+### named selection
+
+A selection kept in the design under a name, so its items can be selected again in one click and
+then hidden, coloured or moved together. It can hold components, bodies, faces, edges and features
+from anywhere in the design. It does not change how the Browser lists them, as a group does.
+
+- **In SolidCraft:** `named_selection.save`, `named_selection.apply`, `named_selection.update`,
+  `named_selection.rename`, `named_selection.delete`, `named_selection.list`; the Named Selections
+  folder in the Browser; the `named_selections` design-file key.
+- **Don't use:** group (that only changes how items are listed), set on its own.
+- **Elsewhere:** saved selection, selection set.
+- **For translators:** a saved choice of items, not the act of selecting.
 
 ### note
 

@@ -1374,3 +1374,172 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
         );
     }
 }
+
+/// #17379: a 40 mm sphere cut flat at z = 10 and x = -17.08, with an R1 fillet on the side flat's
+/// circular rim (creating an R1 torus whose end curves run tangentially into the z = 10 rim and
+/// the short straight edge between the flats), followed by an R1 fillet on the z = 10 closed
+/// tangent chain.
+///
+/// The torus's offset by R1 collapses onto its centre circle (`QuadricKind::Circle`); both ends
+/// of each torus end curve continue into blended edges, so `ball_zone_state` classifies them as
+/// `ClosedPointBall` and `#2403` builds the two exact R1 corner balls about
+/// `C = (-16.08, ±sqrt(19^2 - 16.08^2 - 9^2), 9)`, matching all three edges rounded R1 together.
+#[test]
+fn sphere_cut_flats_chain_over_torus_end_curves_builds_corner_balls() {
+    use solidcore::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+    use solidcore::primitive::api_primitives::create_sphere_no_pole;
+
+    let make_part = |k: &mut Kernel| -> Brep {
+        let sphere = create_sphere_no_pole(k, Point3::ZERO, 20.0).unwrap();
+        let top_cut = create_box(k, Point3::new(-30.0, -30.0, 10.0), 60.0, 60.0, 20.0).unwrap();
+        let b = boolean_difference(k, sphere, top_cut).unwrap();
+        let side_cut = create_box(k, Point3::new(-37.08, -30.0, -30.0), 20.0, 60.0, 60.0).unwrap();
+        boolean_difference(k, b, side_cut).unwrap()
+    };
+
+    let side_arc_edges = |k: &Kernel, b: &mut Brep| -> Vec<EdgeId> {
+        let mut out = Vec::new();
+        for e in get_edges(b).unwrap() {
+            let Some(c) = edge::curve(b, e).unwrap() else {
+                continue;
+            };
+            let ivl = edge::interval(b, e).unwrap();
+            let on_x = [0.0, 0.5, 1.0]
+                .iter()
+                .all(|&t| (c.evaluate_point(k, ivl.evaluate(t)).unwrap().x + 17.08).abs() < 1e-4);
+            let below_top = c.evaluate_point(k, ivl.evaluate(0.5)).unwrap().z < 9.9;
+            if on_x
+                && below_top
+                && edge_bounds_material(b, e).unwrap()
+                && !is_concave_edge(k, b, e).unwrap()
+            {
+                out.push(e);
+            }
+        }
+        out
+    };
+
+    // Baseline: all edges on the two cuts rounded R1 in one fillet.
+    let mut k_all = kernel();
+    let mut b_all = make_part(&mut k_all);
+    let mut all_edges = convex_edges_on_z_plane(&k_all, &mut b_all, 10.0);
+    all_edges.extend(side_arc_edges(&k_all, &mut b_all));
+    round_radius(&mut k_all, &mut b_all, &all_edges, 1.0).unwrap();
+    let v_all = volume(&k_all, &mut b_all);
+
+    // Sequential (#17379): side flat's circular rim R1, then z = 10 closed tangent chain R1.
+    let mut k = kernel();
+    let mut b = make_part(&mut k);
+    let side_rim = side_arc_edges(&k, &mut b);
+    assert!(!side_rim.is_empty(), "side flat circular rim edges");
+    round_radius(&mut k, &mut b, &side_rim, 1.0).unwrap();
+    let top_chain = convex_edges_on_z_plane(&k, &mut b, 10.0);
+    assert!(
+        top_chain.len() >= 4,
+        "short edge + 2 torus end curves + z=10 sphere rim (got {})",
+        top_chain.len()
+    );
+    round_radius(&mut k, &mut b, &top_chain, 1.0)
+        .unwrap_or_else(|e| panic!("z=10 R1 chain over torus end curves failed: {e:?}"));
+
+    assert!(
+        is_manifold_solid(&b).unwrap(),
+        "result is not a manifold solid"
+    );
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "check_brep(Level2): {lines:?}");
+
+    let v_seq = volume(&k, &mut b);
+    let rel = (v_seq - v_all).abs() / v_all;
+    assert!(
+        rel <= 1e-8,
+        "sequential volume {v_seq:.9} vs all-at-once {v_all:.9} (rel {rel:.3e})"
+    );
+
+    // Verify both exact R1 corner ball sphere triangles at C = (-16.08, ±y_c, 9.0):
+    // exactly one face per corner lies on the unit sphere about C within 1e-9 and meets
+    // its neighbouring faces with G1 normal agreement within 1e-4 rad.
+    let y_c = (19.0f64 * 19.0 - 16.08 * 16.08 - 9.0 * 9.0).sqrt();
+    for sign in [-1.0f64, 1.0] {
+        let c = Point3::new(-16.08, sign * y_c, 9.0);
+        let contacts = [
+            Point3::new(-16.08, sign * y_c, 10.0),
+            Point3::new(-17.08, sign * y_c, 9.0),
+            Point3::new(
+                c.x * (20.0 / 19.0),
+                c.y * (20.0 / 19.0),
+                c.z * (20.0 / 19.0),
+            ),
+        ];
+        let mut matched = Vec::new();
+        for f in get_faces(&b).unwrap() {
+            let s = face2::surface(&b, f).unwrap().unwrap();
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let mut surf_off = 0.0f64;
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let uv = dom.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                    let p = s.evaluate_point(&k, uv).unwrap();
+                    surf_off = surf_off.max(((p - c).length() - 1.0).abs());
+                }
+            }
+            if surf_off <= 1e-9 {
+                matched.push((f, surf_off));
+            }
+        }
+        assert_eq!(matched.len(), 1, "one corner ball face at {c:?}");
+        let (f, surf_off) = matched[0];
+        // `curve_crosses_quadric` stops Newton at `EFF_ZERO * (1 + |s|)` rad on major radius ~10.12,
+        // placing the sphere centre within ~2e-11 mm of the analytical centre.
+        assert!(
+            surf_off <= 1e-9,
+            "corner ball at {c:?} surf_off={surf_off:.3e}"
+        );
+        let mut pts = Vec::new();
+        let mut g1_off = 0.0f64;
+        for e in face_edges(&b, f).unwrap() {
+            let v0 = edge::vertex(&b, e).unwrap();
+            let v1 = edge::other_vertex(&b, e, v0).unwrap();
+            for vv in [v0, v1].into_iter().flatten() {
+                pts.push(b.vertex(vv).unwrap().point);
+            }
+            for eu in edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(other) = eu1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                if other == f {
+                    continue;
+                }
+                let os = face2::surface(&b, other).unwrap().unwrap();
+                let uv = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap().clone();
+                let ui = uv.natural_interval();
+                for t in 1..16 {
+                    let w = uv
+                        .evaluate_point(&k, ui.evaluate(f64::from(t) / 16.0))
+                        .unwrap();
+                    let at = Point2::new(w.x, w.y);
+                    let q = os.evaluate_point(&k, at).unwrap();
+                    let n = os
+                        .evaluate_normal(&k, at, Side::Right, Side::Right)
+                        .unwrap()
+                        .unitize()
+                        .unwrap();
+                    let radial = (q - c).unitize().unwrap();
+                    g1_off = g1_off.max(n.cross(radial).length());
+                }
+            }
+        }
+        // Each contact vertex lies within twice the 40 mm body's fillet curve tolerance (~1e-5)
+        // of the analytical triple-tangency point, while the sphere patch itself is exact (<= 1e-9).
+        for w in &contacts {
+            assert!(
+                pts.iter().any(|p| p.distance(*w) <= 2e-5),
+                "corner ball at {c:?} missing contact {w:?}; verts={pts:?}"
+            );
+        }
+        // On a radius-1 sphere, a ~1e-5 curve intersection offset shifts normals by Δs / r ~ 2.4e-5 rad.
+        assert!(g1_off <= 1e-4, "corner ball at {c:?} g1_off={g1_off:.3e}");
+    }
+}

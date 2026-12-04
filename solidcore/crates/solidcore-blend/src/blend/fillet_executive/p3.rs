@@ -134,6 +134,19 @@ fn caught_but_refusal(result: Result<()>) -> Result<Result<()>> {
 
 /// [`failure`] keeping `cause`, the error of the stage that failed (guide rule 6, #13790):
 /// the same operation, phrase and status.
+/// (not the fork's, solidcraft#25137) Whether `e`, or an error it was caused by, is a rail's
+/// trim whose ends passed each other ([`BlendFailure::RailEndsCross`]).
+fn rail_ends_crossed(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(e) = at {
+        if matches!(e.blend_failure(), Some(BlendFailure::RailEndsCross { .. })) {
+            return true;
+        }
+        at = e.cause();
+    }
+    false
+}
+
 fn failure_after(cause: SolidError) -> SolidError {
     keeping_cause(failure(), cause)
 }
@@ -3169,6 +3182,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
             if let Err(stage) = caught(access.geometry_calculate(k, solver, self))? {
+                // Not upstream (#18506): a round refused as larger than its faces where its
+                // trace found no point (noted with `FilletErrorType::NoRoom` by the access)
+                // keeps that refusal
+                if self.error.code == FilletErrorType::NoRoom as i32
+                    && matches!(stage.blend_failure(), Some(BlendFailure::NoRoom(_)))
+                {
+                    return Err(failure_after(stage));
+                }
                 return self.record_solver_failure(
                     access.geometry_edge(solver)?,
                     10,
@@ -3689,6 +3710,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let refused = self.record_no_room(
                 NoRoomReason::RailLeavesFace,
                 "Fillet Error: two rounds meet at a corner past the boundary of the face they both roll on (the blend is larger than the face allows)",
+            );
+            self.error.edge = Some(edge);
+            return refused;
+        }
+        // (not the fork's, solidcraft#25137) no corner past its face, but the corners at the
+        // blend's two ends cut its rail back past each other: no room, with the fit the access
+        // noted where the corners give one (`BlendFailure::RailEndsCross`)
+        if rail_ends_crossed(&failed) {
+            let refused = self.record_no_room(
+                NoRoomReason::CornersTakeWholeEdge,
+                "Fillet Error: the blend's corners take the whole of its edge: where they cut its rail back, the rail's ends pass each other (the blend is larger than its edge allows)",
             );
             self.error.edge = Some(edge);
             return refused;

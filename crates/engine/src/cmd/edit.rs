@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::brep::{Loop, OrientedEdge};
 use solidcraft_doc::drawing::{self, Drawing};
-use solidcraft_doc::{Document, Feature, FeatureKind};
+use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
@@ -385,6 +385,7 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
+    s.trim_step_evaluations();
     reply("edit.undo", crate::schema::edit::UndoResult { undone: label, param_warnings: Vec::new() })
 }
 
@@ -395,6 +396,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
+    s.trim_step_evaluations();
     reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
 }
 
@@ -470,8 +472,18 @@ fn nothing(s: &Session, what: &str) -> EngineError {
 /// drawing the design had as it is now: each part's steps are undone in that part only. Neither
 /// opens or closes a drawing: a drawing's steps are taken while it is open, and the model's with a
 /// drawing open or not.
-fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
-    let was = Snapshot { part: snap.part, section: snap.section.as_ref().map(|_| s.section_state()), ..Snapshot::of(s, &snap.label) };
+fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
+    // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
+    // undoing it again) takes the results it has.
+    let was = Snapshot {
+        part: snap.part,
+        section: snap.section.as_ref().map(|_| s.section_state()),
+        evaluated: if snap.part.is_none() { s.model.kept_evaluation() } else { None },
+        ..Snapshot::of(s, &snap.label)
+    };
+    // And the step's own, offered to the evaluation that takes the session there (`execute`
+    // takes the offer back once it has run).
+    let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
     let mut snap = match snap.part {
         Some(id) => Snapshot {
             doc: drawing_from(&s.doc, &snap.doc, id),
@@ -534,6 +546,9 @@ fn go_to(s: &mut Session, snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.last_capture_state = snap.last_capture_state;
     s.visibility = snap.visibility;
     s.clear_selection();
+    if let Some(kept) = &offered {
+        s.model.offer(kept);
+    }
     // A new document is evaluated by `execute`, and a drawing's change evaluates nothing.
     if display_only {
         s.refresh_display();
@@ -1942,6 +1957,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    // An Endplate Connector's mark, variant and ends are checked against the other types and the
+    // model by its command, so only a redefine changes them.
+    if let (
+        FeatureKind::FrameEndPlate { mark, variant, ends, .. },
+        FeatureKind::FrameEndPlate { mark: new_mark, variant: new_variant, ends: new_ends, .. },
+    ) = (&f.kind, &nf.kind)
+        && (mark != new_mark || variant != new_variant || ends != new_ends)
+    {
+        return Err(bad(cmd, "an Endplate Connector's mark, variant and ends change with timeline.redefine"));
+    }
     // A modelled thread of a design saved before modelled threads set their face to the thread's
     // size keeps its face as drawn until it is edited: an edit that changes the Thread or the
     // tapped Hole makes it as one made now, at the thread's size. No edit sets the mark.
@@ -2227,19 +2252,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
     keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
-    let copy_sources_of = |kind: &FeatureKind| match kind {
-        FeatureKind::Pattern { bodies, components, occurrences, join, .. }
-            if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() && (!*join || bodies.len() == 1) =>
-        {
-            Some(solidcraft_doc::plain(bodies))
-        }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
-        FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
-        _ => None,
-    };
-    let copy_sources = copy_sources_of(&nf.kind);
+    let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        copy_sources_of(&f.kind)
+        super::features::copy_sources_of(&f.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()
@@ -2383,7 +2398,7 @@ fn sets_path(set: &Value, path: &str) -> bool {
 /// Complete a partial script pick without changing the stored selection type or reinterpreting
 /// an existing index-and-point pair. Unlike Measure, selection keeps the exact face/edge index:
 /// it must not merge a cylinder's patches or a circular rim's arcs into a different item.
-fn selection_item(s: &Session, value: Value) -> Result<Sel> {
+pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
     let (face, PartialPick { body, index, point }) = match read_item(value).map_err(|e| bad("select.set", e))? {
         SelectItem::Exact(sel) => return Ok(sel),
         SelectItem::Pick { face, pick } => (face, pick),
@@ -2441,7 +2456,7 @@ pub(crate) fn listed_bodies(shown: impl Iterator<Item = Sel>) -> Option<Vec<Sel>
     (listed.len() <= MAX_SELECTION).then_some(listed)
 }
 
-fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let items = p.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
     if items.len() > MAX_SELECTION {
         return Err(bad("select.set", "too many items"));
@@ -3017,7 +3032,11 @@ fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, 
 /// Features that worked in `before` and fail in `after`: (name, error). When `include_left_out`
 /// is true, body patterns that newly leave out a source body they copied before are reported too
 /// (so a timeline reorder cannot silently drop pattern copies with a warning and zero errors).
-fn newly_broken(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, include_left_out: bool) -> Vec<(String, String)> {
+pub(super) fn newly_broken(
+    before: &solidcraft_doc::Model,
+    after: &solidcraft_doc::Model,
+    include_left_out: &dyn Fn(u64) -> bool,
+) -> Vec<(String, String)> {
     after
         .results
         .iter()
@@ -3026,7 +3045,7 @@ fn newly_broken(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, i
             if let Some(e) = r.error.clone() {
                 return Some((r.name.clone(), e));
             }
-            if !include_left_out || r.skipped {
+            if !include_left_out(r.id) || r.skipped {
                 return None;
             }
             let prev_left = prev.state.pattern_left_out(r.id);
@@ -3062,8 +3081,12 @@ fn newly_broken_in_history_with_left_out(
     after: &solidcraft_doc::Model,
     include_left_out: bool,
 ) -> Vec<(String, String)> {
+    // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
+    // plates it hasn't, not copies a pattern dropped.
+    let include_left_out =
+        |id: u64| include_left_out && !after_doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. }));
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
-        return newly_broken(before, after, include_left_out);
+        return newly_broken(before, after, &include_left_out);
     }
     let whole = |doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model| {
         let mut doc = doc.clone();
@@ -3079,10 +3102,10 @@ fn newly_broken_in_history_with_left_out(
     // history before it needn't be built again (#9917: each build ran every boolean after the
     // marker, half a minute on a large design).
     let after = whole(after_doc, after);
-    if after.results.iter().all(|r| r.error.is_none() && (!include_left_out || r.state.pattern_left_out(r.id).is_empty())) {
+    if after.results.iter().all(|r| r.error.is_none() && (!include_left_out(r.id) || r.state.pattern_left_out(r.id).is_empty())) {
         return Vec::new();
     }
-    newly_broken(&whole(before_doc, before), &after, include_left_out)
+    newly_broken(&whole(before_doc, before), &after, &include_left_out)
 }
 
 /// Whether `after_doc` differs from `before_doc` only in sketch constraints and dimensions (and
@@ -3405,6 +3428,11 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             solidcraft_doc::FilletStyle::Spline { .. } => {
                 for (i, (key, _)) in keys.iter_mut().enumerate().skip(1) {
                     *key = format!("fillet.control.{i}");
+                }
+            }
+            solidcraft_doc::FilletStyle::TwoDistance { .. } => {
+                if let Some((key, _)) = keys.get_mut(1) {
+                    *key = "fillet.distance2".into();
                 }
             }
             solidcraft_doc::FilletStyle::Constant | solidcraft_doc::FilletStyle::Chord | solidcraft_doc::FilletStyle::Curvature => {}
@@ -3757,6 +3785,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "plastic.snap_fit"
                 | "plastic.rest"
                 | "frame.end_cap"
+                | "frame.end_plate"
                 | "frame.rotate_member"
                 | "frame.gusset"
                 | "frame.member"
@@ -3884,6 +3913,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
+    }
+    // An edit keeps the stored `grow`.
+    if let FeatureKind::DeleteFace { grow, .. } = &old.kind
+        && cid == "face.delete"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("grow").or_insert_with(|| json!(grow));
     }
     if let FeatureKind::Thread { continuous_flanks, .. } = &old.kind
         && cid == "solid.thread"
@@ -4063,11 +4099,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Cone { .. }
     ) && params.get("participants").is_none()
         && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+    // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
+    // touches: the old participants are no scope of its, and none are kept.
+    let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
+        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty());
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("participants").or_insert_with(|| json!(old.participants));
+        let kept = if all_touched { json!([]) } else { json!(old.participants) };
+        parameters.entry("participants").or_insert(kept);
     }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
@@ -4090,9 +4131,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = kept.clone().unwrap_or_default();
     trial.model.keep(Some(shared.clone()));
     trial.active_component = old.component;
-    if let FeatureKind::FrameEndCap { ends, .. } = &old.kind
-        && let Some(anchor) = ends.first().and_then(|e| super::sketch::face::anchor(&e.plane))
-    {
+    let first_end = match &old.kind {
+        FeatureKind::FrameEndCap { ends, .. } => ends.first().map(|e| &e.plane),
+        FeatureKind::FrameEndPlate { ends, .. } => ends.first().map(|e| &e.plane),
+        _ => None,
+    };
+    if let Some(anchor) = first_end.and_then(super::sketch::face::anchor) {
         trial.active_occurrence_path = (!anchor.author_path.is_empty()).then(|| anchor.author_path.clone());
     }
     if let FeatureKind::FrameGusset { supports, .. } = &old.kind
@@ -4116,6 +4160,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // feature leaves auxiliary history after the rewritten original.
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = true;
+        // An Endplate Connector lets go of its ends and mark here, so its constructor doesn't
+        // take them for another's; [`keep_end_plate_ends`] gives them back.
+        if let FeatureKind::FrameEndPlate { ends, mark, .. } = &mut slot.kind {
+            ends.clear();
+            mark.clear();
+        }
     }
     trial.doc_mut().marker = Some(idx + 1);
     trial.refresh();
@@ -4235,13 +4285,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *sketch = Some(*before);
         *profiles = picked.clone();
     }
-    // An old design's Join To Object keeps the body it runs to apart through an edit (#8151).
-    // An edit that says otherwise (the dialog's choice) changes it. An edit that makes a Join
-    // To Object out of an extrude that had none takes the new rule (#19671): what the old
-    // extent had to say about the body it runs to was about nothing.
-    if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind)
-        && (after.to.is_some() || after.to2.is_some())
+    // A Join To Object keeps its rule for the bodies it runs to through an edit that doesn't
+    // say: an older design's still joins them whatever its targets say (#6424), and one from
+    // before #6424 still leaves them apart (#8151). Either side can run to one: `to`, or the
+    // second side's `to2` (#24929).
+    if let (
+        FeatureKind::Extrude { extent: before, operation: Operation::Join, .. },
+        FeatureKind::Extrude { extent: after, operation: Operation::Join, .. },
+    ) = (&old.kind, &mut new.kind)
         && (before.to.is_some() || before.to2.is_some())
+        && (after.to.is_some() || after.to2.is_some())
         && params.get("to_body_apart").is_none()
     {
         after.to_body_apart = before.to_body_apart;
@@ -4331,7 +4384,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Vec<_>>();
             Some((names, removed))
         }
-        _ => None,
+        _ => keep_end_plate_ends(&old, &mut new, &params, &r, &trial.doc.reserved_body_names).map_err(|e| bad(cmd, e))?,
     };
     if let Some((_, removed)) = &cap_names {
         trial.doc_mut().reserved_body_names.extend(removed.iter().cloned());
@@ -4456,9 +4509,95 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         rolled_back,
         warning,
         note,
+        // The ends an Endplate Connector's constructor left out, and why.
+        left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
+}
+
+/// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is
+/// given, each kept end (the same member line and face) its number unless one is given, and its
+/// stored names in that end's slots (2·i for its plate, 2·i + 1 for its face plate). A new end is
+/// numbered past every number the type has. The stored names and the removed ends' names, as a
+/// cap's (`None` for another feature), or why the numbers clash.
+fn keep_end_plate_ends(
+    old: &Feature,
+    new: &mut Feature,
+    params: &Value,
+    made: &Value,
+    reserved: &std::collections::BTreeSet<String>,
+) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, String> {
+    let (FeatureKind::FrameEndPlate { mark: was, ends: before, .. }, FeatureKind::FrameEndPlate { mark, ends: after, .. }) =
+        (&old.kind, &mut new.kind)
+    else {
+        return Ok(None);
+    };
+    if params.get("mark").is_none() {
+        mark.clone_from(was);
+    }
+    // The picks the constructor kept, in order: whether each was given a number.
+    let left_out: Vec<u64> =
+        made.get("left_out").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("index").and_then(Value::as_u64)).collect();
+    let picks = params.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let given: Vec<bool> = picks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !left_out.contains(&(*i as u64)))
+        .map(|(_, p)| p.get("number").is_some_and(|n| !n.is_null()))
+        .collect();
+    let given = |k: usize| given.get(k).copied().unwrap_or(false);
+    let key = |e: &solidcraft_doc::end_plate::End| (e.member.clone(), super::sketch::face::anchor(&e.plane).map(|a| a.target.key()));
+    let matched: Vec<Option<usize>> = after.iter().map(|e| before.iter().position(|b| key(b) == key(e))).collect();
+    // Past the numbers of removed ends too, whose names are kept back.
+    let prefix = format!("{mark}.");
+    let removed_numbers =
+        reserved.iter().filter_map(|n| n.strip_prefix(&prefix)).filter_map(|n| n.strip_suffix(" FP").unwrap_or(n).parse::<u32>().ok());
+    let mut top = before
+        .iter()
+        .map(|e| e.number)
+        .chain(after.iter().enumerate().filter(|(k, _)| given(*k)).map(|(_, e)| e.number))
+        .chain(removed_numbers)
+        .max()
+        .unwrap_or(0);
+    for (k, (e, m)) in after.iter_mut().zip(&matched).enumerate() {
+        if given(k) {
+            continue;
+        }
+        match m.and_then(|j| before.get(j)) {
+            Some(b) => e.number = b.number,
+            None => {
+                top = top.saturating_add(1);
+                e.number = top;
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(e) = after.iter().find(|e| !seen.insert(e.number)) {
+        return Err(format!("two ends are numbered {}", e.number));
+    }
+    let slot = |k: usize| old.body_names.get(k).cloned().unwrap_or_default();
+    let mut names = Vec::with_capacity(2 * after.len());
+    for (e, m) in after.iter().zip(&matched) {
+        for side in 0..2 {
+            let name = match m.and_then(|j| before.get(j).map(|b| (j, b))) {
+                // A name the mark and number made is made again from the new ones.
+                Some((j, b)) => {
+                    let name = slot(2 * j + side);
+                    let made = name == format!("{was}.{}", b.number) || name == format!("{was}.{} FP", b.number);
+                    if made && (*mark != *was || e.number != b.number) { String::new() } else { name }
+                }
+                None => String::new(),
+            };
+            names.push(name);
+        }
+    }
+    while names.last().is_some_and(String::is_empty) {
+        names.pop();
+    }
+    let removed =
+        (0..before.len()).filter(|j| !matched.contains(&Some(*j))).flat_map(|j| [slot(2 * j), slot(2 * j + 1)]).filter(|n| !n.is_empty()).collect();
+    Ok(Some((names, removed)))
 }
 
 fn dependents(s: &mut Session, p: &Value) -> Result<Value> {

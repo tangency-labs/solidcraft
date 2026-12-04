@@ -253,7 +253,7 @@ fn remap_geo(
         return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
     }
     match g {
-        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
@@ -466,6 +466,11 @@ impl crate::Feature {
                     checked_plane(&end.plane, 0)?;
                 }
             }
+            K::FrameEndPlate { ends, .. } => {
+                for end in ends {
+                    checked_plane(&end.plane, 0)?;
+                }
+            }
             K::FrameTrim { to, .. } => {
                 for target in to {
                     match target {
@@ -585,6 +590,11 @@ impl crate::Feature {
                 }
             }
             K::FrameEndCap { ends, .. } => {
+                for end in ends {
+                    remap_plane(&mut end.plane, ids, bodies, 0, placements)?;
+                }
+            }
+            K::FrameEndPlate { ends, .. } => {
                 for end in ends {
                     remap_plane(&mut end.plane, ids, bodies, 0, placements)?;
                 }

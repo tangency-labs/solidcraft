@@ -453,6 +453,29 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
+/// plate, all build, to the volume the same threads have with continuous flanks. Through 11 mm
+/// the first groove leaves a face SMLib finds no point inside, and setting a later hole's wall to
+/// size asks for a point inside that wall alone.
+#[test]
+fn flat_flank_threads_on_holes_beside_each_other_all_build() {
+    let build = |continuous: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 90, "width": 30, "height": 11, "body_name": "Plate"}));
+        for x in [10.0, 30.0, 50.0, 70.0] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 10, -1], "radius": 2, "height": 13, "operation": "cut", "targets": ["Plate"]}));
+        }
+        for x in [12.0, 32.0, 52.0, 72.0] {
+            run(&mut s, "solid.thread", json!({"face": [x, 10, 5], "designation": "M4x0.7", "modeled": true, "continuous_flanks": continuous}));
+        }
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{e:?}"))).collect();
+        assert!(errors.is_empty(), "continuous flanks {continuous}: {errors:?}");
+        exact_volume(&s, "Plate")
+    };
+    let (flat, continuous) = (build(false), build(true));
+    assert!((flat - continuous).abs() < 1e-6 * continuous, "{flat} vs {continuous} mm3");
+}
+
 const SIZES: [(f64, f64); 9] = [(3.0, 0.5), (4.0, 0.7), (5.0, 0.8), (6.0, 1.0), (8.0, 1.25), (10.0, 1.5), (12.0, 1.75), (16.0, 2.0), (20.0, 2.5)];
 
 fn assert_tapped_depth(state: &solidcraft_doc::ModelState, entry: Vec3, inward: Vec3, offset: f64, depth: f64) {

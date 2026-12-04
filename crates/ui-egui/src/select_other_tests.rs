@@ -1547,3 +1547,215 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     assert!(rect.contains(deep_group), "deep group row must stay inside popup: {deep_group:?} vs {rect:?}");
     assert!(rect.contains(deep_leaf), "deep leaf row must stay inside popup: {deep_leaf:?} vs {rect:?}");
 }
+
+/// Screen point of a harness `ui.at` reply.
+fn pos(at: &Value) -> egui::Pos2 {
+    egui::pos2(at[0].as_f64().unwrap_or_default() as f32, at[1].as_f64().unwrap_or_default() as f32)
+}
+
+/// A finger (or, with `pen`, a pen the platform names) pressed at `from`, held still past the
+/// hold, moved to `to` and lifted there, as touch events with the pointer egui makes of them.
+/// Returns whether a selection box was showing while it moved.
+fn hold_still(h: &mut Harness, from: egui::Pos2, pen: bool) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+    let mut down = vec![egui::Event::PointerMoved(from), button(from, true)];
+    if pen {
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent::new(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Down, from, 0.0));
+        let _ = h.app.pointers.begin_frame(frame, &[]);
+    } else {
+        down.push(touch(egui::TouchPhase::Start, from));
+    }
+    h.frame_with(down);
+    h.frames(45);
+}
+
+fn lift_hold(h: &mut Harness, at: egui::Pos2, pen: bool) {
+    let mut events = vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        egui::Event::PointerGone,
+    ];
+    if !pen {
+        events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::End,
+            pos: at,
+            force: None,
+        });
+    }
+    h.frame_with(events);
+    h.frames(2);
+}
+
+fn hold_then_drag(h: &mut Harness, from: egui::Pos2, to: egui::Pos2, pen: bool) -> bool {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+    hold_still(h, from, pen);
+    let mut boxed = false;
+    for k in 1..=8 {
+        let at = from + (to - from) * (k as f32 / 8.0);
+        let mut moved = vec![egui::Event::PointerMoved(at)];
+        if !pen {
+            moved.push(touch(egui::TouchPhase::Move, at));
+        }
+        h.frame_with(moved);
+        boxed |= h.app.viewport.boxsel.is_some();
+    }
+    let mut up = vec![button(to, false), egui::Event::PointerGone];
+    if !pen {
+        up.push(touch(egui::TouchPhase::End, to));
+    }
+    h.frame_with(up);
+    h.frames(2);
+    boxed
+}
+
+#[test]
+fn armed_hold_yields_to_a_second_finger_pan() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, _) = around_both_lines(&mut h);
+    hold_still(&mut h, from, false);
+    assert!(super::holding(&h.app));
+    let touch = |id, phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+    let second = from + egui::vec2(60.0, 0.0);
+    h.frame_with(vec![touch(2, egui::TouchPhase::Start, second)]);
+    let before = h.app.cam;
+    let delta = egui::vec2(24.0, 16.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(from + delta),
+        touch(1, egui::TouchPhase::Move, from + delta),
+        touch(2, egui::TouchPhase::Move, second + delta),
+    ]);
+    assert_ne!(h.app.cam, before, "a second finger still pans after a stationary hold");
+    h.frame_with(vec![touch(2, egui::TouchPhase::End, second + delta)]);
+    lift_hold(&mut h, from + delta, false);
+    assert!(!super::is_open(&h.app), "ending the pan does not open Select Other");
+    assert!(!h.app.session.has_selection());
+}
+
+#[test]
+fn armed_hold_cannot_click_a_tool_started_after_the_hold() {
+    let (mut h, at) = two_lines();
+    h.app.preferences.touchscreen_navigation = true;
+    let at = pos(&at);
+    hold_still(&mut h, at, false);
+    assert!(super::holding(&h.app));
+    h.app.tool = crate::tools::Tool::for_command("sketch.line");
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.pts.len()), Some(0));
+    lift_hold(&mut h, at, false);
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.pts.len()), Some(0), "the old hold does not click the new tool");
+    assert!(!super::is_open(&h.app));
+}
+
+#[test]
+fn armed_hold_cancelled_with_its_pen_tool_does_not_open_the_list() {
+    let (mut h, at) = two_lines();
+    h.app.tool = crate::tools::Tool::for_command("sketch.line");
+    h.frames(2);
+    let at = pos(&at);
+    hold_still(&mut h, at, true);
+    assert!(super::holding(&h.app));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.tool.is_none());
+    lift_hold(&mut h, at, true);
+    assert!(!super::is_open(&h.app), "Escape also cancels the tool's armed hold");
+}
+
+#[test]
+fn armed_hold_with_a_closed_pick_dialog_does_not_open_the_list() {
+    let (mut h, at) = two_lines();
+    h.app.dialog = crate::dialogs::Dialog::for_command(&h.app, "solid.extrude");
+    assert!(h.app.dialog.as_ref().is_some_and(|dialog| dialog.wants_picks()));
+    h.frames(2);
+    let at = pos(&at);
+    hold_still(&mut h, at, true);
+    assert!(super::holding(&h.app));
+    h.app.dialog = None;
+    h.frames(2);
+    lift_hold(&mut h, at, true);
+    assert!(!super::is_open(&h.app), "closing the dialog also cancels its armed hold");
+}
+
+/// A move reported with the lift ends the hold without opening Select Other at its old point.
+#[test]
+fn armed_hold_moved_on_lift_does_not_open_select_other() {
+    for pen in [false, true] {
+        let (mut h, at) = two_lines();
+        h.app.preferences.touchscreen_navigation = true;
+        let from = pos(&at);
+        hold_still(&mut h, from, pen);
+        assert!(super::holding(&h.app));
+        lift_hold(&mut h, from + egui::vec2(30.0, 20.0), pen);
+        assert!(!super::is_open(&h.app), "a moved hold must not open Select Other on lift, pen={pen}");
+    }
+}
+
+/// Screen corners of a box, top left to bottom right, around both of [`two_lines_apart`]'s lines.
+fn around_both_lines(h: &mut Harness) -> (egui::Pos2, egui::Pos2) {
+    let ends: Vec<egui::Pos2> = [0.0, 15.0, 25.0, 40.0].iter().map(|x| pos(&h.call("ui.at", json!({"sketch":[x, 10.0]}))["result"])).collect();
+    let r = egui::Rect::from_points(&ends).expand(15.0);
+    (r.left_top(), r.right_bottom())
+}
+
+/// A finger held still opens the list when it lifts, not while it is down, so that it can still
+/// move on to a selection box.
+#[test]
+fn a_finger_held_still_opens_the_list_when_it_lifts() {
+    let (mut h, at) = two_lines();
+    h.app.preferences.touchscreen_navigation = true;
+    let p = pos(&at);
+    hold_then_drag(&mut h, p, p, false);
+    assert!(crate::select_other::is_open(&h.app), "the lift opened Select Other");
+    assert!(labels(&h).len() >= 2, "{:?}", labels(&h));
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}
+
+/// A finger held still and then moved draws a selection box from where it was held, and the view
+/// does not turn with it, though a finger's plain drag does.
+#[test]
+fn a_finger_held_then_moved_box_selects_instead_of_turning_the_view() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, to) = around_both_lines(&mut h);
+    let cam = h.app.cam;
+    assert!(hold_then_drag(&mut h, from, to, false), "a selection box showed");
+    assert_eq!(h.app.cam, cam, "the view did not turn");
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
+}
+
+/// The pen does the same inside a sketch tool: held still and then moved, it box-selects and the
+/// Line tool places nothing.
+#[test]
+fn a_pen_held_then_moved_in_the_line_tool_box_selects_and_draws_nothing() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.tool = crate::tools::Tool::for_command("sketch.line");
+    h.frames(2);
+    let (from, to) = around_both_lines(&mut h);
+    let before = h.app.session.doc.to_json();
+    assert!(hold_then_drag(&mut h, from, to, true), "a selection box showed");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0), "the Line tool placed no point");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing was drawn");
+    assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
+    // Lifted still, the hold is the tool's click: the list doesn't open over a tool.
+    hold_then_drag(&mut h, from, from, true);
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the lift placed the line's first point");
+}
+
+/// A held finger released outside the view cancels its selection box, like a mouse drag.
+#[test]
+fn a_finger_hold_box_released_outside_the_view_cancels() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, _) = around_both_lines(&mut h);
+    let to = egui::pos2(h.app.viewport.rect.unwrap().right() + 20.0, from.y + 40.0);
+    assert!(hold_then_drag(&mut h, from, to, false));
+    assert!(h.app.session.selection.is_empty(), "an outside release must not select the enclosed lines");
+    assert!(h.app.viewport.boxsel.is_none());
+}

@@ -337,6 +337,12 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("UI text", &[("error", t.error), ("warning", t.warning), ("text", t.text)], &[("panel", t.panel)]),
         // Every axis drawn: origin, view triad, navigator, Move gizmo… (one set, #976).
         group("axes", &[("axis_x", t.axis_x), ("axis_y", t.axis_y), ("axis_z", t.axis_z)], &[("viewport_top", t.viewport_top)]),
+        // The Properties window's principal axes, also labelled (#24488).
+        group(
+            "principal axes",
+            &[("principal_axis_1", t.principal_axis_1), ("principal_axis_2", t.principal_axis_2), ("principal_axis_3", t.principal_axis_3)],
+            &[("viewport_top", t.viewport_top)],
+        ),
         group(
             "assembly Move",
             &[("joint_manipulator", t.joint_manipulator), ("joint_axis", t.joint_axis)],
@@ -647,6 +653,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
     ("hover_edge_lit", "hover highlight"),
+    ("hover_feature_edge", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),

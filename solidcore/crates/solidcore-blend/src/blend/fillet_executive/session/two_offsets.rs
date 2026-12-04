@@ -403,8 +403,19 @@ impl FilletSession<'_> {
                     TANGENCY,
                 )?
             };
-            if chamfer.is_some() {
-                self.objects.solver_mut(solver)?.base_mut().chamfer = chamfer;
+            if let Some(definition) = chamfer {
+                let retained = self.objects.solver_mut(solver)?;
+                if let super::SolverObject::ConstantRadius(cr) = retained {
+                    // The surfaces already carry the signed offsets from the edge sector.
+                    // The tracer takes lengths and the normal directions towards their centre.
+                    for (r, side) in cr.fillet_radii.iter_mut().zip(&mut cr.solver.orientations) {
+                        if *r < 0.0 {
+                            *r = -*r;
+                            *side = -*side;
+                        }
+                    }
+                }
+                retained.base_mut().chamfer = Some(definition);
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -413,8 +424,49 @@ impl FilletSession<'_> {
                 None => self.add_surface_generator(value(OP, generators, index)?)?,
             };
             self.set_solver_generator(solver, generator)?;
+            if value(OP, generators, index)? == FilletSurfaceGenerator::Conic {
+                self.check_conic_room(k, id, solver, r1)?;
+            }
         }
         self.executive.initialized = true;
+        Ok(())
+    }
+
+    /// A conic's rails must stay on their own faces. Use the two-offset fit
+    /// witness on the far boundaries before the blend can remove one of them.
+    fn check_conic_room(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        solver: crate::blend::fillet_geom::p1::FilletSolverId,
+        offset: f64,
+    ) -> Result<()> {
+        use crate::blend::fillet_executive::{FitKind, NoRoomReason};
+        use crate::error::blend::BlendFailure;
+
+        let current = self
+            .objects
+            .solvers
+            .get_mut(solver.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| defect(OP, "the conic solver was just loaded"))?;
+        let Some(fit) =
+            super::fit_size::largest_size_on_its_faces(k, self.objects.target, current, None)?
+        else {
+            return Ok(());
+        };
+        let asked = match fit.kind {
+            FitKind::Scale => 1.0,
+            FitKind::Radius => offset,
+            FitKind::Chord => return Ok(()),
+        };
+        if fit.size < asked {
+            return Err(SolidError::blend_at(
+                OP,
+                BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+                fit.face.map_or(EntityRef::Edge(edge), EntityRef::Face),
+            ));
+        }
         Ok(())
     }
 
@@ -516,7 +568,7 @@ impl FilletSession<'_> {
     /// at the edge for faces that do not make a wedge there (tangent, or folded back other
     /// than a knife edge chamfered at equal distances, which is the chord between the contacts
     /// of the ball of radius the distance), sizes or setbacks that are not finite and
-    /// positive, or two distances that fold on it (one at most the other's `cos(wedge)`);
+    /// positive, or normal offsets that overflow;
     /// [`BlendRefusal::ChamferAngleTooLarge`] for an angle past the wedge's room;
     /// [`BlendFailure::SizeBelowResolution`](crate::error::blend::BlendFailure::SizeBelowResolution)
     /// at the edge for a setback (a distance, or one computed from an angle or a chord at
@@ -594,6 +646,33 @@ impl FilletSession<'_> {
         sizes: &[ChamferSize],
         along: &[crate::topology::FaceId],
     ) -> Result<Vec<[f64; 2]>> {
+        self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Linear)
+    }
+
+    /// Prepare a tangent conic on the rails of two face setbacks.
+    ///
+    /// # Errors
+    /// As for [`Self::prepare_chamfers_along`], or an edge whose offsets cross a support.
+    pub fn prepare_conics_along(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+    ) -> Result<()> {
+        self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Conic)
+            .map(|_| ())
+    }
+
+    fn prepare_sized_offsets(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+        generator: FilletSurfaceGenerator,
+    ) -> Result<Vec<[f64; 2]>> {
+        let conic = generator == FilletSurfaceGenerator::Conic;
         check_lists(OP_ALONG, edges.len(), &[(sizes.len(), false)])?;
         if !(along.is_empty() || along.len() == edges.len()) {
             return Err(SolidError::blend(
@@ -604,7 +683,16 @@ impl FilletSession<'_> {
                 },
             ));
         }
-        let (edges, sizes, along) = self.chamfers_run_on(k, edges, sizes, along)?;
+        let (edges, sizes, along) = if conic {
+            let supports = if along.is_empty() {
+                vec![Along::Support { second: false }; edges.len()]
+            } else {
+                along.iter().copied().map(Along::Face).collect()
+            };
+            (edges.to_vec(), sizes.to_vec(), supports)
+        } else {
+            self.chamfers_run_on(k, edges, sizes, along)?
+        };
         let (edges, sizes, along) = (edges.as_slice(), sizes.as_slice(), along.as_slice());
         let mut wedges = Vec::new();
         let mut between_planes = Vec::new();
@@ -801,7 +889,7 @@ impl FilletSession<'_> {
                 let ChamferSize::Distances([d, d2]) = value(OP_ALONG, sizes, index)? else {
                     return Err(size_invalid(id));
                 };
-                if !(d == d2 && d.is_finite() && d > 0.0) {
+                if conic || !(d == d2 && d.is_finite() && d > 0.0) {
                     return Err(size_invalid(id));
                 }
                 setback_below_resolution(OP_ALONG, id, [d, d2], self.objects.target.tolerance())?;
@@ -856,6 +944,12 @@ impl FilletSession<'_> {
                 asked
             };
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
+            if conic && (r1 <= 0.0 || r2 <= 0.0) {
+                return Err(SolidError::Unsupported {
+                    operation: "two-distance fillet",
+                    reason: "these setbacks put the offset intersection outside the faces' wedge",
+                });
+            }
             first.push(r1);
             second.push(r2);
             chamfers.push(Some(if stationwise {
@@ -865,14 +959,7 @@ impl FilletSession<'_> {
             }));
         }
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
-        self.prepare_two_offsets(
-            k,
-            edges,
-            &first,
-            &second,
-            &[FilletSurfaceGenerator::Linear],
-            &chamfers,
-        )?;
+        self.prepare_two_offsets(k, edges, &first, &second, &[generator], &chamfers)?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
     }

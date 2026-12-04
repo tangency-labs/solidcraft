@@ -2659,6 +2659,37 @@ fn the_status_after_a_dimension_is_in_the_interface_language() {
     crate::dim_view::cancel();
 }
 
+/// A dimension picked on a text's letters is added as a driven one, and the status says why and
+/// where the text is moved instead: Edit Text, whose position takes parameters (#22117).
+#[test]
+fn a_dimension_on_a_text_says_the_text_is_placed_in_edit_text() {
+    crate::i18n::install();
+    let en = solidcraft_ui_text::Locale::for_language("en");
+    let mut h = sketch_with(&[("sketch.text", json!({"text":"I","at":[0,0],"height":10}))], [0., 5.]);
+    // The longest straight edge of the letter, read from the solved sketch.
+    let inspect = h.app.run("sketch.inspect", json!({})).unwrap();
+    let xy = |p: &serde_json::Value| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()];
+    let (a, b) = inspect["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "line" && c["link"].is_string())
+        .map(|c| (xy(&c["start_at"]), xy(&c["end_at"])))
+        .max_by(|(a, b), (c, d)| (b[0] - a[0]).hypot(b[1] - a[1]).total_cmp(&(d[0] - c[0]).hypot(d[1] - c[1])))
+        .expect("the letter I has straight edges");
+    let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+    h.step(&json!({"click":{"world":[mid[0],mid[1],0]}})).unwrap();
+    h.step(&json!({"move":{"world":[mid[0] - 6.,mid[1],0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[mid[0] - 6.,mid[1],0]}})).unwrap();
+    assert!(!crate::dim_view::editing(), "a driven dimension has no value to edit");
+    let sketch = h.app.session.active_sketch.unwrap();
+    let driven = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().filter(|c| c.driven).count();
+    assert_eq!(driven, 1, "{:?}", h.app.status);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), Some(en.text("sketch.dimension_added_driven_text").to_string()));
+    crate::dim_view::cancel();
+}
+
 /// A selected curve of the sketch is not lit where the design has it while a value is typed, as
 /// a selected profile is not.
 #[test]

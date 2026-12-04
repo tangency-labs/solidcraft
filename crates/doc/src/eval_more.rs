@@ -56,17 +56,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // A sketch tangent to a cylinder wall, outside or a bore, takes the wrap (whose
                 // refusals stand): a complete wall, or any other wall face bounded by two arcs and
                 // two lines (#12029); a sketch off the wall and every other face are projected.
-                let result = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
+                let traced = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
                     Ok(at) if solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?.is_some() => {
-                        solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?
+                        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?;
+                        Traced::step(result, &[&mb.traced()])
                     }
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
-                        solidcraft_feature_plastic::emboss::emboss_project_face(&mb.body, hit.face, at, &plane, &regions, signed)?
+                        let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
+                        apply_emboss_pieces(mb.traced(), pieces, signed)?
                     }
                 };
                 if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = ModelBody::new(mb.name, result, mb.feature);
+                    *slot = mb.remade(traced);
                 }
                 return Ok(());
             }
@@ -832,9 +834,10 @@ fn convert_rule(rv: &crate::sheet::RuleValues) -> crate::ConvertRule {
 }
 
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
-/// Recognize chooses them, the faces at `engrave` engravings of Convert's panels: the body
-/// becomes the folded sheet, and the model keeps the sheet. The sheet is the rule's: its
-/// thickness and bends are, whatever the body's.
+/// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
+/// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
+/// Recognize (`keep_body` none) makes the body the folded sheet. Convert makes the sheet a body of
+/// its own and takes the body out, or with `keep_body` keeps it beside the sheet.
 #[allow(clippy::too_many_arguments)]
 fn convert_to_sheet(
     doc: &Document,
@@ -848,6 +851,7 @@ fn convert_to_sheet(
     faces: crate::SheetFaces,
     engrave: &[Vec3],
     direction: &str,
+    keep_body: Option<bool>,
 ) -> Result<()> {
     let mb = st.body(body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let r = doc.sheet_rule(rule.as_deref());
@@ -861,7 +865,17 @@ fn convert_to_sheet(
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
-    let (sheet, solid) = crate::SurfaceSheet::converted(&mb.name, &r.name, &conversion, f.id)?;
+    // Converting, the sheet is a body of its own, whether the body converted is kept or not: the
+    // name the feature keeps for it, else the body's. Recognizing, the body becomes the sheet.
+    let sheet_name = match keep_body {
+        Some(_) => match f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            Some(n) if n == mb.name || st.body(n).is_none() => n.to_string(),
+            Some(n) => super::unique_body_name(st, n),
+            None => mb.name.clone(),
+        },
+        None => mb.name.clone(),
+    };
+    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
@@ -891,8 +905,40 @@ fn convert_to_sheet(
         None => crate::lineage::SheetBefore::found(&mb, &none),
     };
     let lineage = crate::lineage::sheet_lineage(Some(before), &sheet, &solid);
-    if let Some(b) = st.bodies.iter_mut().find(|b| b.name == *body) {
-        replace_traced_sheet_body(b, solid, lineage, &sheet.frames);
+    match keep_body {
+        // Recognize: the body becomes the sheet.
+        None => {
+            if let Some(b) = st.bodies.iter_mut().find(|b| b.name == *body) {
+                replace_traced_sheet_body(b, solid, lineage, &sheet.frames);
+            }
+        }
+        // Convert: the body converted is taken out, and the sheet, a body this feature makes, takes
+        // its place. Kept, the body comes back beside it as a body of its own, a copy whose faces
+        // are named apart from the sheet's: whether the body is kept never changes the sheet's name
+        // or the names of its faces, so the features after this one find the same sheet either way.
+        Some(keep) => {
+            let i = st.bodies.iter().position(|b| b.name == mb.name).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            st.bodies.remove(i);
+            let mut made = mb.clone();
+            made.name = sheet_name;
+            made.feature = f.id;
+            replace_traced_sheet_body(&mut made, solid, lineage, &sheet.frames);
+            st.bodies.insert(i, made);
+            if keep {
+                let name = match f.body_names.get(1).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                    Some(n) if st.body(n).is_none() => n.to_string(),
+                    Some(n) => super::unique_body_name(st, n),
+                    None => super::unique_body_name(st, &mb.name),
+                };
+                let mut tool = ModelBody::traced_new(name, super::moved_copy(&mb, mb.body.clone(), 1), f.id);
+                tool.component = mb.component;
+                tool.transferred = mb.transferred;
+                tool.source_name = mb.source_name.clone();
+                tool.source_transform = mb.source_transform;
+                tool.imported = mb.imported.clone();
+                st.bodies.push(tool);
+            }
+        }
     }
     st.surface_sheets.retain(|s| s.body != sheet.body);
     st.surface_sheets.push(sheet);
@@ -2152,20 +2198,22 @@ pub(super) fn sheet_eval(
         // every face a picked bend joins to them, however thin the body: each is a panel, and
         // the faces picked to engrave are engravings of the panels round them. Recognize alone
         // reads a body that is sheet metal already, one side of it.
-        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction } => {
+        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
             let engrave: Vec<Vec3> = engrave.iter().map(|p| p.0).collect();
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, crate::SheetFaces::AllBut(&skip), &engrave, direction)
+            let faces = crate::SheetFaces::AllBut(&skip);
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction } => {
+        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
             let picked: Vec<Vec3> = std::iter::once(face.0).chain(faces.iter().map(|p| p.0)).collect();
             let engrave: Vec<Vec3> = engrave.iter().map(|p| p.0).collect();
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, crate::SheetFaces::Picked(&picked), &engrave, direction)
+            let faces = crate::SheetFaces::Picked(&picked);
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
         }
         FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::Sheet { face: face.as_ref().map(|p| p.0), skip: &skip };
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "")
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "", None)
         }
         _ => Err(DocError::Invalid(format!("{} is not a sheet metal feature", f.name))),
     }
@@ -3695,6 +3743,32 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
     }
+}
+
+/// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across
+/// either the joined tool or the per-piece fallback so shallow emboss/deboss faces do not collapse
+/// onto the base face's geometric name (#26155).
+fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64) -> Result<Traced> {
+    if pieces.is_empty() {
+        return Err(kernel::KernelError::Invalid("emboss: the profile does not meet the selected face".into()).into());
+    }
+    let op = if depth > 0.0 { BoolOp::Union } else { BoolOp::Cut };
+    let traced = kernel::guard("emboss", || {
+        if let Ok(Some(tool)) = kernel::ops::join_pieces(pieces.clone())
+            && let Ok(Some(result)) = kernel::boolean(&body.body, &tool, op)
+        {
+            return Ok(Traced::step(result, &[&body, &Traced::unnamed(tool)]));
+        }
+        let mut current = body;
+        for piece in pieces {
+            let next = kernel::boolean(&current.body, &piece, op)
+                .map_err(|e| kernel::KernelError::Failed(format!("emboss: a profile could not be applied to the face: {e}")))?
+                .ok_or_else(|| kernel::KernelError::Invalid("emboss: a profile would leave nothing of the body".into()))?;
+            current = Traced::step(next, &[&current, &Traced::unnamed(piece)]);
+        }
+        Ok(current)
+    })?;
+    Ok(traced)
 }
 
 #[cfg(test)]

@@ -400,6 +400,8 @@ fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
 
     for multiline in [false, true] {
         let ctx = context();
+        // On macOS egui reads Ctrl as Emacs keys, which ignore End; pin the OS so every host checks scrolling.
+        ctx.set_os(egui::os::OperatingSystem::Nix);
         let id = egui::Id::unique("text_overflow");
         let original = if multiline {
             (1..=20).map(|i| format!("Line {i:02}")).collect::<Vec<_>>().join("\n")
@@ -782,9 +784,9 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     let custom = std::cell::Cell::new(true);
     let enabled = std::cell::Cell::new(true);
     let choices = [
-        SearchChoice { value: "a/one", label: "One", tip: "The first model", group: None },
-        SearchChoice { value: "b/two", label: "Two", tip: "The second model", group: Some("Group") },
-        SearchChoice { value: "b/three", label: "Three", tip: "", group: Some("Group") },
+        SearchChoice { value: "a/one", label: "One", tip: "The first model", group: None, ..Default::default() },
+        SearchChoice { value: "b/two", label: "Two", tip: "The second model", group: Some("Group"), ..Default::default() },
+        SearchChoice { value: "b/three", label: "Three", tip: "", group: Some("Group"), ..Default::default() },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Model", |ui| {
@@ -801,6 +803,7 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
                     note: Some("Listing models…"),
                     open_group: None,
                     enabled: enabled.get(),
+                    ..Default::default()
                 },
             );
             picked.borrow_mut().extend(shown.inner);
@@ -904,6 +907,96 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     assert!(!is_open());
 }
 
+/// Rows are found by their aliases too; a greyed row stays listed with its reason but neither a
+/// click nor Enter takes it; symbols are drawn before the labels and on the closed control; the
+/// heading over the list is the caller's.
+#[test]
+fn search_picker_finds_aliases_greys_rows_and_draws_symbols() {
+    let ctx = crate::test_support::context();
+    let picked = std::cell::RefCell::new(Vec::new());
+    let painted = std::cell::RefCell::new(Vec::new());
+    let mark = |painter: &egui::Painter, rect: egui::Rect, ink: egui::Color32| {
+        painted.borrow_mut().push(rect);
+        painter.circle_stroke(rect.center(), rect.width() / 2.0, egui::Stroke::new(1.0, ink));
+    };
+    let choices = [
+        SearchChoice { value: "position", label: "Position", aliases: &["pos", "true position"], icon: Some(&mark), ..Default::default() },
+        SearchChoice {
+            value: "flatness",
+            label: "Flatness",
+            aliases: &["flat"],
+            icon: Some(&mark),
+            disabled: Some("Needs a surface"),
+            ..Default::default()
+        },
+        SearchChoice { value: "profile", label: "Profile of a Surface", aliases: &["flat profile"], icon: Some(&mark), ..Default::default() },
+    ];
+    let draw = |ui: &mut Ui| {
+        row(ui, "Type", |ui| {
+            let shown = search_picker(
+                ui,
+                SearchPicker {
+                    id: "search_picker_symbols",
+                    handles: "sym",
+                    current: "Position",
+                    current_value: "position",
+                    choices: &choices,
+                    heading: Some("Characteristics"),
+                    current_icon: Some(&mark),
+                    ..Default::default()
+                },
+            );
+            picked.borrow_mut().extend(shown.inner);
+        });
+    };
+    let click = |name: &str| {
+        let at = registry::handle_at(name).unwrap_or_else(|| panic!("no {name}"));
+        frame(&ctx, pointer(at, true), draw);
+        frame(&ctx, pointer(at, false), draw);
+        frame(&ctx, vec![], draw);
+    };
+    let typing = |text: &str| {
+        frame(&ctx, vec![egui::Event::Text(text.into())], draw);
+        frame(&ctx, vec![], draw);
+    };
+    let has = |name: &str| registry::handle_at(name).is_some();
+    frame(&ctx, vec![], draw);
+    let control = registry::rect_of("sym").unwrap();
+    assert!(painted.borrow().iter().any(|square| control.contains_rect(*square)), "the closed control draws the current symbol");
+
+    click("sym");
+    let output = frame_output(&ctx, vec![], draw);
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "Characteristics"), "the caller's heading");
+    assert!(!text_shapes(&output).any(|text| text.galley.text() == solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading")));
+    let row = registry::rect_of("sym:position").unwrap();
+    painted.borrow_mut().clear();
+    frame(&ctx, vec![], draw);
+    assert!(painted.borrow().iter().any(|square| row.contains_rect(*square) && square.left() < row.left() + row.height()), "a row's symbol leads it");
+
+    // An alias finds a row its label doesn't name.
+    typing("pos");
+    assert!(has("sym:position") && !has("sym:flatness") && !has("sym:profile"));
+    click("sym:position");
+    assert_eq!(picked.take(), [Picked::Listed("position".into())]);
+
+    // A greyed row is listed but a click doesn't take it; Enter takes the first row it can.
+    click("sym");
+    typing("flat");
+    assert!(has("sym:flatness") && has("sym:profile"), "the greyed row stays listed");
+    click("sym:flatness");
+    assert!(picked.borrow().is_empty() && has("sym:search"), "a click on a greyed row picks nothing and keeps the list");
+    frame(&ctx, key(egui::Key::Enter), draw);
+    frame(&ctx, vec![], draw);
+    assert_eq!(picked.take(), [Picked::Listed("profile".into())], "Enter skips the greyed row");
+
+    // Its exact value doesn't make Enter take it either.
+    click("sym");
+    typing("flatness");
+    frame(&ctx, key(egui::Key::Enter), draw);
+    frame(&ctx, vec![], draw);
+    assert!(picked.borrow().is_empty() && has("sym:search"));
+}
+
 /// A long list costs only the rows in view, and a long label neither widens the popup past the
 /// window nor reaches past its edge.
 /// A popup can't grow once it is open, so what appears in it later must fit in the room it opened
@@ -925,7 +1018,7 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
                 crate::scope(ui, |ui| {
                     let values = values.borrow();
                     let choices: Vec<SearchChoice<'_>> =
-                        values.iter().map(|value| SearchChoice { value, label: value, tip: "", group: None }).collect();
+                        values.iter().map(|value| SearchChoice { value, label: value, tip: "", group: None, ..Default::default() }).collect();
                     let result = search_picker(
                         ui,
                         SearchPicker {
@@ -939,6 +1032,7 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
                             note: note.get(),
                             open_group: None,
                             enabled: true,
+                            ..Default::default()
                         },
                     );
                     if let Some(pick) = result.inner {
@@ -1024,7 +1118,8 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
 fn search_picker_lays_out_the_rows_in_view_inside_a_narrow_window() {
     let ctx = crate::test_support::context();
     let values: Vec<String> = (0..2000).map(|n| format!("vendor/a-model-with-a-rather-long-name-{n:04}-and-then-some-more-of-it-and-more")).collect();
-    let choices: Vec<SearchChoice<'_>> = values.iter().map(|v| SearchChoice { value: v, label: v, tip: "", group: None }).collect();
+    let choices: Vec<SearchChoice<'_>> =
+        values.iter().map(|v| SearchChoice { value: v, label: v, tip: "", group: None, ..Default::default() }).collect();
     let draw = |ui: &mut Ui| {
         ui.allocate_ui(egui::vec2(120.0, 28.0), |ui| {
             search_picker(
@@ -1040,6 +1135,7 @@ fn search_picker_lays_out_the_rows_in_view_inside_a_narrow_window() {
                     note: None,
                     open_group: None,
                     enabled: true,
+                    ..Default::default()
                 },
             );
         });
@@ -1068,10 +1164,10 @@ fn search_picker_folds_groups_under_their_headers() {
     let open_group = std::cell::Cell::new(None::<&'static str>);
     let current = std::cell::Cell::new("b1");
     let choices = [
-        SearchChoice { value: "a1", label: "Alpha one", tip: "", group: Some("A") },
-        SearchChoice { value: "b1", label: "Beta one", tip: "", group: Some("B") },
-        SearchChoice { value: "a2", label: "Alpha two", tip: "", group: Some("A") },
-        SearchChoice { value: "c1", label: "Gamma one", tip: "", group: Some("C") },
+        SearchChoice { value: "a1", label: "Alpha one", tip: "", group: Some("A"), ..Default::default() },
+        SearchChoice { value: "b1", label: "Beta one", tip: "", group: Some("B"), ..Default::default() },
+        SearchChoice { value: "a2", label: "Alpha two", tip: "", group: Some("A"), ..Default::default() },
+        SearchChoice { value: "c1", label: "Gamma one", tip: "", group: Some("C"), ..Default::default() },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Model", |ui| {
@@ -1088,6 +1184,7 @@ fn search_picker_folds_groups_under_their_headers() {
                     note: None,
                     open_group: open_group.get(),
                     enabled: true,
+                    ..Default::default()
                 },
             );
             picked.borrow_mut().extend(shown.inner);
@@ -2160,4 +2257,45 @@ fn an_arrow_key_step_back_to_the_shown_text_is_kept() {
     let add = |ui: &mut Ui, value: &mut f64| fraction_field(ui, value);
     let (stepped, changed) = edit_number(0.123456789, add, "dialog:fraction:Value", &["<up>", "<down>"]);
     assert!((stepped - 0.12).abs() < 1e-12 && changed, "{stepped}");
+}
+
+/// The number pad edits a value as typing would: a key replaces the selection, Delete takes the
+/// selection or the character before the caret, Clear empties it, and offsets are characters.
+#[test]
+fn number_pad_keys_edit_at_the_caret_like_typing() {
+    let key = |text: &str, sel, k| apply_pad_key(text, sel, k);
+    // The whole value selected, as the dimension box opens: a digit replaces it.
+    assert_eq!(key("25", (0, 2), PadKey::Insert("7")), Some(("7".into(), 1)));
+    assert_eq!(key("10", (2, 2), PadKey::Insert(" mm")), Some(("10 mm".into(), 5)));
+    assert_eq!(key("2*", (2, 0), PadKey::Insert("3")), Some(("3".into(), 1)), "either order");
+    assert_eq!(key("12", (1, 1), PadKey::Backspace), Some(("2".into(), 0)));
+    assert_eq!(key("12", (0, 0), PadKey::Backspace), Some(("12".into(), 0)), "nothing before the caret");
+    assert_eq!(key("123", (0, 2), PadKey::Backspace), Some(("3".into(), 0)));
+    assert_eq!(key("45°", (3, 3), PadKey::Backspace), Some(("45".into(), 2)), "characters, not bytes");
+    assert_eq!(key("5", (9, 9), PadKey::Insert("0")), Some(("50".into(), 2)), "a stale caret stays in the text");
+    assert_eq!(key("12 mm", (1, 1), PadKey::Clear), Some((String::new(), 0)));
+    for k in [PadKey::Enter, PadKey::Cancel, PadKey::Keyboard] {
+        assert_eq!(key("1", (1, 1), k), None);
+    }
+}
+
+/// The pad's keys are big enough for a fingertip at the dimension box's width, and a tap on one
+/// reports its key.
+#[test]
+fn number_pad_keys_are_finger_sized_and_report_their_key() {
+    let ctx = context();
+    let frame = |events: Vec<egui::Event>| {
+        let mut out = (None, egui::Rect::NOTHING);
+        let _ = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.set_max_width(212.0);
+            out = number_pad(ui);
+        });
+        out
+    };
+    let pad = frame(vec![]).1;
+    assert!(pad.width() >= 200.0 && pad.height() >= 7.0 * 44.0, "{pad:?}");
+    // "8" is the second key of the top row.
+    let eight = pad.min + egui::vec2(pad.width() * 3.0 / 8.0, 22.0);
+    let _ = frame(pointer(eight, true));
+    assert_eq!(frame(pointer(eight, false)).0, Some(PadKey::Insert("8")));
 }

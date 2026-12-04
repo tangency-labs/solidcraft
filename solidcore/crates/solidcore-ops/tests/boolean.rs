@@ -5393,6 +5393,254 @@ fn a_short_edge_joined_onto_a_body_read_coarser_is_kept() {
     }
 }
 
+/// A closed polyhedron record from its corners and its faces, each a cycle of corner indices
+/// counter-clockwise seen from outside: planar faces (each on the plane through its first
+/// corner, its second and its last), straight edges and pcurves. An edge's line runs between
+/// its two corners, but where `curve_ends` has `(corner, other, point)` the line of the edge
+/// from `corner` to `other` ends at `point` at `corner`'s end. Every tolerance is `tolerance`,
+/// but a corner's in `corner_tolerances`.
+fn polyhedron(
+    corners: &[[f64; 3]],
+    cycles: &[&[usize]],
+    tolerance: f64,
+    corner_tolerances: &[(usize, f64)],
+    curve_ends: &[(usize, usize, [f64; 3])],
+) -> Record {
+    use solidcore_record::brep::{
+        Curve as Curve3, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region,
+        Shell, Vertex, VERSION,
+    };
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |a: [f64; 3]| {
+        let n = det::sqrt(dot(a, a));
+        [a[0] / n, a[1] / n, a[2] / n]
+    };
+    let end_at = |c: usize, other: usize| {
+        curve_ends
+            .iter()
+            .find(|&&(a, b, _)| (a, b) == (c, other))
+            .map_or(corners[c], |&(_, _, p)| p)
+    };
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    let mut uses: Vec<Vec<EdgeUseRef>> = Vec::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in cycles.iter().enumerate() {
+        let o = corners[cycle[0]];
+        let x = unit(sub(corners[cycle[1]], o));
+        let z = unit(cross(x, sub(corners[cycle[cycle.len() - 1]], o)));
+        let y = cross(z, x);
+        let uv = |p: [f64; 3]| [dot(sub(p, o), x), dot(sub(p, o), y)];
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        let mut edges = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let b = cycle[(k + 1) % cycle.len()];
+            let (e, forward) = if let Some(e) = ends.iter().position(|&end| end == (b, a)) {
+                (e, false)
+            } else {
+                ends.push((a, b));
+                uses.push(Vec::new());
+                (ends.len() - 1, true)
+            };
+            uses[e].push(EdgeUseRef {
+                face: fi as u32,
+                r#loop: 0,
+                position: k as u32,
+                upper: !forward,
+            });
+            let (s, t) = ends[e];
+            let (ps, pt) = (uv(end_at(s, t)), uv(end_at(t, s)));
+            for p in [ps, pt] {
+                for i in 0..2 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+            edges.push(OrientedEdge {
+                edge: e as u32,
+                forward,
+                pcurve: Curve2::Spline {
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![ps, pt],
+                },
+            });
+        }
+        faces.push(Face {
+            nurbs: None,
+            surface: Surface::Plane {
+                origin: o,
+                u_axis: x,
+                v_axis: y,
+            },
+            domain: [[lo[0], hi[0]], [lo[1], hi[1]]],
+            loops: vec![Loop::Edges { edges }],
+        });
+    }
+    // the vertices in the order the edges first reach them (the record's canonical order)
+    let corner_tolerance = |c: usize| {
+        corner_tolerances
+            .iter()
+            .find(|&&(i, _)| i == c)
+            .map(|&(_, t)| t)
+    };
+    let mut order: Vec<usize> = Vec::new();
+    let mut number = |c: usize| {
+        if let Some(i) = order.iter().position(|&o| o == c) {
+            i as u32
+        } else {
+            order.push(c);
+            order.len() as u32 - 1
+        }
+    };
+    let edges = ends
+        .iter()
+        .zip(uses)
+        .map(|(&(s, t), uses)| Edge {
+            nurbs: None,
+            curve: Curve3::Line {
+                start: end_at(s, t),
+                end: end_at(t, s),
+            },
+            interval: [0.0, 1.0],
+            vertices: [number(s), number(t)],
+            tolerance,
+            uses,
+        })
+        .collect();
+    let vertices = order
+        .iter()
+        .map(|&c| Vertex {
+            point: corners[c],
+            tolerance: corner_tolerance(c).unwrap_or(tolerance),
+        })
+        .collect();
+    Record {
+        version: VERSION,
+        tolerance,
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..cycles.len() as u32)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: vec![],
+        }],
+        faces,
+        edges,
+        vertices,
+    }
+}
+
+/// tangency-labs/solidcraft#4102: a part whose corner is one vertex with a tolerance wider than
+/// the body's (an imported corner off its edges' ends, its gap covered, as Repair leaves one),
+/// cut against the same part built with an edge shorter than that tolerance at the corner. The
+/// tolerance says the corner's exact point lies anywhere in its ball, and the short edge lies
+/// wholly in it: one point in the result. The boolean paired the corner with both of the
+/// edge's ends and refused the merged vertex for reaching the edge's other end ("a merged
+/// vertex needs tolerance ... which reaches a vertex it does not bound"); the short edge is now
+/// squeezed into one vertex before the boolean.
+///
+/// The part is the 10 mm cube with its top front edge (y = 10, z = 10) and its right front edge
+/// (x = 10, y = 10) chamfered 1 mm: the planes y + z = 19 and x + y = 19. Its right face leans
+/// in by `t` = 1.06e-5 (x = 10 - t z), so the right face, the top chamfer and the side chamfer
+/// meet at q = (10 - t z2, 19 - z2, z2), z2 = 10 / (1 + t), 1.5e-4 from p = (10 - 10 t, 9, 10),
+/// where the right face, the top and the top chamfer meet: built, the right face has the edge
+/// p q, 1.5e-4 long, as a chamfer leaves one. The other part has one vertex at the middle of
+/// p and q, of record tolerance 4e-4 (a zone of 2e-4, twice its 7.5e-5 gaps and more), where
+/// its four edges' lines still end at p or q and its faces lie on the same planes. The two are
+/// one part within their tolerances, so each takes the other away whole.
+#[test]
+fn a_part_less_itself_with_a_short_edge_inside_its_corners_tolerance_is_empty() {
+    all_fixes();
+    let t = 1.06e-5;
+    let z2 = 10.0 / (1.0 + t);
+    let (p, q) = ([10.0 - 10.0 * t, 9.0, 10.0], [10.0 - t * z2, 19.0 - z2, z2]);
+    let mid = [
+        0.5 * (p[0] + q[0]),
+        0.5 * (p[1] + q[1]),
+        0.5 * (p[2] + q[2]),
+    ];
+    let corners = |p: [f64; 3], q: [f64; 3]| {
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 9.0, 0.0],
+            [9.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0 - 10.0 * t, 0.0, 10.0],
+            p,
+            [0.0, 9.0, 10.0],
+            [9.0, 10.0, 9.0],
+            [0.0, 10.0, 9.0],
+            q,
+        ]
+    };
+    let built = polyhedron(
+        &corners(p, q),
+        &[
+            &[0, 4, 3, 2, 1],   // bottom
+            &[5, 6, 7, 8],      // top
+            &[0, 1, 6, 5],      // back
+            &[0, 5, 8, 10, 4],  // left
+            &[4, 10, 9, 3],     // front
+            &[8, 7, 11, 9, 10], // top chamfer
+            &[3, 9, 11, 2],     // side chamfer
+            &[1, 2, 11, 7, 6],  // right
+        ],
+        2e-5,
+        &[],
+        &[],
+    );
+    // the same faces with p and q one corner (7), each face's plane through corners left as built
+    let one_corner = polyhedron(
+        &corners(mid, mid),
+        &[
+            &[0, 4, 3, 2, 1],
+            &[5, 6, 7, 8],
+            &[0, 1, 6, 5],
+            &[0, 5, 8, 10, 4],
+            &[4, 10, 9, 3],
+            &[10, 8, 7, 9],
+            &[3, 9, 7, 2],
+            &[1, 2, 7, 6],
+        ],
+        2e-5,
+        &[(7, 4e-4)],
+        &[(7, 6, p), (7, 8, p), (7, 9, q), (7, 2, q)],
+    );
+    let built = Body::from_record(&built, true).unwrap().0;
+    let one_corner = Body::from_record(&one_corner, true).unwrap().0;
+    assert_eq!(built.counts().unwrap(), [8, 18, 12]);
+    assert_eq!(one_corner.counts().unwrap(), [8, 17, 11]);
+    for (name, body) in [("built", &built), ("one corner", &one_corner)] {
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+    }
+    for (a, b) in [(&one_corner, &built), (&built, &one_corner)] {
+        let r = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Subtract).unwrap();
+        assert!(r.is_none(), "{:?}", r.map(|r| volume(&r)));
+    }
+}
+
 /// The lower rim of the clipped sphere has radius sqrt(10² − 6²) = 8. A bore starting
 /// in that face opens to the exterior even when its rim is only one tolerance inside.
 /// The volume alone cannot distinguish the opening from a sealed cylindrical void.
@@ -6870,6 +7118,259 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
     }
 }
 
+/// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
+/// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
+/// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680_outline() -> (Vec<[Vec2; 4]>, Curve) {
+    let p = [
+        (2.0, 0.0),
+        (1.51, 1.14),
+        (0.0, 1.35),
+        (-1.51, 1.14),
+        (-2.0, 0.0),
+        (-1.31, -0.986),
+        (0.0, -1.65),
+        (1.31, -0.986),
+        (2.0, 0.0),
+    ]
+    .map(|(x, y)| Vec2 { x, y });
+    let pieces = solidcore_ops::fit_projection::fit_beziers(&p, true).unwrap();
+    let (mut points, mut knots) = (Vec::<[f64; 4]>::new(), vec![0.0; 4]);
+    let (mut at, mut span) = (0.0, 1.0);
+    for (i, b) in pieces.iter().enumerate() {
+        let q = |v: Vec2| [v.x, v.y, 0.0, 1.0];
+        if i == 0 {
+            points.extend(b.iter().copied().map(q));
+            continue;
+        }
+        let (last, before) = (points[points.len() - 1], points[points.len() - 2]);
+        let ending = det::hypot(last[0] - before[0], last[1] - before[1]) / span;
+        let starting = det::hypot(b[1].x - b[0].x, b[1].y - b[0].y);
+        at += span;
+        span = starting / ending;
+        points.extend(b.iter().skip(1).copied().map(q));
+        knots.extend([at; 3]);
+    }
+    knots.extend([at + span; 4]);
+    let curve = Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    };
+    (pieces, curve)
+}
+
+/// The area inside the closed cubic Bézier `pieces` (counter-clockwise), by Green's theorem:
+/// the sum of (x y' - y x') / 2 over each piece, a quintic in its parameter, which the
+/// three-point Gauss-Legendre rule integrates exactly.
+fn bezier_loop_area(pieces: &[[Vec2; 4]]) -> f64 {
+    pieces.iter().map(|b| bezier_green(b, 0.0, 1.0)).sum()
+}
+
+/// The point and the derivative of the cubic Bézier `b` at `t`.
+fn bezier_at(b: &[Vec2; 4], t: f64) -> ([f64; 2], [f64; 2]) {
+    let s = 1.0 - t;
+    let w = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+    let dw = [
+        -3.0 * s * s,
+        3.0 * s * (s - 2.0 * t),
+        3.0 * t * (2.0 * s - t),
+        3.0 * t * t,
+    ];
+    let mut p = [0.0; 2];
+    let mut d = [0.0; 2];
+    for i in 0..4 {
+        p[0] += w[i] * b[i].x;
+        p[1] += w[i] * b[i].y;
+        d[0] += dw[i] * b[i].x;
+        d[1] += dw[i] * b[i].y;
+    }
+    (p, d)
+}
+
+/// ∫ (x y' - y x') / 2 dt over the Bézier `b` from `t0` to `t1` (three-point Gauss-Legendre,
+/// exact for the quintic integrand).
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn bezier_green(b: &[Vec2; 4], t0: f64, t1: f64) -> f64 {
+    let g = 0.6_f64.sqrt();
+    let (mid, half) = (0.5 * (t0 + t1), 0.5 * (t1 - t0));
+    [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)]
+        .iter()
+        .map(|&(x, w)| {
+            let (p, d) = bezier_at(b, mid + half * x);
+            w * half * 0.5 * (p[0] * d[1] - p[1] * d[0])
+        })
+        .sum()
+}
+
+/// The parameters in [0, 1] where the cubic Bézier `b` crosses the circle of radius `r`
+/// about `c`: the sign changes of |B(t) - c|² - r² on a grid of 2^17 steps, each bisected
+/// to the last bit.
+fn bezier_circle_crossings(b: &[Vec2; 4], c: [f64; 2], r: f64) -> Vec<f64> {
+    let f = |t: f64| {
+        let (p, _) = bezier_at(b, t);
+        let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+        dx * dx + dy * dy - r * r
+    };
+    let n = 1 << 17;
+    let mut roots = Vec::new();
+    for i in 0..n {
+        let (mut lo, mut hi) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
+        if f(lo).signum() == f(hi).signum() {
+            continue;
+        }
+        for _ in 0..80 {
+            let m = 0.5 * (lo + hi);
+            if f(m).signum() == f(lo).signum() {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        roots.push(0.5 * (lo + hi));
+    }
+    roots
+}
+
+/// #19680 (S8071): a 2 mm extrusion of the closed spline through (2, 0), (1.51, 1.14), ...
+/// closed at (2, 0), less a blind hole of radius 0.145 from z = 1 up through the top, its
+/// axis at x = 1.855 - d. The outline leans about 7° at (2, 0), so the hole's circle leaves
+/// the outline between y ≈ -0.0376 and y ≈ -7.7e-5 (at d = 1e-5), and passes d from the
+/// outline's seam: a wall at most d thick is left beside the seam. The line L1 where the
+/// hole's wall meets the spline wall lies 7.8e-5 from the seam (1.2e-4 at d = 1.5e-5), and
+/// the rims cross the seam at the same 7° as they cross the outline: the seam vertices
+/// took L1's ends, "One edge or two" kept L1 and the seam piece as two edges between them
+/// (the B-spline side has no proved reach, so the seam stands for L1 only within the band
+/// of both tolerances, 2e-5), and the check refused coincident edges (`SmFace` 33, 34, loop
+/// 2) from d = 5e-6 to 1.2e-5, and the merge an open loop at 1.5e-5 and 1.8e-5.
+///
+/// Closed form: the profile's area A by Green's theorem over its eight cubic pieces
+/// (9.373966815733254 mm²), and the hole's cross-section, the disc less the lens of it
+/// outside the outline, the lens bounded by the last piece between its two crossings of
+/// the circle and the circle's arc back (Green's theorem again; on the arc,
+/// (x dy - y dx) / 2 = (r² + r (cx cos φ + cy sin φ)) dφ / 2). The hole runs 1 mm deep:
+/// V = 2 A - (π r² - lens), 18.681923069639971 mm³ at d = 1e-5. The wall left between L1
+/// and the seam is under d thick and within both tolerances of the hole, so the body may
+/// take it as the hole's wall: the volume is the closed form within that wall, d times
+/// L1's distance from the seam over the 1 mm height.
+///
+/// The seam's crossings with the hole's rims are known only 2e-5 / sin 7° = 7.9e-5 along the
+/// rims, which takes L1's end into the seam's corner vertex at the top and the bottom. L1 and
+/// the seam piece are one edge only where they bound a proved strip (docs/booleans.md, the
+/// strip beside a seam). At d = 1.5e-5 the cut is still refused, by name
+/// (`Error::LoopLeftOpen`), rather than leave a sliver between two edges.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body() {
+    all_fixes();
+    for d in [5e-6, 1e-5, 1.5e-5] {
+        let (part, hole, want, wall) = issue_19680_first_hole(d);
+        let cut = boolean(part, hole, BooleanOp::Subtract);
+        // at 1.5e-5 the cut is still refused, by name (the intersection loop left open across
+        // the cut), never a body with a sliver
+        if d > 1.2e-5 {
+            assert!(
+                matches!(cut, Err(Error::LoopLeftOpen(_))),
+                "{d}: {:?}",
+                cut.map(|_| ())
+            );
+            continue;
+        }
+        let cut = cut.unwrap_or_else(|e| panic!("{d}: {e}")).unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{d}: volume {v}, closed form {want}, wall {wall}"
+        );
+    }
+}
+
+/// #19680's part and first hole at the offset `d` (see
+/// `a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body`): the
+/// 2 mm extrusion of the issue's outline, the hole (radius 0.145, axis at x = 1.855 - d, from
+/// z = 1 up through the top), the closed form of the part less the hole,
+/// V = 2 A - (π r² - lens), and the thin wall's bound on the volume, d times L1's distance from
+/// the seam over the 1 mm height.
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680_first_hole(d: f64) -> (Body, Body, f64, f64) {
+    let (pieces, outline) = issue_19680_outline();
+    let area = bezier_loop_area(&pieces);
+    assert!((area - 9.373966815733254).abs() < 1e-12, "{area}");
+    let r = 0.145;
+    let c = [1.855 - d, 0.0];
+    let last = pieces.last().unwrap();
+    let roots = bezier_circle_crossings(last, c, r);
+    assert_eq!(roots.len(), 2, "{d}: {roots:?}");
+    let (t1, t2) = (roots[0], roots[1]);
+    let angle = |t: f64| {
+        let (p, _) = bezier_at(last, t);
+        det::atan2(p[1] - c[1], p[0] - c[0])
+    };
+    let (phi1, phi2) = (angle(t1), angle(t2));
+    // the curve from t1 to t2, then the arc from phi2 back to phi1
+    let along_curve = bezier_green(last, t1, t2);
+    let along_arc = 0.5
+        * (r * r * (phi1 - phi2)
+            + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
+                - c[1] * (det::cos(phi1) - det::cos(phi2))));
+    let lens = (along_curve + along_arc).abs();
+    let want = 2.0 * area - (PI * r * r - lens);
+    let part = extrude(
+        std::slice::from_ref(&outline),
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let hole = cylinder_with_seam([c[0], 0.0, 1.0], r, 1.0, 0.6131_f64.to_degrees());
+    // the thin wall: d thick at most, from the seam (2, 0) to L1, 1 mm high
+    let (l1, _) = bezier_at(last, t2);
+    let wall = d * det::hypot(2.0 - l1[0], l1[1]);
+    (part, hole, want, wall)
+}
+
+/// #19680's whole script, at the offsets the check refused with `SmFace` tests 33 and 34
+/// ("Face has Coincident Edges", "partially Coincident Edges") and loop 2: d = 5e-6, and
+/// 1e-5 as the issue drills it. After the first hole, a second one of radius 0.12 is cut
+/// 0.8 deep at the outline's centre (0, 0), from z = 1.2 up through the top, 1.6 mm from the
+/// first and well inside the outline (it reaches y = 1.35 and -1.65). Both cuts give one valid
+/// solid. The second hole takes its whole cylinder, π 0.12² 0.8 = 0.0361911473: V = 2 A -
+/// (π 0.145² - lens) - π 0.12² 0.8, 18.645731922 mm³ at d = 1e-5, within the first hole's thin
+/// wall as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680s_second_hole_is_cut_beside_the_first_holes_thin_wall() {
+    all_fixes();
+    for d in [5e-6, 1e-5] {
+        let (part, hole, first, wall) = issue_19680_first_hole(d);
+        let want = first - PI * 0.12 * 0.12 * 0.8;
+        if (d - 1e-5).abs() < 1e-12 {
+            assert!((want - 18.645731922).abs() < 1e-8, "{want}");
+        }
+        let cut = boolean(part, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}: {e}"))
+            .unwrap();
+        let second = cylinder_with_seam([0.0, 0.0, 1.2], 0.12, 0.8, 0.0);
+        let cut = boolean(cut, second, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}, the second hole: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{d}: volume {v}, closed form {want}, wall {wall}"
+        );
+    }
+}
+
 /// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
 /// moves both operands to the origin and back, and each move bounds every trim of the plate
 /// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
@@ -6945,6 +7446,384 @@ fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
     assert!(near(volume(&plate), want), "{} {want}", volume(&plate));
     assert_eq!(plate.solid_count().unwrap(), 1);
     assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
+}
+
+/// How [`far_cuts`] moves its operands far from the origin (#22596).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FarWay {
+    /// As the boolean moves them itself: to the origin and back in its temporary scope.
+    Boolean,
+    /// As the boolean moved them before #22596: the operands to the origin and the result back
+    /// by the public rigid move (`transform_with_notifications`), which proves every trim on
+    /// both moves, around a boolean at the origin, which does not move them again.
+    ProvedMoves,
+}
+
+/// One edge of [`Bits`]: its tolerance, interval, curve and its uses' UV trims.
+type EdgeBits = (u64, [u64; 2], Option<u128>, Vec<Option<u128>>);
+
+/// The geometry of a kernel B-rep bit for bit, by entity: each vertex's point and tolerance;
+/// each edge's tolerance, interval, curve and its uses' UV trims; each face's surface (curves
+/// and surfaces by their content digests).
+#[derive(Default)]
+struct Bits {
+    vertices: std::collections::BTreeMap<String, ([u64; 3], u64)>,
+    edges: std::collections::BTreeMap<String, EdgeBits>,
+    faces: std::collections::BTreeMap<String, Option<u128>>,
+    /// Each vertex's point and each edge's end points, for [`far_cuts`]'s untouched check.
+    points: std::collections::BTreeMap<String, [f64; 3]>,
+    edge_ends: std::collections::BTreeMap<String, [String; 2]>,
+}
+
+fn bits_of(b: &solidcore::topology::Brep) -> Bits {
+    let mut out = Bits::default();
+    for (id, v) in b.vertices().iter() {
+        let p = v.point;
+        out.vertices.insert(
+            format!("{id:?}"),
+            (
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()],
+                v.tolerance.to_bits(),
+            ),
+        );
+        out.points.insert(format!("{id:?}"), [p.x, p.y, p.z]);
+    }
+    for (id, e) in b.edges().iter() {
+        let trims = e
+            .edgeuses
+            .iter()
+            .map(|&eu| {
+                b.edgeuse(eu)
+                    .unwrap()
+                    .uv_trim_curve
+                    .as_ref()
+                    .and_then(solidcore::curve::curve::Curve::content_id)
+            })
+            .collect();
+        out.edges.insert(
+            format!("{id:?}"),
+            (
+                e.tolerance.to_bits(),
+                [e.interval.min().to_bits(), e.interval.max().to_bits()],
+                e.curve
+                    .as_ref()
+                    .and_then(solidcore::curve::curve::Curve::content_id),
+                trims,
+            ),
+        );
+        out.edge_ends.insert(
+            format!("{id:?}"),
+            [
+                format!("{:?}", e.vertices[0]),
+                format!("{:?}", e.vertices[1]),
+            ],
+        );
+    }
+    for (id, f) in b.faces().iter() {
+        out.faces.insert(
+            format!("{id:?}"),
+            f.surface
+                .as_ref()
+                .and_then(solidcore::surface::surface::Surface::content_id),
+        );
+    }
+    out
+}
+
+/// Of the entities in both `a` and `b`, how many are bit for bit the same, per kind (vertices,
+/// edges, faces).
+fn bits_kept(a: &Bits, b: &Bits) -> [usize; 3] {
+    fn kept<V: PartialEq>(
+        a: &std::collections::BTreeMap<String, V>,
+        b: &std::collections::BTreeMap<String, V>,
+    ) -> usize {
+        a.iter().filter(|(k, v)| b.get(*k) == Some(*v)).count()
+    }
+    [
+        kept(&a.vertices, &b.vertices),
+        kept(&a.edges, &b.edges),
+        kept(&a.faces, &b.faces),
+    ]
+}
+
+/// The run of [`far_cuts`]: the moved trims proved for each step's cuts, the B-rep's bits after
+/// each step, and the body after the last.
+struct FarRun {
+    proved: Vec<u64>,
+    bits: Vec<Bits>,
+    plate: Body,
+}
+
+/// `steps` cut one by one from `plate` (each step's tools in order) by `way`, with the kernel's
+/// memos off, so no bound is read back.
+fn far_cuts(plate: &Body, steps: &[Vec<Body>], way: FarWay) -> FarRun {
+    let mut k = solidcore::Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: false,
+        ..solidcore::Kernel::default()
+    };
+    let held = |k: &mut solidcore::Kernel, b: &Body| {
+        let record = b.to_record().unwrap().0;
+        solidcore_convert::brep::to_kernel(k, &record, true)
+            .unwrap()
+            .0
+    };
+    let mut brep = held(&mut k, plate);
+    let mut proved = Vec::new();
+    let mut bits = vec![bits_of(&brep)];
+    for step in steps {
+        k.work_counters.reset();
+        for tool in step {
+            let tool = held(&mut k, tool);
+            brep = match way {
+                FarWay::Boolean => {
+                    solidcore::boolean::api_brep::boolean_difference(&mut k, brep, tool).unwrap()
+                }
+                FarWay::ProvedMoves => {
+                    let mut tool = tool;
+                    let shift = solidcore::boolean::merge::p1::temporary_brep_transform(
+                        &k, &k, &brep, &tool,
+                    )
+                    .unwrap();
+                    let scope = shift
+                        .apply(&mut brep, &mut tool, |b, _, p, s, st| {
+                            solidcore::topology::brep::p5::transform_with_notifications(
+                                &mut k, b, p, s, st, None,
+                            )
+                        })
+                        .unwrap();
+                    let mut cut =
+                        solidcore::boolean::api_brep::boolean_difference(&mut k, brep, tool)
+                            .unwrap();
+                    scope
+                        .restore(Some(&mut cut), None, |b, _, p, s, st| {
+                            solidcore::topology::brep::p5::transform_with_notifications(
+                                &mut k, b, p, s, st, None,
+                            )
+                        })
+                        .unwrap();
+                    cut
+                }
+            };
+        }
+        proved.push(k.work_counters.moved_trims_proved());
+        bits.push(bits_of(&brep));
+    }
+    let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut brep).unwrap();
+    FarRun {
+        proved,
+        bits,
+        plate: Body::from_record(&record, false).unwrap().0,
+    }
+}
+
+/// The plate's edges' tolerances, sorted, bit for bit.
+fn sorted_tolerances(run: &FarRun) -> Vec<f64> {
+    let mut t: Vec<f64> = run
+        .bits
+        .last()
+        .unwrap()
+        .edges
+        .values()
+        .map(|e| f64::from_bits(e.0))
+        .collect();
+    t.sort_by(f64::total_cmp);
+    t
+}
+
+/// The vertices and edges of `before` farther than `clear` (in x and y) from `at` that are still
+/// in `after` and not bit for bit the same there, as `(vertices, edges)`.
+fn untouched_changed(before: &Bits, after: &Bits, at: [f64; 2], clear: f64) -> (usize, usize) {
+    let away = |v: &String| {
+        before.points.get(v).is_some_and(|p| {
+            let (dx, dy) = (p[0] - at[0], p[1] - at[1]);
+            dx * dx + dy * dy > clear * clear
+        })
+    };
+    let vertices = before
+        .vertices
+        .iter()
+        .filter(|(v, bits)| away(v) && after.vertices.get(*v).is_some_and(|a| a != *bits))
+        .count();
+    let edges = before
+        .edges
+        .iter()
+        .filter(|(e, bits)| {
+            before.edge_ends[*e].iter().all(away) && after.edges.get(*e).is_some_and(|a| a != *bits)
+        })
+        .count();
+    (vertices, edges)
+}
+
+/// What [`far_cuts`] checks of a run far from the origin by the boolean (`far`), against the
+/// same cuts at the origin (`origin`, where nothing moves) and far from it as before #22596
+/// (`proved`), with `holes` the axis of each step's cuts in x and y relative to the plate and
+/// `clear` the radius past which each step's cuts change nothing:
+///
+/// - each step proves trims (`moved_trims_proved`), none at the origin; with `steady` (steps
+///   that each cut the same), no later step more than the first;
+/// - each step leaves the vertices and edges away from its cuts bit for bit as they were
+///   (point, tolerance, interval, curve, trims), and keeps as many vertices, edges and faces
+///   bit for bit as at the origin, where nothing moves;
+/// - the plate has the topology of the origin's and of the proved moves' plate, the same
+///   volume, checks valid, and its edges' tolerances are those the proved moves give, bit for
+///   bit (the moves the boolean no longer proves change no tolerance decision).
+fn far_from_the_origin_as_at_it(
+    far: &FarRun,
+    origin: &FarRun,
+    proved: &FarRun,
+    x0: f64,
+    holes: &[[f64; 2]],
+    clear: &[f64],
+    steady: bool,
+) {
+    assert!(origin.proved.iter().all(|&n| n == 0), "{:?}", origin.proved);
+    eprintln!(
+        "moved trims proved per step at x = {x0}: {:?}, before #22596 {:?}",
+        far.proved, proved.proved
+    );
+    assert!(far.proved.iter().all(|&n| n > 0), "{:?}", far.proved);
+    assert!(
+        !steady || far.proved.iter().all(|&n| n <= far.proved[0]),
+        "moved trims proved per step: {:?}",
+        far.proved
+    );
+    for (i, hole) in holes.iter().enumerate() {
+        let at = [x0 + hole[0], hole[1]];
+        let clear = clear[i];
+        let changed = untouched_changed(&far.bits[i], &far.bits[i + 1], at, clear);
+        let kept_far = bits_kept(&far.bits[i], &far.bits[i + 1]);
+        let kept_origin = bits_kept(&origin.bits[i], &origin.bits[i + 1]);
+        let kept_proved = bits_kept(&proved.bits[i], &proved.bits[i + 1]);
+        let changed_proved = untouched_changed(&proved.bits[i], &proved.bits[i + 1], at, clear);
+        eprintln!(
+            "step {i}: kept (vertices, edges, faces) far {kept_far:?}, at the origin \
+             {kept_origin:?}, before #22596 {kept_proved:?}; changed away from the cut far \
+             {changed:?}, before #22596 {changed_proved:?}"
+        );
+        assert_eq!(changed, (0, 0), "step {i}: changed away from its cut");
+        assert_eq!(kept_far, kept_origin, "step {i}: kept bit for bit");
+    }
+    let counts = |r: &FarRun| {
+        let b = r.bits.last().unwrap();
+        [b.vertices.len(), b.edges.len(), b.faces.len()]
+    };
+    assert_eq!(counts(far), counts(origin));
+    assert_eq!(counts(far), counts(proved));
+    assert!(
+        near(volume(&far.plate), volume(&proved.plate)),
+        "{} {}",
+        volume(&far.plate),
+        volume(&proved.plate)
+    );
+    assert!(
+        near(volume(&far.plate), volume(&origin.plate)),
+        "{} {}",
+        volume(&far.plate),
+        volume(&origin.plate)
+    );
+    for r in [far, origin, proved] {
+        assert_eq!(r.plate.solid_count().unwrap(), 1);
+        assert_eq!(r.plate.check(CheckLevel::All).unwrap().failures, 0);
+    }
+    let (t_far, t_proved) = (sorted_tolerances(far), sorted_tolerances(proved));
+    eprintln!(
+        "edge tolerances at x = {x0}: {t_far:?}, before #22596 {t_proved:?}, at the origin {:?}",
+        sorted_tolerances(origin)
+    );
+    assert_eq!(
+        t_far.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+        t_proved.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+        "edge tolerances far from the origin, and as the proved moves give them"
+    );
+}
+
+/// #22596: countersinks cut one by one into a plate far from the origin, with the kernel's
+/// memos off, so no bound is read back. Each boolean there moves both operands to the origin
+/// and back (the temporary shift), and each of the two moves proved every trim of the plate
+/// again (`cover_moved_trims`), the rims of every earlier hole too, and rounded them: each
+/// hole cost more than the one before. The move back now sets what the cut did not change back
+/// as it was, bit for bit, and proves only the trims of the edges the cut changed or made: a
+/// later hole's cuts prove no more trims than the first hole's (`moved_trims_proved`), the
+/// rims of the earlier holes stay bit for bit as they were, and the plate is the one the
+/// proved moves of before give, to its edges' tolerances ([`far_from_the_origin_as_at_it`]).
+/// At the origin no move runs, and none is proved. One countersink is the bore,
+/// `pi 3.5^2 9`, and the cone's flare past it, `50 pi / 3`
+/// (`countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole`).
+#[test]
+fn countersinks_far_from_the_origin_prove_only_the_trims_each_cut_makes() {
+    all_fixes();
+    let holes: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let x = 20.0 + 22.0 * f64::from(i);
+            [x, if i % 2 == 0 { 30.0 } else { 80.0 }]
+        })
+        .collect();
+    let run = |x0: f64, way: FarWay| {
+        let steps: Vec<Vec<Body>> = holes
+            .iter()
+            .map(|&[x, y]| {
+                vec![
+                    solidcore_ops::make_cylinder([x0 + x, y, -1.0], 3.5, 11.0).unwrap(),
+                    make_cone([x0 + x, y, 4.0], 0.5, 6.5, 6.0).unwrap(),
+                ]
+            })
+            .collect();
+        let plate = make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap();
+        far_cuts(&plate, &steps, way)
+    };
+    let x0 = 3600.0;
+    let far = run(x0, FarWay::Boolean);
+    let origin = run(0.0, FarWay::Boolean);
+    let proved = run(x0, FarWay::ProvedMoves);
+    far_from_the_origin_as_at_it(&far, &origin, &proved, x0, &holes, &[10.0; 6], true);
+
+    let hole = PI * 3.5 * 3.5 * 9.0 + 50.0 * PI / 3.0;
+    let want = 150.0 * 110.0 * 9.0 - 6.0 * hole;
+    assert!(
+        near(volume(&far.plate), want),
+        "{} {want}",
+        volume(&far.plate)
+    );
+}
+
+/// #22596: cuts far from the origin into a plate with a rounded corner, whose round's face
+/// (a blend's, which has no content digest) the move back cannot set back, so each move proves
+/// its trims as before: the move away too. The cuts graze what is there. A pocket; a block
+/// whose side stands `4e-6` past the pocket's wall (within the edge tolerance `1e-5`, so the
+/// boolean takes the two as one); a bore through the round; a countersink away from all of
+/// them. The run far from the origin keeps what each cut does not reach bit for bit, as at the
+/// origin (the proved moves of before rounded edges of the round far from each cut), and gives
+/// the plate the proved moves of before give, to the edges' tolerances bit for bit, and the
+/// origin's topology and volume ([`far_from_the_origin_as_at_it`]).
+#[test]
+fn cuts_grazing_a_rounded_plate_far_from_the_origin_decide_as_the_proved_moves() {
+    all_fixes();
+    // (each step's cut, relative to the plate's corner, and where it lies in x and y)
+    let cuts = |x0: f64| -> Vec<Vec<Body>> {
+        vec![
+            vec![make_box([x0 + 40.0, 30.0, 5.0], [40.0, 30.0, 10.0]).unwrap()],
+            vec![make_box([x0 + 80.0 + 4e-6, 35.0, 6.0], [20.0, 20.0, 10.0]).unwrap()],
+            vec![solidcore_ops::make_cylinder([x0 + 4.0, 4.0, -1.0], 2.5, 12.0).unwrap()],
+            vec![
+                solidcore_ops::make_cylinder([x0 + 120.0, 90.0, -1.0], 3.5, 11.0).unwrap(),
+                make_cone([x0 + 120.0, 90.0, 4.0], 0.5, 6.5, 6.0).unwrap(),
+            ],
+        ]
+    };
+    let holes = [[60.0, 45.0], [90.0, 45.0], [4.0, 4.0], [120.0, 90.0]];
+    let clear = [30.0, 25.0, 12.0, 10.0];
+    let run = |x0: f64, way: FarWay| {
+        let plate = make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap();
+        let edge = common::edge_at(&plate, [x0, 0.0, 4.5]);
+        blend(&plate, Blend::Round, &[edge], &[8.0], &[], Corners::Filled).unwrap();
+        far_cuts(&plate, &cuts(x0), way)
+    };
+    let x0 = 3600.0;
+    let far = run(x0, FarWay::Boolean);
+    let origin = run(0.0, FarWay::Boolean);
+    let proved = run(x0, FarWay::ProvedMoves);
+    far_from_the_origin_as_at_it(&far, &origin, &proved, x0, &holes, &clear, false);
 }
 
 /// The volume a round notch of radius `r` takes out of a torus of ring radius `ring` and tube
@@ -7227,6 +8106,104 @@ fn a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch()
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// #19680, as the hole command drills it (`a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut`
+/// in SolidCraft's hole tests): the same outline and hole, the hole's wall `w` = 4e-5 down to 0
+/// inside the outline's seam point (2, 0), its tool running on 0.1 above the top face. At
+/// w = 1e-5 its wall meets the spline wall in a line L1 7.8e-5 from the seam, and the whole
+/// seam line lies within the band of both tolerances (2e-5) of the hole's wall: the strip of
+/// spline wall between L1 and the seam lies within that band of the hole's wall, the two
+/// walls proved to cross at about 7° along L1 by their normal cones (the extrusion's from its
+/// generator's tangent cones). The seam and L1 bound that proved strip, so the seam stands
+/// for L1 within the strip's width (docs/booleans.md, "Seams and poles").
+///
+/// Closed form as in
+/// `a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body`
+/// (Green's theorem over the outline's cubic pieces and the lens): V = 2 A - (π r² - lens),
+/// the hole 1 mm deep (the tool's run-on above the top takes nothing), within the wall
+/// left between L1 and the seam (w times L1's distance from the seam over the 1 mm height)
+/// and the integration's own 1e-9.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_hole_run_on_above_the_top_a_hair_inside_an_extruded_splines_seam_is_cut() {
+    all_fixes();
+    let (pieces, outline) = issue_19680_outline();
+    let area = bezier_loop_area(&pieces);
+    let r = 0.145;
+    let mut last = f64::NEG_INFINITY;
+    for w in [4e-5, 3e-5, 2e-5, 1e-5, 0.0] {
+        let c = [2.0 - w - r, 0.0];
+        let last_piece = pieces.last().unwrap();
+        let roots = bezier_circle_crossings(last_piece, c, r);
+        assert_eq!(roots.len(), 2, "{w}: {roots:?}");
+        let (t1, t2) = (roots[0], roots[1]);
+        let angle = |t: f64| {
+            let (p, _) = bezier_at(last_piece, t);
+            det::atan2(p[1] - c[1], p[0] - c[0])
+        };
+        let (phi1, phi2) = (angle(t1), angle(t2));
+        let along_curve = bezier_green(last_piece, t1, t2);
+        let along_arc = 0.5
+            * (r * r * (phi1 - phi2)
+                + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
+                    - c[1] * (det::cos(phi1) - det::cos(phi2))));
+        let lens = (along_curve + along_arc).abs();
+        let want = 2.0 * area - (PI * r * r - lens);
+        let part = extrude(
+            std::slice::from_ref(&outline),
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // the hole command's tool: its circle (seam at 0.613 rad) extruded from the hole's
+        // depth to 0.1 above the top
+        let (s, co) = det::sin_cos(0.613);
+        let circle = Curve::Arc {
+            center: [c[0], 0.0, 1.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [co, s, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        };
+        let hole = extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.1,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        // as the design keeps them: each body read back from its record (the spline wall a
+        // B-spline net, linear along the extrusion)
+        let stored = |b: Body| {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        };
+        let (part, hole) = (stored(part), stored(hole));
+        let cut = boolean(part, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{w}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{w}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{w}");
+        let (l1, _) = bezier_at(last_piece, t2);
+        let wall = w * det::hypot(2.0 - l1[0], l1[1]) + 1e-9;
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{w}: volume {v}, closed form {want}, wall {wall}"
+        );
+        // moved out, more of the bore lies past the outline: the body keeps more
+        assert!(v > last || last.is_infinite(), "{w}: {v} after {last}");
+        last = v;
+    }
+}
+
 /// Booleans of a part 0.0015 across whose faces are a hundredth of it apart
 /// (tangency-labs/solidcore#3528, brep-bench tangent/small-*): the operands are read at the
 /// zone tolerance of their size (1e-7), so the 1.5e-5 slab is kept. Closed forms: the cube
@@ -7298,4 +8275,256 @@ fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
     let (record, _) = b.to_record().unwrap();
     assert_eq!(record.tolerance, 2e-5);
     assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
+}
+
+/// The arc of a sketch through `p`, `m` and `q` (in that order) in the plane through `o`
+/// with axes `ex`, `ey`: the circle through the three points, counter-clockwise about
+/// `ex × ey` when the turn p, m, q is, else about its opposite.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn arc3(o: [f64; 3], ex: [f64; 3], ey: [f64; 3], p: [f64; 2], m: [f64; 2], q: [f64; 2]) -> Curve {
+    let ([ax, ay], [bx, by], [cx, cy]) = (p, m, q);
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let n = [
+        ex[1] * ey[2] - ex[2] * ey[1],
+        ex[2] * ey[0] - ex[0] * ey[2],
+        ex[0] * ey[1] - ex[1] * ey[0],
+    ];
+    // counter-clockwise in the sketch when d > 0: about n; else about -n, angles negated
+    let s = d.signum();
+    let angle = |x: f64, y: f64| s * det::atan2(y - uy, x - ux);
+    let start = angle(ax, ay);
+    let mut end = angle(cx, cy);
+    while end <= start {
+        end += TAU;
+    }
+    Curve::Arc {
+        center: std::array::from_fn(|i| o[i] + ux * ex[i] + uy * ey[i]),
+        axis: n.map(|c| s * c),
+        reference: ex,
+        radius: det::hypot(ax - ux, ay - uy),
+        start,
+        end,
+    }
+}
+
+/// The corner `q` between the sides from `p` and to `r` of a sketch, rounded with radius
+/// `rad`: the round's centre and its tangent points on the sides from `p` and to `r`.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn round_corner(p: [f64; 2], q: [f64; 2], r: [f64; 2], rad: f64) -> [[f64; 2]; 3] {
+    let unit = |a: [f64; 2]| {
+        let l = det::hypot(a[0] - q[0], a[1] - q[1]);
+        [(a[0] - q[0]) / l, (a[1] - q[1]) / l]
+    };
+    let (u, v) = (unit(p), unit(r));
+    let half = 0.5 * det::acos(u[0] * v[0] + u[1] * v[1]);
+    let t = rad / det::tan(half);
+    let b = [u[0] + v[0], u[1] + v[1]];
+    let lb = det::hypot(b[0], b[1]);
+    let dc = rad / det::sin(half);
+    [
+        [q[0] + b[0] / lb * dc, q[1] + b[1] / lb * dc],
+        [q[0] + u[0] * t, q[1] + u[1] * t],
+        [q[0] + v[0] * t, q[1] + v[1] * t],
+    ]
+}
+
+/// The paddle of #25966: the side profile (y, z) (0, 0), (0, 6.58), (1.6, 6.58), (3.2, 2)
+/// with its three upper corners rounded 0.4, 0.4 and 0.6, extruded from x = -2.23 to 2.23.
+/// The loop runs counter-clockwise about +x, so each round is an arc in its own sense.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn crowned_paddle_blank() -> Body {
+    let (top, pw) = (6.58, 2.23);
+    let corners = [[0.0, 0.0], [3.2, 2.0], [1.6, top], [0.0, top]];
+    let (o, ex, ey) = ([-pw, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = |p: [f64; 2]| [-pw, p[0], p[1]];
+    let mut profile = Vec::new();
+    let mut from = corners[0];
+    for (i, rad) in [(1, 0.6), (2, 0.4), (3, 0.4)] {
+        let [c, a, b] = round_corner(corners[i - 1], corners[i], corners[(i + 1) % 4], rad);
+        profile.push(Curve::Line {
+            start: at(from),
+            end: at(a),
+        });
+        // the round's middle, on its bisector
+        let (mx, my) = (corners[i][0] - c[0], corners[i][1] - c[1]);
+        let l = det::hypot(mx, my);
+        let mid = [c[0] + mx / l * rad, c[1] + my / l * rad];
+        profile.push(arc3(o, ex, ey, a, mid, b));
+        from = b;
+    }
+    profile.push(Curve::Line {
+        start: at(from),
+        end: at(corners[0]),
+    });
+    extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        2.0 * pw,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The crown of #25966: a front profile (x, z) in the plane y = -0.5, a little wider than the
+/// paddle up to z = 4.69, then a chain of six 3-point arcs, symmetric about x = 0, starting
+/// on the paddle's sides x = ±2.23 and peaking at (0, 6.58 + `lift`); extruded 5 along +y,
+/// past the whole paddle.
+fn crown(lift: f64) -> Body {
+    let (top, pw, w) = (6.58, 2.23, 2.24);
+    let (o, ex, ey) = ([0.0, -0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = |p: [f64; 2]| [p[0], -0.5, p[1]];
+    let half = [
+        [pw, 4.69],
+        [1.81, 5.52],
+        [1.8, 5.88],
+        [1.39, 6.24],
+        [0.78, 6.48],
+    ];
+    let mir = |p: [f64; 2]| [-p[0], p[1]];
+    let pk = [0.0, top + lift];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = vec![
+        line([-w, -1.0], [w, -1.0]),
+        line([w, -1.0], [w, 4.69]),
+        line([w, 4.69], half[0]),
+        arc3(o, ex, ey, half[0], half[1], half[2]),
+        arc3(o, ex, ey, half[2], half[3], half[4]),
+        arc3(o, ex, ey, half[4], pk, mir(half[4])),
+        arc3(o, ex, ey, mir(half[4]), mir(half[3]), mir(half[2])),
+        arc3(o, ex, ey, mir(half[2]), mir(half[1]), mir(half[0])),
+        line(mir(half[0]), [-w, 4.69]),
+        line([-w, 4.69], [-w, -1.0]),
+    ];
+    extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        5.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// A paddle crowned by intersecting it with a chain of 3-point arcs whose peak lies exactly on
+/// its flat top (#25966). The peak arc's cylinder (axis y) touches the top plane along x = 0,
+/// and touches each of the two top rounds (cylinders along x, tangent to the top plane at
+/// their seams with it) at one point on that seam, where their intersection curves cross as
+/// an X. The intersect was refused (`SmBSplineCurve` tests 13 and 14, a curve cusp); lifted
+/// 2 µm it passed. The common is one valid solid of V = ∫ w(z) · 2 min(2.23, c(z)) dz, w the
+/// paddle profile's width and c the crown's half width at height z, both closed form, by
+/// tanh-sinh quadrature over the pieces between their kinks (steps 1/32 and 1/64 agree to
+/// 1e-13): 59.311912123921 touching and 59.313981075716 lifted 2 µm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
+    all_fixes();
+    let (top, pw) = (6.58_f64, 2.23_f64);
+    let half = [
+        [pw, 4.69],
+        [1.81, 5.52],
+        [1.8, 5.88],
+        [1.39, 6.24],
+        [0.78, 6.48],
+    ];
+    let expected = |lift: f64| {
+        // the circle (centre, radius) through three points of the sketch
+        let circle = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2], [cx, cy]: [f64; 2]| {
+            let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+            let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+            let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+            let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+            (ux, uy, det::hypot(ax - ux, ay - uy))
+        };
+        let arcs = [
+            circle(half[0], half[1], half[2]),
+            circle(half[2], half[3], half[4]),
+            circle(half[4], [0.0, top + lift], [-half[4][0], half[4][1]]),
+        ];
+        // the crown's half width at z: each arc's point of that height nearer the sketch's
+        // previous point (the arcs are graphs over z between their ends)
+        let crown_x = |z: f64| -> f64 {
+            if z <= half[0][1] {
+                return pw;
+            }
+            let ends = [half[0][1], half[2][1], half[4][1], top + lift];
+            for (i, &(cx, cz, r)) in arcs.iter().enumerate() {
+                if z <= ends[i + 1] {
+                    let s = (r * r - (z - cz) * (z - cz)).max(0.0).sqrt();
+                    let near = half[2 * i][0];
+                    let (a, b) = (cx + s, cx - s);
+                    return if (a - near).abs() < (b - near).abs() {
+                        a
+                    } else {
+                        b
+                    };
+                }
+            }
+            0.0
+        };
+        let [f1, f2, f3] = [
+            round_corner([0.0, 0.0], [0.0, top], [1.6, top], 0.4),
+            round_corner([0.0, top], [1.6, top], [3.2, 2.0], 0.4),
+            round_corner([1.6, top], [3.2, 2.0], [0.0, 0.0], 0.6),
+        ];
+        let arc_y = |c: [f64; 2], r: f64, z: f64, sign: f64| {
+            c[0] + sign * (r * r - (z - c[1]) * (z - c[1])).max(0.0).sqrt()
+        };
+        let left = |z: f64| {
+            if z <= f1[0][1] {
+                0.0
+            } else {
+                arc_y(f1[0], 0.4, z, -1.0)
+            }
+        };
+        let right = |z: f64| {
+            if z >= f2[2][1] {
+                arc_y(f2[0], 0.4, z, 1.0)
+            } else if z >= f3[1][1] {
+                1.6 + 1.6 * (top - z) / (top - 2.0)
+            } else if z >= f3[2][1] {
+                arc_y(f3[0], 0.6, z, 1.0)
+            } else {
+                1.6 * z
+            }
+        };
+        let f = |z: f64| (right(z) - left(z)) * 2.0 * crown_x(z).min(pw);
+        let mut breaks = vec![
+            0.0, f3[2][1], f3[1][1], f2[2][1], f1[0][1], half[0][1], half[2][1], half[4][1], top,
+        ];
+        breaks.sort_by(f64::total_cmp);
+        let v = |h: f64| -> f64 { breaks.windows(2).map(|w| tanh_sinh(f, w[0], w[1], h)).sum() };
+        let (coarse, fine) = (v(1.0 / 32.0), v(1.0 / 64.0));
+        assert!((coarse - fine).abs() <= 1e-13 * fine, "{coarse} {fine}");
+        fine
+    };
+    let mut failures = Vec::new();
+    for lift in [0.0, 0.002] {
+        let want = expected(lift);
+        match boolean(crowned_paddle_blank(), crown(lift), BooleanOp::Intersect) {
+            Ok(Some(c)) => {
+                let report = c.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("lift {lift}: not valid: {}", report.text));
+                }
+                if c.solid_count().unwrap() != 1 {
+                    failures.push(format!("lift {lift}: {} solids", c.solid_count().unwrap()));
+                }
+                let v = c.volume(1e-10).unwrap();
+                if (v - want).abs() > 1e-9 * want {
+                    failures.push(format!("lift {lift}: V {v}, closed form {want}"));
+                }
+            }
+            other => failures.push(format!("lift {lift}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

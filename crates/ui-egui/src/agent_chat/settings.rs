@@ -184,7 +184,11 @@ fn listing_wants_retry(listing: Option<&Result<Vec<acp::ModelInfo>, String>>) ->
 
 /// `models` as a model picker's rows: the id chooses, the endpoint's name for it is searched too.
 fn model_choices<'a>(models: &'a [acp::ModelInfo], rows: &'a [(String, Option<String>, String)]) -> Vec<ui_kit::SearchChoice<'a>> {
-    models.iter().zip(rows).map(|(m, (label, group, tip))| ui_kit::SearchChoice { value: &m.id, label, tip, group: group.as_deref() }).collect()
+    models
+        .iter()
+        .zip(rows)
+        .map(|(m, (label, group, tip))| ui_kit::SearchChoice { value: &m.id, label, tip, group: group.as_deref(), ..Default::default() })
+        .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1125,6 +1129,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         note: note.as_deref(),
                                         open_group: None,
                                         enabled: true,
+                                        ..Default::default()
                                     },
                                 );
                                 // Nobody is asked until the picker opens: not for looking at this page.
@@ -1449,6 +1454,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                                 note: note.as_deref(),
                                 open_group: None,
                                 enabled: true,
+                                ..Default::default()
                             },
                         );
                         s.list_again |= picker.response.clicked();

@@ -222,6 +222,7 @@ fn parabola_fold_is_refused_naming_its_apex_radius() {
             face,
             distance,
             largest,
+            ..
         }) = failure.reason
         else {
             panic!("t11 towards the centre: {err:?}");
