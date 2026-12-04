@@ -1002,6 +1002,15 @@ impl BSplineSurface {
         crate::nurbs::nurbs_srf::srf_piece_box(self.gw_nurb()?, (lo.x, hi.x), (lo.y, hi.y))
     }
 
+    /// The control points of the piece over `uv_domain`, row by row, and their coordinates' error bound
+    /// ([`crate::nurbs::nurbs_srf::srf_piece_points`]), whose convex hull holds the surface
+    /// over `uv_domain`; `None` where [`BSplineSurface::piece_box`] has none. Not upstream.
+    #[must_use]
+    pub fn piece_points(&self, uv_domain: &Extent2d) -> Option<(Vec<Vec<Vec3>>, f64)> {
+        let (lo, hi) = (uv_domain.min(), uv_domain.max());
+        crate::nurbs::nurbs_srf::srf_piece_points(self.gw_nurb()?, (lo.x, hi.x), (lo.y, hi.y))
+    }
+
     /// The NURB, made first if missing (`GetOrCreateGwNurbPointer`).
     ///
     /// # Errors
