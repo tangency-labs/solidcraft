@@ -458,8 +458,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let left = r.lost_focus() || row_state.lost;
                 let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-                let in_viewport =
-                    pointer_pos.is_some_and(|p| app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p));
+                let in_viewport = pointer_pos.is_some_and(|p| {
+                    app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !super::over_orientation_chip(p)
+                });
                 let left_click_outside = !on_window && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                 let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
                     && pointer_pos.is_some_and(|p| super::hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
@@ -469,7 +470,13 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     Some(true)
                 } else if crate::context_menu::dimension_placement_open(app) || (in_row && !left_click_outside) {
                     None
-                } else if e.fresh > 0 || on_window || grabbed || by != 0.0 || (lost_or_outside_press && press_on_reference) {
+                } else if e.fresh > 0
+                    || on_window
+                    || grabbed
+                    || by != 0.0
+                    || (lost_or_outside_press && press_on_reference)
+                    || (left && pointer_pos.is_some_and(super::over_orientation_chip))
+                {
                     if !r.has_focus() {
                         r.request_focus();
                     }

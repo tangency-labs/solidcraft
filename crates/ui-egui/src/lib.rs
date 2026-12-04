@@ -3959,6 +3959,7 @@ impl SolveApp {
                 }
             }
             if id == "sketch.dimension" {
+                t.dimension_orientation = self.preferences.dimension_orientation;
                 if tools::seed_dimension_preselection(self, &mut t) {
                     t.preselected = true;
                     let _ = self.session.execute("select.clear", &json!({}));

@@ -25,6 +25,9 @@ macro_rules! sketch_preferences {
             /// Where a dimension's value is typed: in a box on the dimension (the default), or in a small
             /// window at it whose arrows step the value (#7246, `dim_view::window`).
             dimension_input: DimensionInput = DimensionInput::View, PAGE_SKETCH;
+            /// Default orientation a new sketch dimension starts in (Preferences › Sketch ›
+            /// Dimension orientation, #26398). Auto follows where the text is placed, as before.
+            dimension_orientation: DimensionOrientation = DimensionOrientation::Auto, PAGE_SKETCH;
             /// Draw the theme's halo colour as a rim under dimension lines, their arrows and fully
             /// constrained sketch lines, so they read on a lit face in the Dark theme (#17575). Off draws
             /// them bare, as before.
