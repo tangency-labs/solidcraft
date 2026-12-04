@@ -63,7 +63,12 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::PathPlane { t, .. } | Kind::Construct { t: Some(t), .. } => vec![Field::expr("position", "Position (0 to 1)", t, "")],
-        Kind::MeshConvert { tolerance } => vec![Field::expr("tolerance", "Tolerance", tolerance, "")],
+        Kind::MeshConvert { tolerance, method, repair } => vec![
+            Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
+                .with_help(tr!("ui.mesh_convert.method_tip")),
+            Field::expr("tolerance", "Tolerance", tolerance, ""),
+            Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
+        ],
         Kind::MeshReduce { mode, count, percentage } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")

@@ -971,9 +971,18 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
     // One copy keeps the component's bare name; every other is named by its placement.
     let placed = bodies.iter().find(|name| name.as_str() != "Wheel").cloned().expect("a repeated copy, named by its placement");
     drop(world);
+    // Hold the worker before it walks, so "not yet" is the state the frame really sees, not a race
+    // with a fast walk (it flaked when the worker landed before the frame's own poll).
+    let (open, gate) = std::sync::mpsc::channel();
+    super::model::BODY_PATHS_GATE.with(|held| *held.borrow_mut() = Some(gate));
     crate::browser::prepare_body_paths(&mut h.app);
+    assert!(super::model::BODY_PATHS_GATE.with(|held| held.borrow().is_none()), "the walk went to a worker");
     assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "the frame names nothing: the walk runs beside it");
     assert!(crate::browser::placed_body_path(&h.app, &placed).is_none(), "nothing to mark yet");
+    // Another frame while the walk is still running returns without it.
+    crate::browser::prepare_body_paths(&mut h.app);
+    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "a frame never waits for the walk");
+    open.send(()).unwrap();
     // It lands a frame or two later.
     let mut ready = false;
     for _ in 0..2000 {
@@ -992,6 +1001,30 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
 
 /// Building the Browser's body-by-component index uses `Document::model_body_components` (one
 /// pass over features and bodies) and groups every body into its exact owning component.
+#[test]
+fn body_rename_reuses_the_browser_history_index() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "base": [20, 0, 0], "operation": "new"})).unwrap();
+    let feature = h.app.session.doc.features[0].id;
+    super::prepare_model(&mut h.app);
+    let model = h.app.tree.model.as_mut().unwrap();
+    assert_eq!(model.position(&h.app.session, feature), Some(0));
+    assert_eq!(model.feature_bodies(feature, Some((0, &[]))), ["Body1"]);
+    let builds = super::model::PLACES_BUILT.with(std::cell::Cell::get);
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        h.app.run(command, params).unwrap();
+        super::prepare_model(&mut h.app);
+        let model = h.app.tree.model.as_mut().unwrap();
+        assert_eq!(model.position(&h.app.session, feature), Some(0));
+        assert_eq!(model.feature_bodies(feature, Some((0, &[]))), [name]);
+        assert_eq!(super::model::PLACES_BUILT.with(std::cell::Cell::get), builds, "{command} rebuilt the history index");
+    }
+}
+
 #[test]
 fn browser_model_groups_multi_component_bodies_identically() {
     let mut h = Harness::new();

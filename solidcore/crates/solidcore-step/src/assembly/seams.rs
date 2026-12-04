@@ -267,51 +267,59 @@ fn axis(s: &BSurface) -> Option<Axis> {
 /// the start of that parameter's knots (the column at the first u knot for a surface closed
 /// around u, the row at the first v knot for one closed around v), and the points the other
 /// parameter's ends collapse to (a pole), if they do.
-fn spline_axis(s: &BSurface, eval: &SurfaceEval) -> Option<Axis> {
+fn spline_axis(s: &BSurface, eval: &SurfaceEval) -> R<Option<Axis>> {
     let dom = eval.domain();
     let dir = match dom.period {
         [Some(_), None] => 0,
         [None, Some(_)] => 1,
-        _ => return None,
+        _ => return Ok(None),
     };
     spline_axis_in(s, eval, dir)
 }
 
 /// The spline's seam frame for a loop winding in `dir`.
-fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> Option<Axis> {
+fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> R<Option<Axis>> {
     let dom = eval.domain();
-    let period = dom.period.get(dir).copied().flatten()?;
-    let ((s0, s1), (o0, o1)) = if dir == 0 { (dom.range[0]?, dom.range[1]?) } else { (dom.range[1]?, dom.range[0]?) };
+    let (Some(period), [Some(u), Some(v)]) = (dom.period.get(dir).copied().flatten(), dom.range) else { return Ok(None) };
+    let ((s0, s1), (o0, o1)) = if dir == 0 { (u, v) } else { (v, u) };
     // The control points at the start of the closed parameter, the knots clamped: the first
     // column (u index 0) or the first entry of every row (v index 0).
     let line = match (s, dir) {
-        (BSurface::Spline { v_knots, points, .. }, 0) => BCurve::Spline { knots: v_knots.clone(), points: points.first()?.clone() },
+        (BSurface::Spline { v_knots, points, .. }, 0) => points.first().cloned().map(|points| BCurve::Spline { knots: v_knots.clone(), points }),
         (BSurface::Spline { u_knots, points, .. }, _) => {
-            BCurve::Spline { knots: u_knots.clone(), points: points.iter().map(|r| r.first().copied()).collect::<Option<_>>()? }
+            points.iter().map(|r| r.first().copied()).collect::<Option<_>>().map(|points| BCurve::Spline { knots: u_knots.clone(), points })
         }
         (BSurface::RationalSpline { v_knots, homogeneous, .. }, 0) => {
-            BCurve::RationalSpline { knots: v_knots.clone(), homogeneous: homogeneous.first()?.clone() }
+            homogeneous.first().cloned().map(|homogeneous| BCurve::RationalSpline { knots: v_knots.clone(), homogeneous })
         }
-        (BSurface::RationalSpline { u_knots, homogeneous, .. }, _) => {
-            BCurve::RationalSpline { knots: u_knots.clone(), homogeneous: homogeneous.iter().map(|r| r.first().copied()).collect::<Option<_>>()? }
-        }
-        _ => return None,
+        (BSurface::RationalSpline { u_knots, homogeneous, .. }, _) => homogeneous
+            .iter()
+            .map(|r| r.first().copied())
+            .collect::<Option<_>>()
+            .map(|homogeneous| BCurve::RationalSpline { knots: u_knots.clone(), homogeneous }),
+        _ => None,
     };
-    let at = |along: f64, other: f64| if dir == 0 { eval.point([along, other]) } else { eval.point([other, along]) };
-    // An end of the other parameter is a pole where the surface's points across the closed one
-    // there are one point.
-    let pole = |o: f64| {
-        let p = at(s0, o)?;
-        let across = (1..8).filter_map(|k| at(s0 + (s1 - s0) * k as f64 / 8.0, o)).map(|q| q.dist(p)).fold(0.0, f64::max);
-        (across <= 1e-9 * (1.0 + p.len())).then_some(p)
+    let Some(line) = line else { return Ok(None) };
+    let at = |s: f64, o: f64| if dir == 0 { [s, o] } else { [o, s] };
+    let pole = |o: f64| -> R<Option<Vec3>> {
+        let uv = at(s0, o);
+        let Some(p) = eval.point(uv) else { return Ok(None) };
+        let reach = 1e-9 * (1.0 + p.len());
+        let certified = eval.iso_reach(uv, dir, (s0, s1), p, reach).map_err(|why| format!("spline pole at {uv:?}: {why}"))?;
+        // A hull can extend beyond the rim. Keep the existing STEP classification
+        // where the enclosure leaves the decision open.
+        let within = certified.unwrap_or_else(|| {
+            (1..8).filter_map(|k| eval.point(at(s0 + (s1 - s0) * k as f64 / 8.0, o))).map(|q| q.dist(p)).fold(0.0, f64::max) <= reach
+        });
+        Ok(within.then_some(p))
     };
-    Some(Axis {
+    Ok(Some(Axis {
         origin: Vec3::new(0.0, 0.0, 0.0),
         z: Vec3::new(0.0, 0.0, 1.0),
         kind: Kind::Iso { start: s0, line, dir },
-        poles: [pole(o0), pole(o1)],
+        poles: [pole(o0)?, pole(o1)?],
         period,
-    })
+    }))
 }
 
 const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -416,7 +424,8 @@ impl Assembly<'_> {
             let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
             let dom = eval.domain();
             let (Some(period), None, Some((u0, _))) = (dom.period[0], dom.period[1], dom.range[0]) else { continue };
-            let poles: Vec<Vec3> = spline_axis(&face.surface, &eval).iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
+            let ax = spline_axis(&face.surface, &eval).map_err(|why| format!("face #{}: {why}", face.origin))?;
+            let poles: Vec<Vec3> = ax.iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
             // How far along u each loop of the face reaches, followed round from its first point
             // (unwrapped across the start); a face winding round is the seams' to handle. The
             // widest loop bounds the face, with the seam it has: an edge it uses twice.
@@ -505,7 +514,8 @@ impl Assembly<'_> {
             if periods.iter().all(Option::is_none) {
                 continue;
             }
-            let mut found = axis(&surface).or_else(|| spline_axis(&surface, &eval));
+            let with_face = |why| format!("face #{}: {why}", face.origin);
+            let mut found = axis(&surface).map_or_else(|| spline_axis(&surface, &eval).map_err(with_face), |ax| Ok(Some(ax)))?;
             let poles: Vec<Vec3> = found.iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
             let mut up = Vec::new();
             let mut down = Vec::new();
@@ -531,7 +541,7 @@ impl Assembly<'_> {
                             return Err(format!("face #{}: {}", face.origin, unsupported("bounds winding in different spline parameters")));
                         }
                         if found.is_none() {
-                            found = spline_axis_in(&surface, &eval, dir);
+                            found = spline_axis_in(&surface, &eval, dir).map_err(with_face)?;
                         }
                     }
                 }
@@ -960,7 +970,7 @@ impl Assembly<'_> {
             let (step, surface) = (face.origin, face.surface.clone());
             let (merged, seated) = match &surface {
                 BSurface::Torus { frame, major_radius, .. } => (self.torus_slit(&path, frame, *major_radius)?, None),
-                _ => match self.closed_at_poles(&path, &surface)? {
+                _ => match self.closed_at_poles(&path, &surface).map_err(|why| format!("face #{step}: {why}"))? {
                     // An open surface: the slit bounds nothing, and is refused for that later.
                     None => continue,
                     Some(Some(m)) => (Some(m), None),
@@ -1439,7 +1449,7 @@ impl Assembly<'_> {
     /// [`Assembly::split_at_poles`] and [`Assembly::reduce_pole_closed_seams`].
     fn closed_at_poles(&mut self, path: &[(u32, bool)], surface: &BSurface) -> R<Option<Option<Vec<(u32, bool)>>>> {
         let eval = SurfaceEval::new(surface).map_err(|e| e.to_string())?;
-        match axis(surface).or_else(|| spline_axis(surface, &eval)) {
+        match axis(surface).map_or_else(|| spline_axis(surface, &eval), |ax| Ok(Some(ax)))? {
             // Meridians run in v: a spline closed in v has none.
             Some(ax) if ax.kind.winds_in() == 0 && ax.poles.iter().all(Option::is_some) => {
                 if !matches!(ax.kind, Kind::Iso { .. })
@@ -3287,5 +3297,78 @@ impl Blocked {
             }
         }
         best.map(|(_, middle)| middle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spline_rim_with_an_excursion_between_eighths_is_not_a_pole() {
+        // The lower rim is at the origin except for a linear out-and-back between 1/32
+        // and 3/32. The displacement at the middle knot is 1e-4 mm, above the 1e-9 mm
+        // pole tolerance at the origin. None of the eighths is inside that interval.
+        let surface = |excursion| BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0 / 32.0, 1.0 / 16.0, 3.0 / 32.0, 0.5, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[0.0; 3], [1.0, 0.0, 1.0]],
+                vec![[0.0; 3], [0.5, 0.5, 1.0]],
+                vec![[excursion, 0.0, 0.0], [0.0, 1.0, 1.0]],
+                vec![[0.0; 3], [-1.0, 0.0, 1.0]],
+                vec![[0.0; 3], [0.0, -1.0, 1.0]],
+                vec![[0.0; 3], [1.0, 0.0, 1.0]],
+            ],
+        };
+        for (excursion, pole) in [(0.0, Some(Vec3::new(0.0, 0.0, 0.0))), (1e-4, None)] {
+            let s = surface(excursion);
+            let eval = SurfaceEval::new(&s).unwrap();
+            assert_eq!(eval.point([1.0 / 16.0, 0.0]), Some(Vec3::new(excursion, 0.0, 0.0)));
+            assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [pole, None]);
+        }
+    }
+
+    #[test]
+    fn a_rational_spline_rim_inside_pole_tolerance_can_have_controls_outside() {
+        // The middle control is 3r from the origin with weight 1/4. Its rational basis
+        // coefficient peaks at 1/5 at u = 1/2, so the entire rim stays within 3r/5.
+        let r = 1e-9;
+        let s = BSurface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+                vec![[0.75 * r, 0.0, 0.0, 0.25], [-1.0, 0.0, 1.0, 1.0]],
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+            ],
+        };
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let eval = SurfaceEval::new(&s).unwrap();
+        let middle = eval.point([0.5, 0.0]).unwrap();
+        assert!((middle.x - 0.6 * r).abs() <= f64::EPSILON * r);
+        assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [Some(origin), None]);
+    }
+
+    #[test]
+    fn a_rational_spline_rim_with_unequal_weights_can_be_an_exact_pole() {
+        // The entire lower rim is (1, 0, 0): its homogeneous rows are all (w, 0, 0, w).
+        // The small weight changes neither that point nor the upper rim's weights.
+        let w = det::powi(2.0, -30);
+        let s = BSurface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+                vec![[w, 0.0, 0.0, w], [1.0, 1.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [1.0, -1.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+            ],
+        };
+        let eval = SurfaceEval::new(&s).unwrap();
+        let centre = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(eval.iso_reach([0.0, 0.0], 0, (0.0, 1.0), centre, 2e-9).unwrap(), Some(true));
+        assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [Some(Vec3::new(1.0, 0.0, 0.0)), None]);
     }
 }

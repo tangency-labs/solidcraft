@@ -1825,12 +1825,23 @@ pub(crate) fn offset_net_bound(
             // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
             // same value.
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
-            let (quarters, _) = forms.quarter_bound(d);
-            let bound = forms.bound(d).min(quarters);
-            worst = worst.max(bound);
+            worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
         }
     }
     Ok(worst)
+}
+
+/// Accumulate `min(whole, quarters)` into the sheet's maximum. If `whole` is already
+/// below that maximum, quartering cannot change the answer: `min(whole, quarters) <=
+/// whole <= worst`. Keep the comparison explicit so NaN takes the original min/max path.
+/// This avoids subdividing the high-degree error forms of patches that cannot set the
+/// sheet's certificate, without changing a bit of the bound a record stores.
+fn include_patch_bound(worst: f64, whole: f64, quarters: impl FnOnce() -> f64) -> f64 {
+    if whole <= worst {
+        worst
+    } else {
+        worst.max(whole.min(quarters()))
+    }
 }
 
 /// The certified offset of `s` by `d` along its normal (`S_u x S_v`, as the NURB's),
@@ -2659,10 +2670,14 @@ pub enum Regularity {
     Regular,
     /// The offset folds: a point with `(1 - k1 d)(1 - k2 d) < 0` was proved; `largest` is
     /// the largest distance on that side that works (the smallest radius of curvature on
-    /// the displaced side), finite.
+    /// the displaced side), finite, and less than `|d|`: the search for it also starts from
+    /// the point where the fold is proved, whose radius on that side is less than `|d|`.
     Folds {
         /// The largest offset distance (magnitude) whose offset does not fold.
         largest: f64,
+        /// The point of the surface where the fold is proved, `None` where its enclosure
+        /// fails.
+        at: Option<[f64; 3]>,
     },
     /// Not certified regular and no fold proved: the budget ran out (`Q` will not separate
     /// from zero, where the reduced normal vanishes or the offset collapses, or a fold
@@ -2878,15 +2893,38 @@ pub fn certify_regular_on(
     let Some(fold) = fold else {
         return Ok(Regularity::Regular);
     };
-    let largest = match least {
+    let found = match least {
         Some(largest) => largest,
         None => largest_wall_on(&region, d.signum(), face, fold)?,
     };
+    // The least radius found by sampling may lie far from the fold and be no less than the
+    // distance, which cannot be the largest wall: a radius that drops to nothing between
+    // the samples (where two control points meet the surface comes to a crease, and the
+    // sample on it has no normal) is not seen. The fold's own point has a radius below the
+    // distance on that side, so the search from there names one that is.
+    let largest = if found < d.abs() {
+        found
+    } else {
+        found.min(wall_from(&region, d.signum(), face, fold))
+    };
+    let at = net
+        .as_ref()
+        .and_then(|n| surface_point(n, fold[0], fold[1]));
     Ok(if largest.is_finite() {
-        Regularity::Folds { largest }
+        Regularity::Folds { largest, at }
     } else {
         Regularity::NotCertified
     })
+}
+
+/// The point of the face `net` at `(u, v)`: the middle of its enclosure, `None` where that
+/// fails or is not finite.
+fn surface_point(net: &Nurbs, u: f64, v: f64) -> Option<[f64; 3]> {
+    let p = nurbs_partials_over_box(net, u, u, v, v, 0, 0)
+        .ok()?
+        .at(0, 0);
+    let at = [p.x.mid(), p.y.mid(), p.z.mid()];
+    at.iter().all(|c| c.is_finite()).then_some(at)
 }
 
 /// What [`proved_singular`] found: a point of the region where the offset is no regular
@@ -3211,14 +3249,33 @@ fn largest_wall_among(
             }
         }
     }
-    let (mut r, nets, patch, inside, mut s, mut t) = best.ok_or_else(|| invalid("no patch"))?;
+    let (r, nets, patch, inside, s, t) = best.ok_or_else(|| invalid("no patch"))?;
+    Ok(descend(&nets, patch, inside, face, side, (r, s, t)))
+}
+
+/// The pattern search of [`largest_wall_among`] in `patch` (whose derivative nets are
+/// `nets`, `inside` whether it lies on the face whole) from `(r, s, t)`, the radius `r` on
+/// the side `side` at the patch's local point `(s, t)`, over the points on `face`: the least
+/// radius it reaches.
+fn descend(
+    nets: &Derivatives,
+    patch: &Patch,
+    inside: bool,
+    face: &dyn FaceRegion,
+    side: f64,
+    (mut r, mut s, mut t): (f64, f64, f64),
+) -> f64 {
+    let on = |s: f64, t: f64| {
+        let [u0, u1, v0, v1] = patch.range;
+        inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
+    };
     let mut step = 1.0 / 16.0;
     for _ in 0..60 {
         let mut moved = false;
         for (ds, dt) in [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)] {
             let (s2, t2) = ((s + ds).clamp(0.0, 1.0), (t + dt).clamp(0.0, 1.0));
             let r2 = nets.wall(side, s2, t2);
-            if r2 < r && on(patch, inside, s2, t2) {
+            if r2 < r && on(s2, t2) {
                 (r, s, t, moved) = (r2, s2, t2, true);
             }
         }
@@ -3226,7 +3283,26 @@ fn largest_wall_among(
             step *= 0.5;
         }
     }
-    Ok(r)
+    r
+}
+
+/// The least radius on the side `side` that the pattern search of [`largest_wall_among`]
+/// reaches from the parameter point `fold` of `region` (a point of the face where the
+/// offset is proved to fold), over the points on `face`; infinite where no patch holds it.
+fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [f64; 2]) -> f64 {
+    let [u, v] = fold;
+    let holder = region.iter().find(|(p, _)| {
+        let [u0, u1, v0, v1] = p.range;
+        u0 < u1 && v0 < v1 && (u0..=u1).contains(&u) && (v0..=v1).contains(&v)
+    });
+    let Some((patch, inside)) = holder else {
+        return f64::INFINITY;
+    };
+    let [u0, u1, v0, v1] = patch.range;
+    let (s, t) = ((u - u0) / (u1 - u0), (v - v0) / (v1 - v0));
+    let nets = Derivatives::of(patch);
+    let r = nets.wall(side, s, t);
+    descend(&nets, patch, *inside, face, side, (r, s, t))
 }
 
 #[cfg(test)]
@@ -3502,7 +3578,7 @@ mod tests {
                 certify_regular(&Kernel::default(), &s, -11.0, None).unwrap(),
                 Regularity::Regular
             );
-            let Regularity::Folds { largest } =
+            let Regularity::Folds { largest, .. } =
                 certify_regular(&Kernel::default(), &s, 11.0, None).unwrap()
             else {
                 panic!("t11 towards the centre folds");
@@ -3548,7 +3624,7 @@ mod tests {
                 certify_regular_on(&k, &s, 11.0, None, &FirstQuarter, None).unwrap(),
                 Regularity::Regular
             );
-            let Regularity::Folds { largest } =
+            let Regularity::Folds { largest, .. } =
                 certify_regular_on(&k, &s, 15.0, None, &FirstQuarter, None).unwrap()
             else {
                 panic!("a 15 offset folds on u <= 1/4");
@@ -3588,12 +3664,81 @@ mod tests {
         let least = 10.0 * det::powf(1.1444f64, 1.5);
         for two in [false, true] {
             let s = parabola(two);
-            let Regularity::Folds { largest } =
+            let Regularity::Folds { largest, .. } =
                 certify_regular_on(&Kernel::default(), &s, 15.0, None, &Sliver, None).unwrap()
             else {
                 panic!("a 15 offset folds on the sliver");
             };
             assert!((largest - least).abs() < 1e-9, "{largest} vs {least}");
+        }
+    }
+
+    /// The quadratic profile `(0, 0), (400, 0), (800 - c, 0), (800, c), (800, 400), (800, 800),
+    /// (760, 840), (700, 840)` in xy (uniform knots, six spans), ruled from `c = 300` at z = 0 to
+    /// `c = 0` at z = 100: at z = 100 two control points coincide and the profile comes to a
+    /// corner, so the bend at `u = 1/3` tightens to no radius at all towards that end (a hull's
+    /// chine whose rows of control points meet at its end). Its NURB normal points out of the
+    /// bend, so an offset by -5 folds near the corner. Sampled 9 x 9 per patch, no sample sees
+    /// the bend tighter than 10 (the one at the corner has no normal), and the radius named was
+    /// once the least sample, 10.26 at `u = 1/6`, more than the 5 asked: a size that cannot be
+    /// the largest wall. The size named is now less than 5, found from the fold, and the fold's
+    /// point lies on the bend, near (800 - c / 2, c / 2) for some `c` between 0 and 300.
+    #[test]
+    fn a_bend_that_tightens_between_the_samples_names_a_wall_less_than_the_distance() {
+        let profile = |c: f64| {
+            [
+                (0.0, 0.0),
+                (400.0, 0.0),
+                (800.0 - c, 0.0),
+                (800.0, c),
+                (800.0, 400.0),
+                (800.0, 800.0),
+                (760.0, 840.0),
+                (700.0, 840.0),
+            ]
+        };
+        let net = profile(300.0)
+            .iter()
+            .zip(profile(0.0).iter())
+            .map(|(&(x0, y0), &(x1, y1))| {
+                vec![
+                    CPoint::new(x0, y0, 0.0, NOW),
+                    CPoint::new(x1, y1, 100.0, NOW),
+                ]
+            })
+            .collect();
+        let u = vec![
+            0.,
+            0.,
+            0.,
+            1. / 6.,
+            2. / 6.,
+            3. / 6.,
+            4. / 6.,
+            5. / 6.,
+            1.,
+            1.,
+            1.,
+        ];
+        let s = Nurb::new(net, 2, 1, u, vec![0., 0., 1., 1.]).unwrap();
+        let k = Kernel::default();
+        let Regularity::Folds { largest, at } = certify_regular(&k, &s, -5.0, None).unwrap() else {
+            panic!("a -5 offset folds where the bend tightens");
+        };
+        assert!(largest < 5.0, "{largest}");
+        let Some([x, y, z]) = at else {
+            panic!("the fold's point is named");
+        };
+        // near the bend, far from (450, 0, 0), where the least sample was
+        assert!(
+            x > 600.0 && x <= 800.0 + 1e-6 && y > -1e-6 && y < 200.0 && (0.0..=100.0).contains(&z),
+            "{x} {y} {z}"
+        );
+        // on whichever side, a fold never names a wall as thick as the distance
+        for d in [-5.0, 5.0, -0.5, 0.5] {
+            if let Regularity::Folds { largest, .. } = certify_regular(&k, &s, d, None).unwrap() {
+                assert!(largest < d.abs(), "{d}: {largest}");
+            }
         }
     }
 
@@ -3637,7 +3782,7 @@ mod tests {
             certify_regular(&Kernel::default(), &s, -9.0, None).unwrap(),
             Regularity::Regular
         );
-        let Regularity::Folds { largest } =
+        let Regularity::Folds { largest, .. } =
             certify_regular(&Kernel::default(), &s, -10.5, None).unwrap()
         else {
             panic!("an inset past the radius folds");
@@ -3733,7 +3878,8 @@ mod tests {
             certify_regular(&k, &s, -9.0, None).unwrap(),
             Regularity::Regular
         );
-        let Regularity::Folds { largest } = certify_regular(&k, &s, -10.5, None).unwrap() else {
+        let Regularity::Folds { largest, .. } = certify_regular(&k, &s, -10.5, None).unwrap()
+        else {
             panic!("an inset past the radius folds");
         };
         assert!((largest - 10.0).abs() < 1e-9, "{largest}");
@@ -3792,7 +3938,7 @@ mod tests {
                 Regularity::NotCertified,
                 "{far}"
             );
-            let Regularity::Folds { largest } = certify_regular(&k, &s, -10.5, None).unwrap()
+            let Regularity::Folds { largest, .. } = certify_regular(&k, &s, -10.5, None).unwrap()
             else {
                 panic!("an inset past the radius folds ({far})");
             };
@@ -3863,7 +4009,7 @@ mod tests {
             certify_regular(&k, &s, -0.28, None).unwrap(),
             Regularity::Regular
         );
-        let Regularity::Folds { largest } = certify_regular(&k, &s, -0.3, None).unwrap() else {
+        let Regularity::Folds { largest, .. } = certify_regular(&k, &s, -0.3, None).unwrap() else {
             panic!("an inset past the round's radius folds");
         };
         assert!((largest - 0.28).abs() < 1e-5, "{largest}");
@@ -4002,6 +4148,35 @@ mod tests {
         }
     }
 
+    /// A certificate is a maximum of per-patch minima. Once a patch establishes
+    /// 4, the following whole-patch bounds of 3 cannot affect it, whatever their
+    /// quarter bounds. Count subdivisions rather than measuring wall-clock time.
+    #[test]
+    fn offset_certificate_skips_quarters_below_the_running_maximum() {
+        let mut worst = 0.0;
+        let mut reference: f64 = 0.0;
+        let mut subdivisions = 0;
+        for (whole, quarter) in [(8.0_f64, 4.0), (3.0, 2.0), (3.0, 1.0), (9.0, 5.0)] {
+            reference = reference.max(whole.min(quarter));
+            worst = include_patch_bound(worst, whole, || {
+                subdivisions += 1;
+                quarter
+            });
+            assert_eq!(worst.to_bits(), reference.to_bits());
+        }
+        assert_eq!(subdivisions, 2); // Four before pruning.
+                                     // Non-finite bounds must retain f64::min/max's original behaviour.
+        for whole in [f64::NAN, f64::INFINITY, 0.0] {
+            for quarter in [f64::NAN, f64::INFINITY, 0.0, 2.0] {
+                let reference = 1.0_f64.max(whole.min(quarter));
+                assert_eq!(
+                    include_patch_bound(1.0, whole, || quarter).to_bits(),
+                    reference.to_bits()
+                );
+            }
+        }
+    }
+
     /// The quarter cylinder (radius 10) inset close to its radius, `det(I - d W) =
     /// 1 - |d| / 10`, is certified regular: the tangent bound closes on the thin margin where
     /// the coefficients' ranges ran out of the budget. Moved 10^4 from the origin the forms
@@ -4026,7 +4201,7 @@ mod tests {
                 Regularity::NotCertified,
                 "{far}"
             );
-            let Regularity::Folds { largest } = certify_regular(&k, &s, -10.5, None).unwrap()
+            let Regularity::Folds { largest, .. } = certify_regular(&k, &s, -10.5, None).unwrap()
             else {
                 panic!("an inset past the radius folds ({far})");
             };
@@ -4095,7 +4270,7 @@ mod tests {
                 searched,
                 "{d}"
             );
-            if let Regularity::Folds { largest } = searched {
+            if let Regularity::Folds { largest, .. } = searched {
                 assert_eq!(least.map(f64::to_bits), Some(largest.to_bits()), "{d}");
             }
         }
@@ -4186,7 +4361,7 @@ mod tests {
                 "d={d}"
             );
         }
-        let Regularity::Folds { largest } = certify_regular(&k, &s, -1.5, None).unwrap() else {
+        let Regularity::Folds { largest, .. } = certify_regular(&k, &s, -1.5, None).unwrap() else {
             panic!("offset past minimum curvature radius must fold");
         };
         assert!(largest > 1.3 && largest < 1.4, "largest={largest}");
@@ -4430,7 +4605,7 @@ mod tests {
         );
         assert!(matches!(
             certify_regular(&k, &cone, -0.5, None).unwrap(),
-            Regularity::Folds { largest } if largest < 1e-6
+            Regularity::Folds { largest, .. } if largest < 1e-6
         ));
     }
 }

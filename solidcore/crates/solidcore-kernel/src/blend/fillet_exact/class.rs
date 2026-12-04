@@ -1191,7 +1191,7 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
 /// curve's point nearest `near`. `None` where it does not converge, or where the curve runs
 /// along `q` there (its unit tangent's part along `q`'s unit normal within `ang_tol`): the
 /// crossing is then not one point.
-fn curve_crosses_quadric(
+pub fn curve_crosses_quadric(
     c: &BlendQuadric,
     q: &BlendQuadric,
     near: Point3,
