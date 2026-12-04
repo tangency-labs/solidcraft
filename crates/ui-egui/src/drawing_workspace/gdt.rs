@@ -964,6 +964,7 @@ mod tests {
 
     #[test]
     fn every_characteristic_has_a_name_an_alias_and_a_symbol() {
+        crate::i18n::install();
         for c in Characteristic::ALL {
             assert!(!name(*c).is_empty() && !name(*c).starts_with("ui."), "{c:?}");
             assert!(!aliases(*c).is_empty());
