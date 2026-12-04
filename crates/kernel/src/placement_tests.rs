@@ -373,6 +373,80 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+/// A shell of a spline outline: an oval of four cubic Béziers round the origin, 40 × 28,
+/// extruded 10 and hollowed 1 thick, open at its top. Its inner wall is the outer wall's offset,
+/// a face by its definition.
+fn hollowed_oval() -> Body {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let (a, b, k) = (20.0, 14.0, 0.5523);
+    let q = |x: f64, y: f64| Vec2::new(x, y);
+    let segs = vec![
+        Seg2::Cubic { p0: q(a, 0.0), p1: q(a, b * k), p2: q(a * k, b), p3: q(0.0, b) },
+        Seg2::Cubic { p0: q(0.0, b), p1: q(-a * k, b), p2: q(-a, b * k), p3: q(-a, 0.0) },
+        Seg2::Cubic { p0: q(-a, 0.0), p1: q(-a, -b * k), p2: q(-a * k, -b), p3: q(0.0, -b) },
+        Seg2::Cubic { p0: q(0.0, -b), p1: q(a * k, -b), p2: q(a, -b * k), p3: q(a, 0.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let oval = crate::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+    crate::shell(&oval, &[Vec3::new(0.0, 0.0, 10.0)], 1.0).unwrap()
+}
+
+/// Each offset face's definition and net (its NURBS form), in face order.
+fn offsets(body: &Body) -> Vec<(solidcore_record::brep::blend::OffsetDefinitionRecord, solidcore_record::brep::Surface)> {
+    use solidcore_record::brep::{Surface, blend::BlendDefinition};
+    body.record()
+        .faces
+        .iter()
+        .filter_map(|f| match (&f.surface, &f.nurbs) {
+            (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
+                BlendDefinition::Offset(o) => Some(((**o).clone(), net.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// An offset face (a shell's inner wall on a spline outline) moves with its definition: its base
+/// moves with its net, its distance and map stay, and its bound is the distance the record's
+/// reader proves for the moved numbers. A bound carried over the motion would hold, but the
+/// reader proves the moved numbers again, and its proof could come out above it and refuse the
+/// face. The proof runs when the moved record is first read, not when the body is moved. The
+/// kernel then reads the moved body. A rotation of a hollowed, rounded part sent the whole body
+/// through the kernel for that proof, 9 to 17 s each move (#24991).
+#[test]
+fn an_offset_face_moves_with_its_definition_proved_when_read() {
+    let body = hollowed_oval();
+    let kinds = blend_kinds(&body);
+    assert!(kinds.contains(&"offset"), "{kinds:?}");
+    // The issue's motion: 17° about x.
+    let (c, s) = (17f64.to_radians().cos(), 17f64.to_radians().sin());
+    let turn = [[1., 0., 0., 0.], [0., c, s, 0.], [0., -s, c, 0.], [0., 0., 0., 1.]];
+    let placed = transform_matrix(&body, turn).unwrap();
+    assert!(placed.record.pending(), "moved without moving its record or proving a bound");
+    assert_eq!(blend_kinds(&placed), kinds, "the offsets stay offsets by their definitions");
+    let (after, before) = (offsets(&placed), offsets(&body));
+    assert_eq!(after.len(), before.len());
+    for ((m, net), (o, _)) in after.iter().zip(&before) {
+        assert_eq!((m.distance, &m.map), (o.distance, &o.map), "the distance and the map stay");
+        for (p, q) in m.base.points.iter().zip(&o.base.points) {
+            // (a turn about the origin: a weighted point moves as its point does)
+            assert!(Vec3::from(*p).dist(moved(turn, *q)) < 1e-9, "the base moves with the net");
+        }
+        let proved = solidcore_ops::blend_definition::offset_bound(m, net).unwrap();
+        assert_eq!(proved.to_bits(), m.bound.to_bits(), "the bound stored is the reader's proof of the moved numbers");
+    }
+    assert_topology(&body, &placed, turn);
+    assert!(placed.smlib().is_ok(), "the kernel reads the moved body: {:?}", placed.smlib_refusal());
+    let volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+    assert!((volume(&placed) - volume(&body)).abs() < 1e-6 * volume(&body));
+    // The kernel's own move gives the same body.
+    let kernels = transformed(&body, &turn).unwrap();
+    for (a, b) in placed.record().vertices.iter().zip(&kernels.record().vertices) {
+        assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9);
+    }
+}
+
 /// A translation that lands a vertex past `validate_built`'s ceiling (finite, absolute
 /// value at most 1e12) is an error. The same cylinder translated by 1e9, or by 10 mm, stays a
 /// lazy record: 1e9 plus the radius is still under the ceiling, which is not the 1e9 parameter cap.

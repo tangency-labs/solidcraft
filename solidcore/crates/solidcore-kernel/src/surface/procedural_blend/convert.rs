@@ -1080,13 +1080,7 @@ pub fn definition_surface(
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
-            let keyed = offset_proof_record(d, &net);
-            // "Certify geometry" off takes the stated bound as it is (§4.7)
-            let proved = if k.uncertified() {
-                d.bound
-            } else {
-                proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, &sheet))?
-            };
+            let proved = proved_offset(k, d, &definition, &sheet, &net)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
@@ -1263,6 +1257,47 @@ pub fn remember_offset_sheet_proof(
     if let Some(key) = proof_key(k, PROOF_OFFSET, &offset_proof_record(&record, &net)) {
         remember_proof(k, key, bound);
     }
+}
+
+/// The distance an offset sheet's net (`sheet`, its stored numbers `net`) is proved within of its
+/// definition `d` (`definition`, made from it): the proof its record's reader runs
+/// ([`definition_surface`]), from the kernel's memo when it ran on the same numbers before, else
+/// run now and kept. "Certify geometry" off takes the stated bound as it is (§4.7).
+fn proved_offset(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    definition: &OffsetDefinition,
+    sheet: &BSplineSurface,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    if k.uncertified() {
+        return Ok(d.bound);
+    }
+    let keyed = offset_proof_record(d, net);
+    proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, sheet))
+}
+
+/// The bound to store for an offset face whose definition is `d` and whose net, as its record
+/// stores it, is `net`: the distance a reader of the record proves ([`definition_surface`]), on
+/// these very numbers, so the reader proves what is stored and finds the proof kept on a kernel
+/// sharing this one's memo. A record moved outside the kernel (a rigid placement moves its
+/// numbers by its own rounding) stores this for its moved numbers, as the kernel's writer
+/// ([`face_definition`]) does for the numbers it writes.
+///
+/// # Errors
+///
+/// Those of making the definition and the net from their records, and of the proof (a rational
+/// net, a net past the base's domain, a cancel).
+pub fn offset_record_bound(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    let definition = OffsetDefinition::from_record(k, d)?;
+    let sheet = surface_of(net)?;
+    // (keyed by the numbers as the kernel holds them, as the reader keys them)
+    let held = surface_record(&sheet)?;
+    proved_offset(k, d, &definition, &sheet, &held)
 }
 
 /// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
