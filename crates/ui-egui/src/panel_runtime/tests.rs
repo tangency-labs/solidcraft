@@ -14605,10 +14605,14 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
             for _ in 0..120 {
                 frame(Vec::new());
             }
-            let last = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-79")
-                .unwrap_or_else(|| panic!("at {height} the last row scrolls into view: {:?}", crate::scenario::rects("plugin-panel:machining:tools:")));
+            let last = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-79").unwrap_or_else(|| {
+                panic!("at {height} the last row scrolls into view: {:?}", crate::scenario::rects("plugin-panel:machining:tools:"))
+            });
             let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
-            assert!(last.bottom() <= button.top() && screen.contains_rect(button), "at {height} the last row {last:?} sits above the button {button:?}");
+            assert!(
+                last.bottom() <= button.top() && screen.contains_rect(button),
+                "at {height} the last row {last:?} sits above the button {button:?}"
+            );
             frame(crate::test_support::pointer(button.center(), true));
             frame(crate::test_support::pointer(button.center(), false));
         }
