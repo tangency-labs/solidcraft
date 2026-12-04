@@ -301,6 +301,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 view: None,
                 param_warnings: vec![],
                 messages: vec![],
+                usage: None,
             })
             .map_err(|e| bad("plugin.run", e.to_string()));
         }
