@@ -946,6 +946,44 @@ pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
 
+/// The angular step for a touchscreen twist in an axis view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchTwistSnap {
+    /// Rotate continuously.
+    #[serde(rename = "off")]
+    Off,
+    /// Snap in 15-degree steps.
+    #[serde(rename = "15")]
+    Fifteen,
+    /// Snap in 45-degree steps.
+    #[serde(rename = "45")]
+    FortyFive,
+    /// Snap in 90-degree steps, preserving the original default.
+    #[default]
+    #[serde(rename = "90")]
+    Ninety,
+}
+
+impl TouchTwistSnap {
+    pub(crate) fn radians(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Fifteen => Some(std::f64::consts::PI / 12.0),
+            Self::FortyFive => Some(std::f64::consts::FRAC_PI_4),
+            Self::Ninety => Some(std::f64::consts::FRAC_PI_2),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "prefs.touch_twist_snap_off",
+            Self::Fifteen => "prefs.touch_twist_snap_15",
+            Self::FortyFive => "prefs.touch_twist_snap_45",
+            Self::Ninety => "prefs.touch_twist_snap_90",
+        }
+    }
+}
+
 /// What an orbit turns around (Preferences: "Orbit around").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -8142,18 +8180,43 @@ mod tests {
     }
 
     #[test]
+    fn touch_twist_snap_is_shown_only_when_twist_is_enabled() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+        h.call("ui.prefs", json!({"touch_twist_turns":true}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_some());
+        h.call("ui.prefs", json!({"touch_twist_turns":false}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+    }
+
+    #[test]
     fn touch_twist_preference_is_stored_and_reset_on_the_pen_page() {
         let mut h = crate::scenario::Harness::new();
         assert!(!h.app.preferences.touch_twist_turns);
-        h.call("ui.prefs", json!({"touch_twist_turns": true}));
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
+        h.call("ui.prefs", json!({"touch_twist_turns": true, "touch_twist_snap": "15"}));
         assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
         let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let mut legacy = saved.clone();
+        legacy.as_object_mut().unwrap().remove("touch_twist_snap");
+        let legacy: Prefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.touch_twist_snap, TouchTwistSnap::Ninety);
         let restored: Prefs = serde_json::from_value(saved).unwrap();
         assert!(restored.touch_twist_turns);
+        assert_eq!(restored.touch_twist_snap, TouchTwistSnap::Fifteen);
         page_defaults::<PAGE_NAVIGATION>(&mut h.app);
         assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
         page_defaults::<PAGE_PEN>(&mut h.app);
         assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
     }
 
     #[test]

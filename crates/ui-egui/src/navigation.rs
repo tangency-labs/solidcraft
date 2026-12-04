@@ -2168,12 +2168,12 @@ impl TouchTwist {
 
 fn touch_twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, centre: Option<Pos2>) {
     let flat = app.cam.aligned_standard_view(1e-4).is_some();
-    let radians = if flat {
+    let radians = if flat && let Some(step) = app.preferences.touch_twist_snap.radians() {
         let pending = &mut app.viewport.touch.snap_pending;
         *pending += radians;
-        let step = std::f64::consts::FRAC_PI_2;
         // Slack at each step boundary keeps a stationary pinch from flipping between steps.
-        let turn = if pending.abs() > step * 0.5 + TOUCH_TWIST_DEAD_ZONE { (*pending / step).round() * step } else { 0.0 };
+        let slack = TOUCH_TWIST_DEAD_ZONE.min(step / 8.0);
+        let turn = if pending.abs() > step * 0.5 + slack { (*pending / step).round() * step } else { 0.0 };
         *pending -= turn;
         turn
     } else {
@@ -5498,6 +5498,38 @@ mod tests {
         assert!((delta + 0.02).abs() < 0.001);
         assert_eq!(twist.motion([p(300.0, 300.0); 2], [p(300.0, 300.0), p(200.0, 300.0)]), 0.0);
         assert!(!twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_snap_steps_and_off_apply_only_to_flat_views() {
+        use crate::prefs::TouchTwistSnap;
+        use solidcraft_viewport::StandardView;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (choice, degrees) in [(TouchTwistSnap::Fifteen, 15.0_f64), (TouchTwistSnap::FortyFive, 45.0), (TouchTwistSnap::Ninety, 90.0)] {
+            app.preferences.touch_twist_snap = choice;
+            app.cam.set_view(StandardView::Front);
+            app.viewport.touch.snap_pending = 0.0;
+            let step = degrees.to_radians();
+            super::touch_twist_turn(&mut app, rect, step * 0.2, None);
+            assert_eq!(app.cam.roll, 0.0);
+            super::touch_twist_turn(&mut app, rect, step * 0.9, None);
+            assert!((app.cam.roll + step).abs() < 1e-9, "{choice:?}");
+            app.cam = Default::default();
+            let before = app.cam;
+            super::touch_twist_turn(&mut app, rect, 0.23, None);
+            assert!((app.cam.yaw - before.yaw - 0.23).abs() < 1e-9, "3D stays free for {choice:?}");
+        }
+        app.preferences.touch_twist_snap = TouchTwistSnap::Off;
+        app.cam.set_view(StandardView::Front);
+        app.viewport.touch.snap_pending = 0.7;
+        super::touch_twist_turn(&mut app, rect, 0.23, None);
+        assert!((app.cam.roll + 0.23).abs() < 1e-9);
+        assert_eq!(app.viewport.touch.snap_pending, 0.0);
+        app.cam = Default::default();
+        let before = app.cam;
+        super::touch_twist_turn(&mut app, rect, 0.23, None);
+        assert!((app.cam.yaw - before.yaw - 0.23).abs() < 1e-9);
     }
 
     #[test]
