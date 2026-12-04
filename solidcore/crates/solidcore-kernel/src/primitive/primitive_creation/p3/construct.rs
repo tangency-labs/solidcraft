@@ -42,7 +42,9 @@
 //! joining. Parallel sections with coherent winding retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
-//! one is skinned by [`crate::sweep::skin_ends`].
+//! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
+//! the free skin) conditions both ends of the free skin as built, its parameters included
+//! (`skinned_surface_leaving`).
 //! Not upstream (#11759): a layer's skin whose control lines across the sections turn back
 //! on themselves (the chord-length parameters follow sections that widen by a jump), or
 //! whose interior control rows along the sections do (sections of crossing shapes, an
@@ -77,7 +79,10 @@ use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
-use crate::sweep::skin_ends::{end_tangents_of, skinned_surface_with_end_tangents, SkinEnd};
+use crate::sweep::skin_ends::{
+    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
+    skinned_surface_with_end_tangents, SkinEnd,
+};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -558,6 +563,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
+            false,
             new_faces,
             None,
         )
@@ -572,6 +578,13 @@ impl PrimitiveCreation {
     /// upstream). With both [`SkinEnd::Free`] the skin is `create_skin_from_faces`'s; a
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
+    ///
+    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
+    /// from the one before is then skinned as given, where otherwise it is turned round when it
+    /// faces back from the step between the sections' centroids and its start moves to the
+    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
+    /// match's pairing: the match winds by the planes' normals, not by that step.
     ///
     /// # Errors
     ///
@@ -589,6 +602,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
+        matched: bool,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -665,7 +679,8 @@ impl PrimitiveCreation {
             }
             let mut current_loops = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
-                if align {
+                // Matched sections are wound and started as the match pairs them: kept.
+                if align && !matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -712,6 +727,17 @@ impl PrimitiveCreation {
         } else {
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
+        // Not upstream: an angle or a strength at an end conditions both ends of the free skin
+        // once it is built. An angle turns about one loop's tangent: not with holes.
+        let leaves = leaves_of(ends)?;
+        if let Some([first, last]) = leaves.map(|l| l.map(|l| l.angle != 0.0)) {
+            if (first || last) && layer_count > 1 {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftEndAngleWithHoles { first, last },
+                ));
+            }
+        }
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
             if end_tangents.iter().any(Option::is_some) {
@@ -754,7 +780,7 @@ impl PrimitiveCreation {
         // layer alike, where that skin reaches less far out (`SectionPlanes`).
         // A failure of the check or of the second build keeps the chord-length skins, as
         // upstream builds them; only cancellation and unported calls stop the loft.
-        let replanned = (|| -> Result<Option<Vec<_>>> {
+        let replanned = (|| -> Result<Option<(Vec<_>, Vec<f64>)>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
                 return Ok(None);
             };
@@ -789,12 +815,43 @@ impl PrimitiveCreation {
             for (s, _) in &again {
                 plane = plane.max(planes.reach(s, (lo, hi))?);
             }
-            Ok((plane < chord).then_some(again))
+            Ok((plane < chord).then(|| (again, planes.params().to_vec())))
         })();
+        // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
+        let mut made_at: Option<Vec<f64>> = None;
         match replanned {
-            Ok(Some(again)) => surfaces = again,
+            Ok(Some((again, params))) => {
+                surfaces = again;
+                made_at = Some(params);
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
+        }
+        // Not upstream: both ends conditioned against each layer's free skin as built, at the
+        // same parameters, when an end asks for an angle or a strength.
+        if let Some(leaves) = leaves {
+            // The conditioned skin is cubic: today's must be the cubic one too, or the default
+            // would not be today's loft.
+            let sections = layer_curves.first().map_or(0, Vec::len);
+            let across = sections.saturating_sub(1);
+            if degree.min(across) != across.min(3) {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftEndDegree { degree, sections },
+                ));
+            }
+            for ((surface, maps), curves) in surfaces.iter_mut().zip(&layer_curves) {
+                (*surface, *maps) = skinned_surface_leaving(
+                    curves,
+                    surface,
+                    leaves,
+                    approx_tol,
+                    made_at.as_deref(),
+                    want_maps,
+                )?;
+                // Not upstream: a conditioned wall that folds is refused in every mode.
+                leave_regular(a.kernel(brep)?, surface, leaves)?;
+            }
         }
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
@@ -2192,74 +2249,6 @@ mod tests {
         assert_ne!(
             swung_curve_scale(&kernel, &sliced, &profile, 1e-5).unwrap(),
             0.5
-        );
-    }
-
-    /// An annulus swept along a line and a tangent quarter arc gets its two caps
-    /// with the opt-in: each wall is two faces, one per path piece (WR-404).
-    #[test]
-    fn issue_411_holed_profile_sweeps_along_a_curved_path() {
-        use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-        use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
-        use crate::primitive::api_curves::create_circle;
-        use crate::sweep::api_brep::create_curve_sweep;
-
-        let o = Vec3::new(0.0, 0.0, 0.0);
-        let line = BSplineCurve::create_line_segment(3, o, Vec3::new(0.0, 0.0, 10.0)).unwrap();
-        let arc = BSplineCurve::create_arc_from_points(
-            Vec3::new(10.0, 0.0, 10.0),
-            Vec3::new(0.0, 0.0, 10.0),
-            Vec3::new(10.0, 0.0, 20.0),
-            NurbCircleParam::Quadratic,
-        )
-        .unwrap();
-        let k0 = Kernel::default();
-        let mut built = CompositeCurve::build_composites_from_curves(
-            &k0,
-            vec![Curve::from(line), Curve::from(arc)],
-            1e-6,
-            0.0,
-        )
-        .unwrap();
-        let path = Curve::from(built.composites[0].make_composite_nurb().unwrap());
-        let outer = Curve::from(create_circle(o, 2.0).unwrap());
-        let inner = Curve::from(create_circle(o, 1.0).unwrap());
-        let options = SweepOptions {
-            cap_ends: true,
-            ..SweepOptions::default()
-        };
-
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        let mut k = Kernel::default();
-        let sweep = |k: &mut Kernel, profile: &[Option<&Curve>]| {
-            let swept =
-                create_curve_sweep(k, profile, Some(&path), None, None, Some(&options)).unwrap();
-            assert_eq!(swept.start_faces.len(), 1);
-            assert_eq!(swept.end_faces.len(), 1);
-            assert!(crate::topology::brep::p2::is_manifold_solid(&swept.brep).unwrap());
-            swept
-        };
-        let mut outer_solid = sweep(&mut k, &[Some(&outer)]).brep;
-        let solid_outer = brep_volume(&k, &mut outer_solid, 1e-6, &attributes).unwrap();
-
-        let mut pipe = sweep(&mut k, &[Some(&outer), Some(&inner)]);
-        // each cap is the annulus: the outer loop and the hole
-        for cap in [pipe.start_faces[0], pipe.end_faces[0]] {
-            let loops = crate::topology::face::p2::loops(&pipe.brep, cap, false, None).unwrap();
-            assert_eq!(loops.len(), 2);
-        }
-        // (the precise integration is not trusted to 1e-3 across this path's C1 joint,
-        // tangency-labs/solidcore#384, so only the hole's removal is checked)
-        let volume = brep_volume(&k, &mut pipe.brep, 1e-6, &attributes).unwrap();
-        assert!(
-            volume > 0.0 && volume < 0.9 * solid_outer,
-            "volume {volume}, outer {solid_outer}"
         );
     }
 

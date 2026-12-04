@@ -113,11 +113,28 @@ fn flush(f: &fs::File) -> std::io::Result<()> {
 }
 
 fn flush_with(f: &fs::File, full: impl FnOnce(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    match full(f) {
+    let flushed = match full(f) {
         #[cfg(target_vendor = "apple")]
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(45) => rustix::fs::fsync(f).map_err(std::io::Error::from),
         r => r,
+    };
+    match flushed {
+        Err(e) if flush_refused(&e) => {
+            log::debug!("ignoring flush refused by filesystem: {e}");
+            Ok(())
+        }
+        r => r,
     }
+}
+
+/// Whether `error` says the filesystem has no flush at all, not that this flush failed. A FUSE
+/// bridge to a network share (KDE's kio-fuse) answers `fsync` with "Inappropriate ioctl for device"
+/// (ENOTTY, os error 25), and `fsync` documents EINVAL (22) for a file that cannot be synchronised;
+/// a save there failed before it replaced anything (#25302). The bytes are written by then, and
+/// the file still replaces the old one in one rename, so the save goes on without the flush. A
+/// failed write-back (EIO), a full drive or a refusal of this file still fails it.
+fn flush_refused(error: &std::io::Error) -> bool {
+    (refused_by_the_drive(error) && error.raw_os_error() != Some(1)) || (cfg!(unix) && error.raw_os_error() == Some(22))
 }
 
 /// Flush the directory entry (the rename) to disk where the platform allows it.
@@ -294,30 +311,85 @@ fn is_document_portal(path: &Path) -> bool {
     if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
         return true;
     }
-    #[cfg(unix)]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
+}
+
+#[cfg(unix)]
+fn document_portal_subpath<'a>(path: &'a Path, runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    if let Some(runtime_dir) = runtime_dir
+        && let Ok(relative) = path.strip_prefix(runtime_dir.join("doc"))
     {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let doc_portal = Path::new(&runtime_dir).join("doc");
-            if path.starts_with(&doc_portal) {
-                return true;
-            }
-        }
-        if let Ok(rest) = path.strip_prefix("/run/user") {
-            let mut c = rest.components();
-            if c.next().and_then(|u| u.as_os_str().to_str()).is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
-                && c.next().is_some_and(|d| d.as_os_str() == "doc")
-            {
-                return true;
-            }
-        }
-        // Inside the Flatpak sandbox the portal shows up here.
-        if path.starts_with("/run/flatpak/doc") {
-            return true;
+        return Some(relative);
+    }
+    if let Ok(relative) = path.strip_prefix("/run/flatpak/doc") {
+        return Some(relative);
+    }
+    let mut components = path.strip_prefix("/run/user").ok()?.components();
+    let uid = components.next()?.as_os_str().to_str()?;
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    components.as_path().strip_prefix("doc").ok()
+}
+
+#[cfg(not(unix))]
+fn document_portal_subpath<'a>(_path: &'a Path, _runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    None
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    static TEST_PORTAL_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Use `runtime_dir` for grant-parent checks on this thread while `test` runs.
+#[cfg(all(unix, feature = "test-support"))]
+pub fn with_test_document_portal_runtime_dir<T>(runtime_dir: &Path, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PORTAL_RUNTIME_DIR.set(self.0.take());
         }
     }
+
+    let _restore = Restore(TEST_PORTAL_RUNTIME_DIR.replace(Some(runtime_dir.to_path_buf())));
+    test()
+}
+
+/// Whether this is a Document Portal grant's synthetic parent (doc/<id>). A directory
+/// grant exposes the real directory one level below that parent. Files created directly
+/// in the synthetic parent can appear under temporary names on the host.
+pub fn is_document_portal_grant_parent(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(is_grant) =
+            TEST_PORTAL_RUNTIME_DIR.with(|runtime| runtime.borrow().as_deref().map(|dir| document_portal_grant_parent(path, Some(dir))))
+        {
+            return is_grant;
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        document_portal_grant_parent(path, runtime.as_deref().map(Path::new))
+    }
     #[cfg(not(unix))]
-    let _ = path;
-    false
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let is_grant = |path: &Path| {
+        document_portal_subpath(path, runtime_dir).is_some_and(|relative| {
+            let mut components = relative.components();
+            matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+        })
+    };
+    is_grant(path) || path.canonicalize().is_ok_and(|resolved| is_grant(&resolved))
 }
 
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
@@ -738,7 +810,7 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Whether `error` says the drive lacks the step itself (the no-replace rename, or the hard link
 /// tempfile tries where the system lacks the rename's flag), not that it refuses this file now: the
 /// system's "not supported" (`Unsupported`: ENOSYS), EOPNOTSUPP or ENOTSUP, Windows'
-/// ERROR_NOT_SUPPORTED, and os error 1 (EPERM from Linux's `link` on a file system without links,
+/// ERROR_NOT_SUPPORTED, ENOTTY from a FUSE bridge without the call, and os error 1 (EPERM from Linux's `link` on a file system without links,
 /// ERROR_INVALID_FUNCTION from a Windows share without the call). A held file, a missing folder or a
 /// full or read-only drive are not.
 fn refused_by_the_drive(error: &std::io::Error) -> bool {
@@ -750,7 +822,10 @@ fn refused_by_the_drive(error: &std::io::Error) -> bool {
     } else {
         50
     };
-    error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(1 | NOT_SUPPORTED))
+    // ENOTTY ("Inappropriate ioctl for device", 25 on every Unix): a FUSE bridge to a network share
+    // without the call, such as KDE's kio-fuse (#25302). On Windows 25 is a seek error.
+    let not_a_tty = cfg!(unix) && error.raw_os_error() == Some(25);
+    not_a_tty || error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(1 | NOT_SUPPORTED))
 }
 
 /// Give `tmp` the name `path` in one step that fails if anything has the name: tempfile's
@@ -1253,6 +1328,14 @@ mod tests {
         } else {
             45
         };
+        #[cfg(unix)]
+        let refusals: [fn() -> std::io::Error; 4] = [
+            drive_refuses,
+            || std::io::Error::from_raw_os_error(NOT_SUPPORTED),
+            || std::io::Error::from_raw_os_error(1),
+            || std::io::Error::from_raw_os_error(25),
+        ];
+        #[cfg(not(unix))]
         let refusals: [fn() -> std::io::Error; 3] =
             [drive_refuses, || std::io::Error::from_raw_os_error(NOT_SUPPORTED), || std::io::Error::from_raw_os_error(1)];
         for (i, refusal) in refusals.into_iter().enumerate() {
@@ -1456,12 +1539,40 @@ mod tests {
         #[cfg(not(target_vendor = "apple"))]
         assert!(flush_with(&f, refused).is_err(), "elsewhere sync_all is the plain flush already");
         let unsupported = |_: &fs::File| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        assert_eq!(flush_with(&f, unsupported).is_ok(), cfg!(target_vendor = "apple"));
+        flush_with(&f, unsupported).unwrap();
         let broken = |_: &fs::File| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(flush_with(&f, broken).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         flush_with(&f, |_| Ok(())).unwrap();
         drop(f);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A FUSE bridge to a network share (KDE's kio-fuse) answers calls it lacks with "Inappropriate
+    /// ioctl for device" (ENOTTY, 25), and `fsync` documents EINVAL (22) for a file it cannot
+    /// synchronise. Those skip the optional step, so the save still succeeds (#25302); a failed
+    /// write-back, a full drive or a refused file still fail it.
+    #[test]
+    fn a_fuse_share_without_a_flush_or_rename_flag_still_saves() {
+        let os = std::io::Error::from_raw_os_error;
+        assert_eq!(flush_refused(&os(25)), cfg!(unix), "ENOTTY");
+        assert_eq!(flush_refused(&os(22)), cfg!(unix), "EINVAL from fsync");
+        assert_eq!(refused_by_the_drive(&os(25)), cfg!(unix), "a rename flag or chmod the bridge lacks");
+        assert!(flush_refused(&std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        for code in [5, 28, 13] {
+            assert!(!flush_refused(&os(code)), "os error {code} still fails the save");
+        }
+        assert!(!flush_refused(&os(1)), "EPERM is a refusal of this file, not a missing flush");
+        #[cfg(unix)]
+        {
+            let d = dir("fuse-flush");
+            let p = d.join("a.solidcraft");
+            fs::write(&p, b"saved").unwrap();
+            let f = fs::File::open(&p).unwrap();
+            flush_with(&f, |_| Err(os(25))).unwrap();
+            assert_eq!(flush_with(&f, |_| Err(os(5))).unwrap_err().raw_os_error(), Some(5));
+            drop(f);
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
@@ -1726,6 +1837,46 @@ mod tests {
         assert!(is_document_portal(Path::new("/run/flatpak/doc/mcJmI00tnfPW0n4s09JqYw/xyz.sc")));
         assert!(!is_document_portal(Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=cad/doc/part.sc")));
         assert!(!is_document_portal(Path::new("/home/user/designs/xyz.sc")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grants_use_a_synthetic_parent() {
+        for mount in ["/run/user/1000/doc", "/run/flatpak/doc"] {
+            let mount = Path::new(mount);
+            let grant = mount.join("abc123");
+            assert!(is_document_portal_grant_parent(&grant));
+            assert!(!is_document_portal_grant_parent(mount));
+            assert!(!is_document_portal_grant_parent(&grant.join("selected-folder")));
+        }
+        assert!(!is_document_portal_grant_parent(Path::new("/run/user/alice/doc/abc123")));
+        assert!(!is_document_portal_grant_parent(Path::new("/home/user/doc/abc123")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_relative_destinations() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let runtime = temp.path().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let relative = grant.strip_prefix(&cwd).unwrap();
+        assert!(document_portal_grant_parent(relative, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&relative.join("picked"), Some(&runtime)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_symlinked_destinations() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().canonicalize().unwrap().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&grant, &alias).unwrap();
+        assert!(document_portal_grant_parent(&alias, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&alias.join("picked"), Some(&runtime)));
     }
 
     #[test]

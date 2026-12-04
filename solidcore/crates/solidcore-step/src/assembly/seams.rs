@@ -7,7 +7,9 @@
 //! covers; on a surface of revolution, its profile turned to a quarter line (a multiple of a
 //! quarter turn from the profile), where the revolution's form starts, the loops split there.
 //! The loops merge into one: the first, the seam out, the second (or nothing at a pole), the seam
-//! back. A face on a B-spline surface that closes on itself around u (its first and
+//! back. On a cylinder or cone whose other loops reach every angle, the seam runs along one ruling
+//! through the loops it crosses, a seam edge for each stretch inside the face, and those loops
+//! merge into the one as well ([`Assembly::seam_through_loops`]). A face on a B-spline surface that closes on itself around u (its first and
 //! last control columns the same) gets a seam the same way, along the surface's own boundary
 //! column (u at the start of its knots), the loops split there where they have no vertex on it;
 //! the period is the width of its knots. One closed around v only gets it along its boundary row
@@ -265,51 +267,59 @@ fn axis(s: &BSurface) -> Option<Axis> {
 /// the start of that parameter's knots (the column at the first u knot for a surface closed
 /// around u, the row at the first v knot for one closed around v), and the points the other
 /// parameter's ends collapse to (a pole), if they do.
-fn spline_axis(s: &BSurface, eval: &SurfaceEval) -> Option<Axis> {
+fn spline_axis(s: &BSurface, eval: &SurfaceEval) -> R<Option<Axis>> {
     let dom = eval.domain();
     let dir = match dom.period {
         [Some(_), None] => 0,
         [None, Some(_)] => 1,
-        _ => return None,
+        _ => return Ok(None),
     };
     spline_axis_in(s, eval, dir)
 }
 
 /// The spline's seam frame for a loop winding in `dir`.
-fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> Option<Axis> {
+fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> R<Option<Axis>> {
     let dom = eval.domain();
-    let period = dom.period.get(dir).copied().flatten()?;
-    let ((s0, s1), (o0, o1)) = if dir == 0 { (dom.range[0]?, dom.range[1]?) } else { (dom.range[1]?, dom.range[0]?) };
+    let (Some(period), [Some(u), Some(v)]) = (dom.period.get(dir).copied().flatten(), dom.range) else { return Ok(None) };
+    let ((s0, s1), (o0, o1)) = if dir == 0 { (u, v) } else { (v, u) };
     // The control points at the start of the closed parameter, the knots clamped: the first
     // column (u index 0) or the first entry of every row (v index 0).
     let line = match (s, dir) {
-        (BSurface::Spline { v_knots, points, .. }, 0) => BCurve::Spline { knots: v_knots.clone(), points: points.first()?.clone() },
+        (BSurface::Spline { v_knots, points, .. }, 0) => points.first().cloned().map(|points| BCurve::Spline { knots: v_knots.clone(), points }),
         (BSurface::Spline { u_knots, points, .. }, _) => {
-            BCurve::Spline { knots: u_knots.clone(), points: points.iter().map(|r| r.first().copied()).collect::<Option<_>>()? }
+            points.iter().map(|r| r.first().copied()).collect::<Option<_>>().map(|points| BCurve::Spline { knots: u_knots.clone(), points })
         }
         (BSurface::RationalSpline { v_knots, homogeneous, .. }, 0) => {
-            BCurve::RationalSpline { knots: v_knots.clone(), homogeneous: homogeneous.first()?.clone() }
+            homogeneous.first().cloned().map(|homogeneous| BCurve::RationalSpline { knots: v_knots.clone(), homogeneous })
         }
-        (BSurface::RationalSpline { u_knots, homogeneous, .. }, _) => {
-            BCurve::RationalSpline { knots: u_knots.clone(), homogeneous: homogeneous.iter().map(|r| r.first().copied()).collect::<Option<_>>()? }
-        }
-        _ => return None,
+        (BSurface::RationalSpline { u_knots, homogeneous, .. }, _) => homogeneous
+            .iter()
+            .map(|r| r.first().copied())
+            .collect::<Option<_>>()
+            .map(|homogeneous| BCurve::RationalSpline { knots: u_knots.clone(), homogeneous }),
+        _ => None,
     };
-    let at = |along: f64, other: f64| if dir == 0 { eval.point([along, other]) } else { eval.point([other, along]) };
-    // An end of the other parameter is a pole where the surface's points across the closed one
-    // there are one point.
-    let pole = |o: f64| {
-        let p = at(s0, o)?;
-        let across = (1..8).filter_map(|k| at(s0 + (s1 - s0) * k as f64 / 8.0, o)).map(|q| q.dist(p)).fold(0.0, f64::max);
-        (across <= 1e-9 * (1.0 + p.len())).then_some(p)
+    let Some(line) = line else { return Ok(None) };
+    let at = |s: f64, o: f64| if dir == 0 { [s, o] } else { [o, s] };
+    let pole = |o: f64| -> R<Option<Vec3>> {
+        let uv = at(s0, o);
+        let Some(p) = eval.point(uv) else { return Ok(None) };
+        let reach = 1e-9 * (1.0 + p.len());
+        let certified = eval.iso_reach(uv, dir, (s0, s1), p, reach).map_err(|why| format!("spline pole at {uv:?}: {why}"))?;
+        // A hull can extend beyond the rim. Keep the existing STEP classification
+        // where the enclosure leaves the decision open.
+        let within = certified.unwrap_or_else(|| {
+            (1..8).filter_map(|k| eval.point(at(s0 + (s1 - s0) * k as f64 / 8.0, o))).map(|q| q.dist(p)).fold(0.0, f64::max) <= reach
+        });
+        Ok(within.then_some(p))
     };
-    Some(Axis {
+    Ok(Some(Axis {
         origin: Vec3::new(0.0, 0.0, 0.0),
         z: Vec3::new(0.0, 0.0, 1.0),
         kind: Kind::Iso { start: s0, line, dir },
-        poles: [pole(o0), pole(o1)],
+        poles: [pole(o0)?, pole(o1)?],
         period,
-    })
+    }))
 }
 
 const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -414,7 +424,8 @@ impl Assembly<'_> {
             let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
             let dom = eval.domain();
             let (Some(period), None, Some((u0, _))) = (dom.period[0], dom.period[1], dom.range[0]) else { continue };
-            let poles: Vec<Vec3> = spline_axis(&face.surface, &eval).iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
+            let ax = spline_axis(&face.surface, &eval).map_err(|why| format!("face #{}: {why}", face.origin))?;
+            let poles: Vec<Vec3> = ax.iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
             // How far along u each loop of the face reaches, followed round from its first point
             // (unwrapped across the start); a face winding round is the seams' to handle. The
             // widest loop bounds the face, with the seam it has: an edge it uses twice.
@@ -503,7 +514,8 @@ impl Assembly<'_> {
             if periods.iter().all(Option::is_none) {
                 continue;
             }
-            let mut found = axis(&surface).or_else(|| spline_axis(&surface, &eval));
+            let with_face = |why| format!("face #{}: {why}", face.origin);
+            let mut found = axis(&surface).map_or_else(|| spline_axis(&surface, &eval).map_err(with_face), |ax| Ok(Some(ax)))?;
             let poles: Vec<Vec3> = found.iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
             let mut up = Vec::new();
             let mut down = Vec::new();
@@ -529,7 +541,7 @@ impl Assembly<'_> {
                             return Err(format!("face #{}: {}", face.origin, unsupported("bounds winding in different spline parameters")));
                         }
                         if found.is_none() {
-                            found = spline_axis_in(&surface, &eval, dir);
+                            found = spline_axis_in(&surface, &eval, dir).map_err(with_face)?;
                         }
                     }
                 }
@@ -958,7 +970,7 @@ impl Assembly<'_> {
             let (step, surface) = (face.origin, face.surface.clone());
             let (merged, seated) = match &surface {
                 BSurface::Torus { frame, major_radius, .. } => (self.torus_slit(&path, frame, *major_radius)?, None),
-                _ => match self.closed_at_poles(&path, &surface)? {
+                _ => match self.closed_at_poles(&path, &surface).map_err(|why| format!("face #{step}: {why}"))? {
                     // An open surface: the slit bounds nothing, and is refused for that later.
                     None => continue,
                     Some(Some(m)) => (Some(m), None),
@@ -1437,7 +1449,7 @@ impl Assembly<'_> {
     /// [`Assembly::split_at_poles`] and [`Assembly::reduce_pole_closed_seams`].
     fn closed_at_poles(&mut self, path: &[(u32, bool)], surface: &BSurface) -> R<Option<Option<Vec<(u32, bool)>>>> {
         let eval = SurfaceEval::new(surface).map_err(|e| e.to_string())?;
-        match axis(surface).or_else(|| spline_axis(surface, &eval)) {
+        match axis(surface).map_or_else(|| spline_axis(surface, &eval), |ax| Ok(Some(ax)))? {
             // Meridians run in v: a spline closed in v has none.
             Some(ax) if ax.kind.winds_in() == 0 && ax.poles.iter().all(Option::is_some) => {
                 if !matches!(ax.kind, Kind::Iso { .. })
@@ -2196,10 +2208,12 @@ impl Assembly<'_> {
                 if from == la { (k, at) } else { (at, k) }
             }
             None => {
-                let middle = blocked
-                    .as_ref()
-                    .and_then(Blocked::widest_clear)
-                    .ok_or_else(|| unsupported("a band whose other loops leave its seam no angle"))?;
+                let middle = match blocked.as_ref().map(Blocked::widest_clear) {
+                    Some(Some(m)) => m,
+                    // No ruling from rim to rim misses the other loops: the seam runs through them.
+                    Some(None) if ax.kind == Kind::Ruled => return self.seam_through_loops(fi, la, lb, ax, eval, splits),
+                    _ => return Err(unsupported("a band whose other loops leave its seam no angle")),
+                };
                 let target = middle + offset;
                 let (ea, ta, pa) = self.meets(&a_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
                 let (eb, tb, pb) = self.meets(&b_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
@@ -2240,38 +2254,7 @@ impl Assembly<'_> {
     fn wound_band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         let frame = Perpendicular::new(ax);
         let height = |p: Vec3| (p - ax.origin).dot(ax.z);
-        // Each loop's uses in order: the use, its edge's NURBS form, and the form's pieces along
-        // the loop (reversed, their angle's way with them, on a use against its edge).
-        let face = self.faces.get(fi).ok_or("face reference")?;
-        let mut loops: Vec<(usize, Vec<WoundUse>)> = Vec::new();
-        let mut points: Vec<Vec3> = Vec::new();
-        for (li, l) in face.loops.iter().enumerate() {
-            let es = match l {
-                Bound::Edges(es) => es,
-                Bound::Vertex(v) => {
-                    points.push(self.vpoint(*v)?);
-                    continue;
-                }
-            };
-            let mut uses = Vec::new();
-            for &(e, forward) in es {
-                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-                let form = nurbs_form(&edge.curve, edge.interval).map(|(c, _)| c);
-                let mut pieces = frame.pieces(&edge.curve, edge.interval, self.tol);
-                if !forward {
-                    pieces.reverse();
-                    for p in &mut pieces {
-                        p.runs = p.runs.map(|r| -r);
-                    }
-                }
-                let form = match form {
-                    Some(c) => Some(CurveEval::new(&c).map_err(|m| m.to_string())?),
-                    None => None,
-                };
-                uses.push(WoundUse { edge: e, forward, form, pieces });
-            }
-            loops.push((li, uses));
-        }
+        let (loops, points) = self.uses_about(fi, &frame)?;
         // Candidate starts: (loop, use) whose start vertex has the loop's way on both sides.
         let mut starts = Vec::new();
         for (from, way) in [(la, 1i8), (lb, -1i8)] {
@@ -2387,6 +2370,185 @@ impl Assembly<'_> {
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
         }
         Err(unsupported("a band winding round its axis whose rulings from its vertices meet another loop first"))
+    }
+
+    /// Each edge loop of face `fi` (its index) with its uses in order: the use, its edge's NURBS
+    /// form, and the form's pieces about `frame` along the loop (reversed, their angle's way with
+    /// them, on a use against its edge); and the points of its vertex loops.
+    fn uses_about(&self, fi: usize, frame: &Perpendicular) -> R<(Vec<(usize, Vec<WoundUse>)>, Vec<Vec3>)> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let mut loops: Vec<(usize, Vec<WoundUse>)> = Vec::new();
+        let mut points: Vec<Vec3> = Vec::new();
+        for (li, l) in face.loops.iter().enumerate() {
+            let es = match l {
+                Bound::Edges(es) => es,
+                Bound::Vertex(v) => {
+                    points.push(self.vpoint(*v)?);
+                    continue;
+                }
+            };
+            let mut uses = Vec::new();
+            for &(e, forward) in es {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let form = nurbs_form(&edge.curve, edge.interval).map(|(c, _)| c);
+                let mut pieces = frame.pieces(&edge.curve, edge.interval, self.tol);
+                if !forward {
+                    pieces.reverse();
+                    for p in &mut pieces {
+                        p.runs = p.runs.map(|r| -r);
+                    }
+                }
+                let form = match form {
+                    Some(c) => Some(CurveEval::new(&c).map_err(|m| m.to_string())?),
+                    None => None,
+                };
+                uses.push(WoundUse { edge: e, forward, form, pieces });
+            }
+            loops.push((li, uses));
+        }
+        Ok((loops, points))
+    }
+
+    /// The seam of band face `fi` on a cylinder or cone, between its loops `la` (running +u, the
+    /// face above it along the axis) and `lb` (running −u), when its other loops together reach
+    /// every angle, so no ruling from one to the other misses them (#25089: a tube with windows
+    /// overlapping in angle). The seam runs along one ruling through the loops it crosses: from
+    /// `la` up to the first other loop, on from where the ruling leaves that loop to the next, and
+    /// so on to `lb`. Each crossed loop is split where the ruling meets it, and each stretch of the
+    /// ruling inside the face is a seam edge joining the loops at its ends, out and back, as
+    /// [`Self::join_by_seam`] joins two. Cut so, the band with its holes is one disc on the
+    /// surface's parameters: each stretch joins two of its boundaries into one (a cut graph whose
+    /// paths join the boundaries, J. Erickson and S. Har-Peled, "Optimally cutting a surface into
+    /// a disk", Discrete Comput. Geom. 31 (2004) 37–59; a path from a boundary back to itself
+    /// would cut a piece off, so no window is crossed twice).
+    ///
+    /// A ruling is taken where the face's loops meet it only at points it decides: every piece of
+    /// every loop meets it once or not at all by [`meets`] (one that may meet it anywhere over its
+    /// hull rules it out), no vertex loop is on it, and its crossings, from the lowest up, are one
+    /// of `la`, two of each other loop it meets, one after the other, and one of `lb`, each further
+    /// than the tolerance from the next. Between the two crossings of another loop the ruling is in
+    /// that loop's hole, so the stretches it leaves in the face join `la`, each crossed loop once,
+    /// and `lb` in turn. The rulings tried are the middles of the ranges between the ends of all
+    /// the loops' pieces' arcs, padded as they block a seam ([`Piece::blocked`]), widest first: away
+    /// from the loops' vertices and the joints of their pieces.
+    fn seam_through_loops(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
+        let frame = Perpendicular::new(ax);
+        let height = |p: Vec3| (p - ax.origin).dot(ax.z);
+        let (loops, points) = self.uses_about(fi, &frame)?;
+        // The ends of every piece's arc, padded, and of every vertex loop's.
+        let arcs = loops.iter().flat_map(|(_, uses)| uses.iter().flat_map(|w| w.pieces.iter().map(Piece::blocked)));
+        let arcs = arcs.chain(points.iter().map(|&p| frame.point_arc(p, self.tol)));
+        let mut ends: Vec<f64> = arcs.flat_map(|[a, b]| [a.rem_euclid(TAU), b.rem_euclid(TAU)]).filter(|a| a.is_finite()).collect();
+        ends.sort_by(f64::total_cmp);
+        ends.dedup();
+        // (width, middle) of each range between two ends, round the turn.
+        let mut ranges: Vec<(f64, f64)> = Vec::new();
+        for (k, a) in ends.iter().enumerate() {
+            let next = ends.get(k + 1).copied().or_else(|| ends.first().map(|f| f + TAU));
+            if let Some(b) = next {
+                ranges.push((b - a, a + 0.5 * (b - a)));
+            }
+        }
+        ranges.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.total_cmp(&y.1)));
+        // (height, loop, edge, point, parameter of the edge's form) where the ruling meets a loop.
+        type Crossing = (f64, usize, u32, Vec3, f64);
+        let mut chosen: Option<Vec<Crossing>> = None;
+        'ruling: for &(width, theta) in ranges.iter().take(100) {
+            if !(width > 0.0) {
+                break;
+            }
+            if points.iter().any(|&p| !(Blocked { arcs: vec![frame.point_arc(p, self.tol)] }).clear(theta)) {
+                continue;
+            }
+            let mut crossings: Vec<Crossing> = Vec::new();
+            for (li, uses) in &loops {
+                for w in uses {
+                    for piece in &w.pieces {
+                        match meets(&frame, &w.form, piece, theta, height, |h| h, self.tol)? {
+                            Meets::Clear => {}
+                            Meets::Once { d, p, x } => crossings.push((d, *li, w.edge, p, x)),
+                            Meets::Hull(_) => continue 'ruling,
+                        }
+                    }
+                }
+            }
+            crossings.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let n = crossings.len();
+            let loop_at = |k: usize| crossings.get(k).map(|c| c.1);
+            let mut others: Vec<usize> = Vec::new();
+            let mut ordered = n >= 4 && n.is_multiple_of(2) && loop_at(0) == Some(la) && n.checked_sub(1).and_then(loop_at) == Some(lb);
+            for k in (1..n.saturating_sub(1)).step_by(2) {
+                let (Some(a), Some(b)) = (loop_at(k), loop_at(k + 1)) else { break };
+                ordered &= a == b && a != la && a != lb && !others.contains(&a);
+                others.push(a);
+            }
+            let apart = crossings.windows(2).all(|w| matches!(w, [p, q] if q.0 - p.0 > self.tol));
+            if ordered && apart {
+                chosen = Some(crossings);
+                break;
+            }
+        }
+        let crossings =
+            chosen.ok_or_else(|| unsupported("a band whose other loops leave its seam no angle, and no ruling that crosses each of them once"))?;
+        // Each crossing's vertex: an end of its edge it is at, else a split of the edge there. An
+        // edge met twice (a round hole of one closed edge) is split at its higher parameter first,
+        // so it keeps the lower one.
+        let mut vertex: Vec<Option<u32>> = crossings.iter().map(|_| None).collect();
+        let mut cuts: Vec<(u32, f64, usize)> = Vec::new();
+        for (k, &(_, _, e, p, x)) in crossings.iter().enumerate() {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            let at = edge.vertices.into_iter().find(|&v| self.vpoint(v).is_ok_and(|q| q.dist(p) <= self.tol));
+            match at {
+                Some(v) => {
+                    if let Some(slot) = vertex.get_mut(k) {
+                        *slot = Some(v);
+                    }
+                }
+                None => {
+                    let t = self.edge_parameter(e, x, p)?.ok_or_else(|| unsupported("a band's seam through a loop off its edge"))?;
+                    cuts.push((e, t, k));
+                }
+            }
+        }
+        cuts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        *splits += cuts.len();
+        if *splits > MAX_SPLITS {
+            return Err(format!("more than {MAX_SPLITS} edges split for seams"));
+        }
+        for (e, t, k) in cuts {
+            let v = self.split_edge(e, t)?;
+            if let Some(slot) = vertex.get_mut(k) {
+                *slot = Some(v);
+            }
+        }
+        // The stretches inside the face, from the lowest: `la` to the first other loop, out of
+        // each to the next, the last to `lb`; each joins the loops at its ends into one.
+        for k in (0..vertex.len()).step_by(2) {
+            let (Some(Some(lo)), Some(Some(hi))) = (vertex.get(k).copied(), vertex.get(k + 1).copied()) else {
+                return Err("a seam crossing with no vertex".into());
+            };
+            let (li, lj) = (self.loop_starting_at(fi, lo)?, self.loop_starting_at(fi, hi)?);
+            if li == lj {
+                return Err("a band's seam stretch from a loop to itself".into());
+            }
+            let (i, j) = (self.use_at(fi, li, lo)?, self.use_at(fi, lj, hi)?);
+            self.join_by_seam(fi, li, lj, i, j, ax, eval)?;
+        }
+        Ok(())
+    }
+
+    /// The edge loop of face `fi` with a use that starts at vertex `v`.
+    fn loop_starting_at(&self, fi: usize, v: u32) -> R<usize> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        for (li, l) in face.loops.iter().enumerate() {
+            let Bound::Edges(es) = l else { continue };
+            for u in es {
+                if self.start(*u)? == v {
+                    return Ok(li);
+                }
+            }
+        }
+        Err("the split vertex is not on its face".into())
     }
 
     /// Join loops `la` and `lb` of face `fi`, from their uses `i` and `j`, by a seam between
@@ -3135,5 +3297,78 @@ impl Blocked {
             }
         }
         best.map(|(_, middle)| middle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spline_rim_with_an_excursion_between_eighths_is_not_a_pole() {
+        // The lower rim is at the origin except for a linear out-and-back between 1/32
+        // and 3/32. The displacement at the middle knot is 1e-4 mm, above the 1e-9 mm
+        // pole tolerance at the origin. None of the eighths is inside that interval.
+        let surface = |excursion| BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0 / 32.0, 1.0 / 16.0, 3.0 / 32.0, 0.5, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[0.0; 3], [1.0, 0.0, 1.0]],
+                vec![[0.0; 3], [0.5, 0.5, 1.0]],
+                vec![[excursion, 0.0, 0.0], [0.0, 1.0, 1.0]],
+                vec![[0.0; 3], [-1.0, 0.0, 1.0]],
+                vec![[0.0; 3], [0.0, -1.0, 1.0]],
+                vec![[0.0; 3], [1.0, 0.0, 1.0]],
+            ],
+        };
+        for (excursion, pole) in [(0.0, Some(Vec3::new(0.0, 0.0, 0.0))), (1e-4, None)] {
+            let s = surface(excursion);
+            let eval = SurfaceEval::new(&s).unwrap();
+            assert_eq!(eval.point([1.0 / 16.0, 0.0]), Some(Vec3::new(excursion, 0.0, 0.0)));
+            assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [pole, None]);
+        }
+    }
+
+    #[test]
+    fn a_rational_spline_rim_inside_pole_tolerance_can_have_controls_outside() {
+        // The middle control is 3r from the origin with weight 1/4. Its rational basis
+        // coefficient peaks at 1/5 at u = 1/2, so the entire rim stays within 3r/5.
+        let r = 1e-9;
+        let s = BSurface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+                vec![[0.75 * r, 0.0, 0.0, 0.25], [-1.0, 0.0, 1.0, 1.0]],
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+            ],
+        };
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let eval = SurfaceEval::new(&s).unwrap();
+        let middle = eval.point([0.5, 0.0]).unwrap();
+        assert!((middle.x - 0.6 * r).abs() <= f64::EPSILON * r);
+        assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [Some(origin), None]);
+    }
+
+    #[test]
+    fn a_rational_spline_rim_with_unequal_weights_can_be_an_exact_pole() {
+        // The entire lower rim is (1, 0, 0): its homogeneous rows are all (w, 0, 0, w).
+        // The small weight changes neither that point nor the upper rim's weights.
+        let w = det::powi(2.0, -30);
+        let s = BSurface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+                vec![[w, 0.0, 0.0, w], [1.0, 1.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [1.0, -1.0, 1.0, 1.0]],
+                vec![[1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 1.0, 1.0]],
+            ],
+        };
+        let eval = SurfaceEval::new(&s).unwrap();
+        let centre = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(eval.iso_reach([0.0, 0.0], 0, (0.0, 1.0), centre, 2e-9).unwrap(), Some(true));
+        assert_eq!(spline_axis(&s, &eval).unwrap().unwrap().poles, [Some(Vec3::new(1.0, 0.0, 0.0)), None]);
     }
 }

@@ -86,6 +86,42 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
+/// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
+/// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall
+/// lies in a side's plane and meets the top edge where the plane is tangent to the wall; the
+/// intersection's marcher stopped 2e-5 short of that point and the join was refused with the
+/// loop left open. The curve now ends on the point: one valid body, which holds the shell and
+/// part of the block (less than all of it: the block overlaps the wall).
+#[test]
+fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
+    let mut s = Session::default();
+    let steps = json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 50}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 100], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+        {"command": "sketch.line", "params": {"points": [[-50, -12.5], [50, -12.5], [50, 12.5], [-50, 12.5], [-50, -12.5]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.loft", "params": {"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "new"}},
+        {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
+    let block = json!([
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
+        {"command": "sketch.line", "params": {"points": [[-12.5, 100], [12.5, 100], [12.5, 70.5], [-12.5, 70.5], [-12.5, 100]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
+    ]);
+    s.run_script(&block).unwrap();
+    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let v = volume(&s, &name);
+    assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
+}
+
 /// #14182: a region bounded in part by two arcs that cross almost tangentially, 0.44 micron apart,
 /// was found with the lens between the two crossings in it, so its loop used one arc twice and
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.
@@ -98,6 +134,19 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!(errors.is_empty(), "{errors:?}");
     let v = volume(&s, "Body3");
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
+}
+
+/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
+/// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
+/// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
+/// halves and the slivers, 1.5 mm deep.
+#[test]
+fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
+    let s = replay(include_str!("../../../examples/regressions/hairline_slivers_between_picked_regions.json"));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let removed = 14.0 * 8.0 * 12.0 - volume(&s, "Body1");
+    assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
 }
 
 /// #18039: a 360° revolve cut whose sketch is in the same plane as the body it cuts (a body
@@ -905,6 +954,9 @@ impl Drop for OwnProcessChild {
 /// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
 /// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
 /// this process's memory and libtest's summary and a panic message, which come last, survive.
+/// Only the tests that read what a child wrote back measure this, and those run the child through a
+/// shell, so they are `#[cfg(unix)]`: on Windows nothing reads it and clippy denies the build.
+#[cfg(unix)]
 const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
 const HEAD_KEPT: usize = 4 << 20;
 const TAIL_KEPT: usize = 4 << 20;
@@ -4368,4 +4420,62 @@ fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
     let lz = ((z - 14.0).min(0.0) - (z - 20.0).max(-80.0)).max(0.0);
     let bore_overlap = 4.0 * lz * area(22.0, 19.5, 1.5);
     v_ann + v_tube_ribs + v_ring + v_rr - ring_in_ring - ring_in_wall - bore_overlap
+}
+
+/// #25609: picking two adjacent regions split by a line that crosses a fit-point spline between
+/// two of its fit points extrudes cleanly as one valid solid (both `new` and `join` onto a base
+/// body), matching the combined volume of extruding the two regions separately.
+#[test]
+fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
+    let build_sketch = |s: &mut Session| {
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[-6, 1], [0, 0], [10, 3], [20, 4.5], [30, 3], [39, 0.5], [41, -0.5], [44, -2]]}))
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[44, -2], [49, -2], [49, 20], [-11, 20], [-6, 1]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [41, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+    };
+
+    // Baseline: extrude each region alone and sum their volumes.
+    let mut sum_vol = 0.0;
+    for pt in [[20.0, 12.0], [20.0, 2.0]] {
+        let mut s = Session::default();
+        build_sketch(&mut s);
+        s.execute("solid.extrude", &json!({"profiles": [{"point": pt}], "distance": 10, "operation": "new", "body_name": "Part"})).unwrap();
+        sum_vol += volume(&s, "Part");
+    }
+
+    // Joint pick as `new` (exact #25609 repro).
+    let mut s_new = Session::default();
+    build_sketch(&mut s_new);
+    s_new
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "new", "body_name": "Part"}),
+        )
+        .unwrap();
+    let state = s_new.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = state.body("Part").unwrap();
+    assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+    let vol_new = volume(&s_new, "Part");
+    assert!((vol_new - sum_vol).abs() < 1e-4, "new volume {vol_new} vs separate sum {sum_vol}");
+
+    // Joint pick as `join` onto a base plate under the sketch.
+    let mut s_join = Session::default();
+    s_join.execute("solid.box", &json!({"length": 80, "width": 40, "height": 5, "corner": [-20, -10, -5], "body_name": "Base"})).unwrap();
+    let base_vol = 80.0 * 40.0 * 5.0;
+    build_sketch(&mut s_join);
+    s_join
+        .execute(
+            "solid.extrude",
+            &json!({"profiles": [{"point": [20, 12]}, {"point": [20, 2]}], "distance": 10, "operation": "join", "targets": ["Base"]}),
+        )
+        .unwrap();
+    let state_join = s_join.model.state();
+    assert_eq!(state_join.bodies.len(), 1);
+    let joined = state_join.body("Base").unwrap();
+    assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
+    let vol_join = volume(&s_join, "Base");
+    assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
 }

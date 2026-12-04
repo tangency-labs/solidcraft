@@ -3633,9 +3633,11 @@ enum SideSeam {
 /// reading that fails with an error other than an unported call or a cancellation reads
 /// nothing.
 ///
-/// The sides after the first whose reading [`read_within`] refuses at `limit` are not
-/// read (left [`SideSeam::Free`]): the screen's answer is already no, and each reading is
-/// a nearest-point solve at every station.
+/// A side reading past `limit` reads nothing (`None`): it is given up at its first station
+/// past `limit` ([`seam_normal_angle_within`](crate::query::continuity::seam_normal_angle_within)),
+/// as [`read_within`] refuses it whatever the rest would read. The sides after the first
+/// whose reading [`read_within`] refuses are not read (left [`SideSeam::Free`]): the screen's
+/// answer is already no, and each reading is a nearest-point solve at every station.
 fn coons_side_seams(
     k: &crate::kernel::Kernel,
     patch: &BSplineSurface,
@@ -3649,11 +3651,14 @@ fn coons_side_seams(
         else {
             continue;
         };
-        let read = crate::query::continuity::seam_normal_angle(
+        // a reading past `limit` is refused whatever it is, so it is read only as far as the
+        // first station past it (`seam_normal_angle_within`): the screen's answer is the same
+        let read = crate::query::continuity::seam_normal_angle_within(
             k,
             curve,
             curve.natural_interval(),
             [(&patch, 1.0), (surface, 1.0)],
+            limit,
         );
         let seam = SideSeam::Read(match read {
             Ok(angle) => angle,

@@ -43,6 +43,10 @@ pub(crate) struct Section {
     pub numbers: Vec<Vec<usize>>,
     /// The sketch segments the curves are, on `plane` (empty for 3D sections).
     pub segs: Vec<Seg2>,
+    /// How many of the section's pieces (`segs` where it has them) each curve joins, in
+    /// order: one each where every curve is a piece of its own, more for a run of one drawn
+    /// curve (#24886).
+    pub pieces: Vec<usize>,
 }
 
 impl Section {
@@ -50,7 +54,7 @@ impl Section {
     /// standing for the profile segments `numbers[i]`.
     pub(crate) fn of(plane: &Plane, segs: &[Seg2], numbers: Vec<Vec<usize>>) -> Result<Section> {
         let curves = segs.iter().map(|s| nurbs(&crate::freeform::segment(plane, s)?.0)).collect::<Result<Vec<_>>>()?;
-        Ok(Section { plane: Some(*plane), curves, numbers, segs: segs.to_vec() })
+        Ok(Section { plane: Some(*plane), curves, numbers, segs: segs.to_vec(), pieces: vec![1; segs.len()] })
     }
 }
 
@@ -215,7 +219,7 @@ pub(crate) fn unified(sections: &[Section]) -> Result<Vec<Section>> {
         .iter()
         .map(|s| {
             let curves = columns.iter_mut().map(|col| col.next().map(curve_n).ok_or_else(|| fail("sections"))).collect::<Result<Vec<_>>>()?;
-            Ok(Section { plane: s.plane, curves, numbers: s.numbers.clone(), segs: s.segs.clone() })
+            Ok(Section { plane: s.plane, curves, numbers: s.numbers.clone(), segs: s.segs.clone(), pieces: s.pieces.clone() })
         })
         .collect()
 }
@@ -279,6 +283,7 @@ pub(crate) fn railed_to_point(base: &Section, apex: Vec3, rails: &[Vec<Vec3>], f
         curves: base.curves.iter().map(|c| with(c, &vec![apex; c.ctrl.len()])).collect(),
         numbers: base.numbers.clone(),
         segs: Vec::new(),
+        pieces: base.pieces.clone(),
     };
     let (mut rows, along) = railed_ending(&[base.clone(), tip], true, rails, fit, true)?;
     rows.pop();
@@ -328,12 +333,31 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     }
     let size = bounds.diagonal();
     let tol = (size * 1e-4).max(1e-6);
+    // The points the sections' parameters along the loft are measured at: the starts of the
+    // matched pieces, on the planes the sections were drawn on. Where several pieces of one drawn
+    // curve are joined into one run (#24886), a closed section is one curve, and its start alone
+    // would set its parameter by how far that one point moves; the plain loft between the
+    // sections can then overshoot a section where the rest of it moves less (#25934). Measured
+    // at the pieces, the parameters are those of the loft of the pieces, however they are
+    // joined. The pieces pair one to one where every section's curves join as many pieces
+    // each, in the same order, and the section carries them; where they do not (open sections
+    // whose runs join different numbers of pieces), or the section has no pieces (3D
+    // sections), each curve's start.
+    let runs = sections.first().map_or(&[][..], |s| s.pieces.as_slice());
+    let pieces: usize = runs.iter().sum();
+    let paired = pieces > 0 && sections.iter().all(|s| s.plane.is_some() && s.pieces.as_slice() == runs && s.segs.len() == pieces);
+    let vertices: Vec<Vec<Vec3>> = if paired && pieces != n {
+        sections.iter().map(|s| s.plane.map_or_else(Vec::new, |plane| s.segs.iter().map(|g| plane.to_world(g.start())).collect())).collect()
+    } else {
+        ctrl.iter().map(|s| s.iter().filter_map(|c| c.first().copied()).collect()).collect()
+    };
     let sections = &section_planes(sections, &ctrl, tol);
     // The sections' parameters along the loft: in proportion to the mean distance between their
-    // curves' starts.
+    // vertices.
     let mut along = vec![0.0];
-    for w in ctrl.windows(2) {
-        let step = w[0].iter().zip(&w[1]).filter_map(|(a, b)| Some(a.first()?.dist(*b.first()?))).sum::<f64>() / n as f64;
+    for w in vertices.windows(2) {
+        let count = w[0].len().min(w[1].len()).max(1) as f64;
+        let step = w[0].iter().zip(&w[1]).map(|(a, b)| a.dist(*b)).sum::<f64>() / count;
         along.push(along.last().copied().unwrap_or(0.0) + step);
     }
     let total = along.last().copied().unwrap_or(0.0);
@@ -632,6 +656,46 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
             Err(_) => Err(first_error),
         },
     }
+}
+
+/// Where each of `rails` meets each of `sections` (planar sections as given, each its plane and
+/// segments, in loft order): the section's piece and the fraction of that piece's own parameter
+/// there. Found as a railed loft finds the points its rails guide ([`rail`]: where the rail
+/// crosses the section's plane, and the section's point nearest that), read onto the segments as
+/// given by solidcore ([`crate::loft_section_point`]),
+/// so a loft's matching can take them before it cuts anything (#16528). A rail that does not meet
+/// a section is [`rail`]'s error.
+pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Result<Vec<Vec<crate::LoftPoint>>> {
+    let fail = |m: &str| KernelError::Failed(format!("loft rails: {m}"));
+    let secs =
+        sections.iter().map(|(plane, segs)| Section::of(plane, segs, (0..segs.len()).map(|i| vec![i]).collect())).collect::<Result<Vec<_>>>()?;
+    let ctrl: Vec<Vec<Vec<Vec3>>> = secs.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
+    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+    for p in ctrl.iter().flatten().flatten() {
+        if !p.is_finite() {
+            return Err(fail("sections"));
+        }
+        bounds.add(*p);
+    }
+    // The tolerance and the planes the railed loft meets its sections with.
+    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
+    let planed = section_planes(&secs, &ctrl, tol);
+    rails
+        .iter()
+        .map(|r| {
+            let found = rail(r, &planed, tol)?;
+            found
+                .anchors
+                .iter()
+                .zip(sections)
+                .map(|(a, (plane, segs))| {
+                    // The anchor's parameter on its record curve is not the segment's own: the
+                    // point is read onto the section's segments.
+                    crate::loft_section_point(plane, segs, a.on)?.map(|(point, _)| point).ok_or_else(|| fail("sections"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect()
 }
 
 /// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:

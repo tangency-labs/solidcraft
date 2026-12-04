@@ -1785,7 +1785,6 @@
   "dialog.dimension_step_up": "Palielināt par {step}",
   "dialog.edit_title": "REDIĢĒT {title}",
   "dialog.hole_held_off_its_line": "Atskaites šķautne notur šo caurumu uz līnijas, kas iziet no skaldnes pirms izvēlētā punkta. Izvēlieties vietu, kur līnija šķērso skaldni, vai noņemiet šķautni, lai caurumu varētu pārvietot brīvi.",
-  "dialog.no_shown_body": "Nav redzama ķermeņa, ko mainīt: parādiet kādu vai izvēlieties Jauns ķermenis",
   "dialog.pattern_sketch_not_object": "Izvēlieties ķermeņus vai operācijas: skice nav neviens no tiem. Atkārtojiet tās līknes ar skices Masīvs vai Spoguļot, vai vispirms to izspiediet.",
   "dialog.primitive_point_tip": "Punkts, kas aizpilda X, Y un Z: noklikšķiniet šeit, tad noklikšķiniet uz modeļa virsotnes, šķautnes vai skaldnes, skices punkta vai sākumpunkta.",
   "dialog.reference_edge_tip": "Izvēlētās skaldnes taisna šķautne, no kuras mērīt zemāk norādīto attālumu: noklikšķiniet šeit, tad noklikšķiniet uz šķautnes.",

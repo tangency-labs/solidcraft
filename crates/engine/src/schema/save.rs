@@ -39,6 +39,10 @@ fn format_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["container", "json"]})
 }
 
+fn cache_level_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "integer", "minimum": 1, "maximum": 9})
+}
+
 fn compression_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["fast", "compact"]})
 }
@@ -63,6 +67,13 @@ pub struct SaveParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
@@ -115,6 +126,13 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
@@ -146,7 +164,7 @@ pub struct SaveAsParams {
 }
 
 /// What a signed save put in the file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SignedSave {
     /// The signature scheme: `gpg` for an OpenPGP record made by GnuPG.
     pub method: String,
@@ -158,7 +176,7 @@ pub struct SignedSave {
 }
 
 /// What `file.save` and `file.save_as` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SaveResult {
     /// The file written.
     pub path: String,
@@ -259,6 +277,46 @@ pub struct PackageResult {
     pub left_out: Vec<String>,
     /// Anything else to know: joints the history now places, and the save's own warnings.
     pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Save every open design that has unsaved changes and a writable file.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAllParams {}
+
+/// A dirty open design skipped by `file.save_all`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SaveAllSkipped {
+    /// The design's id (`document_id`).
+    pub document_id: String,
+    /// The design's name.
+    pub name: String,
+    /// The design's file path, when it has one within the caller's allowed folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why it was not saved: `untitled`, `read_only`, `changed_on_disk`, `active_form`,
+    /// `uncaptured_position`, `outside_allowed_paths`, `refreshing`, `busy`, or `error`.
+    pub reason: String,
+    /// Error detail when `reason` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What `file.save_all` returns.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SaveAllResult {
+    /// Files written, in tab order.
+    pub saved: Vec<SaveResult>,
+    /// Dirty tabs that were skipped without writing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SaveAllSkipped>,
+    /// Number of designs saved.
+    pub saved_count: usize,
+    /// Number of dirty designs skipped.
+    pub skipped_count: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

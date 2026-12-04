@@ -1262,7 +1262,7 @@ mod native {
             }
         };
         let result = (|| -> Result<Option<Value>, String> {
-            let scope = crate::control::request_scope(app, &req.params)?.or_else(solidcraft_engine::io::vfs::current_scope);
+            let scope = crate::control::request_scope_for_control(&app.session, &req)?.or_else(solidcraft_engine::io::vfs::current_scope);
             let level = echo.unwrap_or(app.session.param_check);
             let warnings: Vec<_> = solidcraft_engine::schema::issues("render.cancel", &params).into_iter().map(|i| i.message).collect();
             if level == ParamCheck::Strict
@@ -1322,7 +1322,7 @@ mod native {
                         return None;
                     }
                 };
-                if let Err(error) = crate::control::request_scope(app, &req.params) {
+                if let Err(error) = crate::control::request_scope_for_control(&app.session, &req) {
                     let _ = req.reply.send(json!({"ok":false,"error":error}));
                     return None;
                 }
@@ -1363,7 +1363,7 @@ mod native {
                 return None;
             }
         };
-        let scope = match crate::control::request_scope(app, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&app.session, &req) {
             Ok(scope) => scope.or_else(solidcraft_engine::io::vfs::current_scope),
             Err(error) => {
                 let _ = req.reply.send(json!({"ok":false,"error":error}));

@@ -41,7 +41,7 @@ use crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
 mod crossing;
 
 pub use crossing::{loop_crosses, near_miss};
-pub(crate) use crossing::{on_arc, on_seg};
+pub use crossing::{on_arc, on_seg};
 
 const OP_CURVE: &str = "prism::profile::curve_on_frame";
 const OP_AREA: &str = "prism::profile::Loop2::signed_area";
@@ -412,7 +412,7 @@ fn span_max_along(span: Vec<H2>, d: Vec2, eps: f64) -> Option<f64> {
 pub type H2 = [f64; 3];
 
 /// `gamma_k = k u / (1 - k u)` (Higham §3.1): the kernel's one copy.
-pub(crate) use crate::nurbs::math::gamma;
+pub use crate::nurbs::math::gamma;
 
 /// The cross product of two plane vectors: `a.x b.y - a.y b.x`.
 pub fn cross2(a: Vec2, b: Vec2) -> f64 {
@@ -432,7 +432,7 @@ fn h(p: Point2, w: f64) -> H2 {
 }
 
 /// The point of a homogeneous control point.
-pub(crate) fn point_of(p: H2) -> Point2 {
+pub fn point_of(p: H2) -> Point2 {
     Vec2::new(p[0] / p[2], p[1] / p[2])
 }
 
@@ -557,7 +557,7 @@ impl Seg2 {
     }
 
     /// Move its control geometry without changing its shape or parameter.
-    pub(crate) fn translate(&mut self, shift: Vec2) {
+    pub fn translate(&mut self, shift: Vec2) {
         match self {
             Self::Line { a, b } => {
                 *a += shift;
@@ -950,7 +950,7 @@ pub(crate) fn derivative(a: &[f64]) -> Vec<f64> {
 }
 
 /// De Casteljau at `t` on homogeneous points.
-pub(crate) fn casteljau(span: &[H2], t: f64) -> H2 {
+pub fn casteljau(span: &[H2], t: f64) -> H2 {
     let mut q = span.to_vec();
     while q.len() > 1 {
         q = q
@@ -965,7 +965,7 @@ pub(crate) fn casteljau(span: &[H2], t: f64) -> H2 {
 }
 
 /// A span split in half (de Casteljau at 1/2): the left and the right halves.
-pub(crate) fn halves(c: &[H2]) -> (Vec<H2>, Vec<H2>) {
+pub fn halves(c: &[H2]) -> (Vec<H2>, Vec<H2>) {
     let mut q = c.to_vec();
     let mut left: Vec<H2> = q.first().copied().into_iter().collect();
     let mut right: Vec<H2> = q.last().copied().into_iter().collect();
@@ -1085,7 +1085,7 @@ impl Loop2 {
 
 /// [`Loop2::holds`] for a loop given as its Bézier spans in order, the straight joins between
 /// them included.
-pub(crate) fn spans_hold(spans: &[Vec<H2>], p: Point2) -> Option<bool> {
+pub fn spans_hold(spans: &[Vec<H2>], p: Point2) -> Option<bool> {
     let ends = |c: &[H2]| Some((point_of(*c.first()?), point_of(*c.last()?)));
     let mut odd = false;
     for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
@@ -1402,11 +1402,7 @@ fn merge_collinear(chords: Vec<(Point2, Point2)>, eps: f64) -> Vec<(Point2, Poin
 /// pieces, each tested against the `n` boxes and chords: `O(n)` work per piece, not the
 /// `length / eps` pieces (about 2^21 per millimetre at 1e-6) that halving down to `eps` gave
 /// (`prism::tests::regions_overlap_keeps_shared_edges_whole` checks the count).
-pub(super) fn pieces_against(
-    a: &Region2,
-    b: &Region2,
-    eps: f64,
-) -> Option<(bool, Vec<(Point2, Point2)>)> {
+pub fn pieces_against(a: &Region2, b: &Region2, eps: f64) -> Option<(bool, Vec<(Point2, Point2)>)> {
     let (other, other_chords) = flat_pieces(b, 0.25 * eps)?;
     let mut near = Vec::new();
     let mut todo: Vec<(Vec<H2>, u32)> = boundary_spans(a)?
@@ -2086,4 +2082,30 @@ pub fn rational_curve(knots: &[f64], homogeneous: &[[f64; 4]]) -> Result<Curve> 
         trim: None,
     };
     Ok(Curve::from(BSplineCurve::create_canonical(&data)?))
+}
+
+#[cfg(test)]
+mod conic_factor_tests {
+    use super::conic_factor;
+    use crate::math::det;
+
+    /// A parabola (`w = 1`) takes 2/3 of its control triangle; a hyperbola (`w = cosh 1`) takes
+    /// `cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1`; across `w = 1` the share is continuous; a weight
+    /// that isn't positive has none.
+    #[test]
+    fn a_conics_share_of_its_control_triangle_is_its_closed_form() {
+        let share = |w: f64| conic_factor(w).map(|(value, _)| value);
+        assert!(share(1.).is_some_and(|v| (v - 2. / 3.).abs() < 1e-15));
+        let (c, sh) = (det::cosh(1.), det::sinh(1.));
+        assert!(share(c).is_some_and(|v| (v - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12));
+        for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
+            assert!(
+                share(w).is_some_and(|v| (v - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8),
+                "{w}"
+            );
+        }
+        for w in [0., -0.5, f64::NAN] {
+            assert!(share(w).is_none(), "{w}");
+        }
+    }
 }

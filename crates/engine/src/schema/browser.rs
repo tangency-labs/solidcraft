@@ -241,8 +241,10 @@ pub struct DocumentUnitsResult {
 /// Turn "Certify geometry" on or off for the design (Document Settings). On, the design's
 /// blends, corner patches and offset sheets are built with their bounds proved; off (the default
 /// for new designs) they are built by sampling their exact definitions, several times faster,
-/// and the blend faces so built are proved when something asks for the proof (an export). The
-/// design is evaluated again under the new setting. One undo step; the same setting again
+/// and the blend faces so built are written to exports as built and proved only when a check
+/// asks for the proof (`diagnostics.validation` with `prove`); with the setting on, an exact
+/// export (STEP) also proves any unchecked face first. The design is evaluated again under the
+/// new setting. One undo step; the same setting again
 /// changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -2173,7 +2175,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, or a canvas. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, or a feature. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()

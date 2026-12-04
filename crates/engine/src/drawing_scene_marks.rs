@@ -7,7 +7,7 @@ use solidcore_record::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{CircularEdge, MAX_GROUP_EDGES, MarkCandidate, circular_edges, group_candidates, resolve_exclusions};
 use solidcraft_doc::drawing::view::ResolvedView;
-use solidcraft_features_drawing::drawing_centre_mark;
+use solidcraft_feature_drawing::drawing_centre_mark;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -53,14 +53,15 @@ pub(super) fn groups(
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
+    let gdt = super::gdt::groups(s, drawing, frames);
     if marks.is_empty() && lines.is_empty() && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some())) {
-        return Vec::new();
+        return gdt;
     }
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
     let wanted_lines: Vec<_> = lines.iter().map(|line| line.id).collect();
     let resolved_lines = s.doc.resolve_centre_lines(&s.model, drawing, &wanted_lines);
-    let mut groups = Vec::new();
+    let mut groups = gdt;
     for (i, mark) in marks.into_iter().enumerate() {
         let result = if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, mark.view) {
             Err(format!("centre annotations on {apart} are not supported yet"))
@@ -256,7 +257,7 @@ pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Resul
 
 fn stroke(line: solidcore_record::Seg2) -> Item {
     let (a, b) = (line.start(), line.end());
-    let length = solidcraft_kernel::planar::straight_length([a.x, a.y], [b.x, b.y]);
+    let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let long = 3.6;
     let lengths_mm = vec![long, 0.54, 0.18, 0.54];
     let period = lengths_mm.iter().sum();
@@ -265,13 +266,13 @@ fn stroke(line: solidcore_record::Seg2) -> Item {
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.
-pub(super) fn cut_gaps(mut group: Group, obstacles: &drawing_centre_mark::GapObstacles) -> std::result::Result<Group, String> {
+pub(super) fn cut_gaps(mut group: Group, gaps: &mut drawing_centre_mark::GapCutter<'_>) -> std::result::Result<Group, String> {
     let mut items = Vec::new();
     for item in group.items {
         match item {
             Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if path.len() == 1 => {
                 if let Some(solidcore_record::Seg2::Line { a, b }) = path.first().copied() {
-                    let pieces = drawing_centre_mark::gaps(a, b, obstacles, 1.0).map_err(|e| e.to_string())?;
+                    let pieces = gaps.cut(a, b).map_err(|e| e.to_string())?;
                     let period: f64 = pattern.lengths_mm.iter().sum();
                     for (piece, from) in pieces {
                         items.push(Item::Stroke {

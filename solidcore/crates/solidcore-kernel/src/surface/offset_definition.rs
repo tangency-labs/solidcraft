@@ -60,6 +60,7 @@ use crate::nurbs::srf_basic::Surface as Nurb;
 use crate::offset::construction::sheets::{offset_net_bound, AxisMap};
 use crate::surface::procedural_blend::convert::{surface_of, surface_record};
 use crate::surface::procedural_blend::record::{OffsetDefinitionRecord, ParameterMapRecord};
+use crate::surface::procedural_blend::{Proof, UNCERTIFIED_CEILING};
 use crate::surface::procedural_sweep::ProceduralSweep;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 
@@ -207,6 +208,9 @@ pub struct OffsetDefinition {
     bound: f64,
     /// How the net's parameters reach the base's.
     map: OffsetMap,
+    /// Not in the record: the net was built with "Certify geometry" off, and `bound` is its
+    /// sampled estimate, not proved ([`OffsetDefinition::prove_in_place`] proves it).
+    uncertified: bool,
 }
 
 impl OffsetDefinition {
@@ -231,7 +235,44 @@ impl OffsetDefinition {
             distance,
             bound,
             map: OffsetMap::default(),
+            uncertified: false,
         })
+    }
+
+    /// Whether the net was built with "Certify geometry" off: its bound is a sampled
+    /// estimate, not proved ([`OffsetDefinition::prove_in_place`] proves it).
+    #[must_use]
+    pub const fn is_uncertified(&self) -> bool {
+        self.uncertified
+    }
+
+    /// Proves the net `net` of a definition built with "Certify geometry" off
+    /// ([`OffsetDefinition::recertify`], whatever the kernel's setting): within its stated
+    /// bound ([`Proof::Proved`]), the mark then cleared; failing that within
+    /// [`UNCERTIFIED_CEILING`] times it, the bound then the one proved and the mark cleared
+    /// ([`Proof::Rebounded`]); or neither ([`Proof::NotProved`]: bound and mark kept), as a
+    /// blend built with it off is proved. Nothing is refused: the caller decides.
+    ///
+    /// # Errors
+    ///
+    /// A cancel and an empty fuel tank; every other failure of the proof is
+    /// [`Proof::NotProved`].
+    pub fn prove_in_place(&mut self, k: &Kernel, net: &BSplineSurface) -> Result<Proof> {
+        let proved = match self.recertify(k, net) {
+            Ok(b) => b,
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(_) => return Ok(Proof::NotProved),
+        };
+        if proved <= self.bound {
+            self.uncertified = false;
+            return Ok(Proof::Proved(proved));
+        }
+        if proved <= UNCERTIFIED_CEILING * self.bound {
+            self.bound = proved;
+            self.uncertified = false;
+            return Ok(Proof::Rebounded(proved));
+        }
+        Ok(Proof::NotProved)
     }
 
     /// The base.
@@ -474,7 +515,7 @@ impl OffsetDefinition {
     /// The exact offset of the extrusion translates its section by the same sweep vector.
     /// Interpolate that section with its own one-sided derivatives at every knot and use
     /// the replacement only if the original offset certificate also covers it.
-    pub(crate) fn closed_chamfer_support(
+    pub fn closed_chamfer_support(
         &self,
         k: &Kernel,
         surface: &Surface,
@@ -597,6 +638,13 @@ impl OffsetDefinition {
                 },
             )
         };
+        // a sheet built with "Certify geometry" off states a sampled bound: the replacement is
+        // held to what the sheet itself proves, as a certified sheet's stated bound is that proof
+        let limit = if self.uncertified {
+            self.bound.max(self.recertify(k, sheet)?)
+        } else {
+            self.bound
+        };
         let max_spans = crate::offset::construction::sheets::MAX_SPANS;
         while breaks.len() <= max_spans + 1 {
             let mut rows = vec![row(first)];
@@ -616,7 +664,7 @@ impl OffsetDefinition {
                 g.swap_uv();
             }
             let candidate = BSplineSurface::from_nurb(g, false);
-            if self.recertify(k, &candidate)? <= self.bound {
+            if self.recertify(k, &candidate)? <= limit {
                 let mut support = Surface::from(candidate);
                 support.set_offset_definition(self.clone());
                 return Ok(Some(support));
@@ -686,7 +734,7 @@ fn proved_net_bound(
 /// # Errors
 ///
 /// Those of [`proved_net_bound`].
-pub(crate) fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> Result<f64> {
+pub fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> Result<f64> {
     proved_net_bound(k, base, net, &OffsetMap::default(), d)
 }
 
@@ -800,6 +848,32 @@ pub fn certified_sheet_surface(
     Ok(surface)
 }
 
+/// [`certified_sheet_surface`] for a sheet built with "Certify geometry" off
+/// ([`crate::offset::construction::sheets::sampled_offset`]): `bound` is its sampled
+/// estimate, and the definition is marked so ([`OffsetDefinition::is_uncertified`]).
+///
+/// # Errors
+///
+/// Those of [`OffsetDefinition::new`].
+pub fn sampled_sheet_surface(
+    net: Nurb,
+    base: Surface,
+    distance: f64,
+    bound: f64,
+) -> Result<Surface> {
+    let mut definition = OffsetDefinition::new(base, distance, bound)?;
+    definition.uncertified = true;
+    let mut surface = Surface::from(BSplineSurface::from_nurb(net, false));
+    surface.set_offset_definition(definition);
+    Ok(surface)
+}
+
+/// Marks `definition` as built with "Certify geometry" off: its stated bound taken as it is,
+/// not proved (a record's face the caller names so, `adopt_unchecked_definitions`).
+pub(crate) fn mark_uncertified(definition: &mut OffsetDefinition) {
+    definition.uncertified = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,7 +881,7 @@ mod tests {
     use crate::nurbs::math::{CPoint, NOW};
     use crate::offset::construction::sheets::certified_offset;
     use crate::surface::procedural_blend::convert::{
-        definition_surface, face_definition, surface_of, surface_record,
+        definition_surface, face_definition, offset_record_bound, surface_of, surface_record,
     };
     use crate::surface::procedural_blend::record::FaceDefinition;
 
@@ -1048,5 +1122,57 @@ mod tests {
         assert_eq!(read.certified_bound(), bound);
         let definition = read.offset_definition().expect("the definition is kept");
         assert_eq!(definition.distance, 2.0);
+    }
+
+    /// #24991: a sheet moved by a rigid motion (here translated 10 000 along x) is proved again
+    /// for its moved numbers. The move rounds every number, so the reader's proof of the moved
+    /// numbers is not the unmoved one: here it comes out about 2e-12 above it, and the unmoved
+    /// bound, kept as it was, is refused by the reader. A moved record stores the reader's proof
+    /// of its moved numbers ([`offset_record_bound`]), as the kernel's writer does: a reader on a
+    /// kernel of its own proves the same, bit for bit, and takes the face.
+    #[test]
+    fn a_moved_sheet_stores_its_readers_proof_of_the_moved_numbers() {
+        let k = Kernel::new(&KernelOptions::default());
+        let (s, bound) = sheet(&k);
+        let mut moved = s.clone();
+        let shift = Axis2Placement::new(
+            Point3::new(10_000.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        moved.transform(&k, &shift, None).unwrap();
+        let (rec, net) = written(&k, &moved);
+        let FaceDefinition::Offset(stored) = &rec else {
+            panic!("an offset");
+        };
+        let SurfaceKind::BSpline(nurb) = net.kind() else {
+            panic!("a B-spline net");
+        };
+        let numbers = surface_record(nurb).unwrap();
+        // the writer's bound is the one a record moved outside the kernel stores
+        assert_eq!(
+            offset_record_bound(&k, stored, &numbers).unwrap().to_bits(),
+            stored.bound.to_bits()
+        );
+        // a reader on a kernel of its own (nothing remembered) proves it again, bit for bit
+        let fresh = Kernel::new(&KernelOptions::default());
+        assert_eq!(
+            offset_record_bound(&fresh, stored, &numbers)
+                .unwrap()
+                .to_bits(),
+            stored.bound.to_bits()
+        );
+        let read = definition_surface(&fresh, &rec, &net).unwrap().unwrap();
+        assert_eq!(read.certified_bound(), stored.bound);
+        // the moved numbers prove above the unmoved bound: kept as it was, it is refused
+        assert!(stored.bound > bound, "{} vs {bound}", stored.bound);
+        let mut kept = rec.clone();
+        if let FaceDefinition::Offset(o) = &mut kept {
+            o.bound = bound;
+        }
+        assert!(
+            matches!(definition_surface(&fresh, &kept, &net), Ok(Err(eps)) if eps == stored.bound),
+            "the unmoved bound is refused for the moved numbers"
+        );
     }
 }

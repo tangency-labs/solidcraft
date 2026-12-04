@@ -1374,7 +1374,6 @@
   "dialog.dimension_insert_hint": "Klik på et andet styrende mål for at indsætte dets navn",
   "dialog.dimension_name": "Mål: {name}",
   "dialog.edit_title": "REDIGÉR {title}",
-  "dialog.no_shown_body": "Intet vist emne at ændre: Vis et, eller vælg Nyt emne",
   "dialog.pattern_sketch_not_object": "Vælg emner eller features: En skitse er ingen af delene. Gentag dens kurver med skitsens eget Mønster eller Spejling, eller ekstruder den først.",
   "dialog.right_click_pick": "Vælg først {input}",
   "dialog.select": "↖ Vælg",
