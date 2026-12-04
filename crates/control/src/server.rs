@@ -239,11 +239,11 @@ fn accept(
         }
         if open.fetch_add(1, Ordering::Relaxed) >= max {
             open.fetch_sub(1, Ordering::Relaxed);
-            if let Ok(socket) = stream.try_clone() {
-                let mut out = stream;
-                let mut reader = BufReader::new(ClientInput { socket, deadline: None, stopped: None });
-                refuse(&mut out, &mut reader, &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
-            }
+            // A second handle only buys the read of what it already sent; the refusal goes either
+            // way (#10967).
+            let mut out = stream;
+            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": TOO_MANY_CONNECTIONS}), max_line, drain);
             continue;
         }
         let id = shared.next.fetch_add(1, Ordering::Relaxed);
@@ -268,13 +268,13 @@ fn accept(
             continue;
         }
         // No thread for it: its seat among `max` goes back to someone else, and the client reads
-        // why instead of a reset (#26214).
+        // why instead of a reset (#26214). The socket it was accepted on is still here, so the
+        // refusal goes out even with no second handle to read what it sent.
         open.fetch_sub(1, Ordering::Relaxed);
         shared.lock().retain(|(i, _)| *i != id);
-        let answer = held.as_ref().and_then(|stream| stream.try_clone().ok());
-        if let (Some(mut out), Some(socket)) = (answer, held) {
-            let mut reader = BufReader::new(ClientInput { socket, deadline: None, stopped: None });
-            refuse(&mut out, &mut reader, &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
+        if let Some(mut out) = held {
+            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
         }
     }
     // Before the caller's `Stop` hears the thread end, so the port is free by then (#14752).
@@ -379,13 +379,16 @@ fn unauthorized(docs: &str) -> Value {
 /// already sent read and dropped (for `drain` at most, and at most a request's length, `max_line`,
 /// which a connection refused before reading anything may have on its way). Closing a socket with
 /// unread input resets the connection, and a reset can reach the client before it has read the
-/// refusal.
-fn refuse(out: &mut TcpStream, reader: &mut BufReader<ClientInput>, reply: &Value, max_line: usize, drain: Duration) {
+/// refusal. Reading needs a second handle of the socket: `reader` is `None` when there is none,
+/// and the refusal still goes out before the connection ends.
+fn refuse(out: &mut TcpStream, reader: Option<&mut BufReader<ClientInput>>, reply: &Value, max_line: usize, drain: Duration) {
     use std::io::Read;
     let _ = send(out, reply);
     let _ = out.shutdown(std::net::Shutdown::Write);
-    reader.get_mut().deadline = Some(Instant::now() + drain);
-    let _ = std::io::copy(&mut reader.by_ref().take((max_line as u64).saturating_add(1)), &mut std::io::sink());
+    if let Some(reader) = reader {
+        reader.get_mut().deadline = Some(Instant::now() + drain);
+        let _ = std::io::copy(&mut reader.by_ref().take((max_line as u64).saturating_add(1)), &mut std::io::sink());
+    }
 }
 
 /// What a client sends. Until it shows the token, all of its reads share one deadline, so neither
@@ -965,7 +968,7 @@ impl Hub {
                         authenticated = true;
                     }
                     _ => {
-                        refuse(&mut out, &mut reader, &unauthorized(self.protocol.docs()), self.max_line, REFUSAL_DRAIN);
+                        refuse(&mut out, Some(&mut reader), &unauthorized(self.protocol.docs()), self.max_line, REFUSAL_DRAIN);
                         break;
                     }
                 }
