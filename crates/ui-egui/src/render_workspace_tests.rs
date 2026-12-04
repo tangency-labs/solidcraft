@@ -8885,6 +8885,62 @@ fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_set
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    assert!(live::has_picture(&h.app));
+
+    live::hold_navigation(&mut h.app);
+    assert!(!live::has_picture(&h.app), "a held drag shows the model even at the original camera angle");
+    h.app.cam.yaw += 0.3;
+    assert!(!live::has_picture(&h.app), "navigation is handled after the Live tick; never paint the old angle for that frame");
+    assert!(!live::picking_current(&h.app), "a hidden old-camera capture is still ineligible for picking");
+    live::advance(&mut h.app, &h.ctx, 2.0);
+    assert!(!live::has_picture(&h.app), "a new request alone has no pixels");
+    live::hold_navigation(&mut h.app);
+    live::advance(&mut h.app, &h.ctx, 2.5);
+    assert_eq!(live::inspect(&h.app)["pending"], false, "resting during a drag must not start a capture");
+    wait_live_complete(&mut h, 2.6);
+    assert!(live::has_picture(&h.app));
+
+    h.app.run("view.render_live", json!({"paused":true})).unwrap();
+    h.app.cam.distance *= 1.5;
+    live::advance(&mut h.app, &h.ctx, 3.0);
+    assert!(live::has_picture(&h.app), "explicit Pause still shows the captured image");
+    h.app.run("view.render_live", json!({"paused":false})).unwrap();
+    assert!(!live::has_picture(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    // Start with a captured image; legacy lighting settings are not valid for a new image job.
+    h.app.render_workspace.view.draft.environment_rotation = 45.0;
+    h.app.render_workspace.view.draft.environment_intensity = 0.5;
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: Some(egui_wgpu::wgpu::TextureFormat::Depth24PlusStencil8),
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.render_workspace.host = Some(host_executor(4096, true, 1).unwrap());
+    sync_backend(&mut h.app);
+    h.app.cam.yaw += 0.3;
+    live::hold_navigation(&mut h.app);
+    let rect = h.app.viewport.rect.unwrap();
+    let frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
+        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn returning_to_model_preview_clears_live_pixels_and_resumes_only_on_request() {
     use solidcraft_engine::render::job::{JobId, Phase};
     for (command, params) in [("render.result.close", json!({})), ("render.result.view", json!({"view":"model"}))] {
@@ -13460,6 +13516,10 @@ fn native_control_does_not_synchronously_hide_render_preparation_inside_engine_b
         assert_eq!(reply["ok"], false, "{method}: {reply}");
         assert_eq!(reply["param_check"], "strict");
         assert!(reply["error"].as_str().unwrap().contains("individual engine.execute"));
+        // #23754: the refusal also has to carry the marker that says nothing ran. Without it the
+        // MCP server's batch reports "it may have run", for a step that never reached the render
+        // host, and tells the caller to inspect the design for a change that cannot have happened.
+        assert!(reply["error"].as_str().unwrap().starts_with(solidcraft_control::NOT_RUN), "{method}: {reply}");
     }
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
@@ -16760,19 +16820,21 @@ fn render_card_scopes_preserve_the_ground_image_navigation_response() {
     assert!(crate::documents::view_activate(&mut h.app, ground));
     let rect = egui::Rect::from_min_size(egui::pos2(40.0, 70.0), egui::vec2(300.0, 200.0));
     let response_id = egui::Id::unique("ground_render_result_navigation");
-    let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-        let response = ui.interact(rect, response_id, egui::Sense::drag());
-        h.app.render_workspace.result_navigation = Some((rect, response, true));
-        crate::documents::with_view_look(&mut h.app, card, |app| {
-            with_tile_camera(app, |app| {
-                assert!(app.render_workspace.result_navigation.is_none());
-            })
-        });
-        let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
-        assert_eq!(*kept_rect, rect);
-        assert_eq!(kept_response.id, response_id);
-        assert!(*captured);
-    });
+    h.ctx
+        .run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, response_id, egui::Sense::drag());
+            h.app.render_workspace.result_navigation = Some((rect, response, true));
+            crate::documents::with_view_look(&mut h.app, card, |app| {
+                with_tile_camera(app, |app| {
+                    assert!(app.render_workspace.result_navigation.is_none());
+                })
+            });
+            let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
+            assert_eq!(*kept_rect, rect);
+            assert_eq!(kept_response.id, response_id);
+            assert!(*captured);
+        })
+        .drop_without_applying_deltas();
 }
 
 #[test]

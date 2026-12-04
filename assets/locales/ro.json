@@ -1374,7 +1374,6 @@
   "dialog.dimension_insert_hint": "Faceți clic pe altă cotă de comandă pentru a-i insera numele",
   "dialog.dimension_name": "Cotă: {name}",
   "dialog.edit_title": "EDITARE {title}",
-  "dialog.no_shown_body": "Niciun corp afișat de modificat: afișați unul sau alegeți Corp nou",
   "dialog.pattern_sketch_not_object": "Alegeți corpuri sau operații: o schiță nu este niciuna dintre ele. Repetați curbele ei cu Matrice sau Oglindire din schiță, ori extrudați-o mai întâi.",
   "dialog.right_click_pick": "Selectați mai întâi {input}",
   "dialog.select": "↖ Selectează",

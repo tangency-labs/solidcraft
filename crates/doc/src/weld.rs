@@ -1,7 +1,7 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
 use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::weld::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
+use solidcraft_feature_weld::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
 pub const MAX_PICKS: usize = 256;
@@ -28,7 +28,7 @@ const MAX_NUMBER: u32 = 1_000_000;
 /// Size names belonging to the chosen type.
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
-        "fillet" => &["a", "z", "z1", "z2", "s"],
+        "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
         "edge" => &["w"],
         "seam" => &["w", "l"],
@@ -211,8 +211,8 @@ impl Default for WeldSettings {
 impl WeldSettings {
     /// Build the supported annotation subset from evaluated settings, also used by the form.
     /// The caller retains unsupported choices in this settings record; no symbol is invented.
-    pub fn symbol(&self) -> solidcraft_geom::weld::Result<Weld> {
-        use solidcraft_geom::weld::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+    pub fn symbol(&self) -> solidcraft_feature_weld::symbol_drawing::Result<Weld> {
+        use solidcraft_feature_weld::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
         if self.weld_type == "tack" {
             // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
             // "tack" goes in the tail after the process

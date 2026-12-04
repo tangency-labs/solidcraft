@@ -1791,6 +1791,7 @@ mod tests {
                 faces: vec![crate::FacePick(bottom_center)],
                 body: Some(crate::BodyName("Support".into())),
                 heal: false,
+                grow: false,
             },
             None,
         )

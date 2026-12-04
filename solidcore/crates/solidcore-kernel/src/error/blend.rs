@@ -228,8 +228,8 @@ pub enum BlendFailure {
     ChamferFaceNotOfEdge,
     /// The chamfer size given for an edge is not one it can take: a distance, chord or angle
     /// that is not finite and positive, setbacks at the edge's wedge that are not finite and
-    /// positive (an angle so small the second underflows to 0), distances that fold at the
-    /// wedge (each must be more than the other's cosine of it), any size where the edge's
+    /// positive (an angle so small the second underflows to 0), offsets that overflow,
+    /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
     /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
@@ -971,6 +971,17 @@ pub enum BlendFailure {
     /// or a refusal (a drop that found no point is a [`BlendFailure::Defect`]). A failed
     /// stage ([`ErrorKind::Failed`]); status `SM_ERR`.
     RailEndNotDropped,
+    /// Not upstream (solidcraft#25137): where the blend's corners at its two ends cut its rail
+    /// back, the rail's ends pass each other along it by `overlap` (a length): the corners take
+    /// the whole of the rail, so the blend is larger than its edge allows. The executive refuses
+    /// it as no room (`NoRoomReason::CornersTakeWholeEdge`), with the largest size that fits
+    /// where that follows from the corners. ([`ErrorKind::CornersTakeWholeEdge`]); status
+    /// `SM_ERR_INVALID_INPUT`, the status of the negative interval upstream's trim makes there
+    /// (`SetMinMax`), so the goldens read the status upstream returns.
+    RailEndsCross {
+        /// How far the ends pass each other, along the rail.
+        overlap: f64,
+    },
     /// The rail's curve does not cross the end face's surface (its extension, or an end
     /// cap's plane) within `tolerance`, the solver's approximation tolerance: the rail end
     /// at a mixed-convexity end has no crossing. An empty search ([`ErrorKind::NotFound`]);
@@ -1227,10 +1238,11 @@ pub enum BlendFailure {
         tolerance: f64,
     },
     /// The support face `face` at an end of a four-face bevel whose two side-edge rail
-    /// crossings both split is not planar: the split end is cut by the plane through the
-    /// corner, its side edge and the remaining rail's end, which stays on the support only
-    /// where the support is that plane. No other construction is built for the split end. A
-    /// refusal no size decides ([`ErrorKind::SplitEndNotPlanar`]); status `SM_ERR`.
+    /// crossings both split is curved, and an end of the side edge lies off it. A split end
+    /// on a planar support is cut by the plane through the corner, and one on a curved
+    /// support by that face's own surface, which holds the side curve only where both of
+    /// the edge's ends lie on the face. A refusal no size decides
+    /// ([`ErrorKind::SplitEndNotPlanar`]); status `SM_ERR`.
     SplitEndSupportNotPlanar {
         /// The body's support face at the split end.
         face: crate::topology::FaceId,
@@ -1388,7 +1400,7 @@ pub enum BlendFailure {
     /// caller's arguments ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`
     /// (upstream dereferences the list).
     VariableRadiusLawsNotGiven,
-    /// A weld bead the kernel does not build yet (#15129, `solidcraft_features_weld::weld_bead`), for
+    /// A weld bead the kernel does not build yet (#15129, `solidcore_blend::blend::weld_bead`), for
     /// the gap named: not a fact of the geometry and not a defect, so no size is named. Its
     /// class is [`ErrorKind::Unsupported`]. Not upstream.
     /// Status `SM_ERR`.
@@ -1545,6 +1557,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => SM_ERR,
             Self::RailEndMissesSideEdge { .. } => SM_ERR,
             Self::RailEndNotDropped => SM_ERR,
+            Self::RailEndsCross { .. } => SM_ERR_INVALID_INPUT,
             Self::RailMissesEndSurface { .. } => SM_ERR,
             Self::RailNotBlending { .. } => SM_ERR,
             Self::RationalRoundOutOfTolerance { .. } => SM_ERR,
@@ -1724,6 +1737,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => ErrorKind::NotConverged,
             Self::RailEndMissesSideEdge { .. } => ErrorKind::NotFound,
             Self::RailEndNotDropped => ErrorKind::Failed,
+            Self::RailEndsCross { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::RailMissesEndSurface { .. } => ErrorKind::NotFound,
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
@@ -1914,6 +1928,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => true,
             Self::RailEndMissesSideEdge { .. } => true,
             Self::RailEndNotDropped => true,
+            Self::RailEndsCross { .. } => true,
             Self::RailMissesEndSurface { .. } => true,
             Self::RailNotBlending { .. } => true,
             Self::RationalRoundOutOfTolerance { .. } => true,
@@ -2034,7 +2049,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, distances that do not fold, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2479,6 +2494,11 @@ impl core::fmt::Display for BlendFailure {
                 "{}: the drop of a processed end vertex onto its rail failed",
                 self.class()
             ),
+            Self::RailEndsCross { overlap } => write!(
+                f,
+                "{}: where the corners cut the rail back, its ends pass each other by {overlap}",
+                self.class()
+            ),
             Self::RailMissesEndSurface { tolerance } => write!(
                 f,
                 "{}: the rail does not cross the end face's surface within {tolerance}",
@@ -2651,7 +2671,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::SplitEndSupportNotPlanar { face } => write!(
                 f,
-                "{}: the support face {face:?} at the bevel's split end is not planar: the split end is cut by a plane, which stays on a planar support only",
+                "{}: the support face {face:?} at the bevel's split end is curved and an end of the side edge lies off it, so neither a plane nor that face's surface holds the split end's side curve",
                 self.class()
             ),
             Self::SplitFaceNotGiven => write!(
@@ -3416,6 +3436,12 @@ mod tests {
             (R::NotOneTangentChain, ErrorKind::NotARemovableFillet),
             (R::OppositeEdgeNotTangent, ErrorKind::NotARemovableFillet),
             (R::NoTangentEdge, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesAmbiguous, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesUndecided, ErrorKind::NotARemovableFillet),
+            (
+                R::ChamferNeighboursNotCoaxial,
+                ErrorKind::NotARemovableFillet,
+            ),
             (R::EdgeWithoutTwoVertices, ErrorKind::NotARemovableFillet),
             (R::EdgeNotBetweenTwoFaces, ErrorKind::NotARemovableFillet),
             (R::TangentFaceNotBSpline, ErrorKind::NotARemovableFillet),
@@ -3456,8 +3482,8 @@ mod tests {
         let shapes = [
             (S::MoreThanFourEdges, SM_ERR),
             (S::BlendedEdgeOffRing, SM_ERR),
-            (S::AdjacentBlendedEdges, SM_ERR),
             (S::RingEdgesShareNoFace, SM_ERR_NULL_POINTER),
+            (S::RingFaceRepeated, SM_ERR),
             (S::BevelNotOfThreeEdges, SM_ERR),
             (S::NoConvexSideEdge, SM_ERR_NULL_POINTER),
             (S::RingEdgeOffClosedBlendFaces, SM_ERR),
@@ -4501,6 +4527,35 @@ mod tests {
                 CornerStep::CommonFaceNotPlanar,
                 ErrorKind::NotWithinTolerance,
             ),
+            (
+                CornerStep::EndFaceMitreCreaseEndNotFound,
+                ErrorKind::NotFound,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseEndOffEndFace,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseLeavesRound,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreEdgesTurnBack,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailMissesSideEdge,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailsDoNotCrossAhead,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceMitreRailsRunOn, ErrorKind::Unsupported),
+            (
+                CornerStep::EndFaceMitreSideEdgeOtherConvexity,
+                ErrorKind::Unsupported,
+            ),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -5133,6 +5188,16 @@ mod tests {
             (
                 RemovalStop::SharpDropStopped,
                 ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeDropStopped,
+                ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
                 SM_ERR,
             ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),

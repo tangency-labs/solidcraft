@@ -1562,9 +1562,8 @@ fn chords_and_accuracy_checks_out_of_range_are_refused() {
 
 /// A stadium of cubic segments, two straight sides and four quarter circles, extruded 20: seen from
 /// the front, its straight sides meet its round ends at tangent edges, drawn, and saying they are
-/// tangent, only when the view shows tangent edges. (The kernel marks a join smooth only between
-/// faces swept from cubic segments, and one between two pieces of one surface, as in the middle of
-/// a round end, is a seam, never drawn; a fillet's round keeps its edges, as the viewport draws it.)
+/// tangent, only when the view shows tangent edges. (One between two pieces of one surface, as in
+/// the middle of a round end, is a seam, never drawn.)
 #[test]
 fn tangent_edges_are_drawn_only_when_the_view_shows_them() {
     let mut s = Session::default();
@@ -1593,6 +1592,37 @@ fn tangent_edges_are_drawn_only_when_the_view_shows_them() {
         let upright = segments(&v, "visible").into_iter().filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6);
         let tall: f64 = upright.map(|(a, b)| a.dist(b)).sum();
         assert!((tall - 20.0).abs() < 1e-6, "{x}: {tall}: {v}");
+    }
+}
+
+/// A 40 x 20 rectangle with corners rounded 5, extruded 10 (#24560), from the front at 1:1: its
+/// flat front face meets the two front rounds at tangent edges, 5 mm in from either end (195 and
+/// 225 on the sheet, the view centred on 210), and the outline's upright sides are the rounds'
+/// silhouettes, at 190 and 230. A tangent edge only shares its tangent plane, its faces bending
+/// apart across it (flat on one side, radius 5 on the other), but it is still a tangent edge: left
+/// out when the view hides tangent edges, drawn 10 mm tall and flagged tangent when it shows them.
+/// The silhouettes are drawn either way.
+#[test]
+fn a_rounds_tangent_edges_are_left_out_when_the_view_hides_them() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [40, 20], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Rounded"}));
+    let upright = |v: &Value, x: f64| -> f64 {
+        let on = segments(v, "visible").into_iter().filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6);
+        on.map(|(a, b)| a.dist(b)).sum()
+    };
+    let tangent = |v: &Value| v["lines"].as_array().unwrap().iter().filter(|l| l["source"]["tangent"] == true).count();
+    for (setting, seams) in [("hide", 0.0), ("show", 10.0)] {
+        let v = snap(&mut s, json!({"scale": "1:1", "tangent_edges": setting}));
+        for x in [190.0, 230.0] {
+            assert!((upright(&v, x) - 10.0).abs() < 1e-6, "{setting}, silhouette at {x}: {}: {v}", upright(&v, x));
+        }
+        for x in [195.0, 225.0] {
+            assert!((upright(&v, x) - seams).abs() < 1e-6, "{setting}, tangent edge at {x}: {}: {v}", upright(&v, x));
+        }
+        assert_eq!(tangent(&v) > 0, setting == "show", "{setting}: {v}");
     }
 }
 
@@ -4512,6 +4542,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
     let why = "a flat pattern view draws its body's flat, not the model's edges: nothing on it points at the model";
     let edge = json!({"point": [50, 60, 2], "path": []});
     let plain = run(&mut s, "drawing.note.add", json!({"anchor": {"view": on_flat}, "at": [0, -50], "content": "FLAT"}));
+    // With no leader it points at nothing in the model: laid out where the sheet draws it.
+    assert!(plain.get("layout").is_some() && plain.get("layout_why").is_none(), "{plain}");
     let plain = ids::decode(plain["note"].as_str().unwrap()).unwrap();
     let asks = [
         ("drawing.dimension.add", json!({"view": on_flat, "kind": {"length": {"edge": edge}}})),
@@ -4571,6 +4603,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
     assert_eq!((note(plain).drawn, note(plain).why.as_deref()), (true, None));
     let [balloon] = built.balloons.as_slice() else { panic!("one balloon: {:?}", built.balloons) };
     assert_eq!((balloon.view, balloon.drawn, balloon.why.as_deref()), (flat, false, Some(crate::drawing_scene::NO_PLACE)));
+    let read = run(&mut s, "drawing.note.inspect", json!({"note": ids::encode(noted)}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NO_PLACE)), "{read}");
 }
 
 /// A bend up is ISO 128's long dash and dot (type 04), a bend down its long dash and two dots (type
@@ -4894,6 +4928,106 @@ fn hostile_auxiliary_view_creation_is_refused() {
     let rim = create_refused(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "edge": [0.0, 10.0, 20.0]}));
     assert!(rim.contains("isn't straight"), "{rim}");
     let side = create_refused(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "face": [0.0, 10.0, 10.0]}));
+    assert!(side.contains("isn't flat"), "{side}");
+}
+
+/// An auxiliary view in `along_reference` mode looks along what it is given. On the block (100 by 50
+/// by 20) the front view's top face, which it sees edge-on, gives the top view: the face at its true
+/// 100 by 50 (halved at 1:2), paper x along +X and y along +Y, so each corner keeps its place in X
+/// and in Y; it sits above the front view on the side it is seen from (third angle), its boundary 20 mm
+/// past it, and saves the unit it looks along, (0, 0, -1). The block's top right edge along Y, which the
+/// front view sees end-on, is seen end-on again; its direction is its own. Folded mode is unchanged.
+#[test]
+fn auxiliary_along_reference_looks_along_a_face_and_an_edge() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [120.0, 120.0]}));
+    let parent = ids::encode(front);
+    let (made, top) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [50.0, 25.0, 20.0]}));
+    let ViewKind::Looking { parent: of, toward, look } = saved(&s, top).kind else { panic!("{:?}", saved(&s, top).kind) };
+    assert_eq!(of, front);
+    assert!((toward[0]).abs() < EPS && (toward[1] - 1.0).abs() < EPS, "above: {toward:?}");
+    assert!(look[0].abs() < EPS && look[1].abs() < EPS && (look[2] + 1.0).abs() < EPS, "down: {look:?}");
+    let corner = on_paper(&s, top, Vec3::new(0.0, 0.0, 20.0));
+    let along_x = on_paper(&s, top, Vec3::new(100.0, 0.0, 20.0)) - corner;
+    let along_y = on_paper(&s, top, Vec3::new(0.0, 50.0, 20.0)) - corner;
+    assert!((along_x - Vec2::new(50.0, 0.0)).len() < EPS, "{along_x:?}");
+    assert!((along_y - Vec2::new(0.0, 25.0)).len() < EPS, "{along_y:?}");
+    let theirs = inspect_view(&mut s, front);
+    let (their_hi, lo) = (point(&theirs["boundary_mm"]["max"]), point(&made["boundary_mm"]["min"]));
+    assert!((lo.y - their_hi.y - 20.0).abs() < EPS, "{made} {theirs}");
+    assert_eq!(inspect_view(&mut s, top)["kind"], "auxiliary");
+    // The same view, picked by its face's other points and sent to the other side, then undone.
+    let (_, below) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [10.0, 10.0, 20.0], "toward": [0, -3]}));
+    let ViewKind::Looking { toward, .. } = saved(&s, below).kind else { panic!("{:?}", saved(&s, below).kind) };
+    assert!((toward[0]).abs() < EPS && (toward[1] + 1.0).abs() < EPS, "toward is made a unit: {toward:?}");
+
+    // The edge along Y at the top right: end-on in the front view, so no side to see it from is
+    // implied and one is asked for; given one, both its ends show as one point.
+    let edge = json!([100.0, 25.0, 20.0]);
+    let message = create_refused(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "edge": edge}));
+    assert!(message.contains("own axis"), "{message}");
+    let (_, end_on) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "edge": edge, "toward": [1, 0]}));
+    let (near, far) = (on_paper(&s, end_on, Vec3::new(100.0, 0.0, 20.0)), on_paper(&s, end_on, Vec3::new(100.0, 50.0, 20.0)));
+    assert!((near - far).len() < EPS, "end-on: {near:?} {far:?}");
+    let ViewKind::Looking { look, .. } = saved(&s, end_on).kind else { panic!("{:?}", saved(&s, end_on).kind) };
+    assert!(look[0].abs() < EPS && (look[1].abs() - 1.0).abs() < EPS && look[2].abs() < EPS, "along Y: {look:?}");
+    // A side face (the right end, normal +X) seen from the front is edge-on: looking onto it from +X gives the
+    // right view (paper x along +Y, y along +Z).
+    let (_, right) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [100.0, 25.0, 10.0]}));
+    let basis = s.drawing("test").unwrap().resolve_view(right).unwrap().basis;
+    assert_eq!((basis.x, basis.y), (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)));
+}
+
+/// A view looking along a reference isn't made from a turned view yet, as an auxiliary view isn't: its
+/// side is drawn on the parent's paper. The command is refused and the drawing is as it was.
+#[test]
+fn a_view_looking_along_a_reference_isnt_made_from_a_turned_view() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [120.0, 120.0]}));
+    let parent = ids::encode(front);
+    run(&mut s, EDIT, json!({"view": parent, "set": {"rotation": 30}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = create_refused(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [10.0, 10.0, 20.0]}));
+    assert!(why.contains("of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// What `along_reference` refuses, with the drawing unchanged: neither or both of edge and face, a
+/// toward of no length or not numbers, a place lined up, nothing at the pick, an unknown mode, a pick
+/// that isn't an edge or isn't flat. It reads nothing from `mode` when it is not given: the slope's
+/// folded view is the one the folded tests make.
+#[test]
+fn hostile_along_reference_auxiliary_views_are_refused() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = json!(ids::encode(front));
+    let top = json!([50.0, 25.0, 20.0]);
+    for (p, says) in [
+        (json!({"parent": parent, "mode": "along_reference"}), "one of them"),
+        (json!({"parent": parent, "mode": "along_reference", "edge": [100.0, 25.0, 20.0], "face": top}), "one of them"),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "toward": [0, 0]}), "no length"),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "toward": [f64::NAN, 1.0]}), ""),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "place": {"aligned": 10.0}}), "is placed at a point"),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "place": {"at": [1e300, 0]}}), ""),
+        (json!({"parent": parent, "mode": "along_reference", "face": [500, 500, 500]}), ""),
+        (json!({"parent": parent, "mode": "along_reference", "edge": [50.0, 25.0, 20.0]}), ""),
+        (json!({"parent": parent, "mode": "sideways", "face": top}), ""),
+        (json!({"parent": parent, "mode": null, "face": top}), ""),
+        (json!({"parent": ids::encode(99), "mode": "along_reference", "face": top}), ""),
+    ] {
+        let message = create_refused(&mut s, AUXILIARY, p.clone());
+        assert!(message.contains(says), "{p}: {message}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20}));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let rim = create_refused(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "mode": "along_reference", "edge": [0.0, 10.0, 20.0]}));
+    assert!(rim.contains("isn't straight"), "{rim}");
+    let side = create_refused(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "mode": "along_reference", "face": [0.0, 10.0, 10.0]}));
     assert!(side.contains("isn't flat"), "{side}");
 }
 
@@ -5902,7 +6036,7 @@ fn a_view_with_an_auxiliary_view_isnt_turned() {
     s.doc_mut().put_drawing(Arc::new(d));
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let why = edit_refused(&mut s, front, json!({"rotation": 30}));
-    assert!(why.contains("not supported yet: a section, auxiliary or detail view of a turned view"), "{why}");
+    assert!(why.contains("not supported yet: a section, auxiliary, looking or detail view of a turned view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
@@ -5914,7 +6048,7 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let (mut s, [_, _, top]) = three_views();
     let detail_of_top =
         json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
-    let refusal = "not supported yet: a section, auxiliary or detail view of a turned view";
+    let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
     run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 30}}));
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let why = s.execute("drawing.view.detail", &detail_of_top).err().map(|e| e.to_string()).unwrap_or_default();

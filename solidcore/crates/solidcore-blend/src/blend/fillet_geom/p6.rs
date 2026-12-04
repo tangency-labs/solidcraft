@@ -2883,6 +2883,29 @@ impl FilletBrep {
                 // this one ([`fillet_side_at_rail`]); where the chord has no side, the
                 // fillet face's binormal as before ([`chosen_piece`]).
                 let inside = chosen_piece(&pieces, fillet_eval.binormal, || {
+                    // On an acute edge the chord may point into the retained face. Its
+                    // projection towards the piece to remove has the sign of the opposite
+                    // offset (see fillet_side_at_rail). The selected edge bounds that piece.
+                    if let Some(chamfer) = fs.chamfer {
+                        let [r0, r1] = chamfer.offsets()?;
+                        let opposite = if ii == 0 { r1 } else { r0 };
+                        if opposite <= 0.0 {
+                            let seed_use = fs.edgeuse(ii)?.ok_or_else(|| {
+                                invalid(OP_TRIM, "a chamfer rail has no selected edge use")
+                            })?;
+                            let seed = eu1::edge(target, seed_use)?.ok_or_else(|| {
+                                invalid(OP_TRIM, "the chamfer's selected edge use has no edge")
+                            })?;
+                            let nearest = crate::query::api_queries::edge_closest_point(
+                                k, target, seed, mid_pnt,
+                            )?;
+                            return Ok(fillet_side_at_rail(
+                                mid_pnt,
+                                fillet_eval.tangent,
+                                nearest.closest.point,
+                            ));
+                        }
+                    }
                     Ok(self
                         .other_rail_point(k, geom, ii, mid_pnt)?
                         .and_then(|o| fillet_side_at_rail(mid_pnt, fillet_eval.tangent, o)))
