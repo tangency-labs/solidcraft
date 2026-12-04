@@ -630,7 +630,13 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                 let text = tr!("sketch_panel.edge_on_hint", planes = &edge_on.join(", "));
                 ui_kit::text(ui, &text, ui_kit::Text::Hint("edge_on"));
             }
-            if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
+            // A curved face is a durable attachment in its own right (a chart, not a plane): the
+            // fixed-plane explanation is only for a flat face whose certificate could not be taken.
+            let flat_face = matches!(
+                d.inputs.first().and_then(|i| i.items.first()),
+                Some(Sel::Face { body, index, .. }) if crate::dialogs::sketch_plane_face(&app.session, body, *index).is_some()
+            );
+            if d.error.is_some() && flat_face {
                 ui_kit::text(
                     ui,
                     tr("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."),

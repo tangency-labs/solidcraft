@@ -1392,3 +1392,13 @@ fn the_top_of_a_plate_with_two_modeled_threaded_holes_takes_a_sketch() {
     assert!((after - before - 1.0).abs() < 1e-6, "{before} -> {after}");
     assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
 }
+/// A face pick as `sketch.create` reads `plane`: three finite coordinates, whatever the form.
+#[test]
+fn a_face_pick_is_read_from_its_coordinates() {
+    let array = json!({"face": [1, 2, 3]});
+    let form = super::face_pick_form(&array).expect("an array pick");
+    assert_eq!(form.point, Vec3::new(1.0, 2.0, 3.0));
+    let object = json!({"face": {"x": 1, "y": 2, "z": 3}});
+    let form = super::face_pick_form(&object).expect("an object pick");
+    assert_eq!(form.point, Vec3::new(1.0, 2.0, 3.0));
+}

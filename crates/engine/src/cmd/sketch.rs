@@ -1611,7 +1611,8 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
     // A `{face}` pick on a curved face becomes a sketch on that surface; a flat face keeps the
     // planar path below.
     if face::is_face(p)
-        && let Some(pick) = face::surface_pick(s, p, cmd)?
+        && let Some(plane) = p.get("plane")
+        && let Some(pick) = face::surface_pick(s, plane, cmd)?
     {
         return create_surface_sketch(s, p, pick, cmd);
     }
