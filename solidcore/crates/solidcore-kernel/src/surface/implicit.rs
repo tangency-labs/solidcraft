@@ -4365,7 +4365,9 @@ mod tests {
     /// against its own equation is its least radius 30, less only its roundings (PROVEN:
     /// at most 30, the floor encloses it). Cut at half the generator's span (`net_cut`),
     /// each half's floor is its own least radius, 40 below and 30 above (whichever end the
-    /// generator starts at). Against the same cone narrowed by 40 (radii 10 to −10) the
+    /// generator starts at), the 40 less what the cut reaches past the half: `net_cut` cuts
+    /// a box widened by `2e-8 (1 + |bound|)` past the extraction's snapping (MEASURED
+    /// 39.9999998). Against the same cone narrowed by 40 (radii 10 to −10) the
     /// frustum runs through the apex onto the other nappe, and the floor is negative,
     /// about −10. A sphere's equation is not a cone (`None`).
     #[test]
@@ -4409,7 +4411,9 @@ mod tests {
             .into_iter()
             .find(|f| f[1] > 35.0)
             .unwrap();
-        assert!(near(low, 30.0) && near(high, 40.0), "{low} {high}");
+        // (the cut half reaches past the middle by the widening, where the radius is lower)
+        let past = |got: f64, want: f64| want - 1e-6 <= got && got <= want;
+        assert!(near(low, 30.0) && past(high, 40.0), "{low} {high}");
         let Implicit::Cone {
             origin,
             axis,
