@@ -110,7 +110,10 @@ fn section_card_keeps_its_distance_and_flip() {
     h.step(&json!({"start": "inspect.section"})).unwrap();
     card_is_drawn(&mut h);
     assert!(scenario::handle_at("dialog:Distance").is_some());
-    h.step(&json!({"widget": "Flip"})).unwrap();
+    // The card flips through Keep now (its second option), no longer a Flip checkbox.
+    h.step(&json!({"widget": "This side", "near": "Keep"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Other side"})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { flip: true, .. })));
 }

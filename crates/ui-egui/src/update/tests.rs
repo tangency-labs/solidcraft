@@ -1643,3 +1643,21 @@ fn a_check_started_by_the_app_reads_the_policy_feed() {
     assert_eq!(*asked.lock().unwrap(), [FEED]);
     assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v1.2.3"));
 }
+
+/// Every build but the Mac App Store one keeps the updater (`STORE_BUILD`, issue #26091).
+#[test]
+fn every_other_build_keeps_the_updater() {
+    assert!(crate::help::listed("updates"));
+    let dir = scratch();
+    let (feed, version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.updater.feed = Some(feed);
+    assert!(available(&mut h.app));
+    assert!(crate::help::available(&h.app, "updates"));
+    h.frame();
+    wait_for_check(&mut h);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.version().to_string()), Some(version));
+    let ctx = h.ctx.clone();
+    check_now(&mut h.app, &ctx);
+    assert!(h.app.updater.open, "Check now shows the update window");
+}

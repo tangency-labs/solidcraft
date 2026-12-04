@@ -410,7 +410,7 @@ pub(super) fn draw_footer(
             if stacked {
                 ui.spacing_mut().item_spacing.y = t.space_6;
             }
-            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm)) {
+            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm && !secondary_left)) {
                 let (mut padding, mut min_width) = action_button_space(look.primary(kind), &t);
                 if stacked {
                     padding = padding.min(inner.width() / 8.0).floor();
@@ -426,7 +426,7 @@ pub(super) fn draw_footer(
     });
     let left_rect = egui::Rect::from_min_max(inner.min, egui::pos2((actions_left - t.space_8).max(inner.left()), inner.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        if let Some(label) = apply_label.filter(|_| confirm) {
+        if let Some(label) = apply_label.filter(|_| confirm || secondary_left) {
             let marked = selected == Some(Action::Apply);
             let tone = if !secondary_left {
                 ButtonTone::Ghost

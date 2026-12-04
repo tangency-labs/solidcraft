@@ -67,6 +67,14 @@ impl Queries for Solidcore {
         query.face_normal(f, uv)
     }
 
+    fn query_face_holds(&self, query: &Query<'_>, f: usize, uv: [f64; 2]) -> Option<bool> {
+        query.face_holds(f, uv)
+    }
+
+    fn query_face_trim_extent(&self, query: &Query<'_>, f: usize) -> Option<[[f64; 2]; 2]> {
+        query.face_trim_extent(f)
+    }
+
     fn query_face_contains(&self, query: &Query<'_>, f: usize, p: Vec3, accept: f64) -> bool {
         query.face_contains(f, p, accept)
     }
@@ -81,6 +89,10 @@ impl Queries for Solidcore {
 
     fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
         query.ray(o, d, accept, reach)
+    }
+
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool> {
+        solidcore_ops::label::form_turns(face)
     }
 
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {

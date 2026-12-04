@@ -993,6 +993,30 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
 /// Building the Browser's body-by-component index uses `Document::model_body_components` (one
 /// pass over features and bodies) and groups every body into its exact owning component.
 #[test]
+fn body_rename_reuses_the_browser_history_index() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "base": [20, 0, 0], "operation": "new"})).unwrap();
+    let feature = h.app.session.doc.features[0].id;
+    super::prepare_model(&mut h.app);
+    let model = h.app.tree.model.as_mut().unwrap();
+    assert_eq!(model.position(&h.app.session, feature), Some(0));
+    assert_eq!(model.feature_bodies(feature, Some((0, &[]))), ["Body1"]);
+    let builds = super::model::PLACES_BUILT.with(std::cell::Cell::get);
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        h.app.run(command, params).unwrap();
+        super::prepare_model(&mut h.app);
+        let model = h.app.tree.model.as_mut().unwrap();
+        assert_eq!(model.position(&h.app.session, feature), Some(0));
+        assert_eq!(model.feature_bodies(feature, Some((0, &[]))), [name]);
+        assert_eq!(super::model::PLACES_BUILT.with(std::cell::Cell::get), builds, "{command} rebuilt the history index");
+    }
+}
+
+#[test]
 fn browser_model_groups_multi_component_bodies_identically() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "RootBox"})).unwrap();

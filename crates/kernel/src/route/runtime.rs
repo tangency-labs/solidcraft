@@ -54,6 +54,21 @@ impl CancelToken {
     }
 }
 
+/// Runs `f`, work that calls the kernel and may refuse its input, guarded as the kernel guards
+/// its own calls: a refusal comes back as it is (the inner `Err`) and is this call's failure, its
+/// failure code ([`take_failure_code`]) naming `call` with `kind` for the refusal; a panic in `f`
+/// comes back as the kernel's error.
+///
+/// # Errors
+/// The kernel's error for a panic in `f`.
+pub fn guarded_refusable<T, R: std::fmt::Display>(
+    call: &'static str,
+    kind: &'static str,
+    f: impl FnOnce() -> Result<T, R>,
+) -> crate::Result<Result<T, R>> {
+    kernel().guarded_refusable(call, kind, f)
+}
+
 /// The cancel token over the kernel's work on this thread (`crate::Stop::within`), for work
 /// outside the kernel that stops with it (a sketch solve). None outside such work.
 #[must_use]

@@ -12,6 +12,10 @@ default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats"]
 # Anonymous usage statistics (docs/privacy.md). A build without it (`--no-default-features`, or
 # leaving it out) has no counting, no notice, no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
+# The Mac App Store build (issue #26091, packaging/macos/mas.sh): no self-updater, and later the
+# other changes the App Sandbox and App Review need. Never a default feature: the DMG and every
+# other package build without it.
+mas = ["solidcraft-ui-egui/mas", "solidcraft-bookmarks/mas"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The probe kernel compiled in (SOLIDCRAFT_KERNEL=probe): for testing the kernel layer's seam only.
@@ -40,6 +44,9 @@ neg_cmp_op_on_partial_ord = "allow"
 print_stderr = "deny"
 
 [dependencies]
+# Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
+# does nothing in any other build.
+solidcraft-bookmarks = { workspace = true }
 # The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
 # starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
 solidcraft-cli = { path = "../solidcraft-cli" }

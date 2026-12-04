@@ -728,6 +728,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
     }
+    // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
+    let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
+    let gdt_clicks = gdt_open && crate::drawing_workspace::gdt_takes_clicks(app);
+    if gdt_open {
+        let clicked = gdt_clicks && response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::gdt::on_sheet(app, &placement_painter, at, sheet, on_paper, HOVER_BAND / at.scale, &view.objects, clicked);
+    }
     let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
     // A placed dimension's text, or a note, under the pointer comes before the tool's pick, as a
     // sketch dimension's text does: it lights up and drags, and nothing under it is picked. Not
@@ -757,7 +764,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -800,6 +807,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::Dimension => Some("dimension"),
             ObjectKind::Note => Some("note"),
             ObjectKind::PartsList => Some("parts_list"),
+            ObjectKind::FeatureFrame => Some("feature_frame"),
+            ObjectKind::DatumFeature => Some("datum_feature"),
             _ => None,
         };
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
@@ -933,6 +942,8 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::SheetImage => "sheet_image",
         ObjectKind::SheetBorder => "sheet_border",
         ObjectKind::DrawingBorder => "drawing_border",
+        ObjectKind::FeatureFrame => "feature_frame",
+        ObjectKind::DatumFeature => "datum_feature",
     }
 }
 
@@ -1336,7 +1347,7 @@ const SAME_POINT_PX: f64 = 1e-3;
 /// the ends of every run. A line that closes without a sharp turn is one loop with no ends.
 fn round_line(painter: &egui::Painter, points: &[Pos2], closed: bool, stroke: Stroke) {
     let points: Vec<[f64; 2]> = points.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
-    let runs = solidcraft_kernel::planar::stroke_runs(&points, closed, SAME_POINT_PX, SMOOTH_TURN_COS);
+    let runs = solidcraft_feature_drawing::ops::stroke_runs::runs(&points, closed, SAME_POINT_PX, SMOOTH_TURN_COS);
     let r = stroke.width / 2.0;
     let on_screen = |p: &[f64; 2]| pos2(p[0] as f32, p[1] as f32);
     for run in &runs {

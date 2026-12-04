@@ -302,7 +302,22 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         });
                         let response = setting::legacy_surface_toolbar(app, ui).backing_on_hover_text(tr!(app, "prefs.legacy_surface_toolbar_hint"));
                         crate::scenario::publish_target("prefs:legacy_surface_toolbar", response.rect);
-
+                        // Galleries of small icons beside the panels' large buttons (#6165).
+                        ui_kit::row(ui, tr!(app, "prefs.ribbon"), |ui| {
+                            let mut selected = usize::from(app.preferences.ribbon_small_icons);
+                            if ui_kit::segmented(
+                                ui,
+                                &mut selected,
+                                &[tr!(app, "prefs.ribbon_standard"), tr!(app, "prefs.ribbon_small_icons")],
+                                ui_kit::Segments { intrinsic: true, ..Default::default() },
+                            ) {
+                                app.preferences.ribbon_small_icons = selected == 1;
+                            }
+                        });
+                        ui_kit::row(ui, tr!(app, "prefs.tooltips"), |ui| {
+                            let response = ui_kit::checkbox(ui, tr!(app, "prefs.tooltip_descriptions"), &mut app.preferences.ribbon_help);
+                            crate::scenario::publish_target("prefs:ribbon_help", response.rect);
+                        });
                         let response = setting::construct_menu_groups(app, ui);
                         crate::scenario::publish_target("prefs:construct_menu_groups", response.rect);
                         ui_kit::row(ui, tr!(app, "prefs.toast_place"), |ui| {

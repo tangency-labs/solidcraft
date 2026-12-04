@@ -157,6 +157,21 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
     }
 }
 
+/// A handle's own action that changed the dialog's parameters at once (Reset or Add Connector
+/// in a loft handle's menu, #16528): it goes back with Undo as a drag does. `before` is the
+/// dialog's `extra` as it was. The press or click that chose it is not also a plain click, so it
+/// does not forget the drags before it.
+pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json::Value>) {
+    let mut values = Values::of(d);
+    values.extra = before;
+    let track = &mut d.drag_undo;
+    track.pressed = None;
+    track.dragged = false;
+    track.clicked = None;
+    track.picked = false;
+    track.keep(values);
+}
+
 /// Undo's or Redo's key, pressed while a dialog is open and the keyboard is free or in that
 /// dialog's value box: the last handle drag or pick goes back (or again), and the key is used up,
 /// so the design's history and the value box's own text undo are left alone. False when nothing

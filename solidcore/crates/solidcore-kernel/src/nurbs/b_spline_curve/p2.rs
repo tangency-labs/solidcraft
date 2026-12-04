@@ -235,7 +235,7 @@ fn curve_is_closed(k: &Kernel, curve: &BSplineCurve, interval: &Extent1d) -> Res
 
 /// A circular arc found by `SmCurve::IsArc`: frame, radius, start and end angle
 /// (degrees).
-pub(crate) type ArcData = (Axis2Placement, f64, f64, f64);
+pub type ArcData = (Axis2Placement, f64, f64, f64);
 
 /// A virtual `IsArc(lNumberOfSamplePoints, dTol, ..)` of a class derived from
 /// `SmBSplineCurve`.

@@ -24,6 +24,13 @@ pub struct MeshConvertParams {
     /// an arc becomes a cylinder. From 0.000001 mm to 1 mm. Default: 0.05 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Repair the mesh first, without moving it: corners a hair apart made one, doubled facets and
+    /// fins taken out, faces that meet part way along an edge split there, edges of more than two
+    /// triangles left with two, every sheet turned outward, holes filled over their own corners,
+    /// loose debris taken out. A mesh the repair cannot close is refused, with the edges left.
+    /// Default: false, the mesh as it is.
+    #[serde(default)]
+    pub repair: Option<bool>,
     // Not `FeatureCommon`: the solid keeps the mesh body's name, so `body_name` and `body_names`
     // would do nothing. `participants` stays because `timeline.redefine` passes a feature's own
     // back.

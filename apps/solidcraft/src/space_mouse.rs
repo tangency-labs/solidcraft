@@ -712,6 +712,20 @@ fn follow<D: ReportSource>(mut candidates: Vec<Candidate<D>>, now: impl Fn() -> 
     }
 }
 
+/// Isolate Windows HID backend panics (including unterminated device strings). The closure
+/// owns any device it opens; after an unwind nothing from that probe is reused. The outer
+/// reader boundary likewise discards its HID context rather than resuming it.
+#[cfg(any(target_os = "windows", test))]
+fn hid_guard<T>(operation: &'static str, work: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            log::warn!("3D mouse: {operation} panicked; abandoning it");
+            None
+        }
+    }
+}
+
 /// The device's manufacturer and product strings, which say whether a device app has it
 /// ([`crate::nav_bridge::Claim`]). Asked of the opened 3D mouse only.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -729,21 +743,31 @@ fn reader(ctx: Context, shared: Arc<Mutex<Reading>>, bridge: crate::nav_bridge::
         let open: Vec<_> = candidates(&mut api)
             .into_iter()
             .filter_map(|path| {
-                let device = api
-                    .open_path(&path)
-                    .inspect_err(|error| {
-                        // On macOS: missing Input Monitoring permission, or the 3DxWare helper holding the device.
-                        // The driver having the device is the reason it cannot be opened, not a problem.
-                        if !DRIVER_CONNECTED.load(Ordering::Relaxed) && !DRIVER_REGISTERED.load(Ordering::Relaxed) {
-                            log::warn!("3D mouse: cannot open the device: {error}");
-                        }
-                    })
-                    .ok()?;
-                // Read when the device was opened, from this device alone.
-                let info = device.get_device_info().ok()?;
-                let layout = device_layout(&device, info.vendor_id())?;
-                let strings = device_strings(&device);
-                Some(Candidate { device, layout, ids: (info.vendor_id(), info.product_id()), strings })
+                let probe = || {
+                    let device = api
+                        .open_path(&path)
+                        .inspect_err(|error| {
+                            // On macOS: missing Input Monitoring permission, or the 3DxWare helper holding the device.
+                            // The driver having the device is the reason it cannot be opened, not a problem.
+                            if !DRIVER_CONNECTED.load(Ordering::Relaxed) && !DRIVER_REGISTERED.load(Ordering::Relaxed) {
+                                log::warn!("3D mouse: cannot open the device: {error}");
+                            }
+                        })
+                        .ok()?;
+                    // Read when the device was opened, from this device alone.
+                    let info = device.get_device_info().ok()?;
+                    let layout = device_layout(&device, info.vendor_id())?;
+                    let strings = device_strings(&device);
+                    Some(Candidate { device, layout, ids: (info.vendor_id(), info.product_id()), strings })
+                };
+                #[cfg(target_os = "windows")]
+                {
+                    hid_guard("device probe (skipping device)", probe).flatten()
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    probe()
+                }
             })
             .collect();
         let names: Vec<_> = open.iter().map(|candidate| (candidate.ids, candidate.strings.clone())).collect();
@@ -1372,8 +1396,18 @@ impl SpaceMouse {
         let spawned = std::thread::Builder::new().name("solidcraft-3d-mouse".into()).spawn(move || {
             #[cfg(target_os = "linux")]
             reader(worker_ctx, worker_state, worker_drivers, Machine);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             reader(worker_ctx, worker_state, bridge);
+            #[cfg(target_os = "windows")]
+            {
+                if hid_guard("HID reader (disabled for this session)", || {
+                    reader(worker_ctx.clone(), Arc::clone(&worker_state), bridge);
+                })
+                .is_none()
+                {
+                    reset(&worker_ctx, &worker_state);
+                }
+            }
         });
         if let Err(error) = spawned {
             log::warn!("3D mouse: reader could not start: {error}");
@@ -1566,6 +1600,33 @@ mod fake {
 mod tests {
     use super::*;
     use solidcraft_ui_egui::space_mouse::{DeviceMotion, Motion};
+
+    #[test]
+    fn hid_guard_skips_a_panicking_probe_and_keeps_other_devices() {
+        let devices: Vec<_> = (0..3)
+            .filter_map(|id| {
+                hid_guard("test device probe", || {
+                    if id == 1 {
+                        panic!("Slice is not null terminated");
+                    }
+                    Some(id)
+                })
+                .flatten()
+            })
+            .collect();
+        assert_eq!(devices, [0, 2]);
+        assert_eq!(hid_guard("unreadable device", || None::<u8>).flatten(), None);
+    }
+
+    #[test]
+    fn hid_guard_contains_initialization_and_reader_panics() {
+        let worker = std::thread::spawn(|| {
+            assert!(hid_guard::<()>("test initialization", || panic!("enumeration failed")).is_none());
+            assert!(hid_guard::<()>("test reader", || panic!("read failed")).is_none());
+            assert_eq!(hid_guard("working reader", || 42), Some(42));
+        });
+        assert!(worker.join().is_ok());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

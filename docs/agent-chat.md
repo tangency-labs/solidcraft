@@ -402,7 +402,8 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
 - **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, OpenClaw `http://localhost:18789/v1`, OpenAI, Mistral AI
+  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
+  `http://localhost:18789/v1`, OpenAI, Mistral AI
   `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
   Mammouth AI `https://api.mammouth.ai/v1`,
   OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
@@ -623,6 +624,20 @@ agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for
 **Deny**, in every mode and after **Always allow**: running a plugin's code needs your go each
 time. So does opening a file with an importer plugin (`file.import`, or `doc.open` of a file an
 installed importer opens), alone or in a batch. The plugin opens none of its own dialogs.
+
+Two of the agent's own modes change what SolidCraft's tools may do:
+
+- **Plan mode.** While the agent plans (Claude Code's or OpenCode's **Plan**, in the panel's
+  header), nothing in the design changes. A modelling command, a file action or a Hole review is
+  refused, whatever the setting above and even after **Always allow**, and the chat says why; so
+  is a change that was waiting for **Allow** when the agent started planning. The agent can still
+  read the design, measure it and take pictures of it. Only an answer to the plan's question
+  while its message is in progress approves it.
+- **Yes, manually approve edits.** When you approve a plan with this answer, every change to the
+  design waits for **Allow** or **Deny**, as with **Ask every time**; a command you allowed with
+  **Always allow** still runs. That lasts until the agent's mode changes again (you pick another
+  mode, or it plans again) or **New chat**. Approved with another yes (auto-accept edits, auto
+  mode), changes follow the setting above.
 
 These settings cover SolidCraft's tools. A coding agent's own tools (its shell, its file edits)
 follow the agent's own mode, which you pick in the panel's header. When an agent asks before

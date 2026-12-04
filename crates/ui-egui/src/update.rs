@@ -29,6 +29,11 @@ use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
 
+/// The Mac App Store build (the `mas` cargo feature, issue #26091): the store updates the app, so
+/// it never checks, offers, downloads or installs an update, and Help and Preferences leave the
+/// update entries out (App Review guideline 2.4.5(vii)). Every other build leaves it false.
+pub const STORE_BUILD: bool = cfg!(feature = "mas");
+
 /// The repository releases come from.
 pub const REPO: &str = "tangency-labs/solidcraft";
 /// The one request an update check makes.
@@ -747,7 +752,8 @@ pub fn offered(app: &SolveApp) -> Option<&Release> {
 /// Checks may run here: a release build with the host's HTTP client, or a test feed, unless the
 /// organization's policy turned checks off.
 pub fn available(app: &mut SolveApp) -> bool {
-    !app.updater.off
+    !STORE_BUILD
+        && !app.updater.off
         && app.policy.mandatory.check_for_updates() != Some(false)
         && (app.updater.feed.is_some() || (app.services.http_get.is_some() && app.updater.kind().checks()))
 }
@@ -755,6 +761,9 @@ pub fn available(app: &mut SolveApp) -> bool {
 /// Per frame: the first frame of each launch starts an automatic check, the open app checks
 /// again once a day (an hour after a failure), and a finished check is collected.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    if STORE_BUILD {
+        return;
+    }
     poll_install(app);
     // Quitting to restart or install was cancelled (a "save changes?" answered Cancel).
     if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
@@ -790,6 +799,9 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// Check now (Help or Preferences): show progress and the result, ignoring the daily interval,
 /// but not GitHub's rate limit. A check already in flight serves the manual request too.
 pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
+    if STORE_BUILD {
+        return;
+    }
     app.updater.open = true;
     // Keep a download or a completed installation on screen without starting another check.
     if app.updater.job.is_some() || app.updater.installed.as_ref().is_some_and(Result::is_ok) || !available(app) {
@@ -901,6 +913,9 @@ fn poll(app: &mut SolveApp) {
 
 /// How this installation updates in place, when the host can download (None: Download only).
 pub fn install_method(app: &mut SolveApp) -> Option<install::Method> {
+    if STORE_BUILD {
+        return None;
+    }
     // A launcher updates its copies itself: no Update now, no replacing the AppImage under it.
     if app.updater.managed_by().is_some() {
         return None;
@@ -1608,5 +1623,11 @@ pub mod install;
 
 #[cfg(test)]
 mod install_tests;
+// The updater's behaviour, in a build that has it: the store build (`mas`) leaves it out.
+// (Two attributes: clippy counts a module as tests only under a plain `cfg(test)`.)
 #[cfg(test)]
+#[cfg(not(feature = "mas"))]
 mod tests;
+// What the store build leaves out, and that every other build keeps it.
+#[cfg(test)]
+mod store_tests;

@@ -2356,6 +2356,7 @@ fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving
                 curve: record.sketch.curves[0].id.clone(),
                 x: None,
                 y: "x".into(),
+                z: None,
                 start: "0".into(),
                 end: "1".into(),
                 tolerance: 0.01,
@@ -2451,4 +2452,50 @@ fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
     with_null_legacy["images"] = Value::Null;
     let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
     assert_eq!(restored, with_image);
+}
+
+/// The field names a derived `Deserialize` of a struct asks its deserializer for (serde's own
+/// list: renames applied, skipped fields left out).
+fn serde_fields<'a, T: serde::Deserialize<'a>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut Vec<&'static str>);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(de::Error::custom("fields read"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields = Vec::new();
+    let _ = T::deserialize(Probe(&mut fields));
+    fields
+}
+
+/// The streamed reader of a current drawing (`DrawingWire`, #21257) refuses any field it doesn't
+/// list, so a field a drawing saves and the reader misses makes every drawing that has it fail to
+/// open (`placed_symbols` and `centre_circles` were missed in two merges). Each field
+/// [`Drawing`] saves is one the reader reads, and the reader reads exactly [`RECORD_FIELDS`].
+#[test]
+fn the_streamed_reader_reads_every_field_a_drawing_saves() {
+    let mut wire = serde_fields::<DrawingWire>();
+    let drawing = serde_fields::<Drawing>();
+    assert!(!drawing.is_empty() && !wire.is_empty(), "serde lists both structs' fields");
+    let missed: Vec<_> = drawing.iter().filter(|f| !wire.contains(f)).collect();
+    assert!(missed.is_empty(), "Drawing saves {missed:?}, which DrawingWire doesn't read");
+    let mut record = RECORD_FIELDS.to_vec();
+    wire.sort_unstable();
+    record.sort_unstable();
+    assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
 }

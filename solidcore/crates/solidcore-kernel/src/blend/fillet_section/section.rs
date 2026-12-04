@@ -242,7 +242,7 @@ type Built = (Surface, Option<BSplineCurve>);
 /// contains every point the trace evaluated), the section rolls on it. A plane, cylinder,
 /// cone, sphere or torus continues as itself and keeps its analytic kind, and a blend by its
 /// definition keeps its definition.
-pub(crate) fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
+pub fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
     let base = offset.base_surface();
     let extends = matches!(
         base.kind(),
@@ -2140,7 +2140,10 @@ impl GnSectionFsg {
         let input = BlendDefinitionInput {
             supports: faces,
             sides: side,
-            offsets: r,
+            offsets: match chamfer {
+                Some(c) => c.signed_lengths(r)?,
+                None => r,
+            },
             law: law_round.map(|l| l.law),
             order: n as u32,
             thumbweight: self.thumbweight,

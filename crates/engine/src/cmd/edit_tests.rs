@@ -1973,6 +1973,49 @@ fn select_sharp_edges_takes_creases_over_the_angle_and_never_a_rounds_tangent_ed
     assert_eq!(history, (s.undo.len(), s.redo.len()));
 }
 
+/// #18096: Select Parallel Edges takes the straight edges parallel to one, by their exact lines:
+/// the four edges of a box that run along the picked one (two of them shortened by the round). With no parameters (command search, a
+/// key, the menu) it takes the selected edge. A curved edge is refused.
+#[test]
+fn select_parallel_edges_takes_a_box_edges_four_parallels_and_refuses_a_curved_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":5,"body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 5, 5]], "radius": 1}));
+    let history = (s.undo.len(), s.redo.len());
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Block","point":[10,0,0]}]}));
+    assert_eq!(run(&mut s, "select.parallel_edges", json!({}))["selected"], 4);
+    for sel in &s.selection {
+        let Sel::Edge { body, point, .. } = sel else { panic!("not an edge: {sel:?}") };
+        assert_eq!(body, "Block");
+        assert!([0.0, 10.0].contains(&point.y) && [0.0, 5.0].contains(&point.z), "not one of the box's edges along x: {point:?}");
+    }
+    // Along y: the box's four, less the rounded one, plus the round's two tangent lines.
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Block","point":[20,5,0]}]}));
+    assert_eq!(run(&mut s, "select.parallel_edges", Value::Null)["selected"], 5);
+    let Some(Sel::Edge { index, .. }) = s.selection.first().cloned() else { panic!("no edge selected") };
+    assert_eq!(run(&mut s, "select.parallel_edges", json!({"body":"Block","edge":index}))["selected"], 5);
+    // An arc at the end of the round: its middle is 45 degrees round the axis at (1, y, 4).
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Block","point":[1.0 - half, 0, 4.0 + half]}]}));
+    let Some(Sel::Edge { index: arc, .. }) = s.selection.first().cloned() else { panic!("no arc selected") };
+    run(&mut s, "select.set", json!({"items":[{"type":"face","body":"Block","point":[10,5,5]}]}));
+    let selected = s.selection.clone();
+    for params in [
+        json!({}),
+        json!({"body":"Block","edge":arc}),
+        json!({"body":"Block","edge":100_000}),
+        json!({"body":"missing","edge":0}),
+        json!({"edge":0}),
+        json!({"body":"Block","edge":-1}),
+        json!({"body":"Block","edge":0,"extra":1}),
+        json!([]),
+    ] {
+        assert!(s.execute("select.parallel_edges", &params).is_err(), "{params}");
+        assert_eq!(s.selection, selected);
+    }
+    assert_eq!(history, (s.undo.len(), s.redo.len()));
+}
+
 /// A body changed by a few hundred features in a row whose names nothing asks for, then
 /// filleted: reordering or moving an earlier feature evaluates them all again, and the fillet
 /// finds its edge by the names of the body before it, which are worked out from the body before
@@ -3562,6 +3605,47 @@ fn remove_history_keeps_references_to_the_body_faces() {
     let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
     let painted = s.doc.appearances.faces.iter().find(|f| f.body == "Block").and_then(|f| f.name.clone()).expect("the face keeps its appearance");
     assert!(names.contains(&painted), "{painted} is a face of the base: {names:?}");
+}
+
+/// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
+/// move to the frozen base feature, rather than letting canonical re-sorting block the rename.
+#[test]
+fn remove_history_rewrites_unsorted_legacy_edge_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "On Top"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [5, 0, 10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Reverse the two face tokens of the projected edge name to simulate an unsorted legacy name.
+    let sketch_id = s.doc.find_feature("On Top").unwrap().id;
+    let mut doc = (*s.doc).clone();
+    let reversed = {
+        let f = doc.feature_mut(sketch_id).unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut f.kind else { panic!("expected sketch") };
+        let link = sketch.links.first_mut().expect("projected edge link");
+        let name = link.edge_name.as_deref().expect("edge name");
+        let (a, b) = name.split_once('|').expect("two-face edge name");
+        assert!(a < b, "starting name should be sorted: {name}");
+        let unsorted = format!("{b}|{a}");
+        link.edge_name = Some(unsorted.clone());
+        unsorted
+    };
+    *s.doc_mut() = doc;
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    let base_id = out["feature"].as_u64().unwrap();
+    let f = s.doc.feature(sketch_id).unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { panic!("expected sketch") };
+    let updated = sketch.links.first().and_then(|l| l.edge_name.as_deref()).expect("rewritten edge name");
+    assert_ne!(updated, reversed, "unsorted legacy edge name must be rewritten");
+    let parts: Vec<&str> = updated.split('|').collect();
+    assert_eq!(parts.len(), 2, "two-face edge name: {updated}");
+    assert!(parts[0] <= parts[1], "rewritten edge name must be canonically sorted: {updated}");
+    let prefix = format!("F{base_id}:");
+    assert!(parts.iter().all(|p| p.starts_with(&prefix)), "faces moved to frozen base F{base_id}: {updated}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
 }
 
 /// A sketch on the body's face that comes before the body's last features keeps the features

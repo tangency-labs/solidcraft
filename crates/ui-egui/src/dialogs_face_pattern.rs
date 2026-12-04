@@ -10,9 +10,10 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Attract, Avoid, FaceLayout, Falloff, Noise, PatternKind};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, form_row, input_rows_range, set_object_accepting};
+use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
+use crate::dialogs::{Dialog, Kind, quantity_row, set_object_accepting};
 use crate::selection::{self, BODIES, FACES, SelInput, SelectionExt as _, point_value as pt};
-use crate::ui_kit::{self, choice_row, expr_row, hint_row};
+use crate::tool_form::Field;
 
 /// The pick inputs the attractors go into, drawn in the Blend section while it is
 /// open or they hold picks: the near set, and the optional far set the values blend towards.
@@ -170,7 +171,7 @@ pub(crate) fn kind() -> Kind {
 }
 
 /// The fields under the picks. Returns whether Enter was pressed in one.
-pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let picked = |d: &Dialog, label: &str| d.inputs.iter().any(|i| i.label == label && !i.items.is_empty());
     let (near_picked, far_picked, avoiding) = (picked(d, ATTRACTORS), picked(d, FAR_ATTRACTORS), picked(d, AVOID));
     let Kind::FacePattern(f) = &mut d.kind else { return false };
@@ -180,87 +181,93 @@ pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
     let avoiding = avoiding || !f.saved_avoid_geometry.is_empty() || !f.saved_avoid_bodies.is_empty();
     let doc = &app.session.doc;
     let mut enter = false;
-    choice_row(ui, "Layout", "fp_layout", &mut f.layout, &LAYOUTS);
+    render(host, [Field::choice("fp_layout", "Layout", &mut f.layout, &LAYOUTS)]);
     match f.layout {
         2 => {
-            enter |= crate::dialogs::quantity_row(ui, doc, "Quantity", &mut f.random_count);
-            enter |= expr_row(ui, "Seed", &mut f.seed);
-            choice_row(ui, "Noise", "fp_noise", &mut f.noise, &["White noise", "Blue noise", "Pink noise", "Brown noise"]);
+            enter |= quantity_row(host, doc, "fp_random_count", "Quantity", &mut f.random_count);
+            enter |= render(
+                host,
+                [
+                    Field::expr("fp_seed", "Seed", &mut f.seed, ""),
+                    Field::choice("fp_noise", "Noise", &mut f.noise, &["White noise", "Blue noise", "Pink noise", "Brown noise"]),
+                ],
+            );
         }
         3 => {
-            enter |= expr_row(ui, "Spacing", &mut f.spacing);
-            enter |= hint_row(ui, "Row spacing", &mut f.row_spacing, "same as spacing");
-            form_row(ui, "", |ui| {
-                ui_kit::checkbox(ui, "Staggered rows", &mut f.staggered_rows);
-            });
+            enter |= render(
+                host,
+                [
+                    Field::expr("fp_spacing", "Spacing", &mut f.spacing, ""),
+                    Field::expr("fp_row_spacing", "Row spacing", &mut f.row_spacing, "same as spacing"),
+                    Field::toggle("fp_staggered_rows", "Staggered rows", &mut f.staggered_rows),
+                ],
+            );
         }
-        4 | 5 => enter |= crate::dialogs::quantity_row(ui, doc, "Quantity", &mut f.layout_count),
+        4 | 5 => enter |= quantity_row(host, doc, "fp_layout_count", "Quantity", &mut f.layout_count),
         6 => {
-            enter |= expr_row(ui, "Frequency", &mut f.frequency);
-            enter |= hint_row(ui, "Turn", &mut f.angle, "none");
+            enter |=
+                render(host, [Field::expr("fp_frequency", "Frequency", &mut f.frequency, ""), Field::expr("fp_turn", "Turn", &mut f.angle, "none")]);
         }
         _ => {
-            enter |= crate::dialogs::quantity_row(ui, doc, "Quantity U", &mut f.count1);
-            enter |= crate::dialogs::quantity_row(ui, doc, "Quantity V", &mut f.count2);
-            enter |= hint_row(ui, "Grid angle", &mut f.angle, "none");
+            enter |= quantity_row(host, doc, "fp_count_u", "Quantity U", &mut f.count1);
+            enter |= quantity_row(host, doc, "fp_count_v", "Quantity V", &mut f.count2);
+            enter |= render(host, [Field::expr("fp_grid_angle", "Grid angle", &mut f.angle, "none")]);
         }
     }
-    enter |= hint_row(ui, "Edge margin", &mut f.margin, "none");
-    form_row(ui, "", |ui| {
-        ui_kit::checkbox(ui, "Allow overhang", &mut f.overhang);
-    });
+    enter |= render(
+        host,
+        [Field::expr("fp_margin", "Edge margin", &mut f.margin, "none"), Field::toggle("fp_overhang", "Allow overhang", &mut f.overhang)],
+    );
     if avoiding {
-        enter |= hint_row(ui, "Avoid margin", &mut f.avoid_margin, "none");
+        enter |= render(host, [Field::expr("fp_avoid_margin", "Avoid margin", &mut f.avoid_margin, "none")]);
     }
-    // Every instance's own scale, rotation and offset; while Measure from or Blend to objects are picked they
-    // set these instead, from the values below, so these are greyed out.
-    enter |= ui
-        .add_enabled_ui(!attracting, |ui| {
-            let mut enter = expr_row(ui, "Scale", &mut f.scale);
-            enter |= hint_row(ui, "Rotate", &mut f.rotate, "none");
-            enter | hint_row(ui, "Offset from face", &mut f.offset, "none")
-        })
-        .inner;
-    form_row(ui, "", |ui| {
-        ui_kit::checkbox(ui, "Flip", &mut f.flip);
-    });
-    form_row(ui, "", |ui| {
-        ui_kit::checkbox(ui, "Group Instances", &mut f.group);
-    });
-    let names = app.preferences.origin_plane_names;
-    let shown = ui_kit::section(ui, "face_pattern_blend", "Blend", attracting, |ui| {
+    // Every instance's own scale, rotation and offset; while Measure from or Blend to objects are
+    // picked they set these instead, from the values below, so these are greyed out.
+    enter |= render(
+        host,
+        [
+            Field::expr("fp_scale", "Scale", &mut f.scale, "").enabled(!attracting),
+            Field::expr("fp_rotate", "Rotate", &mut f.rotate, "none").enabled(!attracting),
+            Field::expr("fp_offset", "Offset from face", &mut f.offset, "none").enabled(!attracting),
+            Field::toggle("fp_flip", "Flip", &mut f.flip),
+            Field::toggle("fp_group", "Group Instances", &mut f.group),
+        ],
+    );
+    let shown = host.expanded("face_pattern_blend", "Blend", attracting);
+    if shown {
         if !d.inputs.iter().any(|i| i.label == ATTRACTORS) {
             set_attractor_inputs(d, true);
         }
         if let Some(at) = d.inputs.iter().position(|i| i.label == ATTRACTORS) {
-            input_rows_range(d, ui, &app.session, names, at..at + 2);
+            picks_range(host, d, &app.session, at..at + 2, PickLayout::Group);
         }
-        let Kind::FacePattern(f) = &mut d.kind else { return false };
-        let mut enter = false;
-        if between {
-            ui_kit::status_line(ui, "Instances blend from one set of objects to the other", ui_kit::StatusTone::Dim);
-            enter |= hint_row(ui, "Near distance", &mut f.near, "hold near values within");
-            enter |= hint_row(ui, "Far distance", &mut f.far, "hold far values within");
+        let Kind::FacePattern(f) = &mut d.kind else { return enter };
+        let (note, near_hint, far_hint) = if between {
+            ("Instances blend from one set of objects to the other", "hold near values within", "hold far values within")
         } else {
-            ui_kit::status_line(ui, "Each instance changes with its distance to the nearest object it is measured from", ui_kit::StatusTone::Dim);
-            enter |= hint_row(ui, "Near distance", &mut f.near, "nearest instance");
-            enter |= hint_row(ui, "Far distance", &mut f.far, "farthest instance");
-        }
+            ("Each instance changes with its distance to the nearest object it is measured from", "nearest instance", "farthest instance")
+        };
         // Each value left empty is the main section's, which its hint shows.
         let main = |v: &str, none: &'static str| if v.trim().is_empty() { none.to_string() } else { v.trim().to_string() };
         let (scale, rotate, offset) = (main(&f.scale, "1"), main(&f.rotate, "none"), main(&f.offset, "none"));
-        enter |= hint_row(ui, "Scale near", &mut f.scale_near, &scale);
-        enter |= hint_row(ui, "Scale far", &mut f.scale_far, &scale);
-        enter |= hint_row(ui, "Rotate near", &mut f.rotate_near, &rotate);
-        enter |= hint_row(ui, "Rotate far", &mut f.rotate_far, &rotate);
-        enter |= hint_row(ui, "Offset from face near", &mut f.offset_near, &offset);
-        enter |= hint_row(ui, "Offset from face far", &mut f.offset_far, &offset);
-        enter |= hint_row(ui, "Cutoff", &mut f.cutoff, "none");
-        choice_row(ui, "Falloff", "fp_falloff", &mut f.falloff, &["Linear", "Smooth"]);
-        enter
-    });
-    // Folded away, the section's picks go while empty, and take no more picks.
-    if shown.is_none() {
+        enter |= render(
+            host,
+            [
+                Field::hint("fp_blend_note", note),
+                Field::expr("fp_near", "Near distance", &mut f.near, near_hint),
+                Field::expr("fp_far", "Far distance", &mut f.far, far_hint),
+                Field::expr("fp_scale_near", "Scale near", &mut f.scale_near, &scale),
+                Field::expr("fp_scale_far", "Scale far", &mut f.scale_far, &scale),
+                Field::expr("fp_rotate_near", "Rotate near", &mut f.rotate_near, &rotate),
+                Field::expr("fp_rotate_far", "Rotate far", &mut f.rotate_far, &rotate),
+                Field::expr("fp_offset_near", "Offset from face near", &mut f.offset_near, &offset),
+                Field::expr("fp_offset_far", "Offset from face far", &mut f.offset_far, &offset),
+                Field::expr("fp_cutoff", "Cutoff", &mut f.cutoff, "none"),
+                Field::choice("fp_falloff", "Falloff", &mut f.falloff, &["Linear", "Smooth"]),
+            ],
+        );
+    } else {
+        // Folded away, the section's picks go while empty, and take no more picks.
         if !attracting {
             set_attractor_inputs(d, false);
         }
@@ -268,7 +275,7 @@ pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
             d.active = 0;
         }
     }
-    enter | shown.unwrap_or(false)
+    enter
 }
 
 /// Put `v` under `key` unless it is empty.

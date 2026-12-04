@@ -7,7 +7,7 @@
 //! The record reaches the kernel as plain data ([`Record`]): `solidcore-ops`' `query` copies an
 //! application's record into it through `solidcore-convert`.
 //!
-//! Not upstream: SolidCraft's record queries (`crates/develop/src/query.rs`, from
+//! Not upstream: SolidCraft's record queries (`crates/feature-sheet-metal/src/query.rs`, from
 //! `crates/geom/src/brep/query.rs`, MIT OR Apache-2.0), moved into the kernel with the sheet
 //! development so that the application computes no geometry (docs/layers.md §1). A pcurve's or
 //! edge's Bézier pieces come from the kernel's knot insertion (NLib's segment extraction and
@@ -48,8 +48,9 @@ const MAX_HALVINGS: u32 = 52;
 const MAX_PIECES: usize = 1 << 14;
 /// The highest degree of a spline whose pieces are read.
 const MAX_DEGREE: usize = super::spline::MAX_SPLINE_DEGREE;
-/// The most knots of a spline whose pieces are read, its clamping included.
-const MAX_KNOTS: usize = 1 << 14;
+/// The most knots of a spline whose pieces are read, its clamping included. A record spline of
+/// `131_072` controls has at most degree 16, so at most `131_089` knots; `262_144` covers that.
+const MAX_KNOTS: usize = 1 << 18;
 /// Furthest a control point may be from the origin along any axis (mm) for its spline's pieces
 /// to be read.
 const MAX_COORDINATE: f64 = 1e12;
@@ -244,12 +245,7 @@ impl Query {
     /// [`Query::edge_points`] and Newton's method on the curve itself.
     #[must_use]
     pub fn edge_distance(&self, e: usize, p: Vec3, sag: f64) -> Option<f64> {
-        self.edge_distance_from(e, p, &self.edge_points(e, sag)?)
-    }
-
-    /// [`Query::edge_distance`] from `points`, edge `e`'s [`Query::edge_points`] taken once for
-    /// any number of points `p`.
-    pub fn edge_distance_from(&self, e: usize, p: Vec3, points: &[(f64, Vec3)]) -> Option<f64> {
+        let points = self.edge_points(e, sag)?;
         let [t0, t1] = self.edge_interval(e)?;
         let (mut t, mut best) = points
             .iter()
@@ -315,11 +311,6 @@ impl Query {
         } else {
             -n
         })
-    }
-
-    /// Face `f`'s surface, ready to evaluate (`None` where it could not be read).
-    pub fn surface(&self, f: usize) -> Option<&SurfaceEval> {
-        self.surfaces.get(f)?.as_ref()
     }
 
     /// Whether `uv` lies inside face `f`'s loops, decided exactly (see [`Query::inside`]).

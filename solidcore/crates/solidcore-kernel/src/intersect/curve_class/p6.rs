@@ -1616,6 +1616,12 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
     ) -> Result<MergeOutputs<O>> {
         pc.merge_into_object(self.k, src_point)
     }
+    /// Not upstream (#25013): a face the adapter resolves to its B-rep is classified on a
+    /// scratch copy that stands for that B-rep ([`Brep::clone_standing_for_self`]: the same
+    /// ids), since the classification builds the face's trimmed-surface cache, an edit a
+    /// read-only adapter does not make; the model is not touched. The offset's piecewise merge
+    /// classifies the ends of its lamina edges this way. A face it cannot resolve stays the
+    /// unported `SmFace::GetSurface`.
     fn compute_face_point_class(
         &mut self,
         point: Point3,
@@ -1623,7 +1629,19 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         face: O,
         pc: &mut PointClassification<O>,
     ) -> Result<()> {
-        compute_face_point_class(point, src_zone_tol_3d, face, pc)
+        let g = self.g;
+        let Some((brep, EntityRef::Face(f))) = g.topology_entity(face) else {
+            return compute_face_point_class(point, src_zone_tol_3d, face, pc);
+        };
+        let mut ids = pc.map_objects(&mut |o| {
+            g.topology_entity(o)
+                .map(|(_, e)| e)
+                .ok_or_else(unresolved_mut)
+        })?;
+        let mut scratch = brep.clone_standing_for_self()?;
+        compute_face_point_class_in(self.k, &mut scratch, f, point, src_zone_tol_3d, &mut ids)?;
+        *pc = ids.map_objects(&mut |e| g.topology_handle_in(brep, e).ok_or_else(unresolved_mut))?;
+        Ok(())
     }
     fn set_do_filleting_geometry(
         &mut self,

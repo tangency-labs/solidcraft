@@ -2222,7 +2222,7 @@ fn a_view_is_renamed_in_its_sub_tab() {
 fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     let mut rig = TabsRig::with(Some(false));
     rig.room = Some(304.0);
-    rig.name = "A design name much wider than the space left for its tab";
+    rig.name = "One";
     rig.frame(Vec::new());
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").expect("switcher remains available");
     let close = solidcraft_ui_registry::rect_of("t:close:0").expect("close remains available");
@@ -2238,6 +2238,51 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     assert_eq!(rig.press(rig.at("t:switcher:row:1"), egui::PointerButton::Primary), vec![TabAction::SelectView(1)]);
+}
+
+/// The text a frame drew for `text`, as it shows, with the rect its letters take and the rect it
+/// is clipped to.
+fn drawn_text(output: &egui::FullOutput, text: &str) -> Option<(String, Rect, Rect)> {
+    fn find(shape: &egui::Shape, clip: Rect, text: &str, found: &mut Option<(String, Rect, Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, clip, text, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                let shown = shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                *found = Some((shown, Rect::from_min_size(shape.pos, shape.galley.size()), clip));
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, clipped.clip_rect, text, &mut found));
+    found
+}
+
+/// The view switcher shows its view's whole name where it has the room (#26063: the tab's
+/// frame took 2 points from it, and "Model" read "Mode"). With less room the name ends in "…",
+/// not cut mid-letter, and the count badge and the ▾ stay inside the switcher.
+#[test]
+fn the_view_switcher_shows_the_whole_view_name_or_ends_it_in_an_ellipsis() {
+    let mut rig = TabsRig::with(Some(false));
+    let (_, output) = rig.frame_output(Vec::new());
+    let (shown, letters, clip) = drawn_text(&output, "Model").expect("the shown view's name is drawn");
+    assert_eq!(shown, "Model");
+    assert!(clip.contains_rect(letters), "the whole name is drawn: {letters:?} in {clip:?}");
+    // From 420 points down to 380 the switcher narrows step by step: its name ends in "…" and then goes.
+    let mut cut = 0;
+    for room in (380..=420).step_by(2) {
+        rig.room = Some(room as f32);
+        let (_, output) = rig.frame_output(Vec::new());
+        let switcher = solidcraft_ui_registry::rect_of("t:switcher").unwrap_or_else(|| panic!("room {room}: the switcher is drawn"));
+        if let Some((shown, letters, clip)) = drawn_text(&output, "Model") {
+            assert!(shown == "Model" || shown.ends_with('\u{2026}'), "room {room}: whole or with \"…\": {shown:?}");
+            assert!(clip.expand(0.5).contains_rect(letters), "room {room}: {shown:?} is drawn whole: {letters:?} in {clip:?}");
+            cut += usize::from(shown != "Model");
+        }
+        let badge = drawn_text(&output, "3").unwrap_or_else(|| panic!("room {room}: the count badge is drawn")).1;
+        assert!(switcher.expand(0.5).contains_rect(badge), "room {room}: the count {badge:?} is inside the switcher {switcher:?}");
+    }
+    assert!(cut > 0, "some room cuts the view's name to \"…\"");
 }
 
 #[test]

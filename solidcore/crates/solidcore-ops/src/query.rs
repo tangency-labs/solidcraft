@@ -101,11 +101,6 @@ impl<'a> Query<'a> {
         self.record
     }
 
-    /// The kernel's query on the record, for the families built on it.
-    pub fn kernel(&self) -> &k::Query {
-        &self.inner
-    }
-
     /// Edge `e`'s point and derivative at `t` on its parameter. `None` for a traced
     /// intersection curve (its tangent is not held).
     #[must_use]
@@ -178,6 +173,20 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn face_normal(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
         self.inner.face_normal(f, uv).map(record_vec3)
+    }
+
+    /// Whether `uv` lies inside face `f`'s loops, decided exactly in its parameters; `None` where
+    /// its loops can't be read.
+    #[must_use]
+    pub fn face_holds(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        self.inner.holds(f, uv)
+    }
+
+    /// The box in face `f`'s parameters round its edge loops, `[[u0, u1], [v0, v1]]`, within its
+    /// domain; its domain where it has no edge loop, `None` where a pcurve can't be read.
+    #[must_use]
+    pub fn face_trim_extent(&self, f: usize) -> Option<[[f64; 2]; 2]> {
+        self.inner.trim_extent(f)
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or

@@ -1062,6 +1062,9 @@ pub enum ParamUser {
     Joint { joint: u64, name: String, input: String },
     /// A component's quantity in bills of materials ([`crate::metadata::BOM_QUANTITY`]).
     Quantity { component: u64, name: String },
+    /// A part number built from an expression ([`crate::metadata::PART_NUMBER_EXPRESSION`]): a
+    /// component's, or the design's own (component 0).
+    PartNumber { component: u64, name: String },
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
@@ -1082,6 +1085,8 @@ impl ParamUser {
             },
             ParamUser::Joint { name, input, .. } => format!("joint {name} ({input})"),
             ParamUser::Quantity { name, .. } => format!("component {name} (quantity)"),
+            ParamUser::PartNumber { component: 0, .. } => "the design's part number".into(),
+            ParamUser::PartNumber { name, .. } => format!("component {name} (part number)"),
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
@@ -1427,6 +1432,16 @@ impl Document {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
             }
         }
+        // Part numbers built from an expression (#26038).
+        let part_number_uses = |m: &crate::Metadata| {
+            m.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(|e| crate::text_params::references(e).iter().any(|r| r == name))
+        };
+        if part_number_uses(&self.metadata) {
+            out.push(ParamUser::PartNumber { component: 0, name: "the design".into() });
+        }
+        for c in self.components.iter().filter(|c| part_number_uses(&c.metadata)) {
+            out.push(ParamUser::PartNumber { component: c.id, name: c.name.clone() });
+        }
         let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
         let rule_uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| r == name);
         for o in &self.occurrences {
@@ -1493,12 +1508,21 @@ impl Document {
     /// saved the design read it (`2 g` was 2 × `g`, not 2 grams), and its comment says why. No
     /// value changes. A listed name that isn't reserved now, or that nothing has, is left alone.
     pub(crate) fn rename_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_word)
+    }
+
+    /// Recover names from readers that already recognised unit literals.
+    pub(crate) fn recover_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_reference)
+    }
+
+    fn rename_unit_params_with(&mut self, names: &[String], rename: fn(&str, &str, &str) -> String) -> Result<()> {
         for old in names {
             if !expr::is_reserved(old) || !self.name_taken(old) {
                 continue;
             }
             let new = self.free_name(&format!("{old}_param"));
-            self.rename_param_with(old, &new, expr::rename_word)?;
+            self.rename_param_with(old, &new, rename)?;
             let note = format!("renamed from `{old}`, which is now a unit");
             let had = self.param_comment(&new);
             let comment = if had.is_empty() { note } else { format!("{had} ({note})") };
@@ -1683,6 +1707,16 @@ impl Document {
             let Some(e) = c.metadata.bom_quantity() else { continue };
             let r = expr::rename_reference(e, old, new);
             if r != e && c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into()).is_ok() {
+                n += 1;
+            }
+        }
+        // Part numbers built from an expression (#26038).
+        let owners = std::iter::once((crate::metadata::Owner::Design, &mut self.metadata))
+            .chain(self.components.iter_mut().map(|c| (crate::metadata::Owner::Component, &mut c.metadata)));
+        for (owner, m) in owners {
+            let Some(e) = m.text(crate::metadata::PART_NUMBER_EXPRESSION) else { continue };
+            let r = crate::text_params::rename_reference(e, old, new);
+            if r != e && m.set(owner, crate::metadata::PART_NUMBER_EXPRESSION, r.into()).is_ok() {
                 n += 1;
             }
         }

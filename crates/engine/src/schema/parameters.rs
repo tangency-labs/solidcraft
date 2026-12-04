@@ -785,6 +785,9 @@ pub enum ParameterUser {
     Canvas { canvas: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A part number built from an expression (its `part_number_expression`): a component's, or
+    /// the design's own (component 0).
+    PartNumber { component: u64, name: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -799,6 +802,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
+            ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
         }
     }
 }

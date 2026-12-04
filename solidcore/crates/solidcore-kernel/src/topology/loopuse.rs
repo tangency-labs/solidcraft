@@ -1089,7 +1089,7 @@ pub fn notify_ref(e: EntityRef) -> ObjectRef {
 /// tracker now decodes kernel identities, `topology::brep::p3::topology_entity`, since
 /// part 5's plain edits run under them; this inverse also names the B-rep-owned
 /// attribute store's keys, [`Brep::attributed_entities`](crate::topology::Brep::attributed_entities).)
-pub(crate) fn entity_of_notify_key(key: ObjectKey) -> Option<EntityRef> {
+pub fn entity_of_notify_key(key: ObjectKey) -> Option<EntityRef> {
     let raw = key.0.checked_sub(1)?;
     let kind = raw >> 32;
     let index = u32::try_from(raw & u64::from(u32::MAX)).ok()?;
@@ -1137,6 +1137,35 @@ pub(crate) fn face_notify_data(
     };
     let data = data.map(|d| d.map(notify_ref));
     face3::notify(b, f, &mut env, None, operation, data)
+}
+
+/// [`face_notify_edit`] passed on to the uses of `loops` only ([`face3::notify_loops`]):
+/// for an edit of those loops alone, such as a loop moved onto or off the face.
+pub(crate) fn face_notify_edit_loops(
+    b: &mut Brep,
+    f: FaceId,
+    operation: NotifyOperation,
+    loops: &[LoopId],
+) -> Result<()> {
+    let mut records = crate::topology::topology::NotifyRecords::new();
+    let mut attributes = AttributeStore::default();
+    let key_of = |e: EntityRef| notify_ref(e);
+    let mut env = NotifyEnv {
+        records: &mut records,
+        attributes: &mut attributes,
+        context: None,
+        key_of: &key_of,
+    };
+    let this = notify_ref(EntityRef::Face(f));
+    face3::notify_loops(
+        b,
+        f,
+        &mut env,
+        None,
+        operation,
+        [Some(this), None, None],
+        Some(loops),
+    )
 }
 
 /// [`face_notify_edit`] for a face notified under the identity `this` (the caller's

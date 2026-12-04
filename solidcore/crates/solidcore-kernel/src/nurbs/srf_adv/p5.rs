@@ -56,7 +56,7 @@ use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::{cpts_are_colinear, dist_cpolygon, dist_pt_pt, ColinearDim};
 use crate::nurbs::index;
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{CPoint, MODEL_TOL};
+use crate::nurbs::math::{CPoint, RealMatrix, MODEL_TOL};
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
@@ -175,6 +175,56 @@ impl Ends {
 }
 
 type Net = Vec<Vec<CPoint>>;
+
+/// The knot vector across the sections that interpolates at the parameters `tl` with degree
+/// `ps`, with a derivative at the first section (`start`) and at the last (`end`): the one
+/// choice of the skin with end derivatives, here and in [`crate::sweep::skin_ends`].
+///
+/// # Errors
+///
+/// Those of the knot vector routines.
+pub(crate) fn skin_knots(tl: &[f64], ps: usize, start: bool, end: bool) -> Result<Vec<f64>> {
+    match (start, end) {
+        (false, false) => interp_knot_vector(tl, ps),
+        (true, false) => knot_vector_deriv(tl, ps, DerivEnd::Start),
+        (false, true) => knot_vector_deriv(tl, ps, DerivEnd::End),
+        (true, true) => knot_vector_end_derivs(tl, ps),
+    }
+}
+
+/// The interpolation matrix's end derivatives for a derivative at the first section
+/// (`start`) and at the last (`end`).
+pub(crate) fn matrix_ends(start: bool, end: bool) -> MatrixEnds {
+    match (start, end) {
+        (false, false) => MatrixEnds::None,
+        (true, false) => MatrixEnds::Start,
+        (false, true) => MatrixEnds::End,
+        (true, true) => MatrixEnds::Both,
+    }
+}
+
+/// One column of the skin's net: the sections' control points `qw` of one index interpolated
+/// on `knt` with degree `ps` (the matrix `cm` of [`calc_matrix`]), with the derivative `ds` at
+/// the first section and `de` at the last where given.
+///
+/// # Errors
+///
+/// Those of the interpolation routines.
+pub(crate) fn skin_column(
+    qw: &[CPoint],
+    ps: usize,
+    knt: &KnotVector<'_>,
+    ds: Option<CPoint>,
+    de: Option<CPoint>,
+    cm: &RealMatrix,
+) -> Result<Vec<CPoint>> {
+    match (ds, de) {
+        (None, None) => cpts_with_matrix(qw, ps, cm),
+        (Some(d), None) => deriv_matrix(qw, ps, knt, d, DerivEnd::Start, cm),
+        (None, Some(d)) => deriv_matrix(qw, ps, knt, d, DerivEnd::End, cm),
+        (Some(a), Some(b)) => derivs_matrix(qw, ps, knt, a, b, cm),
+    }
+}
 
 fn oob() -> SolidError {
     index::oob(OP)
@@ -1161,18 +1211,17 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
     }
 
     // Get knot vector for interpolation.
+    let (d_start, d_end) = (
+        matches!(dfl, Ends::Left | Ends::Both),
+        matches!(dfl, Ends::Right | Ends::Both),
+    );
     let knt: Vec<f64> = if let Some(kns) = opt.kns.as_ref() {
         if dec1(kns.len())? != rs {
             return Err(bad_input());
         }
         kns.clone()
     } else {
-        match dfl {
-            Ends::No => interp_knot_vector(&tl, ps)?,
-            Ends::Left => knot_vector_deriv(&tl, ps, DerivEnd::Start)?,
-            Ends::Right => knot_vector_deriv(&tl, ps, DerivEnd::End)?,
-            Ends::Both => knot_vector_end_derivs(&tl, ps)?,
-        }
+        skin_knots(&tl, ps, d_start, d_end)?
     };
     if knt.len() != rs + 1 {
         return Err(oob());
@@ -1211,13 +1260,7 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
     }
 
     // Now interpolate cross-sectional curves.
-    let ends = match dfl {
-        Ends::No => MatrixEnds::None,
-        Ends::Left => MatrixEnds::Start,
-        Ends::Right => MatrixEnds::End,
-        Ends::Both => MatrixEnds::Both,
-    };
-    let cm = calc_matrix(&knt_kv, ps, &tl, ends)?;
+    let cm = calc_matrix(&knt_kv, ps, &tl, matrix_ends(d_start, d_end))?;
     let js = usize::from(matches!(rfl, Ends::Left | Ends::Both));
     let je = if matches!(rfl, Ends::Right | Ends::Both) {
         dec1(nc)?
@@ -1228,12 +1271,9 @@ pub(crate) fn create_skin_srf_boundary_continuity_mapped(
         for i in 0..=k {
             put(&mut qw, i, at(crv(cur, i)?.cpts(), j)?)?;
         }
-        let dw = match dfl {
-            Ends::No => cpts_with_matrix(&qw, ps, &cm)?,
-            Ends::Left => deriv_matrix(&qw, ps, &knt_kv, at(&dws, j)?, DerivEnd::Start, &cm)?,
-            Ends::Right => deriv_matrix(&qw, ps, &knt_kv, at(&dwe, j)?, DerivEnd::End, &cm)?,
-            Ends::Both => derivs_matrix(&qw, ps, &knt_kv, at(&dws, j)?, at(&dwe, j)?, &cm)?,
-        };
+        let ds = if d_start { Some(at(&dws, j)?) } else { None };
+        let de = if d_end { Some(at(&dwe, j)?) } else { None };
+        let dw = skin_column(&qw, ps, &knt_kv, ds, de, &cm)?;
         if xt.is_empty() {
             for i in 0..=ns {
                 put2(&mut sw, i, j, at(&dw, i)?)?;

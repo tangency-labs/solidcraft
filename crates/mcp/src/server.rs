@@ -185,28 +185,41 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
     }
 }
 
-/// The id of a `tools/call` of `running` (no arguments), the one call answered apart from the
-/// call in progress (#14007); `None` for anything else, which waits its turn.
+/// Read-only status/inspection `tools/call` answered apart from any in-flight tool call (#14007,
+/// #25) so `running` and `document.list` never stall behind a long or wedged `doc.open`.
 #[cfg(not(target_arch = "wasm32"))]
-fn running_call(line: &str) -> Option<Value> {
+fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?;
+    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    if msg["method"] != "tools/call" {
+        return None;
+    }
     let params = msg.get("params")?;
-    let no_arguments = match params.get("arguments") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(a)) => a.is_empty(),
-        Some(_) => false,
+    let tool = params.get("name").and_then(Value::as_str)?;
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => return None,
     };
-    (msg["method"] == "tools/call" && params["name"] == "running" && no_arguments).then(|| id.clone())
+    let allow = match tool {
+        "running" => args.as_object().is_some_and(|m| m.is_empty()),
+        "execute" => args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")),
+        "documents" => args.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        _ => false,
+    };
+    allow.then(|| (id, tool.to_string(), args))
 }
 
-/// A fresh bridge to the app for a `running` call while another call is in progress, with the
-/// options tools run with; `None` when the backend is not bridged to an app.
+/// A fresh bridge to the app for answering a side call while another call is in progress, with the
+/// options and folder scope tools run with now; `None` when the backend is not bridged to an app.
 #[cfg(not(target_arch = "wasm32"))]
-fn side_probe(side: &Mutex<Option<(Remote, Options)>>) -> Option<(Remote, Options)> {
+fn side_probe(side: &Mutex<Option<(Remote, Options, Option<PathScope>)>>) -> Option<(Remote, Options, Option<PathScope>)> {
     let side = side.lock().ok()?;
-    let (template, options) = side.as_ref()?;
-    Some((template.side_channel()?, *options))
+    let (template, options, scope) = side.as_ref()?;
+    Some((template.side_channel()?, *options, scope.clone()))
 }
 
 /// Cap queued cancellations tracked ahead of execution so hostile input cannot grow memory.
@@ -525,6 +538,7 @@ impl Tools for Agent {
     fn resources(&self) -> Vec<Value> {
         vec![
             json!({"uri": "solidcraft://design", "name": "Active design", "description": "document.inspect with measurements", "mimeType": "application/json"}),
+            json!({"uri": "solidcraft://selection", "name": "Active selection", "description": "Active selection and picked context", "mimeType": "application/json"}),
             json!({"uri": "solidcraft://commands", "name": "Command catalog", "description": "every command with its parameter docs", "mimeType": "application/json"}),
         ]
     }
@@ -536,6 +550,7 @@ impl Tools for Agent {
     fn read_resource(&mut self, uri: &str) -> Option<Result<Contents, String>> {
         match uri {
             "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
+            "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
             "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
         }
@@ -696,7 +711,7 @@ impl Server {
         // How to reach the app apart from the call in progress, and the options its tools run with:
         // known before the first message, and refreshed as each one is taken (the backend may
         // bridge to an app that started since).
-        let side: Mutex<Option<(Remote, Options)>> = Mutex::new(self.side());
+        let side: Mutex<Option<(Remote, Options, Option<PathScope>)>> = Mutex::new(self.side());
         let (out_tx, out_rx) = mpsc::channel::<String>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
@@ -724,7 +739,7 @@ impl Server {
                         if let Incoming::Line(line) = &incoming {
                             if let Some(cancelled) = cancelled_notification(line) {
                                 let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
-                                if cancel_remote && let Some((mut remote, _)) = side_probe(side) {
+                                if cancel_remote && let Some((mut remote, _, _)) = side_probe(side) {
                                     scope.spawn(move || {
                                         let _ = remote.cancel_side_channel();
                                     });
@@ -732,12 +747,15 @@ impl Server {
                                 continue;
                             }
                             if in_flight.load(Ordering::SeqCst) > 0
-                                && let Some(id) = running_call(line)
-                                && let Some((mut remote, options)) = side_probe(side)
+                                && let Some((id, tool_name, args)) = side_call(line)
+                                && let Some((mut remote, options, scope_paths)) = side_probe(side)
                             {
                                 let side_out = reader_out.clone();
                                 scope.spawn(move || {
-                                    let result = call_tool_with(&mut remote, "running", &json!({}), options);
+                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, &args, options));
+                                    if options.structured {
+                                        structure(&mut result);
+                                    }
                                     // The client may be gone; the main loop sees that on its own write.
                                     let _ = side_out.send(response(id, result).to_string());
                                 });
@@ -833,12 +851,15 @@ impl Server {
         }
         true
     }
-    /// A fresh bridge to the app for answering `running` apart from the call in progress, with
-    /// the options tools run with now; `None` when the backend is not bridged to an app.
+    /// A fresh bridge to the app for answering `running` or read-only inspection apart from the
+    /// call in progress, with the options and folder scope tools run with now; `None` when the
+    /// backend is not bridged to an app.
     #[cfg(not(target_arch = "wasm32"))]
-    fn side(&mut self) -> Option<(Remote, Options)> {
-        let options = self.inner.tools().listed;
-        self.inner.tools().backend.side_channel().map(|r| (r, options))
+    fn side(&mut self) -> Option<(Remote, Options, Option<PathScope>)> {
+        let agent = self.inner.tools();
+        let options = agent.listed;
+        let scope = agent.scope.clone();
+        agent.backend.side_channel().map(|r| (r, options, scope))
     }
     /// One line in, at most one line out (notifications get no reply).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {

@@ -1537,6 +1537,44 @@ fn a_sketch_on_a_thickened_surface_follows_the_face() {
     assert_eq!(error(&cold, "Boss"), None);
 }
 
+/// A symmetric Thicken's two skins each keep a name of their own (#16784). Both lie half the
+/// thickness from the sheet, so its history gave both the same origin and neither could take
+/// an attachment ("this face can't keep an attachment"). Each takes a sketch now, through a
+/// later Join too, and the sketch follows its skin when the thickness changes.
+#[test]
+fn both_skins_of_a_symmetric_thicken_take_a_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "thick", "expression": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": ["l1"], "distance": 30, "body_name": "Sheet"}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": "thick", "symmetric": true, "body_name": "Slab"}));
+    let named = names(&s, "Slab");
+    assert!(named.iter().all(|(_, exact)| *exact), "every face of the wall is named exactly: {named:?}");
+    let distinct: std::collections::BTreeSet<&String> = named.iter().map(|(n, _)| n).collect();
+    assert_eq!(distinct.len(), named.len(), "no two faces share a name: {named:?}");
+    for (y, name) in [(1.0, "Front"), (-1.0, "Back")] {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30.0, y, 10.0]}, "name": name}));
+        assert_eq!(made["attachment"], "exact_face", "{name}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // A block joined onto the wall, as in the report: the skins keep their names through it.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [-10, -5, 0], "body_name": "Tab"}));
+    run(&mut s, "solid.combine", json!({"target": "Slab", "tools": ["Tab"], "operation": "join", "name": "Join"}));
+    for (y, name) in [(1.0, "AfterFront"), (-1.0, "AfterBack")] {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30.0, y, 10.0]}, "name": name}));
+        assert_eq!(made["attachment"], "exact_face", "{name}: {made}");
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    change(&mut s, "thick", "4 mm");
+    for name in ["Front", "Back", "Join", "AfterFront", "AfterBack"] {
+        assert_eq!(error(&s, name), None, "{name}");
+        assert_eq!(warning(&s, name), None, "{name}");
+    }
+}
+
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the
 /// two no longer touch. A reference saved while the edge was still there names one of them by the
 /// other (`F2:side:l1#[F2:top]`), and the blend is what tells them apart now, so the reference

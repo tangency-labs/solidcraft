@@ -567,6 +567,69 @@ fn bilinear_patch(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> (i64, i
     (128, 0, format!("1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,{},{},{},{},0.,1.,0.,1.", fmt(a), fmt(b), fmt(d), fmt(c)))
 }
 
+/// Total surface area of every body of an import.
+fn imported_area(imp: &crate::StepImport) -> f64 {
+    imp.bodies.iter().map(|b| measure(&b.body).unwrap().area).sum()
+}
+
+/// A bare B-spline surface is a root unless another entity points at it. The patches here have
+/// degree and index 1, the DE number of the first patch: that integer is no pointer, and the first
+/// patch (at DE 1) is imported with the second, not dropped as "referenced".
+#[test]
+fn a_bare_surface_whose_de_number_is_another_surfaces_index_is_still_imported() {
+    let ents = vec![
+        bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+        bilinear_patch([20.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 10.0, 0.0], [20.0, 10.0, 0.0]),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 200.0) < 1e-6, "area {}", imported_area(&imp));
+}
+
+/// A curve (126) whose degree equals the DE number of a bare surface is no reference to it either.
+#[test]
+fn a_bare_surface_whose_de_number_is_a_curves_degree_is_still_imported() {
+    let ents = vec![
+        bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+        (126, 0, "1,1,0,0,1,0,0.,0.,1.,1.,1.,1.,0.,0.,0.,10.,0.,0.,0.,1.,0.,0.,1".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-6, "area {}", imported_area(&imp));
+}
+
+/// A surface a trimmed surface (144) points at is part of that face, not a second one.
+#[test]
+fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
+    let mut ents: Vec<(i64, i64, String)> = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    let outer = trim_loop(
+        &mut ents,
+        1,
+        &[[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]],
+        &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        &[],
+    );
+    ents.push((144, 0, format!("1,1,0,{outer}")));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-6, "area {}", imported_area(&imp));
+}
+
+/// A B-spline that is only the base of an offset surface (140, SURFACE in parameter 5) is not a
+/// root: it is not imported as an untrimmed face of its own.
+#[test]
+fn a_surface_an_offset_surface_points_at_is_not_a_root() {
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (140, 0, "0,0,1,2,1".into())];
+    if let Ok(imp) = iges_import(&iges_file(&ents)) {
+        assert!(imported_area(&imp) < 1e-9, "the offset's base was imported: area {}", imported_area(&imp));
+    }
+}
+
+/// A root surface of a kind the reader cannot take on its own is named in a warning.
+#[test]
+fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
+}
+
 /// The box of `trimmed_surfaces_sew_into_a_solid` with some pieces of every trim curve written
 /// end to start (the first piece on half the faces): each face's loop still closes and the box
 /// is a solid.
@@ -701,4 +764,39 @@ fn iges_max_bytes_follows_set_max_bytes() {
     set_max_bytes(100);
     assert_eq!(max_bytes(), MAX_IGES_BYTES);
     set_max_bytes(initial);
+}
+
+/// An open sheet of `n` × `n` trimmed bilinear patches, 10 mm square in plan, lifted onto a
+/// shallow bowl so no patch is flat, sewn into one open body on import.
+pub(crate) fn patch_grid_sheet(n: usize) -> Body {
+    let corner = |i: usize, j: usize| -> [f64; 3] {
+        let (x, y) = (i as f64 * 10.0, j as f64 * 10.0);
+        [x, y, 0.002 * (x - 5.0 * n as f64).powi(2) + 0.001 * (y - 3.0 * n as f64).powi(2) + 0.0001 * x * y]
+    };
+    let mut ents: Vec<(i64, i64, String)> = Vec::new();
+    let mut faces = Vec::new();
+    let fmt = |p: [f64; 3]| format!("{:?},{:?},{:?}", p[0], p[1], p[2]);
+    for i in 0..n {
+        for j in 0..n {
+            let (a, b, c, d) = (corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1));
+            ents.push(bilinear_patch(a, b, c, d));
+            let s_de = 2 * ents.len() - 1;
+            let mut lines = Vec::new();
+            for (p0, p1) in [(a, b), (b, c), (c, d), (d, a)] {
+                ents.push((110, 0, format!("{},{}", fmt(p0), fmt(p1))));
+                lines.push(2 * ents.len() - 1);
+            }
+            ents.push((102, 0, format!("4,{}", lines.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))));
+            let comp = 2 * ents.len() - 1;
+            ents.push((142, 0, format!("0,{s_de},0,{comp},2")));
+            let cos = 2 * ents.len() - 1;
+            ents.push((144, 0, format!("{s_de},1,0,{cos}")));
+            faces.push(2 * ents.len() - 1);
+        }
+    }
+    let members = faces.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
+    ents.push((308, 0, format!("0,5HSheet,{},{members}", faces.len())));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    imp.bodies.into_iter().next().unwrap().body
 }

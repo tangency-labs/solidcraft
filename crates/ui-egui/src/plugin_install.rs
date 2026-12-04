@@ -720,7 +720,7 @@ mod tests {
             assert_eq!(h.app.plugin_install.ask.as_ref().unwrap().source.as_deref(), from_url.then_some("github.com/maker/gears"));
             for frame in 0..3 {
                 let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
-                let output = h.ctx.run_ui(
+                let mut output = h.ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(bounds),
                         time: Some((frame + if from_url { 0 } else { 3 }) as f64 / 60.0),
@@ -728,6 +728,8 @@ mod tests {
                     },
                     |ui| crate::ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx())),
                 );
+                // Nothing is painted: drop the frame's texture changes.
+                output.textures_delta.clear();
                 if frame == 2 {
                     let labels = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join(" ");
                     assert_eq!(labels.contains("Not in the Workshop, not reviewed"), from_url, "{labels}");

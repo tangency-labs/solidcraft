@@ -2601,6 +2601,20 @@ mod tests {
         assert_eq!(across_x, 4, "two of the four edges, for either flip");
     }
 
+    /// (#25844) A two-distance chamfer on two symmetric upright edges sharing the front face of a
+    /// box removes the exact prism volume `2 * (1/2 * d1 * d2 * h)` and keeps the body symmetric
+    /// across x = 0 (`center_of_mass.x == 0`), instead of applying d1 on the front face on one
+    /// edge and d2 on the other.
+    #[test]
+    fn two_distance_chamfer_on_symmetric_upright_edges_is_symmetric() {
+        let body = crate::box_solid(Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(-10.0, 0.0, 5.0), Vec3::new(10.0, 0.0, 5.0)];
+        let out = chamfer_sides(&body, &edges, 3.0, ChamferSide::Distance(1.0), false).unwrap();
+        let m = crate::measure(&out).unwrap();
+        assert!((m.volume - 1970.0).abs() < 1e-6, "volume {} vs 1970.0", m.volume);
+        assert!(m.centroid.x.abs() < 1e-9, "asymmetric chamfer: centroid {:?}", m.centroid);
+    }
+
     /// With 5 along the boss, 6.38 along the plate is the largest that fits the plate's face (its
     /// contact at x 32.4994) and is SMLib's body; 6.4 SMLib fails as an operation and 6.45 it
     /// refuses as too large. Carried on they build, and the chamfer grows with its first distance

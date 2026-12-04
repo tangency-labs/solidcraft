@@ -41,9 +41,10 @@ const ZERO: Ivl = Ivl::new(0.0, 0.0);
 
 /// A number Krawczyk's operator is formed in: an interval, or a Taylor model in one
 /// variable over intervals (`feet_tm.rs`'s tube), every operation rounding outward.
-pub(crate) trait KNumber: Ring {
+pub trait KNumber: Ring {
     /// `self` times the number `y`, as each caller's copy formed it: [`Ivl`]'s product
     /// `y · self`, [`TmN::scale`].
+    #[must_use]
     fn scaled(self, y: f64) -> Self;
     /// The range of values `self` encloses: an [`Ivl`] itself, a [`TmN`]'s
     /// [`TmN::range`] over `[-1, 1]`.
@@ -72,7 +73,7 @@ impl<const M: usize> KNumber for TmN<M> {
 pub(crate) const KRAWCZYK_STEPS: usize = 8;
 
 /// The most Newton steps for the root a Krawczyk box is centred on.
-pub(crate) const NEWTON_STEPS: usize = 40;
+pub const NEWTON_STEPS: usize = 40;
 
 /// The inverse of the 3 × 3 matrix of columns `c`, as rows; `None` where it is singular in
 /// floating point.
@@ -93,7 +94,7 @@ pub(crate) fn inverse3(c: [Vec3; 3]) -> Option<[[f64; 3]; 3]> {
 /// # Errors
 ///
 /// Those of `value` and `jacobian` (a cancel).
-pub(crate) fn krawczyk<const N: usize>(
+pub fn krawczyk<const N: usize>(
     mid: [f64; N],
     c: [[f64; N]; N],
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
@@ -108,7 +109,7 @@ pub(crate) fn krawczyk<const N: usize>(
 /// # Errors
 ///
 /// As [`krawczyk`].
-pub(crate) fn krawczyk_region<const N: usize>(
+pub fn krawczyk_region<const N: usize>(
     mid: [f64; N],
     c: [[f64; N]; N],
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
@@ -167,7 +168,7 @@ pub(crate) fn krawczyk_region<const N: usize>(
 /// order, and `q = max_i Σ_j |C_ij|`, each row's sum rounded up as it grows. The fork's
 /// order (`sm_GnEncloseOver`), shared with [`k_operator`] (tangency-labs/solidcraft#15140).
 /// Over Taylor models, `q` is taken over their ranges ([`KNumber::hull`]).
-pub(crate) fn contraction<T: KNumber, const N: usize>(
+pub fn contraction<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
 ) -> ([[T; N]; N], f64) {
@@ -310,7 +311,7 @@ pub(crate) fn start_minus_y<T: KNumber, const N: usize>(
 /// `start_i + Σ_j c_ij delta_j`, each term added to `start_i` in `j`'s order: the second
 /// sum of Krawczyk's operator ([`k_operator`] with `delta = x − mid`; the feet's tube with
 /// its radii `[−r_j, r_j]`, and its coefficients' iteration and defect).
-pub(crate) fn plus_c_times<T: Ring, const N: usize>(
+pub fn plus_c_times<T: Ring, const N: usize>(
     start: [T; N],
     c: &[[T; N]; N],
     delta: &[T; N],
@@ -331,7 +332,7 @@ pub(crate) fn plus_c_times<T: Ring, const N: usize>(
 /// caller keeps its own centre, first box, preconditioner and widening, and a caller whose
 /// proof needs `q < 1` tests it itself (tangency-labs/solidcraft#15140). It is
 /// [`plus_c_times`] after [`start_minus_y`] from `mid`, with `delta = x − mid`.
-pub(crate) fn k_operator<const N: usize>(
+pub fn k_operator<const N: usize>(
     mid: &[f64; N],
     y: &[[f64; N]; N],
     g: &[Ivl; N],
@@ -346,14 +347,14 @@ pub(crate) fn k_operator<const N: usize>(
 }
 
 /// `F` at a point and its columns there, as numbers ([`newton`]).
-pub(crate) type Linearised<const N: usize> = Option<([f64; N], [[f64; N]; N])>;
+pub type Linearised<const N: usize> = Option<([f64; N], [[f64; N]; N])>;
 
 /// A square matrix's inverse (rows) from its columns, `None` where it is singular.
 pub(crate) type Inverse<const N: usize> = dyn Fn(&[[f64; N]; N]) -> Option<[[f64; N]; N]>;
 
 /// Newton's root of `F` from `start` (`at` gives `F` and its columns there): the root, or
 /// `None` where a step is not defined or the steps do not settle.
-pub(crate) fn newton<const N: usize>(
+pub fn newton<const N: usize>(
     start: [f64; N],
     at: &dyn Fn([f64; N]) -> Result<Linearised<N>>,
     inverse: &Inverse<N>,
@@ -390,12 +391,12 @@ pub(crate) fn newton<const N: usize>(
 }
 
 /// The inverse (rows) of a 3 × 3 matrix given by columns.
-pub(crate) fn inverse_of_columns3(j: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+pub fn inverse_of_columns3(j: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     inverse3(j.map(|[x, y, z]| Vec3::new(x, y, z)))
 }
 
 /// The inverse (rows) of a 4 × 4 matrix given by columns.
-pub(crate) fn inverse_of_columns4(j: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+pub fn inverse_of_columns4(j: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     let mut rows = [[0.0_f64; 4]; 4];
     for (jj, col) in j.iter().enumerate() {
         for (row, &x) in rows.iter_mut().zip(col) {
@@ -409,7 +410,7 @@ pub(crate) fn inverse_of_columns4(j: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
 }
 
 /// The inverse (rows) of a 2 × 2 matrix given by columns.
-pub(crate) fn inverse_of_columns2(j: &[[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
+pub fn inverse_of_columns2(j: &[[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
     let [[a, c], [b, d]] = *j;
     let det = a * d - b * c;
     if !(det.is_finite() && det != 0.0) {

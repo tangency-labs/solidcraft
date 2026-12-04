@@ -1375,7 +1375,6 @@
   "dialog.dimension_insert_hint": "Faga dobre clic noutra cota de control para inserir o seu nome",
   "dialog.dimension_name": "Cota: {name}",
   "dialog.edit_title": "EDITAR {title}",
-  "dialog.no_shown_body": "Non hai ningún corpo visible para modificar: mostra un ou escolle Corpo novo",
   "dialog.pattern_sketch_not_object": "Escolle corpos ou operacións: un bosquexo non é ningunha das dúas cousas. Repite as súas curvas co Patrón ou a Simetría do propio bosquexo, ou extrúeo primeiro.",
   "dialog.right_click_pick": "Selecciona primeiro {input}",
   "dialog.select": "↖ Seleccionar",

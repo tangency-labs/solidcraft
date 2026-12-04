@@ -189,7 +189,7 @@ use super::taylor_model::Tm;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
-pub(crate) use crate::geom::nurbs_enclosure::{
+pub use crate::geom::nurbs_enclosure::{
     at1, below_continuity, knot_cuts, partials_hull, partials_over_piece, pw_at, Shift, IZ,
 };
 pub use crate::geom::nurbs_enclosure::{
@@ -1127,7 +1127,7 @@ fn back_to_the_end_off_the_axis(
 
 /// Whether `e` is the refusal of a foot past its face's domain end, which `gn_try!` passes on
 /// (the one failed evaluation that is not "nothing proved", #14284).
-pub(crate) fn is_foot_past_domain_end(e: &SolidError) -> bool {
+pub fn is_foot_past_domain_end(e: &SolidError) -> bool {
     matches!(e, SolidError::Failed(f) if matches!(f.reason, crate::error::Reason::FootPastDomainEnd { .. }))
 }
 

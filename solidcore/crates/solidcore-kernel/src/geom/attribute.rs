@@ -1463,7 +1463,7 @@ impl AttributeStore {
     ///
     /// # Errors
     /// `rekey`'s error (an object key with no name here), or a store that cannot grow.
-    pub(crate) fn absorb(
+    pub fn absorb(
         &mut self,
         source: AttributeStore,
         rekey: &dyn Fn(ObjectKey) -> Result<ObjectKey>,
@@ -1505,10 +1505,7 @@ impl AttributeStore {
     ///
     /// # Errors
     /// None in practice (every listed handle is live).
-    pub(crate) fn retain_rekeyed(
-        &mut self,
-        keep: &dyn Fn(ObjectKey) -> Option<ObjectKey>,
-    ) -> Result<()> {
+    pub fn retain_rekeyed(&mut self, keep: &dyn Fn(ObjectKey) -> Option<ObjectKey>) -> Result<()> {
         let gone: Vec<ObjectKey> = self
             .lists
             .keys()
@@ -1534,7 +1531,7 @@ impl AttributeStore {
     /// that outlived its users, or one only another store's objects held), so a store
     /// handed to one body carries that body's attributes alone. Handles stay valid: a
     /// deleted slot is never reused.
-    pub(crate) fn retain_listed(&mut self) {
+    pub fn retain_listed(&mut self) {
         let mut listed = vec![false; self.slots.len()];
         for h in self.lists.values().flatten() {
             if let Some(flag) = listed.get_mut(h.index()) {

@@ -1695,6 +1695,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("name_cell_with_hint", "dialog:cell:Width", Some("dialog:cell:Width"), |ui, _| {
         name_cell_with_hint(ui, "Width", false, "Double-click to rename");
     }),
+    element!("value_cell_with_tooltip", "dialog:report:value_tip", Some("dialog:report:value_tip"), |ui, _| {
+        value_cell_with_tooltip(ui, "80.0000", "value_tip", false, "80.0000 mm");
+    }),
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
     }),
@@ -1859,11 +1862,12 @@ pub const ELEMENTS: &[Element] = &[
                     current: "One",
                     current_value: "one",
                     hint: "Search",
-                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None }],
+                    choices: &[SearchChoice { value: "one", label: "One", tip: "", group: None, ..Default::default() }],
                     custom: true,
                     note: None,
                     open_group: None,
                     enabled: true,
+                    ..Default::default()
                 },
             );
         });

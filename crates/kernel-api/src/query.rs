@@ -91,6 +91,12 @@ pub trait Queries: Backend {
     fn query_face_uv(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]>;
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
     fn query_face_normal(&self, query: &Self::Query<'_>, f: usize, uv: [f64; 2]) -> Option<Vec3>;
+    /// Whether `uv` lies inside face `f`'s loops, decided exactly in its parameters; `None` where
+    /// its loops can't be read.
+    fn query_face_holds(&self, query: &Self::Query<'_>, f: usize, uv: [f64; 2]) -> Option<bool>;
+    /// The box in face `f`'s parameters round its edge loops, `[[u0, u1], [v0, v1]]`, within its
+    /// domain: its domain where it has no edge loop, `None` where a loop can't be read.
+    fn query_face_trim_extent(&self, query: &Self::Query<'_>, f: usize) -> Option<[[f64; 2]; 2]>;
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     fn query_face_contains(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> bool;
@@ -109,6 +115,12 @@ pub trait Queries: Backend {
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+
+    /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
+    /// shell's `forward` is about the face's surface, so the side the form is used on is
+    /// `forward != turns`. `Some(false)` for a face without a form or whose form is its
+    /// geometry (a blend, a sweep); `None` where the form does not evaluate.
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool>;
 
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;

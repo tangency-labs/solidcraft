@@ -51,7 +51,7 @@ fn borrow_conflict(_: impl core::fmt::Debug) -> SolidError {
     SolidError::invalid_input(OP, "recursive topology borrow during ray solve")
 }
 
-pub(crate) fn solve_mutable_ray(
+pub fn solve_mutable_ray(
     k: &Kernel,
     brep: &mut Brep,
     identity: &BrepIdentity<'_>,
@@ -63,7 +63,8 @@ pub(crate) fn solve_mutable_ray(
     TopologySolver::shape_point_solve(k, &objects, shape, point, options)
 }
 
-pub(crate) fn solve_mutable_brep_point(
+/// The solutions of `point` against the live B-rep `brep`, its face caches read from and kept in `cache`.
+pub fn solve_mutable_brep_point(
     k: &Kernel,
     brep: &mut Brep,
     identity: &BrepIdentity<'_>,
@@ -79,7 +80,7 @@ pub(crate) fn solve_mutable_brep_point(
 /// solves of the same B-rep (made in the same kernel and editing state), which it
 /// keeps for the next: upstream's `smsurf_GetSurfaceCache` finds a face surface's
 /// cache made by an earlier ray fire, so each face's cache is made once.
-pub(crate) fn solve_mutable_brep_point_kept(
+pub fn solve_mutable_brep_point_kept(
     k: &Kernel,
     brep: &mut Brep,
     identity: &BrepIdentity<'_>,
@@ -149,7 +150,7 @@ impl FaceCacheKey {
 /// is made again after the B-rep is edited; never global. A solve takes the caches
 /// and hands them back, so a solve nested in another (on the same holder) starts
 /// without them, as before.
-pub(crate) struct KeptFaceCaches {
+pub struct KeptFaceCaches {
     kept: Cell<Option<(FaceCacheKey, FaceCaches)>>,
     /// How many face cache trees the solves built (a measure only; no result reads it).
     builds: Cell<usize>,
@@ -188,7 +189,7 @@ impl KeptFaceCaches {
 
     /// Runs `f` with a [`BrepFaceServices`] seeded from the kept face caches for `(k, brep)`
     /// and puts the updated caches back afterwards.
-    pub(crate) fn with_services<T>(
+    pub fn with_services<T>(
         &self,
         k: &Kernel,
         brep: &mut Brep,
@@ -208,7 +209,7 @@ impl KeptFaceCaches {
     }
 
     /// Classifies `uv` on `face` using the kept face cache if present under `(k, brep)`.
-    pub(crate) fn point_classify(
+    pub fn point_classify(
         &self,
         k: &Kernel,
         brep: &mut Brep,

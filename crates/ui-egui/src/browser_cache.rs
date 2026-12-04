@@ -127,12 +127,12 @@ impl Cache {
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
-        if std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc))
-            && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state))
-            && self.sketch == app.session.active_sketch
+        if self.sketch == app.session.active_sketch
             && self.colors == colors
             && self.language == language
             && self.project_link_tools == app.ui.project_link_tools
+            && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
+                || self.follow_body_rename(app, &state))
         {
             // A Save As can move the design to a new file without changing the document;
             // the top row follows the file's name (#7267).
@@ -174,6 +174,36 @@ impl Cache {
         self.colors = colors;
         self.language = language;
         self.project_link_tools = app.ui.project_link_tools;
+    }
+
+    fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {
+        let Some(change) = app.session.body_name_change().filter(|change| self.sketch.is_none() && change.follows(&self.doc, &self.model)) else {
+            return false;
+        };
+        if let Some(name) = self.root_bodies.iter_mut().find(|name| **name == change.old) {
+            name.clone_from(&change.new);
+        }
+        if change.component == 0 {
+            if let Some(bodies) = self.root.folders.first_mut() {
+                *bodies = None;
+            }
+        } else {
+            for node in self.occurrences.values_mut() {
+                if node.component == change.component
+                    && let Some(bodies) = node.folders.first_mut()
+                {
+                    *bodies = None;
+                }
+                for name in node.hover_bodies.iter_mut().flatten() {
+                    if let Some(new) = change.placed_names.get(name) {
+                        name.clone_from(new);
+                    }
+                }
+            }
+        }
+        self.doc = Arc::downgrade(&app.session.doc);
+        self.model = Arc::downgrade(state);
+        true
     }
 
     fn children(&self, app: &SolveApp, component: u64, path: &[u64], remaining: usize) -> Vec<Vec<u64>> {

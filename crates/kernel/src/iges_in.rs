@@ -499,6 +499,14 @@ impl<'a> Tr<'a> {
             self.warnings.push(s);
         }
     }
+    /// An entity as a warning names it: its directory entry, type and form.
+    fn describe(&self, seq: usize) -> String {
+        match self.f.des.get(&seq) {
+            Some(d) => format!("DE {seq} (type {} form {})", d.typ, d.form),
+            None => format!("DE {seq}"),
+        }
+    }
+
     fn de(&self, seq: i64) -> R<&'a De> {
         let f = self.f;
         usize::try_from(seq).ok().and_then(|s| f.des.get(&s)).ok_or_else(|| format!("missing entity {seq}"))
@@ -1413,7 +1421,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
                 }
                 solids.insert(s, id);
             }
-            Err(e) => t.warn(format!("solid {name}: not read: {e}")),
+            Err(e) => t.warn(format!("solid {name}, {}: not read: {e}", t.describe(s))),
         }
     }
     assembly.write(&mut t, &seqs, &solids, &mut styles, ctx)?;
@@ -1462,7 +1470,7 @@ fn sew_surfaces(
         }
         match trimmed(t, sw.tol, seq as i64) {
             Ok(face) => drafts.push(face),
-            Err(e) => t.warn(format!("surface {seq}: not read: {e}")),
+            Err(e) => t.warn(format!("surface {}: not read: {e}", t.describe(seq))),
         }
     }
     faces.extend(sew(t, sw, drafts));
@@ -1908,4 +1916,4 @@ pub fn iges_import(text: &str) -> crate::Result<crate::StepImport> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

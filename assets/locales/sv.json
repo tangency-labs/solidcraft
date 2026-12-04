@@ -1374,7 +1374,6 @@
   "dialog.dimension_insert_hint": "Klicka på ett annat styrande mått för att infoga dess namn",
   "dialog.dimension_name": "Mått: {name}",
   "dialog.edit_title": "REDIGERA {title}",
-  "dialog.no_shown_body": "Ingen synlig kropp att ändra: visa en, eller välj Ny kropp",
   "dialog.pattern_sketch_not_object": "Välj kroppar eller funktioner: en skiss är ingetdera. Upprepa dess kurvor med skissens egna Mönster eller Spegla, eller extrudera den först.",
   "dialog.right_click_pick": "Markera {input} först",
   "dialog.select": "↖ Markera",

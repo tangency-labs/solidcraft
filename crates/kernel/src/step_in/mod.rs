@@ -11,6 +11,7 @@ mod checks;
 pub mod p21;
 mod parallel;
 pub mod records;
+mod store;
 mod tessellated;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,6 +28,7 @@ pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
+pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
 /// it (it is used only when the file's representations hold nothing to read).
@@ -1806,7 +1808,21 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         return Ok(imp);
     }
     let _span = solidcraft_profile::span("import", "step.import");
-    StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()
+    // The same bytes read under the same settings by this build before, checked: taken as kept
+    // ([`store`]), not read again.
+    let stored = store::find(text, body_index, heal);
+    if let Some((store, stored_key)) = &stored
+        && let Some(imp) = store::load(store.as_ref(), stored_key)
+    {
+        let imp = Arc::new(imp);
+        remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
+        return Ok(imp);
+    }
+    let imp = StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()?;
+    if let Some((store, stored_key)) = stored {
+        store::keep_when_checked(store, stored_key, &imp);
+    }
+    Ok(imp)
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -1890,6 +1906,15 @@ pub(crate) mod recent_for_tests {
             return None;
         }
         Some(GATE.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Let go of every recent import ([`step_import_shared`]'s cache), so the next read of a text
+/// does not find it there: for tests of what a read finds elsewhere.
+#[doc(hidden)]
+pub fn forget_recent_step_imports() {
+    if let Ok(mut cache) = RECENT.lock() {
+        cache.clear();
     }
 }
 

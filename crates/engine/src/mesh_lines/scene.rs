@@ -509,9 +509,25 @@ fn is_reference(scene: &Scene, owner: Owner) -> bool {
     scene.placements.get(owner.placement as usize).is_some_and(|p| p.reference)
 }
 
+/// What finds a scene's lines whatever the view: its merge tolerance, and each mesh welded, with
+/// its triangles' tree and its edges' triangles. Views of one scene share it ([`drawing_from`]).
+pub(crate) struct Index {
+    eps: f64,
+    shared: Vec<Shared>,
+}
+
 /// The lines of `scene`'s placed meshes and of the `sketch` runs, seen from `view`.
 pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Drawing, Refused> {
     let start = Instant::now();
+    let index = index(scene, sketch)?;
+    let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut drawing = drawing_from(scene, &index, sketch, view)?;
+    drawing.projection_ms += indexed_ms;
+    Ok(drawing)
+}
+
+/// The [`Index`] of `scene` drawn with the `sketch` runs.
+pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
     let scale = scene
         .placements
         .iter()
@@ -526,7 +542,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     let eps = scale * 1e-8;
     // Indexed input can have many triangles but very few positions. Bound adjacency/sort
     // scratch space as well as the retained mesh bytes before starting parallel builders.
-    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangles.len()));
+    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangle_count()));
     if unique_triangles.is_none_or(|n| n > MAX_SHARED_TRIANGLES) {
         return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
     }
@@ -541,6 +557,13 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
+    Ok(Index { eps, shared })
+}
+
+/// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]).
+pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View) -> Result<Drawing, Refused> {
+    let start = Instant::now();
+    let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
     let progress = Stage::new("dxf_projection", scene.placements.len());
     let indexed: Vec<(usize, &Placement)> = scene.placements.iter().enumerate().collect();
@@ -581,7 +604,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
         for &(a, b, owner) in *chunk {
             let is_reference = owner.is_some_and(|o| is_reference(scene, o));
             let mut query = Query {
-                shared: &shared,
+                shared,
                 scene,
                 projected: &projected,
                 instances: &instances,
@@ -647,7 +670,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
             let mut covered = Coverage::default();
             if !part.on_top && !instances.nodes.is_empty() {
                 let mut query = Query {
-                    shared: &shared,
+                    shared,
                     scene,
                     projected: &projected,
                     instances: &instances,

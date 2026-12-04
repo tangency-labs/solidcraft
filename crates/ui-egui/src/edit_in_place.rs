@@ -389,7 +389,9 @@ pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
 }
 
 /// A refresh of the assembly at `assembly` that never finishes, for tests of what waits for it.
-#[cfg(test)]
+/// Only one test asks for it, and that test is `#[cfg(unix)]`, so on Windows nothing calls this
+/// and clippy denies the build.
+#[cfg(all(test, unix))]
 pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
     let (tx, done) = std::sync::mpsc::channel();
     std::mem::forget(tx);
@@ -595,7 +597,11 @@ pub(crate) fn tick(app: &mut SolveApp) {
     if app.edit_in_place.pending.is_some() && !app.file_load.busy() && app.network_prompt.is_none() && app.lock_prompts.is_empty() {
         app.edit_in_place.pending = None;
     }
-    let waiting = app.saving.is_some() || app.file_picker.is_some() || app.disk_prompt || app.tree.capture_prompt.is_some();
+    let waiting = app.saving.is_some()
+        || app.file_picker.is_some()
+        || app.disk_prompt
+        || app.tree.capture_prompt.is_some()
+        || app.edit_in_place.finish_after_save.as_deref().is_some_and(|part| crate::save_job::host_path_pending(app, part));
     if !waiting && let Some(part) = app.edit_in_place.finish_after_save.take() {
         let shown = app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &part));
         if shown && !app.session.is_dirty() {

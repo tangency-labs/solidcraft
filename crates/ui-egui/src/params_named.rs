@@ -889,8 +889,8 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             ui_kit::text(ui, &r.comment, ui_kit::Text::Hint("key_comment"));
             if r.read_only {
                 let shown = show_value(r);
-                let response = ui_kit::text(ui, &shown, ui_kit::Text::Value(&format!("key_value:{}", r.name), r.error.is_some()))
-                    .backing_on_hover_text(&r.expression);
+                let tip = if r.expression.is_empty() || r.expression == shown { shown.clone() } else { format!("{shown}\n{}", r.expression) };
+                let response = ui_kit::value_cell_with_tooltip(ui, &shown, &format!("key_value:{}", r.name), r.error.is_some(), &tip);
                 crate::scenario::publish_target(&format!("params:key:{}", r.name), response.rect);
                 return;
             }

@@ -107,6 +107,7 @@ pub(crate) struct Hits {
     holds: HashSet<Vec<u64>>,
     joints: HashSet<u64>,
     canvases: HashSet<u64>,
+    features: HashMap<Vec<u64>, HashSet<u64>>,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -133,6 +134,7 @@ impl Hits {
             holds: HashSet::new(),
             joints: HashSet::new(),
             canvases: HashSet::new(),
+            features: HashMap::new(),
         };
         for f in &search.found {
             for depth in 1..=f.path.len() {
@@ -154,6 +156,13 @@ impl Hits {
                 }
                 Kind::Canvas => {
                     hits.canvases.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::Feature => {
+                    hits.holds.insert(f.path.clone());
+                    if let Ok(id) = f.key.parse::<u64>() {
+                        hits.features.entry(f.path.clone()).or_default().insert(id);
+                    }
                     continue;
                 }
                 Kind::Body => 0,
@@ -217,6 +226,10 @@ impl Hits {
         self.search.found.iter().any(|f| matches!(&f.item, Some(Sel::Body { name }) if name == world))
     }
 
+    pub(crate) fn feature_ids(&self, path: &[u64]) -> Option<&HashSet<u64>> {
+        self.features.get(path)
+    }
+
     pub(crate) fn joint(&self, id: u64) -> bool {
         self.joints.contains(&id)
     }
@@ -265,6 +278,7 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
         Kind::Construction => doc.features.iter().any(|f| f.kind.is_construction()),
         Kind::Joint => !doc.assembly.joints.is_empty(),
         Kind::Canvas => !doc.canvases.is_empty(),
+        Kind::Feature => doc.features.iter().any(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()),
     };
     Kind::ALL.into_iter().filter(|k| has(*k) || app.tree.search.kinds.contains(k)).collect()
 }
@@ -277,6 +291,7 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Construction => tr!("ui.browser_search_construction"),
         Kind::Joint => tr!("ui.joints"),
         Kind::Canvas => tr!("ui.canvases"),
+        Kind::Feature => tr!("ui.features"),
     }
 }
 
@@ -321,6 +336,11 @@ pub(crate) fn header_field(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(crate) fn bar_shown(app: &SolveApp) -> bool {
     let search = &app.tree.search;
     !crate::render_workspace::active(app) && (search.shown || search.on())
+}
+
+/// Only this view filter gives the design history priority over text undo.
+pub(crate) fn field_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(egui::Id::unique("browser_search_field")))
 }
 
 /// The search box in `rect`, in @Nathan-Dane's design: the magnifier, the field, the filter of kinds

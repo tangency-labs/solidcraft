@@ -39,6 +39,10 @@ fn format_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["container", "json"]})
 }
 
+fn cache_level_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "integer", "minimum": 1, "maximum": 9})
+}
+
 fn compression_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["fast", "compact"]})
 }
@@ -63,6 +67,13 @@ pub struct SaveParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
@@ -115,6 +126,13 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]

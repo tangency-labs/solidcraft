@@ -1375,7 +1375,6 @@
   "dialog.dimension_insert_hint": "Klikk på et annet styrende mål for å sette inn navnet",
   "dialog.dimension_name": "Mål: {name}",
   "dialog.edit_title": "REDIGER {title}",
-  "dialog.no_shown_body": "Ingen synlig kropp å endre: vis en, eller velg Ny kropp",
   "dialog.pattern_sketch_not_object": "Velg kropper eller funksjoner: en skisse er ingen av delene. Gjenta kurvene med skissens eget Mønster eller Speil, eller ekstruder den først.",
   "dialog.select": "↖ Velg",
   "dialog.selected_count": "↖ {count} valgt",

@@ -117,6 +117,20 @@ impl<'a> Query<'a> {
         kernel().query_face_normal(&self.form, f, uv)
     }
 
+    /// Whether `uv` lies inside face `f`'s loops, decided exactly in its parameters; `None` where
+    /// its loops can't be read.
+    #[must_use]
+    pub fn face_holds(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        kernel().query_face_holds(&self.form, f, uv)
+    }
+
+    /// The box in face `f`'s parameters round its edge loops, `[[u0, u1], [v0, v1]]`, within its
+    /// domain: its domain where it has no edge loop, `None` where a loop can't be read.
+    #[must_use]
+    pub fn face_trim_extent(&self, f: usize) -> Option<[[f64; 2]; 2]> {
+        kernel().query_face_trim_extent(&self.form, f)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]
@@ -188,6 +202,14 @@ impl FaceSurface {
     pub fn closest_point(&self, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
         kernel().face_surface_closest(&self.form, p, guess)
     }
+}
+
+/// Whether face `face` of `record` has a NURBS form that turns its normal against the face's own
+/// (a shell's side is then read `forward != turns`). `Some(false)` without a form; `None` where
+/// the form does not evaluate or the record has no such face.
+#[must_use]
+pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
+    kernel().face_form_turns(record.faces.get(face)?)
 }
 
 #[cfg(test)]

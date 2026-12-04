@@ -1374,7 +1374,6 @@
   "dialog.dimension_insert_hint": "Klik dimensi pemacu lain untuk menyisip namanya",
   "dialog.dimension_name": "Dimensi: {name}",
   "dialog.edit_title": "SUNTING {title}",
-  "dialog.no_shown_body": "Tiada jasad dipaparkan untuk diubah: paparkan satu, atau pilih Jasad Baharu",
   "dialog.pattern_sketch_not_object": "Pilih jasad atau ciri: lakaran bukan kedua-duanya. Ulang lengkungnya dengan Corak atau Cermin milik lakaran itu sendiri, atau semperit dahulu.",
   "dialog.right_click_pick": "Pilih {input} dahulu",
   "dialog.select": "↖ Pilih",
