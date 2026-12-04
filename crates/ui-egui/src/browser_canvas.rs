@@ -27,6 +27,8 @@ pub(crate) struct TraceState {
     next_pick: u64,
     focus_revision: u64,
     resolution: u32,
+    wheel_remainder: f64,
+    wheel_last: Option<(f64, f64)>,
     preview: Arc<Mutex<TracePreview>>,
 }
 
@@ -40,6 +42,8 @@ impl Default for TraceState {
             next_pick: 0,
             focus_revision: 0,
             resolution: PreparedTrace::SOURCE_RESOLUTION,
+            wheel_remainder: 0.0,
+            wheel_last: None,
             preview: Default::default(),
         }
     }
@@ -329,6 +333,7 @@ fn apply_selection(
         })
     };
 
+    reset_wheel(panel);
     panel.points = selection.regions.iter().map(|region| region.0).collect();
     panel.trace_state.tolerances = selection.regions.iter().map(|region| region.1).collect();
     panel.trace_state.active = active;
@@ -949,6 +954,7 @@ fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
 }
 
 fn activate(panel: &mut crate::browser::CanvasPanel, i: usize) {
+    reset_wheel(panel);
     if i < panel.points.len() {
         panel.trace_state.focus_revision = panel.trace_state.focus_revision.wrapping_add(1);
         panel.trace_state.active = Some(i);
@@ -1188,6 +1194,123 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
 }
 
 /// In seconds per normalised notch: slower movement stays at one hundredth.
+const FINE_WHEEL_INTERVAL: f64 = 0.35;
+
+fn reset_wheel(panel: &mut crate::browser::CanvasPanel) {
+    panel.trace_state.wheel_remainder = 0.0;
+    panel.trace_state.wheel_last = None;
+}
+
+fn wheel_gain(previous: Option<(f64, f64)>, notches: f64, now: f64) -> f64 {
+    let Some((last, direction)) = previous else { return 1.0 };
+    let elapsed = now - last;
+    if !now.is_finite() || !notches.is_finite() || notches == 0.0 || elapsed <= 0.0 || elapsed >= FINE_WHEEL_INTERVAL || direction != notches.signum()
+    {
+        return 1.0;
+    }
+    let rate = FINE_WHEEL_INTERVAL * notches.abs() / elapsed;
+    (rate * rate).clamp(1.0, 500.0)
+}
+
+fn accelerated_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64, now: f64) {
+    if !notches.is_finite() || !now.is_finite() || notches == 0.0 {
+        return;
+    }
+    let previous = panel.trace_state.wheel_last;
+    let gain = wheel_gain(previous, notches, now);
+    if previous.is_none_or(|(last, direction)| now <= last || now - last >= FINE_WHEEL_INTERVAL || direction != notches.signum()) {
+        panel.trace_state.wheel_remainder = 0.0;
+    }
+    panel.trace_state.wheel_last = Some((now, notches.signum()));
+    step_tolerance(panel, notches * gain);
+}
+
+/// The image owns this modifier wheel; other wheels retain normal navigation.
+pub(crate) fn tolerance_wheel(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) {
+    let platform = crate::tool_modifiers::Platform::of(ui.ctx());
+    let matches = |modifiers| {
+        crate::tool_modifiers::resolve(
+            &[crate::tool_modifiers::Scope::CanvasTrace],
+            None,
+            crate::tool_modifiers::Held::new(modifiers, platform),
+            crate::tool_modifiers::Trigger::Live,
+        )
+        .contains(crate::tool_modifiers::ModAction::TraceTolerance)
+    };
+    let (now, held) = ui.input(|input| (input.time, matches(input.modifiers)));
+    if let Some(panel) = app.tree.canvas_panel.as_mut()
+        && (!held || panel.trace_state.wheel_last.is_some_and(|(last, _)| !now.is_finite() || now < last || now - last >= FINE_WHEEL_INTERVAL))
+    {
+        reset_wheel(panel);
+    }
+    let pending = crate::navigation::modifier_wheel_pending(ui.ctx(), matches);
+    if !pending && app.tree.canvas_panel.as_ref().is_none_or(|p| p.trace_state.wheel_last.is_none()) {
+        return;
+    }
+    let owns_image = (|| {
+        if !ui.is_enabled() {
+            return None;
+        }
+        let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.trace_state.active.is_some())?;
+        let point = ui.ctx().pointer_hover_pos().filter(|p| {
+            rect.contains(*p)
+                && response.contains_pointer()
+                && !crate::shell::covered(app, *p)
+                && ui.ctx().widget_hits_at(*p).drag.is_some_and(|widget| widget.id == response.id)
+        })?;
+        let canvas = app.session.doc.canvases.iter().find(|c| c.id == panel.canvas && c.visible && c.opacity > 0.0)?;
+        if app.session.folder_hidden(crate::browser::CANVASES) {
+            return None;
+        }
+        canvas_point(app, canvas, &crate::viewport::projection(app, rect), point, true)
+    })()
+    .is_some();
+    if !owns_image {
+        if let Some(panel) = app.tree.canvas_panel.as_mut() {
+            reset_wheel(panel);
+        }
+        return;
+    }
+    if !pending {
+        return;
+    }
+    let notches = crate::navigation::modifier_wheel(ui.ctx(), rect.height(), matches);
+    // egui keeps a smoothed tail after this frame's raw events are consumed.
+    // The shared camera path already supports ignoring that tail until idle.
+    app.viewport.wheel_zoom_raw_until_idle = true;
+    let Some(panel) = app.tree.canvas_panel.as_mut() else { return };
+    if tracing(panel) || !panel.trace_state.picks.is_empty() {
+        reset_wheel(panel);
+        return;
+    }
+    accelerated_tolerance(panel, notches, now);
+    if !held {
+        reset_wheel(panel);
+    }
+    ui.ctx().request_repaint();
+}
+
+fn step_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64) {
+    if !notches.is_finite() {
+        return;
+    }
+    let Some(index) = panel.trace_state.active else { return };
+    let Some(tolerance) = panel.trace_state.tolerances.get_mut(index) else { return };
+    panel.trace_state.wheel_remainder += notches.clamp(-10000.0, 10000.0);
+    let rounded = panel.trace_state.wheel_remainder.round();
+    if (panel.trace_state.wheel_remainder - rounded).abs() < 1e-9 {
+        panel.trace_state.wheel_remainder = rounded;
+    }
+    let steps = panel.trace_state.wheel_remainder.trunc();
+    panel.trace_state.wheel_remainder -= steps;
+    if steps != 0.0 {
+        let base = finite_tolerance(panel.tolerance);
+        *tolerance = (base + steps / 100.0).clamp(0.0, 100.0);
+        panel.tolerance = *tolerance;
+        store_shared_tolerance(panel);
+    }
+}
+
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
 pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, allow_toggle: bool) -> bool {
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
@@ -2511,5 +2634,111 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.features.is_empty());
         assert_eq!(h.app.session.doc.canvases.len(), 1);
+    }
+    #[test]
+    fn canvas_trace_alt_wheel_changes_tolerance_without_zooming() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.smooth_wheel_zoom = true;
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let id = canvas(&mut h);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, id);
+        panel.points = vec![[-20.0, 0.0], [20.0, 0.0]];
+        panel.trace_state.tolerances = vec![3.9, 20.125];
+        super::activate(&mut panel, 0);
+        h.app.tree.canvas_panel = Some(panel);
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2 - 1e-6;
+        h.app.cam.distance = 150.0;
+        h.frames(6);
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let point = proj.to_screen(solidcore_record::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(point)]);
+        let distance = h.app.cam.distance;
+        let wheel = |modifiers| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            modifiers,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with_modifiers(vec![wheel(egui::Modifiers::ALT)], egui::Modifiers::ALT);
+        assert_eq!(h.app.cam.distance, distance, "tolerance wheel must not also zoom");
+        let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
+        assert!((values[0] - 3.91).abs() < 1e-12);
+        assert_eq!(values[1], 20.125);
+        h.frames(30);
+        assert_eq!(h.app.cam.distance, distance, "consumed tolerance wheel must not leave a smooth zoom tail");
+        h.frame_with_modifiers(vec![wheel(egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        assert_ne!(h.app.cam.distance, distance, "ordinary wheel still zooms");
+        let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
+        assert!((values[0] - 3.91).abs() < 1e-12);
+        assert_eq!(values[1], 20.125);
+    }
+
+    #[test]
+    fn canvas_trace_wheel_accelerates_then_immediately_returns_to_fine_steps() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        panel.trace_state.tolerances = vec![3.9, 20.0];
+        super::activate(&mut panel, 0);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.0);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.05);
+        assert!((panel.tolerance - 4.4).abs() < 1e-12);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.55);
+        assert!((panel.tolerance - 4.41).abs() < 1e-12, "slowing down must immediately restore fine adjustment");
+        super::accelerated_tolerance(&mut panel, -1.0, 1.56);
+        assert!((panel.tolerance - 4.4).abs() < 1e-12, "reversing direction starts fine");
+        assert_eq!(panel.trace_state.tolerances[1], 20.0);
+        super::activate(&mut panel, 1);
+        assert!(panel.trace_state.wheel_last.is_none());
+        super::accelerated_tolerance(&mut panel, 1.0, 1.57);
+        assert!((panel.tolerance - 20.01).abs() < 1e-12, "speed must not follow another region");
+        super::reset_wheel(&mut panel);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.58);
+        assert!((panel.tolerance - 20.02).abs() < 1e-12, "leaving/re-entering restarts fine");
+    }
+
+    #[test]
+    fn canvas_trace_wheel_gain_is_bounded_and_time_based() {
+        assert_eq!(super::wheel_gain(None, 1.0, 1.0), 1.0);
+        assert!((super::wheel_gain(Some((1.0, 1.0)), 1.0, 1.05) - 49.0).abs() < 1e-9);
+        assert!((super::wheel_gain(Some((1.0, 1.0)), 0.5, 1.025) - 49.0).abs() < 1e-9);
+        assert_eq!(super::wheel_gain(Some((1.0, 1.0)), 1.0, 1.00001), 500.0);
+        for now in [0.0, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(super::wheel_gain(Some((1.0, 1.0)), 1.0, now), 1.0);
+        }
+        assert_eq!(super::wheel_gain(Some((1.0, 1.0)), -1.0, 1.05), 1.0);
+    }
+
+    #[test]
+    fn canvas_trace_wheel_steps_hundredths_only_on_the_active_region() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        panel.trace_state.tolerances = vec![3.9, 20.125];
+        super::activate(&mut panel, 0);
+        super::step_tolerance(&mut panel, 1.0);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
+        assert!((panel.trace_state.tolerances[0] - 3.91).abs() < 1e-12);
+        assert_eq!(panel.trace_state.tolerances[1], 20.125);
+        super::step_tolerance(&mut panel, -1.0);
+        assert!((panel.tolerance - 3.9).abs() < 1e-12);
+        super::step_tolerance(&mut panel, 0.5);
+        assert!((panel.tolerance - 3.9).abs() < 1e-12);
+        super::activate(&mut panel, 1);
+        super::step_tolerance(&mut panel, 0.5);
+        assert_eq!(panel.tolerance, 20.125, "fractional movement must not follow another region");
+        super::step_tolerance(&mut panel, 0.5);
+        assert!((panel.tolerance - 20.135).abs() < 1e-12);
+        super::step_tolerance(&mut panel, f64::NAN);
+        assert!((panel.tolerance - 20.135).abs() < 1e-12);
+        super::step_tolerance(&mut panel, 10000.0);
+        assert_eq!(panel.tolerance, 100.0);
+        super::step_tolerance(&mut panel, -10000.0);
+        assert_eq!(panel.tolerance, 0.0);
     }
 }

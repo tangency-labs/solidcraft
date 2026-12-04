@@ -435,6 +435,44 @@ pub(crate) fn axis_wheel(ctx: &egui::Context, page_height: f32) -> (f32, f32, f3
     (zoom, sideways, pinch)
 }
 
+/// Whether a tool has a matching vertical wheel event, without consuming camera input.
+pub(crate) fn modifier_wheel_pending(ctx: &egui::Context, matches: impl Fn(egui::Modifiers) -> bool) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(event,
+        egui::Event::MouseWheel { delta, modifiers, phase: egui::TouchPhase::Move, .. }
+            if delta.y.is_finite() && delta.y != 0.0 && matches(*modifiers))
+        })
+    })
+}
+
+/// A tool's modifier wheel in line-sized notches, consumed before camera navigation.
+/// Keep unrelated wheel events and gesture boundaries available to their existing owners.
+pub(crate) fn modifier_wheel(ctx: &egui::Context, page_height: f32, matches: impl Fn(egui::Modifiers) -> bool) -> f64 {
+    let options = ctx.options(|o| o.input_options);
+    let mut notches = 0.0_f64;
+    let mut consumed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::MouseWheel { unit, delta, modifiers, phase: egui::TouchPhase::Move, .. } = event else { return true };
+            if !matches(*modifiers) || !delta.y.is_finite() || delta.y == 0.0 {
+                return true;
+            }
+            let points = wheel_points(*unit, *delta, options, page_height).y;
+            if !points.is_finite() {
+                return true;
+            }
+            notches += f64::from(points) / f64::from(options.line_scroll_speed.max(1.0));
+            consumed = true;
+            false
+        });
+        if consumed {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+    });
+    if notches.is_finite() { notches.clamp(-10000.0, 10000.0) } else { 0.0 }
+}
+
 /// Give this frame's wheel to the widget under the pointer that uses it itself (a value field
 /// stepping its number, `value_step`): no scroll area or camera under it moves as well. A
 /// gesture's `Start` and `End` stay, with nothing to scroll: the camera follows the bracket
@@ -2448,6 +2486,44 @@ fn orbit_camera_styled(app: &mut SolveApp, dx: f64, dy: f64, free_style: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canvas_trace_modifier_wheel_normalises_notches_and_keeps_other_events() {
+        use egui::vec2;
+        let ctx = egui::Context::default();
+        let speed = ctx.options(|o| o.input_options.line_scroll_speed);
+        let event = |unit, delta, modifiers| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit,
+            delta,
+            modifiers,
+            phase: egui::TouchPhase::Move,
+        };
+        let raw = egui::RawInput {
+            events: vec![
+                event(egui::MouseWheelUnit::Line, vec2(0.0, 1.0), egui::Modifiers::ALT),
+                event(egui::MouseWheelUnit::Point, vec2(0.0, speed * 0.5), egui::Modifiers::ALT),
+                event(egui::MouseWheelUnit::Line, vec2(0.0, 2.0), egui::Modifiers::NONE),
+                event(egui::MouseWheelUnit::Line, vec2(1.0, 0.0), egui::Modifiers::ALT),
+                egui::Event::Zoom(1.2),
+            ],
+            ..Default::default()
+        };
+        let _ =
+            ctx.run_ui(raw, |ui| {
+                assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |m| m.matches_exact(egui::Modifiers::ALT)), 1.5);
+                ui.input(|i| {
+                    assert!(i.events.iter().any(
+                        |e| matches!(e, egui::Event::MouseWheel { delta, modifiers, .. } if *modifiers == egui::Modifiers::NONE && delta.y == 2.0)
+                    ));
+                    assert!(i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.x == 1.0 && delta.y == 0.0)));
+                    assert!(i.events.iter().any(|e| matches!(e, egui::Event::Zoom(f) if *f == 1.2)));
+                });
+            });
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |_| true), 0.0, "no smoothed replay");
+        });
+    }
+
     use solidcraft_engine::geom::prelude::*;
     use solidcraft_ui_kit::panel_scroll_offset;
 

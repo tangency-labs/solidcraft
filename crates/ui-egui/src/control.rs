@@ -1924,8 +1924,9 @@ fn ui_scroll(app: &mut SolveApp, ctx: &egui::Context, q: params::Scroll) -> Outc
     if !delta.is_finite() {
         return err("x, y and delta must fit finite screen coordinates");
     }
-    let modifiers = if ctrl { egui::Modifiers::CTRL } else { Default::default() };
-    let explicit = q.ctrl.is_some();
+    let mut modifiers = if ctrl { egui::Modifiers::CTRL } else { Default::default() };
+    modifiers.alt = q.alt.unwrap_or(false);
+    let explicit = q.ctrl.is_some() || q.alt.is_some();
     app.synthetic.push(egui::Event::PointerMoved(at));
     if explicit {
         app.synthetic.push(egui::Event::ModifiersChanged(modifiers));
@@ -1937,7 +1938,7 @@ fn ui_scroll(app: &mut SolveApp, ctx: &egui::Context, q: params::Scroll) -> Outc
         modifiers,
         phase: egui::TouchPhase::Move,
     });
-    if explicit {
+    if explicit && !q.hold_modifiers {
         app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     }
     ok(Value::Null)
@@ -3942,6 +3943,29 @@ pub(crate) mod tests {
         assert!((delta.y * ctx.options(|o| o.input_options.line_scroll_speed) - 40.0).abs() < 1e-3, "lines land on the same points: {delta:?}");
         assert!(!modifiers.matches_any(egui::Modifiers::COMMAND), "no modifier without ctrl");
         assert!(app.synthetic.is_empty());
+    }
+
+    #[test]
+    fn canvas_trace_control_scroll_can_hold_alt_for_a_continuous_gesture() {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        let ctx = crate::fonts::test_context();
+        for hold in [false, true] {
+            let (request, _) = ControlRequest::new("ui.scroll", json!({"x":200,"y":300,"delta":40,"alt":true,"hold_modifiers":hold}));
+            assert!(matches!(handle(&mut app, &ctx, &request), Outcome::Done(_)));
+            let mut events = Vec::new();
+            for _ in 0..4 {
+                let mut raw = egui::RawInput::default();
+                app.raw_input_hook(&mut raw);
+                events.extend(raw.events);
+            }
+            assert_eq!(
+                events.iter().filter(|e| matches!(e, egui::Event::MouseWheel { modifiers, .. } if modifiers.alt && !modifiers.ctrl)).count(),
+                1
+            );
+            let changes: Vec<_> = events.iter().filter_map(|e| if let egui::Event::ModifiersChanged(m) = e { Some(*m) } else { None }).collect();
+            assert_eq!(changes.last().copied(), Some(if hold { egui::Modifiers::ALT } else { egui::Modifiers::NONE }));
+            assert!(app.synthetic.is_empty());
+        }
     }
 
     #[test]
