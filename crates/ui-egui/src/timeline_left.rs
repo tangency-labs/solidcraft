@@ -329,10 +329,20 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
         if !items.is_empty() {
             items.push(Item::sep());
         }
+        let contents = folder_features(app, &selected_groups);
+        // Roll the history marker to the end of the folders: after the last feature they hold, in
+        // timeline order, as a feature row's Roll Back Here rolls to after its own feature
+        // (#25954). A folder of joints alone has no feature to stop after. The feature menu is
+        // left out: it already offers Roll Back Here for the feature it was opened on.
+        if !feature_menu {
+            let roll = Item::action("ui.history.rollFolderBack", "Roll Back Here", "rollback")
+                .on_if(!contents.is_empty())
+                .with(json!({"groups":selected_groups}));
+            items.push(roll);
+        }
         let mut remove = Item::action("ui.history.deleteFolders", "Delete Selected Folders", "delete").with(json!({"groups":selected_groups}));
         remove.tip = Some(tr!("timeline.delete_folders_tip").to_string());
         items.push(remove);
-        let contents = folder_features(app, &selected_groups);
         let joints = folder_joints(app, &selected_groups);
         let has_contents = !contents.is_empty() || !joints.is_empty();
         let all_suppressed = has_contents
@@ -374,6 +384,15 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
         }
         "ui.history.removeFromFolder" => {
             let _ = app.run("timeline.move_to_group", p.clone());
+        }
+        "ui.history.rollFolderBack" => {
+            // The last feature the folders and the folders nested in them hold, which is the last
+            // one in timeline order: `timeline.roll_to` keeps that feature and everything before it
+            // active.
+            let groups = ids("groups");
+            if let Some(last) = folder_features(app, &groups).last().copied() {
+                let _ = app.run_heavy("timeline.roll_to", json!({"feature": last}));
+            }
         }
         "ui.history.deleteFolders" => {
             let _ = app.run("timeline.ungroup", p.clone());
@@ -1845,6 +1864,50 @@ mod tests {
         harness.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(harness.app.session.doc.features.len(), 3);
         assert_eq!(harness.app.session.doc.timeline_groups.len(), 2, "one undo step");
+    }
+
+    /// A folder's menu rolls the history marker to the end of the folder, as a feature row's Roll
+    /// Back Here rolls to its own feature: what the folder and the folders nested in it hold stays
+    /// active, and everything after it is rolled back (#25954).
+    #[test]
+    fn folder_menu_rolls_the_history_marker_to_the_end_of_the_folder() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for (name, x) in [("Stock", 0), ("Inside", 20), ("Nested", 40), ("Later", 60)] {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name});
+            harness.app.run("solid.box", params).unwrap();
+        }
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Nested"]})).unwrap()["group"].as_u64().unwrap();
+        harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Inside"], "parent": outer})).unwrap();
+        harness.frames(4);
+        let drawn = |harness: &Harness| harness.app.session.model.state().bodies.len();
+        assert_eq!(drawn(&harness), 4, "the whole history is active to start with");
+
+        // The nested folder holds one feature: the marker stops after it.
+        folder_menu(&mut harness, "Inner", "Roll Back Here");
+        assert_eq!(harness.app.session.doc.marker, Some(2), "the marker sits after the folder's feature");
+        assert_eq!(drawn(&harness), 2);
+
+        // The outer folder holds its own feature and the nested one, so it ends later: the last
+        // feature in the history, not the last one grouped.
+        folder_menu(&mut harness, "Outer", "Roll Back Here");
+        assert_eq!(harness.app.session.doc.marker, Some(3));
+        assert_eq!(drawn(&harness), 3);
+    }
+
+    /// A folder of joints has no feature to stop after, so its menu's Roll Back Here is off.
+    #[test]
+    fn a_folder_of_joints_alone_cannot_roll_the_history_back() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        harness.app.run("component.create", json!({"name":"Part"})).unwrap();
+        let joint = harness.app.run("joint.as_built", json!({"type":"rigid", "a":0, "b":"Part", "name":"Glue"})).unwrap()["joint"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name":"Joints", "joints":[joint]})).unwrap()["group"].as_u64().unwrap();
+        harness.frames(4);
+        harness.app.tree.picked_timeline_groups = vec![group];
+        let groups = harness.app.session.doc.timeline_groups.clone();
+        let roll = selection_items(&harness.app, &groups, false).into_iter().find(|item| item.id == "ui.history.rollFolderBack");
+        assert!(roll.is_some_and(|item| !item.enabled), "a joint folder is not a place to roll back to");
     }
 
     /// When a feature outside the folder needs one inside, the delete asks first, and its Delete

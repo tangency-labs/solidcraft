@@ -87,6 +87,16 @@ impl Turn {
     }
 }
 
+/// Per-edge turn rule for [`Brep::blend_dropping_turns`]: at a two-round sharp-side-edge Turn
+/// corner, whichever blended edge carries the highest `group` chooses how the corner turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTurn {
+    /// How turns owned by this edge's group close.
+    pub turn: Turn,
+    /// Chronological precedence group (higher wins where two groups meet at one Turn corner).
+    pub group: u32,
+}
+
 /// The second side of [`Brep::chamfer_sides`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ChamferSecond {
@@ -271,6 +281,35 @@ impl Brep {
         r
     }
 
+    /// [`Brep::blend_dropping`] with per-edge turn overrides ([`EdgeTurn`]), one per entry of
+    /// `edges` (or empty to use `turn` for every edge).
+    pub fn blend_dropping_turns(
+        &self,
+        kind: Blend,
+        turn: Turn,
+        edge_turns: &[EdgeTurn],
+        edges: &[[f64; 3]],
+        sizes: &[f64],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_turns(self.core(), kind, turn, edge_turns, edges, sizes, tolerance).map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_turns",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                let turns: Vec<(&str, u32)> = edge_turns.iter().map(|t| (t.turn.word(), t.group)).collect();
+                json!({"kind": kind.word(), "turn": turn.word(), "edge_turns": turns,
+                    "edges": trace::picks(self, PickKind::Edge, edges, tolerance), "sizes": sizes})
+            },
+        );
+        r
+    }
+
     /// [`Brep::blend`] with corner setbacks: each of `corners` picks the vertex nearest it
     /// (within `tolerance`), a corner where every edge is blended, and that corner's patch starts
     /// `setbacks[j]` along each of its edges from the vertex (one distance per corner, as SMLib
@@ -394,6 +433,21 @@ impl Brep {
             };
             json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distance": distance, "second": second, "first": first})
         });
+        r
+    }
+
+    /// Round the nearest edges with a tangent conic between two face setbacks.
+    pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip).map(Brep::made_core);
+        trace::made(
+            "fillet_two_distances",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distances": distances, "flip": flip}),
+        );
         r
     }
 

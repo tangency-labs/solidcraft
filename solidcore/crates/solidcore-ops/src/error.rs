@@ -85,6 +85,8 @@ pub enum Error {
     WallFolds {
         /// The largest wall that works.
         largest: Option<f64>,
+        /// A point of the face where the fold is proved, when the kernel names one.
+        at: Option<[f64; 3]>,
     },
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
     /// edge): what it cannot.
@@ -1280,7 +1282,7 @@ impl std::fmt::Display for Error {
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
             ),
-            Error::WallFolds { largest } => write!(f, "the wall folds (largest {largest:?})"),
+            Error::WallFolds { largest, .. } => write!(f, "the wall folds (largest {largest:?})"),
             Error::CornerUnsupported { why, at } => {
                 write!(f, "a blend corner of this kind is not supported yet")?;
                 if let Some([x, y, z]) = at {
@@ -1542,6 +1544,7 @@ fn typed(e: SolidError) -> Error {
     }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
+        e @ SolidError::MeshTopology { .. } => Error::Mesh(e.to_string().into()),
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
         SolidError::NotFound { .. } => Error::Status(SM_ERR),
         SolidError::Degenerate { .. } => Error::Degenerate,

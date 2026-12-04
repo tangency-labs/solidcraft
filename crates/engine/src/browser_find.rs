@@ -1,7 +1,7 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, joints and canvases, as the browser
-//! lists them. The browser's search field and the `browser.find` command both use it, so they
-//! always agree.
+//! bodies, sketches, construction planes, axes and points, joints, canvases and features, as
+//! the browser lists them. The browser's search field and the `browser.find` command both use it,
+//! so they always agree.
 
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ const MAX_NAME_CHARS: usize = 4096;
 /// Placement paths are at most this deep (as in [`Session::occurrence_placement`]).
 const MAX_DEPTH: usize = 64;
 
-/// What a match is; ordered as the browser lists them ([`Kind::ALL`]).
+/// What a match is; ordered as the kind filter lists them ([`Kind::ALL`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -34,10 +34,11 @@ pub enum Kind {
     Construction,
     Joint,
     Canvas,
+    Feature,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas];
+    pub const ALL: [Kind; 7] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas, Kind::Feature];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -47,6 +48,7 @@ impl Kind {
             Kind::Construction => "construction",
             Kind::Joint => "joint",
             Kind::Canvas => "canvas",
+            Kind::Feature => "feature",
         }
     }
 
@@ -185,7 +187,7 @@ pub struct Search {
     /// browser's kind list shows them. Not part of `browser.find`'s reply.
     #[serde(skip)]
     #[schemars(skip)]
-    by_kind: [usize; 6],
+    by_kind: [usize; 7],
 }
 
 impl Search {
@@ -265,7 +267,7 @@ impl Walk<'_> {
         }
     }
 
-    /// A component's Bodies, Sketches and Construction folders, in the design itself or in one
+    /// A component's Bodies, Sketches, Construction and Features folders, in the design itself or in one
     /// placement of it (whose bodies have their own names in the world).
     fn folders(&mut self, component: u64, path: &[u64], placed: Option<&OccurrencePlacement>) {
         let s = self.s;
@@ -286,6 +288,11 @@ impl Walk<'_> {
                 self.hit(Kind::Sketch, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             } else if f.kind.is_construction() {
                 self.hit(Kind::Construction, &f.name, || (f.id.to_string(), Some(construction_sel(f))), path);
+            }
+        }
+        for f in s.doc.features.iter().take(before_marker).filter(|f| f.component == component) {
+            if !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction() {
+                self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             }
         }
     }

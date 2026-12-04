@@ -198,6 +198,21 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// An estimate of the heap the prepared body holds, its faces' trims counted: what keeping it
+    /// costs. Most of it is the trims' boundaries, sampled per face whatever the face's size.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.faces
+            .iter()
+            .map(|f| {
+                size_of::<FaceData>()
+                    + f.trim.heap_bytes()
+                    + f.group.capacity() * size_of::<usize>()
+            })
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(self.edges.capacity() * size_of::<EdgeData>())
+    }
+
     /// Leave the named record edges out of the drawing. Their surfaces still trim and occlude
     /// other lines. An omitted edge does not cover any coincident line.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
@@ -853,8 +868,11 @@ pub struct Stats {
     pub tracks: usize,
     /// Silhouette curves traced.
     pub silhouettes: usize,
-    /// Crossings of projected curves found.
+    /// Crossings of projected curves found. Where curves that lie on each other from end to end
+    /// close or stop is not among them.
     pub crossings: usize,
+    /// Pairs of chords of projected curves tested for a crossing, to find them.
+    pub crossing_tests: usize,
     /// Pieces drawn.
     pub pieces: usize,
     /// Pieces whose visibility is uncertain.
@@ -1358,7 +1376,7 @@ pub fn hidden_lines_on(
     }
     stats.phase_ms[0] = clock.lap();
     // 3. Crossings between projected curves (and each curve with itself).
-    stats.crossings = crossings(&mut tracks, &ctx)?;
+    (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx)?;
     // Faces left out (freeform or with an unsupported trim) draw no silhouettes to cut at, so
     // the curves are cut where they cross each such face's screen box instead, and below a
     // piece inside a box and behind its nearest point is uncertain: it may be hidden.
@@ -2495,16 +2513,116 @@ fn piece_geometry(
     }
 }
 
+/// A cell of the crossing grid holding more chords than this finds its pairs through a finer
+/// grid of its own ([`crossings`]): below it, testing every pair costs less than the grid.
+const CROWDED: usize = 32;
+/// The entries a crowded cell's finer grid holds at most, for each chord on it.
+const CROWD_ENTRIES: usize = 16;
+
 /// Finds where projected tracks cross or touch and records the split parameters on both.
-fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<usize, HlrError> {
+/// Says how many crossings it found, and how many pairs of chords it tested for one.
+fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<(usize, usize), HlrError> {
+    crossings_past(tracks, ctx, CROWDED, true)
+}
+
+/// [`crossings`], a cell holding more than `crowded` chords finding its pairs through a finer
+/// grid of its own, and with `together` no chord tested against a chord of another curve that
+/// lies on its own from end to end: the same splits whatever the two are, but for those at a
+/// curve's own ends, which the tests check against testing every pair of every cell.
+fn crossings_past(
+    tracks: &mut [Track],
+    ctx: &Ctx,
+    crowded: usize,
+    together: bool,
+) -> Result<(usize, usize), HlrError> {
     struct Seg {
         track: usize,
         i: usize,
         a: [f64; 2],
         b: [f64; 2],
+        lo: [f64; 2],
+        hi: [f64; 2],
         sag: f64,
+        straight: bool,
         /// The grid cells it was put in: first and last column and row.
         cells: [usize; 4],
+    }
+    /// The chords of one crowded cell on a finer grid of the cell's own (see [`CROWDED`]).
+    struct Crowd {
+        /// Per chord of the cell, by its place in the cell's list: the finer cells its box
+        /// covers (first and last column and row), or none for a chord that reaches into
+        /// another cell.
+        fine: Vec<Option<[usize; 4]>>,
+        /// The finer grid's cells per side.
+        m: usize,
+        /// Per finer cell, the places of the chords in it, ascending.
+        cells: Vec<Vec<usize>>,
+        /// The places of the chords that reach into another cell, ascending.
+        wide: Vec<usize>,
+    }
+    impl Crowd {
+        /// The places after `k` of the fine-cell chords that chord `k` must be tested against,
+        /// ascending, into `out`. Callers merge this with `&self.wide[wide_from..]` without
+        /// copying or re-sorting `self.wide`.
+        fn fine_partners(&self, k: usize, own: [usize; 4], out: &mut Vec<usize>) {
+            out.clear();
+            let single = own[0] == own[2] && own[1] == own[3];
+            for y in own[1]..=own[3] {
+                for x in own[0]..=own[2] {
+                    let Some(cell) = self.cells.get(y * self.m + x) else {
+                        continue;
+                    };
+                    let from = cell.partition_point(|l| *l <= k);
+                    for &l in cell.get(from..).unwrap_or_default() {
+                        // Two boxes sharing several finer cells meet in the first of them.
+                        if let Some(Some(other)) = self.fine.get(l) {
+                            if own[0].max(other[0]) == x && own[1].max(other[1]) == y {
+                                out.push(l);
+                            }
+                        }
+                    }
+                }
+            }
+            if !single && out.len() > 1 {
+                out.sort_unstable();
+            }
+        }
+
+        /// Whether chords `k` and `l` of the cell are tested against each other: one reaches
+        /// into another cell, or their boxes share a finer cell.
+        fn meets(&self, k: usize, l: usize) -> bool {
+            match (self.fine.get(k), self.fine.get(l)) {
+                (Some(Some(a)), Some(Some(b))) => {
+                    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+                }
+                _ => true,
+            }
+        }
+
+        /// How many places chord `k` is tested against, without allocating or sorting.
+        fn count(&self, k: usize, len: usize) -> usize {
+            let Some(Some(own)) = self.fine.get(k) else {
+                return len.saturating_sub(k + 1);
+            };
+            let mut n = 0usize;
+            for y in own[1]..=own[3] {
+                for x in own[0]..=own[2] {
+                    let Some(cell) = self.cells.get(y * self.m + x) else {
+                        continue;
+                    };
+                    let from = cell.partition_point(|l| *l <= k);
+                    for &l in cell.get(from..).unwrap_or_default() {
+                        if let Some(Some(other)) = self.fine.get(l) {
+                            if own[0].max(other[0]) == x && own[1].max(other[1]) == y {
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let from = self.wide.partition_point(|l| *l <= k);
+            n.saturating_add(self.wide.len().saturating_sub(from))
+        }
     }
     let mut segs = Vec::new();
     // Where each track's segments start in `segs`.
@@ -2512,26 +2630,30 @@ fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<usize, HlrError> {
     let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
     for (ti, t) in tracks.iter().enumerate() {
         first_seg.push(segs.len());
+        let straight = matches!(t.c3(), C3::Line { .. });
         for (i, w) in t.samples.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w.first(), w.get(1)) else {
                 continue;
             };
-            for p in [a.1, b.1] {
-                lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-                hi = [hi[0].max(p[0]), hi[1].max(p[1])];
-            }
+            let slo = [a.1[0].min(b.1[0]), a.1[1].min(b.1[1])];
+            let shi = [a.1[0].max(b.1[0]), a.1[1].max(b.1[1])];
+            lo = [lo[0].min(slo[0]), lo[1].min(slo[1])];
+            hi = [hi[0].max(shi[0]), hi[1].max(shi[1])];
             segs.push(Seg {
                 track: ti,
                 i,
                 a: a.1,
                 b: b.1,
+                lo: slo,
+                hi: shi,
                 sag: t.sags.get(i).copied().unwrap_or(0.),
+                straight,
                 cells: [0; 4],
             });
         }
     }
     if segs.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let n = ((segs.len() as f64).sqrt().ceil() as usize).clamp(1, 512);
     let cell = [
@@ -2568,14 +2690,309 @@ fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<usize, HlrError> {
             }
         }
     }
+    // A crowded cell's chords on a finer grid of its own. The grid's cells are sized from the
+    // number of chords over the whole scene, while a chord's length follows from its curve's
+    // sag: a small curved feature puts hundreds of chords in one cell, far shorter than the
+    // cell, and every pair of them was tested. Franklin's analysis of the uniform grid has the
+    // cost linear in the chords and their crossings when a cell is about a chord long, and
+    // leaves data that are denser in places to a hierarchy (W. R. Franklin, Adaptive grids for
+    // geometric operations, Auto-Carto 6). So the chords that lie wholly in a crowded cell are
+    // put on a grid of that cell alone, about a chord across, and two of them are tested only
+    // when their boxes share one of its cells. A box holds its chord grown by the chord's sag
+    // and the tolerance, as the scene's grid has it; two chords whose boxes are apart are
+    // farther apart than their sags and the tolerance together, so they neither cross, touch,
+    // coincide nor come within reach of each other's curves, and testing them found nothing.
+    let crowd_of = |x: usize, y: usize, cellv: &[usize]| -> Option<Crowd> {
+        if cellv.len() <= crowded {
+            return None;
+        }
+        let inside = |s: &Seg| s.cells == [x, y, x, y];
+        let count = cellv
+            .iter()
+            .filter(|i| segs.get(**i).is_some_and(inside))
+            .count();
+        let m = ((count as f64).sqrt().ceil() as usize).clamp(1, 256);
+        let origin = [lo[0] + x as f64 * cell[0], lo[1] + y as f64 * cell[1]];
+        let fine = [cell[0] / m as f64, cell[1] / m as f64];
+        let at = |p: [f64; 2]| -> (usize, usize) {
+            (
+                vec::clamp_to(((p[0] - origin[0]) / fine[0]).floor(), 0., (m - 1) as f64) as usize,
+                vec::clamp_to(((p[1] - origin[1]) / fine[1]).floor(), 0., (m - 1) as f64) as usize,
+            )
+        };
+        let mut crowd = Crowd {
+            fine: Vec::new(),
+            m,
+            cells: vec![Vec::new(); m * m],
+            wide: Vec::new(),
+        };
+        // The finer grid is worth its room only while a chord is about a finer cell long. Chords
+        // that each cover many finer cells (long ones lying on each other inside one cell) gain
+        // nothing from it and would fill it without bound: past this many entries the cell
+        // tests every pair, as it always did.
+        let most = count.saturating_mul(CROWD_ENTRIES);
+        let mut entries = 0usize;
+        for (k, i) in cellv.iter().enumerate() {
+            let own = segs.get(*i).filter(|s| inside(s)).map(|s| {
+                let g = s.sag + 1e-9 * ctx.scale;
+                let (a, b) = (
+                    at([s.a[0].min(s.b[0]) - g, s.a[1].min(s.b[1]) - g]),
+                    at([s.a[0].max(s.b[0]) + g, s.a[1].max(s.b[1]) + g]),
+                );
+                [a.0, a.1, b.0, b.1]
+            });
+            match own {
+                Some(own) => {
+                    entries = entries
+                        .saturating_add((own[2] - own[0] + 1).saturating_mul(own[3] - own[1] + 1));
+                    if entries > most {
+                        return None;
+                    }
+                    for fy in own[1]..=own[3] {
+                        for fx in own[0]..=own[2] {
+                            if let Some(c) = crowd.cells.get_mut(fy * m + fx) {
+                                c.push(k);
+                            }
+                        }
+                    }
+                }
+                None => crowd.wide.push(k),
+            }
+            crowd.fine.push(own);
+        }
+        Some(crowd)
+    };
+    // Curves that lie on each other from end to end, chord for chord: one part placed several
+    // times behind itself, a plate's top and bottom outlines seen from above, aligned holes
+    // seen along their axis. Two such curves cross nowhere in particular. Their chords either
+    // lie on each other, which is no crossing, or touch where both curves go on together,
+    // which is none either; what is left is where the curves end, and a curve is cut at its
+    // own ends anyway. So the chords of one such group are never tested against each other,
+    // only against the other curves, each for itself: K curves on each other cost K times
+    // one curve's tests, not K times K. Each track is told by the first track of its group.
+    // A group's curves have the same number of chords, each within half the tolerance of the
+    // first curve's chord end for end (so within the tolerance of any other's), and are
+    // curves with a sag or single straight lines: chords of a polyline that touch are
+    // crossings today, and stay so.
+    let near = 0.5e-9 * ctx.scale;
+    let chords_of = |ti: usize| -> &[Seg] {
+        let from = first_seg.get(ti).copied().unwrap_or(segs.len());
+        let to = first_seg.get(ti + 1).copied().unwrap_or(segs.len());
+        segs.get(from..to).unwrap_or_default()
+    };
+    let lies_on = |a: &[Seg], b: &[Seg]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(s, t)| {
+                det::hypot(s.a[0] - t.a[0], s.a[1] - t.a[1]) <= near
+                    && det::hypot(s.b[0] - t.b[0], s.b[1] - t.b[1]) <= near
+            })
+    };
+    let mut group_of: Vec<usize> = (0..tracks.len()).collect();
+    if together {
+        let quantum = 1e-6 * ctx.scale.max(1e-300);
+        let cell_of = |p: [f64; 2]| {
+            [
+                (p[0] / quantum).round() as i64,
+                (p[1] / quantum).round() as i64,
+            ]
+        };
+        let mut firsts: std::collections::BTreeMap<(usize, [[i64; 2]; 3]), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (ti, t) in tracks.iter().enumerate() {
+            if ti % 256 == 0 && ctx.cancelled() {
+                return Err(HlrError::Cancelled);
+            }
+            let chords = chords_of(ti);
+            let line = chords.len() == 1 && matches!(t.c3(), C3::Line { .. });
+            if !(line || (!chords.is_empty() && chords.iter().all(|c| c.sag > 0.))) {
+                continue;
+            }
+            let (Some(first), Some(mid), Some(last)) =
+                (chords.first(), chords.get(chords.len() / 2), chords.last())
+            else {
+                continue;
+            };
+            // Curves on each other fall in one bucket but for the few astride a bucket's
+            // edge, which are then tested as before.
+            let list = firsts
+                .entry((
+                    chords.len(),
+                    [cell_of(first.a), cell_of(mid.a), cell_of(last.b)],
+                ))
+                .or_default();
+            match list.iter().find(|r| lies_on(chords_of(**r), chords)) {
+                Some(r) => {
+                    if let Some(slot) = group_of.get_mut(ti) {
+                        *slot = *r;
+                    }
+                }
+                None => list.push(ti),
+            }
+        }
+    }
+    let mut grouped = vec![false; tracks.len()];
+    for (ti, g) in group_of.iter().enumerate().filter(|(ti, g)| ti != *g) {
+        for i in [ti, *g] {
+            if let Some(slot) = grouped.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let any_grouped = grouped.contains(&true);
+    // Per chord, by its index in `segs`: its curve's group, and whether that curve is grouped
+    // with another. Read for every pair, so looked up once here.
+    let (seg_group, seg_grouped): (Vec<usize>, Vec<bool>) = if any_grouped {
+        segs.iter()
+            .map(|s| {
+                (
+                    group_of.get(s.track).copied().unwrap_or(s.track),
+                    grouped.get(s.track) == Some(&true),
+                )
+            })
+            .unzip()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let track_of =
+        |cellv: &[usize], l: usize| cellv.get(l).and_then(|i| segs.get(*i)).map(|s| s.track);
+    let group_at =
+        |cellv: &[usize], l: usize| cellv.get(l).and_then(|i| seg_group.get(*i)).copied();
+    // The group with the most chords in a cell, when two or more of its curves are there, and
+    // the places in the cell's list of the chords outside it.
+    let lying_of = |cellv: &[usize]| -> Option<(usize, Vec<usize>)> {
+        if !any_grouped || !cellv.iter().any(|i| seg_grouped.get(*i) == Some(&true)) {
+            return None;
+        }
+        // Per group: its last track seen, how many of its tracks, how many of its chords.
+        let mut sizes: std::collections::BTreeMap<usize, (usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+        for s in cellv.iter().filter_map(|i| segs.get(*i)) {
+            let Some(g) = group_of.get(s.track).copied() else {
+                continue;
+            };
+            let e = sizes.entry(g).or_insert((s.track, 1, 0));
+            if e.0 != s.track {
+                *e = (s.track, e.1 + 1, e.2);
+            }
+            e.2 += 1;
+        }
+        let (g, _) = sizes
+            .iter()
+            .filter(|(_, v)| v.1 > 1)
+            .max_by_key(|(g, v)| (v.2, std::cmp::Reverse(**g)))?;
+        let outside = cellv
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| segs.get(**i).and_then(|s| group_of.get(s.track)) != Some(g))
+            .map(|(k, _)| k)
+            .collect();
+        Some((*g, outside))
+    };
+    // For chord `k` of the cell's group that lies on others ([`lying_of`]): the places after
+    // `k` of its own curve's later chords, which follow it in the list, then of the later
+    // chords outside its group, ascending, into `out`. Says how many it listed before the
+    // crowded cell's finer grid left any out: the work the search does for it.
+    let lying_partners = |crowd: Option<&Crowd>,
+                          outside: &[usize],
+                          cellv: &[usize],
+                          k: usize,
+                          out: &mut Vec<usize>|
+     -> usize {
+        out.clear();
+        let track = track_of(cellv, k);
+        let mut l = k + 1;
+        while track.is_some() && track_of(cellv, l) == track {
+            out.push(l);
+            l += 1;
+        }
+        let from = outside.partition_point(|p| *p <= k);
+        out.extend(outside.get(from..).unwrap_or_default());
+        let listed = out.len();
+        if let Some(crowd) = crowd {
+            out.retain(|l| crowd.meets(k, *l));
+        }
+        listed
+    };
     // A pair of segments is visited once per cell they share, so the number of visits is
-    // known before the search starts.
-    let pairs = grid.iter().fold(0usize, |n, c| {
-        n.saturating_add(c.len().saturating_mul(c.len().saturating_sub(1)) / 2)
-    });
-    if pairs > 500_000_000 {
+    // known before the search starts: counted by rows, as the search runs them. Crowded cells'
+    // finer grids are kept per row so the search pass reuses them without rebuilding. What is
+    // counted is the places each chord lists, those it then leaves out (another curve of its
+    // own group) too: the work the search does. The rows share the count, so it stops once
+    // the budget is past whichever rows got there.
+    let rows: Vec<usize> = (0..n).collect();
+    let listed = AtomicUsize::new(0);
+    // A row adds its count to the shared one in blocks of this many, and stops once the sum is
+    // past the budget.
+    const FLUSH: usize = 1 << 20;
+    let past = |pending: &mut usize| {
+        let add = std::mem::take(pending);
+        listed.fetch_add(add, Ordering::Relaxed).saturating_add(add) > 500_000_000
+    };
+    type RowCounts = (
+        usize,
+        Vec<(usize, Crowd)>,
+        Vec<(usize, (usize, Vec<usize>))>,
+    );
+    let row_counts = ctx.map(&rows, 4, |&y| -> Result<RowCounts, HlrError> {
+        let (mut visits, mut pending) = (0usize, 0usize);
+        let mut scratch = Vec::new();
+        let mut row_crowds: Vec<(usize, Crowd)> = Vec::new();
+        let mut row_lying: Vec<(usize, (usize, Vec<usize>))> = Vec::new();
+        for x in 0..n {
+            let Some(cellv) = grid.get(y * n + x) else {
+                continue;
+            };
+            let crowd = crowd_of(x, y, cellv);
+            let lying = lying_of(cellv);
+            if crowd.is_some() || lying.is_some() {
+                for k in 0..cellv.len() {
+                    if k % 1024 == 0 && ctx.cancelled() {
+                        return Err(HlrError::Cancelled);
+                    }
+                    let work = match &lying {
+                        Some((g, outside)) if group_at(cellv, k) == Some(*g) => {
+                            lying_partners(crowd.as_ref(), outside, cellv, k, &mut scratch)
+                        }
+                        _ => match &crowd {
+                            Some(crowd) => crowd.count(k, cellv.len()),
+                            None => cellv.len().saturating_sub(k + 1),
+                        },
+                    };
+                    visits = visits.saturating_add(work);
+                    pending = pending.saturating_add(work);
+                    // Past the budget the sum is refused whatever the rest adds.
+                    if pending >= FLUSH && past(&mut pending) {
+                        return Ok((visits, Vec::new(), Vec::new()));
+                    }
+                }
+            } else {
+                let work = cellv.len().saturating_mul(cellv.len().saturating_sub(1)) / 2;
+                visits = visits.saturating_add(work);
+                pending = pending.saturating_add(work);
+            }
+            if pending >= FLUSH && past(&mut pending) {
+                return Ok((visits, Vec::new(), Vec::new()));
+            }
+            if let Some(crowd) = crowd {
+                row_crowds.push((x, crowd));
+            }
+            if let Some(lying) = lying {
+                row_lying.push((x, lying));
+            }
+        }
+        let _ = past(&mut pending);
+        Ok((visits, row_crowds, row_lying))
+    })?;
+    let pairs = row_counts
+        .iter()
+        .fold(0usize, |acc, (v, _, _)| acc.saturating_add(*v));
+    if pairs > 500_000_000 || listed.load(Ordering::Relaxed) > 500_000_000 {
         return Err(HlrError::Budget("crossing pair"));
     }
+    let (row_crowds, row_lying): (
+        Vec<Vec<(usize, Crowd)>>,
+        Vec<Vec<(usize, (usize, Vec<usize>))>>,
+    ) = row_counts.into_iter().map(|(_, c, l)| (c, l)).unzip();
     let tol = 1e-9 * ctx.scale;
     let tracks_ro: &[Track] = tracks;
     // Two chords that lie on each other end to end, to rounding.
@@ -2645,101 +3062,220 @@ fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<usize, HlrError> {
     // Rows of cells in parallel, joined in grid order, so the crossings come out in the same
     // order whichever thread found them.
     let total = AtomicUsize::new(0);
-    let rows: Vec<usize> = (0..n).collect();
+    let sub_margin = 2.0 * tol + 1e-12 * ctx.scale;
     let found = ctx.map(&rows, 4, |&y| {
         let mut found = Vec::new();
-        let mut visits = 0usize;
+        let (mut visits, mut tests) = (0usize, 0usize);
+        let mut fine_buf = Vec::new();
+        let mut lying_buf = Vec::new();
+        let mut sub_cache: std::collections::HashMap<(usize, usize), Vec<[f64; 2]>> =
+            std::collections::HashMap::new();
+        let crowds = row_crowds.get(y).map(Vec::as_slice).unwrap_or(&[]);
+        let mut crowd_cursor = 0usize;
+        let lyings = row_lying.get(y).map(Vec::as_slice).unwrap_or(&[]);
+        let mut lying_cursor = 0usize;
         for x in 0..n {
             let Some(cellv) = grid.get(y * n + x) else {
                 continue;
             };
-            for (k, &i) in cellv.iter().enumerate() {
-                for &j in cellv.iter().skip(k + 1) {
-                    visits += 1;
-                    if visits % 65536 == 0 && ctx.cancelled() {
-                        return Err(HlrError::Cancelled);
-                    }
-                    let (Some(s), Some(t)) = (segs.get(i), segs.get(j)) else {
-                        continue;
-                    };
-                    // A pair sharing several cells is intersected in the first of them only.
-                    if s.cells[0].max(t.cells[0]) != x || s.cells[1].max(t.cells[1]) != y {
-                        continue;
-                    }
-                    if s.track == t.track && s.i.abs_diff(t.i) <= 1 {
-                        continue;
-                    }
-                    let before = found.len();
-                    let straight = |k: usize| {
-                        tracks_ro
-                            .get(k)
-                            .is_some_and(|tr| matches!(tr.c3(), C3::Line { .. }))
-                    };
-                    let overlaps = straight(s.track) && straight(t.track);
-                    let hits = seg_hits(s.a, s.b, t.a, t.b, tol, overlaps);
-                    let reach = s.sag + t.sag + tol;
-                    // Chords of two curves that lie on each other end to end, to rounding (one
-                    // curve projected again, aligned holes seen along their axes), cross only
-                    // within that rounding, everywhere and nowhere in particular: visibility
-                    // changes where such a run starts or ends, which chords that only partly
-                    // overlap find. Intersecting their fine pieces is wasted work. Chords merely
-                    // within each other's sag are not skipped: the curves between them can still
-                    // cross.
-                    let coincident = s.track != t.track && s.sag + t.sag > 0. && coincide(s, t);
-                    if coincident {
-                        continue;
-                    }
-                    if hits.is_empty() && s.sag + t.sag > 0. && seg_gap(s.a, s.b, t.a, t.b) <= reach
-                    {
-                        // The chords miss but the curves may not: two crossings close together can
-                        // lie within one chord's sag. Intersect finer pieces of the exact curves.
-                        let (ps, pt) = (sub(s.track, s.i, 16), sub(t.track, t.i, 16));
+            let crowd = match crowds.get(crowd_cursor) {
+                Some((cx, c)) if *cx == x => {
+                    crowd_cursor += 1;
+                    Some(c)
+                }
+                _ => None,
+            };
+            let mut test_pair = |i: usize, j: usize| -> Result<(), HlrError> {
+                visits += 1;
+                if visits % 65536 == 0 && ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                let (Some(s), Some(t)) = (segs.get(i), segs.get(j)) else {
+                    return Ok(());
+                };
+                // A pair sharing several cells is intersected in the first of them only.
+                if s.cells[0].max(t.cells[0]) != x || s.cells[1].max(t.cells[1]) != y {
+                    return Ok(());
+                }
+                if s.track == t.track && s.i.abs_diff(t.i) <= 1 {
+                    return Ok(());
+                }
+                tests += 1;
+                let reach = s.sag + t.sag + tol;
+                let margin = reach + tol + 1e-12 * ctx.scale;
+                if s.hi[0] + margin < t.lo[0]
+                    || t.hi[0] + margin < s.lo[0]
+                    || s.hi[1] + margin < t.lo[1]
+                    || t.hi[1] + margin < s.lo[1]
+                {
+                    return Ok(());
+                }
+                // Chords of two curves that lie on each other end to end, to rounding (one
+                // curve projected again, aligned holes seen along their axes), cross only
+                // within that rounding, everywhere and nowhere in particular: visibility
+                // changes where such a run starts or ends, which chords that only partly
+                // overlap find. Intersecting their fine pieces is wasted work. Chords merely
+                // within each other's sag are not skipped: the curves between them can still
+                // cross.
+                let curved = s.track != t.track && s.sag + t.sag > 0.;
+                if curved && coincide(s, t) {
+                    return Ok(());
+                }
+                let before = found.len();
+                let overlaps = s.straight && t.straight;
+                let (hit_buf, hit_len) = seg_hits(s.a, s.b, t.a, t.b, tol, overlaps);
+                let hits = hit_buf.get(..hit_len).unwrap_or(&[]);
+                if hits.is_empty() && s.sag + t.sag > 0. && seg_gap(s.a, s.b, t.a, t.b) <= reach {
+                    // The chords miss but the curves may not: two crossings close together can
+                    // lie within one chord's sag. Intersect finer pieces of the exact curves.
+                    sub_cache
+                        .entry((s.track, s.i))
+                        .or_insert_with(|| sub(s.track, s.i, 16));
+                    sub_cache
+                        .entry((t.track, t.i))
+                        .or_insert_with(|| sub(t.track, t.i, 16));
+                    if let (Some(ps), Some(pt)) = (
+                        sub_cache.get(&(s.track, s.i)),
+                        sub_cache.get(&(t.track, t.i)),
+                    ) {
                         let (ns, nt) = (
                             ps.len().saturating_sub(1).max(1) as f64,
                             pt.len().saturating_sub(1).max(1) as f64,
                         );
-                        for (x, w) in ps.windows(2).enumerate() {
-                            for (y, z) in pt.windows(2).enumerate() {
-                                let (Some(a), Some(b), Some(c), Some(d)) =
-                                    (w.first(), w.get(1), z.first(), z.get(1))
-                                else {
+                        for (sx, w) in ps.windows(2).enumerate() {
+                            let (Some(a), Some(b)) = (w.first(), w.get(1)) else {
+                                continue;
+                            };
+                            let (alo0, ahi0) = (a[0].min(b[0]), a[0].max(b[0]));
+                            let (alo1, ahi1) = (a[1].min(b[1]), a[1].max(b[1]));
+                            for (sy, z) in pt.windows(2).enumerate() {
+                                let (Some(c), Some(d)) = (z.first(), z.get(1)) else {
                                     continue;
                                 };
-                                for (u, v) in seg_hits(*a, *b, *c, *d, tol, false) {
+                                if ahi0 + sub_margin < c[0].min(d[0])
+                                    || c[0].max(d[0]) + sub_margin < alo0
+                                    || ahi1 + sub_margin < c[1].min(d[1])
+                                    || c[1].max(d[1]) + sub_margin < alo1
+                                {
+                                    continue;
+                                }
+                                let (sh, sh_len) = seg_hits(*a, *b, *c, *d, tol, false);
+                                for &(u, v) in sh.get(..sh_len).unwrap_or(&[]) {
                                     found.push((
                                         s.track,
                                         s.i,
-                                        (x as f64 + u) / ns,
+                                        (sx as f64 + u) / ns,
                                         t.track,
                                         t.i,
-                                        (y as f64 + v) / nt,
+                                        (sy as f64 + v) / nt,
                                     ));
                                 }
                             }
                         }
-                    } else {
-                        let curved = s.track != t.track && s.sag + t.sag > 0.;
-                        for (u, v) in hits {
-                            if !(curved && shared_point(s, t, (u, v))) {
-                                found.push((s.track, s.i, u, t.track, t.i, v));
+                    }
+                } else {
+                    for &(u, v) in hits {
+                        if !(curved && shared_point(s, t, (u, v))) {
+                            found.push((s.track, s.i, u, t.track, t.i, v));
+                        }
+                    }
+                }
+                let added = found.len() - before;
+                if added > 0
+                    && total
+                        .fetch_add(added, Ordering::Relaxed)
+                        .saturating_add(added)
+                        > 50_000_000
+                {
+                    return Err(HlrError::Budget("crossing"));
+                }
+                Ok(())
+            };
+            // The pairs come in the order of the cell's list, a crowded cell's too, so the
+            // crossings come out in the order they always did, but for those left out.
+            let lying = match lyings.get(lying_cursor) {
+                Some((lx, l)) if *lx == x => {
+                    lying_cursor += 1;
+                    Some(l)
+                }
+                _ => None,
+            };
+            for (k, &i) in cellv.iter().enumerate() {
+                let own_group = seg_group.get(i).copied();
+                if let Some((g, outside)) = lying {
+                    if own_group == Some(*g) {
+                        let _ = lying_partners(crowd, outside, cellv, k, &mut lying_buf);
+                        for &l in &lying_buf {
+                            if let Some(&j) = cellv.get(l) {
+                                test_pair(i, j)?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // Another curve of its own group is left out, when its curve has a group.
+                let own_track = segs.get(i).map(|s| s.track);
+                let filter = seg_grouped.get(i) == Some(&true);
+                let apart = |j: usize| {
+                    seg_group.get(j).copied() != own_group
+                        || segs.get(j).map(|s| s.track) == own_track
+                };
+                match crowd.and_then(|c| c.fine.get(k).copied().flatten().map(|own| (c, own))) {
+                    Some((c, own)) => {
+                        c.fine_partners(k, own, &mut fine_buf);
+                        let wide_from = c.wide.partition_point(|l| *l <= k);
+                        let wide = c.wide.get(wide_from..).unwrap_or(&[]);
+                        let (mut fi, mut wi) = (0usize, 0usize);
+                        while fi < fine_buf.len() || wi < wide.len() {
+                            let l = match (fine_buf.get(fi), wide.get(wi)) {
+                                (Some(&f), Some(&w)) if f <= w => {
+                                    fi += 1;
+                                    f
+                                }
+                                (Some(_), Some(&w)) => {
+                                    wi += 1;
+                                    w
+                                }
+                                (Some(&f), None) => {
+                                    fi += 1;
+                                    f
+                                }
+                                (None, Some(&w)) => {
+                                    wi += 1;
+                                    w
+                                }
+                                (None, None) => break,
+                            };
+                            if let Some(&j) = cellv.get(l) {
+                                if !filter || apart(j) {
+                                    test_pair(i, j)?;
+                                }
                             }
                         }
                     }
-                    let added = found.len() - before;
-                    if added > 0
-                        && total
-                            .fetch_add(added, Ordering::Relaxed)
-                            .saturating_add(added)
-                            > 50_000_000
-                    {
-                        return Err(HlrError::Budget("crossing"));
+                    None if !filter => {
+                        for &j in cellv.get(k + 1..).unwrap_or(&[]) {
+                            test_pair(i, j)?;
+                        }
+                    }
+                    None => {
+                        for &j in cellv.get(k + 1..).unwrap_or(&[]) {
+                            if apart(j) {
+                                test_pair(i, j)?;
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(found)
+        Ok((found, tests))
     })?;
-    let found: Vec<(usize, usize, f64, usize, usize, f64)> = found.into_iter().flatten().collect();
+    // Each row's count is its own, so the sum is the same whichever threads ran the rows.
+    let tests = found
+        .iter()
+        .fold(0usize, |n, (_, tests)| n.saturating_add(*tests));
+    let found: Vec<(usize, usize, f64, usize, usize, f64)> =
+        found.into_iter().flat_map(|(found, _)| found).collect();
     // Curves that nearly coincide in projection (two fitted copies of one intersection, say)
     // cross each other again and again within their tolerance; visibility changes only where
     // the coincidence starts or ends, so such a pair keeps only its outermost crossings.
@@ -2816,7 +3352,7 @@ fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<usize, HlrError> {
             t.splits.push(pb);
         }
     }
-    Ok(count)
+    Ok((count, tests))
 }
 
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {
@@ -3043,7 +3579,7 @@ fn seg_gap(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
         .min(point_segment(d, a, b))
 }
 
-/// Intersections of two screen segments, touching included: fractions along each.
+/// Intersections of two screen segments, touching included: fractions along each (at most 4).
 fn seg_hits(
     a: [f64; 2],
     b: [f64; 2],
@@ -3051,7 +3587,8 @@ fn seg_hits(
     d: [f64; 2],
     tol: f64,
     overlaps: bool,
-) -> Vec<(f64, f64)> {
+) -> ([(f64, f64); 4], usize) {
+    let mut out = [(0., 0.); 4];
     let r = [b[0] - a[0], b[1] - a[1]];
     let s = [d[0] - c[0], d[1] - c[1]];
     let den = r[0] * s[1] - r[1] * s[0];
@@ -3061,26 +3598,27 @@ fn seg_hits(
         (s[0] * s[0] + s[1] * s[1]).sqrt(),
     );
     if rl <= 0. || sl <= 0. {
-        return Vec::new();
+        return (out, 0);
     }
     if den.abs() > 1e-12 * rl * sl {
         let u = (w[0] * s[1] - w[1] * s[0]) / den;
         let v = (w[0] * r[1] - w[1] * r[0]) / den;
         let (tu, tv) = (tol / rl, tol / sl);
         if u >= -tu && u <= 1. + tu && v >= -tv && v <= 1. + tv {
-            return vec![(u.clamp(0., 1.), v.clamp(0., 1.))];
+            out[0] = (u.clamp(0., 1.), v.clamp(0., 1.));
+            return (out, 1);
         }
-        return Vec::new();
+        return (out, 0);
     }
     // Parallel: overlapping collinear lines split at each other's endpoints. Sampled curves
     // that coincide are skipped: their chords overlap everywhere and would split at every sample.
     let dist = (w[0] * r[1] - w[1] * r[0]).abs() / rl;
     if dist > tol || !overlaps {
-        return Vec::new();
+        return (out, 0);
     }
     let along = |p: [f64; 2]| ((p[0] - a[0]) * r[0] + (p[1] - a[1]) * r[1]) / (rl * rl);
     let back = |p: [f64; 2]| ((p[0] - c[0]) * s[0] + (p[1] - c[1]) * s[1]) / (sl * sl);
-    let mut out = Vec::new();
+    let mut len = 0usize;
     for (p, on_cd) in [(c, true), (d, true), (a, false), (b, false)] {
         let (u, v) = if on_cd {
             (along(p), if p == c { 0. } else { 1. })
@@ -3088,10 +3626,13 @@ fn seg_hits(
             (if p == a { 0. } else { 1. }, back(p))
         };
         if (0. ..=1.).contains(&u) && (0. ..=1.).contains(&v) {
-            out.push((u, v));
+            if let Some(slot) = out.get_mut(len) {
+                *slot = (u, v);
+                len += 1;
+            }
         }
     }
-    out
+    (out, len)
 }
 
 /// States at a few interior points, with transitions located by bisection.

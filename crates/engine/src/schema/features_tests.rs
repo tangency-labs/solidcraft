@@ -40,11 +40,26 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<BoxParams>(),
-        &["body_name", "body_names", "center", "corner", "height", "length", "name", "operation", "participants", "targets", "touching", "width"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "corner",
+            "height",
+            "length",
+            "name",
+            "operation",
+            "participants",
+            "targets",
+            "touching",
+            "width",
+        ],
     );
     assert_keys(
         input_schema_for::<ExtrudeParams>(),
         &[
+            "all_bodies_touched",
             "body",
             "body_name",
             "body_names",
@@ -88,6 +103,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<RevolveParams>(),
         &[
+            "all_bodies_touched",
             "angle",
             "angle2",
             "axis",
@@ -114,19 +130,34 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<CylinderParams>(),
-        &["axis", "base", "body_name", "body_names", "diameter", "height", "name", "operation", "participants", "radius", "references", "targets"],
+        &[
+            "all_bodies_touched",
+            "axis",
+            "base",
+            "body_name",
+            "body_names",
+            "diameter",
+            "height",
+            "name",
+            "operation",
+            "participants",
+            "radius",
+            "references",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<SphereParams>(),
-        &["body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
+        &["all_bodies_touched", "body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
     );
     assert_keys(
         input_schema_for::<TorusParams>(),
-        &["body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
+        &["all_bodies_touched", "body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
     );
     assert_keys(
         input_schema_for::<ConeParams>(),
         &[
+            "all_bodies_touched",
             "axis",
             "base",
             "body_name",
@@ -146,6 +177,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<PipeParams>(),
         &[
+            "all_bodies_touched",
             "body_name",
             "body_names",
             "diameter",
@@ -181,9 +213,13 @@ fn schemas_and_the_key_check_agree() {
             "body_name",
             "body_names",
             "corner",
+            "distance",
+            "distance2",
             "edge_radii",
             "edges",
+            "faces",
             "fit",
+            "flip",
             "knots",
             "mid",
             "name",
@@ -548,6 +584,7 @@ fn combine_replies_with_combine_result() {
 fn sweep_schemas_and_the_key_check_agree() {
     let shape = ["orientation", "rail_fit", "rails", "scale", "twist"];
     let mut solid = vec![
+        "all_bodies_touched",
         "body",
         "body_name",
         "body_names",
@@ -1038,6 +1075,7 @@ fn fillet_replies_match_its_output_schema() {
     let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
+    run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
     run(json!({"edges": [{"body": "B", "index": 0}], "radius": 0.5, "tangent_chain": false}));
     run(json!({"edges": [[20, 0, 10], [20, 30, 10]], "radius": 1, "edge_radii": [1, "2 mm"], "tangent_chain": false}));
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "curvature"}));
