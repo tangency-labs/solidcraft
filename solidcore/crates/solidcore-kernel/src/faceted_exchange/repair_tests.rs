@@ -2127,9 +2127,75 @@ fn large_shells_are_indexed_too() {
 }
 
 #[test]
-fn the_grid_is_polled_while_it_is_built() {
-    // 30,000 parts: building the grid charges every part and every cell, so a cancel asked
-    // for at the second poll stops it, before any containment search.
+fn long_shells_along_every_axis_are_indexed_too() {
+    // CodeRabbit's case: 25,000 long tetrahedra along each of x, y and z, given looking out,
+    // and 25,001 unit ones beside them given inside out, each looked for. Whatever their
+    // shapes, each unit one meets a few of the others in the tree, not all 75,000, and is
+    // turned out; the long ones are kept.
+    let tetra = |o: V3, size: V3, out: bool, points: &mut Vec<V3>, triangles: &mut Vec<Tri>| {
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + size[0], o[1], o[2]],
+            [o[0], o[1] + size[1], o[2]],
+            [o[0], o[1], o[2] + size[2]],
+        ]);
+        let way: [Tri; 4] = if out {
+            [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+        } else {
+            [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]]
+        };
+        triangles.extend(way.map(|t: Tri| t.map(|c| c + base)));
+    };
+    let build = |units_out: bool| {
+        let (mut points, mut triangles) = (Vec::new(), Vec::new());
+        for i in 0..25_001u32 {
+            let x = f64::from(i) * 200.0;
+            if i < 25_000 {
+                tetra(
+                    [x, 0.0, 0.0],
+                    [100.0, 1.0, 1.0],
+                    true,
+                    &mut points,
+                    &mut triangles,
+                );
+                tetra(
+                    [x, 200.0, 0.0],
+                    [1.0, 100.0, 1.0],
+                    true,
+                    &mut points,
+                    &mut triangles,
+                );
+                tetra(
+                    [x, 400.0, 0.0],
+                    [1.0, 1.0, 100.0],
+                    true,
+                    &mut points,
+                    &mut triangles,
+                );
+            }
+            tetra(
+                [x, 600.0, 0.0],
+                [1.0, 1.0, 1.0],
+                units_out,
+                &mut points,
+                &mut triangles,
+            );
+        }
+        (points, triangles)
+    };
+    let (points, given) = build(false);
+    let (_, expected) = build(true);
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(tris == expected, "every shell looks out");
+    assert!(work < 20_000_000, "{work}");
+}
+
+#[test]
+fn the_tree_is_polled_while_it_is_built_and_finds_what_holds_a_point() {
+    // 30,000 parts: building the tree charges every part at every depth, so a cancel asked for
+    // at the second poll stops it, before any containment search.
     let bounds: Vec<(V3, V3)> = (0..30_000u32)
         .map(|i| {
             let o = [f64::from(i % 100) * 2.0, f64::from(i / 100) * 2.0, 0.0];
@@ -2143,27 +2209,21 @@ fn the_grid_is_polled_while_it_is_built() {
     };
     let mut work = 0;
     assert!(matches!(
-        ShellGrid::new(&bounds, &mut work, &cancel_after_first),
+        ShellTree::new(&bounds, &mut work, &cancel_after_first),
         Err(RepairError::Cancelled)
     ));
-    let mut work = 0;
-    let grid = ShellGrid::new(&bounds, &mut work, NEVER).unwrap();
-    assert!(grid.large.is_empty() && work > 4 * 30_000, "{work}");
-    // A shell whose bounds cover the whole sheet, and one past every cell (the count of its
-    // cells saturates rather than wraps): both go up to a second level, made over them alone,
-    // and are still found for a point inside them.
+    // With a shell over the whole sheet, and one to 1e300: a point inside part 5050 is held by
+    // it and by both, and finding them looks at a few dozen nodes, not 30,000 shells.
     let mut more = bounds;
     more.push(([0.0, 0.0, 0.0], [200.0, 600.0, 1.0]));
     more.push(([0.0, 0.0, 0.0], [1e300, 1e300, 1e300]));
     let mut work = 0;
-    let grid = ShellGrid::new(&more, &mut work, NEVER).unwrap();
-    assert_eq!(grid.levels.len(), 2);
-    assert!(grid.large.is_empty());
-    let holding: Vec<usize> = grid.holding([50.5, 50.5, 0.5]).collect();
-    assert!(
-        holding.contains(&30_000) && holding.contains(&30_001),
-        "{holding:?}"
-    );
+    let tree = ShellTree::new(&more, &mut work, NEVER).unwrap();
+    let mut work = 0;
+    let mut holding = tree.holding([100.5, 100.5, 0.5], &mut work, NEVER).unwrap();
+    holding.sort_unstable();
+    assert_eq!(holding, [5050, 30_000, 30_001]);
+    assert!(work < 200, "{work}");
 }
 
 #[test]

@@ -2621,8 +2621,8 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// lies inside another is its [`winding`] number at a point of the first.
 ///
 /// A shell can lie inside another only within its bounds, so the shells that could hold one are
-/// found in a grid of cells over the bounds of all, by the cell of the shell's lowest corner;
-/// only those are weighed. Every candidate weighed and every facet a winding number reads is
+/// found in a tree of bounds over all ([`ShellTree`]), by the shell's lowest corner; only those
+/// are weighed. Every candidate weighed and every facet a winding number reads is
 /// charged to the work, polled for `cancelled`, and held to [`MOST_FILL_WORK`]: past it the
 /// repair refuses ([`RepairError::Limit`]) rather than return shells it did not turn. Gives the
 /// work it charged.
@@ -2822,16 +2822,16 @@ fn by_nesting(
     if given_votes.iter().all(|v| *v > 0) {
         return Ok(work);
     }
-    let grid = ShellGrid::new(&bounds, &mut work, cancelled)?;
+    let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     for (me, ((k, mine), my_bounds)) in shell_tris.iter().zip(&bounds).enumerate() {
         // Given looking out: it stays so wherever it lies, so where it lies is not looked for
-        // (it is still in the grid, as a shell that may hold others).
+        // (it is still in the tree, as a shell that may hold others).
         if given_votes.get(me).is_some_and(|v| *v > 0) {
             continue;
         }
         let mut depth = 0;
-        for other in grid.holding(my_bounds.0) {
+        for other in tree.holding(my_bounds.0, &mut work, cancelled)? {
             charge(&mut work, 1, cancelled)?;
             let (Some((_, theirs)), Some(their_bounds)) =
                 (shell_tris.get(other), bounds.get(other))
@@ -2933,137 +2933,158 @@ fn charge(work: &mut u64, n: u64, cancelled: &dyn Fn() -> bool) -> Result<(), Re
     Ok(())
 }
 
-/// Grids of cells over the bounds of a mesh's shells, for [`by_nesting`], in levels: each
-/// level's cell is, along each axis, as long as its shells typically are (their median extent),
-/// and lists each of them in the cells its bounds cover; a shell that would cover more than
-/// [`ShellGrid::MOST_CELLS`] goes up to the next level, made over the shells that came up. So
-/// parts in a row, a sheet or a block, small and large mixed, each cover a cell or a few at
-/// their own level, and only the cells a shell covers are kept, so a shell far from the rest
-/// makes no cell larger. A shell that holds another holds its lowest corner, so the shells
-/// listed in that corner's cell at every level, and those left over the last level, are all
-/// that can hold it.
-struct ShellGrid {
-    levels: Vec<GridLevel>,
-    large: Vec<usize>,
+/// A tree of bounds over a mesh's shells, for [`by_nesting`]: the shells are halved, again
+/// and again, along the longest spread of their centres, and each node keeps the bounds of all
+/// the shells under it, down to leaves of a few shells. The shells whose bounds hold a point
+/// are found by going down only into the nodes whose bounds hold it, so shells apart from the
+/// point, of any shape, size or place, are passed over a node at a time.
+struct ShellTree {
+    nodes: Vec<ShellNode>,
+    bounds: Vec<(V3, V3)>,
 }
 
-/// One level of a [`ShellGrid`].
-struct GridLevel {
+/// A node of a [`ShellTree`] still to make: its shells, and the slot of its parent to fill.
+type TreeTask = (Vec<usize>, Option<(usize, bool)>);
+
+/// One node of a [`ShellTree`]: the bounds of the shells under it, and either those shells (a
+/// leaf) or its two halves (indices into the nodes).
+struct ShellNode {
     lo: V3,
-    cell: V3,
-    cells: HashMap<[i64; 3], Vec<usize>>,
+    hi: V3,
+    leaf: Vec<usize>,
+    halves: Option<(usize, usize)>,
 }
 
-impl GridLevel {
-    /// The cell a point lies in.
-    fn at(&self, p: V3) -> [i64; 3] {
-        [0, 1, 2].map(|i| {
-            let (Some(v), Some(lo), Some(cell)) = (p.get(i), self.lo.get(i), self.cell.get(i))
-            else {
-                return 0;
-            };
-            let k = ((v - lo) / cell).floor();
-            // A float to an integer saturates; one past the grid's reach is no cell of it.
-            if k.is_finite() {
-                k as i64
-            } else {
-                0
-            }
-        })
-    }
-}
+impl ShellTree {
+    /// Most shells in a leaf.
+    const LEAF: usize = 8;
 
-impl ShellGrid {
-    /// How many cells a shell may be listed in at one level before it goes up a level.
-    const MOST_CELLS: u64 = 64;
-    /// Most levels; the shells left over the last are weighed for every point.
-    const MOST_LEVELS: usize = 32;
-
-    /// The grid over `bounds`; each shell, at each level it is placed at, and each cell it is
-    /// listed in are charged to `work`.
+    /// The tree over `bounds`; each shell is charged to `work` at each depth it is sorted at.
     fn new(
         bounds: &[(V3, V3)],
         work: &mut u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RepairError> {
-        let mut levels = Vec::new();
-        let mut rest: Vec<usize> = (0..bounds.len()).collect();
-        while !rest.is_empty() && levels.len() < Self::MOST_LEVELS {
+        let centre = |i: usize, axis: usize| {
+            bounds.get(i).map_or(0.0, |(l, h)| {
+                (l.get(axis).copied().unwrap_or(0.0) + h.get(axis).copied().unwrap_or(0.0)) * 0.5
+            })
+        };
+        let mut nodes = Vec::new();
+        // Nodes still to make: their shells, and the slot in their parent to fill.
+        let mut todo: Vec<TreeTask> = vec![((0..bounds.len()).collect(), None)];
+        while let Some((mut shells, parent)) = todo.pop() {
             let mut lo = [f64::INFINITY; 3];
-            for (l, _) in rest.iter().filter_map(|i| bounds.get(*i)) {
+            let mut hi = [f64::NEG_INFINITY; 3];
+            let mut c_lo = [f64::INFINITY; 3];
+            let mut c_hi = [f64::NEG_INFINITY; 3];
+            for i in &shells {
                 charge(work, 1, cancelled)?;
-                for (a, x) in lo.iter_mut().zip(l) {
-                    *a = a.min(*x);
-                }
-            }
-            let mut cell = [1.0; 3];
-            for (i, c) in cell.iter_mut().enumerate() {
-                let mut extents: Vec<f64> = Vec::new();
-                for (l, h) in rest.iter().filter_map(|k| bounds.get(*k)) {
-                    charge(work, 1, cancelled)?;
-                    extents
-                        .push(h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0));
-                }
-                extents.sort_by(f64::total_cmp);
-                let typical = extents.get(extents.len() >> 1).copied().unwrap_or(0.0);
-                if typical > 0.0 && typical.is_finite() {
-                    *c = typical;
-                }
-            }
-            let mut level = GridLevel {
-                lo,
-                cell,
-                cells: HashMap::new(),
-            };
-            let mut up = Vec::new();
-            for i in rest {
-                charge(work, 1, cancelled)?;
-                let Some((l, h)) = bounds.get(i) else {
+                let Some((l, h)) = bounds.get(*i) else {
                     continue;
                 };
-                let ([ax, ay, az], [bx, by, bz]) = (level.at(*l), level.at(*h));
-                let count = [(ax, bx), (ay, by), (az, bz)]
-                    .iter()
-                    .fold(1u64, |n, (a, b)| {
-                        n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
-                    });
-                if count > Self::MOST_CELLS {
-                    up.push(i);
-                    continue;
+                for axis in 0..3 {
+                    let c = centre(*i, axis);
+                    if let (Some(a), Some(b), Some(x), Some(y), Some(p), Some(q)) = (
+                        lo.get_mut(axis),
+                        hi.get_mut(axis),
+                        l.get(axis),
+                        h.get(axis),
+                        c_lo.get_mut(axis),
+                        c_hi.get_mut(axis),
+                    ) {
+                        *a = a.min(*x);
+                        *b = b.max(*y);
+                        *p = p.min(c);
+                        *q = q.max(c);
+                    }
                 }
-                charge(work, count, cancelled)?;
-                for x in ax..=bx {
-                    for y in ay..=by {
-                        for z in az..=bz {
-                            level.cells.entry([x, y, z]).or_default().push(i);
+            }
+            let me = nodes.len();
+            if let Some((up, first)) = parent {
+                if let Some(ShellNode {
+                    halves: Some(pair), ..
+                }) = nodes.get_mut(up)
+                {
+                    if first {
+                        pair.0 = me;
+                    } else {
+                        pair.1 = me;
+                    }
+                }
+            }
+            // The longest spread of the centres; shells all at one centre stay one leaf.
+            let spread = [0, 1, 2].map(|axis| {
+                c_hi.get(axis).copied().unwrap_or(0.0) - c_lo.get(axis).copied().unwrap_or(0.0)
+            });
+            let axis = (0..3usize).fold(0, |best, a| {
+                if spread.get(a) > spread.get(best) {
+                    a
+                } else {
+                    best
+                }
+            });
+            if shells.len() <= Self::LEAF || !spread.get(axis).is_some_and(|s| *s > 0.0) {
+                nodes.push(ShellNode {
+                    lo,
+                    hi,
+                    leaf: shells,
+                    halves: None,
+                });
+                continue;
+            }
+            shells.sort_by(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
+            let half = shells.len() >> 1;
+            let second: Vec<usize> = shells.iter().skip(half).copied().collect();
+            shells.truncate(half);
+            nodes.push(ShellNode {
+                lo,
+                hi,
+                leaf: Vec::new(),
+                halves: Some((me, me)),
+            });
+            todo.push((second, Some((me, false))));
+            todo.push((shells, Some((me, true))));
+        }
+        Ok(Self {
+            nodes,
+            bounds: bounds.to_vec(),
+        })
+    }
+
+    /// The shells whose bounds hold the point `p`; each node looked at is charged to `work`.
+    fn holding(
+        &self,
+        p: V3,
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<usize>, RepairError> {
+        let holds = |lo: &V3, hi: &V3| {
+            lo.iter().zip(&p).all(|(l, x)| l <= x) && hi.iter().zip(&p).all(|(h, x)| x <= h)
+        };
+        let mut found = Vec::new();
+        let mut todo = vec![0usize];
+        while let Some(k) = todo.pop() {
+            charge(work, 1, cancelled)?;
+            let Some(node) = self.nodes.get(k) else {
+                continue;
+            };
+            if !holds(&node.lo, &node.hi) {
+                continue;
+            }
+            match node.halves {
+                Some((a, b)) => todo.extend([a, b]),
+                None => {
+                    for i in &node.leaf {
+                        charge(work, 1, cancelled)?;
+                        if self.bounds.get(*i).is_some_and(|(lo, hi)| holds(lo, hi)) {
+                            found.push(*i);
                         }
                     }
                 }
             }
-            let placed = !level.cells.is_empty();
-            levels.push(level);
-            rest = up;
-            // A level that placed no shell would place none again (the same shells, the same
-            // medians): the rest are large.
-            if !placed {
-                break;
-            }
         }
-        Ok(Self {
-            levels,
-            large: rest,
-        })
-    }
-
-    /// The shells that could hold the point `p`: those listed in its cell at every level, and
-    /// the large ones.
-    fn holding(&self, p: V3) -> impl Iterator<Item = usize> + '_ {
-        self.levels
-            .iter()
-            .filter_map(move |level| level.cells.get(&level.at(p)))
-            .flatten()
-            .chain(&self.large)
-            .copied()
+        Ok(found)
     }
 }
 
