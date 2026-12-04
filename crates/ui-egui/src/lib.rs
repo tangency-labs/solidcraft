@@ -2090,19 +2090,24 @@ impl SolveApp {
 
     /// Copy the personal library into a new design without replacing its definitions.
     pub(crate) fn seed_personal_materials(&mut self) {
+        Self::seed_personal_materials_on(&self.personal_materials, &mut self.session);
+    }
+
+    /// Copy `materials` into `session` without replacing existing definitions or dirtying a clean design.
+    pub(crate) fn seed_personal_materials_on(materials: &[solidcraft_engine::doc::UserMaterial], session: &mut solidcraft_engine::Session) {
         // Copy definitions into the design: moving it to another computer must retain them.
         // Never replace a definition already owned by this design.
-        let saved = !self.session.is_dirty();
-        for material in &self.personal_materials {
-            if self.session.doc.user_materials.len() >= solidcraft_engine::doc::MAX_USER_MATERIALS {
+        let saved = !session.is_dirty();
+        for material in materials {
+            if session.doc.user_materials.len() >= solidcraft_engine::doc::MAX_USER_MATERIALS {
                 break;
             }
-            if self.session.doc.material_name(&material.name).is_none() {
-                self.session.doc_mut().user_materials.push(material.clone());
+            if session.doc.material_name(&material.name).is_none() {
+                session.doc_mut().user_materials.push(material.clone());
             }
         }
         if saved {
-            self.session.mark_saved();
+            session.mark_saved();
         }
     }
 
@@ -6001,8 +6006,28 @@ impl SolveApp {
             || (open_meshing::active(self) && req.method == "ui.screenshot")
     }
 
+    fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
+        if control_job::is_read_only_request(req) || !control_job::changes_the_design(&req.method) {
+            return false;
+        }
+        if matches!(req.method.as_str(), "engine.execute" | "command")
+            && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
+            && let Some(id) = solidcraft_engine::find_command(cmd).map(|s| s.id)
+            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        {
+            return false;
+        }
+        true
+    }
+
     fn dispatch_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget) {
         if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+            return;
+        }
+        if Self::is_mutating_existing_tab(&req)
+            && let Some(reason) = documents::linked_hierarchy_reserved(self, self.docs.current_tab(), req.chat_turn.as_ref())
+        {
+            let _ = req.reply.send(json!({"ok": false, "error": reason}));
             return;
         }
         // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
@@ -6058,8 +6083,62 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
+            let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+                continue;
+            }
+            let target_tab = match documents::resolve_request_tab(self, &req) {
+                Ok(tab) => tab,
+                Err(error) => {
+                    let _ = req.reply.send(json!({"ok": false, "error": error}));
+                    continue;
+                }
+            };
+            documents::strip_document_param(&mut req.params);
+            let check_tab = match target_tab {
+                documents::RequestTab::Active => self.docs.current_tab(),
+                documents::RequestTab::Background(tab_id) => tab_id,
+            };
+            if Self::is_mutating_existing_tab(&req)
+                && let Some(reason) = documents::linked_hierarchy_reserved(self, check_tab, req.chat_turn.as_ref())
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": reason}));
+                continue;
+            }
+            if let documents::RequestTab::Background(tab_id) = target_tab {
+                let is_doc_close = req.method == "document.close"
+                    || (matches!(req.method.as_str(), "engine.execute" | "command")
+                        && req
+                            .params
+                            .get("command")
+                            .or_else(|| req.params.get("id"))
+                            .and_then(Value::as_str)
+                            .and_then(solidcraft_engine::find_command)
+                            .is_some_and(|spec| spec.id == "document.close"));
+                if is_doc_close {
+                    let params =
+                        if req.method == "document.close" { req.params.clone() } else { req.params.get("params").cloned().unwrap_or(Value::Null) };
+                    let reply = match documents::close_clean_tab(self, tab_id, &params) {
+                        Ok(result) => json!({"ok": true, "result": result}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    };
+                    let _ = req.reply.send(reply);
+                    continue;
+                }
+                if control_job::is_read_only_request(&req) {
+                    self.run_background_control_request(ctx, tab_id, req);
+                    continue;
+                }
+                if let Some(slot) = self.docs.slot_for_tab_mut(tab_id) {
+                    if slot.jobs.chat_jobs.held.len() < MAX_HELD {
+                        slot.jobs.chat_jobs.held.push_back(req);
+                        ctx.request_repaint();
+                    } else {
+                        let _ = req.reply.send(json!({"ok": false, "error": "too many requests queued for background design"}));
+                    }
+                } else {
+                    let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
+                }
                 continue;
             }
             let waits = self.control_waits();
