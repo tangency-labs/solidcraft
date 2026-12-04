@@ -408,6 +408,18 @@ pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, di
     Ok(w)
 }
 
+/// A tangent conic round between two setback rails.
+pub(crate) fn fillet_two_distances(body: &Body, points: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Body> {
+    if !points_ok(points, false) || !tolerance_ok(tolerance) || !distances.into_iter().all(size_ok) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_fillet_two_distances";
+    let copy = copy(CALL, body)?;
+    let picked = picked_edges(CALL, &copy, points, tolerance)?;
+    ops(CALL, &copy, || solidcore_ops::blend::fillet_two_distances(&copy, &picked.entities, distances, flip))?;
+    Ok(copy)
+}
+
 /// `law_ok`: a clamped B-spline of `degree` 1 to 3 from 0 to 1, 2 to 100 control radii, each
 /// finite, at least 0 and at most 1e6.
 fn law_ok(degree: usize, knots: &[f64], radii: &[f64]) -> bool {

@@ -356,6 +356,11 @@ enum Section<'a> {
     Chord(&'a [f64]),
     /// A radius law; the size is its larger end radius.
     Variable(f64),
+    /// A tangent conic between rails at the two setbacks.
+    Conic {
+        sizes: &'a [ChamferSize],
+        along: &'a [FaceId],
+    },
     /// Chamfers by their sizes, each first size along the face named (empty: the blend edge
     /// use's).
     Chamfer {
@@ -1025,6 +1030,7 @@ fn prepare(
         (Section::Chord(sizes), _) => {
             s.prepare_per_edge_constant_distance(k, edges, sizes, &circular, 1, 1.0)
         }
+        (Section::Conic { sizes, along }, _) => s.prepare_conics_along(k, edges, sizes, along),
         (Section::Chamfer { sizes, along }, _) => {
             s.prepare_chamfers_along(k, edges, sizes, along).map(|_| ())
         }
@@ -4832,6 +4838,46 @@ pub fn chamfer_sides_facing_with(
         contract,
         InTurn::No,
     )
+}
+
+/// Round the selected edges with a tangent conic between two face setbacks.
+/// Each edge's first face is the most upward-facing one, kept on one side
+/// through a tangent chain. `flip` swaps the setbacks across those same faces.
+///
+/// # Errors
+/// `Argument` for invalid sizes or picks, or a blend refusal if the rails or
+/// section cannot be built.
+pub fn fillet_two_distances(
+    body: &Body,
+    edges: &[usize],
+    distances: [f64; 2],
+    flip: bool,
+) -> Result<()> {
+    if edges.is_empty() || !distances.into_iter().all(size_ok) {
+        return Err(Error::Argument);
+    }
+    let [a, b] = distances;
+    let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
+    let contract = Contract::Closed;
+    with_body("fillet_two_distances", body, |k, b| {
+        let picked = match each_once(b.edge_list(), edges) {
+            Ok(picked) => picked,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))? else {
+            return Ok(Err(Error::Argument));
+        };
+        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let section = Section::Conic {
+            sizes: &sizes,
+            along: &along,
+        };
+        let pass = together(&picked, section, Turn::Mitre, &[], contract);
+        if let Err(e) = pass_or_refuse(k, b, pass)? {
+            return Ok(Err(e));
+        }
+        done(k, b, expect, contract)
+    })?
 }
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index

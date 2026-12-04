@@ -140,12 +140,13 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
     }
 }
 
-const FILLET_TYPES: [(&str, &str); 5] = [
+const FILLET_TYPES: [(&str, &str); 6] = [
     ("Constant radius", "constant"),
     ("Chord length", "chord"),
     ("Variable radius", "variable"),
     ("ui.fillet_type_curvature", "curvature"),
     ("Spline", "spline"),
+    ("ui.fillet_two_distance", "two_distance"),
 ];
 
 /// How a fillet's corners where three or more rounded edges meet continue the rounds, with the
@@ -1102,6 +1103,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
                 }
             }
+            let two_distance_fillet = !*chamfer && rtype == 5;
             let (size_key, size_label) = if *chamfer {
                 ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
             } else {
@@ -1110,6 +1112,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     2 => ("variable_start_radius", "Radius"),
                     3 => ("equivalent_radius", "Equivalent Radius"),
                     4 => ("spline_start_radius", "Radius"),
+                    5 => ("fillet_distance_1", "ui.distance_1"),
                     _ => ("radius", "Radius"),
                 }
             };
@@ -1128,6 +1131,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if let Some(k) = editing.filter(|_| *chamfer && *ctype == 1) {
                 crate::canvas::note_chamfer_editing(&mut d.extra, k);
+            }
+            if two_distance_fillet {
+                enter |= render(host, [Field::positive("fillet_distance_2", "ui.distance_2", distance2, "")]);
+                render(host, [Field::toggle("fillet_flip_sides", "ui.fillet_flip_sides", flip).with_help(tr!("ui.fillet_flip_sides_tip"))]);
             }
             if *chamfer && *ctype == 2 {
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
@@ -3039,7 +3046,14 @@ mod tests {
             choose(&mut h, "Type", label);
             let p = parameters(&h);
             assert_eq!(p.get("type").and_then(Value::as_str).unwrap_or("constant"), key, "{p}");
-            assert_eq!(p["radius"], original["radius"]);
+            if key == "two_distance" {
+                assert_eq!(p["distance"], original["radius"]);
+                assert!(p["distance2"].is_string());
+                assert_eq!(p["flip"], json!(false));
+                assert!(p.get("radius").is_none());
+            } else {
+                assert_eq!(p["radius"], original["radius"]);
+            }
             assert_eq!(p["edges"], original["edges"]);
             assert!(p.get("preview").is_none() && p.get("preview_enabled").is_none());
             if key == "variable" {

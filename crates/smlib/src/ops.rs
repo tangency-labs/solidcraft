@@ -397,6 +397,21 @@ impl Brep {
         r
     }
 
+    /// Round the nearest edges with a tangent conic between two face setbacks.
+    pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip).map(Brep::made_core);
+        trace::made(
+            "fillet_two_distances",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distances": distances, "flip": flip}),
+        );
+        r
+    }
+
     /// Hollowed to a wall of `thickness` (negative: inside the original surface, positive:
     /// outside), open at the faces nearest to `open_faces` (each within `tolerance`); none gives
     /// a closed hollow body. An inward wall that leaves no room inside is [`Error::NoRoom`]; one

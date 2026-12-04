@@ -96,6 +96,10 @@ pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: cr
     imp::sides_along(body, edges, d1, side, first)
 }
 
+pub(crate) fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    imp::two_distances(body, edges, distances, flip)
+}
+
 /// One edge rounded with the radius `spline` (checked by the caller) along it from the end
 /// nearest `start` ([`crate::fillet_variable_spline`]).
 pub(crate) fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -446,6 +450,12 @@ mod imp {
         let tol = pick_tolerance(body);
         run(body, "chamfer", &picked.edges, |b| b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]))
             .map_err(|e| crate::blend::with_continuation(e, next))
+    }
+
+    pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+        let picked = resolve(body, edges)?;
+        let tol = pick_tolerance(body);
+        run(body, "two-distance fillet", &picked.edges, |b| b.fillet_two_distances(&picked.points, tol, distances, flip))
     }
 
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {

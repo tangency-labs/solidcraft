@@ -2192,7 +2192,9 @@ impl Dialog {
             // Variable and spline fillets have several independent radii. Their dialog
             // fields (and spline handles) remain available, but a single canvas radius
             // field or arrow would misrepresent the feature.
-            Kind::Fillet { chamfer: false, .. } if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline")) => {
+            Kind::Fillet { chamfer: false, .. }
+                if matches!(self.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance")) =>
+            {
                 return None;
             }
             Kind::Fillet { radius, chamfer, .. } => {
@@ -5262,7 +5264,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // issue report. When SMLib reports the largest fitting size, the dialog names it and asks
             // the user whether to apply it (#10849).
             let setback_in_field = d.extra.get("setbacks").is_none();
-            let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline"));
+            let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance"));
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
             let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
                 let names = crate::refused_part::operands(app, &c, &d.items());
@@ -8757,11 +8759,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 }
                 ("solid.chamfer", p)
             } else {
-                let mut p = with_single_body(json!({"edges": edges, "radius": radius}), sels(d, 0));
+                let style = d.extra.get("type").and_then(Value::as_str);
+                let sizes = if style == Some("two_distance") {
+                    json!({"edges": edges, "distance": radius, "distance2": distance2, "flip": flip})
+                } else {
+                    json!({"edges": edges, "radius": radius})
+                };
+                let mut p = with_single_body(sizes, sels(d, 0));
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
-                let style = d.extra.get("type").and_then(Value::as_str);
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     let ends = sels(d, 0).iter().find_map(|x| match x {
@@ -11420,7 +11427,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.extra.insert("fit".into(), json!(mode));
                 }
             }
-            // A chord-length or variable fillet.
+            // Non-constant fillets restore their section and sizing controls.
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
@@ -11429,6 +11436,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     FilletStyle::Chord => {
                         d.extra.insert("type".into(), json!("chord"));
+                    }
+                    FilletStyle::TwoDistance { distance2: second, flip: swapped } => {
+                        d.extra.insert("type".into(), json!("two_distance"));
+                        if let Kind::Fillet { distance2, flip, .. } = &mut d.kind {
+                            *distance2 = shown_expr(second, ValueKind::Length);
+                            *flip = *swapped;
+                        }
                     }
                     FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. } => {
                         match style {
@@ -11443,7 +11457,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                                 d.extra.insert("knots".into(), json!(knots));
                                 d.extra.insert("radii".into(), json!(radii));
                             }
-                            FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature => {}
+                            FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
                         }
                         // The start was the first edge's last point: ends swapped.
                         let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {

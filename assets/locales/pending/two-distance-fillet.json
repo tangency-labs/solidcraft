@@ -1,0 +1,7 @@
+{
+  "en": {
+    "ui.fillet_flip_sides": "Flip sides",
+    "ui.fillet_flip_sides_tip": "Swap which face gets Distance 1 and Distance 2. Distance 1 starts on the more upward-facing face.",
+    "ui.fillet_two_distance": "Two distances"
+  }
+}
