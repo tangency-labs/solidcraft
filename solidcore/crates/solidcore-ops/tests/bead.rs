@@ -3,7 +3,10 @@
 //! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use solidcore_ops::bead::{beads, inside_corners, pair_angle, weld_body, End, Joint, Run, Size};
+use solidcore_ops::bead::{
+    beads, between_angle, inside_corners, pair_angle, weld_among, weld_body, Between, End, Joint,
+    Placed, Run, Size,
+};
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::{edge_faces_along, make_box, Body, Error, FitKind};
 
@@ -611,5 +614,126 @@ fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
             }
             other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
         }
+    }
+}
+
+/// The record index of the face of `body`'s record through `p`, and the record's order.
+fn record_face_at(body: &Body, p: [f64; 3]) -> (usize, solidcore_ops::Order) {
+    let (record, order) = body.to_record().unwrap();
+    let f = (0..record.faces.len())
+        .find(|&f| solidcore_ops::pick::stored_face(&record, f, p).unwrap())
+        .unwrap();
+    (f, order)
+}
+
+/// One weld between two separate parts ([`weld_among`], T289): a web standing on a base, the
+/// web's side and the base's top welded along the line where they meet, in place and with both
+/// parts turned by 37 degrees about z, about x and about (1, 2, 3) (and moved), each read back
+/// from its record as a saved document holds it (T216). The bead is the triangle along the
+/// joint, the faces meet at 90 degrees, a throat gives the legs of that angle, and neither part
+/// changes, built or refused; a line off the faces is refused.
+#[test]
+fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
+    // as numbers (rows the images of x, y and z), as `a_bead_on_a_turned_tee_is_the_bead_in_place`
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_x = [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.7986355100472928, 0.6018150231520483],
+        [0.0, -0.6018150231520483, 0.7986355100472928],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("in place", none, [0.0; 3]),
+        ("z", about_z, [0.0; 3]),
+        ("x", about_x, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let moved = |b: Body| {
+            let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+            b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                .unwrap();
+            let (record, _) = b.to_record().unwrap();
+            Body::from_record(&record, false).unwrap().0
+        };
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let web = moved(make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap());
+        let base = moved(make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap());
+        let before = [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()];
+        let (side, web_order) = record_face_at(&web, at([45.0, 50.0, 35.0]));
+        let (top, base_order) = record_face_at(&base, at([30.0, 50.0, 10.0]));
+        let parts = [(&web, &web_order), (&base, &base_order)];
+        let between = |line: [[f64; 3]; 2], size: Size| Between {
+            parts: [0, 1],
+            faces: [side, top],
+            line,
+            size,
+        };
+        let joint = [at([45.0, 0.0, 10.0]), at([45.0, LENGTH, 10.0])];
+        let legs = between(joint, Size::Legs([LEG, LEG]));
+        let angle = between_angle(&parts, &legs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            (angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-9,
+            "{name}: {angle}"
+        );
+        for size in [
+            Size::Legs([LEG, LEG]),
+            Size::Throat(LEG / std::f64::consts::SQRT_2),
+        ] {
+            let bead = weld_among(
+                &parts,
+                &[Placed::Between(between(joint, size))],
+                0.0,
+                &[],
+                [End::Square; 2],
+            )
+            .unwrap_or_else(|e| panic!("{name} {size:?}: {e:?}"));
+            bead.check_solid().unwrap();
+            let v = bead.volume(1e-12).unwrap();
+            // as the turned tee's bead: within the feet's nanometre gaps at the joint's ends
+            assert!(
+                (v - triangle * LENGTH).abs() <= 1e-5,
+                "{name} {size:?}: {v}"
+            );
+        }
+        // the line lifted off the base's top lies on the web's side only
+        let off = [at([45.0, 0.0, 20.0]), at([45.0, LENGTH, 20.0])];
+        let got = weld_among(
+            &parts,
+            &[Placed::Between(between(off, Size::Legs([LEG, LEG])))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        );
+        assert!(got.is_err(), "{name}: a line off the base's top was built");
+        assert_eq!(
+            [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
+    }
+    // the same part twice, and a part past the list, are bad arguments
+    let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let (side, order) = record_face_at(&web, [45.0, 50.0, 35.0]);
+    let joint = Placed::Between(Between {
+        parts: [0, 2],
+        faces: [side, side],
+        line: [[45.0, 0.0, 10.0], [45.0, LENGTH, 10.0]],
+        size: Size::Legs([LEG, LEG]),
+    });
+    for parts in [vec![(&web, &order), (&web, &order)], vec![(&web, &order)]] {
+        let got = weld_among(&parts, &[joint], 0.0, &[], [End::Square; 2]);
+        assert!(matches!(got, Err(Error::Argument)), "{got:?}");
     }
 }

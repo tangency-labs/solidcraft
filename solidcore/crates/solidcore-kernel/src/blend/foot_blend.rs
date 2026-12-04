@@ -737,6 +737,33 @@ impl FootBlend {
         Ok((root, d.unitize()?))
     }
 
+    /// The angle (radians) between the two supports at the middle of the leader: between the
+    /// directions `side (n x e')` each face leaves the root along, as a part's bead reads the angle
+    /// between an edge's two faces. (not upstream, #15130: the throat of a bead between two parts,
+    /// whose faces share no edge.)
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a support the middle of the leader does not lie on, or with no
+    /// normal there; those of the evaluations.
+    pub fn middle_angle(&self, k: &Kernel) -> Result<f64> {
+        let (root, tangent) = self.root_at(k, self.interval.evaluate(0.5))?;
+        let mut into = [Vec3::ZERO; 2];
+        for (slot, side) in into.iter_mut().zip(&self.sides) {
+            let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+            let uv = dropped(k, &side.surface, &domain, root, None)?.ok_or_else(|| {
+                SolidError::invalid_input(OP, "a joint that does not lie on both faces")
+            })?;
+            let n = normal_at(k, &side.surface, uv)?.ok_or_else(|| {
+                SolidError::invalid_input(OP, "a face with no normal on the joint")
+            })?;
+            *slot = n.cross(tangent) * side.side;
+        }
+        let [a, b] = into;
+        // from the sine and the cosine, so no rounding past 1 needs a clamp
+        Ok(det::atan2(a.cross(b).length(), a.dot(b)))
+    }
+
     /// Support `i`'s foot at the root `root` (tangent `tangent`) at the leg `z`: from the
     /// root's direction into the face, and, where that misses, from `near`'s foot (the
     /// previous station's). The foot, its parameters and the root's, or why it was missed.
