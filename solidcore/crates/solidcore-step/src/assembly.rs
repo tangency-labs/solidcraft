@@ -26,7 +26,7 @@
 
 use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
@@ -243,6 +243,47 @@ pub(crate) struct EdgeB {
     /// What the reader names the edge by ([`Solid::edge_origin`]); `None` for one the assembly
     /// made. A piece of a split edge keeps its edge's.
     pub(crate) origin: Option<u64>,
+}
+
+impl EdgeB {
+    /// A full circle whose seam is just off the face's quarter grid can have a clipped
+    /// fifth span that the spline check sees as a pole. Put the seam on the grid before
+    /// making the pcurves. The circle, its winding and its sole vertex stay the same.
+    fn circle_seam_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+        let BCurve::Circle { radius, .. } = &self.curve else { return None };
+        let Some((BCurve::RationalSpline { knots, .. }, _)) = &self.form else { return None };
+        // Five quadratic spans have two knots per interior join and three at each end.
+        let [first, last] = self.vertices;
+        if first != last || knots.len() != 14 {
+            return None;
+        }
+
+        let [lo, hi] = self.interval;
+        let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
+        if (hi - lo - TAU).abs() > rounding {
+            return None;
+        }
+        let start = (lo / FRAC_PI_2).round() * FRAC_PI_2;
+        let end = start + TAU;
+        // Arc length bounds the end displacement and the clipped span's control distances.
+        // Only replace a span that is collapsed at the spline check's pole tolerance.
+        let displacement = radius * (start - lo).abs().max((end - hi).abs());
+        let pole_tolerance = solidcore::geom::tol::ZONE_TOL_3D / 10.0;
+        let fit_budget = self.pcurve_tolerance.min(self.tolerance) / CHECKED_GAP_FACTOR;
+        if !(displacement < pole_tolerance && displacement <= fit_budget) {
+            return None;
+        }
+
+        let vertex = vertices.get(first as usize)?;
+        let curve = CurveEval::new(&self.curve).ok()?;
+        let point = Vec3::from(vertex.point);
+        let vertex_budget = vertex.tolerance / CHECKED_GAP_FACTOR;
+        if !(curve.point(start)?.dist(point).max(curve.point(end)?.dist(point)) <= vertex_budget) {
+            return None;
+        }
+
+        Some([start, end])
+    }
 }
 
 /// A face's bound: a closed chain of edge uses (each an edge and whether the loop runs along
@@ -1109,6 +1150,12 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
+            if let Some(interval) = edge.circle_seam_on_grid(&self.vertices)
+                && let Some(form) = crate::kernel::form::curve(&edge.curve, interval)
+            {
+                edge.interval = interval;
+                edge.form = Some(form);
+            }
         }
         // A face between two edges that run alongside each other within the tolerance is left
         // out, where the read's own pcurves take it so, decided before it is made.
