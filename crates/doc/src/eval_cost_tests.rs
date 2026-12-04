@@ -11862,6 +11862,7 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Plate"),
             )
@@ -11876,6 +11877,7 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
                     height: "bh".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Other"),
             )
