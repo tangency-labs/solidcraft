@@ -25946,7 +25946,9 @@ fn eval_feature_kind(
                             continue;
                         }
                         let index = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
-                            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0).map(|hit| hit.face),
+                            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0)
+                                .filter(|hit| hit.body == ti)
+                                .map(|hit| hit.face),
                             None => mb.body.face_at_point(face.0)?,
                         };
                         if let Some(fi) = index {
@@ -25967,6 +25969,13 @@ fn eval_feature_kind(
                             && let Some(p) = kernel::edge_middle(&mb.body, edge)?
                         {
                             points.push(p);
+                        }
+                    }
+                    if each_r.is_some() {
+                        for p in &points {
+                            // Explicit picks keep their radius and ordering when also on a face.
+                            let next = edges.len() + radius_of.len();
+                            radius_of.entry(key(ti, p)).or_insert((next, r));
                         }
                     }
                     if let Some((_, old)) = picks.iter_mut().find(|(b, _)| *b == ti) {

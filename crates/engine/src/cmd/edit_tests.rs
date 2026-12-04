@@ -4505,3 +4505,41 @@ fn face_fillet_re_resolves_hole_edges_after_timeline_move() {
     assert!(!reopened.find_feature("Round").unwrap().kind.face_points().is_empty());
     assert!(solidcraft_doc::Document::from_json(&explicit.2).unwrap().find_feature("Round").unwrap().kind.face_points().is_empty());
 }
+
+#[test]
+fn face_fillet_keeps_body_identity_with_unrelated_bodies() {
+    for explicit in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Block"}));
+        run(&mut s, "solid.box", json!({"corner":[100,0,0],"length":10,"width":10,"height":10,"body_name":"Other"}));
+        let mut params = json!({"faces":[[5,5,20]],"radius":1,"name":"Round"});
+        if explicit {
+            params["body"] = json!("Block");
+        }
+        run(&mut s, "solid.fillet", params);
+        let id = s.doc.find_feature("Round").unwrap().id;
+        assert!(s.model.result(id).unwrap().error.is_none());
+        let state = s.model.state();
+        assert_eq!(state.body("Other").unwrap().body.face_count(), 6);
+        assert!(state.body("Block").unwrap().body.face_count() > 6);
+    }
+}
+
+#[test]
+fn mixed_face_fillet_replay_keeps_nominal_and_explicit_radii() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Block"}));
+    // The explicit edge is also on the face: its own radius wins, once.
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"faces":[[5,5,20]],"edges":[[20,0,20]],
+        "edge_radii":[2],"radius":1,"body":"Block","name":"Round","tangent_chain":false}),
+    );
+    let id = s.doc.find_feature("Round").unwrap().id;
+    assert!(s.model.result(id).unwrap().error.is_none());
+    let replay = s.model.state().fitted_edges(id).unwrap();
+    assert_eq!(replay.len(), 4, "the top face has four boundary edges");
+    assert_eq!(replay[0].1, 2.0);
+    assert!(replay[1..].iter().all(|(_, r)| *r == 1.0));
+}

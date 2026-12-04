@@ -7627,18 +7627,26 @@ fn with_single_body(mut p: Value, picks: &[Sel]) -> Value {
 }
 
 /// Keep face intent in the command instead of the face's current edge expansion.
-fn fillet_face_params(p: &mut Value, picks: &[Sel], owner: Option<&str>) {
+fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&str>) -> Result<(), String> {
     if let Some(object) = p.as_object_mut() {
         object.remove("faces");
     }
     let selected = |body: &str| owner.is_none_or(|o| o == body);
-    let faces: Vec<Value> = picks
+    let state = crate::open_meshing::session_world(s);
+    let faces: Result<Vec<Value>, String> = picks
         .iter()
         .filter_map(|x| match x {
-            Sel::Face { body, point, .. } if selected(body) => Some(pt(*point)),
+            Sel::Face { body, index, .. } if selected(body) => Some(
+                state
+                    .body(body)
+                    .and_then(|b| solidcraft_engine::doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty()).cloned())
+                    .map(Value::String)
+                    .ok_or_else(|| "select faces first".to_string()),
+            ),
             _ => None,
         })
         .collect();
+    let faces = faces?;
     if !faces.is_empty() {
         p["faces"] = Value::Array(faces);
         p["edges"] = Value::Array(
@@ -7656,6 +7664,7 @@ fn fillet_face_params(p: &mut Value, picks: &[Sel], owner: Option<&str>) {
             object.remove("edges");
         }
     }
+    Ok(())
 }
 
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
@@ -8802,7 +8811,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 ("solid.chamfer", p)
             } else {
                 let mut p = with_single_body(json!({"edges": edges, "radius": radius}), sels(d, 0));
-                fillet_face_params(&mut p, sels(d, 0), None);
+                fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
@@ -10107,7 +10116,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
                     if fillet {
-                        fillet_face_params(&mut p, sels(d, 0), Some(&body));
+                        fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
                     }
                     (cmd.to_string(), p)
                 })
@@ -11497,6 +11506,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         .and_then(|name| named_refill(s, body.as_deref(), name, face.0, false))
                         .or_else(|| face_sel_on(s, body.as_deref(), face.0))
                     {
+                        d.picked_edges.push(sel.clone());
                         input.items.push(sel);
                     }
                 }
