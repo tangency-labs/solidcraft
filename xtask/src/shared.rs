@@ -134,6 +134,8 @@ fn affected(dirs: &[String], paths: &[String]) -> bool {
     paths.iter().any(|p| {
         p == "Cargo.toml"
             || p == "Cargo.lock"
+            || p.starts_with(".cargo/")
+            || p == "rust-toolchain.toml"
             || p.starts_with("solidcore/")
             || p == "xtask/src/shared.rs"
             || dirs.iter().any(|d| p.starts_with(d.as_str()))
@@ -421,7 +423,7 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_shared_crate_is_checked_when_its_crates_the_manifests_solidcore_or_this_check_change() {
+    fn a_shared_crate_is_checked_when_its_crates_the_manifests_cargo_settings_solidcore_or_this_check_change() {
         let dirs = ["crates/color/".to_string(), "crates/display-units/".to_string()];
         let touches = |path: &str| affected(&dirs, &[path.to_string()]);
         for path in [
@@ -429,6 +431,8 @@ mod tests {
             "crates/display-units/Cargo.toml",
             "Cargo.toml",
             "Cargo.lock",
+            ".cargo/config.toml",
+            "rust-toolchain.toml",
             "solidcore/crates/x/src/a.rs",
             "xtask/src/shared.rs",
         ] {

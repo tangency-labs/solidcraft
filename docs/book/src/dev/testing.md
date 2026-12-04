@@ -20,7 +20,8 @@ committed, uncommitted and untracked files, and:
 - runs `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, the same build as
   `cargo xtask ci`, so a change that breaks another crate still fails;
 - tests only the packages whose files changed, as `scripts/ci/affected.py --owners` maps them,
-  with nextest's `ci` profile (no heavy tests), from the same test build as `cargo xtask ci`,
+  with nextest's `local-ci` profile (it inherits `ci`: no heavy tests), from the same test build
+  as `cargo xtask ci`,
   and grades the results against `tests/KNOWN_FAILING_TESTS` as CI does;
 - when code in `solidcore/` changed, checks its own workspace as solidcore/AGENTS.md §4 asks:
   `cargo clippy --workspace --all-targets -- -D warnings`; the tests of every solidcore crate

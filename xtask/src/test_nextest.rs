@@ -15,9 +15,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::cargo;
 
 /// Select the full-CI runner without changing `xtask test`'s argument forwarding: nextest when it
-/// is installed, unless `SOLIDCRAFT_TEST_RUNNER` says otherwise.
+/// is installed, unless `SOLIDCRAFT_TEST_RUNNER` says otherwise or `SOLIDCRAFT_TEST_JOBS` asks
+/// for libtest's bound on the test and side commands in flight.
 pub fn run_selected(side: Vec<(String, Command)>) -> Result<(), String> {
     match std::env::var("SOLIDCRAFT_TEST_RUNNER") {
+        Err(std::env::VarError::NotPresent) if std::env::var_os("SOLIDCRAFT_TEST_JOBS").is_some() => {
+            eprintln!("ci: SOLIDCRAFT_TEST_JOBS is set: running each test binary with libtest within that bound, heavy tests included");
+            crate::test::run(&[], &[], side)
+        }
         Err(std::env::VarError::NotPresent) if installed() => run(side),
         Err(std::env::VarError::NotPresent) => {
             eprintln!(
@@ -52,7 +57,9 @@ pub const NOT_MATRIX_SAMPLE: &str = "not (binary(action_matrix) & test(=action_m
 /// file of this run's own under the target directory, and that file's path. Each run reads only
 /// the report it wrote, never a stale or a concurrent run's.
 pub fn junit_overlay(profile: &str) -> Result<(OsString, PathBuf), String> {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| crate::root().join("target"));
+    // nextest needs an absolute `--tool-config-file`; a relative CARGO_TARGET_DIR is relative to
+    // the workspace root, where xtask runs cargo.
+    let target = crate::root().join(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| "target".into()));
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| format!("nextest run timestamp: {e}"))?;
     let dir = target.join("xtask-nextest").join(format!("{}-{}", std::process::id(), now.as_nanos()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -218,6 +225,19 @@ fn check_status(status: ExitStatus) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The JUnit overlay names the report for `local-ci`, which `cargo xtask ci` and `cargo xtask
+    /// fast` run: nextest prefers the repository's settings to a tool's, so the overlay's path wins
+    /// only while `local-ci` sets none of its own (`ci`'s, which it inherits, gives way).
+    #[test]
+    fn local_ci_leaves_its_junit_path_to_the_overlay() {
+        let path = crate::root().join(".config/nextest.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config: toml::Value = toml::from_str(&text).unwrap();
+        let local_ci = &config["profile"]["local-ci"];
+        assert_eq!(local_ci["inherits"].as_str(), Some("ci"));
+        assert!(local_ci.get("junit").is_none(), "{}: [profile.local-ci.junit] would hide xtask's report", path.display());
+    }
 
     #[cfg(unix)]
     #[test]

@@ -414,17 +414,19 @@ fn workspace_tests(root: &Path, nextest: bool, packages: &BTreeSet<String>, extr
         return run_tests(crate::cargo(), "", false, &[], &["--profile", "ci"], packages, extra);
     }
     let filter = workspace_filter(packages);
-    let (overlay, report) = crate::test_nextest::junit_overlay("ci")?;
+    // `local-ci` (it inherits `ci`) sets no JUnit path of its own, so the overlay's wins; the
+    // repository's `[profile.ci.junit]` would win over an overlay for `ci`.
+    let (overlay, report) = crate::test_nextest::junit_overlay("local-ci")?;
     let mut c = crate::cargo();
     if let Some(stack) = crate::test::stack_env(std::env::var_os("RUST_MIN_STACK").as_deref()) {
         c.env("RUST_MIN_STACK", stack);
     }
-    c.args(["nextest", "run", "--workspace", "--cargo-profile", "ci", "--profile", "ci", "--no-tests=pass", "--no-fail-fast", "-E", &filter]);
+    c.args(["nextest", "run", "--workspace", "--cargo-profile", "ci", "--profile", "local-ci", "--no-tests=pass", "--no-fail-fast", "-E", &filter]);
     c.arg("--tool-config-file").arg(overlay);
     if !extra.is_empty() {
         c.arg("--").args(extra);
     }
-    eprintln!("$ cargo nextest run --workspace --cargo-profile ci --profile ci -E '{filter}'");
+    eprintln!("$ cargo nextest run --workspace --cargo-profile ci --profile local-ci -E '{filter}'");
     let status = c.status().map_err(|e| format!("cargo nextest: failed to spawn: {e}"))?;
     if !report.is_file() {
         // nextest stopped before it ran a test: a build error, which it has reported.
