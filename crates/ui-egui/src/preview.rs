@@ -9,7 +9,9 @@
 //!
 //! A feature that adds or removes a tool body (join, cut, intersect) shows only its tool. That
 //! is all its preview builds: its boolean, which can take seconds (a text joined onto a part),
-//! runs once, on OK, and an error it finds shows then, the dialog staying open.
+//! runs once, on OK, and an error it finds shows then, the dialog staying open. A Join the
+//! window's operation check evaluated ahead ([`crate::op_auto`]) shows as the joined body once
+//! that is done, taken from that evaluation (no second boolean), and OK takes it too (T-4536).
 //!
 //! A combine, whose tools already exist, shows its result selected: a join as the joined body,
 //! a cut with its tools red, an intersect with the tools' material it drops yellow.
@@ -247,6 +249,9 @@ pub struct JointInteraction {
 struct PreviewWork {
     progress: Arc<Progress>,
     fallback: Option<Vec<(String, Value)>>,
+    /// The commands are a Join the window's check already evaluated: their whole result, not
+    /// only the tool, taken from that evaluation ([`joined_ahead`]).
+    joined: bool,
 }
 
 #[derive(Default)]
@@ -950,6 +955,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // its fallback. Neither rejection nor leaving the candidate can author a reference.
     let candidate = app.dialog.as_ref().and_then(|d| crate::dialogs_assembly::alignment_hover_commands(app, d));
     let fallback = candidate.filter(|candidate| candidate != &cmds).map(|candidate| std::mem::replace(&mut cmds, candidate));
+    // A Join the window's check evaluated: its result is shown, from that evaluation.
+    let joined = if fallback.is_none() && plugin.is_none() { joined_ahead(app, &cmds) } else { None };
+    if let Some((ok, _)) = &joined {
+        cmds = ok.clone();
+    }
     let mut key = if let Some(base) = &fallback {
         job_key(&[cmds.clone(), base.clone()].concat(), app.session.revision, colors)
     } else {
@@ -968,8 +978,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         (key, crate::move_preview::layered(app)).hash(&mut h);
         key = h.finish();
     }
+    // The joined result and the tool alone are different pictures of the same commands.
+    if joined.is_some() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "joined").hash(&mut h);
+        key = h.finish();
+    }
     let stream_key = stream_key(&cmds, app.session.revision, colors);
-    let tool = as_new_body(&cmds).is_some();
+    let tool = as_new_body(&cmds).is_some() && joined.is_none();
     // What poses the preview, and the design it was computed against: a reader of the pose knows
     // what posed it and which design it belongs to.
     let source = if review {
@@ -994,9 +1010,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         let mut straight = std::mem::take(&mut app.preview.straight);
-        let mut job = straight.compute(app, &cmds, colors);
+        let mut job = if joined.is_none() { straight.compute(app, &cmds, colors) } else { None };
         app.preview.straight = straight;
-        if job.is_none() {
+        if job.is_none() && joined.is_none() {
             let mut moving = std::mem::take(&mut app.preview.moving);
             job = moving.compute(app, &cmds, colors);
             app.preview.moving = moving;
@@ -1010,7 +1026,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((_, id, _)) = &plugin {
             crate::plugin_menu::dry_run(&mut scratch, id);
         }
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, ..PreviewWork::default() });
+        if let Some((_, evaluated)) = &joined {
+            scratch.prime(evaluated);
+        }
+        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, joined: joined.is_some(), ..PreviewWork::default() });
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     app.preview.busy = app.preview.running.is_some() || waiting;
@@ -1089,6 +1108,20 @@ fn insert_preview_bounds(app: &mut SolveApp) {
     app.preview.bounds = bounds;
 }
 
+/// The commands OK runs and the Join the window's operation check evaluated for them, when the
+/// window previews a Join (`cmds`, a tool's commands) and that check is done (T-4536). The
+/// preview then shows the joined body from that evaluation, rather than the tool alone.
+fn joined_ahead(app: &SolveApp, cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, solidcraft_engine::Evaluated)> {
+    let (_, op) = as_new_body(cmds)?;
+    if op != "join" {
+        return None;
+    }
+    let d = app.dialog.as_ref().filter(|d| d.previews() && d.preview_enabled && d.editing.is_none())?;
+    let ok = crate::dialogs::apply_commands(app, d).ok()?;
+    let evaluated = app.op_check.joined_for(&ok, app.session.revision)?;
+    Some((ok, evaluated))
+}
+
 /// What tells one preview computation from another: its commands, the document revision they
 /// run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
@@ -1102,14 +1135,14 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress, fallback } = work;
+    let PreviewWork { progress, fallback, joined } = work;
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
-        let job = scratch
-            .stop_token()
-            .within(|| solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, fallback.as_deref())));
+        let job = scratch.stop_token().within(|| {
+            solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()))
+        });
         let _ = tx.send(job);
     });
     match spawned {
@@ -1125,12 +1158,25 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress: _progress, fallback } = work;
-    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, fallback.as_deref()));
+    let PreviewWork { progress: _progress, fallback, joined } = work;
+    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()));
 }
 
-fn compute_candidate(scratch: &Session, cmds: &[(String, Value)], colors: Colors, tool: bool, fallback: Option<&[(String, Value)]>) -> Job {
-    let result = if tool { compute_tool(scratch, cmds, colors) } else { compute(scratch, cmds, colors) };
+fn compute_candidate(
+    scratch: &Session,
+    cmds: &[(String, Value)],
+    colors: Colors,
+    tool: bool,
+    joined: bool,
+    fallback: Option<&[(String, Value)]>,
+) -> Job {
+    let result = if tool {
+        compute_tool(scratch, cmds, colors)
+    } else if joined {
+        compute_whole(scratch, cmds, colors)
+    } else {
+        compute(scratch, cmds, colors)
+    };
     if result.is_err()
         && let Some(base) = fallback
     {
@@ -1205,59 +1251,60 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.error = s.preview(cmds).err().map(|e| e.to_string());
             Ok(b)
         }
-        None => {
-            let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
-                Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
-                None => s.preview(cmds),
-            }
-            .map_err(|e| e.to_string())?;
-            let guard =
-                |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-            let mut combine = combine_of(cmds);
-            // A placed tool's ghost is drawn where the placement puts its copy, not where the
-            // tool body is (#23542).
-            if let Some(k) = combine.as_mut() {
-                k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
-            }
-            // A plugin run's new bodies in the colours Run gives them (#19707).
-            let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-            let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-            let kept = kept_template(cmds);
-            let mut b = guard(&|| {
-                let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
-                if let Some(name) = &kept {
-                    ghost_kept(&mut b, &p.before, &p.after, name, colors);
-                }
-                b
-            })?;
-            b.bounds = state_bounds(&p.after);
-            // The radius a previewed fillet used when it reduced the one asked for (a new
-            // fillet or an edited one: the feature the replies name).
-            let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
-            b.applied = features().find_map(|id| p.after.fitted_range(id));
-            // What the features warn of while they build: the sheet metal hardware dialog says so.
-            let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
-            b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
-            b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
-            if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
-                mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
-                b.grown = Some(grown.clone());
-            }
-            b.centrelines = crate::dialogs_frame::centrelines(&p);
-            b.placed = combine_freedom(cmds, &p);
-            if let Some((command, params)) = cmds.first() {
-                let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
-                if command == "sheet.flange"
-                    || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange")
-                {
-                    b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
-                    b.flange_faces = flange_faces(&p.after, &b.flange_corners);
-                }
-            }
-            b.report = report(cmds, &p.replies);
-            Ok(b)
+        None => compute_whole(s, cmds, colors),
+    }
+}
+
+/// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
+/// not only its tool).
+fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
+    let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
+        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
+        None => s.preview(cmds),
+    }
+    .map_err(|e| e.to_string())?;
+    let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
+    let mut combine = combine_of(cmds);
+    // A placed tool's ghost is drawn where the placement puts its copy, not where the
+    // tool body is (#23542).
+    if let Some(k) = combine.as_mut() {
+        k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
+    }
+    // A plugin run's new bodies in the colours Run gives them (#19707).
+    let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
+    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    let kept = kept_template(cmds);
+    let mut b = guard(&|| {
+        let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
+        if let Some(name) = &kept {
+            ghost_kept(&mut b, &p.before, &p.after, name, colors);
+        }
+        b
+    })?;
+    b.bounds = state_bounds(&p.after);
+    // The radius a previewed fillet used when it reduced the one asked for (a new
+    // fillet or an edited one: the feature the replies name).
+    let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    b.applied = features().find_map(|id| p.after.fitted_range(id));
+    // What the features warn of while they build: the sheet metal hardware dialog says so.
+    let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
+    b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
+    if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
+        mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+        b.grown = Some(grown.clone());
+    }
+    b.centrelines = crate::dialogs_frame::centrelines(&p);
+    b.placed = combine_freedom(cmds, &p);
+    if let Some((command, params)) = cmds.first() {
+        let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
+        if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
+            b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
+            b.flange_faces = flange_faces(&p.after, &b.flange_corners);
         }
     }
+    b.report = report(cmds, &p.replies);
+    Ok(b)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
