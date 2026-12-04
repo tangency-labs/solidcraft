@@ -7,8 +7,11 @@ use serde_json::Value;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+#[path = "menu_grid.rs"]
+mod grid;
 #[path = "menu_popup.rs"]
 mod popup;
+pub use grid::GridPin;
 pub use popup::{MenuAnchor, MenuOutput, place};
 
 /// The picture on an [`Item`]: a name in the kit's icon set, or a host's own picture. An item
@@ -521,7 +524,7 @@ impl Menu {
     }
 
     /// A [`Menu::heading`]'s text: translated, in capitals, tracked as a section's.
-    fn heading_job(label: &str) -> egui::text::LayoutJob {
+    pub(super) fn heading_job(label: &str) -> egui::text::LayoutJob {
         let t = Tokens::get();
         let mut job = egui::text::LayoutJob::simple_singleline(
             solidcraft_ui_text::tr_label(label).to_uppercase(),
