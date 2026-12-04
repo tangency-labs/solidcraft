@@ -1326,6 +1326,9 @@ pub enum FeatureKind {
         to: Option<FacePick>,
     },
     Fillet {
+        /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<FacePick>,
         /// Reference points on the edges to round (each re-finds the nearest edge).
         edges: Vec<Position>,
         #[walk(length = style.radius_label())]
