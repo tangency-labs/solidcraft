@@ -663,8 +663,11 @@ pub struct Extent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_curved_level: bool,
     /// A Join To Object leaves the body it runs to as its own body, joining only its targets.
-    /// Designs saved before a Join also took that body (format 39 and older, #8151) open with
-    /// it set, so they keep the bodies they were built with.
+    /// Unset, that body joins too, as every Join To Object did from format 40 (#6424) until the
+    /// commands began putting it in the targets instead, where it can be seen and taken out:
+    /// they set this on every Join To Object they make. Designs saved before a Join also took
+    /// that body (format 39 and older, #8151) open with it set, so they keep the bodies they
+    /// were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_body_apart: bool,
     /// Where each other component stood, relative to this extrude's own, when To / From Object
@@ -3041,6 +3044,10 @@ pub enum FeatureKind {
         /// inside (default) | outside: the side of the faces the material lies on.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         direction: String,
+        /// When set, the body stays as it was and the sheet is a new body beside it, so one body
+        /// can be the template for several sheets.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_body: bool,
     },
     /// Convert a body to sheet metal (#6748): every face of the body, a solid's or a surface
     /// body's, less the faces at `skip`, each a panel of the rule's thickness, however thin the
@@ -3068,6 +3075,10 @@ pub enum FeatureKind {
         /// inside (default) | outside: the side of the faces the material lies on.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         direction: String,
+        /// When set, the body stays as it was and the sheet is a new body beside it, so one body
+        /// can be the template for several sheets.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_body: bool,
     },
     /// Recognize sheet metal (#6748): a body that is sheet metal already (a shell, a plate, an
     /// imported part) becomes the rule's sheet. Its surface is the side of the face at `face`, or

@@ -58,13 +58,14 @@ use crate::blend::fillet_exact::ClassInputs;
 use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::NoRoomReason;
 pub use crate::blend::foot_blend::bead_end::BeadEnd;
-use crate::blend::foot_blend::bead_end::{bead_pair, dropped, face_holds, OP};
+use crate::blend::foot_blend::bead_end::{bead_pair, dropped, face_holds, read_edge_use, OP};
 use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, WeldGap};
 use crate::error::{
-    Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex,
+    ErrorKind, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace,
+    TargetVertex,
 };
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
@@ -80,7 +81,8 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::primitive::api_curves::create_line_segment;
 use crate::surface::plane::Plane;
-use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan};
+pub use crate::surface::procedural_blend::bead::BeadSpan;
+use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::surface::p2::SurfaceKind;
@@ -439,8 +441,6 @@ fn frame(
 /// The refusal of a bead whose sagitta is past `bound` along `edge`: the bound is open, so the
 /// fit is the float below it, and a retry at the fit builds.
 fn sagitta_refusal(edge: EdgeId, bound: f64) -> SolidError {
-    use crate::blend::fillet_executive::NoRoomReason;
-    use crate::error::{Fit, FitMeasure};
     let edge = TargetEdge::of_target(edge);
     // bits, not next_down, for the 1.85 MSRV
     let fit = if bound > 0.0 {
@@ -1653,6 +1653,64 @@ fn edge_faces(target: &Brep, edge_id: EdgeId) -> Result<Vec<FaceId>> {
         }
     }
     Ok(faces)
+}
+
+/// The angle (radians, in `(0, pi)`) between the two faces a bead on `edge_id` of `target` lies between (`pair` when given, else the
+/// edge's two faces), at the middle of the edge: the angle between the directions from the edge into each face, square to the edge, on
+/// the side the bead lies ([`bead_pair`]). An application sizing a bead by its throat reads it here. Only reads `target`.
+///
+/// # Errors
+///
+/// Those of the pair: invalid input for faces that are not two different faces of the edge, no pair on an edge with more than two
+/// faces, no inside corner between them, or another face standing in their corner.
+pub fn pair_angle(
+    k: &Kernel,
+    target: &Brep,
+    edge_id: EdgeId,
+    pair: Option<[FaceId; 2]>,
+) -> Result<f64> {
+    let middle = edge::interval(target, edge_id)?.evaluate(0.5);
+    let [first, second] = bead_pair(k, target, edge_id, pair, middle)?;
+    // from the sine and the cosine, so no rounding past 1 needs a clamp
+    let (a, b) = (first.into, second.into);
+    Ok(det::atan2(a.cross(b).length(), a.dot(b)))
+}
+
+/// The inside corners at `edge_id` of `target` a bead can lie in: every two different faces of the edge that bound an inside corner
+/// with no other face of the edge standing in it ([`bead_pair`] at the middle of the edge), each pair in the order of the faces in
+/// `target`'s face list, the corners in the order of their first face, then their second. An edge between two faces gives one corner
+/// (none on an outside or tangent edge); a T of sheets (three faces at one edge) gives two, one each side of its stem. Only reads
+/// `target`.
+///
+/// Every edge use of the edge on a face is read first ([`read_edge_use`]) and a read that fails is this call's error: after that a
+/// pair's invalid input is [`bead_pair`]'s statement that the pair bounds no corner (an outside or a tangent edge, another face in the
+/// corner, a face with no use on the void's side), and only that is "no corner here".
+///
+/// # Errors
+///
+/// Those of the edge uses and of the faces' reads ([`read_edge_use`]: an edge with no curve, a face with no surface, a point that does
+/// not drop onto its face, a zero tangent or normal), and any error of a pair that is not invalid input.
+pub fn inside_corners(k: &Kernel, target: &Brep, edge_id: EdgeId) -> Result<Vec<[FaceId; 2]>> {
+    let middle = edge::interval(target, edge_id)?.evaluate(0.5);
+    for eu in edge::edgeuses(target, edge_id, None, None)? {
+        if crate::topology::edgeuse::p1::face(target, eu)?.is_some() {
+            read_edge_use(k, target, eu, middle)?;
+        }
+    }
+    let order = target.face_list();
+    let mut sorted = edge_faces(target, edge_id)?;
+    sorted.sort_by_key(|f| order.iter().position(|g| g == f));
+    let mut corners = Vec::new();
+    for (i, &f) in sorted.iter().enumerate() {
+        for &g in sorted.iter().skip(i + 1) {
+            match bead_pair(k, target, edge_id, Some([f, g]), middle) {
+                Ok(_) => corners.push([f, g]),
+                Err(e) if e.kind() == ErrorKind::InvalidInput => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(corners)
 }
 
 /// Two unit vectors square to the unit `dir` and to each other, `u x v = dir`.

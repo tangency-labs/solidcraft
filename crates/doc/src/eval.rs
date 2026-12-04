@@ -111,11 +111,8 @@ pub struct ModelBody {
     /// The first mirrored copy made of this body, shared by its clones.
     opposite_hand: Arc<OnceLock<placed_mesh::OppositeHand>>,
     /// The display plan (none when the body has no plan: a mesh body, or one the planner
-    /// refuses), shared like the mesh. A GPU viewport draws it.
+    /// refuses), shared like the mesh. A GPU viewport draws it directly.
     plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
-    /// Each display plan in the form the GPU evaluates ([`crate::gpu_plan`]), made once from it
-    /// and shared like it, so the viewport sees the same allocation every frame.
-    gpu_plan: Arc<[OnceLock<Option<Arc<solidcraft_kernel::services::tess::TessPlan>>>; 4]>,
     /// The plan evaluated on the CPU (none without a plan), shared like the mesh: the triangles a
     /// GPU viewport draws, so a highlight over a face lies exactly on it.
     plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
@@ -364,7 +361,6 @@ impl ModelBody {
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
-            gpu_plan: Arc::new(Default::default()),
             plan_mesh: Arc::new(Default::default()),
             key: 0,
             names: Default::default(),
@@ -643,10 +639,10 @@ impl ModelBody {
     }
 
     /// The display plan at a given display quality in the form the GPU evaluates
-    /// ([`crate::gpu_plan`]): made once per level from [`ModelBody::display_plan_at`], the same
-    /// allocation on every call.
+    /// ([`ModelBody::display_plan_at`]): shares the cached plan allocation directly without
+    /// cloning it into a second cache (#23914).
     pub fn gpu_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<solidcraft_kernel::services::tess::TessPlan>> {
-        self.gpu_plan.get(q.index())?.get_or_init(|| self.display_plan_at(q).map(|plan| Arc::new(crate::gpu_plan::gpu_plan(&plan)))).clone()
+        self.display_plan_at(q)
     }
 
     /// The display plan's mesh, evaluated on the CPU once per level: the same triangles a GPU
@@ -864,7 +860,7 @@ impl ModelBody {
             }
         };
         let mesh = self.body.mesh_of(&plan).ok()?;
-        Some((Arc::new(crate::gpu_plan::gpu_plan(&plan)), Arc::new(mesh)))
+        Some((Arc::new(plan), Arc::new(mesh)))
     }
 
     /// The chord tolerance of [`ModelBody::mesh`] (mm): 1/1000 of the definition's size, at least
@@ -9309,6 +9305,18 @@ impl Model {
         self.refingerprint_from(doc, 0);
     }
 
+    /// Each feature of `doc` with its own fingerprint, in timeline order: its definition and the
+    /// parameter values it reads, as the rebuild hashes them, but not the features before it,
+    /// where it stands in the timeline or the rollback marker. Two designs give a feature the same
+    /// fingerprint when a person left that feature as it was, even where it rebuilds because a
+    /// feature before it changed: a program that follows the design compares them to learn which
+    /// features were created, changed or deleted (#25222).
+    pub fn own_fingerprints(&self, doc: &Document) -> Vec<(u64, u64)> {
+        let vals = evaluation_values(doc).0;
+        let steps = ImportDigests::of(doc, &self.import_digests, self.heals());
+        doc.features.iter().map(|f| (f.id, fingerprint(doc, 0, f, &vals, false, &steps))).collect()
+    }
+
     /// Whether `self.results` currently holds `doc`'s fingerprints (same `Arc` address and digest).
     pub fn fingerprinted_for(&self, doc: &Arc<Document>) -> bool {
         self.fingerprinted.is_some_and(|(of, digest)| of == Arc::as_ptr(doc) as usize && digest == fingerprints_digest(&self.results))
@@ -15483,6 +15491,34 @@ pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, th
     solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
+/// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
+/// the body of the face that side's end is found on, as the extrude finds it
+/// ([`object_face_at_level`]). The first side's pick is `extent.to`, the second side's (Two
+/// Sides) `extent.to2` when `second`. `face_names` are a made feature's (empty for a new pick),
+/// so a point two bodies' faces share finds the face the extrude ends on. A command offers it as
+/// one of a Join's targets. The picks are in `component`'s frame. None without that side's pick,
+/// for a construction plane or point (no face, #8527), or where it lies on no body's face.
+pub fn to_object_body(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sketch: u64,
+    extent: &crate::Extent,
+    face_names: &[String],
+    second: bool,
+) -> Option<String> {
+    // The face names follow the picks as the extrude reads them: To, From, then the second side's To.
+    let (p, at) = if second {
+        (extent.to2?, usize::from(extent.to.is_some()) + usize::from(extent.from.is_some()))
+    } else {
+        (extent.to.filter(|_| extent.to_ref.is_none())?, 0)
+    };
+    let ss = sketch_in_feature_frame(doc, st.sketch(sketch)?, component).ok()?;
+    let tst = state_in_frame_pinned_to(doc, st, component, &extent.picked_placements).ok()?;
+    let (body, _) = object_face_at_level(&tst, face_names.get(at).map(String::as_str), p.0, &ss.plane)?;
+    tst.bodies.get(body).map(|b| b.name.clone())
+}
+
 /// How far apart (mm) profiles must stay for their extruded tools to be cut as one.
 const APART_GAP: f64 = 1e-3;
 
@@ -15792,7 +15828,8 @@ fn feature_tools_with_constructor(
                 edge_end = true;
             }
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
-            // design was built before it did (#8151).
+            // extent keeps it apart: a design built before it did (#8151), or a Join To Object
+            // made since that body became one of its targets, joined only from there.
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
             let centre = {
                 let pts: Vec<Vec2> = regions.iter().flat_map(|r| r.outer.polyline(1e-2)).collect();
@@ -18335,6 +18372,14 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
         let Some(b) = st.body(t) else {
             if let Some(p) = placed.body(t) {
                 found.push(p.traced());
+                continue;
+            }
+            // A piece a cut used to split off (`Posts (1)`, before #2247) is in `Posts` now, or a
+            // pattern copy that is gone: the Combine skips it beside its seed, and so do its copies.
+            if let Some((base, _)) = split_piece_of(&t.0)
+                && st.body(base).is_some()
+                && (tools.iter().any(|o| o.0 == base) || (target.0 == base && matches!(operation, Operation::Join | Operation::NewBody)))
+            {
                 continue;
             }
             if body_made_by_suppressed_feature(doc, f, &t.0) {
@@ -21693,8 +21738,8 @@ fn replay_planned(
         let frame = match (&src.kind, tools_component(doc, src)) {
             (_, Some(c)) => component_in(doc, own, c),
             // A Combine's tools are moved into its target's frame (#3383), so its copies are made
-            // there: the target's component and its body offset.
-            (FeatureKind::Combine { target, .. }, None) => st.body(target).and_then(|b| body_in(doc, own, b)),
+            // there ([`kept_in`]).
+            (FeatureKind::Combine { .. }, None) => kept_in(doc, st, own, src),
             _ => None,
         };
         let transform = |p: &PatternPlacement| match &frame {
@@ -22830,6 +22875,8 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
         (FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. }, None) => {
             st.bodies.iter().filter(|b| b.feature == src.id).find_map(|b| body_in(doc, own, b))
         }
+        // A Combine's tools are moved into its target's frame, its component and body offset.
+        (FeatureKind::Combine { target, .. }, None) => st.body(target).and_then(|b| body_in(doc, own, b)),
         _ => body_in(doc, own, st.bodies.get(picked_body(doc, st, src)?)?),
     }
 }
@@ -27840,7 +27887,6 @@ impl PlacedBodies {
             fresh.faces = placed.faces.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.plan = placed.plan.clone();
-            fresh.gpu_plan = placed.gpu_plan.clone();
             fresh.plan_mesh = placed.plan_mesh.clone();
             fresh
         })
@@ -27910,7 +27956,6 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     let mut moved = ModelBody::new(b.name.clone(), placed.body.clone(), b.feature);
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
-    moved.gpu_plan = placed.gpu_plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;

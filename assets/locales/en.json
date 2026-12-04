@@ -2442,7 +2442,6 @@
   "dialog.new_sketch_hint": "Draw a new sketch for this feature: pick a plane or a planar face. Finish Sketch comes back here, with the profile picked when the sketch has only one; with more, you pick the ones you want.",
   "dialog.new_sketch_return": "Finish the sketch to go back to {command}",
   "dialog.no_cut_body": "No body ticked to cut: tick one, or choose another operation",
-  "dialog.no_shown_body": "No shown body to change: show one, or choose New Body",
   "dialog.no_shown_body_show_one": "No shown body to change: show one",
   "dialog.pattern_sketch_not_object": "Pick bodies or features: a sketch is neither. Repeat its curves with the sketch's own Pattern or Mirror, or extrude it first.",
   "dialog.preview_alignment_on_hover": "Preview alignment on hover",

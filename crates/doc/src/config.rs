@@ -500,8 +500,102 @@ impl Document {
         }
         next.configs.active = Some(row.to_string());
         let trace = next.evaluate_configuration_rules()?;
+        next.restore_active_configuration_body_names(None);
         *self = next;
         Ok(trace)
+    }
+
+    /// Feature ids whose suppression is driven by the configuration table (a feature column,
+    /// a folder column containing the feature, or an enabled `DriveSuppression` rule).
+    pub fn configuration_suppression_targets(&self) -> BTreeSet<u64> {
+        let mut driven = BTreeSet::new();
+        for column in &self.configs.columns {
+            match column {
+                Column::Suppress(id) => {
+                    driven.insert(*id);
+                }
+                Column::SuppressFolder(folder) => {
+                    let (features, _) = self.timeline_group_contents(*folder);
+                    driven.extend(features);
+                }
+                _ => {}
+            }
+        }
+        for rule in &self.configs.rules {
+            if rule.enabled
+                && let rules::RuleEffect::DriveSuppression { feature, .. } = rule.effect
+            {
+                driven.insert(feature);
+            }
+        }
+        driven
+    }
+
+    /// Restore recorded `requested_body_names` onto active configuration-driven features whose
+    /// configured peer holding or requesting the same name is suppressed in the active state.
+    /// Features that still collide with an active body name keep their pinned fallback.
+    /// When `scope` is `Some(ids)`, only pairs where the active candidate or its suppressed peer
+    /// is in `ids` are restored (so an unrelated rule switch never renames untouched features).
+    pub(crate) fn restore_active_configuration_body_names(&mut self, scope: Option<&BTreeSet<u64>>) {
+        let driven = self.configuration_suppression_targets();
+        if driven.len() < 2 {
+            return;
+        }
+        let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
+        let mut claimed = BTreeSet::new();
+        let mut updates: Vec<(u64, Vec<String>)> = Vec::new();
+        for feature in self.features.iter().take(limit) {
+            if feature.suppressed
+                || !driven.contains(&feature.id)
+                || feature.requested_body_names.is_empty()
+                || matches!(feature.kind, crate::FeatureKind::Import { .. })
+            {
+                continue;
+            }
+            let in_scope = scope.is_none_or(|ids| ids.contains(&feature.id));
+            let mut names = feature.body_names.clone();
+            if names.len() < feature.requested_body_names.len() {
+                names.resize(feature.requested_body_names.len(), String::new());
+            }
+            let mut changed = false;
+            for (index, base) in feature.requested_body_names.iter().enumerate() {
+                let base = base.trim();
+                if base.is_empty() || names.get(index).is_some_and(|current| current == base) || claimed.contains(base) {
+                    continue;
+                }
+                let has_suppressed_peer = self.features.iter().any(|other| {
+                    other.id != feature.id
+                        && other.suppressed
+                        && driven.contains(&other.id)
+                        && (in_scope || scope.is_some_and(|ids| ids.contains(&other.id)))
+                        && (other.body_names.iter().any(|n| n == base) || other.requested_body_names.iter().any(|n| n == base))
+                });
+                if !has_suppressed_peer {
+                    continue;
+                }
+                let taken_by_active = self
+                    .features
+                    .iter()
+                    .take(limit)
+                    .any(|other| other.id != feature.id && !other.suppressed && other.body_names.iter().any(|n| n == base));
+                if taken_by_active {
+                    continue;
+                }
+                if let Some(slot) = names.get_mut(index) {
+                    *slot = base.to_string();
+                    claimed.insert(base.to_string());
+                    changed = true;
+                }
+            }
+            if changed {
+                updates.push((feature.id, names));
+            }
+        }
+        for (id, names) in updates {
+            if let Some(feature) = self.feature_mut(id) {
+                feature.body_names = names;
+            }
+        }
     }
 
     /// The active row's values all hold in the design.
