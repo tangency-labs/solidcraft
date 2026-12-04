@@ -3031,6 +3031,23 @@ fn parts_list_tool_places_a_list_where_the_sheet_is_clicked() {
     assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "its panel edits it");
 }
 
+/// A right-click with the Parts List tool in hand puts the tool down and opens no menu, as it does
+/// with the Note tool: the tool takes the sheet's clicks while it is in hand.
+#[test]
+fn parts_list_tool_is_put_down_by_a_right_click() {
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    let size = Vec2::new(number(&page(&mut h)["size_mm"][0]), number(&page(&mut h)["size_mm"][1]));
+    let (point, _) = paper_point(&mut h, Vec2::new(size.x * 0.3, size.y * 0.6));
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point, "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_parts_list(&h.app), "the tool is put down");
+    assert_eq!(crate::context_menu::describe(&h.app)["open"], false, "and opens no menu");
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().tables.is_empty(), "and places no list");
+}
+
 /// A click near a corner of the drawing border anchors the list to that corner, so a change of
 /// paper takes it along; its outline's corner is the border's.
 #[test]
