@@ -4579,7 +4579,7 @@ pub(crate) mod tests {
             };
             for v in [*near_hole, *far_hole] {
                 let s = face.sample([u, v]).unwrap();
-                assert!((s.point[0].hypot(s.point[1]) - 2.0).abs() < 1e-6);
+                assert!((s.point[0] * s.point[0] + s.point[1] * s.point[1] - 4.0).abs() < 4e-6);
                 assert!((s.point[2] - 1.0).abs() < 1e-9);
                 assert!((s.jacobian - 1.0).abs() < 1e-9);
                 assert!(s.normal[2] > 1.0 - 1e-9);
@@ -4609,7 +4609,7 @@ pub(crate) mod tests {
                     panic!("expected a single span, got {spans:?}");
                 };
                 let s = face.sample([u, lo.midpoint(*hi)]).unwrap();
-                assert!((s.point[0].hypot(s.point[1]) - 6.0).abs() < 1e-9);
+                assert!((s.point[0] * s.point[0] + s.point[1] * s.point[1] - 36.0).abs() < 1.2e-8);
                 assert!((s.point[2] - 2.0).abs() < 1e-9);
                 assert!((s.normal[0] - s.point[0] / 6.0).abs() < 1e-9);
                 assert!((s.normal[1] - s.point[1] / 6.0).abs() < 1e-9);
