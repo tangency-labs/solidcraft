@@ -846,6 +846,115 @@ fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// The volume a radial disc of radius `r`, its centre `off` from the axis's plane, takes out of
+/// the cylinder of radius `big` about +Z when it runs out from `x0` along +X: the integral over
+/// the disc of `sqrt(big² − y²) − x0`, with `y = off + r sin t` (the disc's width `2 r cos t`).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn radial_disc_to_wall(big: f64, r: f64, off: f64, x0: f64) -> f64 {
+    integral(-PI / 2.0, PI / 2.0, |t| {
+        let (s, c) = det::sin_cos(t);
+        let y = off + r * s;
+        2.0 * r * r * c * c * ((big * big - y * y).sqrt() - x0)
+    })
+}
+
+/// A cylinder r 10, h 20 about +Z (its seam the line at +X) with a blind radial hole r 2 from
+/// the wall in to x = 6 at z = 10, the hole's axis `off` beside the seam's plane (at
+/// `2 + 1e-5` its wall passes 1e-5 from the seam line); with `quarter`, the hole a quarter turn
+/// round the axis (tangency-labs/solidcore#3475).
+#[allow(clippy::disallowed_methods)] // the hole's place, not ops geometry
+fn radial_hole_off_seam(off: f64, quarter: bool) -> Body {
+    let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let hole = make_cylinder([0.0; 3], 2.0, 8.0).unwrap();
+    // its axis along +X from x = 6, or along +Y from y = 6 a quarter turn on
+    let along = if quarter {
+        [
+            [0.0, 0.0, -1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-off, 6.0, 10.0, 1.0],
+        ]
+    } else {
+        [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [6.0, off, 10.0, 1.0],
+        ]
+    };
+    hole.transform(&along).unwrap();
+    crate::boolean::boolean(body, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The cylinder with a radial hole a hair off its seam, shelled 1 in and open at its top, is the
+/// same part as the hole a quarter turn round the axis (tangency-labs/solidcore#3475). Before,
+/// with the hole's wall 1e-5 off the seam line, the boolean put the hole's mouth through a
+/// vertex on the seam line and the shell's result failed the check
+/// (`NotSolidBecause(PointersInvalid)`). The hole 1e-5 across the seam line and 1e-3 off it
+/// are checked beside it.
+///
+/// Every face but the open top moves in by 1 and the shell's convex edges are extended, so the
+/// cavity is the r 9 cylinder from z = 1 to the top less the hole grown to r 3 from its floor
+/// moved out to x = 5: π·81·19 − ∫ over the r 3 disc of (√(81 − y²) − 5). The body before is
+/// π·100·20 − ∫ over the r 2 disc of (√(100 − y²) − 6).
+///
+/// The shell adds the same faces, edges and vertices to the body as to its quarter-turn twin
+/// where the outside is turned back to its seam (the hole across the seam line keeps the
+/// mouth split there, as the body has it). Where the hole touches the seam, the turn back
+/// fails the loop check and the outside keeps the turned seam, its mouth one inner loop as on
+/// the twin: that shell has the twin's faces, edges and vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cylinder_with_a_radial_hole_a_hair_off_its_seam_shells_to_its_closed_form() {
+    crate::test_corpus::rig_fixes();
+    for (off, touching) in [(2.0 + 1e-5, true), (2.0 - 1e-5, false), (2.0 + 1e-3, false)] {
+        let before = PI * 100.0 * 20.0 - radial_disc_to_wall(10.0, 2.0, off, 6.0);
+        let cavity = PI * 81.0 * 19.0 - radial_disc_to_wall(9.0, 3.0, off, 5.0);
+        let want = before - cavity;
+        let mut counts: Vec<([usize; 3], [usize; 3])> = Vec::new();
+        for quarter in [false, true] {
+            let at = format!("off {off}, quarter {quarter}");
+            let body = radial_hole_off_seam(off, quarter);
+            let got = volume(&body);
+            assert!(
+                rel(got, before) < 1e-9,
+                "{at}: the body {got:.13} want {before:.13}"
+            );
+            let o = order(&body);
+            let top = face(&body, &o, |bx| {
+                (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
+            });
+            let input = body.counts().unwrap();
+            shell(&body, &o, &[top], -1.0).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}: {}", report.text);
+            assert!(body.is_manifold_solid().unwrap(), "{at}");
+            let got = volume(&body);
+            assert!(rel(got, want) < 1e-9, "{at}: {got:.13} want {want:.13}");
+            counts.push((input, body.counts().unwrap()));
+        }
+        let [(input, shelled), (twin_input, twin)] = counts.as_slice() else {
+            panic!("off {off}: two shells");
+        };
+        if touching {
+            assert_eq!(
+                shelled, twin,
+                "off {off}: the shell's faces, edges and vertices"
+            );
+        } else {
+            let added =
+                |a: &[usize; 3], b: &[usize; 3]| [0, 1, 2].map(|i| a[i] as i64 - b[i] as i64);
+            assert_eq!(
+                added(shelled, input),
+                added(twin, twin_input),
+                "off {off}: the faces, edges and vertices the shell adds"
+            );
+        }
+    }
+}
+
 /// A frustum r 25 at z = 0 to r 10 at z = 50 about +Z (stress corpus S0440, #18285) with a
 /// Ø2.4 x 10 notch cut into its top rim, the notch's axis on the rim `at` degrees round from +X,
 /// the frustum's and the notch's seams turned `seam` radians about their axes.
@@ -8080,6 +8189,127 @@ fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
     assert!(report.is_valid(), "{}", report.text);
     assert!(body.is_manifold_solid().unwrap());
     let got = volume(&body);
+    assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
+}
+
+/// #24675 (stress-corpus S0389): a frustum r 2 to 1, 3 high, its top rim rounded r 0.1, a hole
+/// r 0.12 from z 2 up to the top at x = c, the top moved up 0.8. The cone's wall narrows to
+/// r 0.7333 at z 3.8, inside the hole (from rho c - 0.12): the hole's rim and the top's outer
+/// rim cross. The result is the part modelled 0.8 taller: the rounded frustum 3.8 high less
+/// the hole's column from z 2 up through it, slice by slice: A(z) = pi R(z)^2 - lens(R(z)),
+/// R the section's radius (the cone's 2 - z/3 up to where the round leaves it, then the round's
+/// circle about its centre, at radius 2 - 3.7/3 - 0.1 sqrt(10)/3), the lens the hole's part of
+/// that disc. Each row's closed form agrees with the same integral taken at 30 digits (mpmath)
+/// to 1e-12. At c = 0.50 the hole stays clear of the round and the move builds as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_hole_the_narrowing_cone_passes_through_is_drilled_up_to_the_moved_top() {
+    all_fixes();
+    let (top, r, h) = (3.8_f64, 0.1_f64, 0.12_f64);
+    let k = (10.0_f64 / 9.0).sqrt();
+    let zc = top - r;
+    let rc = 2.0 - zc / 3.0 - r * k;
+    let zt = zc + r / (3.0 * k);
+    let radius = |z: f64| {
+        if z <= zt {
+            2.0 - z / 3.0
+        } else {
+            rc + (r * r - (z - zc) * (z - zc)).max(0.0).sqrt()
+        }
+    };
+    // the height where the section's radius is `want`, on the cone or on the round
+    let at_radius = |want: f64| {
+        if want >= radius(zt) {
+            3.0 * (2.0 - want)
+        } else {
+            zc + (r * r - (want - rc) * (want - rc)).max(0.0).sqrt()
+        }
+    };
+    let rounded = PI / 3.0 * zt * (4.0 + 2.0 * radius(zt) + radius(zt) * radius(zt))
+        + integral(zt, top, |z| PI * radius(z) * radius(z));
+    for (c, hand) in [
+        (0.85_f64, 23.824_138_550_213_3),
+        (0.8799, 23.828_159_087_458),
+        (0.50, 23.807_989_678_072),
+    ] {
+        let lens = |big: f64| {
+            if big >= c + h {
+                return PI * h * h;
+            }
+            if big <= c - h {
+                return 0.0;
+            }
+            let al = det::acos(((c * c + big * big - h * h) / (2.0 * c * big)).clamp(-1.0, 1.0));
+            let be = det::acos(((c * c + h * h - big * big) / (2.0 * c * h)).clamp(-1.0, 1.0));
+            big * big * (al - det::sin(al) * det::cos(al))
+                + h * h * (be - det::sin(be) * det::cos(be))
+        };
+        let mut cuts = vec![2.0, zt, top];
+        for want in [c + h, c - h] {
+            let z = at_radius(want);
+            if z > 2.0 && z < top {
+                cuts.push(z);
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        let hole: f64 = cuts
+            .windows(2)
+            .map(|w| integral(w[0], w[1], |z| lens(radius(z))))
+            .sum();
+        let want = rounded - hole;
+        assert!(
+            rel(want, hand) < 1e-12,
+            "c {c}: the closed form {want}, by hand {hand}"
+        );
+
+        let part = crate::make_cone([0.0; 3], 2.0, 1.0, 3.0).unwrap();
+        let rim = edge_at(&part, [0.0, 1.0, 3.0]);
+        blend(&part, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+        let drill = seamed_cylinder([c, 0.0, 2.0], h, 1.0);
+        let body = crate::boolean::boolean(part, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let face_top = face(&body, &o, |bx| {
+            (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+        });
+        offset_faces(&body, &o, &[face_top], 0.8)
+            .unwrap_or_else(|e| panic!("c {c}: the top moves up: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "c {c}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "c {c}");
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "c {c}: volume {got:.13}, want {want:.13}"
+        );
+    }
+}
+
+/// #24675: the body the app hands the kernel for the issue's script at x = 0.85
+/// (`data/issue_24675_cone_hole_from_the_app.smb`: the frustum, its round and the hole, as the
+/// app's commands make them). Its hole's mouth runs through the round, and once the round is
+/// taken off, the cap that fills the hole is fitted 1.7e-7 off the top's plane. Given that
+/// plane, the cap runs into the top, and the top moves up 0.8 with the hole drilled again. The
+/// volume is the closed form of the test above at c = 0.85.
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn the_apps_frustum_with_a_hole_through_its_round_moves_its_top_up() {
+    all_fixes();
+    let body = Body::from_smb(
+        include_bytes!("../../tests/data/issue_24675_cone_hole_from_the_app.smb").to_vec(),
+        false,
+    )
+    .unwrap();
+    let o = order(&body);
+    let top = face(&body, &o, |bx| {
+        (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+    });
+    offset_faces(&body, &o, &[top], 0.8).unwrap_or_else(|e| panic!("the top moves up: {e}"));
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    let (got, want) = (volume(&body), 23.824_138_550_213_3);
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }
 

@@ -33,6 +33,7 @@ pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferSecond;
+pub use ops::EdgeTurn;
 pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;

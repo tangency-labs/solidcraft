@@ -238,6 +238,45 @@ fn pulling_a_face_up_extrudes_it() {
     assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
 }
 
+/// A pull that goes on over a floating panel (the Bill of Materials) keeps following the pointer
+/// and ends where the same pull ends with no panel (#25872).
+#[test]
+fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
+    let setup = |panel: bool| {
+        let mut h = Harness::new();
+        h.app.preferences.direct_interaction = true;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.settle();
+        if panel {
+            h.call("ui.start", json!({"command":"assembly.bom"}));
+            h.frames(3);
+        }
+        let [x, y] = h.at(&json!({"world":[10,10,10]})).expect("on screen");
+        (h, egui::pos2(x as f32, y as f32))
+    };
+    let (h, a) = setup(true);
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats up and right of the face");
+    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
+    let mut tops = Vec::new();
+    for open in [true, false] {
+        let (mut h, a) = setup(open);
+        assert_eq!(crate::shell::covered(&h.app, b), open, "panel open {open}");
+        h.step(&json!({"drag":[[a.x,a.y],[a.x,a.y-20.0],[b.x,b.y]],"steps":12})).unwrap();
+        h.frames(4);
+        assert!(h.app.dialog.is_some(), "panel open {open}: the pull opened the window");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        tops.push(bounds_z(&h).1);
+    }
+    assert!(tops[1] > 12.0, "the pull went up: {tops:?}");
+    assert!((tops[0] - tops[1]).abs() < 0.05, "over the panel and without it: {tops:?}");
+}
+
 /// Direct interaction is a setting, off until someone turns it on: a pull then does nothing.
 #[test]
 fn direct_interaction_is_off_until_the_setting_is_on() {
