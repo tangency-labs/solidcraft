@@ -569,7 +569,7 @@ fn with(mut base: Value, extra: Value) -> Value {
     base
 }
 
-fn cell_grid_clip(s: &Session) -> Option<solidcore_record::cell_grid::Clip> {
+fn cell_grid_clip(s: &Session) -> Option<solidcraft_feature_cell_grid::data::Clip> {
     s.doc.features.iter().find_map(|f| match &f.kind {
         solidcraft_doc::FeatureKind::CellGrid { clip, .. } => Some(*clip),
         _ => None,
@@ -589,7 +589,7 @@ fn a_sketched_l_cell_cut_on_a_staggered_lattice_removes_exactly_its_volume() {
     sketched(&mut s, json!({"depth": 1.5})).unwrap();
     let expect = 100.0 * 100.0 * 3.0 - 25.0 * l_area() * 1.5;
     assert!((volume(&s) - expect).abs() < 1e-3, "{} vs {expect}", volume(&s));
-    assert_eq!(cell_grid_clip(&s), Some(solidcore_record::cell_grid::Clip::Whole), "a sketched cell defaults to whole");
+    assert_eq!(cell_grid_clip(&s), Some(solidcraft_feature_cell_grid::data::Clip::Whole), "a sketched cell defaults to whole");
 }
 
 #[test]
@@ -701,7 +701,7 @@ fn snap_is_refused_for_a_sketched_cell_and_free_is_allowed() {
         assert!(e.contains("snap") && e.contains("whole or free"), "{p}: {e}");
     }
     sketched(&mut s, json!({"depth": 1, "clip": "free"})).unwrap();
-    assert_eq!(cell_grid_clip(&s), Some(solidcore_record::cell_grid::Clip::Free));
+    assert_eq!(cell_grid_clip(&s), Some(solidcraft_feature_cell_grid::data::Clip::Free));
     // No cell of this lattice crosses the field's edge, so free keeps the same 25 whole cells.
     assert!((volume(&s) - (100.0 * 100.0 * 3.0 - 25.0 * l_area())).abs() < 1e-3, "{}", volume(&s));
 }
@@ -863,4 +863,86 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
     for label in ["Seed", "Irregularity", "Corner radius"] {
         assert!(!after[label].is_empty() && !before.values().any(|n| *n == after[label]), "{label}: {after:?}");
     }
+}
+
+/// A Cell Grid cut drawn on a plate's top face in the outward (positive) direction touches the
+/// face without removing material and must warn, including with `through_all: true` and alongside
+/// the >100-cell warning (#25112).
+#[test]
+fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
+    let make_plate_with_top_sketch = || {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Plate", "body_name": "Plate", "corner": [0, 0, 0], "length": 200, "width": 120, "height": 4, "operation": "new_body"}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "Field", "plane": "XY", "offset": 4}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [10, 10], "p1": [190, 110], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+
+    // Default positive direction cuts upward into air from z = 4: warns and leaves volume intact.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("the cut removes no material"), "expected no-material warning, got {r}");
+    assert!((volume(&s) - 96_000.0).abs() < 1e-6, "{}", volume(&s));
+
+    // Cutting into the plate (negative direction) removes material with no warning.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "direction": "negative", "clip": "whole", "targets": ["Plate"]}),
+    );
+    assert!(r["warning"].is_null(), "a cut that removes material must not warn: {r}");
+    assert!(volume(&s) < 96_000.0 - 100.0, "{}", volume(&s));
+
+    // `through_all: true` cutting upward into air also warns.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "through_all": true, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("the cut removes no material"), "through_all into air must warn: {r}");
+
+    // Over 100 cells into air keeps both the large-count warning and the no-material warning.
+    let mut s = make_plate_with_top_sketch();
+    let r = run(
+        &mut s,
+        "solid.cell_grid",
+        json!({"name": "Dense", "sketch": "Field", "size": 10, "web": 2, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    );
+    let w = r["warning"].as_str().unwrap_or("");
+    assert!(w.contains("takes a while") && w.contains("the cut removes no material"), "both warnings expected, got {r}");
+}
+
+/// #25863: Voronoi cells snapped to the outline keep sharp or tighter corners there; the grid
+/// says so instead of nothing.
+#[test]
+fn voronoi_corners_a_bit_of_the_corner_radius_cannot_cut_are_warned_of() {
+    let grid = |clip: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name":"Plate","corner":[0,0,0],"length":200,"width":120,"height":6,"operation":"new_body"}));
+        run(&mut s, "sketch.create", json!({"name":"Field","plane":"XY","offset":6}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0":[15,15],"p1":[185,105],"radius":8}));
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(
+            &mut s,
+            "solid.cell_grid",
+            json!({"sketch":"Field","size":25,"web":5,"through_all":true,"direction":"negative","targets":["Plate"],"shape":"voronoi","corner_radius":3.5,"clip":clip}),
+        );
+        r["warning"].as_str().unwrap_or("").to_string()
+    };
+    let snapped = grid("snap");
+    assert!(snapped.contains("corner radius of 3.5 mm"), "{snapped}");
+    assert!(!grid("whole").contains("corner radius"), "whole cells are all rounded as asked");
 }

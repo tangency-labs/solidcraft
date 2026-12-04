@@ -1235,6 +1235,9 @@ pub struct Tokens {
     /// A hovered edge in Fillet and Chamfer, whose edge input also takes faces (Preferences ›
     /// Graphics): a colour none of the model's edges have, so the edge a click takes stands out.
     pub hover_edge_lit: Color32,
+    /// The outline of the feature that made the face under the pointer, with nothing running
+    /// (Preferences › Graphics, #10912).
+    pub hover_feature_edge: Color32,
     /// How much lighter a hovered face is (grey levels).
     pub hover_face_lift: u8,
     /// Selected profile fill and outline.
@@ -1420,6 +1423,8 @@ pub struct Tokens {
     pub sketch_lost: Color32,
     pub sketch_construction: Color32,
     pub sketch_centerline: Color32,
+    /// The curves of a sketch group and its axis while the group is not fully constrained.
+    pub sketch_group: Color32,
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,
@@ -1650,6 +1655,7 @@ impl Tokens {
             hover_edge: view.hover_edge,
             hover_edge_halo: view.hover_edge_halo,
             hover_edge_lit: view.hover_edge_lit,
+            hover_feature_edge: view.hover_feature_edge,
             hover_face_lift: view.hover_face_lift,
             sel_profile: view.sel_profile,
             sel_profile_edge: view.sel_profile_edge,
@@ -1706,6 +1712,7 @@ impl Tokens {
             sketch_lost: view.sketch_lost,
             sketch_construction: view.sketch_construction,
             sketch_centerline: view.sketch_centerline,
+            sketch_group: view.sketch_group,
             bend_up: view.bend_up,
             bend_down: view.bend_down,
             interference: view.interference,

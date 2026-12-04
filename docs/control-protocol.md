@@ -549,6 +549,10 @@ answered within 60 seconds (3600 seconds for `engine.batch`) is replied to with
 `{"ok": false, "running": true, "error": "timeout: … is still running …"}`. The same 16 MiB line
 limit applies to the MCP server.
 
+A connection the app has no operating-system thread for (that process has reached its thread
+limit) is refused the same way, with `{"ok": false, "error": "no thread to serve this connection:
+try again"}`, its request unrun: send the call again later (#26214).
+
 A timed-out request has not failed: it is still running in the app, and a change still applies
 when it finishes (a long fillet, say), so don't simply send it again. The timeout's text says
 what it still does: a request that only reads (`ui.inspect`, `document.inspect`, an inspection
@@ -564,6 +568,13 @@ run, so nothing is queued to apply unseen behind it. `control.pending` belongs t
 connection: a new connection has nothing pending. The bridged MCP server does this itself
 ([mcp.md](mcp.md#long-running-requests)).
 
+When SolidCraft detects that a client has hung up, it releases the connection slot (#24359).
+Input that is still waiting to be read can delay detection. Closing only the sending side
+counts as hanging up. Keep both sides of the connection open until you read the reply.
+An ordinary request still runs after the client hangs up, and a change still applies, as after
+a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
+the connection.
+
 `control.pending` answers only for its own connection, but both it and `control.running` add a
 `background` list while the app runs work no connection owns that holds others out: a plugin package
 job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
@@ -571,8 +582,8 @@ job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archi
 install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
-answered yet, oldest first, from any connection, including a timed-out one whose connection has
-since closed:
+answered yet, oldest first, from any connection, including one whose connection has since
+closed:
 
 ```text
 {"id":1,"method":"control.running","token":"…"}
@@ -597,17 +608,26 @@ an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
+older than this field leaves it out.
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
 `dir`, `ui.render`, `ui.screenshot`) must then lie inside one of those folders after `..` and
 symlinks are resolved, or the request fails with `… outside the folders this agent may use …`.
-The app adds its own recovery folder and, when it lies safely inside the home folder and not in
-a hidden folder, the open design's folder (whose hidden files stay out of reach). With
-`allow_paths`, `design_folders: ["/abs/folder", …]` (at most 16) names folders the agent opened
-or saved a design in; each counts on the open design folder's terms. The bridged
-MCP server sends its folders this way on every request ([mcp.md](mcp.md)). Without
-`allow_paths` file paths are not limited: a client holding the token can do what the user can.
+The app adds its own recovery folder. With `allow_paths`, `design_folders: ["/abs/folder", …]`
+(at most 16) names folders the agent opened or saved a design in; each counts on the open design
+folder's terms (hidden files stay out of reach). When `allow_open_design: true` is also sent (as a
+bridged MCP server started without any `--allow-path` does) or the request belongs to an in-app
+assistant turn, the app also adds the open design's folder when it lies safely inside the home or
+temporary folder and not in a hidden folder. Otherwise, while the active design's saved file lies
+outside the caller's folders, commands that read, edit, export, render, or replace the active
+design are refused (`… outside the folders this caller may use …`); `document.list`,
+`document.activate`, `mcp.options`, `engine.commands`, `doc.recovery_list`, and `doc.open` /
+`file.new` with `new_tab: true` remain available so the caller can switch to or open a design in
+its own folders. The bridged MCP server sends its folders this way on every request
+([mcp.md](mcp.md)). Without `allow_paths` file paths are not limited: a client holding the token
+can do what the user can.
 
 `engine.execute`, `engine.batch` and `engine.script` may carry `param_check: "off" | "warn" |
 "strict"` in their `params`: the commands of that request are checked against their typed
@@ -681,9 +701,9 @@ a menu (neither describes the open one).
 | `document.revision` | — | `{document_id, revision}`: the active design's id and a number that moves whenever the design changes, for programs that follow it ([Following the design](#following-the-design)) |
 | `document.selection` | — | `{selection}`: what the user has selected, as the block of text the chat's Attach selection sends (faces and edges with the names and indices the tools take, features and bodies by name, at most 64 items with the rest counted); `null` when nothing is selected. The MCP server adds it to every tool reply |
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
-| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
+| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
-| `document.export` | — | `{name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `revision` is the one `document.revision` answers for this state. Only reads |
+| `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
 
@@ -945,6 +965,37 @@ closes or is saved (#21184):
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which
   writes no file), or quitting the app, which closes the connection instead.
 
+A client that keeps its own copy of the design can ask which features changed, so that it reads
+only those (#25222). It subscribes with `{"changes": true}`, and each of its `design.changed`
+lines then also carries `changes`:
+
+```text
+{"id":1,"method":"control.subscribe","params":{"changes":true},"token":"…"}
+→ {"id":1,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":3}}
+{"event":"design.changed","params":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"changes":{"since":3,"features":{"created":[{"id":12,"component":3}],"changed":[{"id":7,"component":0}],"deleted":[{"id":9,"component":3}]}}}}
+```
+
+- `since` is the revision the changes are counted from: the last one this connection was told
+  of.
+- `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
+  timeline order, deleted in the order the features had. Read each named feature with
+  `timeline.inspect`.
+- Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
+  for the root. A deleted feature carries the component it was in.
+- A feature is changed when its definition changed, or a parameter value it reads. A feature
+  moved to another component is changed, and carries its new component. A feature that only
+  rebuilds, because a feature before it changed, is not listed. Neither is a feature that only
+  moved in the timeline, nor a move of the rollback marker.
+- A line may carry three empty lists: the design changed in a way no feature definition shows,
+  such as what is shown or hidden.
+- `features` is the only kind of change in `changes` for now. Later versions may add other kinds
+  beside it. A client must ignore a kind it does not know.
+- `changes` is null when the app does not know the changes: the line names another design (a
+  tab switched or a design opened), or the connection fell more than 64 revisions behind. The
+  client then reads the design again, for example with `document.export`.
+- An app older than this sends no `changes`, whatever the client asked. A connection that did
+  not ask gets the lines as before.
+
 ### Example: driving a hinge and reading its angle (#17909)
 
 A local tool can set a joint's value and read it back, including after someone moves the joint
@@ -1174,7 +1225,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
@@ -1417,6 +1468,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `right_drag_orbits` (default true; false: a right drag the mouse preset would orbit leaves the camera alone, #6492)
 - `nav_button_map` (default `{}`: every button follows the mouse mapping): what dragging a button does, by `left`, `middle`, `right`, `extra1` (side back), `extra2` (side forward) or `button6` to `button16` (the further buttons of a mouse with many), as `orbit`, `pan`, `zoom` or `none`, after any keys held (`shift+`, `ctrl+`, `alt+`), e.g. `{"extra1": "orbit", "extra2": "shift+pan"}`. A mapped button replaces the preset's bindings for it; a plain click on a side button still goes Back
 - `save_prompt_one_at_a_time` (default false: closing several tabs or quitting with more than one unsaved design asks once, in one "Save changes to N designs?" list; true restores one "Save changes?" prompt per design, #11680)
+- `saved_model_compression` (`balanced` (default), `fastest` or `smallest`: how hard a save from the window compresses the saved model, Deflate level 6, 1 or 9; a save that gives `cache_level` keeps its own; nothing is shown on a save, #19988)
 - `scale_bar` (default false: a bar in the view's bottom left corner and the length it stands for, a round number in the design's units that changes with the zoom; in a perspective view the label says the length holds at the view's centre; the rect `view:scale_bar`; #375). Not in Preferences: the navigation bar's View menu turns it on and off (its row's handle `view:scale_bar_toggle`), and `view.scale_bar {enabled: bool}` sets the same preference.
 - `select_hidden_edges` (default false: v0.30.1 visible-only edge picking; true allows ordinary edge picks through faces in any visual style, including Fillet and Chamfer inputs; hidden bodies and section-clipped edges stay excluded)
 - `select_other_hidden` (default true: Select Other includes hidden geometry near the pointer; false restores the original visible-only list under the pointer)

@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 use common::*;
-use solidcore_record::Vec3;
 use solidcraft_doc::{Document, FeatureKind, Model, Operation, UserMaterial, dir_expr, point_expr};
 use solidcraft_exchange::{
     BodyName, Elasticity, Error, FaceName, Grams, MaterialAxes, Mm, Mm2, Mm3, Options, Override, ParameterValue, Point, Property, Quantity, Radians,
     Snapshot, Surface, Tolerance, from_json, open, to_json,
 };
+use solidcraft_kernel::api::record::Vec3;
 
 fn face_names(s: &Snapshot) -> BTreeSet<FaceName> {
     s.bodies.iter().flat_map(|b| b.faces.iter().map(|f| f.name.clone())).collect()
@@ -102,6 +102,7 @@ fn a_torus_and_a_cone_are_their_analytic_surfaces() {
             top_radius: "5".into(),
             height: "10".into(),
             operation: Operation::NewBody,
+            references: Vec::new(),
         },
         None,
     )

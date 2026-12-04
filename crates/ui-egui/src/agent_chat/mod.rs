@@ -32,8 +32,10 @@ pub mod discover;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
+mod hole_review;
 mod markdown;
 mod markdown_view;
+pub(crate) mod overview;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod paste;
@@ -43,6 +45,7 @@ mod process;
 mod select_all;
 pub mod settings;
 pub mod summary;
+pub(crate) mod tab_status;
 mod times;
 
 use std::collections::{HashMap, HashSet};
@@ -57,6 +60,8 @@ use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
 use solidcraft_ui_text::tr_by_id;
 
+pub(crate) const HOLE_REVIEW_COMMAND: &str = hole_review::COMMAND;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::finish_native_window;
 pub(crate) use panel::finish_shared;
@@ -65,12 +70,14 @@ pub(crate) use panel::prepare_shared;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::request_export;
 pub(crate) use panel::request_new_chat;
+pub use panel::reveal;
 pub(crate) use panel::shared_content;
 pub use panel::show;
 pub use panel::tip as panel_tip;
 pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
+use solidcraft_ui_text::tr;
 
 /// Most entries kept in the conversation; older ones are dropped.
 const MAX_ITEMS: usize = 2000;
@@ -245,6 +252,16 @@ pub struct Pill {
     pub context: Context,
 }
 
+/// A quoted excerpt from an Assistant reply, kept beside the composer or on a sent/queued
+/// message so the box and transcript show a compact pill while hover and sending carry the full
+/// quoted text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotePill {
+    pub id: u32,
+    pub label: String,
+    pub full_text: String,
+}
+
 /// The viewer: the pictures of one message, and the one shown.
 #[derive(Clone, Debug)]
 pub struct Gallery {
@@ -294,6 +311,8 @@ pub enum Item {
         context: Context,
         /// The names of the files that went with it.
         files: Vec<String>,
+        /// Quoted passages from Assistant replies referenced by quote pills in `text`.
+        quotes: Vec<QuotePill>,
     },
     Agent {
         thought: bool,
@@ -433,16 +452,33 @@ pub struct Pending {
     pub context: Context,
     /// The files attached to it (they go with it).
     pub files: Vec<attach::Attachment>,
+    /// Quoted passages from Assistant replies referenced by quote pills in `text`.
+    pub quotes: Vec<QuotePill>,
 }
 
 impl Pending {
     /// After its text was edited: the marks that still stand for a group are numbered 1, 2, 3 again,
     /// a mark of no group is plain text, and the picks of a mark that was taken out are dropped, as
-    /// in the message box.
+    /// in the message box. Quote pills follow the same rule.
     fn regroup(&mut self) {
         let (text, order) = pills::renumber(&self.text, &self.context.groups);
         self.text = text;
         self.context = std::mem::take(&mut self.context).regrouped(&order);
+        let old_quotes = std::mem::take(&mut self.quotes);
+        let known: Vec<(u32, String)> = old_quotes.iter().map(|q| (q.id, q.label.clone())).collect();
+        let (text, quote_order) = pills::renumber_quotes(&self.text, &known);
+        self.text = text;
+        self.quotes = quote_order
+            .into_iter()
+            .enumerate()
+            .filter_map(|(n, old)| {
+                old_quotes.iter().find(|q| q.id == old).map(|q| QuotePill {
+                    id: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                    label: q.label.clone(),
+                    full_text: q.full_text.clone(),
+                })
+            })
+            .collect();
     }
 }
 
@@ -451,6 +487,7 @@ struct Held {
     id: u64,
     req: ControlRequest,
     since: f64,
+    review: Option<hole_review::Review>,
 }
 
 /// Starts the chat's own control endpoint for the agent's MCP server (the desktop host provides
@@ -520,6 +557,26 @@ impl std::ops::DerefMut for OnByDefault {
     }
 }
 
+/// The agent's mode in which it only plans (Claude Code's, and OpenCode's): nothing in the design
+/// changes while it is in it (#19571).
+const PLAN_MODE: &str = "plan";
+
+/// What the agent is told when a design change is refused in its plan mode.
+const PLAN_MODE_REFUSAL: &str =
+    "the agent is in plan mode, in which nothing in the design changes: finish the plan and ask the user to approve it (ExitPlanMode)";
+
+/// The user approved the agent's plan with the answer that promises they approve each change
+/// (Claude Code's "Yes, manually approve edits", the plan question's one "allow once" answer):
+/// every design change then asks first, whatever SolidCraft's permission setting, until the
+/// agent's mode moves on from the one that answer put it in (#19571).
+#[derive(Debug)]
+struct ManualEdits {
+    /// The agent's mode when the user answered: its plan mode.
+    from: String,
+    /// The mode the answer put it in, once seen.
+    to: Option<String>,
+}
+
 #[derive(Default)]
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
@@ -569,6 +626,13 @@ pub struct AgentChat {
     pub pills: Vec<Pill>,
     /// The number the next pill gets.
     next_pill: u32,
+    /// Quoted excerpts from Assistant replies for the next message, each marked in `input`.
+    pub quotes: Vec<QuotePill>,
+    /// The number the next quote pill gets.
+    next_quote: u32,
+    /// Transient UI state for the floating Quote button over selected Assistant reply text.
+    #[cfg(not(target_arch = "wasm32"))]
+    quote_anchor: panel::QuoteAnchor,
     /// Where in the box (character) the pick being made goes; the end when unknown.
     pick_at: Option<usize>,
     /// Put the caret here (character) in the box on the next frame.
@@ -593,8 +657,16 @@ pub struct AgentChat {
     ended: Option<String>,
     /// New chat while a message ran: its late end is not reported.
     discard_end: bool,
+    /// A turn ended normally and nobody has looked since: the tab's Done mark ([`tab_status`]). Cleared
+    /// by showing the tab, opening the panel on it, a new turn, New chat and disconnecting.
+    pub(crate) unread_done: bool,
     /// The mode to put back when the fresh session is ready.
     restore_mode: Option<String>,
+    /// The user approved the agent's plan with "manually approve edits" ([`ManualEdits`]).
+    manual_edits: Option<ManualEdits>,
+    /// The user approved the agent's plan, so its plan mode has ended even before the agent
+    /// reports its next mode.
+    plan_approved: bool,
     /// New chat is waiting for the user's yes (a message is running or queued).
     pub confirm_new: bool,
     /// The export dialog is open, with this choice for including tool details.
@@ -781,6 +853,14 @@ impl AgentChat {
         self.turn.is_some()
     }
 
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     pub(crate) fn target_tab(&self) -> Option<u64> {
         self.turn.as_ref().and_then(|t| t.target_tab)
     }
@@ -808,6 +888,11 @@ impl AgentChat {
         }
         // Hit regions must be measured again for the incoming conversation.
         self.panel_rect = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quote_anchor.clear();
+            other.quote_anchor.clear();
+        }
         self.keyboard_owned = false;
         self.all_selected = false;
         self.drop_rect = None;
@@ -817,6 +902,7 @@ impl AgentChat {
 
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
+        self.unread_done = false;
         self.clear_config();
         self.usage = None;
         self.stop_backend(wait);
@@ -868,6 +954,7 @@ impl AgentChat {
         let mode = options.iter().find(|o| o.category == "mode");
         self.modes = mode.map(|o| o.options.iter().map(|x| (x.value.clone(), x.name.clone())).collect()).unwrap_or_default();
         self.mode = mode.map_or_else(String::new, |o| o.current_value.clone());
+        self.mode_reported();
     }
     /// Put a file on the next message with an id of its own; its name back.
     fn add_file(&mut self, file: attach::Attachment) -> String {
@@ -1082,16 +1169,61 @@ impl AgentChat {
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
     pub fn answer(&mut self, index: usize, option: Option<&str>) {
-        let Some(Item::Permission { key, options, answer, .. }) = self.items.get_mut(index) else { return };
+        let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
         if answer.is_some() {
             return;
         }
-        let label =
-            option.and_then(|o| options.iter().find(|x| x.id == o)).map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
+        let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
+        let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
         *answer = Some(label);
         let key = *key;
+        // A plan approved with its "allow once" answer, the one that promises the user approves
+        // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
+        // (auto-accept, auto mode) leaves it to the permission setting again.
+        // Only the plan of the message in progress: a card left from an earlier message can't
+        // approve the next plan.
+        if plan.is_some()
+            && self.turn.is_some()
+            && let Some(chosen) = chosen
+            && chosen.kind.starts_with("allow")
+        {
+            self.manual_edits = (chosen.kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
+            self.plan_approved = true;
+        }
         if let Some(b) = self.backend.as_mut() {
             b.answer_permission(key, option);
+        }
+    }
+
+    /// The agent is in its plan mode, whose promise is that nothing in the design changes, and
+    /// the user hasn't approved its plan yet.
+    fn plans_only(&self) -> bool {
+        self.mode.eq_ignore_ascii_case(PLAN_MODE) && !self.plan_approved
+    }
+
+    /// Design changes ask before they run because the user approved a plan with "manually
+    /// approve edits" ([`ManualEdits`]).
+    fn edits_ask(&self) -> bool {
+        self.manual_edits.is_some()
+    }
+
+    /// The agent's mode was reported (or picked). Out of plan mode, a later plan mode holds the
+    /// design again; manual approval follows the switch its answer asked for, and ends once the
+    /// mode moves on from that.
+    fn mode_reported(&mut self) {
+        if !self.mode.eq_ignore_ascii_case(PLAN_MODE) {
+            self.plan_approved = false;
+        }
+        let Some(manual) = self.manual_edits.as_mut() else { return };
+        // Still in the mode it was answered in (plan), until the agent makes the switch; a
+        // return to it afterwards is moving on.
+        if manual.to.is_none() && self.mode == manual.from {
+            return;
+        }
+        match &manual.to {
+            None => manual.to = Some(self.mode.clone()),
+            Some(to) if *to == self.mode => {}
+            Some(_) => self.manual_edits = None,
         }
     }
 
@@ -1138,6 +1270,7 @@ impl AgentChat {
                 {
                     b.set_mode(&m);
                     self.mode = m;
+                    self.mode_reported();
                 }
             }
             Event::Text { thought, text } => {
@@ -1210,6 +1343,7 @@ impl AgentChat {
                 }
                 if self.config_options.is_none() {
                     self.mode = current;
+                    self.mode_reported();
                 }
             }
             Event::Models { current, available } => {
@@ -1293,6 +1427,11 @@ impl AgentChat {
                 self.ended = Some(reason.clone());
                 if std::mem::take(&mut self.discard_end) {
                     return Some(Outcome::TurnEnd);
+                }
+                // A normal end, not Stop, a sign-in request or an error. `poll` clears this at once
+                // for the shown tab while its panel is open; any other tab keeps it until seen.
+                if !self.stopped && !matches!(reason.as_str(), "cancelled" | "error" | "auth") {
+                    self.unread_done = true;
                 }
                 // A turn the agent could not finish (the provider's usage limit, or any other
                 // error) keeps its task: the user can continue it when the agent can work again.
@@ -1426,8 +1565,9 @@ pub(crate) fn assistant_mark(app: &SolveApp) -> AssistantMark {
     if mark == AssistantMark::Ready && chat.without_design() { AssistantMark::NoDesign } else { mark }
 }
 
-pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
-    let state = match mark {
+/// The mark in words: the button's tooltip names it, the overview lists it for the shown tab.
+pub(crate) fn assistant_state_text(mark: AssistantMark) -> String {
+    match mark {
         AssistantMark::Quiet => tr!("ui.agent_chat_state_off").to_string(),
         AssistantMark::Ready => tr!("ui.agent_chat_state_ready").to_string(),
         AssistantMark::Busy => tr!("ui.agent_chat_state_busy").to_string(),
@@ -1435,7 +1575,11 @@ pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
         AssistantMark::Stopped => tr!("ui.agent_chat_state_exited").to_string(),
         AssistantMark::Waiting(count) => tr!("ui.assistant_waiting", count = &count.to_string()),
         AssistantMark::NoDesign => tr!("ui.agent_chat_state_no_design").to_string(),
-    };
+    }
+}
+
+pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
+    let state = assistant_state_text(mark);
     let name = match crate::keymap::display_for(app, "ui.assistant") {
         Some(key) => format!("{} ({key})", tr!("ui.assistant")),
         None => tr!("ui.assistant").to_string(),
@@ -1588,6 +1732,8 @@ pub(crate) fn connect_on(
             chat.running_id = entry.id.clone();
             chat.modes.clear();
             chat.mode.clear();
+            chat.manual_edits = None;
+            chat.plan_approved = false;
             chat.models.clear();
             chat.model.clear();
             chat.models_note = None;
@@ -1901,6 +2047,7 @@ pub(crate) fn follow_new_tab(app: &mut SolveApp, switch: impl FnOnce(&mut SolveA
         switch(app);
         return;
     }
+    leave_hole_review(app);
     merge_active_turn_for_switch(app);
     let mut chat = AgentChat::default();
     app.agent_chat.swap_document(&mut chat);
@@ -1928,8 +2075,8 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
-        // The text already carries the selection, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files });
+        // The text already carries the selection and quotes, so there is no context to show again.
+        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new() });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -2300,6 +2447,152 @@ fn place_pills(chat: &mut AgentChat, text: String) -> (String, Context) {
     (text, context)
 }
 
+/// Active composer pills currently referenced in `chat.input`, deduplicated in reading order and
+/// renumbered `1..N`. Pills whose marker was deleted from the input box are excluded.
+fn active_composer_pills(chat: &AgentChat) -> Vec<(u32, &Pill)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for span in pills::spans(&chat.input) {
+        if !seen.insert(span.id) {
+            continue;
+        }
+        if let Some(pill) = chat.pills.iter().find(|p| p.id == span.id && !p.context.is_empty()) {
+            let new_id = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+            out.push((new_id, pill));
+        }
+    }
+    out
+}
+
+/// Structured JSON entries for the validated, active composer context pills, renumbered `1..N` in
+/// reading order.
+pub(crate) fn composer_context_json(app: &SolveApp) -> Vec<Value> {
+    active_composer_pills(&app.agent_chat)
+        .into_iter()
+        .map(|(new_id, pill)| {
+            let items: Vec<Value> = pill
+                .context
+                .items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "label": i.label,
+                        "detail": i.detail,
+                        "names": i.names,
+                    })
+                })
+                .collect();
+            json!({
+                "id": new_id,
+                "label": pill.label,
+                "items": items,
+            })
+        })
+        .collect()
+}
+
+/// Insert a quoted excerpt from an Assistant reply at the start of the composer as a compact
+/// quote pill, clear any active label selection, and focus the composer so the user can type
+/// immediately after it.
+pub fn quote_selection(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+    let chat = &mut app.agent_chat;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.quote_anchor.clear();
+    chat.next_quote = chat.next_quote.max(chat.quotes.iter().map(|q| q.id).max().unwrap_or(0)) + 1;
+    let id = chat.next_quote;
+    let label = pills::quote_label(trimmed);
+    let known: Vec<u32> = chat.quotes.iter().map(|q| q.id).collect();
+    let at = pills::leading_quote_insert_pos(&chat.input, &known);
+    let marker = pills::quote_marker(id, &label);
+    chat.caret_to = Some(pills::insert(&mut chat.input, at, &marker));
+    chat.input_chars = chat.input.chars().count();
+    chat.quotes.push(QuotePill { id, label, full_text: trimmed.to_string() });
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx.memory_mut(|m| m.request_focus(panel::input_id()));
+    ctx.request_repaint();
+}
+
+/// The quote pills still in `text`, renumbered 1, 2, 3 in reading order, and their corresponding
+/// [`QuotePill`] records. Deleted quote pills are dropped; markers still in `chat.input` stay.
+fn place_quotes(chat: &mut AgentChat, text: String) -> (String, Vec<QuotePill>) {
+    let quotes = std::mem::take(&mut chat.quotes);
+    let known: Vec<(u32, String)> = quotes.iter().map(|q| (q.id, q.label.clone())).collect();
+    let (text, order) = pills::renumber_quotes(&text, &known);
+    let kept: Vec<QuotePill> = order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, old)| {
+            quotes.iter().find(|q| q.id == old).map(|q| QuotePill {
+                id: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                label: q.label.clone(),
+                full_text: q.full_text.clone(),
+            })
+        })
+        .collect();
+    let in_box = pills::quote_spans(&chat.input);
+    chat.quotes = quotes.into_iter().filter(|q| in_box.iter().any(|s| s.id == q.id)).collect();
+    (text, kept)
+}
+
+fn blockquote(full_text: &str) -> String {
+    full_text.trim().lines().map(|line| if line.trim().is_empty() { ">".to_string() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+}
+
+/// Expand quote pills in `text` into Markdown blockquotes for the backend prompt while leaving
+/// selection pill markers (`«n: …»`) intact for [`context::with_context`].
+pub(super) fn format_prompt_with_quotes(text: &str, quotes: &[QuotePill]) -> String {
+    if quotes.is_empty() {
+        return text.to_string();
+    }
+    let spans: Vec<(pills::Span, &QuotePill)> =
+        pills::quote_spans(text).into_iter().filter_map(|span| quotes.iter().find(|q| q.id == span.id).map(|q| (span, q))).collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut cursor = 0;
+    let mut all_leading = true;
+    for (span, _) in &spans {
+        if chars.get(cursor..span.start).is_none_or(|slice| slice.iter().any(|c| !c.is_whitespace())) {
+            all_leading = false;
+            break;
+        }
+        cursor = span.end;
+    }
+    if all_leading {
+        let blockquotes = spans.iter().map(|(_, q)| blockquote(&q.full_text)).collect::<Vec<_>>().join("\n\n");
+        let rest: String = chars.get(cursor..).unwrap_or_default().iter().collect();
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return blockquotes;
+        }
+        return format!("{blockquotes}\n\n{rest}");
+    }
+    let mut blockquotes = Vec::with_capacity(spans.len());
+    let mut body = String::new();
+    let mut at = 0;
+    for (span, q) in &spans {
+        body.extend(chars.get(at..span.start).unwrap_or_default());
+        body.push_str(&format!("[Quote {}]", q.id));
+        let bq = blockquote(&q.full_text);
+        if spans.len() > 1 {
+            blockquotes.push(format!("> [{}]\n{bq}", q.id));
+        } else {
+            blockquotes.push(bq);
+        }
+        at = span.end;
+    }
+    body.extend(chars.get(at..).unwrap_or_default());
+    let blockquotes = blockquotes.join("\n\n");
+    let body = body.trim();
+    if body.is_empty() { blockquotes } else { format!("{blockquotes}\n\n{body}") }
+}
+
 /// Send what the user typed: now if the agent is ready, queued behind the running message if it
 /// is working, else once it is ready (starting it if needed).
 pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
@@ -2330,6 +2623,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     // The selection is read now, when the user sends, not when a queued message finally goes.
     // What was picked goes first, then what is selected (without what was picked twice).
     let (text, mut context) = place_pills(&mut app.agent_chat, text);
+    let (text, quotes) = place_quotes(&mut app.agent_chat, text);
     if *app.agent_chat.attach_selection {
         let mut selected = context::describe_selection(&mut app.session);
         // A pick that is also selected stays one item, under its pill, marked as attached too.
@@ -2344,22 +2638,32 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files });
+        chat.pending.push(Pending { text, image, context, files, quotes });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes });
         send_queue(app, ctx, false);
         return;
     }
-    submit(app, ctx, text, image, context, files, false);
+    submit(app, ctx, text, image, context, files, quotes, false);
 }
 
 /// Put `text` in the conversation and send it with its files (`interrupted`: the agent is told it
 /// cut in on its previous step).
-fn submit(app: &mut SolveApp, ctx: &egui::Context, text: String, image: bool, context: Context, files: Vec<attach::Attachment>, interrupted: bool) {
+#[allow(clippy::too_many_arguments)]
+fn submit(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    text: String,
+    image: bool,
+    context: Context,
+    files: Vec<attach::Attachment>,
+    quotes: Vec<QuotePill>,
+    interrupted: bool,
+) {
     // Attached pictures show as thumbnails with the viewer, as the view's picture does; the other
     // files are listed by name.
     let pictures = files
@@ -2375,12 +2679,15 @@ fn submit(app: &mut SolveApp, ctx: &egui::Context, text: String, image: bool, co
         pictures,
         context: context.clone(),
         files: files.iter().filter(|f| !f.is_picture()).map(|f| f.name.clone()).collect(),
+        quotes: quotes.clone(),
     });
     app.agent_chat.chips_version += 1;
     // The message's place in the conversation: its picture is kept there when it is taken.
     let at = app.agent_chat.items.len().checked_sub(1);
-    // The agent gets the selection as text after the message; the conversation shows chips.
-    let text = context::with_context(&text, &context);
+    // The agent gets the quoted text as blockquotes and the selection as text after the message;
+    // the conversation shows compact pills and chips.
+    let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
+    let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
         State::Ready => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
         s => {
@@ -2407,14 +2714,20 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
+    let mut quotes = Vec::new();
     let mut texts = Vec::new();
     for p in all {
-        // Each message's pills are numbered from 1: the later ones follow the earlier ones' numbers.
+        // Each message's pills and quotes are numbered from 1: the later ones follow the earlier ones' numbers.
         let by = context.last_group();
+        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
         files.extend(p.files);
         context.merge(p.context.shifted(by));
+        for q in p.quotes {
+            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
+        }
         if !p.text.trim().is_empty() {
-            texts.push(pills::shift(&p.text, by));
+            let shifted = pills::shift(&p.text, by);
+            texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
     // One message carries at most MAX_FILES files (MAX_ON_MESSAGE to a coding agent, of which the
@@ -2426,7 +2739,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     }
     let text = texts.join("\n\n");
     let text: String = text.chars().take(MAX_PROMPT).collect();
-    submit(app, ctx, text, image, context, files, interrupted);
+    submit(app, ctx, text, image, context, files, quotes, interrupted);
 }
 
 /// The files that fit on one message, in order, and the names of those that don't: past `max` in
@@ -2515,6 +2828,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.unread_done = false;
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
@@ -2530,6 +2844,8 @@ pub fn new_chat(app: &mut SolveApp) {
     }
     if matches!(chat.state(), State::Ready | State::Busy) {
         chat.restore_mode = Some(chat.mode.clone()).filter(|m| !m.is_empty());
+        chat.manual_edits = None;
+        chat.plan_approved = false;
         chat.state = Some(State::Starting);
         let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
@@ -2669,6 +2985,7 @@ fn start_turn_with_on(
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
+    chat.unread_done = false;
     chat.steering = false;
     chat.ended = None;
     if let Some(b) = chat.backend.as_mut() {
@@ -2802,6 +3119,7 @@ pub(crate) fn attach_dropped(app: &mut SolveApp, paths: impl Iterator<Item = std
 /// Messages queued meanwhile stay queued (they wait for Send).
 pub fn cancel(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
+    cancel_reviewed_edits(app);
     cancel_on(&mut app.agent_chat);
 }
 
@@ -2813,6 +3131,7 @@ fn cancel_on(chat: &mut AgentChat) {
 
 /// Ask the agent to stop the message it is on and decline what waits for approval.
 fn interrupt(app: &mut SolveApp) {
+    cancel_reviewed_edits(app);
     interrupt_on(&mut app.agent_chat);
 }
 
@@ -2821,6 +3140,12 @@ fn interrupt_on(chat: &mut AgentChat) {
     if let Some(b) = chat.backend.as_mut() {
         b.cancel();
     }
+    retire_permission_cards(chat);
+}
+
+/// The agent's own questions still unanswered when their message ends or stops can't be
+/// answered any more (a plan in one of them stays unapproved).
+fn retire_permission_cards(chat: &mut AgentChat) {
     for i in &mut chat.items {
         if let Item::Permission { answer: a @ None, .. } = i {
             *a = Some(tr!("ui.agent_chat_cancel").to_string());
@@ -2848,11 +3173,24 @@ fn decline_all_on(chat: &mut AgentChat, why: &str) {
 
 /// Allow or deny a held request.
 pub fn approve(app: &mut SolveApp, id: u64, allow: bool) {
+    // Held before the agent went into plan mode: allowing it now would change the design.
+    if allow && app.agent_chat.plans_only() {
+        app.agent_chat.gate_refused(PLAN_MODE_REFUSAL);
+        approve_with(app, id, false, PLAN_MODE_REFUSAL);
+        return;
+    }
+    if allow && app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
+        apply_hole_review(app, id);
+        return;
+    }
     approve_with(app, id, allow, "the user declined this call");
 }
 
 /// Allow a held request and remember to allow its tool for this agent from now on.
 pub fn approve_always(app: &mut SolveApp, id: u64) {
+    if app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
+        return;
+    }
     let tool = app.agent_chat.items.iter().find_map(|i| match i {
         Item::Approval { id: x, tool, .. } if *x == id => Some(tool.clone()),
         _ => None,
@@ -3092,6 +3430,7 @@ fn end_turn(app: &mut SolveApp) {
 
 fn end_turn_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     decline_all_on(chat, "the message ended");
+    retire_permission_cards(chat);
     finish_turn(chat, session);
 }
 
@@ -3243,6 +3582,105 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     }
 }
 
+/// The pending proposal's native command, if it still belongs to the design being shown.
+pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Value)>> {
+    let review = app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
+    if !matches_review_document(&mut app.session, &review.document) {
+        return None;
+    }
+    Some(vec![("solid.hole".into(), review.params()?)])
+}
+
+fn matches_review_document(session: &mut solidcraft_engine::Session, guard: &solidcraft_control::DesignGuard) -> bool {
+    guard.document_id == session.document_id && guard.session_revision == session.revision && guard.design_revision == session.design_revision()
+}
+
+pub(crate) fn refuse_stale_review(session: &mut solidcraft_engine::Session, request: &ControlRequest) -> bool {
+    let Some(guard) = &request.design_guard else { return false };
+    if matches_review_document(session, guard) {
+        return false;
+    }
+    request.ticket.cancel();
+    let _ = request.reply.send(json!({
+        "ok": false,
+        "error": format!("{} the design changed after the edit was reviewed", solidcraft_control::NOT_RUN)
+    }));
+    true
+}
+
+fn cancel_reviewed_edits(app: &SolveApp) {
+    for request in app.control_held.iter().chain(&app.chat_jobs.held).filter(|request| request.design_guard.is_some()) {
+        request.ticket.cancel();
+    }
+    for job in app.control_job.iter().chain(&app.chat_jobs.job) {
+        job.cancel_reviewed_edit();
+    }
+}
+
+/// Review belongs to the visible design even when its Assistant turn can continue in the background.
+pub(crate) fn leave_hole_review(app: &mut SolveApp) {
+    if let Some(id) = app.agent_chat.held.iter().find(|held| held.review.is_some()).map(|held| held.id) {
+        approve_with(app, id, false, "the design tab was left before the Hole proposal was applied");
+    }
+    cancel_reviewed_edits(app);
+}
+
+fn hole_review_state(app: &mut SolveApp) -> Option<Result<bool, String>> {
+    app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
+    let Some(commands) = hole_review_commands(app) else { return Some(Err(tr("ui.agent_hole_review_invalid").to_owned())) };
+    Some(crate::preview::hole_review_state(app, &commands))
+}
+
+fn apply_hole_review(app: &mut SolveApp, id: u64) {
+    if !matches!(hole_review_state(app), Some(Ok(true))) {
+        return;
+    }
+    let limit = app.preferences.agent_chat_turn_limit;
+    let Some(turn) = app.agent_chat.turn.as_mut() else { return };
+    if limit > 0 && turn.changes >= limit.clamp(1, 1000) {
+        approve_with(app, id, false, "this message reached its limit on design changes");
+        return;
+    }
+    let Some(held) = app.agent_chat.held.iter_mut().find(|held| held.id == id) else { return };
+    let Some(review) = held.review.as_ref() else { return };
+    let Some(params) = review.params() else { return };
+    held.req.design_guard = Some(review.document.clone());
+    held.req.params["command"] = json!("solid.hole");
+    if let Some(request) = held.req.params.as_object_mut() {
+        request.remove("id");
+    }
+    held.req.params["params"] = params;
+    // The person has just reviewed the cut in the viewport. Dispatch it directly so
+    // the cursor does not replay the operation or replace the trusted request.
+    held.req.params["animate"] = json!(false);
+    turn.changes += 1;
+    approve_with(app, id, true, "");
+}
+
+fn hold_hole_review(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, req: ControlRequest, foreground: bool) {
+    let result = if !foreground {
+        Err("show the design's Model view before asking to review a Hole proposal".into())
+    } else if chat.stopped || chat.steering || req.ticket.is_cancelled() {
+        Err("the message or the request was stopped".into())
+    } else if chat.held.iter().any(|held| held.review.is_some()) {
+        Err("another Hole proposal is already waiting for review".into())
+    } else {
+        hole_review::Review::new(session, &req.params["params"])
+    };
+    match result {
+        Ok(review) => {
+            chat.next_approval += 1;
+            let id = chat.next_approval;
+            let tool = HOLE_REVIEW_COMMAND.to_owned();
+            chat.push(Item::Approval { id, title: tr("ui.agent_hole_review_title").to_owned(), tool, answer: None });
+            chat.held.push(Held { id, req, since: crate::now_ms(), review: Some(review) });
+        }
+        Err(error) => {
+            let _ = req.reply.send(json!({"ok": false, "error": format!("{} {error}", solidcraft_control::NOT_RUN)}));
+        }
+    }
+}
+
 fn model_changes_view_visible(app: &SolveApp) -> bool {
     !app.home.open
         && app.docs.views.active().kind == solidcraft_views::ViewKind::Model
@@ -3289,20 +3727,21 @@ fn pump_tools(app: &mut SolveApp) {
     {
         let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
-            pump_tools_for(agent_chat, &slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held));
+            pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true);
 }
 
 fn pump_tools_for(
     chat: &mut AgentChat,
-    session: &solidcraft_engine::Session,
+    session: &mut solidcraft_engine::Session,
     preferences: &crate::prefs::Prefs,
     policy: &crate::policy::Policy,
     out_held: &mut std::collections::VecDeque<ControlRequest>,
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
+    foreground: bool,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -3310,16 +3749,27 @@ fn pump_tools_for(
     // The organization's permissions, when its policy sets them (see `agents::mode_in_force`).
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
+        if req.method == "mcp.options" {
+            let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
+            continue;
+        }
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
-        if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
-            refuse(req, error);
-            continue;
+        let review = req.method == "engine.execute"
+            && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
+        if !review {
+            if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
+                refuse(req, error);
+                continue;
+            }
+            // What runs after the gate is what the gate decided on: the registered command ids.
+            gate::canonicalize(&req.method, &mut req.params);
         }
-        // What runs after the gate is what the gate decided on: the registered command ids.
-        gate::canonicalize(&req.method, &mut req.params);
         let undo_len = session.undo.len();
+        // The agent's own mode (#19571): in plan mode nothing in the design changes; after a plan
+        // approved with "manually approve edits", each change asks.
+        let (plans_only, edits_ask) = (chat.plans_only(), chat.edits_ask());
         let Some(turn) = chat.turn.as_mut() else {
             refuse(req, "the agent chat has no message in progress".into());
             continue;
@@ -3344,6 +3794,17 @@ fn pump_tools_for(
                     }
                 }
             }
+        }
+        // Explicit review is a held, in-app-only action. It does not inherit the
+        // permission setting or an Always allow answer for a normal Hole.
+        if review {
+            if plans_only {
+                chat.gate_refused(PLAN_MODE_REFUSAL);
+                refuse(req, PLAN_MODE_REFUSAL.into());
+                continue;
+            }
+            hold_hole_review(chat, session, req, foreground);
+            continue;
         }
         let undo_left = undo_len.saturating_sub(turn.start_undo.get::<UndoMark>().map_or(0, |m| m.depth));
         // The permission mode (the agent's own, else the global one) and "always allow" answers.
@@ -3373,6 +3834,12 @@ fn pump_tools_for(
             }
             v => v,
         };
+        let verdict = match verdict {
+            // Neither Allow everything nor an earlier "always allow" overrides plan mode.
+            gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if plans_only => gate::Verdict::Refuse(PLAN_MODE_REFUSAL.into()),
+            gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(gate::describe(&req.method, &req.params)),
+            v => v,
+        };
         match verdict {
             gate::Verdict::Run { change } => {
                 if change {
@@ -3399,7 +3866,7 @@ fn pump_tools_for(
                 chat.next_approval += 1;
                 let id = chat.next_approval;
                 chat.push(Item::Approval { id, title, tool, answer: None });
-                chat.held.push(Held { id, req, since: crate::now_ms() });
+                chat.held.push(Held { id, req, since: crate::now_ms(), review: None });
             }
             gate::Verdict::Refuse(e) => {
                 chat.gate_refused(&e);
@@ -3412,9 +3879,25 @@ fn pump_tools_for(
     chat.tools_rx = Some(rx);
     // Questions nobody answered: the agent stopped waiting long ago.
     let now = crate::now_ms();
-    let stale: Vec<u64> = chat.held.iter().filter(|h| now - h.since > APPROVAL_TIMEOUT_MS).map(|h| h.id).collect();
-    for id in stale {
-        approve_with_on(chat, out_held, id, false, "nobody answered in time");
+    let stale: Vec<_> = chat
+        .held
+        .iter()
+        .filter_map(|held| {
+            if let Some(review) = &held.review
+                && !matches_review_document(session, &review.document)
+            {
+                Some((held.id, "the design changed before the Hole proposal was applied"))
+            } else if held.review.is_some() && held.req.ticket.is_cancelled() {
+                Some((held.id, "the agent cancelled this call"))
+            } else if now - held.since > APPROVAL_TIMEOUT_MS {
+                Some((held.id, "nobody answered in time"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (id, why) in stale {
+        approve_with_on(chat, out_held, id, false, why);
     }
 }
 
@@ -3573,13 +4056,19 @@ fn after_turn_background(
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
+    let mut quotes = Vec::new();
     let mut texts = Vec::new();
     for p in all {
         let by = context.last_group();
+        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
         files.extend(p.files);
         context.merge(p.context.shifted(by));
+        for q in p.quotes {
+            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
+        }
         if !p.text.trim().is_empty() {
-            texts.push(pills::shift(&p.text, by));
+            let shifted = pills::shift(&p.text, by);
+            texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
     let (files, left) = within_caps(files, max);
@@ -3601,10 +4090,12 @@ fn after_turn_background(
         pictures,
         context: context.clone(),
         files: files.iter().filter(|f| !f.is_picture()).map(|f| f.name.clone()).collect(),
+        quotes: quotes.clone(),
     });
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
-    let text = context::with_context(&text, &context);
+    let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
+    let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
     start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
@@ -3627,7 +4118,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
         for (endpoint, models) in slot.agent_chat.models_cache.drain() {
             agent_chat.models_cache.insert(endpoint, models);
         }
-        pump_tools_for(&mut slot.agent_chat, &slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None);
+        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
         if slot.jobs.chat_jobs.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
@@ -3727,6 +4218,10 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 start_turn(app, text, image, at, files);
             }
         }
+    }
+    // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
+    if app.agent_chat.open {
+        app.agent_chat.unread_done = false;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -4002,6 +4497,9 @@ pub fn set_mode(app: &mut SolveApp, mode: &str) {
 }
 
 fn set_mode_on(chat: &mut AgentChat, mode: &str) {
+    // A mode the user picks replaces what a plan's answer chose.
+    chat.manual_edits = None;
+    chat.plan_approved = false;
     if let Some(options) = chat.config_options.as_ref() {
         let Some(option) = options.iter().find(|x| x.category == "mode") else {
             return;
@@ -4015,6 +4513,7 @@ fn set_mode_on(chat: &mut AgentChat, mode: &str) {
     {
         b.set_mode(mode);
         chat.mode = mode.to_string();
+        chat.mode_reported();
     }
 }
 
@@ -4286,7 +4785,9 @@ pub fn status(app: &SolveApp) -> Value {
         .items
         .iter()
         .map(|i| match i {
-            Item::User { text, image, pictures, context, files } => json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted}),
+            Item::User { text, image, pictures, context, files, quotes } => {
+                json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "quotes": quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>(), "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted})
+            }
             Item::Agent { thought, text } => json!({"agent": text, "thought": thought}),
             Item::Tool { id, title, kind, status, input, output } => {
                 json!({"tool": id, "title": title, "kind": kind, "status": status.map(|s| format!("{s:?}")), "input": input, "output": output})
@@ -4361,6 +4862,10 @@ pub fn status(app: &SolveApp) -> Value {
         // What the box holds, and what the pill marks in it stand for.
         state.insert("input".into(), json!(c.input));
         state.insert("pills".into(), Value::Array(c.pills.iter().map(|p| json!({"id": p.id, "label": p.label, "items": p.context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>()})).collect::<Vec<_>>()));
+        state.insert(
+            "quotes".into(),
+            Value::Array(c.quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>()),
+        );
         // The same items as one list, as `picked` gave them before the pills (for scripts that read it).
         let picked: Vec<Value> = c.pills.iter().flat_map(|p| &p.context.items).map(|i| json!({"label": i.label, "detail": i.detail})).collect();
         state.insert("picked".into(), Value::Array(picked));

@@ -20,8 +20,7 @@
 //! (`SmCurve::Length`), the ray point solves and property solves that reach
 //! `SmCurve::LocalPropertyAnalysis`, and every curve/curve solve and intersection
 //! (`SmFindCCNormalENFO::Evaluate`, `SmCCIntersectENFO::Evaluate`). `CrvsFixGaps`
-//! cases that delete a duplicate curve (a use after free upstream, see
-//! `plan/findings.md`) are generated and record the port's result.
+//! cases that delete a duplicate curve (a use after free upstream) are generated and record the port's result.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1891,13 +1890,17 @@ mod tests {
                 deferred += 1;
                 continue;
             }
-            let status = row["ints"]["status"][0].as_i64().unwrap();
-            let out: Vec<f64> = row["values"]["out"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap())
-                .collect();
+            // the run's own row, which must be the committed one (the golden stores its
+            // values rounded, so the certificate reads the run's)
+            let run = Runner.run_rust(case).unwrap();
+            assert!(
+                crate::golden::diff(row, &crate::golden::encode(&case.name, &run), Runner.abs_floors())
+                    .is_none(),
+                "{}: the run is not the committed row",
+                case.name
+            );
+            let status = run.ints["status"][0];
+            let out: Vec<f64> = run.values["out"].clone();
             let answer = match status {
                 0 => Answer::Normal(Vec3::new(out[0], out[1], out[2])),
                 1007 => Answer::ZeroNormal,

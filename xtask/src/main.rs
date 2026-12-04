@@ -8,6 +8,8 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod drawing_corpus;
+mod drawing_standards;
 mod external_corpus;
 mod fast;
 mod features;
@@ -55,8 +57,9 @@ commands:
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
-                  crate gains a solidcore dependency or reference over the merge base with origin/main
-                  (on main it only warns; with no git history, over xtask/kernel-coupling.txt);
+                  crate gains a solidcore dependency or reference over the merge base with origin/main,
+                  or with REF for `layers --base REF` (on main it only warns; with no git history, over
+                  xtask/kernel-coupling.txt);
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
@@ -128,6 +131,15 @@ commands:
   book [--no-build]
                   generate docs/book's command reference and screenshots, then mdbook build
                   into target/book
+  drawing-corpus (--manifest FILE | --count N [--seed S]) [--out DIR] [--json-out FILE] [--md-out FILE] [--standards asme,iso] [--timeout SECS] [--jobs N] [--only NAME] [--limit N] [--cli PATH] [--sufficiency-cmd CMD] [--keep-exports] [--no-fail]
+                  run the headless drawing pipeline (ASME B 3rd-angle and ISO A3 1st-angle,
+                  front/top/right + iso, auto dimensions, PDF/SVG export) and checkers
+                  (drawing-standards, its re-measure pass, drawing-sufficiency hook) over a public
+                  synthetic STEP manifest; defaults to tools/synthetic-step/drawing-l0.toml
+  drawing-standards (--scene FILE | --design FILE | --step FILE) [--standard asme|asme_inch|iso] [--drawing ID_OR_NAME] [--sheet NAME] [--cli PATH] [--pdf FILE] [--svg FILE] [--dxf FILE] [--export-dir DIR] [--sufficiency] [--remeasure] [--json] [--json-out FILE] [--no-fail]
+                  check a drawing's paper scene (drawing.scene) and optional exports against ASME Y14 /
+                  ISO 128 / 129 / 5455 / 5457 / AWS A2.4 drafting standards rules; separate from
+                  drawing.check. Optional passes check missing and redundant dimensions or re-measure paper values.
   external-corpus [--bless WHY] [--only NAME] [--cli PATH]
                   import the real-world STEP files listed in tests/external-corpus.toml and
                   check body counts, total volumes and areas within tolerances and time and
@@ -227,7 +239,7 @@ fn main() -> ExitCode {
             Some(&"--paths") => cmd_solidcore_paths(rest.get(1).copied()),
             Some(&"--kernel-coupling-shrink") => cmd_kernel_coupling(true),
             Some(&"--kernel-coupling-print") => cmd_kernel_coupling(false),
-            _ => cmd_layers(),
+            _ => kernel_coupling::parse_base(&rest).and_then(cmd_layers),
         },
         Some("shared") => shared::run(&root()),
         Some("ui-containers") => ui_containers::run(&root()),
@@ -247,6 +259,8 @@ fn main() -> ExitCode {
             cmd_action_matrix(rest.contains(&"--bless"), arg("--results"), arg("--from"))
         }
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
+        Some("drawing-corpus") => drawing_corpus::run(&root(), &rest),
+        Some("drawing-standards") => drawing_standards::run(&root(), &rest),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
         Some("symbols") => symbols::run(&root(), &rest),
@@ -357,6 +371,19 @@ pub fn cargo() -> Command {
     c
 }
 
+/// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
+/// directory of its own (`<target>/clippy`). Sharing the tests' target directory, a clippy run
+/// after a test build (or the other way round) sometimes found `ring` changed and rebuilt it and
+/// everything above it, `ureq` to the engine and the UI: about 5 minutes of clippy and 25 of test
+/// build on a run that changed nothing.
+pub fn clippy_workspace() -> (Command, &'static str) {
+    let mut c = cargo();
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    c.env("CARGO_TARGET_DIR", target.join("clippy"));
+    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
+    (c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
+}
+
 pub(crate) fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
@@ -402,7 +429,8 @@ fn cmd_action_matrix(bless: bool, results: Option<&str>, from: Option<&str>) -> 
     run(c, "cargo test --profile ci -p solidcraft-cli --test action_matrix action_matrix_all")
 }
 
-fn cmd_layers() -> Result<(), String> {
+/// `cargo xtask layers [--base REF]`; `base` is the ref the kernel-coupling ratchet judges against.
+fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     println!("Dependency layering (plan/architecture.md §3)\n");
@@ -446,8 +474,8 @@ fn cmd_layers() -> Result<(), String> {
         println!("  {c:<26} {n}");
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
-    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
-    violations.extend(kernel_coupling_verdict(&coupling, &all)?);
+    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
+    violations.extend(kernel_coupling_verdict(&coupling, &all, base)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
     if violations.is_empty() {
@@ -463,11 +491,13 @@ fn cmd_layers() -> Result<(), String> {
 }
 
 /// The kernel-coupling ratchet (xtask/src/kernel_coupling.rs): against the merge base with
-/// origin/main, so main's drift since a branch started never fails it; on main itself it only
-/// warns; with no git history, against the allowlist. Returns the failures.
+/// origin/main, or with `base_ref` (`--base REF`), so main's drift since a branch started never
+/// fails it; on main itself it only warns; with no git history, against the allowlist. Returns the
+/// failures.
 fn kernel_coupling_verdict(
     coupling: &kernel_coupling::Coupling,
     all: &std::collections::BTreeMap<String, Vec<solidcore_paths::Site>>,
+    base_ref: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let root = root();
     println!(
@@ -477,7 +507,7 @@ fn kernel_coupling_verdict(
         coupling.refs.len()
     );
     let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
-    let Some(base) = kernel_coupling::find_base(&root, on_main) else {
+    let Some(base) = kernel_coupling::find_base(&root, on_main, base_ref)? else {
         println!("no git base: judging against {}", kernel_coupling::ALLOWLIST);
         let allowlist = std::fs::read_to_string(root.join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
         let verdict = kernel_coupling::check(coupling, &allowlist);
@@ -518,7 +548,7 @@ fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
-    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     if !write {
         print!("{}", kernel_coupling::render(&now));
         return Ok(());

@@ -110,6 +110,9 @@ pub struct RunResult {
     pub param_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<PluginMessage>,
+    /// The fuel and host calls the entry used, each beside its limit. Omitted when no entry ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<craft_plugin::RunUsage>,
 }
 
 /// A view command a plugin called, for the window to apply after the run lands.
