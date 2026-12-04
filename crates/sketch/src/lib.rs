@@ -172,6 +172,7 @@ pub use offset_topology::OffsetRoleFlags;
 pub use offset_topology::OffsetRoleKind;
 pub use offset_topology::OffsetTopology;
 pub use paper_text::FlowedPaperText;
+pub use paper_text::MAX_PAPER_TEXT_CHARS;
 pub use paper_text::Outcome;
 pub use paper_text::PaperFonts;
 pub use paper_text::PaperLines;

@@ -56,6 +56,12 @@ use crate::fonts::{
 use crate::model::{Result, SketchError};
 use crate::text::{LaidLine, Laying, MAX_TEXT_CHARS, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
 
+/// Most characters in one text on paper: as many as a note's or a cell's text holds
+/// ([`solidcraft_geom::cell::MAX_TEXT_BYTES`], at least a byte each), so any text a sheet keeps is set.
+/// A sketch's text, which becomes sketch curves, keeps [`MAX_TEXT_CHARS`]; text on paper is held by
+/// its scene's records instead ([`solidcraft_geom::paper::MAX_RECORDS`]).
+pub const MAX_PAPER_TEXT_CHARS: usize = solidcraft_geom::cell::MAX_TEXT_BYTES;
+
 /// Most faces kept admitted at once (each holds its file's bytes); past it the table starts again.
 const MAX_ADMITTED: usize = 16;
 
@@ -569,6 +575,10 @@ impl PaperFonts {
     /// Unwrapped text with its original source, using this sheet's font-waiting rule.
     /// For wrapped text, use [`Self::lines`] and [`PaperLines::set_with_flow`].
     pub fn text_with_flow(&self, text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<FlowedPaperText> {
+        // A flow binds its text to one run's bytes: it keeps a sketch text's bound.
+        if text.chars().count() > MAX_TEXT_CHARS {
+            return Err(SketchError::TooLarge);
+        }
         let measured = self.lines(text, height, None, style)?;
         let (runs, fonts) = measured.set(at, angle)?.unwrap_or_default();
         let ranges = measured
@@ -619,8 +629,8 @@ fn measure(
     style: &TextStyle,
     wait: bool,
 ) -> Result<PaperLines> {
-    if text.chars().count() > MAX_TEXT_CHARS {
-        return Err(SketchError::TooLarge);
+    if text.chars().count() > MAX_PAPER_TEXT_CHARS {
+        return Err(SketchError::Invalid(format!("a text on paper is at most {MAX_PAPER_TEXT_CHARS} characters")));
     }
     check_height(height)?;
     check_spacing(style)?;

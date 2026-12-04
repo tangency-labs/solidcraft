@@ -1042,8 +1042,28 @@ fn hostile_numbers_and_sizes_are_refused() {
     for (at, height, angle) in [(AT, f64::NAN, 0.0), (AT, 0.0, 0.0), (AT, 1e7, 0.0), (v(f64::NAN, 0.0), 5.0, 0.0), (AT, 5.0, f64::INFINITY)] {
         assert!(paper_text("A", None, "", at, height, angle, &plain).is_err(), "{at:?} {height} {angle}");
     }
-    assert!(matches!(paper_text(&"A".repeat(MAX_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain), Err(SketchError::TooLarge)));
+    let refused = paper_text(&"A".repeat(MAX_PAPER_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain).unwrap_err();
+    assert!(refused.to_string().contains("a text on paper is at most 4096 characters"), "{refused}");
     assert!(paper_text("A", None, "", AT, 5.0, 0.0, &TextStyle { letter_spacing: f64::NAN, ..TextStyle::default() }).is_err());
+}
+
+/// Text on paper is held by its scene's records, not by a sketch text's character count: a note of
+/// fifty lines (1,078 characters, past a sketch text's 1,000) is set, every character a glyph, and
+/// so is one as long as a note can hold (4096 bytes of text).
+#[test]
+fn text_on_paper_is_set_past_a_sketch_texts_length() {
+    let plain = TextStyle::default();
+    let lines: Vec<String> = (0..50).map(|i| format!("H{} X{} Y{} DIA 1 THRU", i + 1, 2 + 2 * (i % 20), 2 + 2 * (i / 20))).collect();
+    let note = lines.join("\n");
+    assert_eq!(note.chars().count(), 1078);
+    assert!(note.chars().count() > MAX_TEXT_CHARS);
+    let (runs, _) = paper_text(&note, None, "", AT, 1.0, 0.0, &plain).unwrap().unwrap();
+    assert_eq!(runs.len(), 50, "a run for each line");
+    let glyphs: usize = runs.iter().map(|run| run.glyphs.len()).sum();
+    assert!(glyphs >= note.chars().filter(|c| !c.is_whitespace()).count(), "{glyphs} glyphs");
+    let full = format!("{}\n", "A".repeat(63)).repeat(MAX_PAPER_TEXT_CHARS / 64);
+    assert_eq!(full.chars().count(), MAX_PAPER_TEXT_CHARS);
+    assert!(paper_text(&full, None, "", AT, 1.0, 0.0, &plain).unwrap().is_some());
 }
 
 /// The marks dimensions and tolerances write that the built-in font has are set as its own glyphs,
@@ -1126,7 +1146,7 @@ fn measuring_refuses_what_setting_would() {
         assert!(paper_lines("A", None, "", 5.0, Some(wrap), &plain).is_err(), "{wrap}");
     }
     assert!(paper_lines("A", None, "", f64::NAN, None, &plain).is_err());
-    assert!(matches!(paper_lines(&"A ".repeat(MAX_TEXT_CHARS), None, "", 5.0, Some(10.0), &plain), Err(SketchError::TooLarge)));
+    assert!(paper_lines(&"A ".repeat(MAX_PAPER_TEXT_CHARS), None, "", 5.0, Some(10.0), &plain).is_err());
     assert!(paper_lines_in(&repo_fonts(), "A \u{e000}", None, "", 5.0, Some(40.0), &plain).unwrap_err().to_string().contains("no glyph for"));
     assert!(paper_lines("A", None, "", 5.0, None, &TextStyle { bold: true, ..plain.clone() }).is_err());
     assert!(paper_lines("A", None, "", 5.0, None, &plain).unwrap().set(AT, f64::NAN).is_err());
