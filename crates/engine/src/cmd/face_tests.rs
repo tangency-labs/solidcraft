@@ -1058,6 +1058,30 @@ fn offset_face_half_torus_flat_face_outward_inward_and_past_minor_radius() {
     assert!(!err.to_string().is_empty(), "expected refusal for distance past minor radius");
 }
 
+/// Offset Face on a face that lies in one plane with another face of the body and touches it at one
+/// corner only. A 10 x 5 x 2 plate on z 2..4 with a 9 x 5 x 2 plate behind it (y 5..10) and a
+/// 4 x 5 x 2 boss under it (x 5..9): the boss's back face (y = 5, x 5..9, z 0..2) and the strip of
+/// the front plate's back face beside the rear plate (y = 5, x 9..10, z 2..4) touch at (9, 5, 2).
+/// Moving either in 0.2 parts them there; it was refused as no manifold solid. The volumes:
+/// 100 + 90 + 40 = 230 less the slab moved through, 4 x 2 x 0.2 = 1.6 for the boss's back face and
+/// 1 x 2 x 0.2 = 0.4 for the strip.
+#[test]
+fn offset_face_parts_a_face_from_a_coplanar_face_it_touches_at_one_corner() {
+    for (face, want) in [([7.0, 5.0, 1.0], 228.4), ([9.5, 5.0, 3.0], 229.6)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 2], "length": 10, "width": 5, "height": 2, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 5, 2], "length": 9, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 4, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": -0.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{face:?}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{face:?}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < want * 1e-9, "{face:?}: {v} vs {want}");
+    }
+}
+
 /// #22808: timing benchmark for moving the top face of a periodic spline extrusion with a
 /// rounded top edge (`cargo test --release -p solidcraft-engine bench_issue_22808_offset_face_rounded_spline -- --ignored --nocapture`).
 #[test]
