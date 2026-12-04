@@ -1066,6 +1066,25 @@ fn text_on_paper_is_set_past_a_sketch_texts_length() {
     assert!(paper_text(&full, None, "", AT, 1.0, 0.0, &plain).unwrap().is_some());
 }
 
+#[test]
+fn a_long_right_to_left_run_splits_at_whole_clusters_without_moving_glyphs() {
+    let text = format!("{}\u{05d1}", "\u{05e9}\u{05c1}\u{05b8}".repeat(667));
+    let style = TextStyle { letter_spacing: 0.2, ..TextStyle::default() };
+    let (runs, font) = set(&text, &style);
+    scene(&runs, &font).validate().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.rtl && run.origin == AT));
+    assert_eq!(runs.iter().rev().map(|run| run.text.as_str()).collect::<String>(), text);
+
+    let data = font_data(None).unwrap();
+    let metrics = TextMetrics::new(&data, &style).unwrap();
+    let laid = metrics.laid_out(&text, metrics.scale(5.0).unwrap());
+    let original = laid.glyphs.iter().map(|g| (g.id.0, g.x, g.rise, g.advance));
+    let painted = runs.iter().flat_map(|run| run.glyphs.iter().map(|g| (g.id, g.x, g.rise, g.advance)));
+    assert!(painted.eq(original));
+    assert!(runs.iter().flat_map(|run| &run.clusters).any(|cluster| cluster.glyphs.len() > 1));
+}
+
 /// The marks dimensions and tolerances write that the built-in font has are set as its own glyphs,
 /// never its missing-glyph box: Ø ° ± ′ ″ × ≤ ≥ (#4890 B3b).
 #[test]
