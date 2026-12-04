@@ -650,14 +650,24 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     // The reference's own point names one piece only: at a vertex two pieces share it, and every
     // piece then takes its own middle, so the blend receives each piece as its own pick.
     // A free end also touches edges outside the chain. Keep the saved point only when
-    // it is clear of both ends, regardless of whether the body's bounds changed.
+    // it is clear of the chain's degree-one terminals. Closed seams and internal
+    // vertices are not free ends, regardless of whether the body's bounds changed.
     let on: Vec<bool> = pieces.iter().map(|&i| on_curve(i)).collect();
+    // A closed edge's seam split keeps the saved point on its curve. Without that
+    // witness, a pick on another rim must ask for the saved edge again. Open chains
+    // can also be recovered after a parameter edit moves them away from the pick.
+    if tips == 0 && !on.iter().any(|on| *on) {
+        return None;
+    }
     let named_by_pick = on.iter().filter(|on| **on).count() == 1;
+    let clear_of_terminals = ends
+        .chunk_by(|a, b| a == b)
+        .filter(|group| group.len() == 1)
+        .flatten()
+        .all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach));
     let mut hits = Vec::new();
     for (&i, on_curve_it) in pieces.iter().zip(&on) {
-        let clear_of_ends =
-            topology.edge_vertices(i).is_some_and(|ends| ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach)));
-        let on_point = *on_curve_it && named_by_pick && clear_of_ends;
+        let on_point = *on_curve_it && named_by_pick && clear_of_terminals;
         let point = if on_point { near } else { solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()? };
         hits.push(EdgeHit { edge: i, point, verified: false, on_point });
     }
