@@ -1,0 +1,169 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -123,6 +123,19 @@
+     }))
+ }
+ 
++/// Authored-scale qualification only: bounded opaque maps and one or two
++/// proven disjoint polished closed shells in the same native image job.
++#[doc(hidden)]
++pub fn mixed_authored_glass_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
++    if !gpu.supports_texture_storage() {
++        return Err(invalid("Penumbra mixed authored benchmark requires seven compute storage buffers"));
++    }
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, workload: Workload::MixedAuthoredGlass, layout: None,
++    }))
++}
++
+ /// Separate, exact-fixture host; do not register this in the application.
+ /// The experimental executor must still be explicitly requested per render.
+ #[doc(hidden)]
+@@ -183,6 +196,7 @@
+     ExtendedAuthored,
+     LargePolishedGlass,
+     DisjointPolishedGlass,
++    MixedAuthoredGlass,
+ }
+ 
+ impl Workload {
+@@ -192,22 +206,22 @@
+             Self::LargeGeometry => LARGE_GEOMETRY_BENCHMARK_TRIANGLES,
+             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
+             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
+-            Self::ExtendedAuthored => EXTENDED_AUTHORED_TRIANGLES,
++            Self::ExtendedAuthored | Self::MixedAuthoredGlass => EXTENDED_AUTHORED_TRIANGLES,
+             Self::LargePolishedGlass | Self::DisjointPolishedGlass => 8192,
+         }
+     }
+ 
+     fn larger_budget(self) -> bool {
+-        matches!(self, Self::LargeGeometry | Self::Combined | Self::ExtendedAuthored)
++        matches!(self, Self::LargeGeometry | Self::Combined | Self::ExtendedAuthored | Self::MixedAuthoredGlass)
+     }
+ 
+     fn large_atlas(self) -> bool {
+-        matches!(self, Self::LargeAtlas | Self::Combined | Self::ExtendedAuthored)
++        matches!(self, Self::LargeAtlas | Self::Combined | Self::ExtendedAuthored | Self::MixedAuthoredGlass)
+     }
+ 
+     fn atlas(self) -> textured::AtlasPolicy {
+         match self {
+-            Self::ExtendedAuthored => textured::AtlasPolicy::ExtendedAuthored,
++            Self::ExtendedAuthored | Self::MixedAuthoredGlass => textured::AtlasPolicy::ExtendedAuthored,
+             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
+             Self::Standard | Self::LargeGeometry | Self::LargePolishedGlass | Self::DisjointPolishedGlass => textured::AtlasPolicy::Standard,
+         }
+@@ -215,6 +229,22 @@
+ 
+     fn enlarged_meshes(self) -> bool {
+         matches!(self, Self::LargePolishedGlass | Self::DisjointPolishedGlass)
++    }
++
++    fn wide_glass(self) -> bool {
++        self.enlarged_meshes() || self == Self::MixedAuthoredGlass
++    }
++
++    fn disjoint_meshes(self) -> bool {
++        matches!(self, Self::DisjointPolishedGlass | Self::MixedAuthoredGlass)
++    }
++
++    fn recover_opaque_triangle(self) -> bool {
++        matches!(self, Self::ExtendedAuthored | Self::MixedAuthoredGlass)
++    }
++
++    fn opaque_only(self) -> bool {
++        self.large_atlas() && self != Self::MixedAuthoredGlass
+     }
+ 
+     fn maps_allowed(self) -> bool {
+@@ -413,7 +443,7 @@
+         return Err(scene_error("Penumbra admits at most four certified optical bodies"));
+     }
+     let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload)).collect::<Result<Vec<_>>>()?;
+-    if workload != Workload::DisjointPolishedGlass && volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
++    if !workload.disjoint_meshes() && volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
+         return Err(scene_error("Penumbra permits one general closed mesh without other optical volumes"));
+     }
+     Ok(volumes)
+@@ -441,7 +471,7 @@
+     }
+ 
+     let n = b.mesh.triangles.len();
+-    let mesh_cap = if workload.enlarged_meshes() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
++    let mesh_cap = if workload.wide_glass() { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
+     let mesh = (13..=mesh_cap).contains(&n);
+     if !mesh && !matches!(n, 8 | 12) {
+         return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
+@@ -726,7 +756,7 @@
+         true
+     }
+     fn supports_glass_models(&self) -> bool {
+-        self.caustic.is_none() && !self.workload.large_atlas()
++        self.caustic.is_none() && !self.workload.opaque_only()
+     }
+     fn preview_samples(&self, o: JobOptions) -> Option<u32> {
+         (o.samples > 3).then_some(o.samples)
+@@ -765,7 +795,7 @@
+                     mode,
+                     operation: RenderOperation::Image,
+                     formats: vec![RenderFormat::Png],
+-                    features: if self.caustic.is_some() || self.workload.large_atlas() { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
++                    features: if self.caustic.is_some() || self.workload.opaque_only() { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
+                         vec![RenderFeature::Progressive, RenderFeature::Pbr, RenderFeature::Refraction]
+                     },
+                 })
+@@ -802,9 +832,23 @@
+                 "Penumbra large-geometry benchmark is limited to 131072 pixels, 48 samples, and 12 bounces"));
+         }
+         if self.workload.large_atlas() && (pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
+-            || o.lens.is_some() || scene.has_transmission()) {
++            || o.lens.is_some() || (self.workload.opaque_only() && scene.has_transmission())) {
+             return Err(JobError::new(ErrorCode::LimitExceeded,
+-                "Penumbra large-atlas benchmark requires opaque pinhole work at up to 131072 pixels, 48 samples, and 12 bounces"));
++                if self.workload.opaque_only() { "Penumbra large-atlas benchmark requires opaque pinhole work at up to 131072 pixels, 48 samples, and 12 bounces" }
++                else { "Penumbra mixed authored benchmark requires pinhole work at up to 131072 pixels, 48 samples, and 12 bounces" }));
++        }
++        if self.workload == Workload::MixedAuthoredGlass {
++            if scene.meshes.len() > 512 || request.textures.is_none() {
++                return Err(invalid("Penumbra mixed authored benchmark requires an opaque atlas and at most 512 bodies"));
++            }
++            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some()).map(|b| b.mesh.triangles.len());
++            let (Some(a), b, None) = (media.next(), media.next(), media.next()) else {
++                return Err(scene_error("Penumbra mixed authored benchmark requires one or two optical bodies"));
++            };
++            if ![Some(a),b].into_iter().flatten().all(|n| (13..=closed_mesh::LARGE_FACES).contains(&n))
++                || a + b.unwrap_or(0) > 8192 {
++                return Err(scene_error("Penumbra mixed authored glass requires closed shells of 13..5120 faces and at most 8192 optical faces total"));
++            }
+         }
+         if self.workload.enlarged_meshes() {
+             if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
+@@ -837,7 +881,7 @@
+         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+         let pixel_scratch_bytes = pixels * 240;
+         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
+-            else if self.workload==Workload::DisjointPolishedGlass { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
++            else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
+             else if self.workload==Workload::LargePolishedGlass { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
+         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
+             if self.caustic.is_some() || !self.workload.maps_allowed() {
+@@ -874,7 +918,7 @@
+         let mut glass = optical_volumes(scene, request, o, self.workload)?;
+         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let _ = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+-            &mut glass, cancel, self.workload==Workload::ExtendedAuthored)?;
++            &mut glass, cancel, self.workload.recover_opaque_triangle())?;
+         let _ = camera(request, o, &studio, d, rgb, &glass)?;
+         cancel.check()
+     }
+@@ -885,7 +929,7 @@
+         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+-            &mut glass, &cancel, self.workload==Workload::ExtendedAuthored)?;
++            &mut glass, &cancel, self.workload.recover_opaque_triangle())?;
+         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
+         let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
+         drop(scene);

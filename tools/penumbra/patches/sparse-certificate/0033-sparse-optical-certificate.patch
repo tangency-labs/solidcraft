@@ -1,0 +1,152 @@
+--- a/crates/gpu/src/wavefront/closed_mesh.rs
++++ b/crates/gpu/src/wavefront/closed_mesh.rs
+@@ -6,7 +6,7 @@
+ use solidcraft_kernel_api::Vec3;
+ use solidcraft_render::{
+     job::{CancelToken, ErrorCode, JobError, Result},
+-    optical_boundary::forbidden_contact,
++    optical_boundary::{ContactIndex, forbidden_contact},
+ };
+ use std::collections::{BTreeMap, BTreeSet};
+ use robust::{Coord3D, orient3d};
+@@ -31,6 +31,73 @@
+         }
+     }
+     seen
++}
++
++// The adjacency of a vertex link involves only the incident faces. Never
++// allocate a shell-wide array for each vertex.
++fn single_vertex_cycle(around: &[usize], edge_pairs: &[(usize, usize)], cancel: &CancelToken) -> Result<bool> {
++    let mut link = BTreeMap::<usize, Vec<usize>>::new();
++    for &(f, g) in edge_pairs {
++        cancel.check()?;
++        link.entry(f).or_default().push(g);
++        link.entry(g).or_default().push(f);
++    }
++    if link.len() != around.len() || around.iter().any(|f| link.get(f).is_none_or(|n| n.len() != 2)) {
++        return Ok(false);
++    }
++    let mut stack = vec![around[0]];
++    let mut seen = BTreeSet::new();
++    while let Some(face) = stack.pop() {
++        cancel.check()?;
++        if seen.insert(face) {
++            stack.extend(link[&face].iter().copied());
++        }
++    }
++    Ok(seen.len() == around.len())
++}
++
++// Widen only the search by an exact positive power-of-two transform. The
++// shared index's exact-predicate domain excludes nonzero values below 2^-128;
++// the smallest retained f32 scales from 2^-149 to 2^-125, and 256 mm scales
++// below its 1e12 upper limit. Actual contact predicates see the original
++// retained coordinates. Exact, inclusive boxes keep seam/vertex contacts.
++fn first_contact(raw: &[[Vec3; 3]], cancel: &CancelToken) -> Result<(bool, usize)> {
++    const INDEX_SCALE: f64 = 16_777_216.0;
++    const INDEX_CAP: u64 = 32 * 1024;
++    const BUILD_STEPS: usize = 4096;
++    const QUERY_STEPS: usize = MAX_FACES * (2 * MAX_FACES);
++    let scale = |t: [Vec3; 3]| t.map(|p| p * INDEX_SCALE);
++    let exhausted = || JobError::new(ErrorCode::LimitExceeded, "Penumbra closed mesh: contact index budget exhausted");
++    if ContactIndex::required_bytes(raw.len())? > INDEX_CAP {
++        return Err(exhausted());
++    }
++    let mut index = ContactIndex::new(raw.len())?;
++    let mut ready = false;
++    for _ in 0..BUILD_STEPS {
++        if index.step(|i| raw.get(i).copied().map(scale), cancel)? {
++            ready = true;
++            break;
++        }
++    }
++    if !ready {
++        return Err(exhausted());
++    }
++    let mut budget = QUERY_STEPS;
++    let mut exact_pairs = 0;
++    for (i, &triangle) in raw.iter().enumerate() {
++        let mut query = index.query(scale(triangle))?;
++        loop {
++            budget = budget.checked_sub(1).ok_or_else(exhausted)?;
++            let Some(candidate) = index.query_step(&mut query, cancel)? else { break };
++            if let Some(j) = candidate.filter(|j| *j < i) {
++                exact_pairs += 1;
++                if forbidden_contact(triangle, raw[j], true) {
++                    return Ok((true, exact_pairs));
++                }
++            }
++        }
++    }
++    Ok((false, exact_pairs))
+ }
+ 
+ /// Plane identity only excludes a numerically re-hit interface after a bounce.
+@@ -97,25 +164,15 @@
+     }
+     if visit(&faces, 0).len() != input.len() { return Err(invalid("more than one closed shell")); }
+     for (v, around) in incident {
+-        let mut link = vec![Vec::new(); input.len()];
+-        for &(f,g) in &vertex_links[&v] {
+-            link[f].push(g);
+-            link[g].push(f);
+-        }
+-        if around.iter().any(|&f| link[f].len()!=2) || visit(&link, around[0]).len()!=around.len() {
++        if !single_vertex_cycle(&around, &vertex_links[&v], cancel)? {
+             return Err(invalid("pinched boundary vertex"));
+         }
+     }
+     if !volume6.is_finite() || volume6 <= 1e-6 {
+         return Err(invalid("outward boundary with positive volume is required"));
+     }
+-    for (i,&tri) in raw.iter().enumerate() {
+-        cancel.check()?;
+-        for &other in &raw[..i] {
+-            if forbidden_contact(tri, other, true) {
+-                return Err(invalid("self-intersection or non-topological contact"));
+-            }
+-        }
++    if first_contact(&raw, cancel)?.0 {
++        return Err(invalid("self-intersection or non-topological contact"));
+     }
+     Ok(())
+ }
+@@ -186,4 +243,36 @@
+         let e=certify(&tetra(),[2.0;3],[0.0;3],[8.0;3],&CancelToken::default()).unwrap_err();
+         assert!(e.to_string().contains("camera outside bounds"));
+     }
+-}
++
++    #[test]
++    fn index_preserves_exact_contacts_and_tiny_coordinates() {
++        let c = CancelToken::default();
++        let g = |v: [[f32;3];3]| v.map(geometric);
++        let a = g([[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]);
++        let cases = [
++            (g([[0.,0.,-1.],[0.,0.,1.],[0.2,0.,0.2]]), true),
++            (g([[-1.,-1.,0.],[1.,-1.,0.],[0.,-2.,1.]]), false),
++            (g([[2.,2.,0.],[3.,2.,0.],[2.,3.,0.]]), false),
++            (g([[0.,0.,f32::from_bits(1)],[1.,0.,f32::from_bits(1)],[0.,1.,f32::from_bits(1)]]), false),
++        ];
++        for (b, expected) in cases {
++            assert_eq!(forbidden_contact(a,b,true), expected);
++            assert_eq!(first_contact(&[a,b],&c).unwrap().0, expected);
++        }
++        let separated: Vec<_> = (0..128).map(|i| {
++            let x = 4.0 * i as f32 - 256.0;
++            g([[x,0.,0.],[x+1.,0.,0.],[x,1.,0.]])
++        }).collect();
++        assert_eq!(first_contact(&separated,&c).unwrap(), (false,0));
++        c.cancel();
++        assert!(first_contact(&[a],&c).unwrap_err().to_string().contains("cancelled"));
++    }
++    #[test]
++    fn sparse_vertex_link_requires_one_cycle() {
++        let c = CancelToken::default();
++        assert!(single_vertex_cycle(&[7,33,90], &[(7,33),(33,90),(90,7)],&c).unwrap());
++        assert!(!single_vertex_cycle(&[7,33,90,11,45,91], &[(7,33),(33,90),(90,7),(11,45),(45,91),(91,11)],&c).unwrap());
++        assert!(!single_vertex_cycle(&[7,33,90], &[(7,33),(33,90)],&c).unwrap());
++    }
++
++}

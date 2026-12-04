@@ -1,0 +1,294 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -17,7 +17,7 @@
+     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
+     color: vec4<f32>, // w is emitted radiance multiplier
+     brush: vec4<f32>, // xyz world-space direction, w cross-axis roughness squared
+-    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored conductor corners
++    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0
+     glass: vec4<f32>, // RGB extinction per mm and IOR (>0 for smooth glass)
+ };
+ struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
+@@ -402,6 +402,37 @@
+     return normalize(f.t*m.x+f.b*m.y+f.n*m.z);
+ }
+ 
++// Compatibility opaque dielectric (not glass): Schlick GGX and a
++// Lambert substrate attenuated at both interfaces. This returns f * cos.
++fn eval_opaque_dielectric(f:SurfaceFrame,v:vec3<f32>,l:vec3<f32>,color:vec3<f32>,f0:f32)->vec3<f32> {
++    let nv=clamp(dot(f.n,v),0.0,1.0);
++    let nl=clamp(dot(f.n,l),0.0,1.0);
++    if nv<=0.0 || nl<=0.0 {return vec3<f32>(0.0);}
++    let f0_rgb=vec3<f32>(f0);
++    let ingress=1.0-schlick(f0_rgb,nl).x;
++    let egress=1.0-schlick(f0_rgb,nv).x;
++    return eval_conductor(f,v,l,f0_rgb)+color*(ingress*egress*nl/PI);
++}
++struct DielectricSample { direction:vec3<f32>, weight:vec3<f32> }
++fn sample_opaque_dielectric(f:SurfaceFrame,v:vec3<f32>,color:vec3<f32>,f0:f32,rng:ptr<function,u32>)->DielectricSample {
++    // Commensurate proposals for a full BSDF evaluation. VNDF directions
++    // below the horizon carry zero and are not redrawn or renormalized.
++    var l=vec3<f32>(0.0);
++    if random(rng)<0.5 {
++        l=cosine_direction(f.n,rng);
++    } else {
++        let h=ggx_half_normal(f,v,vec2(random(rng),random(rng)));
++        l=reflect(-v,h);
++    }
++    let nl=max(0.0,dot(f.n,l));
++    let pdf=0.5*(nl/PI+ggx_pdf_iso(f,v,l));
++    var weight=vec3<f32>(0.0);
++    if pdf>0.0 {
++        weight=eval_opaque_dielectric(f,v,l,color,f0)/pdf;
++    }
++    return DielectricSample(l,weight);
++}
++
+ // Direct proposal for one chosen analytic rectangle only. Analytic panels do not
+ // exist in the transport BVH; the continuation estimator never counts this endpoint.
+ fn hit_analytic_rect(origin:vec3<f32>,d:vec3<f32>,light:Light)->vec4<f32> {
+@@ -621,7 +652,9 @@
+     }
+     let incoming_weight=ray.weight.xyz;
+     var ggx=t.b.w;
+-    var metallic=select(0.0,1.0,ggx>0.0);
++    let dielectric_f0=t.na.w;
++    let opaque_dielectric=dielectric_f0>0.0;
++    var metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
+     var albedo=t.color.xyz;
+     let v=-ray.d.xyz;
+     // PENUMBRA_TEXTURE_SHADE
+@@ -629,7 +662,7 @@
+     let mixed_metal=metallic>0.0 && metallic<1.0;
+     // Keep endpoint programs and RNG draws unchanged. The conductor and
+     // Lambert terms share the final authored normal and geometry gates.
+-    if metallic==0.0 {ggx=0.0;}
++    if metallic==0.0 && !opaque_dielectric {ggx=0.0;}
+     let ms_blend=select(0.0,smoothstep(0.20,0.30,sqrt(ggx)),t.c.w>0.0);
+     var ggx_frame=SurfaceFrame(n,n,n,vec2<f32>(0));
+     if ggx>0.0 {ggx_frame=make_ggx_frame(n,ggx,t.brush);}
+@@ -649,7 +682,7 @@
+         // A glossy isotropic conductor with a reflected mirror ray landing on the
+         // selected rectangle is the narrow regression-tested footprint. Points,
+         // rough/anisotropic/compensated conductors, and off-panel reflections do not change.
+-        if !mixed_metal && light.rgb.w>0.0 && area>0.0 && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
++        if !opaque_dielectric && !mixed_metal && light.rgb.w>0.0 && area>0.0 && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
+             let ideal=reflect(-v,n);
+             if dot(ideal,n)>0.0 && hit_analytic_rect(ray.hit.xyz,ideal,light).w>0.0 {
+                 proposal_weight=0.5;
+@@ -682,7 +715,9 @@
+                 let end=length(segment);
+                 if end>2.0*EPS {
+                     ray.shadow_segment=vec4(segment/end,end-EPS);
+-                    if mixed_metal {
++                    if opaque_dielectric {
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_opaque_dielectric(ggx_frame,v,omega,albedo,dielectric_f0)*(f32(count)*geometry),0);
++                    } else if mixed_metal {
+                         let diffuse=albedo*(cs/PI);
+                         let specular=eval_conductor(ggx_frame,v,omega,albedo)+ggx_multiple(ggx_frame,v,omega,albedo,ms_blend);
+                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*mix(diffuse,specular,metallic)*(f32(count)*geometry),0);
+@@ -699,7 +734,9 @@
+         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
+         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
+             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
+-            if mixed_metal {
++            if opaque_dielectric {
++                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_opaque_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0),0);
++            } else if mixed_metal {
+                 let diffuse=albedo*(cos_sun/PI);
+                 let specular=eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend);
+                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*mix(diffuse,specular,metallic),0);
+@@ -719,7 +756,11 @@
+         // selection PDF; its internal directional PDF remains unchanged.
+         sample_conductor=random(&rng)<metallic;
+     }
+-    if sample_conductor {
++    if opaque_dielectric {
++        let draw=sample_opaque_dielectric(ggx_frame,v,albedo,dielectric_f0,&rng);
++        ray.d=vec4(draw.direction,0.0);
++        ray.weight=vec4(incoming_weight*draw.weight,1.0);
++    } else if sample_conductor {
+         if ms_blend>0.0 {
+             let ev=ggx_energy(sqrt(ggx),max(0.0,dot(n,v))).x;
+             let p=ms_blend*clamp(1.0-ev,0.03,0.80);
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -28,6 +28,7 @@
+     pub(super) capture_index: u32, // CPU layout permutation; never serialized
+     pub(super) occurrence: u32,
+     pub(super) ggx_alpha: f32,
++    pub(super) dielectric_f0: f32,
+     pub(super) multiple_scattering: bool,
+     pub(super) brush: [f32; 4],
+     pub(super) vertices: [V3; 3],
+@@ -125,8 +126,8 @@
+         }
+         words(&mut geom, t.color);
+         words(&mut geom, t.brush);
+-        for n in t.normals {
+-            vec4(&mut geom, n, 0.0);
++        for (index, n) in t.normals.into_iter().enumerate() {
++            vec4(&mut geom, n, if index == 0 { t.dielectric_f0 } else { 0.0 });
+         }
+         words(&mut geom, t.glass);
+     }
+@@ -248,6 +249,7 @@
+             capture_index: 0,
+             occurrence: i + 1,
+             ggx_alpha: 0.0,
++            dielectric_f0: 0.0,
+             multiple_scattering: false,
+             brush: [0.0; 4],
+             vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
+@@ -264,6 +266,7 @@
+         let data = cache.pack(a, true).unwrap();
+         b[13].color = [0.6, 0.2, 0.1, 0.0];
+         b[13].ggx_alpha = 0.25;
++        b[13].dielectric_f0 = 0.04;
+         b[13].normals = [[1.0, 0.0, 0.0]; 3];
+         let hit = cache.pack(b.clone(), true).unwrap();
+         assert_ne!(data.0, hit.0);
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -191,30 +191,39 @@
+ struct Finish {
+     color: V3,
+     ggx_alpha: f32,
++    dielectric_f0: f32,
++}
++fn is_opaque_dielectric(surface: OpaqueSurface) -> bool {
++    surface.metallic() == 0.0 && (1.01..=2.0).contains(&surface.dielectric_ior())
++        && (0.045..=1.0).contains(&surface.roughness()) && surface.clear_coat().is_none()
++        && !surface.has_flakes() && !surface.metal_energy_compensation()
+ }
+ fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSurface>, transmission: bool) -> Result<Finish> {
+     if opacity != 1.0 || transmission {
+         return Err(scene_error(format!("{name}: experimental Render v2 requires opaque appearances; transmission is not yet available")));
+     }
+     if let Some(surface) = surface {
+-        if surface.clear_coat().is_some()
+-            || surface.has_flakes()
+-            || surface.metal_energy_compensation()
+-            || !(surface.metallic() == 1.0 && (0.045..=1.0).contains(&surface.roughness())
+-                || surface.metallic() == 0.0 && surface.dielectric_ior() == 1.0)
++        let dielectric = is_opaque_dielectric(surface);
++        let conductor = surface.metallic() == 1.0 && (0.045..=1.0).contains(&surface.roughness());
++        let index_matched = surface.metallic() == 0.0 && surface.dielectric_ior() == 1.0;
++        if surface.clear_coat().is_some() || surface.has_flakes() || surface.metal_energy_compensation()
++            || !(conductor || index_matched || dielectric)
+         {
+             return Err(scene_error(format!(
+-                "{name}: experimental Render v2 accepts uncoated pure metal or diffuse faces, not a dielectric specular lobe, mixture, coating or flakes"
++                "{name}: experimental Render v2 accepts uncoated pure metal, diffuse or opaque dielectric IOR 1.01..2, not a mixture, coating or flakes"
+             )));
+         }
+         let c = surface.base_color();
++        let eta = surface.dielectric_ior();
+         return Ok(Finish {
+             color: [c.x as f32, c.y as f32, c.z as f32],
+-            ggx_alpha: if surface.metallic() == 1.0 { surface.roughness().powi(2) as f32 } else { 0.0 },
++            ggx_alpha: if conductor || dielectric { surface.roughness().powi(2) as f32 } else { 0.0 },
++            dielectric_f0: if dielectric { ((eta - 1.0) / (eta + 1.0)).powi(2) as f32 } else { 0.0 },
+         });
+     }
+-    Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0 })
++    Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0, dielectric_f0: 0.0 })
+ }
++
+ fn vec(v: Vec3) -> V3 {
+     [v.x as f32, v.y as f32, v.z as f32]
+ }
+@@ -397,7 +406,7 @@
+         let glass_slot = optical.iter().position(|entry| entry.body == index);
+         let glass_here = glass_slot.map(|slot| optical[slot]);
+         let base = if glass_here.is_some() {
+-            Finish { color: [0.0; 3], ggx_alpha: 0.0 }
++            Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0 }
+         } else {
+             appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some())?
+         };
+@@ -447,8 +456,9 @@
+                 capture_index: 0,
+                 occurrence,
+                 ggx_alpha: finish.ggx_alpha,
++                dielectric_f0: finish.dielectric_f0,
+                 brush: [0.0; 4],
+-                multiple_scattering: compensation && finish.ggx_alpha > 0.0,
++                multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
+                 vertices: p,
+                 normals: shading,
+                 glass: glass_here.map_or([0.0; 4], |g| g.attenuation_ior),
+@@ -680,6 +690,7 @@
+     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions, cancel: &CancelToken) -> Result<()> {
+         cancel.check()?;
+         let limits = self.admit(scene, request, o)?;
++        if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, scene, cancel)?; }
+         let (studio, d, rgb) = lighting(o, request.camera.target)?;
+         let mut glass = optical_volumes(scene, request, o)?;
+         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+@@ -689,6 +700,7 @@
+     }
+     fn begin(&self, scene: ProductScene, request: ImageRequest, o: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+         let limits = self.admit(&scene, &request, o)?;
++        if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, &scene, &cancel)?; }
+         let (studio, d, rgb) = lighting(o, request.camera.target)?;
+         let mut glass = optical_volumes(&scene, &request, o)?;
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+--- a/crates/gpu/src/wavefront/textured.rs
++++ b/crates/gpu/src/wavefront/textured.rs
+@@ -30,14 +30,16 @@
+     maps.validate_scene(scene)?;
+     for b in maps.bindings() {
+         let body = &scene.meshes[b.body_index];
+-        // The authored conductor supplies the same validated alpha and color
+-        // used by the pure-metal lane. Map values blend it with Lambert; a
+-        // non-conductor base has no lowerable GGX alpha in this narrow model.
+-        if b.metallic.is_some() && (!body.surface.is_some_and(|s| s.metallic() == 1.0) || !body.faces.is_empty()) {
+-            return Err(invalid("Penumbra metallic maps require a pure-conductor base without face overrides"));
+-        }
+-        if b.roughness.is_some() && (!body.surface.is_some_and(|s| s.metallic() == 1.0) || !body.faces.is_empty()) {
+-            return Err(invalid("Penumbra roughness maps require a pure conductor without face overrides"));
++        let conductor = body.surface.is_some_and(|s| s.metallic() == 1.0);
++        let dielectric = body.surface.is_some_and(super::is_opaque_dielectric);
++        // Dielectric maps initially admit only a certified zero metallic
++        // channel, with no silent mixed closure or per-face PBR fallback.
++        if (b.metallic.is_some() || b.roughness.is_some()) && (!(conductor || dielectric) || !body.faces.is_empty()) {
++            return Err(invalid(if b.metallic.is_some() {
++                "Penumbra metallic maps require a pure-conductor base without face overrides or a bounded opaque dielectric with zero metallic texels"
++            } else {
++                "Penumbra roughness maps require a pure conductor without face overrides or a bounded opaque dielectric"
++            }));
+         }
+         let p = b.frame.origin;
+         if (p[0] - origin.x).abs() > 10_000.0 || (p[1] - origin.y).abs() > 10_000.0 || (p[2] - origin.z).abs() > 10_000.0 {
+@@ -53,6 +55,30 @@
+     if compact { plan.compact_working_bytes(maps) } else { Ok(maps.working_bytes()) }
+ }
+ 
++/// Check/Start both validate the one immutable content/role/policy identity
++/// before doing transport. Use actual decoded values, not a catalog whitelist.
++pub(super) fn certify_dielectric_metallic(maps: &RuntimeTextures, scene: &ProductScene, cancel: &CancelToken) -> Result<()> {
++    let mut seen = std::collections::BTreeSet::new();
++    for b in maps.bindings() {
++        cancel.check()?;
++        if !scene.meshes[b.body_index].surface.is_some_and(super::is_opaque_dielectric) {
++            continue;
++        }
++        let Some(map) = &b.metallic else { continue };
++        if !seen.insert(map.identity()) {
++            continue;
++        }
++        let decoded = map.decode_encoded(cancel)?;
++        for chunk in decoded.rgba().chunks(64 * 1024) {
++            cancel.check()?;
++            if chunk.as_chunks::<4>().0.iter().any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0) {
++                return Err(invalid("Penumbra opaque dielectric metallic maps have to encode zero in every RGB texel"));
++            }
++        }
++    }
++    cancel.check()
++}
++
+ fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize, benchmark: bool) -> Result<(bool, crate::path::textures::AtlasPlan)> {
+     let cap = if benchmark { BENCHMARK_MAX_PACKED_BYTES } else { MAX_PACKED_BYTES };
+     let limit = cap.min(gpu.geometry_binding_limit());

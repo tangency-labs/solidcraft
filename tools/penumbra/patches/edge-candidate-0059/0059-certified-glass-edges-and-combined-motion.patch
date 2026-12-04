@@ -1,0 +1,219 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -211,6 +211,14 @@
+ #[doc(hidden)]
+ pub fn opus_rotor_light_flux_host(flux_watts: Vec<f32>, yaw_deg: i8) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_moving_light(flux_watts, yaw_deg)?);
++    let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Internal fixture: a synchronized authored rotor pose and bounded directional beam.
++#[doc(hidden)]
++pub fn opus_combined_flux_host(flux_watts: Vec<f32>, step: u32, yaw_deg: i8) -> Result<ImageHost> {
++    let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -139,6 +139,25 @@
+         })
+     }
+ 
++    pub(super) fn opus_combined_motion(flux_watts: Vec<f32>, step: u32, yaw_deg: i8) -> Result<Self> {
++        // Genuine authored poses combined with independently re-traced beams.
++        let (geometry,approved)=match (step,yaw_deg) {
++            (0,0) => ("9ca93f1bd3dec75c38bd69b5fd210262543dd912b505c69f161f787af91b6fbf", ["3c7eff41536baddd4812b92ad67dbe4f8a13df3b3cbfb89248466555e57fc76b", "0dc6a3ae227bb2390f6699adad0de23717f60405465db0b7c9ac923f8408d0c3"]),
++            (6,6) => ("d40148871912cb563184e78ce5caeaf18da17b782bddd10746de56229423665a", ["a5eb9eed32140f80868c73fe730c4a017e464ce7c3064723389850a220000562", "5cbf7e5e89276c8aff89de721fbb0d44fc8bd394973b2dd454959e6f3fccb2ee"]),
++            (12,0) => ("966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e", ["eb3b8158028468d10451e1b5b2fe94b22728feb17329a91a16cf97df6bb81130", "dd7564ad59860bbc3da2bdcf8a95db82ec1322ab3296f6953ed7bfa63a2d512d"]),
++            (18,-6) => ("d40148871912cb563184e78ce5caeaf18da17b782bddd10746de56229423665a", ["710aab5f55d3dcfa01a141678b88d7d195a7e2878e0bb4cafc88e3b2bbe022a5", "d2665648e50a62020abfe6e85eb3d0c1b0523e0db0087c4a76ffa041edd13e11"]),
++            (24,0) => ("9ca93f1bd3dec75c38bd69b5fd210262543dd912b505c69f161f787af91b6fbf", ["3c7eff41536baddd4812b92ad67dbe4f8a13df3b3cbfb89248466555e57fc76b", "0dc6a3ae227bb2390f6699adad0de23717f60405465db0b7c9ac923f8408d0c3"]),
++            _=>return Err(invalid("combined Opus fixture does not certify this pose and beam")),
++        };
++        let mut digest=Sha256::new();
++        for v in &flux_watts {digest.update(v.to_le_bytes());}
++        let hash=format!("{:x}",digest.finalize());
++        if !approved.contains(&hash.as_str()) {
++            return Err(invalid("combined Opus fixture requires the flux map for this pose and beam"));
++        }
++        Self::from_flux(flux_watts,Screen::OpusPairedY { geometry })
++    }
++
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -208,9 +208,15 @@
+     let bx=b[kx]-sx*b[kz]; let by=b[ky]-sy*b[kz];
+     let cx=c[kx]-sx*c[kz]; let cy=c[ky]-sy*c[kz];
+     let u=bx*cy-by*cx; let v=cx*ay-cy*ax; let w=ax*by-ay*bx;
+-    if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
+     let det=u+v+w;
++    let edge_scale=max(abs(u),max(abs(v),abs(w)));
++    let edge_margin=min(abs(u),min(abs(v),abs(w)));
+     if det==0.0 {return end;}
++    if edge_margin<=8.0e-6*edge_scale {
++        // A rounded projection can put a certified shell ray on the
++        // wrong side of a facet and toggle its medium incorrectly.
++        if !shell_precise_triangle_member(t,o,d) {return end;}
++    } else if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
+     let dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);
+     if dist>EPS && dist<end {return dist;}
+     if near_shell && dist>=0.0 && dist<end {
+@@ -708,6 +714,36 @@
+ fn shell_precise_dp_dot(a:array<vec2<f32>,3>,b:array<vec2<f32>,3>)->vec2<f32>{
+     return shell_precise_dp_add(shell_precise_dp_add(shell_precise_dp_mul(a[0],b[0]),shell_precise_dp_mul(a[1],b[1])),shell_precise_dp_mul(a[2],b[2]));
+ }
++fn shell_precise_dp_cross(a:array<vec2<f32>,3>,b:array<vec2<f32>,3>)->array<vec2<f32>,3>{
++    var c:array<vec2<f32>,3>;
++    for(var k=0u;k<3u;k++){
++        let i=(k+1u)%3u;
++        let j=(k+2u)%3u;
++        c[k]=shell_precise_dp_sub(shell_precise_dp_mul(a[i],b[j]),shell_precise_dp_mul(a[j],b[i]));
++    }
++    return c;
++}
++fn shell_precise_triangle_member(t:Triangle,o:vec3<f32>,d:vec3<f32>)->bool {
++    var e:array<vec2<f32>,3>;
++    var f:array<vec2<f32>,3>;
++    var s:array<vec2<f32>,3>;
++    var v:array<vec2<f32>,3>;
++    for(var k=0u;k<3u;k++){
++        e[k]=shell_precise_dp_sum(t.b[k],-t.a[k]);
++        f[k]=shell_precise_dp_sum(t.c[k],-t.a[k]);
++        s[k]=shell_precise_dp_sum(o[k],-t.a[k]);
++        v[k]=vec2(d[k],0.0);
++    }
++    let p=shell_precise_dp_cross(v,f);
++    let q=shell_precise_dp_cross(s,e);
++    let det=shell_precise_dp_dot(e,p);
++    let u=shell_precise_dp_dot(s,p);
++    let vv=shell_precise_dp_dot(v,q);
++    let w=shell_precise_dp_sub(det,shell_precise_dp_add(u,vv));
++    if det.x==0.0 {return false;}
++    let sign=select(-1.0,1.0,det.x>0.0);
++    return sign*u.x>=0.0 && sign*vv.x>=0.0 && sign*w.x>=0.0;
++}
+ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>)->vec3<f32>{
+     let a=t.a.xyz;
+     let b=t.b.xyz;
+@@ -720,7 +756,7 @@
+     // rule out adjacent-facet self-intersection at F32 precision.
+     let near_edge=8.0e-6*dot(face,face);
+     let nearest_edge=min(sides.x,min(sides.y,sides.z));
+-    if nearest_edge<0.0 || nearest_edge>near_edge {
++    if abs(nearest_edge)>near_edge {
+         return shell_refine_origin(t,o,d,distance,snapped);
+     }
+     var ab:array<vec2<f32>,3>;
+@@ -869,12 +905,7 @@
+             var delta=ray.hit.xyz-p0;
+             delta[k]=0.0;
+             delta[k]=-dot(delta,n0)/n0[k];
+-            var origin=p0+delta;
+-            if ray.medium.w>0.0 && !crosses {
+-                origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,origin);
+-            } else {
+-                origin=shell_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,origin);
+-            }
++            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta);
+             ray.o=vec4(origin,ray.o.w);
+         } else {
+             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_opus_combined_motion.rs
+@@ -0,0 +1,92 @@
++//! Native CAD rotor and receiver sharing a calibrated directional flux pass.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++fn map(p:&Path)->Result<Vec<f32>,Box<dyn Error>> {
++    let bytes=fs::read(p)?;
++    if bytes.len()!=128*128*4 {return Err("wrong map size".into());}
++    Ok(bytes.chunks_exact(4).map(|p|f32::from_le_bytes(p.try_into().unwrap())).collect())
++}
++fn make_receiver(y:f64)->Result<ProductScene,Box<dyn Error>>{
++    let mut scene=Session::default();
++    scene.execute("solid.box",&json!({
++        "length":128,"width":0.2,"height":128,"corner":[-6.,y,40.],"body_name":"Opus rotor directional receiver"
++    }))?;
++    scene.execute("appearance.assign",&json!({"bodies":["Opus rotor directional receiver"],"color":"#ffffff","opacity":1}))?;
++    Ok(product_scene::extract(&scene)?)
++}
++fn render(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:50,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no master")?)?;
++    Ok(())
++}
++
++
++fn main()->Result<(),Box<dyn Error>> {
++    use solidcraft_geom::MeshGeom;
++    use solidcraft_kernel_api::Vec3;
++    use solidcraft_render::transmission::Transmission;
++    use solidcraft_viewport::surface::OpaqueSurface;
++    let argv:Vec<_>=std::env::args_os().collect();
++    if argv.len()!=5 {return Err("usage: sequence DESIGN.sc FLUX_ROOT NEW_OUT all|quick".into());}
++    let bytes=fs::read(&argv[1])?;
++    if bytes.len()>64*1024*1024{return Err("CAD document is too large".into());}
++    let mut solved=Session::new(solidcraft_io::read_design(&bytes)?);
++    let request=|v:f64|->Result<ImageRequest,serde_json::Error>{serde_json::from_value(json!({"width":408,"height":312,"transparent_background":false,
++          "background":[16,20,29],"camera":{"target":[58,-35,104],"yaw":0.30+v*0.10,"pitch":0.15-v*0.045,"distance":230.,"fov":0.65}}))};
++    let p:JobOptions=serde_json::from_value(json!({"samples":48,"seed":37,"max_depth":12,"linear_exr":true,"exposure_ev":13.6,
++        "lighting":{"environment":[0,0,0]}}))?;
++    let inp=Path::new(&argv[2]);
++    let out=Path::new(&argv[3]);fs::create_dir(out)?;
++    let steps:Vec<(u32,i8)>=match argv[4].to_str() {
++       Some("all")=>vec![(0,0),(6,6),(12,0),(18,-6),(24,0)],Some("quick")=>vec![(0,0),(6,6),(24,0)],
++       _=>return Err("unknown evaluation profile".into())
++    };
++    let mut failures=Vec::new();
++    let mut neg=0;
++    for (step,yaw) in steps{
++        let r=request(f64::from(yaw)/6.)?;
++        solved.execute("motion.play",&json!({"study":"OPUS IV Audit - glass rotor","step":step}))?;
++        let mut authored=product_scene::extract_where(&solved, |m| m.name=="Rotor - twelve facet convex glass")?;
++        assert_eq!(authored.meshes.len(),1);
++        let mut rotor=authored.meshes.pop().unwrap();
++        rotor.color=[255;3];rotor.opacity=1.;
++        rotor.surface=Some(OpaqueSurface::new(Vec3::new(0.,0.,0.),0.,0.5,1.52)?);
++        rotor.transmission=Some(Transmission::new(Vec3::new(0.0008,0.0008,0.0008),None)?);
++        rotor.faces.clear();
++        let mut scene=make_receiver(-18.)?;
++        scene.bounds=scene.bounds.union(&rotor.mesh.bounds());scene.meshes.push(rotor);
++        for (i,key) in ["low","reference"].iter().enumerate(){
++            let flux=map(&inp.join(format!("pose-{step:02}/angle-{yaw:+}-{key}-total.f32")))?;
++            if i==0{
++                assert!(wavefront::opus_combined_flux_host(flux.clone(),step,2).is_err());
++                neg+=1;
++               if step==6 || step==18 {
++                   let stale_yaw=-yaw;
++                   assert!(wavefront::opus_combined_flux_host(flux.clone(),step,stale_yaw).is_err());
++                   let wrong_step=if step==6 {18}else{6};
++                   let other=map(&inp.join(format!("pose-{wrong_step:02}/angle-{stale_yaw:+}-{key}-total.f32")))?;
++                   assert!(wavefront::opus_combined_flux_host(other,step,yaw).is_err());
++                   neg+=2;
++               }
++            }
++            let h=wavefront::opus_combined_flux_host(flux,step,yaw)?;
++            if let Err(e)=render(&h,out,&format!("pose-{step:02}-{key}"),u64::from(step)*2+i as u64+1,scene.clone(),&r,p){
++                failures.push(json!({"step":step,"arm":key,"detail":e.to_string()}));
++            }
++        }
++        println!("native pose {step:02}");
++    }
++    fs::write(out.join("failures.json"),serde_json::to_vec_pretty(&failures)?)?;
++    fs::write(out.join("negative-count.txt"),neg.to_string())?;
++    if !failures.is_empty(){return Err(format!("{} native failures",failures.len()).into());}
++    Ok(())
++}

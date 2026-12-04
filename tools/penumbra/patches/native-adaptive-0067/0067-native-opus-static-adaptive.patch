@@ -1,0 +1,296 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -536,6 +536,7 @@
+     sum: wgpu::ComputePipeline,
+     depth: u32,
+     pixels: u32,
++    adaptive: Option<Arc<[u8]>>,
+     pub(super) sample: u32,
+ }
+ impl Run {
+@@ -543,12 +544,13 @@
+         gpu: Arc<Device>,
+         camera: Vec<u8>,
+         light_data: Vec<u8>,
+-        caustic_data: Option<Vec<u8>>,
++        mut caustic_data: Option<Vec<u8>>,
+         geometry: Vec<Triangle>,
+         pixels: u32,
+         depth: u32,
+         layout:Option<(&LayoutCache,bool)>,
+         texture_data:Option<Vec<u8>>,
++        adaptive: Option<Arc<[u8]>>,
+     ) -> Result<Self> {
+         gpu.ensure_available()?;
+         let device = &gpu.device;
+@@ -562,6 +564,13 @@
+         }
+         if texture_data.is_some() && (caustic_data.is_some() || !gpu.supports_texture_storage()) {
+             return Err("unsupported Penumbra texture storage combination".into());
++        }
++        if let Some(budgets)=adaptive.as_ref(){
++            let irradiance=caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
++            if budgets.len()!=pixels as usize || irradiance.len()!=16+128*128*4 {
++                return Err("unmatched adaptive fixture buffer".into());
++            }
++            irradiance.extend(budgets.iter().flat_map(|&b|f32::from(b).to_le_bytes()));
+         }
+         let selected = 0;
+         let source = if caustic_data.is_some() {
+@@ -586,6 +595,22 @@
+             }
+             std::borrow::Cow::Owned(selected)
+         } else {source};
++        let source = if adaptive.is_some(){
++            let src=source.into_owned();
++            let limit="    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
++            let filtered=format!("{limit}\n    if camera.dims.w>=u32(optical_receiver.irradiance[16384u+i]) {{return;}}");
++            let mut s=src;
++            for entry in ["primary","accumulate"] {
++                let key=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{limit}");
++                if !s.contains(&key){return Err("adaptive shader remap cannot find stage".into());}
++                let value=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{filtered}");
++                s=s.replace(&key,&value);
++            }
++            let old="    incoming.ids[i]=i;\n    if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}";
++            if !s.contains(old){return Err("adaptive shader remap cannot find queue".into());}
++            let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
++            std::borrow::Cow::Owned(s.replace(old,new))
++        }else{source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let module =
+             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
+@@ -650,7 +675,7 @@
+         if let Some(error) = pollster::block_on(guard.pop()) {
+             return Err(error.into());
+         }
+-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, sample: 0 })
++        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
+     }
+     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
+         if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
+@@ -671,6 +696,7 @@
+         let queue = &self.gpu.queue;
+         queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
++        if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
+         dispatch(&mut encoder, &self.even, &self.primary);
+         for b in 0..self.depth {
+             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
+@@ -703,8 +729,9 @@
+         image.try_reserve_exact(self.pixels as usize)?;
+         for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
+             let mut v = [0.0; 4];
++            let denom=self.adaptive.as_ref().map_or(self.sample,|a|self.sample.min(u32::from(a[i]))) as f32;
+             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
+-                *value = f32::from_le_bytes(*bytes) / self.sample as f32;
++                *value = f32::from_le_bytes(*bytes) / denom;
+             }
+             if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
+                 return Err(format!("wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32)).into());
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -256,6 +256,14 @@
+     let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Internal static-budget pilot using an independently measured, fixed sample map.
++#[doc(hidden)]
++pub fn opus_combined_adaptive_host(flux_watts: Vec<f32>,step:u32,yaw:i8,budget:Vec<u8>)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_adaptive(flux_watts,step,yaw,budget)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
+ }
+ 
+ /// Explicit capture for the experimental, pinhole matte pilot, not automatic
+@@ -1045,6 +1053,7 @@
+         }
+         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+         let pixel_scratch_bytes = pixels * 240;
++        let adaptive_bytes=if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() {pixels*5} else {0};
+         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
+             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
+             else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh | Workload::RoughClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
+@@ -1054,7 +1063,7 @@
+             }
+             textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.workload.atlas())?
+         } else {0};
+-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + texture_bytes;
++        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes;
+         let encoded_limit = pixels * 8 + 65536;
+         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
+         let estimated_total_bytes = geometry_bytes + pixel_scratch_bytes + preparation_bytes + encoded_limit + exr;
+@@ -1101,7 +1110,8 @@
+         cancel.check()?;
+         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
+         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
+-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data).map_err(device_error)?;
++        let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
++        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive).map_err(device_error)?;
+         cancel.check()?;
+         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
+     }
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -19,6 +19,7 @@
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
+     screen: Screen,
++    adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
+ }
+ 
+ impl Fixture {
+@@ -158,6 +159,29 @@
+         Self::from_flux(flux_watts,Screen::OpusPairedY { geometry })
+     }
+ 
++    pub(super) fn opus_adaptive(flux: Vec<f32>, step:u32, yaw:i8, budget:Vec<u8>) -> Result<Self> {
++        let expected=match step {
++            0 => "e85de54b99dc2e7f53a19a86739ff250920dda68b417161f8587fc2f15904ea2",
++            6 => "bbbd9e711effc53842a1d0de358d082bebe657bad0842d9da49719303b9f47a2",
++            18 => "12f5318121397b6f7ddd7011effc52a0bbdb6ef5b6816f33c8cfd4f130651cf0",
++            _=>return Err(invalid("adaptive fixture does not certify this motion step")),
++        };
++        let mut digest=Sha256::new();
++        digest.update(&budget);
++        if format!("{:x}",digest.finalize())!=expected || budget.len()!=408*312
++            || budget.iter().any(|&v| v!=24 && v!=96)
++            || budget.iter().map(|&v|usize::from(v)).sum::<usize>()!=48*budget.len() {
++            return Err(invalid("adaptive fixture requires an unchanged held-out production budget"));
++        }
++        let mut s=Self::opus_combined_motion(flux,step,yaw)?;
++        s.adaptive=Some((step,budget.into()));
++        Ok(s)
++    }
++
++    pub(super) fn adaptive(&self)->Option<std::sync::Arc<[u8]>>{
++        self.adaptive.as_ref().map(|(_,b)|b.clone())
++    }
++
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+@@ -167,10 +191,19 @@
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+-        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen })
++        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None })
+     }
+ 
+     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
++        if let Some((step,_))=&self.adaptive {
++            let frame=match step{0=>0.,6=>1.,18=>-1.,_=>unreachable!()};
++            let c=&request.camera;
++            if request.width!=408 || request.height!=312 || opts.samples!=96 || ![587,1091].contains(&opts.seed)
++                || c.yaw!=0.30+frame*0.10 || c.pitch!=0.15-frame*0.045 || c.distance!=230. || c.fov!=0.65
++                || c.target!=super::Vec3::new(58.,-35.,104.) {
++                return Err(invalid("adaptive fixture requires its exact pilot camera and a disjoint production seed"));
++            }
++        }
+         let opus=!matches!(self.screen,Screen::LegacyX);
+         if opus && !opts.lighting.is_some_and(|l| l.environment == [0.;3]
+                 && l.sun.is_none() && l.punctual_lights.is_empty()
+--- a/crates/gpu/src/wavefront/preview_capture.rs
++++ b/crates/gpu/src/wavefront/preview_capture.rs
+@@ -101,7 +101,7 @@
+     let gpu = Arc::new(core::Device::open().map_err(device_error)?);
+     let guide = gpu.capture_guide(&params, matched, pixels as u32).map_err(device_error)?;
+     cancel.check()?;
+-    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None).map_err(device_error)?;
++    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None, None).map_err(device_error)?;
+     for _ in 0..o.samples {
+         cancel.check()?;
+         run.pass().map_err(device_error)?;
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_opus_static_adaptive.rs
+@@ -0,0 +1,87 @@
++//! Native CAD rotor and receiver sharing a calibrated directional flux pass.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++fn map(p:&Path)->Result<Vec<f32>,Box<dyn Error>> {
++    let bytes=fs::read(p)?;
++    if bytes.len()!=128*128*4 {return Err("wrong map size".into());}
++    Ok(bytes.chunks_exact(4).map(|p|f32::from_le_bytes(p.try_into().unwrap())).collect())
++}
++fn make_receiver(y:f64)->Result<ProductScene,Box<dyn Error>>{
++    let mut scene=Session::default();
++    scene.execute("solid.box",&json!({
++        "length":128,"width":0.2,"height":128,"corner":[-6.,y,40.],"body_name":"Opus rotor directional receiver"
++    }))?;
++    scene.execute("appearance.assign",&json!({"bodies":["Opus rotor directional receiver"],"color":"#ffffff","opacity":1}))?;
++    Ok(product_scene::extract(&scene)?)
++}
++fn render(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:50,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no master")?)?;
++    Ok(())
++}
++
++
++fn main()->Result<(),Box<dyn Error>> {
++    use solidcraft_geom::MeshGeom;
++    use solidcraft_kernel_api::Vec3;
++    use solidcraft_render::transmission::Transmission;
++    use solidcraft_viewport::surface::OpaqueSurface;
++    let argv:Vec<_>=std::env::args_os().collect();
++    if argv.len()!=5 {return Err("usage: sequence DESIGN.sc FLUX_ROOT NEW_OUT all|quick".into());}
++    let bytes=fs::read(&argv[1])?;
++    if bytes.len()>64*1024*1024{return Err("CAD document is too large".into());}
++    let mut solved=Session::new(solidcraft_io::read_design(&bytes)?);
++    let request=|v:f64|->Result<ImageRequest,serde_json::Error>{serde_json::from_value(json!({"width":408,"height":312,"transparent_background":false,
++          "background":[16,20,29],"camera":{"target":[58,-35,104],"yaw":0.30+v*0.10,"pitch":0.15-v*0.045,"distance":230.,"fov":0.65}}))};
++    let p:JobOptions=serde_json::from_value(json!({"samples":48,"seed":37,"max_depth":12,"linear_exr":true,"exposure_ev":13.6,
++        "lighting":{"environment":[0,0,0]}}))?;
++    let inp=Path::new(&argv[2]);
++    let out=Path::new(&argv[3]);fs::create_dir(out)?;
++
++    let steps:Vec<(u32,i8)>=match argv[4].to_str() {
++        Some("all")=>vec![(0,0),(6,6),(18,-6)],
++        _=>return Err("unknown evaluation profile".into())
++    };
++    let mut failures=Vec::new();
++    let mut run=0;
++    for (step,yaw) in steps {
++        let r=request(f64::from(yaw)/6.)?;
++        solved.execute("motion.play",&json!({"study":"OPUS IV Audit - glass rotor","step":step}))?;
++        let mut authored=product_scene::extract_where(&solved, |m| m.name=="Rotor - twelve facet convex glass")?;
++        assert_eq!(authored.meshes.len(),1);
++        let mut rotor=authored.meshes.pop().unwrap();
++        rotor.color=[255;3];rotor.opacity=1.;
++        rotor.surface=Some(OpaqueSurface::new(Vec3::new(0.,0.,0.),0.,0.5,1.52)?);
++        rotor.transmission=Some(Transmission::new(Vec3::new(0.0008,0.0008,0.0008),None)?);
++        rotor.faces.clear();
++        let mut scene=make_receiver(-18.)?;
++        scene.bounds=scene.bounds.union(&rotor.mesh.bounds());scene.meshes.push(rotor);
++        let flux=map(&inp.join(format!("pose-{step:02}/angle-{yaw:+}-reference-total.f32")))?;
++        let path=inp.join(format!("pose-{step:02}.budget"));
++        let budget=fs::read(path)?;
++        let mut wrong=budget.clone();wrong.swap(0,1);wrong[2]=16;
++        assert!(wavefront::opus_combined_adaptive_host(flux.clone(),step,yaw,wrong).is_err());
++        let h=wavefront::opus_combined_adaptive_host(flux,step,yaw,budget)?;
++        let mut incorrect=p;incorrect.samples=96;incorrect.seed=431;
++        assert!(h.prepare_submission(scene.clone(),r.clone(),incorrect,None,CancelToken::default()).is_err());
++        for (arm,n,seed) in [("adaptive",96,587),("b-adaptive",96,1091)] {
++            let mut opt=p;opt.samples=n;opt.seed=seed;run+=1;
++            if let Err(e)=render(&h,out,&format!("pose-{step:02}-{arm}"),run,scene.clone(),&r,opt) {
++                failures.push(json!({"step":step,"arm":arm,"detail":e.to_string()}));
++            }
++        }
++    }
++    fs::write(out.join("failures.json"),serde_json::to_vec_pretty(&failures)?)?;
++    if !failures.is_empty(){return Err(format!("{} adaptive pilot jobs failed",failures.len()).into());}
++    Ok(())
++
++}

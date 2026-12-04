@@ -1,0 +1,36 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -557,6 +557,33 @@
+         } else {
+             std::borrow::Cow::Borrowed(SHADER)
+         };
++        // ABLATION ONLY: remove this experimental, fixture-local switch
++        // before any proposed production shader change.
++        let variant = std::env::var("PENUMBRA_OPAQUE_ORIGIN_ABLATION").ok();
++        let source = if let Some(variant) = variant.as_deref() {
++            if caustic_data.is_some() || texture_data.is_some()
++                || camera.get(128..132) != Some(&[0u8; 4]) {
++                return Err("opaque-origin ablation only accepts opaque scalar fixtures".into());
++            }
++            let mut probe = source.into_owned();
++            let offset = "let to_scene=ray.hit.xyz+ng*(4.0*EPS);";
++            let branch = "dist=triangle_hit(t,o,d,result.distance);";
++            match variant {
++                "baseline" => (),
++                "skip-source" | "offset64" | "both" => {
++                    if variant != "offset64" {
++                        if probe.matches(branch).count() != 1 { return Err("origin ablation intersection anchor".into()); }
++                        probe=probe.replace(branch,&format!("if index==excluded {{continue;}} {branch}"));
++                    }
++                    if variant != "skip-source" {
++                        if probe.matches(offset).count() != 1 { return Err("origin ablation offset anchor".into()); }
++                        probe=probe.replace(offset,"let to_scene=ray.hit.xyz+ng*(64.0*EPS);");
++                    }
++                }
++                _ => return Err("unknown opaque-origin ablation".into()),
++            }
++            std::borrow::Cow::Owned(probe)
++        } else {source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let module =
+             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
