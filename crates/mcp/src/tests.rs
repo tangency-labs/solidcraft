@@ -634,7 +634,10 @@ fn handshake_and_tools_list() {
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 
     let res = call(&mut s, 5, "resources/list", json!({}));
-    assert_eq!(res["result"]["resources"].as_array().unwrap().len(), 2);
+    let resources = res["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 3, "{res}");
+    let uris: Vec<&str> = resources.iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert!(uris.contains(&"solidcraft://selection"), "{uris:?}");
     let d = call(&mut s, 6, "resources/read", json!({"uri": "solidcraft://design"}));
     assert!(d["result"]["contents"][0]["text"].as_str().unwrap().contains("timeline"));
     assert_eq!(call(&mut s, 7, "resources/read", json!({"uri": "solidcraft://nope"}))["error"]["code"], -32002);
@@ -3009,7 +3012,54 @@ fn a_bridged_request_carries_the_agents_folders() {
     assert_eq!(got["allow_paths"], json!([dir.to_string_lossy()]), "{got}");
     assert_eq!(got["command"], "file.new");
     assert_eq!(got["sent_token"], "0123456789abcdef0123456789abcdef");
+    assert!(got.get("allow_open_design").is_none(), "PathScope::new confines active design: {got}");
     echo.join().unwrap();
+}
+
+/// #26031: only a bridged server started without any explicit `--allow-path` sets
+/// `allow_open_design: true`; passing `--allow-path` (even one that doesn't exist) keeps the
+/// session confined to its own folders on the app side.
+#[test]
+fn bridged_open_design_flag_follows_explicit_allow_paths() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use solidcraft_engine::io::vfs::scoped;
+    let base = std::env::temp_dir().join(format!("solidcraft-mcp-open-flag-{}", std::process::id()));
+    let existing = base.join("allowed");
+    std::fs::create_dir_all(&existing).unwrap();
+    let missing = base.join("does-not-exist");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let echo = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for _ in 0..3 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": req["id"], "ok": true, "result": req["params"]})).unwrap();
+        }
+    });
+    let mut b = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let call = |b: &mut crate::Remote, scope| {
+        scoped(Some(scope), || crate::Backend::call(b, "engine.execute", json!({"command": "parameters.list"}))).unwrap()
+    };
+
+    let without_flag = crate::agent_scope_with(None, []);
+    assert!(without_flag.follows_open_design());
+    assert_eq!(call(&mut b, without_flag)["allow_open_design"], json!(true));
+
+    let with_existing = crate::agent_scope_with(None, [existing.clone()]);
+    assert!(!with_existing.follows_open_design());
+    assert!(call(&mut b, with_existing).get("allow_open_design").is_none());
+
+    let with_missing = crate::agent_scope_with(None, [missing]);
+    assert!(!with_missing.follows_open_design());
+    assert!(call(&mut b, with_missing).get("allow_open_design").is_none());
+
+    echo.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A server started before its first tool call keeps no connection waiting (the app closes one
@@ -6401,6 +6451,57 @@ fn every_reply_carries_the_selection_and_none_when_nothing_is_selected() {
     assert_eq!(r["result"]["content"].as_array().unwrap().len(), 1, "{r}");
 }
 
+/// `solidcraft://selection` reads `document.selection`, and bridged tool replies automatically
+/// carry picked Assistant composer context returned by `document.selection`.
+#[test]
+fn selection_resource_and_bridged_tool_calls_expose_picked_composer_context() {
+    let mut s = server();
+    let empty_res = call(&mut s, 1, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let empty_json: Value = serde_json::from_str(empty_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(empty_json, json!({"selection": null}), "{empty_json}");
+
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box1"}}));
+    tool(&mut s, "execute", json!({"command": "select.set", "params": {"items": [{"type": "body", "name": "Box1"}]}}));
+    let body_res = call(&mut s, 2, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let body_json: Value = serde_json::from_str(body_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body_json["selection"].as_str().is_some_and(|t| t.contains("Bodies:\n- Box1")), "{body_json}");
+
+    let picked_block = "Picked context in Assistant composer:\n[Selected in SolidCraft when this message was sent: 1 item(s).]\n«1: Flat face · Box1»\nElements:\n- Flat face · Box1: name F1, planar, index 0";
+    let picked_json = json!([
+        {
+            "id": 1,
+            "label": "Flat face · Box1",
+            "items": [{"label": "Flat face · Box1", "detail": "name F1, planar, index 0", "names": ["F1"]}],
+        }
+    ]);
+    let (addr, _seen) = scripted_app({
+        let picked_json = picked_json.clone();
+        move |req| match req["method"].as_str() {
+            Some("mcp.options") => json!({"ok": true, "result": {"compact": false}}),
+            Some("document.selection") => json!({
+                "ok": true,
+                "result": {
+                    "selection": picked_block,
+                    "picked_context": picked_json,
+                }
+            }),
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let mut bridged = Server::new(Box::new(remote));
+
+    let reply = raw_tool(&mut bridged, "new_design", json!({}));
+    let content = reply["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{reply}");
+    assert_eq!(content[1]["text"], picked_block, "{reply}");
+
+    let res = call(&mut bridged, 3, "resources/read", json!({"uri": "solidcraft://selection"}));
+    let parsed: Value = serde_json::from_str(res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["selection"], picked_block, "{parsed}");
+    assert_eq!(parsed["picked_context"], picked_json, "{parsed}");
+}
+
 /// The server's instructions tell the agent to use the selection it is sent.
 #[test]
 fn the_instructions_tell_the_agent_to_use_the_selection() {
@@ -6821,6 +6922,8 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     for (step, expected_cmd) in [
         (json!({"command": "save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
         (json!({"command": "file.save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
+        (json!({"command": "file.save_all", "params": {}}), "file.save_all"),
+        (json!({"command": "file.future_unknown_save", "params": {}}), "file.future_unknown_save"),
         (json!({"command": "file.save_as", "params": {"path": sc_path.to_string_lossy()}}), "file.save_as"),
         (json!({"command": "export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
         (json!({"command": "file.export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
@@ -7488,6 +7591,61 @@ fn core_listing_is_short_and_reaches_every_tool() {
     assert!(text.contains("find_commands") && !text.contains("list_commands"), "{text}");
     let init = call(&mut server(), 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
     assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
+}
+
+/// Connected external desktop clients get the six `assistant_*` tools alongside `CORE_TOOLS`,
+/// while headless sessions and the in-app Assistant keep only `CORE_TOOLS`.
+#[test]
+fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
+    struct DesktopCoreBackend {
+        headless: Headless,
+        in_app_assistant: bool,
+        fail_app_options: bool,
+    }
+    impl crate::Backend for DesktopCoreBackend {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "desktop mock".into()
+        }
+        fn app_options(&mut self) -> Result<Option<Value>, String> {
+            if self.fail_app_options {
+                return Err("busy".into());
+            }
+            Ok(Some(json!({"compact": false, "in_app_assistant": self.in_app_assistant})))
+        }
+    }
+
+    let list_names = |s: &mut Server| -> Vec<String> {
+        let listed = call(s, 1, "tools/list", json!({}));
+        listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let mut external = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: false }))
+        .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let external_names = list_names(&mut external);
+    for name in crate::CORE_TOOLS {
+        assert!(external_names.iter().any(|n| n == name), "missing core tool `{name}`: {external_names:?}");
+    }
+    for name in crate::ASSISTANT_TOOLS {
+        assert!(external_names.iter().any(|n| n == name), "missing assistant tool `{name}`: {external_names:?}");
+    }
+    assert_eq!(external_names.len(), crate::CORE_TOOLS.len() + crate::ASSISTANT_TOOLS.len());
+
+    let mut in_app = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: true, fail_app_options: false }))
+        .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let in_app_names = list_names(&mut in_app);
+    assert_eq!(in_app_names, crate::CORE_TOOLS);
+
+    let mut unavailable =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: true }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let unavailable_names = list_names(&mut unavailable);
+    assert_eq!(unavailable_names, crate::CORE_TOOLS);
 }
 
 /// The core instructions name only tools the core listing has (or batch steps), and real commands.

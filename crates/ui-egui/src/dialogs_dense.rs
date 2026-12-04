@@ -140,12 +140,13 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
     }
 }
 
-const FILLET_TYPES: [(&str, &str); 5] = [
+const FILLET_TYPES: [(&str, &str); 6] = [
     ("Constant radius", "constant"),
     ("Chord length", "chord"),
     ("Variable radius", "variable"),
     ("ui.fillet_type_curvature", "curvature"),
     ("Spline", "spline"),
+    ("ui.fillet_two_distance", "two_distance"),
 ];
 
 /// How a fillet's corners where three or more rounded edges meet continue the rounds, with the
@@ -1102,6 +1103,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
                 }
             }
+            let two_distance_fillet = !*chamfer && rtype == 5;
             let (size_key, size_label) = if *chamfer {
                 ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
             } else {
@@ -1110,6 +1112,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     2 => ("variable_start_radius", "Radius"),
                     3 => ("equivalent_radius", "Equivalent Radius"),
                     4 => ("spline_start_radius", "Radius"),
+                    5 => ("fillet_distance_1", "ui.distance_1"),
                     _ => ("radius", "Radius"),
                 }
             };
@@ -1128,6 +1131,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if let Some(k) = editing.filter(|_| *chamfer && *ctype == 1) {
                 crate::canvas::note_chamfer_editing(&mut d.extra, k);
+            }
+            if two_distance_fillet {
+                enter |= render(host, [Field::positive("fillet_distance_2", "ui.distance_2", distance2, "")]);
+                render(host, [Field::toggle("fillet_flip_sides", "ui.fillet_flip_sides", flip).with_help(tr!("ui.fillet_flip_sides_tip"))]);
             }
             if *chamfer && *ctype == 2 {
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
@@ -1284,16 +1291,25 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
 }
 
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    if d.editing.is_some()
-        && !matches!(d.kind, Kind::Extrude { .. })
-        && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
-    {
-        let mut name = name.to_string();
+    // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
+    let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
+    if !matches!(d.kind, Kind::Extrude { .. }) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
+        let mut name = name.unwrap_or_default().to_string();
         let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
         return enter;
     }
     false
+}
+
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
+/// view.
+pub(super) fn names_when_new(d: &Dialog) -> bool {
+    if d.editing.is_some() {
+        return false;
+    }
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
@@ -2825,6 +2841,77 @@ mod tests {
         assert_ne!(redefined(&h)["tangent_chain"], json!(false));
     }
 
+    /// #26245: an upstream edit removed two of a round's edges (a lug's rectangle deleted from its
+    /// sketch). Edit Feature lists the two apart, first, with their points; it keeps them out of
+    /// what OK sends, so the lug's join, 5 mm from the block's bottom edge, does not round that
+    /// edge instead; a row's remove button drops one; OK with one left asks first, and Drop
+    /// missing edges and apply applies the round on the edges that are left.
+    #[test]
+    fn edit_feature_lists_the_edges_an_upstream_edit_removed_and_drops_them_on_request() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        let run = |h: &mut Harness, command: &str, p: Value| {
+            h.app.run(command, p).unwrap_or_else(|e| panic!("{command}: {e}"));
+        };
+        run(&mut h, "sketch.create", json!({"plane":"XY","name":"BaseSketch"}));
+        run(&mut h, "sketch.rectangle.two_point", json!({"p0":[-50,-30],"p1":[50,30]}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "solid.extrude", json!({"sketch":"BaseSketch","distance":20,"operation":"new"}));
+        run(&mut h, "sketch.create", json!({"plane":"XY","name":"LugSketch"}));
+        run(&mut h, "sketch.rectangle.two_point", json!({"p0":[-70,-10],"p1":[-50,10]}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "solid.extrude", json!({"sketch":"LugSketch","distance":10,"operation":"join"}));
+        let edges = json!([[-50, 0, 20], [-50, -10, 5], [-70, 0, 10], [0, -30, 20], [-50, -20, 0]]);
+        run(&mut h, "solid.fillet", json!({"name":"Round","body":"Body1","radius":1,"edges":edges}));
+        let round = h.app.session.doc.find_feature("Round").unwrap().id;
+        run(&mut h, "sketch.edit", json!({"sketch":"LugSketch"}));
+        run(&mut h, "sketch.delete", json!({"entities":["l1","l2","l3","l4"]}));
+        run(&mut h, "sketch.finish", json!({}));
+        let error = |h: &Harness| h.app.session.model.result(round).and_then(|r| r.error.clone());
+        assert!(error(&h).is_some_and(|e| e.contains("reselect")), "{:?}", error(&h));
+
+        h.app.edit_feature(round);
+        h.frames(4);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.missing_edges, vec![Vec3::new(-50.0, -10.0, 5.0), Vec3::new(-70.0, 0.0, 10.0)]);
+        assert_eq!(d.listed, Some(0), "the list opens to show them");
+        assert_eq!(d.inputs[0].items.len(), 3);
+        assert_eq!(missing_edge_label(&h.app.session, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
+        // Two red rows, then the three edges.
+        assert!(scenario::rect_of("dialog:list:Edges:4").is_some() && scenario::rect_of("dialog:list:Edges:5").is_none());
+        let sent = redefined(&h)["edges"].as_array().cloned().unwrap();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        let near = |p: &Value, q: [f64; 3]| (0..3).all(|k| (p[k].as_f64().unwrap() - q[k]).abs() < 1.0);
+        assert!(!sent.iter().any(|p| near(p, [-50.0, -10.0, 5.0]) || near(p, [-70.0, 0.0, 10.0])), "{sent:?}");
+
+        // A row's remove button drops that missing edge alone.
+        h.step(&json!({"click":{"handle":"dialog:list:Edges:0:remove"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().unwrap().missing_edges, vec![Vec3::new(-70.0, 0.0, 10.0)]);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 3);
+
+        // OK asks first, and changes nothing yet.
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().expect("the dialog stays open");
+        assert_eq!(d.error.as_deref(), Some(MISSING_EDGES));
+        assert!(scenario::handle_at("dialog:create_issue").is_none(), "guidance, not a failure to report");
+        assert_eq!(h.app.session.doc.feature(round).map(|f| f.edge_names.len()), Some(5));
+        h.step(&json!({"click":{"handle":"dialog:drop_missing_edges"}})).unwrap();
+        for _ in 0..200 {
+            if h.app.dialog.is_none() {
+                break;
+            }
+            h.frames(1);
+        }
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(error(&h), None);
+        match &h.app.session.doc.feature(round).unwrap().kind {
+            FeatureKind::Fillet { edges, .. } => assert_eq!(edges.len(), 3, "{edges:?}"),
+            k => panic!("{k:?}"),
+        }
+    }
+
     fn fillet_harness() -> Harness {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1400,"height":1000}));
@@ -2849,22 +2936,20 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the rebuild reads its edges.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        assert!(!edges.is_empty(), "{p}");
-        for e in edges {
-            let (x, y) = (e[0].as_f64().unwrap(), e[1].as_f64().unwrap());
-            assert!(((x - 5.0).hypot(y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {e}");
-        }
-        // The edges the dialog's corners and bodies are read from leave them out too.
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        assert!(p.get("edges").is_none(), "{p}");
+        // The edges the dialog's corners and bodies are read from leave the round-met edges out.
         let items = h.app.dialog.as_ref().unwrap().items();
         let ids = super::super::fillet_edge_ids(&h.app.session, &items);
         let world = crate::open_meshing::session_world(&h.app.session);
-        assert_eq!(ids.len(), edges.len(), "{ids:?}");
+        assert!(!ids.is_empty(), "{ids:?}");
         for (body, i) in &ids {
             let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
             assert!(((mid.x - 5.0).hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
         }
+        // Fillet refuses a round's smooth joins, so this builds only if the rebuild leaves them out too.
         h.app.run("solid.fillet", p).unwrap();
     }
 
@@ -2885,10 +2970,17 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the dialog's edges for it keep the crease.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        let crease = |e: &Value| (e[0].as_f64().unwrap() - 10.0).abs() < 1e-6 && (e[1].as_f64().unwrap() - 5.0).abs() < 1e-6;
-        assert!(edges.iter().any(crease), "the 1° crease at x = 10 left out: {p}");
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        let items = h.app.dialog.as_ref().unwrap().items();
+        let ids = super::super::fillet_edge_ids(&h.app.session, &items);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let crease = ids.iter().any(|(body, i)| {
+            let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
+            (mid.x - 10.0).abs() < 1e-6 && (mid.y - 5.0).abs() < 1e-6
+        });
+        assert!(crease, "the 1° crease at x = 10 left out: {ids:?}");
     }
 
     fn parameters(h: &Harness) -> Value {
@@ -3039,7 +3131,14 @@ mod tests {
             choose(&mut h, "Type", label);
             let p = parameters(&h);
             assert_eq!(p.get("type").and_then(Value::as_str).unwrap_or("constant"), key, "{p}");
-            assert_eq!(p["radius"], original["radius"]);
+            if key == "two_distance" {
+                assert_eq!(p["distance"], original["radius"]);
+                assert!(p["distance2"].is_string());
+                assert_eq!(p["flip"], json!(false));
+                assert!(p.get("radius").is_none());
+            } else {
+                assert_eq!(p["radius"], original["radius"]);
+            }
             assert_eq!(p["edges"], original["edges"]);
             assert!(p.get("preview").is_none() && p.get("preview_enabled").is_none());
             if key == "variable" {

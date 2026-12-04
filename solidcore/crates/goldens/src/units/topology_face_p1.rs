@@ -1574,7 +1574,11 @@ mod tests {
             let out = run_rust(&inputs).expect("row runs");
             // the checks before the op take the B-rep `&mut`; the row must still be the
             // committed golden one, so they changed nothing the row records
-            if golden.get(&case.name) != Some(&crate::golden::encode(&case.name, &out)) {
+            let now = crate::golden::encode(&case.name, &out);
+            if golden
+                .get(&case.name)
+                .is_none_or(|line| crate::golden::diff(line, &now, &[]).is_some())
+            {
                 problems.push(format!("{}: the replay is not the committed golden row", case.name));
             }
             match AFTER_MOVE_SEAM.with(|c| c.borrow_mut().take()) {
@@ -1696,7 +1700,11 @@ mod tests {
             let out = run_rust(&inputs).expect("row runs");
             // the checks before the op take the B-rep `&mut`; the row must still be the
             // committed golden one, so they changed nothing the row records
-            if golden.get(&case.name) != Some(&crate::golden::encode(&case.name, &out)) {
+            let now = crate::golden::encode(&case.name, &out);
+            if golden
+                .get(&case.name)
+                .is_none_or(|line| crate::golden::diff(line, &now, &[]).is_some())
+            {
                 problems.push(format!("{}: the replay is not the committed golden row", case.name));
             }
             match AFTER_MOVE_SEAM.with(|c| c.borrow_mut().take()) {

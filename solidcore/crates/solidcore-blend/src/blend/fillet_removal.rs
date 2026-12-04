@@ -982,11 +982,31 @@ impl FilletRemoval {
                 side_edge,
                 "a drop that converged within tolerance was onto the side edge's curve",
             )?;
+            let mut side_edge_extent = edge::interval(b, side)?;
+            let high_end = self.corner(which_end, which_side)?.high_end_of_side_edge;
+            let (t0, t1) = if high_end {
+                (side_edge_extent.min(), crv_param)
+            } else {
+                (crv_param, side_edge_extent.max())
+            };
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+            }
+            let shortened = if high_end {
+                crv_param < side_edge_extent.max() - EFF_ZERO
+            } else {
+                crv_param > side_edge_extent.min() + EFF_ZERO
+            };
             {
                 let corner = self.corner_mut(which_end, which_side)?;
                 corner.new_side_edge_param = crv_param;
                 // Just to make sure:
                 corner.new_side_edge_extension_3d = None;
+                // Rebuild both UV trims whenever the side edge shortens (in either exact or
+                // non-exact mode) so its pcurves share the shortened interval.
+                if shortened {
+                    corner.rebuild_side_uvs = true;
+                }
             }
 
             // Not upstream (WR-606, exact only): nothing changes before DoRemoval(), which
@@ -996,8 +1016,7 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.rebuild_side_uvs = true;
                 return Ok(());
             }
-            let mut side_edge_extent = edge::interval(b, side)?;
-            side_edge_extent.add_value(crv_param);
+            side_edge_extent.set_min_max(t0, t1)?;
             let side_tol = edge::tolerance(b, side)?;
             let uv_end_new = *self
                 .uv_end_surf_new
@@ -1412,8 +1431,18 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.side_curve_replaced = true;
             }
 
-            // Curve was long enough: just update the Edge's domain.
-            new_side_edge_domain.add_value(new_side_edge_param);
+            // Curve was long enough: move this end of the Edge's domain to the new corner
+            // (growing when the side edge extends, shrinking when an oblique end face
+            // shortens it back to the sharp corner). Reject collapsed or reversed intervals.
+            let (t0, t1) = if high_end {
+                (new_side_edge_domain.min(), new_side_edge_param)
+            } else {
+                (new_side_edge_param, new_side_edge_domain.max())
+            };
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+            }
+            new_side_edge_domain.set_min_max(t0, t1)?;
             edge::set_interval(b, side_edge, &new_side_edge_domain)?;
 
             // And the two uv curves: in End face, and Tangent face. (Upstream reads the
