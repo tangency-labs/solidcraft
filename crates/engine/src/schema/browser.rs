@@ -98,9 +98,16 @@ pub struct RepairDone {
     /// in a line; face indices in the rest of the report are the healed part's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healed: Option<String>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_repaired: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
+    /// The part was a closed solid inside out (negative volume) and its faces were turned over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reoriented: bool,
 }
 
 /// What `body.repair` returns.
@@ -226,6 +233,31 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Turn "Certify geometry" on or off for the design (Document Settings). On, the design's
+/// blends, corner patches and offset sheets are built with their bounds proved; off (the default
+/// for new designs) they are built by sampling their exact definitions, several times faster,
+/// and the blend faces so built are written to exports as built and proved only when a check
+/// asks for the proof (`diagnostics.validation` with `prove`); with the setting on, an exact
+/// export (STEP) also proves any unchecked face first. The design is evaluated again under the
+/// new setting. One undo step; the same setting again
+/// changes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DocumentCertifyGeometryParams {
+    /// Whether the design proves its geometry's bounds.
+    pub on: bool,
+}
+
+/// What `document.certify_geometry` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentCertifyGeometryResult {
+    /// The design's setting now.
+    pub on: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1068,6 +1100,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
+    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
+    /// in one step. Default: false.
+    #[serde(default)]
+    pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
@@ -1118,6 +1154,48 @@ pub struct VisibilityState {
     /// Browser folders and groups hidden themselves, by tree key. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// Placements turned off with Enable/Disable, by occurrence path. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_occurrences: Vec<Vec<u64>>,
+    /// The bodies and placements drawn below 100% opacity (`browser.opacity`). Present when there
+    /// are any.
+    #[serde(default, skip_serializing_if = "OpacityState::is_empty")]
+    pub opacity: OpacityState,
+}
+
+/// How opaque bodies and placements are drawn in the modelling view, where below 100%.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct OpacityState {
+    /// Bodies by name: percent, 0 to 99. Present when there are any.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bodies: std::collections::BTreeMap<String, u8>,
+    /// Placements, each with everything in it. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<PlacementOpacityState>,
+}
+
+/// One placement drawn below 100% opacity.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlacementOpacityState {
+    /// Its occurrence path.
+    pub path: Vec<u64>,
+    /// Percent, 0 to 99.
+    pub percent: u8,
+}
+
+impl OpacityState {
+    fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && self.placements.is_empty()
+    }
+}
+
+impl From<&solidcraft_doc::display_opacity::DisplayOpacity> for OpacityState {
+    fn from(o: &solidcraft_doc::display_opacity::DisplayOpacity) -> Self {
+        OpacityState {
+            bodies: o.bodies().clone(),
+            placements: o.placements().map(|p| PlacementOpacityState { path: p.path, percent: p.percent }).collect(),
+        }
+    }
 }
 
 impl From<&solidcraft_doc::Visibility> for VisibilityState {
@@ -1135,8 +1213,106 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             shown_dimensions: v.shown_dimensions.clone(),
             locked_bodies: v.locked_bodies.clone(),
             hidden_folders: v.hidden_folders.clone(),
+            opacity: OpacityState::from(&*v.opacity),
+            disabled_occurrences: v.disabled_occurrences.clone(),
         }
     }
+}
+
+/// `browser.opacity`'s `percent`: a whole number, 0 to 100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpacityPercent(pub u8);
+
+impl<'de> Deserialize<'de> for OpacityPercent {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        opacity_percent(&Value::deserialize(d)?)
+            .map(OpacityPercent)
+            .ok_or_else(|| D::Error::custom(whole("`percent` must be a whole number from 0 to 100")))
+    }
+}
+
+/// A percentage as `browser.opacity` reads one.
+pub(crate) fn opacity_percent(value: &Value) -> Option<u8> {
+    value.as_u64().and_then(|p| u8::try_from(p).ok()).filter(|p| *p <= solidcraft_doc::display_opacity::OPAQUE)
+}
+
+impl JsonSchema for OpacityPercent {
+    fn schema_name() -> Cow<'static, str> {
+        "OpacityPercent".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "0 (not drawn) to 100 (as the appearance says), a whole number.", "type": "integer", "minimum": 0, "maximum": 100})
+    }
+}
+
+/// `browser.opacity`'s `bodies`: 1 to 10000 body names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpacityBodies(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for OpacityBodies {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        opacity_bodies(&Value::deserialize(d)?).map(OpacityBodies).ok_or_else(|| D::Error::custom(whole("`bodies` must list 1..10000 body names")))
+    }
+}
+
+/// The body names `browser.opacity` takes. No limit on a name's length: each must be a body's.
+pub(crate) fn opacity_bodies(value: &Value) -> Option<Vec<String>> {
+    let list = value.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_LIST)?;
+    list.iter().map(|b| b.as_str().filter(|b| !b.is_empty()).map(str::to_string)).collect()
+}
+
+impl JsonSchema for OpacityBodies {
+    fn schema_name() -> Cow<'static, str> {
+        "OpacityBodies".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Bodies, by name; a placed copy's name (`KB (K:2)`) is that copy alone.",
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "maxItems": MAX_LIST
+        })
+    }
+}
+
+fn percent_required(schema: &mut Schema) {
+    require(schema, &["percent"]);
+}
+
+/// Set how opaque bodies and placements are drawn in the modelling view, apart from their
+/// appearances, which stay as they are: give `bodies`, `paths` or both. A body's percentage,
+/// those of the placements above it and its appearance's opacity multiply; 100 clears the
+/// target's own. Renders and exports don't use it. Saved with the design and undone like any
+/// other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = percent_required)]
+pub struct BrowserOpacityParams {
+    // Required in the schema (`percent_required`), optional in the type, as `visible` above.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityPercent")]
+    pub percent: Option<OpacityPercent>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityBodies")]
+    pub bodies: Option<OpacityBodies>,
+    /// Exact placements, each by its occurrence ids: each with everything in it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PlacementPaths")]
+    pub paths: Option<PlacementPaths>,
+}
+
+/// What `browser.opacity` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BrowserOpacityResult {
+    /// What was asked for.
+    pub percent: u8,
+    /// How many bodies and placements it was asked for.
+    pub changed: usize,
+    /// The bodies and placements below 100% now.
+    pub opacity: OpacityState,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What an isolate kept.
@@ -1147,6 +1323,26 @@ pub enum Isolated {
     Bodies(Vec<String>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
+}
+
+/// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
+/// cursor. The app fills it in when the command is started by its key or from command search.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ShowHiddenAtParams {
+    /// Where the ray starts, in mm.
+    pub origin: [f64; 3],
+    /// Which way it runs; any length but zero.
+    pub direction: [f64; 3],
+}
+
+/// What `browser.show_hidden_at` returns: the hidden body it showed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShownHiddenBody {
+    /// The body shown again.
+    pub body: String,
+    /// Where the ray first meets it, in mm.
+    pub point: [f64; 3],
 }
 
 /// What `browser.visibility` returns.
@@ -1162,6 +1358,33 @@ pub struct BrowserVisibilityResult {
     pub isolated: Option<Isolated>,
     /// What is hidden and shown now.
     pub visibility: VisibilityState,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `occurrence.enable`: turn placements on or off. A disabled placement, with everything inside
+/// it, is drawn see-through; a click on its faces goes through to an enabled part behind it,
+/// while its edges and vertices stay pickable. It still counts in mass, the bill of materials
+/// and joints. Saved with the design and undone like any other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OccurrenceEnableParams {
+    /// The placements, each by its occurrence ids from the design down.
+    pub paths: PlacementPaths,
+    /// `true` turns them on, `false` off.
+    pub enabled: bool,
+}
+
+/// What `occurrence.enable` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OccurrenceEnableResult {
+    /// What was asked for.
+    pub enabled: bool,
+    /// How many of the placements changed (those already as asked are not counted).
+    pub changed: usize,
+    /// Every placement turned off now, by occurrence path.
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1186,9 +1409,57 @@ impl JsonSchema for FoldComponent {
     }
 }
 
+/// A browser folder `browser.expand_all` and `browser.collapse_all` can scope to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldFolder(pub &'static str);
+
+impl<'de> Deserialize<'de> for FoldFolder {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("bodies") => Ok(FoldFolder("bodies")),
+            Some("sketches") => Ok(FoldFolder("sketches")),
+            Some("construction") => Ok(FoldFolder("construction")),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+        }
+    }
+}
+
+impl JsonSchema for FoldFolder {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldFolder".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A component folder whose branch is expanded or collapsed.",
+            "type": "string",
+            "enum": ["bodies", "sketches", "construction"]
+        })
+    }
+}
+
+/// The group id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldGroup(pub u64);
+
+impl<'de> Deserialize<'de> for FoldGroup {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?.as_u64().map(FoldGroup).ok_or_else(|| D::Error::custom(whole("`group` must be a group id")))
+    }
+}
+
+impl JsonSchema for FoldGroup {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldGroup".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A browser group's id.", "type": "integer", "minimum": 0})
+    }
+}
+
 /// Open every row of the Browser below a row (`browser.expand_all`) or close them, the row
 /// itself staying open (`browser.collapse_all`). Display only: not saved with the design and not
-/// an undo step. Give `path` or `component`, not both; neither takes the whole tree.
+/// an undo step. Give `path` or `component`, not both; and `folder` or `group`, not both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
@@ -1200,6 +1471,14 @@ pub struct BrowserFoldParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FoldComponent")]
     pub component: Option<FoldComponent>,
+    /// A folder (`bodies`, `sketches` or `construction`) to fold, scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldFolder")]
+    pub folder: Option<FoldFolder>,
+    /// A browser group to fold along with its nested subgroups, optionally scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldGroup")]
+    pub group: Option<FoldGroup>,
 }
 
 /// What `browser.expand_all` and `browser.collapse_all` return: which Browser rows start open
@@ -1956,7 +2235,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, or a group. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()

@@ -11,10 +11,10 @@ workspace = true
 [dependencies]
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcore-record = { workspace = true }
 robust = "1.2"
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
 solidcraft-render = { workspace = true }
 wgpu = { workspace = true }
 log = { workspace = true }
@@ -36,6 +36,8 @@ wgpu = { workspace = true, features = ["gles"] }
 
 [dev-dependencies]
 image = { workspace = true }
+# Tests join the render worker before they exit (`ImageHost::join_worker_for_test`).
+solidcraft-render = { workspace = true, features = ["test-support"] }
 solidcraft-kernel = { workspace = true }
 # Headless pictures of real designs (capture tests), built by the real kernel, solidcore, as in the
 # apps.

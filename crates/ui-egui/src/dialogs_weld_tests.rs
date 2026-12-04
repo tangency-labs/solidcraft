@@ -11,7 +11,12 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     let mut h = crate::scenario::Harness::new();
     h.app.start("weld.create");
     h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:action:pick_geometry"}})).unwrap();
+    h.frames(2);
     let d = h.app.dialog.as_mut().expect("Weld starts as a real dialog");
+    assert!(d.inputs.is_empty());
+    assert!(d.error.is_none(), "clicking an unavailable picker must not generate a validation error");
+
     assert!(matches!(d.kind, Kind::Weld(_)));
     d.confirm = true;
     h.frames(2);
@@ -102,11 +107,14 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
     let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
     let cancel = crate::scenario::rect_of("dialog:cancel").expect("Cancel");
     let apply = crate::scenario::rect_of("dialog:apply").expect("New weld bead");
-    let t = Tokens::get();
+    let t = solidcraft_theme::Tokens::get();
     let vp = crate::agent_chat::tool_space(&h.app, crate::shell::content_rect(&h.app, h.app.viewport.rect.unwrap()));
     let drag_bounds = crate::shell::tool_drag_rect(&h.app, vp);
     let gap = crate::ui_kit::Container::new(&h.ctx, crate::ui_kit::Surface::Feature).gap();
-    assert!((card.bottom() - (drag_bounds.bottom() - gap)).abs() <= 1.0);
+    assert!(
+        (card.bottom() - (drag_bounds.bottom() - gap)).abs() <= 1.0,
+        "card {card:?}, bounds {drag_bounds:?}, gap {gap}, body {body:?}, footer {footer:?}"
+    );
     assert!((header.top() - card.top()).abs() <= 1.0);
     assert!((footer.bottom() - card.bottom()).abs() <= 1.0);
     assert!(header.bottom() <= body.top());
@@ -121,6 +129,9 @@ fn weld_dialog_host_fills_available_tool_height_with_pinned_actions() {
     assert!(!define.intersects(cancel));
     assert!(apply.right() <= cancel.left(), "New weld bead is at the left of the normal Cancel / OK pair");
     assert!(!cancel.intersects(ok));
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_WELD_PANEL_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
     println!(
         "live dialog headless host: card {card:?}; header {header:?}; body {body:?}; footer {footer:?}; Define {define:?}; Cancel {cancel:?}; OK {ok:?}"
     );
@@ -147,9 +158,14 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         assert!(p.get("overlap").is_none());
         assert!(p.get("texture").is_none());
         assert!(p.get("tack").is_none());
-        let supported = matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
+        let tack = info.weld_type == crate::weld_panel::WeldType::Tack;
+        let supported = tack || matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
         assert_eq!(!p["symbol"].is_null(), supported, "{typ}");
-        if supported {
+        if tack {
+            // ISO 2553 basic symbol: "tack" follows the process in the tail.
+            let tail = p["process"].as_str().map_or_else(|| "tack".to_owned(), |process| format!("{process}/tack"));
+            assert_eq!(p["symbol"]["tail"], tail.as_str());
+        } else if supported {
             assert_eq!(p["symbol"]["tail"], p["process"]);
         }
         if typ == "butt" {

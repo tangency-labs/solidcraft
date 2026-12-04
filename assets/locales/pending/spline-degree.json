@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.spline_degree": "Degree",
+    "ui.spline_degree_tip": "The degree the control point spline is drawn at, from 1 to 9. 3 is a cubic.",
+    "ui.spline_degree_3d_cubic": "The curve left the sketch plane, so it was drawn as a 3D control point spline, which is always a cubic. The Degree setting applies only to a spline on the plane."
+  },
+  "ar": {
+    "ui.spline_degree": "الدرجة",
+    "ui.spline_degree_tip": "الدرجة التي يُرسم بها المنحنى الشريحي بنقاط التحكم، من 1 إلى 9. الدرجة 3 منحنى تكعيبي.",
+    "ui.spline_degree_3d_cubic": "خرج المنحنى عن مستوى الرسم، فرُسم منحنى شريحيًا ثلاثي الأبعاد بنقاط التحكم، وهو تكعيبي دائمًا. لا ينطبق إعداد الدرجة إلا على منحنى شريحي على المستوى."
+  },
+  "de": {
+    "ui.spline_degree": "Grad",
+    "ui.spline_degree_tip": "Der Grad, mit dem der Spline mit Kontrollpunkten gezeichnet wird, von 1 bis 9. 3 ist kubisch.",
+    "ui.spline_degree_3d_cubic": "Die Kurve hat die Skizzenebene verlassen und wurde daher als 3D-Spline mit Kontrollpunkten gezeichnet, der immer kubisch ist. Der Grad gilt nur für einen Spline auf der Ebene."
+  },
+  "he": {
+    "ui.spline_degree": "מעלה",
+    "ui.spline_degree_tip": "המעלה שבה משורטט ספליין נקודות הבקרה, מ־1 עד 9. מעלה 3 היא עקומה מעוקבת.",
+    "ui.spline_degree_3d_cubic": "העקומה יצאה ממישור הסקיצה, ולכן שורטטה כספליין נקודות בקרה תלת־ממדי, שהוא תמיד ממעלה שלישית. הגדרת המעלה חלה רק על ספליין על המישור."
+  },
+  "ja": {
+    "ui.spline_degree": "次数",
+    "ui.spline_degree_tip": "制御点スプラインを描く次数（1～9）。3 は 3 次です。",
+    "ui.spline_degree_3d_cubic": "曲線がスケッチ平面を離れたため、3D 制御点スプラインとして描かれました。3D 制御点スプラインは常に 3 次です。次数の設定は平面上のスプラインにのみ適用されます。"
+  },
+  "ko": {
+    "ui.spline_degree": "차수",
+    "ui.spline_degree_tip": "제어점 스플라인을 그리는 차수(1~9)입니다. 3은 3차입니다.",
+    "ui.spline_degree_3d_cubic": "곡선이 스케치 평면을 벗어나 3D 제어점 스플라인으로 그려졌으며, 이는 항상 3차입니다. 차수 설정은 평면 위의 스플라인에만 적용됩니다."
+  },
+  "pl": {
+    "ui.spline_degree": "Stopień",
+    "ui.spline_degree_tip": "Stopień, w jakim rysowany jest splajn z punktów kontrolnych, od 1 do 9. 3 to krzywa sześcienna.",
+    "ui.spline_degree_3d_cubic": "Krzywa wyszła poza płaszczyznę szkicu, więc narysowano ją jako splajn 3D z punktów kontrolnych, który zawsze jest sześcienny. Stopień dotyczy tylko splajnu na płaszczyźnie."
+  },
+  "vi": {
+    "ui.spline_degree": "Bậc",
+    "ui.spline_degree_tip": "Bậc dùng để vẽ đường cong Spline qua điểm điều khiển, từ 1 đến 9. Bậc 3 là bậc ba.",
+    "ui.spline_degree_3d_cubic": "Đường cong đã rời mặt phẳng phác thảo nên được vẽ thành Spline 3D qua điểm điều khiển, luôn là bậc ba. Thiết lập Bậc chỉ áp dụng cho Spline trên mặt phẳng."
+  },
+  "zh": {
+    "ui.spline_degree": "次数",
+    "ui.spline_degree_tip": "控制点样条曲线的绘制次数，1 到 9。3 次为三次曲线。",
+    "ui.spline_degree_3d_cubic": "曲线离开了草图平面，因此绘制为三维控制点样条曲线，它始终是三次曲线。次数设置只适用于平面上的样条曲线。"
+  }
+}

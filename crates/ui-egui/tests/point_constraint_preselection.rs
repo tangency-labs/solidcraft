@@ -1,7 +1,7 @@
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, sketch::ConstraintKind};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_ui_egui::scenario::Harness;
 
 fn setup() -> Harness {
@@ -207,4 +207,153 @@ fn deleting_the_shared_midpoint_glyph_keeps_a_point_another_line_uses() {
     let points = point_count(&h);
     centre_then_delete_glyph(&mut h);
     assert_eq!(point_count(&h), points);
+}
+
+#[test]
+fn external_edge_and_vertex_preselection_applies_and_undoes_once() {
+    let setup_on_box = || -> (Harness, Sel, Sel) {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Box"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 5], [15, 9]], "ids": ["l1"], "infer": false, "connect": false})).unwrap();
+        h.app.run("sketch.point", json!({"point": [10, 18], "id": "p1"})).unwrap();
+        h.app.run("sketch.point", json!({"point": [14, 10], "id": "p2"})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        let top_edge = Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(20.0, 30.0, 20.0) };
+        let corner = Sel::Vertex { body: "Box".into(), point: Vec3::new(40.0, 30.0, 20.0) };
+        (h, top_edge, corner)
+    };
+
+    // Complete preselection with an external edge or vertex applies immediately in one undo step
+    // instead of falling through to the empty pick tool (#25898).
+    let (h0, edge0, corner0) = setup_on_box();
+    drop(h0);
+    for (command, selection) in [
+        ("sketch.constraint.coincident", vec![Sel::SketchPoint { id: "p1".into() }, edge0.clone()]),
+        ("sketch.constraint.coincident", vec![edge0.clone(), Sel::SketchPoint { id: "p1".into() }]),
+        ("sketch.constraint.parallel", vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, edge0.clone()]),
+        ("sketch.constraint.equal", vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, edge0.clone()]),
+        ("sketch.constraint.horizontal", vec![Sel::SketchPoint { id: "p1".into() }, corner0.clone()]),
+        ("sketch.constraint.symmetry", vec![edge0.clone(), Sel::SketchPoint { id: "p1".into() }, Sel::SketchPoint { id: "p2".into() }]),
+    ] {
+        let (mut h, _, _) = setup_on_box();
+        h.app.session.selection = selection;
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"start": command})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{command}: {:?}", h.app.status);
+        assert!(h.app.tool.is_none(), "{command} should apply preselected external entity at once");
+        assert!(h.app.session.selection.is_empty());
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{command} must project and constrain in one undo step");
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert!(!sk.links.is_empty(), "{command} should have projected the external reference");
+        assert!(!sk.constraints.is_empty(), "{command} should have added the constraint");
+        let after = h.app.session.doc.to_json();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before, "{command} undo must remove projection and constraint together");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), after);
+    }
+
+    // Partial preselection of a single external edge seeds the constraint pick tool so one sketch
+    // click completes the constraint and exits the tool.
+    let (mut h, edge, _) = setup_on_box();
+    let undo = h.app.session.undo.len();
+    h.app.session.selection = vec![edge];
+    h.step(&json!({"start": "sketch.constraint.coincident"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks.len(), 1);
+    assert!(h.app.session.selection.is_empty());
+    h.step(&json!({"click": {"sketch": [10, 18]}})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+    assert!(h.app.tool.is_none(), "preselected external edge should exit tool once applied");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let p1 = sk.point(sk.resolve_point("p1").unwrap()).unwrap();
+    assert!((p1.y - 30.0).abs() < 1e-6, "p1 should lie on the projected top edge y=30: {p1:?}");
+
+    // Partial preselection of a single external vertex seeds Horizontal/Vertical.
+    let (mut h, _, corner) = setup_on_box();
+    let undo = h.app.session.undo.len();
+    h.app.session.selection = vec![corner];
+    h.step(&json!({"start": "sketch.constraint.horizontal"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().point_picks.len(), 1);
+    h.step(&json!({"click": {"sketch": [10, 18]}})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+    assert!(h.app.tool.is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let p1 = sk.point(sk.resolve_point("p1").unwrap()).unwrap();
+    assert!((p1.y - 30.0).abs() < 1e-6, "p1 should align horizontally with corner y=30: {p1:?}");
+
+    // An incompatible external sketch curve (e.g. a circle for Parallel) is not seeded; and if an
+    // incompatible model edge (e.g. a cylinder rim) is seeded into Parallel and rejected on the
+    // next click, the bad seed is cleared so the user is not stuck.
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+    let earlier = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [25, 0], "radius": 5, "ids": ["ext_c"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 4]], "ids": ["l1"], "infer": false, "connect": false})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+
+    h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch: earlier, id: "ext_c".into() }];
+    h.step(&json!({"start": "sketch.constraint.parallel"})).unwrap();
+    assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "non-line external sketch curve must not seed Parallel");
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.session.selection = vec![Sel::Edge { body: "Cyl".into(), index: 0, point: Vec3::new(10.0, 0.0, 20.0) }];
+    h.step(&json!({"start": "sketch.constraint.parallel"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks.len(), 1);
+    h.step(&json!({"click": {"sketch": [5, 2]}})).unwrap();
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+    assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "failed external model edge seed must clear instead of staying trapped");
+}
+
+/// A selected line middle starts Coincident as its first pick, and the next line clicked takes
+/// that middle onto it; the middle and a line selected together go to Coincident at once (#26244).
+#[test]
+fn a_selected_line_middle_is_coincidents_point() {
+    let two = || {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"infer":false,"connect":false})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[35,15],[35,40]],"infer":false,"connect":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h
+    };
+    let check = |h: &Harness| {
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Collinear { .. })));
+        let p = sk.constraints.iter().find_map(|c| match c.kind {
+            ConstraintKind::Midpoint { p, l: 0 } => Some(p),
+            _ => None,
+        });
+        let p = sk.point(p.expect("l1's middle is a point")).unwrap();
+        let (c, d) = (sk.point(sk.resolve_point("l2.start").unwrap()).unwrap(), sk.point(sk.resolve_point("l2.end").unwrap()).unwrap());
+        assert!((p - c).cross((d - c).normalized().unwrap()).abs() < 1e-6, "l1's middle is on l2");
+    };
+    // Middle first, then the tool, then the line.
+    let mut h = two();
+    h.app.session.selection = vec![Sel::SketchMidpoint { id: "l1".into() }];
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks, vec![json!({"midpoint":"l1"}).to_string()]);
+    h.step(&json!({"click":{"sketch":[35,20]}})).unwrap();
+    check(&h);
+    // The middle and the line selected, then the tool.
+    let mut h = two();
+    h.app.session.selection = vec![Sel::SketchMidpoint { id: "l1".into() }, Sel::SketchCurve { id: "l2".into(), sketch: None }];
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    check(&h);
+    // The line first, the middle second.
+    let mut h = two();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "l2".into(), sketch: None }, Sel::SketchMidpoint { id: "l1".into() }];
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    check(&h);
 }

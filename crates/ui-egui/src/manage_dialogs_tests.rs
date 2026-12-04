@@ -94,8 +94,10 @@ fn parameter_columns_fit_controls_and_headers_share_cell_left_edges() {
 #[test]
 fn configuration_columns_align_values_status_and_remove_actions() {
     fn rounded_selection(shape: &egui::Shape, row: egui::Rect) -> bool {
+        let t = Tokens::get();
+        let fill = t.selected_bg.blend(t.form_primary.gamma_multiply(0.15));
         match shape {
-            egui::Shape::Rect(shape) => shape.rect == row && shape.fill == Tokens::get().selected_bg && shape.corner_radius.nw > 0,
+            egui::Shape::Rect(shape) => shape.rect == row && shape.fill == fill && shape.corner_radius.nw > 0,
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| rounded_selection(shape, row)),
             _ => false,
         }
@@ -273,7 +275,7 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
 
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
-    form("appearance.assign", &["Objects", "Apply To", "Colour", "Opacity", "Library", "Search"]);
+    form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#336699","opacity":0.123456})).unwrap();
     h.app.start("appearance.assign");
@@ -814,6 +816,30 @@ fn physical_editor(h: &mut Harness) -> &mut crate::material_editor::Editor {
     editor
 }
 
+#[test]
+fn material_card_delete_keeps_sources_until_their_last_property_is_removed() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    draft.card_enabled = true;
+    draft.card.add_property("density", &draft.density);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", crate::tr!("material.editor.sources"))}})).unwrap();
+    h.frames(2);
+    let source_delete = "physical:source:source-1:remove";
+    assert!(scenario::handle_at(source_delete).is_none());
+    h.step(&json!({"click":{"handle":"physical:property:density:remove"}})).unwrap();
+    h.frames(2);
+    let card = &physical_editor(&mut h).draft.as_ref().unwrap().card;
+    assert!(card.properties.is_empty());
+    assert_eq!(card.sources.len(), 1);
+    h.step(&json!({"click":{"handle":source_delete}})).unwrap();
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().card.sources.is_empty());
+}
+
 fn physical_type(h: &mut Harness, field: &str, text: &str) {
     h.step(&json!({"click":{"handle":format!("material:field:{field}")}})).unwrap();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -952,6 +978,19 @@ fn complete_physical_card() -> serde_json::Value {
             {"id":"analytic","title":"Original analytic constants","kind":"user_supplied","license":null,"reference":null},
             {"id":"retained","title":"Unused original source retained exactly","kind":"illustrative","license":"MIT","reference":"fixture:unused"}],
         "properties":properties})
+}
+
+#[test]
+fn elasticity_models_keep_independent_draft_constants() {
+    let mut draft = crate::material_editor::PropertyDraft::empty("elasticity", String::new());
+    draft.values = vec!["200e9".into(), "0.3".into()];
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values, vec![""; 9]);
+    draft.values[0] = "90e9".into();
+    draft.set_elasticity_model(false);
+    assert_eq!(draft.values, ["200e9", "0.3"]);
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values[0], "90e9");
 }
 
 #[test]
@@ -1204,6 +1243,51 @@ fn configuration_suppression_cells_are_check_boxes() {
     assert_eq!(suppressed(&h, first), "true", "Tab lands in the box");
 }
 
+/// A resize edge stays under the mouse whatever its speed: a slow drag of many small steps
+/// widens the card as much as one quick step does, on the Parameters card (docked and floating)
+/// and on the Configurations card, and the first drag on the Parameters card's bottom edge starts
+/// from the height the card shows. Each frame of a drag used to lose the card's frame margin, so
+/// a slow drag outwards made the card narrower, and the first bottom drag jumped by the body's
+/// unused room (#23917).
+#[test]
+fn card_resize_edges_follow_slow_and_fast_drags() {
+    fn drag(h: &mut Harness, handle: &str, by: egui::Vec2, steps: u32) -> egui::Rect {
+        let grip = scenario::rect_of(handle).unwrap();
+        let (from, to) = (grip.center(), grip.center() + by);
+        h.step(&json!({"drag":[[from.x, from.y],[to.x, to.y]], "steps": steps})).unwrap();
+        h.frames(3);
+        scenario::rect_of(handle).unwrap()
+    }
+    // The free edge is on the left (both cards dock right), so a drag to the left widens.
+    for layout in [LayoutMode::Docked, LayoutMode::Floating] {
+        let mut h = fixture();
+        h.call("ui.set", json!({"layout":layout}));
+        h.app.start("parameters.change");
+        h.frames(4);
+        for (dx, steps) in [(-40.0, 40), (-40.0, 1), (40.0, 40), (40.0, 1), (-25.0, 10)] {
+            let before = scenario::rect_of("params:resize:side").unwrap();
+            let after = drag(&mut h, "params:resize:side", egui::vec2(dx, 0.0), steps);
+            let moved = after.left() - before.left();
+            assert!((moved - dx).abs() <= 1.0, "{layout:?}: {dx} px in {steps} steps moved the edge {moved} px");
+        }
+        let before = scenario::rect_of("params:resize:bottom").unwrap();
+        let after = drag(&mut h, "params:resize:bottom", egui::vec2(0.0, 30.0), 30);
+        let moved = after.bottom() - before.bottom();
+        assert!((moved - 30.0).abs() <= 1.0, "{layout:?}: the first bottom drag of 30 px moved the edge {moved} px");
+    }
+    let mut h = fixture();
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    for (dx, steps) in [(-40.0, 40), (40.0, 40)] {
+        let before = scenario::rect_of("dialog:outer").unwrap();
+        drag(&mut h, "config:resize:side", egui::vec2(dx, 0.0), steps);
+        let after = scenario::rect_of("dialog:outer").unwrap();
+        let grown = after.width() - before.width();
+        assert!((grown + dx).abs() <= 1.0, "Configurations: {dx} px in {steps} steps changed the width by {grown} px");
+    }
+}
+
 /// The Configurations card resizes by its edges and remembers it; a column's header divider sets
 /// that column's width, kept by its column so adding another column doesn't move it; and long
 /// headings get room for their names ([T-693](https://tickets.solidcraft.io/t/693)).
@@ -1299,4 +1383,203 @@ fn configurations_as_columns_swap_the_table_and_its_keys() {
     h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
     h.frames(3);
     assert!(scenario::rect_of("dialog:table:configuration_table:viewport").is_some(), "and switched back");
+}
+#[test]
+fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app
+        .run(
+            "joint.as_built",
+            json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "a": "Base",
+                "b": "Arm",
+                "at": {"occurrence": "Base", "point": [0, 0, 10], "z": [0, 0, 1]},
+                "limits": [[0, 180]]
+            }),
+        )
+        .unwrap();
+    h.app
+        .run(
+            "assembly.constraint.create",
+            json!({
+                "type": "angle",
+                "name": "FixedAngle",
+                "a": {"occurrence": "Base", "face": [10, 0, 5]},
+                "b": {"occurrence": "Arm", "face": [20, 0, 15]},
+                "angle": "30 deg"
+            }),
+        )
+        .unwrap();
+
+    h.app.start("config.table");
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:menu:Add Column:filter"}})).unwrap();
+    h.step(&json!({"text": "FixedAngle"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.doc.configs.columns.iter().any(|c| matches!(c, solidcraft_engine::doc::config::Column::SuppressJoint(_))),
+        "FixedAngle joint suppression column was added"
+    );
+
+    // Add a "Free" row and toggle the joint suppression checkbox in it.
+    h.app.run("config.row", json!({"name": "Free"})).unwrap();
+    h.frames(3);
+    let angle_id = h.app.session.doc.assembly.joints[1].id;
+    assert!(!h.app.session.doc.joint(angle_id).unwrap().suppressed);
+    h.step(&json!({"click": {"handle": "config:cell:Free:suppress_joint:FixedAngle"}})).unwrap();
+    h.frames(3);
+    assert_eq!(config_cell(&h, "Free", 0), "true");
+
+    h.step(&json!({"click": {"handle": "config:activate:Free"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.doc.joint(angle_id).unwrap().suppressed);
+
+    h.step(&json!({"click": {"handle": "config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert!(!h.app.session.doc.joint(angle_id).unwrap().suppressed);
+
+    // Remove the joint column from the table via the header remove button.
+    let header_rect = scenario::rect_of("dialog:column:configuration_table:Suppress Joint: FixedAngle").unwrap();
+    h.step(&json!({"move": [header_rect.center().x, header_rect.center().y]})).unwrap();
+    h.frames(2);
+    let remove = scenario::rect_of("dialog:button:Suppress Joint: FixedAngle:×").unwrap();
+    h.step(&json!({"click": [remove.center().x, remove.center().y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.doc.configs.columns.is_empty(), "joint column removed from table");
+}
+
+#[test]
+fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
+    let mut h = fixture();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"ExtraBox"})).unwrap();
+    let folder = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap()["group"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    // Add the folder column via the Add Column popup menu.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    let pick = h.widget("Suppress folder ExtraGroup").unwrap();
+    h.step(&json!({"click": pick})).unwrap();
+    h.frames(4);
+    assert_eq!(
+        h.app.session.doc.configs.columns,
+        vec![solidcraft_engine::doc::config::Column::Param("width".into()), solidcraft_engine::doc::config::Column::SuppressFolder(folder),]
+    );
+    let col_key = h.app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressFolder(folder));
+    assert_eq!(col_key, "suppress_folder:ExtraGroup");
+
+    // Add a second row, toggle the folder checkbox in that row, and activate it.
+    h.app.run("config.row", json!({"name":"Suppressed"})).unwrap();
+    h.frames(4);
+    assert_eq!(config_cell(&h, "Suppressed", 1), "false");
+    h.step(&json!({"click":{"handle":format!("config:cell:Suppressed:{col_key}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(config_cell(&h, "Suppressed", 1), "true");
+    h.step(&json!({"click":{"handle":"config:activate:Suppressed"}})).unwrap();
+    h.frames(4);
+    assert!(h.app.session.doc.find_feature("ExtraBox").unwrap().suppressed);
+
+    // Switch back to Default so ExtraBox unsuppresses, then remove the folder column via header close.
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(4);
+    assert!(!h.app.session.doc.find_feature("ExtraBox").unwrap().suppressed);
+    let header_rect = scenario::rect_of("dialog:column:configuration_table:Suppress Folder: ExtraGroup").unwrap();
+    h.step(&json!({"move":[header_rect.center().x, header_rect.center().y]})).unwrap();
+    h.frames(2);
+    let remove = scenario::rect_of("dialog:button:Suppress Folder: ExtraGroup:×").unwrap();
+    h.step(&json!({"click":[remove.center().x, remove.center().y]})).unwrap();
+    h.frames(4);
+    assert_eq!(h.app.session.doc.configs.columns, vec![solidcraft_engine::doc::config::Column::Param("width".into())]);
+}
+
+#[test]
+fn configuration_duplicate_folder_headers_include_ids() {
+    let mut h = fixture();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"B1"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[40,0,0],"length":10,"width":10,"height":10,"name":"B2"})).unwrap();
+    let f1 = h.app.run("timeline.group", json!({"name":"Shared","features":["B1"]})).unwrap()["group"].as_u64().unwrap();
+    let f2 = h.app.run("timeline.group", json!({"name":"Shared","features":["B2"]})).unwrap()["group"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"folders":[f1, f2]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f1})")).is_some());
+    assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f2})")).is_some());
+}
+
+#[test]
+fn personal_materials_survive_preferences_and_seed_new_designs() {
+    let mut source = Harness::new();
+    source.app.run("material.create", json!({"name":"Workshop wood","density_g_cm3":0.7,"color":"#c8a573"})).unwrap();
+    let original = source.app.session.doc.user_material("Workshop wood").unwrap().clone();
+    source.app.run("file.new", json!({})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+    source.app.run("file.new", json!({"new_tab":true})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&source.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    assert!(restarted.app.session.doc.material_names().contains(&"Workshop wood".to_string()));
+    // A local edit stays local; applying startup defaults never overwrites a design's copy.
+    restarted.app.session.doc_mut().user_materials[0].density = 0.9;
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood").unwrap().density, 0.9);
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    // A failed creation must not add a material to the personal library.
+    assert!(restarted.app.run("material.create", json!({"name":"Invalid","density_g_cm3":-1})).is_err());
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert!(restarted.app.session.doc.user_material("Invalid").is_none());
+}
+
+#[test]
+fn personal_materials_full_library_reports_design_only_and_allows_replacement() {
+    let mut h = Harness::new();
+    h.app.run("material.create", json!({"name":"Saved 0","density_g_cm3":0.7})).unwrap();
+    let template = h.app.session.doc.user_material("Saved 0").unwrap().clone();
+    h.app.session.doc_mut().user_materials.clear();
+    h.app.personal_materials = (0..solidcraft_engine::doc::MAX_USER_MATERIALS)
+        .map(|i| {
+            let mut material = template.clone();
+            material.name = format!("Saved {i}");
+            material
+        })
+        .collect();
+    // This older design still has room even though the personal library is full.
+    h.app.run("material.create", json!({"name":"Design only","density_g_cm3":0.8})).unwrap();
+    assert!(h.app.session.doc.user_material("Design only").is_some());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    assert!(!h.app.personal_materials.iter().any(|m| m.name == "Design only"));
+    let (message, _, error) = h.app.status.as_ref().unwrap();
+    assert_eq!(message, "Saved in this design only: your personal library is full (1000 materials).");
+    assert!(!error);
+
+    h.app.status = None;
+    h.app.run("material.create", json!({"name":"sAVED 0","density_g_cm3":1.2})).unwrap();
+    assert!(h.app.status.is_none());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    let saved = h.app.personal_materials.iter().find(|m| m.name.eq_ignore_ascii_case("Saved 0")).unwrap();
+    assert_eq!(saved.density, 1.2);
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&h.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert!(restarted.app.session.doc.user_material("Design only").is_none());
+    assert_eq!(restarted.app.session.doc.user_material("sAVED 0").unwrap().density, 1.2);
 }
