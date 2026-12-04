@@ -1181,6 +1181,9 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
     let world = s.world_state()?;
     let state = s.model.state();
     let body = |name: &str| world.bodies.iter().chain(state.bodies.iter()).any(|b| b.name == name);
+    // One index names every placed body, rather than a scan of the design for each; only a
+    // placement's group (`o:<ids>`) needs it.
+    let names = keys.iter().any(|k| k.starts_with("o:")).then(|| solidcraft_doc::WorldNames::new(&s.doc, &state));
     let mut seen = HashSet::new();
     let (mut groups, mut items) = (Vec::new(), Vec::new());
     for key in keys {
@@ -1194,6 +1197,15 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
         // A group lists its component's own body names; a placement (`o:<ids>`) shows each under
         // its placed name (`KB (K:2)`), and that is the body whose eye the group's row stands for.
         let path: Vec<u64> = scope.strip_prefix("o:").map(|ids| ids.split('/').filter_map(|id| id.parse().ok()).collect()).unwrap_or_default();
+        // The placement must exist, be spelt as the Browser keys it, and be one of the group's
+        // component: another placement would name some other component's bodies.
+        if scope.starts_with("o:") {
+            let component = s.doc.browser_group(id).map(|g| g.component);
+            let spelt = format!("o:{}", path.iter().map(u64::to_string).collect::<Vec<_>>().join("/"));
+            if spelt != scope || !s.occurrence_placement(&path).is_ok_and(|p| Some(p.component) == component) {
+                return Err(bad(cmd, format!("`{key}` is not a group in a placement of its component")));
+            }
+        }
         for g in s.doc.browser_groups.iter().filter(|g| s.doc.group_within(g.id, id)) {
             let k = format!("{scope}/g{}", g.id);
             if !seen.insert(k.clone()) {
@@ -1203,7 +1215,10 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
             for item in g.item_keys() {
                 let shown = match g.folder.as_str() {
                     "bodies" => {
-                        let name = if path.is_empty() { item.to_string() } else { s.doc.world_body_name(&state, item, g.component, &path) };
+                        let name = match &names {
+                            Some(names) if !path.is_empty() => names.name(item, g.component, &path),
+                            _ => item.to_string(),
+                        };
                         body(&name).then_some(Shown::Body(name))
                     }
                     "sketches" => item
@@ -5068,6 +5083,17 @@ mod tests {
         // The first placement's group still shows the first placement's body.
         run(&mut s, "browser.visibility", json!({"tree_folders": [first_key], "contents": true, "visible": true}));
         assert!(s.body_visible("KB") && s.body_visible(&copy), "{:?}", s.visibility.hidden_bodies);
+
+        // A placement that does not hold the group is refused, and nothing changes: a missing one,
+        // one spelt another way, or a placement of another component.
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let other = run(&mut s, "component.create", json!({"name": "L"}))["occurrence"].as_u64().unwrap();
+        let before = s.visibility.clone();
+        for key in [format!("o:999999/g{group}"), format!("o:0{second}/g{group}"), format!("o:{other}/g{group}")] {
+            let p = json!({"tree_folders": [key], "contents": true, "visible": false});
+            assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.visibility, before);
     }
 
     fn strs(v: &Value, k: &str) -> Vec<String> {
