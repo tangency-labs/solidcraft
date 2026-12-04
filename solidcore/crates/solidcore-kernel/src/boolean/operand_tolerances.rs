@@ -245,6 +245,7 @@ fn edge_in_a_ball(k: &Kernel, b: &Brep, balls: &Balls) -> Result<Option<EdgeId>>
         let curve_box = match curve.certified_bounding_box(k, &interval) {
             Ok(c) => c,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // (an edge whose curve has no certified box is not proved to lie in a ball)
             Err(_) => None,
         };
         let Some(curve_box) = curve_box else {
