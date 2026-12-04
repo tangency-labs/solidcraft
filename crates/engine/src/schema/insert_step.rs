@@ -422,6 +422,24 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
+    /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_import: Option<StepImportHeader>,
+}
+
+/// The STEP header fields a split writes into the top-level `.sc` as `step.import`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepImportHeader {
+    pub file_name: String,
+    pub time_stamp: String,
+    pub authors: Vec<String>,
+    pub organizations: Vec<String>,
+    pub authorization: String,
+    pub schema: String,
+    pub originating_system: String,
+    pub preprocessor_version: String,
+    pub description: String,
 }
 
 /// A body of a STEP file that came in as open surfaces instead of a closed solid.

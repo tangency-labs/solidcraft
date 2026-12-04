@@ -782,6 +782,30 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
+/// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
+/// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
+/// requested camera, free orbit and spin set aside, then give the design camera back. `cam`
+/// takes what the navigation did.
+pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Camera, navigate: impl FnOnce(&mut SolveApp)) {
+    let design = std::mem::replace(&mut app.cam, *cam);
+    let perspective = std::mem::replace(&mut app.ui.perspective, false);
+    let up = app.ui.up_axis;
+    let animation = app.cam_anim.take();
+    let pending = app.pending_fit.take();
+    let request = app.session.camera.take();
+    let free = app.viewport.orbit_free.take();
+    let spin = std::mem::replace(&mut app.viewport.spin, false);
+    navigate(app);
+    *cam = std::mem::replace(&mut app.cam, design);
+    app.ui.perspective = perspective;
+    app.ui.up_axis = up;
+    app.cam_anim = animation;
+    app.pending_fit = pending;
+    app.session.camera = request;
+    app.viewport.orbit_free = free;
+    app.viewport.spin = spin;
+}
+
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
 /// their focused editors, including on release after the pointer has crossed a field.
 fn consume_middle_paste(app: &SolveApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {
@@ -926,9 +950,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none()
-        // A finger held still selects from then on (`select_other::track_hold`), not orbits.
-        && !crate::select_other::holding(app);
+        && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
@@ -951,6 +973,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         ignore: &ignore,
         promote: &app.viewport.fingers.promote_now,
         pan: app.preferences.three_finger_swipe == crate::prefs::ThreeFingerSwipe::Pan,
+        holding: crate::select_other::holding(app),
     };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
     if let Some(command) = touch.history
@@ -2170,8 +2193,7 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
-/// Contact sources and the three-finger choice for this frame. `pencil::filter` reads the
-/// contact sources from `input_sources`.
+/// The contacts a view can navigate with, the three-finger choice, and whether a hold owns one pointer's motion.
 #[derive(Clone, Copy, Default)]
 struct TouchSources<'a> {
     /// Touches to leave out: palms.
@@ -2180,6 +2202,8 @@ struct TouchSources<'a> {
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
     /// Keep three-finger pan and pinch instead of reserving undo/redo.
     pan: bool,
+    /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
+    holding: bool,
 }
 
 impl TouchNavigation {
@@ -2351,7 +2375,14 @@ impl TouchNavigation {
                 swipe.valid &= ui.is_enabled();
                 self.multiple = true;
                 self.mode = None;
-                return TouchMotion { active: true, zoom: 1.0, history: if ended_last { swipe.command() } else { None }, ..Default::default() };
+                // A reserved history gesture owns the pointer, even before it moves.
+                return TouchMotion {
+                    active: true,
+                    mode: Some(NavMode::Pan),
+                    zoom: 1.0,
+                    history: if ended_last { swipe.command() } else { None },
+                    ..Default::default()
+                };
             }
             let current_points: Vec<_> = self.contacts.iter().map(|(_, _, point)| screen_point(*point)).collect();
             let current_summary = match centroid_and_mean_radius(&current_points) {
@@ -2369,6 +2400,7 @@ impl TouchNavigation {
                 self.multiple = true;
                 self.mode = Some(NavMode::Pan);
             } else if !self.multiple
+                && !sources.holding
                 && let Some(origin) = self.origin
             {
                 let distance =
@@ -5480,6 +5512,43 @@ mod tests {
             assert_eq!(touch_motion_frame(&mut touch, &ctx, vec![], &mut time, rect).history, None);
             assert!(!touch.owned());
         }
+    }
+
+    /// Waiting with all three fingers down must not hand the gesture to a selection hold.
+    #[test]
+    fn touchscreen_three_finger_swipe_after_a_still_hold_uses_history() {
+        use egui::TouchPhase::{End, Move, Start};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.settle();
+        h.app.cancel_view_animation();
+        assert_eq!(h.app.session.undo.len(), 1);
+        let rect = h.app.viewport.rect.unwrap();
+        let first = rect.left_top() + egui::vec2(rect.width() * 0.35, rect.height() * 0.6);
+        let contacts = |phase, dx: f32| (1..=3).map(move |id| finger(id, phase, first.x + (id - 1) as f32 * 80.0 + dx, first.y));
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut down = vec![egui::Event::PointerMoved(first), button(first, true)];
+        down.extend(contacts(Start, 0.0));
+        h.frame_with(down);
+        assert!(h.app.viewport.touch.swipe.as_ref().is_some_and(|swipe| swipe.valid), "the three contacts reserved a swipe");
+        let camera = h.app.cam;
+        h.frames(45);
+        assert!(!crate::select_other::holding(&h.app), "three reserved fingers must not arm a selection hold");
+        let end = first - egui::vec2(90.0, 0.0);
+        let mut moved = vec![egui::Event::PointerMoved(end)];
+        moved.extend(contacts(Move, -90.0));
+        h.frame_with(moved);
+        let mut up = vec![button(end, false), egui::Event::PointerGone];
+        up.extend(contacts(End, -90.0));
+        h.frame_with(up);
+        h.frames(2);
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (0, 1), "the swipe still undoes after a stationary pause");
+        assert_eq!(h.app.cam, camera, "the reserved gesture does not move the view");
+        assert!(!crate::select_other::is_open(&h.app));
+        assert!(h.app.viewport.boxsel.is_none());
     }
 
     #[test]

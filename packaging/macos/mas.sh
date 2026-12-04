@@ -100,9 +100,12 @@ for ext in "${EXTENSIONS[@]}"; do
   name="$(tr '[:lower:]' '[:upper:]' <<<"${ext:0:1}")${ext:1}"
   appex="$APP/Contents/PlugIns/SolidCraft$name.appex"
   mkdir -p "$appex/Contents/MacOS"
-  cp "$WORK/bin/solidcraft-$ext-extension" "$appex/Contents/MacOS/solidcraft-$ext-extension"
+  # App Store Connect requires an extension's CFBundleExecutable to match its bundle directory
+  # name minus ".appex" (validation 409 on the first upload), so the store build names it that way.
+  cp "$WORK/bin/solidcraft-$ext-extension" "$appex/Contents/MacOS/SolidCraft$name"
   sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
     "$ROOT/assets/platforms/macos/${name}Extension.Info.plist.in" >"$appex/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable SolidCraft$name" "$appex/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$appex/Contents/Info.plist"
   plutil -lint "$appex/Contents/Info.plist"
 done

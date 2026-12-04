@@ -29,6 +29,7 @@ pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
+mod entity_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
@@ -360,6 +361,8 @@ pub enum Item {
     Notice {
         text: String,
         error: bool,
+        /// Routine per-tool auto-approval note folded into adjacent tool runs.
+        auto_allowed: bool,
     },
 }
 
@@ -614,6 +617,10 @@ pub struct AgentChat {
     /// The pill or chip the pointer is on, as the panel saw it while drawing; the host lights what
     /// it stands for after the draw ([`light_hovered`]).
     pub hovered: Option<panel::Hovered>,
+    /// Viewport hover preview contributed by hovering an entity link in the assistant transcript.
+    pub(crate) link_hover: entity_links::LinkViewportHover,
+    /// Cached index of linkable entities in the active design and open tabs.
+    entity_index_cache: entity_links::EntityIndexCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -1110,7 +1117,7 @@ impl AgentChat {
         self.notice(text.chars().take(MODELS_NOTE_CAP).collect::<String>(), true);
     }
     fn notice(&mut self, text: impl Into<String>, error: bool) {
-        self.push(Item::Notice { text: text.into(), error });
+        self.push(Item::Notice { text: text.into(), error, auto_allowed: false });
     }
     /// Keep one notice per refusal in a turn, even with other calls between repeats.
     fn gate_refused(&mut self, reason: &str) {
@@ -1126,7 +1133,7 @@ impl AgentChat {
         let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
         if *count > 1
             && let Some(Item::Notice { text, .. }) =
-                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false, .. } if text == &previous))
         {
             *text = repeated;
             return;
@@ -2312,15 +2319,21 @@ pub fn hovered_chip(app: &SolveApp) -> &[solidcraft_engine::Sel] {
     &app.agent_chat.hover
 }
 
-/// Light what the pill or chip the panel found under the pointer stands for ([`panel::Hovered`]),
-/// in the design as it is now, and nothing when the pointer is on none. Run by the host after the
-/// panel is drawn; the model view reads it with [`hovered_chip`].
+/// Light what the pill, chip, or entity link the panel found under the pointer stands for
+/// ([`panel::Hovered`]), in the design as it is now, and nothing when the pointer is on none. Run
+/// by the host after the panel is drawn; the model view reads it with [`hovered_chip`].
 pub fn light_hovered(app: &mut SolveApp) {
     use panel::Hovered;
+    entity_links::expire_hover(app);
     let Some(hovered) = app.agent_chat.hovered.clone() else {
         app.agent_chat.hover.clear();
         return;
     };
+    if let Hovered::Entity(entity) = hovered {
+        app.agent_chat.hover.clear();
+        entity_links::apply_hover(app, &entity);
+        return;
+    }
     let mut cache = app.agent_chat.lit_cache.take();
     let chat = &app.agent_chat;
     // The context of a sent message (`sent`) or of a queued one, by its place.
@@ -2338,6 +2351,7 @@ pub fn light_hovered(app: &mut SolveApp) {
         Hovered::Pill(id) => chat.pills.iter().find(|p| p.id == id).map(|p| p.context.items.iter().collect()).unwrap_or_default(),
         Hovered::Group { sent, at, group } => message(sent, at).map(|c| c.items.iter().filter(|i| i.group == group).collect()).unwrap_or_default(),
         Hovered::Item { sent, at, item } => message(sent, at).and_then(|c| c.items.get(item)).into_iter().collect(),
+        Hovered::Entity(_) => Vec::new(),
     };
     let sels = lit(&mut cache, &app.session, entries.into_iter());
     app.agent_chat.lit_cache = cache;
@@ -3248,7 +3262,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false, auto_allowed: false });
         return;
     }
     if !plan_file && (named(acp::CLAUDE_PLAN_TOOLS) || (writes.is_some() && claude)) {
@@ -3256,7 +3270,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, decline.as_deref());
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false, auto_allowed: false });
         return;
     }
     let locked = policy.locks("ai_permissions");
@@ -3288,7 +3302,11 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice { text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)), error: false });
+            chat.push(Item::Notice {
+                text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)),
+                error: false,
+                auto_allowed: true,
+            });
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -3985,7 +4003,7 @@ fn poll_background_events(
             }
             Some(Outcome::Unasked { tool }) => {
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
+                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
                 if chat.turn.is_some() {
                     cancel_on(chat);
                 }
@@ -4180,7 +4198,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 // Claude Code's reads and writes must ask (its session's ask rule) so that the chat
                 // can check each one; one that didn't means its adapter no longer honours the rule.
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
+                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
                 if app.agent_chat.turn.is_some() {
                     cancel(app);
                 }
@@ -4800,7 +4818,7 @@ pub fn status(app: &SolveApp) -> Value {
             Item::Changes { steps, summary, features, undone, .. } => {
                 json!({"changes": steps, "summary": summary, "features": features.len(), "undone": undone})
             }
-            Item::Notice { text, error } => json!({"notice": text, "error": error}),
+            Item::Notice { text, error, .. } => json!({"notice": text, "error": error}),
         })
         .collect();
     #[cfg(not(target_arch = "wasm32"))]

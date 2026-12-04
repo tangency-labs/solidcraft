@@ -2,6 +2,7 @@
 //! surfaces: each call converts its records through `solidcore-convert`, calls the kernel, and
 //! converts what it returns back. The reader holds records; the kernel computes.
 
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::eval as k;
 use solidcore_convert as c;
 use solidcore_record::Vec3;
@@ -57,6 +58,30 @@ pub(crate) fn curves_within(a: &Curve, a_on: [f64; 2], b: &Curve, b_on: [f64; 2]
         return Ok(None);
     };
     a.curve.proved_together(&kernel, &a.interval, &b.curve, &b.interval, tol, &[]).map(Some).map_err(|e| e.to_string())
+}
+
+/// The range of an edge projected onto an axis. Project the kernel's certified control hull
+/// with each point's coordinate error, or project its certified box if it has no piece hull.
+pub(crate) fn curve_axis_range(curve: &Curve, interval: [f64; 2], origin: Vec3, axis: Vec3) -> Option<Ivl> {
+    let kernel = solidcore::kernel::Kernel::default();
+    let made = solidcore::curve::from_parameters::from_parameters(&kernel, &c::curve(curve).ok()?, interval).ok()?;
+    let project = |[x, y, z]: [Ivl; 3]| {
+        (x - Ivl::from(origin.x)) * Ivl::from(axis.x) + (y - Ivl::from(origin.y)) * Ivl::from(axis.y) + (z - Ivl::from(origin.z)) * Ivl::from(axis.z)
+    };
+    let range = if let Some(points) = made.curve.piece_hull_points(&made.interval) {
+        points
+            .into_iter()
+            .map(|(point, error)| {
+                let slack = Ivl::new(-error, error);
+                project([Ivl::from(point.x) + slack, Ivl::from(point.y) + slack, Ivl::from(point.z) + slack])
+            })
+            .reduce(Ivl::hull)?
+    } else {
+        let bounds = made.curve.certified_bounding_box(&kernel, &made.interval).ok()??;
+        let (lo, hi) = (bounds.min(), bounds.max());
+        project([Ivl::new(lo.x, hi.x), Ivl::new(lo.y, hi.y), Ivl::new(lo.z, hi.z)])
+    };
+    range.is_finite().then_some(range)
 }
 
 /// A record curve over an interval of its parameter, made the kernel's once to drop points onto
