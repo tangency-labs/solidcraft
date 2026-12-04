@@ -1,10 +1,11 @@
-//! Surface analyses: zebra stripes, draft angle and curvature map shading of the model's faces.
+//! Surface analyses: zebra stripes, draft, overhang and curvature map shading of the model's faces.
 //! View state only: no geometry changes and no undo step. The view analyses (these shadings,
 //! continuity seams, isocurves and curvature combs) are one group: one at a time is on, and
 //! `inspect.analysis` says which or turns it off.
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
+use solidcraft_feature_fabrication::overhang::{Settings, report_body};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
@@ -14,6 +15,11 @@ use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
 const ZEBRA: TypedContract<contract::ZebraParams> = TypedContract::new();
 const DRAFT: TypedContract<contract::DraftParams> = TypedContract::new();
+const OVERHANG: TypedContract<contract::OverhangParams> = TypedContract::new();
+const OVERHANG_REPORT: TypedContract<contract::OverhangReportParams> = TypedContract::new();
+const OVERHANG_COMMAND: &str = "inspect.overhang";
+const OVERHANG_REPORT_COMMAND: &str = "inspect.overhang.report";
+const MAX_OVERHANG_FACES: usize = 10_000;
 const ENVIRONMENT: TypedContract<contract::EnvironmentParams> = TypedContract::new();
 const ACCESSIBILITY: TypedContract<contract::AccessibilityParams> = TypedContract::new();
 const CURVATURE: TypedContract<contract::CurvatureParams> = TypedContract::new();
@@ -38,6 +44,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("draft_analysis")
         .noundo()
         .params("pull?: [x,y,z] direction (default Z); angle?: degrees (default 1); clear?: true turns the analysis off"),
+    CommandSpec::new(OVERHANG_COMMAND, "Overhang Analysis", crate::checked!("inspect.overhang", overhang))
+        .contract(&OVERHANG)
+        .output(output_schema_for::<contract::AnalysisResult>)
+        .at("SKETCH", "INSPECT")
+        .icon("overhang_analysis")
+        .noundo()
+        .params(
+            "direction?: X, Y, Z or [x,y,z] build direction (default +Z); angle?: limit in degrees from vertical, 0…90 (default 45); \
+             angle_tolerance_deg?: degrees added to the limit (default 0, capped with the limit at 90); clear?: true turns the analysis off",
+        ),
+    CommandSpec::new(OVERHANG_REPORT_COMMAND, "Measure Overhangs", crate::checked!("inspect.overhang.report", overhang_report))
+        .contract(&OVERHANG_REPORT)
+        .output(output_schema_for::<contract::OverhangReport>)
+        .icon("measure")
+        .noundo()
+        .read_only()
+        .params(
+            "body?: a placed body name (default visible bodies); direction?: X, Y, Z or [x,y,z] (default +Z); angle?: degrees from vertical (default 45); \
+             angle_tolerance_deg?: degrees added to the limit (default 0, capped with the limit at 90). Measures overhangs above the lowest point of the chosen scope, \
+             as numerical estimates from trimmed B-rep faces. Returns the area, steepest angle and its location, and lowest location for each measured face; \
+             totals cover the measured faces. Check complete and unchecked to find geometry the report could not measure.",
+        ),
     CommandSpec::new("inspect.environment_map", "Environment Map Analysis", crate::checked!("inspect.environment_map", environment))
         .contract(&ENVIRONMENT)
         .output(output_schema_for::<contract::AnalysisResult>)
@@ -82,7 +110,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::surface_analysis::AnalysisState>)
         .params(
             "off?: true turns the view analysis on now off. → active: the command id of the view analysis on (inspect.zebra, \
-             inspect.draft, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.thickness, \
+             inspect.draft, inspect.overhang, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.thickness, \
              inspect.continuity, inspect.isocurve or inspect.curvature_comb), or null. One is on at a time: turning one on turns the one on before \
              off. Read-only without `off`",
         ),
@@ -157,6 +185,7 @@ impl SurfaceAnalysis {
         match self {
             SurfaceAnalysis::Zebra { .. } => "inspect.zebra",
             SurfaceAnalysis::Draft { .. } => "inspect.draft",
+            SurfaceAnalysis::Overhang { .. } => OVERHANG_COMMAND,
             SurfaceAnalysis::Curvature { .. } => "inspect.curvature_map",
             SurfaceAnalysis::Environment => "inspect.environment_map",
             SurfaceAnalysis::Access { .. } => "inspect.accessibility",
@@ -202,6 +231,9 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
     s.analysis.map(|a| match a {
         SurfaceAnalysis::Zebra { stripes } => contract::Analysis::Zebra { stripes },
         SurfaceAnalysis::Draft { pull, angle } => contract::Analysis::Draft { pull: vector(pull), angle },
+        SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
+            contract::Analysis::Overhang { direction: vector(direction), angle, angle_tolerance_deg }
+        }
         SurfaceAnalysis::Curvature { radius } => contract::Analysis::Curvature { radius },
         SurfaceAnalysis::Environment => contract::Analysis::Environment,
         SurfaceAnalysis::Access { dir } => contract::Analysis::Access { dir: vector(dir) },
@@ -228,6 +260,101 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`angle` must be 0…90 degrees"));
     }
     set(s, p, SurfaceAnalysis::Draft { pull, angle })
+}
+
+fn overhang(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: contract::OverhangParams = crate::schema::read(OVERHANG_COMMAND, p)?;
+    let Settings { direction, angle_deg, angle_tolerance_deg } =
+        overhang_settings(OVERHANG_COMMAND, request.direction, request.angle, request.angle_tolerance_deg)?;
+    set(s, p, SurfaceAnalysis::Overhang { direction, angle: angle_deg, angle_tolerance_deg })
+}
+
+fn overhang_settings(cmd: &str, direction: Option<crate::schema::AxisDir>, angle: Option<f64>, tolerance: Option<f64>) -> Result<Settings> {
+    let angle_deg = angle.unwrap_or(45.0);
+    let angle_tolerance_deg = tolerance.unwrap_or(0.0);
+    if !(0.0..=90.0).contains(&angle_deg) {
+        return Err(bad(cmd, "`angle` must be 0…90 degrees from vertical"));
+    }
+    if !(0.0..=90.0).contains(&angle_tolerance_deg) {
+        return Err(bad(cmd, "`angle_tolerance_deg` must be 0…90 degrees"));
+    }
+    Ok(Settings { direction: direction.map_or(Vec3::Z, |d| d.0), angle_deg, angle_tolerance_deg })
+}
+
+fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = OVERHANG_REPORT_COMMAND;
+    let request: contract::OverhangReportParams = crate::schema::read(cmd, p)?;
+    let settings = overhang_settings(cmd, request.direction, request.angle, request.angle_tolerance_deg)?;
+    let world = s.world_state()?;
+    let bodies: Vec<_> = match request.body.as_deref() {
+        Some(name) => vec![world.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?],
+        None => world.bodies.iter().filter(|b| s.overhang_body_visible(b)).take(MAX_BODIES + 1).collect(),
+    };
+    if bodies.len() > MAX_BODIES {
+        return Err(bad(cmd, format!("at most {MAX_BODIES} visible bodies (pass `body`)")));
+    }
+    if bodies.iter().map(|b| b.body.face_count()).fold(0, usize::saturating_add) > MAX_OVERHANG_FACES {
+        return Err(bad(cmd, format!("at most {MAX_OVERHANG_FACES} faces can be measured at a time")));
+    }
+    let plate_level_mm = if request.body.is_some() {
+        crate::view::overhang_plate_for_bodies(bodies.iter().map(|b| &b.body), settings.direction)
+    } else {
+        s.overhang_plate_level(settings.direction)
+    };
+    let mut faces = Vec::new();
+    let mut unchecked = Vec::new();
+    for b in bodies {
+        let unmeasured_body = |reason: String| contract::UncheckedOverhang { body: b.name.clone(), face: None, reason };
+        if b.body.is_mesh() {
+            unchecked.push(unmeasured_body("mesh body has no trimmed B-rep faces".into()));
+            continue;
+        }
+        let Some(plate_level) = plate_level_mm else {
+            unchecked.push(unmeasured_body("could not find the automatic build plate".into()));
+            continue;
+        };
+        let body = match report_body(&b.body, settings, plate_level) {
+            Ok(body) => body,
+            Err(error) => {
+                unchecked.push(unmeasured_body(error.to_string()));
+                continue;
+            }
+        };
+        faces.extend(body.faces.into_iter().map(|f| contract::OverhangFace {
+            body: b.name.clone(),
+            face: f.face,
+            area_mm2: f.area_mm2,
+            steepest_angle_deg: f.steepest_angle_deg,
+            steepest_point_mm: f.steepest_point_mm,
+            lowest_point_mm: f.lowest_point_mm,
+        }));
+        unchecked.extend(body.unchecked_faces.into_iter().map(|face| contract::UncheckedOverhang {
+            body: b.name.clone(),
+            face: Some(face),
+            reason: "could not measure the overhang on the trimmed face".into(),
+        }));
+    }
+    let direction = settings.direction.into();
+    let height = |f: &contract::OverhangFace| kernel::affine::distance_along([0.0; 3], direction, f.lowest_point_mm);
+    let steepest = faces.iter().max_by(|a, b| a.steepest_angle_deg.total_cmp(&b.steepest_angle_deg));
+    let lowest = faces.iter().min_by(|a, b| height(a).total_cmp(&height(b)));
+    let report = contract::OverhangReport {
+        direction,
+        angle_deg: settings.angle_deg,
+        angle_tolerance_deg: settings.angle_tolerance_deg,
+        effective_angle_deg: settings.effective_angle_deg(),
+        plate_level_mm,
+        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum(),
+        face_count: faces.len(),
+        steepest_angle_deg: steepest.map(|f| f.steepest_angle_deg),
+        steepest_point_mm: steepest.map(|f| f.steepest_point_mm),
+        lowest_point_mm: lowest.map(|f| f.lowest_point_mm),
+        faces,
+        complete: unchecked.is_empty(),
+        unchecked,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(report).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
