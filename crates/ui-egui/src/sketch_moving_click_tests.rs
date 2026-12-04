@@ -599,6 +599,46 @@ fn a_lost_pen_stroke_discards_its_preview() {
 }
 
 #[test]
+fn a_lost_pen_contact_in_a_hidden_tile_does_not_capture_the_next_mouse_click() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for native in [false, true] {
+        let mut h = harness("sketch.line");
+        let screen = |h: &mut Harness, at| {
+            let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+            Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+        };
+        let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with_taps(vec![Event::PointerMoved(a), button(a, true)], PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+        let owner = h.app.viewport.pen_line_stroke.as_ref().unwrap().0;
+        // This owner is not painted while the contact loss and later empty frames arrive.
+        h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(if owner == Some(u64::MAX) { u64::MAX - 1 } else { u64::MAX });
+        let events = vec![Event::WindowFocused(false), Event::PointerGone];
+        if native {
+            h.app.raw_input_hook_with_pointers(
+                &mut egui::RawInput::default(),
+                crate::input_sources::PointerFrame { lost: true, ..Default::default() },
+            );
+            h.frame_with(events);
+        } else {
+            h.frame_with_taps(events, PlatformTaps { lost: true, ..Default::default() });
+        }
+        h.frames(2);
+        if let Some(stroke) = h.app.viewport.pen_line_stroke.as_mut() {
+            stroke.0 = owner;
+        }
+        h.frame_with(vec![Event::WindowFocused(true), Event::PointerMoved(b), button(b, true)]);
+        h.frame_with(vec![button(b, false)]);
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "mouse click starts a fresh line after a hidden contact is lost");
+        assert_eq!(curves(&h), 0, "the abandoned pen start did not make a line");
+        click_at(&mut h, [-10.0, 15.0]);
+        assert_eq!(curves(&h), 1, "the mouse's next click completes its own line");
+    }
+}
+
+#[test]
 fn reported_pen_input_draws_a_segment_without_pencil_mode() {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
     use egui::{Event, PointerButton, Pos2};

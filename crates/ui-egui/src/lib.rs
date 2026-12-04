@@ -5555,8 +5555,7 @@ impl SolveApp {
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let taps = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
-        self.viewport.pen_line_press = taps.pen_press;
-        self.viewport.pen_line_lost = taps.lost;
+        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
@@ -5564,8 +5563,21 @@ impl SolveApp {
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
         pencil::filter(self, ctx, raw, &taps);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
-        self.viewport.pen_line_press = taps.pen_press;
-        self.viewport.pen_line_lost = taps.lost;
+        self.pen_line_input(&taps);
+    }
+
+    /// A lost stroke is discarded before painting: its owning tile may be hidden.
+    fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
+        self.viewport.pen_line_press = taps.pen_press.filter(|_| !taps.lost);
+        self.viewport.pen_line_lost = taps.lost && self.viewport.pen_line_stroke.is_some();
+        if self.viewport.pen_line_lost {
+            self.pen_release = None;
+            if let Some((_, previous)) = self.viewport.pen_line_stroke.take()
+                && self.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && t.pts.len() == 1)
+            {
+                self.tool = Some(previous);
+            }
+        }
     }
 
     /// Process a frame with a platform-identified pen-tip release in egui coordinates.

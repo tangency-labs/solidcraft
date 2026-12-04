@@ -217,7 +217,7 @@ pub struct ViewportState {
     pub(crate) tool_click: bool,
     /// The platform identified this frame's tip press.
     pub(crate) pen_line_press: Option<Pos2>,
-    /// The platform lost the contacts, so the unfinished stroke must be discarded.
+    /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
     pub(crate) pen_line_lost: bool,
     /// A pen stroke keeps the prior tool until it moves, so a tap still ends a chain.
     pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool)>,
@@ -10751,8 +10751,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if pen_press.is_some() {
         app.viewport.pen_line_press = None;
     }
-    let pen_line_active = app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _)| *view == app.viewport.tile);
-    let pen_lost = pen_line_active && std::mem::take(&mut app.viewport.pen_line_lost);
     if let Some(p) = pen_press.filter(|p| inside && rect.contains(*p))
         && ui.input(|i| i.pointer.primary_pressed())
         && !held
@@ -10774,7 +10772,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         app.viewport.pen_line_stroke = Some((app.viewport.tile, previous));
     }
-    let mut pen_line_handled = app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _)| *view == app.viewport.tile);
+    let mut pen_line_handled =
+        app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _)| *view == app.viewport.tile);
     if pen_line_handled
         && let Some((view, previous)) = app.viewport.pen_line_stroke.take()
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line")
@@ -10782,10 +10781,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
             // Esc cleared the draft while the tip was down: consume the rest of this contact.
-            if primary_down && !pen_lost {
+            if primary_down {
                 app.viewport.pen_line_stroke = Some((view, previous));
             }
-        } else if pen_lost || held || primary_nav.is_some() || mode.is_some() {
+        } else if held || primary_nav.is_some() || mode.is_some() {
             app.tool = Some(previous);
         } else if !primary_down {
             if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen_release, *p)) {
