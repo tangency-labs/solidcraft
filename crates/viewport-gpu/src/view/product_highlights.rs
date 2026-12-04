@@ -2,7 +2,7 @@
 //! The offscreen target contains only highlights; product colour is never drawn into it.
 use super::*;
 
-const DEPTH_SHADER: &str = r#"
+pub(super) const DEPTH_SHADER: &str = r#"
 struct U { vp: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 // As viewport.wgsl's `FACE_PUSH` and `face_pushed` (`split_push`).
