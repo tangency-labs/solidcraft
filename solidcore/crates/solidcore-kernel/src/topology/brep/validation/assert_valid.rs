@@ -427,7 +427,7 @@ pub fn check_brep_local(
     k: &mut Kernel,
     b: &mut Brep,
     level: CheckLevel,
-    faces: &[crate::topology::FaceId],
+    faces: &[FaceId],
     edges: &[crate::topology::EdgeId],
 ) -> Result<BrepCheck> {
     const OP: &str = "topology::brep::validation::check_brep_local";
@@ -850,7 +850,7 @@ fn standing_where_trims_lack(b: &Brep) -> Result<Option<Brep>> {
 }
 
 /// Whether face `f` of `b` has its UV trim curves; `false` where they cannot be looked up.
-fn trims_present(b: &Brep, f: crate::topology::FaceId) -> bool {
+fn trims_present(b: &Brep, f: FaceId) -> bool {
     matches!(
         crate::topology::trimming_tools::face_uv_curves_present(b, f),
         Ok(true)
