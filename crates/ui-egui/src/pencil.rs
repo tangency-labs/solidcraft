@@ -405,8 +405,7 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
 /// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
 /// point still draws to it, so an outline can close.
 pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    app.preferences.pencil_mode
-        && is_pen_release(app.pen_release, p)
+    is_pen_release(app.pen_release, p)
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
         && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
 }
