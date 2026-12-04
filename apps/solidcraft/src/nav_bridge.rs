@@ -94,6 +94,7 @@ fn consume(line: &[u8], mode: &mut Mode, shared: &mut Shared) -> bool {
             add(shared, motion)
         }
         Some("zoom") => add(shared, BridgeMotion { zoom: number(&msg, "d"), ..Default::default() }),
+        Some("roll") => add(shared, BridgeMotion { roll: number(&msg, "d"), ..Default::default() }),
         Some("mode") => {
             let on = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
             *mode = match msg.get("mode").and_then(Value::as_str) {
@@ -305,6 +306,9 @@ mod tests {
         // The ring's steps add up with the zoom mode's.
         feed(&mut shared, &mut mode, "{\"t\":\"zoom\",\"d\":-0.5}\n");
         assert_eq!(shared.motion.zoom, 1.5);
+        // Roll adds up in points, whatever the mode.
+        feed(&mut shared, &mut mode, "{\"t\":\"roll\",\"d\":10}\n{\"t\":\"roll\",\"d\":-4}\n");
+        assert_eq!(shared.motion.roll, 6.0);
     }
 
     #[test]
@@ -327,6 +331,8 @@ mod tests {
             "{\"t\":\"axis\",\"x\":1e308,\"y\":-1e308}",
             "{\"t\":\"axis\",\"x\":1e999}",
             "{\"t\":\"zoom\",\"d\":[1]}",
+            "{\"t\":\"roll\",\"d\":1e999}",
+            "{\"t\":\"roll\",\"d\":\"7\"}",
             "{\"t\":42}",
             "[1,2,3]",
             "{\"t\":\"mode\",\"mode\":{\"x\":1},\"on\":\"yes\"}",
@@ -338,7 +344,7 @@ mod tests {
             });
         }
         let limit = solidcraft_ui_egui::space_mouse::BRIDGE_MAX_STEP;
-        let values = shared.motion.orbit.into_iter().chain(shared.motion.pan).chain([shared.motion.zoom]);
+        let values = shared.motion.orbit.into_iter().chain(shared.motion.pan).chain([shared.motion.zoom, shared.motion.roll]);
         for value in values {
             assert!(value.is_finite() && value.abs() <= limit, "{value}");
         }

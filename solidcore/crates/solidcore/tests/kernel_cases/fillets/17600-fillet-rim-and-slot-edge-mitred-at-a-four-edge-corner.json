@@ -1,0 +1,568 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b14": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b15": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b19": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b20": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b23": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b3": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.9,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 2.3,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b3"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b4"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  1.8810968442633478,
+                  1.3234329081983998,
+                  3.9
+                ],
+                [
+                  1.8810968442633478,
+                  1.3234329081983998,
+                  3.9
+                ]
+              ],
+              "index": 2
+            }
+          ],
+          "points": [
+            [
+              -1.881096844263349,
+              -1.3234329081983978,
+              3.9
+            ]
+          ],
+          "tolerance": 0.33084163889653256
+        },
+        "kind": "chamfer",
+        "sizes": [
+          0.4
+        ],
+        "turn": "mitre"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0000000000000004,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                0.75,
+                -3.5,
+                2.4
+              ],
+              "start": [
+                -0.75,
+                -3.5,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.75,
+                3.5,
+                2.4
+              ],
+              "start": [
+                0.75,
+                -3.5,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -0.75,
+                3.5,
+                2.4
+              ],
+              "start": [
+                0.75,
+                3.5,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -0.75,
+                -3.5,
+                2.4
+              ],
+              "start": [
+                -0.75,
+                3.5,
+                2.4
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b10",
+        "b9"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0000000000000004,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                3.5,
+                1.7457090250096092,
+                2.4
+              ],
+              "start": [
+                -3.5,
+                1.7457090250096092,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                3.5,
+                6.345709025009609,
+                2.4
+              ],
+              "start": [
+                3.5,
+                1.7457090250096092,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -3.5,
+                6.345709025009609,
+                2.4
+              ],
+              "start": [
+                3.5,
+                6.345709025009609,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -3.5,
+                1.7457090250096092,
+                2.4
+              ],
+              "start": [
+                -3.5,
+                6.345709025009609,
+                2.4
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b15",
+        "b14"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b18"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0000000000000004,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                3.5,
+                -6.345709025009609,
+                2.4
+              ],
+              "start": [
+                -3.5,
+                -6.345709025009609,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                3.5,
+                -1.7457090250096092,
+                2.4
+              ],
+              "start": [
+                3.5,
+                -6.345709025009609,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -3.5,
+                -1.7457090250096092,
+                2.4
+              ],
+              "start": [
+                3.5,
+                -1.7457090250096092,
+                2.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -3.5,
+                -6.345709025009609,
+                2.4
+              ],
+              "start": [
+                -3.5,
+                -1.7457090250096092,
+                2.4
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b20",
+        "b19"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b21"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b23"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b24"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b24"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b25"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b25"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b26"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  -0.7499999999999993,
+                  1.7457090250096092,
+                  3.9000000000000097
+                ],
+                [
+                  -0.7500000000000013,
+                  -1.7457090250096106,
+                  3.8999999999999955
+                ]
+              ],
+              "index": 5
+            },
+            {
+              "at": [
+                [
+                  -0.7499999999999993,
+                  1.7457090250096092,
+                  3.9000000000000097
+                ],
+                [
+                  -0.7500000000000013,
+                  -1.7457090250096106,
+                  3.8999999999999955
+                ]
+              ],
+              "index": 6
+            }
+          ],
+          "points": [
+            [
+              -0.7500000000000003,
+              -6.661338147750939e-16,
+              3.9000000000000026
+            ],
+            [
+              -1.8989793852215933,
+              -0.00007354441174056703,
+              3.900000000000005
+            ]
+          ],
+          "tolerance": 0.37974725048951835
+        },
+        "kind": "round",
+        "sizes": [
+          0.1,
+          0.1
+        ],
+        "turn": "auto"
+      }
+    }
+  ],
+  "case": "17600-fillet-rim-and-slot-edge-mitred-at-a-four-edge-corner",
+  "expected": {
+    "body_count": 1,
+    "method": "Cylinder R0 = 2.3, H = 3.9, with an equal 0.4 chamfer on the top rim (cone rho + z = 5.8, top disc radius 1.9); above z = 2.4 a slot |x| < 0.75 and two flats |y| > Y = sqrt(1.9^2 - 0.75^2), so each flat starts exactly where the top rim meets the slot wall and four edges meet there (top/slot wall, top/cone, cone/flat, slot wall/flat). A round of radius r on the left half's top straight edge (x = -0.75) and top arc (cone) together: the two rounds share the top face, turn at the corner and are mitred (each runs on to the other and both are cut on their crossing), and both end on the flat. The body is the part less the union of the two rounds' removal regions, so each horizontal slice is a disc of radius min(2.3, 5.8 - z) cut by lines, with closed-form area: the unrounded upper part is 2 S(-0.75, Y, R(z)) with S(a, Y, m) the area of {x <= a, |y| <= Y, x^2 + y^2 <= m^2}; at height z in [H - r, H] the left half keeps S(a(z), Y, min(R(z), b(z))), a(z) = -0.75 - r + sqrt(r^2 - (z - H + r)^2) (straight round), b(z) = rc + sqrt(r^2 - (z - H + r)^2) with rc = 5.8 - (H - r) - r sqrt 2 above the cone contact z >= H - r + r/sqrt 2 (arc round). V = pi 2.3^2 2.4 + integral of the slice areas over z, by tanh-sinh quadrature at 40 digits (Gauss-Legendre agrees to 3e-11). The same formula with the flats moved out by 1e-4, 1e-3 and 1e-2 mm (two three-edge corners, which build today) reproduces those builds' volumes to 1e-10 mm^3.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#17600"
+    ],
+    "tolerance": {
+      "abs_mm": 1e-7
+    },
+    "volume_mm3": 52.8891784607,
+    "what": "an R0.1 round on the top straight edge and top arc of one half of a chamfered cylinder with a slot across its top and two flats that start exactly where the rim meets the slot wall: the two rounds turn at a vertex of four edges and are mitred, ending on the flat"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 43,
+      "faces": 16,
+      "vertices": 29
+    }
+  },
+  "records": "17600-fillet-rim-and-slot-edge-mitred-at-a-four-edge-corner.bodies.json.gz",
+  "result": [
+    {
+      "body": "Part",
+      "made": "b26"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 92.25263538491063,
+      "body_count": 1,
+      "edges": 37,
+      "faces": 15,
+      "vertices": 24,
+      "volume_mm3": 52.889178460729056
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#17600"
+  ],
+  "traced_ops": [
+    "extrude",
+    "copy",
+    "tagged",
+    "blend_dropping",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "an R0.1 round on the top straight edge and top arc of one half of a chamfered cylinder with a slot across its top and two flats that start exactly where the rim meets the slot wall: the two rounds turn at a vertex of four edges and are mitred, ending on the flat",
+  "why_not": []
+}

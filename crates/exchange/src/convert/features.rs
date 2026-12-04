@@ -220,10 +220,10 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                     FeatureKind::Shell { bodies: body.iter().map(|b| BodyName(b.to_string())).collect(), thickness: length("Thickness") }
                 }
                 DocKind::Split { body, .. } => FeatureKind::Split { body: BodyName(body.to_string()) },
-                DocKind::Pattern { pattern, bodies: copied, .. } => FeatureKind::Pattern {
+                DocKind::Pattern { bodies: copied, .. } => FeatureKind::Pattern {
                     bodies: names(&plain(copied)),
                     // SolidCraft's matrices are column-major (`m[3]` the translation).
-                    transforms: solidcraft_doc::pattern_matrices(doc, state, pattern)
+                    transforms: solidcraft_doc::feature_pattern_matrices(doc, state, f)
                         .map(|ms| ms.into_iter().filter(|m| *m != solidcraft_doc::IDENTITY).map(|m| Transform(transpose(m))).collect())
                         .unwrap_or_default(),
                 },

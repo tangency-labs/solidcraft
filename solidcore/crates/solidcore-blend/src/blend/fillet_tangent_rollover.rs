@@ -522,6 +522,28 @@ fn offset_meet(profiles: [Profile; 2], offsets: [f64; 2], tol: f64) -> Option<((
     Some((centre, sine))
 }
 
+/// Whether a prismatic support's exact section contains `point`, irrespective of
+/// its trimmed angular domain. A cylindrical seam does not change that support.
+/// `None` means the support is outside the certified plane/cylinder classes.
+pub(crate) fn prismatic_support_contains_point(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    at: Point3,
+    along: Vec3,
+    point: Point3,
+) -> Result<Option<bool>> {
+    let d = along.unitize()?;
+    let axis = if d.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let x = (axis - d * axis.dot(d)).unitize()?;
+    let y = d.cross(x);
+    let tol = target.tolerance();
+    Ok(
+        prismatic_profile(k, target, face, at, point, [d, x, y], tol)?
+            .map(|profile| profile.holds((0.0, 0.0), tol)),
+    )
+}
+
 /// The profile of `face` in the section through `m` square to the unit `d`, with axes `x` and
 /// `y` ([`Profile`]), read at the point of its surface nearest `at`: its surface a circular
 /// cylinder (the cylinder kind, or a surface of extrusion certified on a cylinder by its

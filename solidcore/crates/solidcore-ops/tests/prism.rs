@@ -15,10 +15,10 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
-    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
-    prism_section, region_area, region_place, regions_overlap, Contour, FillFailure, FillOptions,
-    FillSide, PrismSection, RegionPlace,
+    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
+    loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
+    prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -720,6 +720,68 @@ fn an_outline_with_a_segment_shorter_than_the_tolerance_crosses_a_region() {
         (area(&out[0]) - exact).abs() < 1e-9,
         "{} vs {exact}",
         area(&out[0])
+    );
+}
+
+/// #25850: a closed-corner bend face's chart (`490.8 x pi/2`) has two ~1 um outward diagonal
+/// corner steps along its top edge, shorter than both the sheet's read tolerance (~1.1e-3) and
+/// the face builder's tolerance (1e-5). Intersecting and cutting it with a covering rectangle
+/// previously failed with status 1001 (`LoopWithoutNormal`) because `order_curves_into_loops`
+/// skipped the outward step and left it as a collinear single-curve loop.
+#[test]
+fn an_outline_with_outward_sub_tolerance_steps_intersects_and_cuts_cleanly() {
+    all_fixes();
+    let dy = 2.1739e-7;
+    let y0 = -PI;
+    let y1 = -FRAC_PI_2;
+    let bend_chart = Region2 {
+        outer: Loop2::polygon(&[
+            v(490.8, y0),
+            v(490.8, y1),
+            v(490.55, y1),
+            v(490.549_999, y1 + dy),
+            v(0.250_001, y1 + dy),
+            v(0.25, y1),
+            v(0.0, y1),
+            v(0.0, y0),
+        ]),
+        holes: vec![],
+    };
+    let exact = area(&bend_chart);
+    // The 2.17e-7 bump is 50x finer than the face builder's 1e-5 B-rep tolerance, so the 2D
+    // boolean may either retain or absorb its 490.3 * dy (~1.07e-4) sliver.
+    let sliver = 490.8 * dy + 1e-6;
+    let cover = rectangle(v(-1.0, y0 - 0.1), v(492.0, y1 + 0.1));
+    let half = rectangle(v(0.0, y0 - 0.1), v(245.4, y1 + 0.1));
+    let tol = 1.118_749e-3;
+
+    let inter = planar_regions_boolean(
+        std::slice::from_ref(&bend_chart),
+        std::slice::from_ref(&cover),
+        BooleanOp::Intersect,
+        tol,
+    )
+    .unwrap();
+    assert!(inter.len() == 1 && inter[0].holes.is_empty(), "{inter:?}");
+    assert!(
+        (area(&inter[0]) - exact).abs() < sliver,
+        "{} vs {exact}",
+        area(&inter[0])
+    );
+
+    let cut = planar_regions_boolean(
+        std::slice::from_ref(&bend_chart),
+        std::slice::from_ref(&half),
+        BooleanOp::Subtract,
+        tol,
+    )
+    .unwrap();
+    assert!(cut.len() == 1 && cut[0].holes.is_empty(), "{cut:?}");
+    assert!(
+        (area(&cut[0]) - 0.5 * exact).abs() < sliver,
+        "{} vs {}",
+        area(&cut[0]),
+        0.5 * exact
     );
 }
 
@@ -3369,4 +3431,42 @@ fn a_box_is_read_by_the_plane_through_its_top_and_a_plane_through_it() {
         regions_overlap(&a, &rectangle(v(4.0, 0.0), v(8.0, 4.0)), 1e-9),
         Some(false)
     );
+}
+
+#[test]
+fn segment_crossings_are_where_the_lines_or_circles_meet() {
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let x = segment_crossings(
+        &line(v(0.0, 0.0), v(2.0, 2.0)),
+        &line(v(0.0, 2.0), v(2.0, 0.0)),
+    );
+    assert_eq!(x.len(), 1);
+    assert!(dist(x[0], v(1.0, 1.0)) < 1e-12, "{x:?}");
+    assert!(segment_crossings(
+        &line(v(0.0, 0.0), v(1.0, 0.0)),
+        &line(v(0.0, 1.0), v(1.0, 1.0))
+    )
+    .is_empty());
+    let circle = Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 1.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let mut x = segment_crossings(&circle, &line(v(-2.0, 0.0), v(2.0, 0.0)));
+    x.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(x.len(), 2);
+    assert!(
+        dist(x[0], v(-1.0, 0.0)) < 1e-12 && dist(x[1], v(1.0, 0.0)) < 1e-12,
+        "{x:?}"
+    );
+}
+
+#[test]
+fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
+    let square = |x: f64| Loop2::polygon(&[v(x, 0.0), v(x + 1.0, 0.0), v(x + 1.0, 1.0), v(x, 1.0)]);
+    let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+    assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+    assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
+    assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }

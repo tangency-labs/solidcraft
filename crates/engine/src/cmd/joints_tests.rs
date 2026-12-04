@@ -184,10 +184,13 @@ fn secondary_construction_axis_follows_edits_undo_and_uncached_reopen() {
         let j = &s.doc.assembly.joints[0];
         assert!(matches!(j.a.snap, joints::Snap::Plane { x: Some(XRef::Reference { .. }), .. }));
         let m = joints::resolve_origin(&s.doc, &s.model.state(), &j.a).unwrap();
-        assert_eq!(apply_vector(&m, Vec3::X), expected);
+        // The axis is solidcore's unit of b - a, taken over its largest component so no finite
+        // length overflows: (-0.6, 0.8) comes back 1 ulp off -0.6. Equal to rounding.
+        let along = |v: Vec3| assert!(solidcraft_geom::Vec3Geom::len(v - expected) <= 4.0 * f64::EPSILON, "{v:?} is not {expected:?}");
+        along(apply_vector(&m, Vec3::X));
         assert_eq!(apply_vector(&m, Vec3::Z), Vec3::Z);
         assert_eq!(apply_point(&m, Vec3::ZERO), Vec3::ZERO);
-        assert_eq!(apply_vector(&joints::occurrence_world(&s.doc, occurrence), Vec3::X), expected);
+        along(apply_vector(&joints::occurrence_world(&s.doc, occurrence), Vec3::X));
     };
     check(&s, Vec3::X);
     let joint = s.doc.assembly.joints[0].id;

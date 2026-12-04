@@ -12,7 +12,8 @@
 use std::f64::consts::FRAC_PI_2;
 
 use crate::route::region_extent_along;
-use solidcraft_kernel::api::record::{Region2, Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
+use solidcraft_math::prelude::*;
 
 /// How closely (mm) a region's reach along a candidate axis is measured (`region_extent_along`).
 const REACH: f64 = 1e-10;
@@ -56,31 +57,6 @@ const UNIT: f64 = 0.5 * f64::EPSILON;
 const fn gamma(n: u32) -> f64 {
     let nu = n as f64 * UNIT;
     nu / (1.0 - nu)
-}
-
-fn dot(a: Vec2, b: Vec2) -> f64 {
-    a.x * b.x + a.y * b.y
-}
-
-fn cross(a: Vec2, b: Vec2) -> f64 {
-    a.x * b.y - a.y * b.x
-}
-
-fn len(v: Vec2) -> f64 {
-    v.x.hypot(v.y)
-}
-
-fn normalized(v: Vec2) -> Option<Vec2> {
-    let l = len(v);
-    if l.is_finite() && l > DIR_MIN_LEN { Some(Vec2::new(v.x / l, v.y / l)) } else { None }
-}
-
-fn perp(v: Vec2) -> Vec2 {
-    Vec2::new(-v.y, v.x)
-}
-
-fn from_angle(rad: f64) -> Vec2 {
-    Vec2::new(rad.cos(), rad.sin())
 }
 
 /// How the blank's own axes were chosen.
@@ -141,11 +117,11 @@ fn collect_bend_frames(bends: &[[Vec2; 2]]) -> Vec<(Vec2, f64)> {
     let mut frames: Vec<(Vec2, f64)> = Vec::new();
     for &[a, b] in bends {
         let delta = b - a;
-        let l = len(delta);
-        let Some(dir) = normalized(delta) else {
+        let l = delta.len();
+        let Some(dir) = delta.unit_above(DIR_MIN_LEN) else {
             continue;
         };
-        if let Some((_, total)) = frames.iter_mut().find(|(u, _)| cross(*u, dir).abs() < BEND_AXIS_TOL || dot(*u, dir).abs() < BEND_AXIS_TOL) {
+        if let Some((_, total)) = frames.iter_mut().find(|(u, _)| u.cross(dir).abs() < BEND_AXIS_TOL || u.dot(dir).abs() < BEND_AXIS_TOL) {
             *total += l;
         } else {
             frames.push((dir, l));
@@ -171,7 +147,7 @@ fn collect_polygon_frames(regions: &[Region2]) -> Vec<(Vec2, f64)> {
                 if b.is_finite() {
                     pts.push(b);
                 }
-                if let Some(d) = normalized(b - a) {
+                if let Some(d) = (b - a).unit_above(DIR_MIN_LEN) {
                     push_unique_dir(&mut dirs, d);
                 }
             }
@@ -182,13 +158,13 @@ fn collect_polygon_frames(regions: &[Region2]) -> Vec<(Vec2, f64)> {
     if hull.len() >= 2 {
         for pair in hull.windows(2) {
             if let [a, b] = *pair
-                && let Some(d) = normalized(b - a)
+                && let Some(d) = (b - a).unit_above(DIR_MIN_LEN)
             {
                 push_unique_dir(&mut dirs, d);
             }
         }
         if let (Some(&last), Some(&first)) = (hull.last(), hull.first())
-            && let Some(d) = normalized(first - last)
+            && let Some(d) = (first - last).unit_above(DIR_MIN_LEN)
         {
             push_unique_dir(&mut dirs, d);
         }
@@ -205,7 +181,7 @@ fn collect_straight_seed_dirs(regions: &[Region2]) -> Vec<Vec2> {
     for r in regions {
         for seg in &r.outer.segs {
             if let Seg2::Line { a, b } = *seg
-                && let Some(d) = normalized(b - a)
+                && let Some(d) = (b - a).unit_above(DIR_MIN_LEN)
             {
                 push_unique_dir(&mut dirs, d);
             }
@@ -215,7 +191,7 @@ fn collect_straight_seed_dirs(regions: &[Region2]) -> Vec<Vec2> {
 }
 
 fn push_unique_dir(dirs: &mut Vec<Vec2>, d: Vec2) {
-    if !dirs.iter().any(|u| cross(*u, d).abs() < DIR_DEDUP_TOL || dot(*u, d).abs() < DIR_DEDUP_TOL) {
+    if !dirs.iter().any(|u| u.cross(d).abs() < DIR_DEDUP_TOL || u.dot(d).abs() < DIR_DEDUP_TOL) {
         dirs.push(d);
     }
 }
@@ -237,7 +213,7 @@ fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
             let Some(&a) = lower.last() else {
                 break;
             };
-            if cross(a - o, p - o) <= 0.0 {
+            if (a - o).cross(p - o) <= 0.0 {
                 lower.pop();
             } else {
                 break;
@@ -255,7 +231,7 @@ fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
             let Some(&a) = upper.last() else {
                 break;
             };
-            if cross(a - o, p - o) <= 0.0 {
+            if (a - o).cross(p - o) <= 0.0 {
                 upper.pop();
             } else {
                 break;
@@ -346,7 +322,7 @@ impl Evaluated {
 }
 
 fn evaluate_frame(regions: &[Region2], u: Vec2, weight: f64) -> Option<Evaluated> {
-    let v = perp(u);
+    let v = u.perp();
     let (su, mu) = regions_span_with_scale(regions, u)?;
     let (sv, mv) = regions_span_with_scale(regions, v)?;
     // Every point p satisfies |p · u| <= mu and |p · v| <= mv, so ||p|| <= mu + mv.
@@ -505,7 +481,7 @@ fn enclose_curved_min_area(regions: &[Region2]) -> Option<CurvedEnclosure> {
     let w0 = FRAC_PI_2 / CURVE_INITIAL_SLICES as f64;
     let mut knots: Vec<Evaluated> = Vec::new();
     for i in 0..CURVE_INITIAL_SLICES {
-        let ev = evaluate_frame(regions, from_angle(w0 * i as f64), 0.0)?;
+        let ev = evaluate_frame(regions, Vec2::from_angle(w0 * i as f64), 0.0)?;
         evals += 1;
         best_hi = best_hi.min(ev.area_hi);
         candidates.push(ev);
@@ -552,7 +528,7 @@ fn enclose_curved_min_area(regions: &[Region2]) -> Option<CurvedEnclosure> {
                 next_active.push(iv);
                 continue;
             }
-            let em = evaluate_frame(regions, from_angle(m), 0.0)?;
+            let em = evaluate_frame(regions, Vec2::from_angle(m), 0.0)?;
             evals += 1;
             best_hi = best_hi.min(em.area_hi);
             candidates.push(em);
@@ -609,11 +585,11 @@ fn enclose_curved_min_area(regions: &[Region2]) -> Option<CurvedEnclosure> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Loop2;
+    use cad_values::Loop2;
 
     fn rect_region(length: f64, width: f64, angle_deg: f64) -> Region2 {
-        let u = from_angle(angle_deg.to_radians());
-        let v = perp(u);
+        let u = Vec2::from_angle(angle_deg.to_radians());
+        let v = u.perp();
         let p0 = Vec2::ZERO;
         let p1 = u * length;
         let p2 = u * length + v * width;
@@ -676,8 +652,8 @@ mod tests {
     fn bends_define_blank_axes_even_on_skewed_outline() {
         // A 120 x 20 strip tilted by 30 deg, with a bend line running across its width (at 120 deg).
         let r = rect_region(120.0, 20.0, 30.0);
-        let u = from_angle(30.0_f64.to_radians());
-        let v = perp(u);
+        let u = Vec2::from_angle(30.0_f64.to_radians());
+        let v = u.perp();
         let bend = [u * 60.0, u * 60.0 + v * 20.0];
         let b = blank_bounds(&[r], &[bend]).unwrap();
         assert_eq!(b.axes, BlankAxes::Bends);
@@ -698,8 +674,8 @@ mod tests {
     /// Exact rational-quadratic ellipse (`rx = length / 2`, `ry = width / 2`) tilted by
     /// `angle_deg` counter-clockwise (four quarter-conic arcs, weight `cos(π/4)`).
     fn ellipse_region(length: f64, width: f64, angle_deg: f64) -> Region2 {
-        let u = from_angle(angle_deg.to_radians());
-        let v = perp(u);
+        let u = Vec2::from_angle(angle_deg.to_radians());
+        let v = u.perp();
         let (rx, ry) = (length * 0.5, width * 0.5);
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let e = u * rx;
@@ -755,7 +731,7 @@ mod tests {
         assert!(enc_c.enclosed_width_rad.to_degrees() < 0.005, "crossed enclosure {}°", enc_c.enclosed_width_rad.to_degrees());
         for k in 0..360 {
             let th = FRAC_PI_2 * f64::from(k) / 360.0;
-            let sample = evaluate_frame(&crossed, from_angle(th), 0.0).unwrap();
+            let sample = evaluate_frame(&crossed, Vec2::from_angle(th), 0.0).unwrap();
             assert!(
                 enc_c.global_area_lb <= sample.area_hi,
                 "global lb {} exceeded sample area_hi {} at {k}/360",

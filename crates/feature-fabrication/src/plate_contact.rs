@@ -27,7 +27,7 @@
 use crate::{Refused, Result};
 use cad_values::Plane as SketchPlane;
 use solidcore_record::brep::Loop;
-use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along};
+use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along, segment_crossings};
 use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, planar_faces_on, plane_section_regions, regions_overlap};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -1268,8 +1268,5 @@ mod tests;
 
 /// The points where the lines or circles carrying `a` and `b` cross.
 fn seg_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
-    solidcore::prism::placement::crossings(&solidcore_convert::seg2(a), &solidcore_convert::seg2(b))
-        .into_iter()
-        .map(|c| Vec2::new(c.x, c.y))
-        .collect()
+    segment_crossings(a, b)
 }

@@ -182,11 +182,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              body that is sheet metal already as one sheet); or, with face?: [x,y,z] on a face or its name from model.faces, \
              and faces?: [more faces], those faces and every face a bend joins to them. No face is fixed. A cylinder or cone \
              is a roll at its own radius, and a bend modelled with its radius is a bend (pick it on its roll); every sharp \
-             edge between two faces of the sheet is cut open with the rule's gap but the `bends`; a ring of bends is refused; \
+             edge between two faces of the sheet is cut open with the rule's gap but the `bends`; a ring of bends that doesn't \
+             close (a tube's walls) is refused, one that does (strips bent alike, side by side between two panels) is not; \
              the faces' holes become cut-outs, but engrave?: [the walls and floor of a recess in a face] makes that recess a \
              pocket of the face's panel, as deep as its floor lies; panels whose material would overlap are refused, naming \
-             them; direction?: inside (default) | outside (the side of the faces the material lies on). The body becomes the \
-             folded sheet, and sheet.flat_pattern shows its flat",
+             them; direction?: inside (default) | outside (the side of the faces the material lies on). The folded sheet takes \
+             the body's place as a body of its own, named after the body, and sheet.flat_pattern shows its flat; \
+             keep_body?: bool (true: the body stays beside the sheet, which takes the next free name, `Block (2)`, so one body \
+             can be the template for several sheets; default false). Turning it off or on later never renames the sheet",
         ),
     CommandSpec::new("sheet.recognize", "Recognize Sheet Metal", crate::checked!("sheet.recognize", recognize)).begins_edit()
         .at("SHEET METAL", "CREATE")
@@ -1265,10 +1268,28 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let direction = material_side_of(p, cmd)?;
     let rule = rule_param(s, p, cmd)?;
+    let keep_body = match p.get("keep_body") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err(bad(cmd, "`keep_body` must be true or false")),
+    };
+    // The sheet is a body of its own, named after the body unless the body is kept: then the body
+    // keeps its name, and the sheet takes the next free one (`Block (2)`). Both are kept on the
+    // feature, so turning Keep Original Body off or on later never renames the sheet.
+    let mut named = None;
+    if keep_body && p.get("body_name").is_none() && p.get("body_names").is_none() {
+        let state = s.model.state();
+        let free = |n: &str| state.body(n).is_none() && !s.doc.reserved_body_names.contains(n);
+        let sheet = (2..10_000).map(|i| format!("{body} ({i})")).find(|n| free(n)).ok_or_else(|| bad(cmd, "no free body name for the sheet"))?;
+        let mut q = p.clone();
+        q["body_names"] = json!([sheet, body]);
+        named = Some(q);
+    }
+    let p = named.as_ref().unwrap_or(p);
     let (body, bends): (BodyName, Vec<Position>) = (BodyName(body), bends.into_iter().map(Position).collect());
     let kind = match picked.split_first() {
-        Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction },
-        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction },
+        Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body },
+        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body },
     };
     add_feature(s, p, kind)
 }
@@ -1754,10 +1775,11 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     }
     // Press-in hardware: what each mounting hole is for, where it is in the flat (as read).
     let hardware: Vec<FlatHardware> = sk
-        .hardware_holes()
+        .hardware_copies()
         .into_iter()
-        .map(|h| FlatHardware {
+        .map(|(h, copy)| FlatHardware {
             feature: h.feature,
+            copy,
             kind: kind_param(h.kind),
             thread: h.thread.clone(),
             length: h.length,

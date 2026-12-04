@@ -17,8 +17,11 @@
 //!
 //! The check judges a change by what it adds, so main's drift since a branch started never fails
 //! it (main gains references every hour; fixed numbers went stale before a PR reached a batch).
-//! The base is [`find_base`]: `git merge-base HEAD origin/main` (a pull request's CI merges it onto
-//! today's main and has origin/main; a merge batch's checks fetch it), else HEAD~1. Against it:
+//! The base is [`find_base`]: `git merge-base HEAD REF` with `layers --base REF` (as `cargo xtask ci
+//! --base REF` passes on, so a clone whose `origin` is a fork that is behind is judged against
+//! `upstream/main`, #22688), else `git merge-base HEAD origin/main` (a pull request's CI merges it
+//! onto today's main and has origin/main; a merge batch's checks fetch it), else HEAD~1. A `--base`
+//! git has no merge base with fails rather than falling back. Against it:
 //! - a crate's count above its count at the base FAILS, and the error lists the new references
 //!   (`file:line path`). The base count is taken in today's layout: a file that moves to another
 //!   crate takes its references with it;
@@ -249,19 +252,20 @@ pub enum Mode {
     Warn,
 }
 
-/// The base from what git knows: `merge_base` is `git merge-base HEAD origin/main`, `parent`
-/// is HEAD~1. A merge base other than HEAD is a branch's or a batch's fork point and gates. On
-/// main (`on_main`, or the merge base is HEAD itself) the run judges the last commit against its
-/// parent and only warns. Without a merge base, HEAD~1 is what a pull request's merge commit lands
-/// on. With neither, `None`: the allowlist is the baseline.
-pub fn pick_base(head: &str, merge_base: Option<&str>, parent: Option<&str>, on_main: bool) -> Option<Base> {
-    let base = |rev: &str, how: &str, mode| Some(Base { rev: rev.to_owned(), how: how.to_owned(), mode });
+/// The base from what git knows: `merge_base` is `git merge-base HEAD <against>` (`origin/main`
+/// unless `--base` names another ref), `parent` is HEAD~1. A merge base other than HEAD is a
+/// branch's or a batch's fork point and gates. On main (`on_main`, or the merge base is HEAD itself)
+/// the run judges the last commit against its parent and only warns. Without a merge base, HEAD~1
+/// is what a pull request's merge commit lands on. With neither, `None`: the allowlist is the
+/// baseline.
+pub fn pick_base(head: &str, merge_base: Option<&str>, parent: Option<&str>, on_main: bool, against: &str) -> Option<Base> {
+    let base = |rev: &str, how: String, mode| Some(Base { rev: rev.to_owned(), how, mode });
     match (merge_base, parent) {
-        (Some(mb), _) if mb != head && !on_main => base(mb, "merge base with origin/main", Mode::Gate),
-        (Some(mb), _) if mb != head => base(mb, "merge base with origin/main, on main", Mode::Warn),
-        (Some(_), Some(p)) => base(p, "HEAD~1, on main", Mode::Warn),
+        (Some(mb), _) if mb != head && !on_main => base(mb, format!("merge base with {against}"), Mode::Gate),
+        (Some(mb), _) if mb != head => base(mb, format!("merge base with {against}, on main"), Mode::Warn),
+        (Some(_), Some(p)) => base(p, "HEAD~1, on main".to_owned(), Mode::Warn),
         (Some(_), None) => None,
-        (None, Some(p)) => base(p, "HEAD~1", if on_main { Mode::Warn } else { Mode::Gate }),
+        (None, Some(p)) => base(p, "HEAD~1".to_owned(), if on_main { Mode::Warn } else { Mode::Gate }),
         (None, None) => None,
     }
 }
@@ -276,11 +280,29 @@ fn git_line(root: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 /// The base of the tree at `root` (see [`pick_base`]); `on_main` is set on main's own CI runs.
-pub fn find_base(root: &std::path::Path, on_main: bool) -> Option<Base> {
-    let head = git_line(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])?;
-    let merge_base = git_line(root, &["merge-base", "HEAD", "origin/main"]);
+/// `base_ref` is `--base REF`: the merge base with it, which must exist (#22688); without it,
+/// the merge base with origin/main, else HEAD~1.
+pub fn find_base(root: &std::path::Path, on_main: bool, base_ref: Option<&str>) -> Result<Option<Base>, String> {
+    let Some(head) = git_line(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) else { return Ok(None) };
     let parent = git_line(root, &["rev-parse", "--verify", "-q", "HEAD~1^{commit}"]);
-    pick_base(&head, merge_base.as_deref(), parent.as_deref(), on_main)
+    let against = base_ref.unwrap_or("origin/main");
+    let merge_base = git_line(root, &["merge-base", "HEAD", against]);
+    if merge_base.is_none() && base_ref.is_some() {
+        return Err(format!("layers: `git merge-base HEAD {against}` found no merge base: is `{against}` a commit git has (fetched)?"));
+    }
+    Ok(pick_base(&head, merge_base.as_deref(), parent.as_deref(), on_main, against))
+}
+
+/// `layers` arguments after the subcommand: `--base REF` names the base the kernel-coupling ratchet
+/// judges against (as `ci --base REF` passes it on); nothing else is taken.
+pub fn parse_base<'a>(args: &[&'a str]) -> Result<Option<&'a str>, String> {
+    const USAGE: &str = "usage: cargo xtask layers [--base REF]";
+    match args {
+        [] => Ok(None),
+        ["--base", r] => Ok(Some(r)),
+        ["--base"] => Err(format!("`--base` needs a ref\n{USAGE}")),
+        [a, ..] => Err(format!("unknown argument `{a}`\n{USAGE}")),
+    }
 }
 
 /// One Rust file that differs from the base: the crate it belongs to in today's layout (where its
@@ -495,6 +517,7 @@ mod tests {
         let crates = [
             krate("crates/doc", &["solidcore-record", "solidcore-ops", "serde"]),
             krate("crates/kernel", &["solidcore-ops"]),
+            krate("crates/smlib", &["solidcore"]),
             krate("crates/kernel-api", &["solidcore-record"]),
             krate("apps/solidcraft", &["solidcore-record"]),
             krate("crates/theme", &["serde"]),
@@ -617,16 +640,16 @@ mod tests {
     }
     #[test]
     fn the_base_is_the_merge_base_and_main_only_warns() {
-        let gate = pick_base("h", Some("mb"), Some("p"), false).unwrap();
+        let gate = pick_base("h", Some("mb"), Some("p"), false, "origin/main").unwrap();
         assert_eq!((gate.rev.as_str(), gate.mode), ("mb", Mode::Gate));
         // On main the merge base is HEAD: the last commit against its parent, warning only.
-        let main = pick_base("h", Some("h"), Some("p"), false).unwrap();
+        let main = pick_base("h", Some("h"), Some("p"), false, "origin/main").unwrap();
         assert_eq!((main.rev.as_str(), main.mode), ("p", Mode::Warn));
-        assert_eq!(pick_base("h", Some("mb"), Some("p"), true).unwrap().mode, Mode::Warn);
+        assert_eq!(pick_base("h", Some("mb"), Some("p"), true, "origin/main").unwrap().mode, Mode::Warn);
         // No origin/main: a pull request's merge commit lands on HEAD~1.
-        let pr = pick_base("h", None, Some("p"), false).unwrap();
+        let pr = pick_base("h", None, Some("p"), false, "origin/main").unwrap();
         assert_eq!((pr.rev.as_str(), pr.mode), ("p", Mode::Gate));
-        assert_eq!(pick_base("h", None, None, false), None);
+        assert_eq!(pick_base("h", None, None, false, "origin/main"), None);
     }
 
     fn site(file: &str, line: usize, path: &str) -> crate::solidcore_paths::Site {
@@ -711,10 +734,14 @@ mod tests {
         }
         /// The verdict `cargo xtask layers` reaches here, and the base it used.
         fn verdict(&self) -> (Option<Base>, Verdict) {
+            self.verdict_against(None)
+        }
+        /// The same with `layers --base REF`.
+        fn verdict_against(&self, base_ref: Option<&str>) -> (Option<Base>, Verdict) {
             let idents = vec!["solidcore".to_owned(), "solidcore_record".to_owned()];
             let all = crate::solidcore_paths::scan(&self.0, &idents, &[]).unwrap();
             let now = measure(&[krate("crates/a", &["solidcore-record"])], &crate::solidcore_paths::counts(&all));
-            match find_base(&self.0, false) {
+            match find_base(&self.0, false, base_ref).unwrap() {
                 Some(b) => {
                     let (files, manifests) = touched(&self.0, &b.rev, &idents, &all).unwrap();
                     (Some(b), judge(&now, &files, &manifests))
@@ -758,6 +785,37 @@ mod tests {
         assert!(v.errors.is_empty(), "{v:?}");
     }
 
+    /// A fork clone: `origin/main` is the fork's old main (M0), `upstream/main` has moved on (M1),
+    /// and the branch started from M1 adding nothing. Against origin/main main's drift counts as
+    /// the branch's; `--base upstream/main` judges only what the branch adds. A `--base` git has no
+    /// merge base with fails rather than falling back (#22688).
+    #[test]
+    fn in_git_base_names_the_ref_a_fork_clone_is_judged_against() {
+        let r = Repo::new("fork");
+        r.git(&["init", "-q", "-b", "main"]);
+        r.commit("M0");
+        r.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        r.write("crates/a/src/drift.rs", "use solidcore_record::{A, B};\nfn f(_: solidcore_record::C) {}\n");
+        r.commit("M1");
+        r.git(&["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+        r.git(&["checkout", "-q", "-b", "pr"]);
+        r.write("crates/a/src/pr.rs", "fn g() {}\n");
+        r.commit("the change");
+        let (stale, v) = r.verdict();
+        assert_eq!(stale.map(|b| b.how), Some("merge base with origin/main".to_owned()));
+        assert_eq!(v.errors.len(), 1, "main's drift counted against the fork's old main: {v:?}");
+        let (base, v) = r.verdict_against(Some("upstream/main"));
+        let base = base.unwrap();
+        assert_eq!((base.rev, base.how.as_str(), base.mode), (r.git(&["rev-parse", "upstream/main"]), "merge base with upstream/main", Mode::Gate));
+        assert!(v.errors.is_empty(), "{v:?}");
+        let e = find_base(&r.0, false, Some("no-such-ref-22688")).unwrap_err();
+        assert!(e.contains("no-such-ref-22688") && e.contains("no merge base"), "{e}");
+        assert_eq!(parse_base(&[]), Ok(None));
+        assert_eq!(parse_base(&["--base", "upstream/main"]), Ok(Some("upstream/main")));
+        assert!(parse_base(&["--base"]).is_err());
+        assert!(parse_base(&["--bse", "x"]).unwrap_err().contains("unknown argument `--bse`"));
+    }
+
     #[test]
     fn in_git_an_added_reference_fails_and_is_named() {
         let r = pr_onto_drifted_main("added", "fn g(_: solidcore_record::Vec3) {}\n");
@@ -775,7 +833,7 @@ mod tests {
     #[test]
     fn with_no_git_base_the_allowlist_is_the_baseline() {
         let r = Repo::new("nogit");
-        assert_eq!(find_base(&r.0, false), None);
+        assert_eq!(find_base(&r.0, false, None), Ok(None));
         assert!(r.verdict().1.errors.is_empty());
         r.write("crates/a/src/x.rs", "use solidcore_record::D;\n");
         let (base, v) = r.verdict();

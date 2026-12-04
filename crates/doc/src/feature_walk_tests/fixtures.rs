@@ -34,6 +34,19 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "frame_end_cap",
             json!({"type":"frame_end_cap","ends":[{"plane":plane("cap1"),"member":{"feature":7,"line":"l1"}}],"thickness":"cap.thickness","ratio":"cap.ratio","chamfer":"cap.chamfer","direction":"inward"}),
         ),
+        (
+            "frame_end_plate",
+            json!({"type":"frame_end_plate","mark":"EP-1",
+                "variant":{"profile":{"source":"library","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3}},"tilt":0.0,"axis":"y"},
+                "ends":[{"plane":plane("ep1"),"member":{"feature":7,"line":"l1"},"number":1}],
+                "plate":{"x0":"ep.x0","x1":"ep.x1","y0":"ep.y0","y1":"ep.y1","thickness":"ep.thickness","hole":"ep.hole","edge_limit":"ep.edge_limit",
+                    "chamfer":{"corner":"ep.corner","top":"ep.top","bottom":"ep.bottom","hole_top":"ep.hole_top","hole_bottom":"ep.hole_bottom"}},
+                "holes":[{"x":"ep.hole1.x","y":"ep.hole1.y"},{"x":"ep.hole2.x","y":"ep.hole2.y","vertical":true}],
+                "bolt":"ep.bolt","slot":"ep.slot",
+                "face":{"plate":{"x0":"fp.x0","x1":"fp.x1","y0":"fp.y0","y1":"fp.y1","thickness":"fp.thickness","hole":"fp.hole","edge_limit":"fp.edge_limit",
+                    "chamfer":{"corner":"fp.corner","top":"fp.top","bottom":"fp.bottom","hole_top":"fp.hole_top","hole_bottom":"fp.hole_bottom"}},"slot":"fp.slot"},
+                "direction":"inward"}),
+        ),
         ("frame_member_turn", json!({"type":"frame_member_turn","member":{"feature":7,"line":"l1"},"angle":"turn.angle"})),
         (
             "form",
@@ -92,6 +105,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "cone",
             json!({"type": "cone", "base": ["cone.x", "cone.y", "cone.z"], "radius": "cone.radius", "top_radius": "cone.top_radius", "height": "cone.height"}),
+        ),
+        (
+            "cone_references",
+            json!({"type": "cone", "base": o, "radius": "cone.radius", "top_radius": "cone.top_radius", "height": "cone.height",
+                "references": [{"edge": o, "distance": "cone.reference1"}, {"edge": o, "distance": "cone.reference2"}]}),
         ),
         ("combine", json!({"type": "combine", "target": "A", "tools": ["B"], "operation": "join"})),
         (
@@ -454,6 +472,9 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"to": p(4.0)}),
         "cylinder_references" => {
             json!({"references": [{"edge": p(11.0), "distance": "cyl.reference1"}, {"edge": p(12.0), "distance": "cyl.reference2"}]})
+        }
+        "cone_references" => {
+            json!({"references": [{"edge": p(11.0), "distance": "cone.reference1"}, {"edge": p(12.0), "distance": "cone.reference2"}]})
         }
         "hole_references" => {
             json!({"references": [{"edge": p(11.0), "distance": "hole.reference1"}, {"edge": p(12.0), "distance": "hole.reference2"}]})

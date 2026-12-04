@@ -4,13 +4,6 @@
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
-/// A unit vector along `a`, or `None` where its length is zero or not finite. Scales by the
-/// reciprocal and tests only finiteness and positivity: the wall's contact test is tuned to this.
-fn unit(a: Vec3) -> Option<Vec3> {
-    let n = a.length();
-    (n.is_finite() && n > 0.0).then(|| a * (1.0 / n))
-}
-
 /// The directions at the line where a plane touches a cylindrical wall.
 #[derive(Clone, Copy)]
 pub(super) struct WallFrame {
@@ -41,7 +34,7 @@ pub(super) fn wall_frame(normal: Vec3, w: Vec3, axis: Vec3, radius: f64, convex:
         }
         normal * if s < 0.0 { -1.0 } else { 1.0 }
     };
-    let radial = unit(radial)?;
+    let radial = radial.unit_by_reciprocal()?;
     let tangent = if convex { axis.cross(radial) } else { radial.cross(axis) };
     Some(WallFrame { radial, tangent })
 }
@@ -60,7 +53,7 @@ pub(super) fn angle_about(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: V
 /// # Errors
 /// When `axis` is zero or not finite.
 pub(super) fn line_along_axis(a: Vec3, b: Vec3, axis: Vec3, tol: f64) -> Result<bool, &'static str> {
-    let axis = unit(axis).ok_or("the axis is not a direction")?;
+    let axis = axis.unit_by_reciprocal().ok_or("the axis is not a direction")?;
     let d = b - a;
     Ok(d.cross(axis).length() <= 1e-7 * (1.0 + d.length()) + tol)
 }
@@ -69,7 +62,7 @@ pub(super) fn line_along_axis(a: Vec3, b: Vec3, axis: Vec3, tol: f64) -> Result<
 /// the wall of radius `r` round the axis through `o` (direction `axis`): the same radius, its
 /// plane square to the axis and its centre on it.
 pub(super) fn circle_round_axis(origin: Vec3, x_axis: Vec3, y_axis: Vec3, radius: f64, o: Vec3, axis: Vec3, r: f64) -> bool {
-    let (Some(axis), Some(z)) = (unit(axis), unit(x_axis.cross(y_axis))) else {
+    let (Some(axis), Some(z)) = (axis.unit_by_reciprocal(), x_axis.cross(y_axis).unit_by_reciprocal()) else {
         return false;
     };
     let c = origin - o;

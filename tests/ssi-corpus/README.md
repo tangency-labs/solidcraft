@@ -23,10 +23,10 @@ Each cites the paper in its `source` field.
 
 ## How the tests use it
 
-`solidcore/crates/solidcore-ops/tests/isolated/ssi_score/` is a Rust port of the corpus scorer (`scoring/score.py` and the
+`crates/smlib/tests/ssi_score/` is a Rust port of the corpus scorer (`scoring/score.py` and the
 distance helpers of `scoring/ssi_geom.py`). It takes a case and an engine result (sampled curves
 with `xyz`, `uv1`, `uv2`, both surfaces evaluated at the UV samples, the curve type; isolated
-points; the status; or a crash) and returns the verdict. `solidcore/crates/solidcore-ops/tests/isolated/ssi_corpus.rs` checks
+points; the status; or a crash) and returns the verdict. `crates/smlib/tests/ssi_corpus.rs` checks
 the scorer on every case, and, as an ignored test, its parity with the Python scorer on the raw
 runner outputs (see that file).
 

@@ -44,6 +44,12 @@ pub enum FindingKind {
     OutsideSheet,
     /// A view whose boundary shares paper area with another view on its sheet.
     OverlappingViews,
+    /// A feature control frame naming a datum letter no datum feature on the drawing has.
+    MissingDatum,
+    /// A feature control frame whose grammar the drawing's standard or its pick refuses.
+    InvalidFrame,
+    /// A datum feature whose letters another datum feature has too.
+    DuplicateDatum,
 }
 
 impl FindingKind {
@@ -61,6 +67,9 @@ impl FindingKind {
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
         FindingKind::OverlappingViews,
+        FindingKind::MissingDatum,
+        FindingKind::InvalidFrame,
+        FindingKind::DuplicateDatum,
     ];
 }
 
@@ -85,6 +94,8 @@ pub enum CheckedKind {
     /// A view's label: its id is the view's.
     ViewLabel,
     RevisionTag,
+    FeatureFrame,
+    DatumFeature,
 }
 
 /// The record a finding names.

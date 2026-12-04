@@ -1139,6 +1139,35 @@ pub(crate) fn face_notify_data(
     face3::notify(b, f, &mut env, None, operation, data)
 }
 
+/// [`face_notify_edit`] passed on to the uses of `loops` only ([`face3::notify_loops`]):
+/// for an edit of those loops alone, such as a loop moved onto or off the face.
+pub(crate) fn face_notify_edit_loops(
+    b: &mut Brep,
+    f: FaceId,
+    operation: NotifyOperation,
+    loops: &[LoopId],
+) -> Result<()> {
+    let mut records = crate::topology::topology::NotifyRecords::new();
+    let mut attributes = AttributeStore::default();
+    let key_of = |e: EntityRef| notify_ref(e);
+    let mut env = NotifyEnv {
+        records: &mut records,
+        attributes: &mut attributes,
+        context: None,
+        key_of: &key_of,
+    };
+    let this = notify_ref(EntityRef::Face(f));
+    face3::notify_loops(
+        b,
+        f,
+        &mut env,
+        None,
+        operation,
+        [Some(this), None, None],
+        Some(loops),
+    )
+}
+
 /// [`face_notify_edit`] for a face notified under the identity `this` (the caller's
 /// `this` pointer, which is the notification's first data argument).
 pub(crate) fn face_notify_as(

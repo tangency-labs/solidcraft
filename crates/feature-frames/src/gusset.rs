@@ -131,15 +131,6 @@ pub fn chain(segs: Vec<Seg2>, tolerance: f64) -> Result<Loop2> {
     Ok(Loop2 { segs: out })
 }
 
-fn finite2(p: Vec2) -> bool {
-    p.x.is_finite() && p.y.is_finite()
-}
-fn polar(t: f64) -> Vec2 {
-    Vec2::new(t.cos(), t.sin())
-}
-fn angle(p: Vec2) -> f64 {
-    p.y.atan2(p.x)
-}
 fn seg_ends(s: &Seg2) -> (Vec2, Vec2) {
     (s.start(), s.end())
 }
@@ -158,7 +149,7 @@ fn bezier_form(s: &Seg2) -> Result<Option<Vec<(Vec2, f64)>>> {
         }
         Seg2::Line { .. } | Seg2::Arc { .. } => return Ok(None),
     };
-    if control.iter().any(|(p, w)| !finite2(*p) || !w.is_finite() || *w <= 0.) {
+    if control.iter().any(|(p, w)| !p.is_finite() || !w.is_finite() || *w <= 0.) {
         return Err(invalid("gusset support edge has a non-finite point or a weight that isn't positive"));
     }
     Ok(Some(control))
@@ -177,10 +168,10 @@ pub fn seg_extent(s: &Seg2, e: Vec2) -> Result<(f64, f64)> {
         Seg2::Line { .. } => {}
         Seg2::Arc { center, radius, start, sweep } => {
             let (t0, t1) = if *sweep >= 0. { (*start, start + sweep) } else { (start + sweep, *start) };
-            for extreme in [angle(e), angle(e) + std::f64::consts::PI] {
+            for extreme in [e.angle(), e.angle() + std::f64::consts::PI] {
                 let turns = ((t0 - extreme) / std::f64::consts::TAU).ceil();
                 if extreme + turns * std::f64::consts::TAU <= t1 {
-                    let v = (*center + polar(extreme) * *radius).dot(e);
+                    let v = (*center + Vec2::from_angle(extreme) * *radius).dot(e);
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
@@ -286,11 +277,6 @@ fn contact(face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2
     })
 }
 
-fn unit(v: Vec3) -> Option<Vec3> {
-    let length = v.length();
-    (length > 1e-9 && length.is_finite()).then(|| v / length)
-}
-
 /// Construct the profile and exact contact strips; ops checks each strip's remaining area.
 pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
     let Dimensions { leg1: l1, leg2: l2, thickness: t, relief: r, clip: c, offset } = d;
@@ -309,9 +295,9 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     if !denom.is_finite() || denom < 1e-8 {
         return Err(invalid("gusset supports must not be parallel or nearly parallel"));
     }
-    let direction = unit(n1.cross(n2)).ok_or_else(|| invalid("gusset joint has no direction"))?;
-    let u = unit(n2 - n1 * dot).ok_or_else(|| invalid("gusset first leg is degenerate"))?;
-    let v = unit(n1 - n2 * dot).ok_or_else(|| invalid("gusset second leg is degenerate"))?;
+    let direction = n1.cross(n2).normalized().ok_or_else(|| invalid("gusset joint has no direction"))?;
+    let u = (n2 - n1 * dot).normalized().ok_or_else(|| invalid("gusset first leg is degenerate"))?;
+    let v = (n1 - n2 * dot).normalized().ok_or_else(|| invalid("gusset second leg is degenerate"))?;
     let (h1, h2) = (n1.dot(ao), n2.dot(bo));
     let mut origin = n1 * ((h1 - dot * h2) / denom) + n2 * ((h2 - dot * h1) / denom);
     let (ia, ib) = (a.interval(direction)?, b.interval(direction)?);
@@ -329,9 +315,9 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
         Placement::Negative => (-t, 0.0),
     };
     let contacts = [contact(a, origin, u, direction, [r, l1 - c], [start, end])?, contact(b, origin, v, direction, [r, l2 - c], [start, end])?];
-    let x = unit(u).ok_or_else(|| invalid("gusset plane is degenerate"))?;
-    let n = unit(x.cross(direction.cross(u))).ok_or_else(|| invalid("gusset plane is degenerate"))?;
-    let y = unit(n.cross(x)).ok_or_else(|| invalid("gusset plane is degenerate"))?;
+    let x = u.normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
+    let n = x.cross(direction.cross(u)).normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
+    let y = n.cross(x).normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let plane = Plane { origin, x, y };
     let (p1, p2) = (u * l1, v * l2);
     let diagonal = p2 - p1;

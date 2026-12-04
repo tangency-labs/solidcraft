@@ -20,6 +20,12 @@ fn refused(why: PathRefusal) -> PathFailure {
     PathFailure::Refused { why, words: why.to_string() }
 }
 
+/// `f` run as the kernel call `frame_member`, as the kernel's own calls are guarded: a refusal is
+/// that call's failure (its failure code names `FrameMember`), and a panic in `f` its error.
+fn guarded<T>(f: impl FnOnce() -> Result<T, PathFailure>) -> Result<T, PathFailure> {
+    solidcraft_kernel::runtime::guarded_refusable("frame_member", "FrameMember", f).map_err(|e| PathFailure::Failed(e.to_string()))?
+}
+
 fn piece(data: &PieceData) -> Result<stock::Piece, PathFailure> {
     stock::Piece::from_data(data).map_err(refused)
 }
@@ -38,59 +44,61 @@ fn member(data: &MemberData) -> Result<trim::Member, MemberRefusal> {
 
 /// One finite straight piece of stock from `a` to `b`.
 pub fn stock_line(a: Vec3, b: Vec3) -> Result<PieceData, PathFailure> {
-    made(stock::line(a, b))
+    guarded(|| made(stock::line(a, b)))
 }
 
 /// One open spatial arc from `a` to `b` on the circle of `center`, unit `normal` and `radius`.
 pub fn stock_spatial_arc(a: Vec3, b: Vec3, center: Vec3, normal: Vec3, radius: f64) -> Result<PieceData, PathFailure> {
-    made(stock::spatial_arc(a, b, center, normal, radius))
+    guarded(|| made(stock::spatial_arc(a, b, center, normal, radius)))
 }
 
 /// A sketch line or arc on `plane`, placed in world coordinates.
 pub fn stock_planar(plane: &Plane, segment: &Seg2) -> Result<PieceData, PathFailure> {
-    made(stock::planar(plane, segment))
+    guarded(|| made(stock::planar(plane, segment)))
 }
 
 /// The line from `start` to `end` over its parameter `interval`.
 pub fn stock_retained_line(start: Vec3, end: Vec3, interval: [f64; 2]) -> Result<PieceData, PathFailure> {
-    made(stock::retained_line(start, end, interval))
+    guarded(|| made(stock::retained_line(start, end, interval)))
 }
 
 /// The length of `piece` when it is a line; `None` for a bend.
 pub fn stock_line_length(piece_data: &PieceData) -> Result<Option<f64>, PathFailure> {
-    Ok(piece(piece_data)?.line_length())
+    guarded(|| Ok(piece(piece_data)?.line_length()))
 }
 
 /// `pieces` turned as needed to run along one open tangent chain in the order given; unchanged
 /// on a refusal.
 pub fn orient_stock(path: &mut [PieceData]) -> Result<(), PathFailure> {
-    let mut oriented = pieces(path)?;
-    stock::orient(&mut oriented).map_err(refused)?;
-    for (d, p) in path.iter_mut().zip(oriented) {
-        *d = p.data();
-    }
-    Ok(())
+    guarded(|| {
+        let mut oriented = pieces(path)?;
+        stock::orient(&mut oriented).map_err(refused)?;
+        for (d, p) in path.iter_mut().zip(oriented) {
+            *d = p.data();
+        }
+        Ok(())
+    })
 }
 
 /// A section's axes for a member along `direction`, y as near world up as it can be, turned by
 /// `turn` about the path.
 pub fn member_axes(direction: Vec3, turn: f64) -> Result<Option<(Vec3, Vec3)>, PathFailure> {
-    Ok(stock::member_axes(direction, turn))
+    guarded(|| Ok(stock::member_axes(direction, turn)))
 }
 
 /// The section plane at the start of `first`, anchored at `at` and turned by `turn`.
 pub fn stock_section_plane(first: &PieceData, at: Vec2, turn: f64) -> Result<Plane, PathFailure> {
-    stock::section_plane(&piece(first)?, at, turn).map_err(refused)
+    guarded(|| stock::section_plane(&piece(first)?, at, turn).map_err(refused))
 }
 
 /// The section planes at both ends of `path`, using the sweep's transported frame.
 pub fn stock_terminal_planes(path: &[PieceData], at: Vec2, turn: f64) -> Result<[Plane; 2], PathFailure> {
-    stock::terminal_planes(&pieces(path)?, at, turn).map_err(refused)
+    guarded(|| stock::terminal_planes(&pieces(path)?, at, turn).map_err(refused))
 }
 
 /// Whether `region`, anchored at `at` and turned by `turn`, clears every bend of `path`.
 pub fn check_bend_clearance(path: &[PieceData], region: &Region2, at: Vec2, turn: f64) -> Result<(), PathFailure> {
-    stock::check_bend_clearance(&pieces(path)?, region, at, turn).map_err(refused)
+    guarded(|| stock::check_bend_clearance(&pieces(path)?, region, at, turn).map_err(refused))
 }
 
 /// The member along the line from `start` to `end`, its section in `section` with the box

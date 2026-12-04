@@ -16,6 +16,7 @@ pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod export;
 mod first_sheet;
+pub(crate) mod gdt;
 pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;
@@ -33,6 +34,7 @@ pub struct State {
     options: Option<Tool>,
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
+    gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
     export: Option<export::ExportForm>,
@@ -100,6 +102,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.options = None;
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
+        app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.dimension = None;
@@ -315,6 +318,16 @@ pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
 
+/// Whether a GD&T tool or editor is open: it takes the sheet's clicks while it picks or places.
+pub(crate) fn gdt_takes_clicks(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_))) && gdt::takes_clicks(app)
+}
+
+/// Whether a GD&T tool or editor is open.
+pub(crate) fn gdt_open(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_)))
+}
+
 pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
@@ -400,6 +413,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
             Some("dimension")
         } else if drawing.notes.by_id(object).is_some() {
             Some("note")
+        } else if drawing.feature_frame(object).is_some() {
+            Some("feature_frame")
+        } else if drawing.datum_feature(object).is_some() {
+            Some("datum_feature")
         } else {
             None
         }
@@ -452,6 +469,8 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.view.projected.planned" => "drawing.view.projected",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
+        "drawing.gdt" => "drawing.gdt.frame.add",
+        "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
         command => command,
     };
@@ -465,6 +484,14 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.view.base" | "drawing.view.base.planned" => {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
+        }
+        "drawing.gdt" => {
+            gdt::start(app, gdt::Kind::Frame, None);
+            app.drawing_workspace.options = Tool::for_command(id);
+        }
+        "drawing.datum" => {
+            gdt::start(app, gdt::Kind::Datum, None);
+            app.drawing_workspace.options = Tool::for_command(id);
         }
         _ => app.drawing_workspace.options = Tool::for_command(id),
     }
@@ -614,6 +641,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => ("drawing.dimension.edit", "dimension"),
         "note" => ("drawing.note.edit", "note"),
         "parts_list" => ("drawing.table.edit", "table"),
+        "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
+        "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
@@ -622,6 +651,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => drawing.dimension(object).is_some(),
         "note" => drawing.notes.by_id(object).is_some(),
         "parts_list" => drawing.tables.by_id(object).is_some(),
+        "feature_frame" => drawing.feature_frame(object).is_some(),
+        "datum_feature" => drawing.datum_feature(object).is_some(),
         _ => false,
     };
     if !exists {
@@ -639,9 +670,16 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
+        "feature_frame" => Tool::Gdt(Some(object)),
+        "datum_feature" => Tool::Datum(Some(object)),
         _ => return,
     };
     close_panel(app);
+    match tool {
+        Tool::Gdt(_) => gdt::start(app, gdt::Kind::Frame, Some(object)),
+        Tool::Datum(_) => gdt::start(app, gdt::Kind::Datum, Some(object)),
+        _ => {}
+    }
     app.drawing_workspace.options = Some(tool);
 }
 
@@ -1351,6 +1389,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
+    } else if let Some(Tool::Gdt(_) | Tool::Datum(_)) = app.drawing_workspace.options {
+        gdt::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
         if panels::view_editor(app, ui, view) {
             close_panel(app);
@@ -1370,7 +1410,12 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        panels::tool_body(app, ui, tool);
+        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
+            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
+            if let Err(error) = app.session.execute(command, &params) {
+                app.set_status(error.to_string(), true);
+            }
+        }
         if panels::footer(ui, tool) {
             close_panel(app);
         }
@@ -1911,6 +1956,38 @@ mod tests {
         assert_eq!(drawn(&h, right), (Exploded::Assembled, None), "the projected view follows its parent");
     }
 
+    /// A view of a folded sheet metal part lists its press-in hardware holes in its panel, as a flat pattern
+    /// view does: a click adds the callout on the hole's edge, as one undo step.
+    #[test]
+    fn a_model_views_panel_adds_a_hardware_callout() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+        h.app.run("sheet.manage_rules", rule).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+        h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+        h.app.run("sheet.hardware", json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "FLUSH NUT M5"})).unwrap();
+        h.frames(2);
+        let notes = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().notes.len();
+        assert_eq!(notes(&h), 1, "the click added the callout");
+        h.step(&json!({"key":"Z", "cmd": true})).unwrap();
+        h.settle();
+        assert_eq!(notes(&h), 0, "one undo step takes it away");
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
@@ -1925,6 +2002,8 @@ mod tests {
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
+            ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
+            ("DRAWING ANNOTATE", "drawing.datum", Tool::Datum(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING REVIEW", "drawing.export", Tool::Export),
         ] {

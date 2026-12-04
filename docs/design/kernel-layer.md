@@ -279,6 +279,9 @@ Each comes later as its own `OpKind`, once v1 is measured:
 - **Direct edit and repair:** delete, remove, copy and reverse faces; `repair` and
   `heal_tolerance_defects`.
 - **Record services that measure slow:** classification, distance and rays.
+- **Swept volume of a solid:** `Modelling::swept_volume`, a body carried along a slide, a turn
+  or a screw (`SolidMotion`). It is in the interface already; solidcore builds it and the other
+  backends refuse it until they do, so it is not routed yet.
 
 ### The trait
 
@@ -444,6 +447,18 @@ Each conversion is counted per call site, so the rig shows what each stage still
 - **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
   kernel. If it is one feature's maths on plain values, it goes in that feature's crate. If it is
   plain-value maths the kernel needs too, it goes in the neutral crate.
+- **Three cases the rule decides, so nobody decides them again (owner, 2026-12-02):**
+  - **A dome is a kernel operation.** It builds a face over a body's own face, on that face's
+    surface and boundary, so it computes on a body. It lives in solidcore behind a general
+    entry, and the plastic feature calls it; the feature keeps what it chooses (which face, how
+    high).
+  - **A weld bead is a blend.** Its face is set by its two legs on two faces of a body, as a
+    round's is by its radius, so its construction is solidcore's blend code, reached through the
+    interface's foot blend entries. The weld feature keeps what is the feature's: weld symbol
+    marks, lengths and spacing, and which edges get a bead.
+  - **Mesh reconstruction is a feature.** Recognising a mechanical part in a mesh and choosing
+    what to rebuild it as is `crates/feature-mesh-fit`'s. It is not a kernel operation and not
+    an interface family; the kernel only builds the bodies it asks for.
 
 #### The neutral crate: `cad-values` (amendment, 2026-12-01)
 
@@ -995,9 +1010,11 @@ takes those faces as built and never refuses them for want of a proof. One query
 same one that checks a body: `HeldBody::check(faces, rigor)` gives the body's `Validity` and, with
 `Rigor::Certified`, each asked face's certainty after its proof (`Proved` within its stated bound,
 `Checked` within a looser one, `Unchecked` not proved). The router's `Body::prove` asks it of a
-held body and runs solidcore's proof for its own; an export, a check of the bodies on request
-(`diagnostics.validation` with `prove`) and a feature that fails fast and is run again certified
-call it. Nothing is refused for an unproved face: it is kept as built, and reported.
+held body and runs solidcore's proof for its own; a check of the bodies on request
+(`diagnostics.validation` with `prove`), a feature that fails fast and is run again certified,
+and a STEP export of a design with the setting on call it. With the setting off, an export
+writes the bodies as built, unproved, as other CAD programs write theirs. Nothing is refused for
+an unproved face: it is kept as built, and reported.
 
 ### The per-feature background check (#21689)
 

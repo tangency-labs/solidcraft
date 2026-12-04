@@ -3,7 +3,7 @@
 //! records, then made into bodies from those records alone. Records from a file are hostile: a
 //! broken one fails its import with the reason, never a panic.
 
-use super::super::{IDENTITY, StepNode, step_import};
+use super::super::{IDENTITY, StepMetadata, StepNode, step_import};
 use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_import, records_noted, records_text};
 use crate::measure;
 use solidcore_record::brep::{self, Brep};
@@ -11,7 +11,7 @@ use solidcore_record::brep::{self, Brep};
 /// The records the STEP reader assembles from `text`, kept as an import.
 fn kept(text: &str) -> ImportRecords {
     let ex = solidcore_step::p21::parse(text).unwrap();
-    let read = solidcore_step::topology::read_solids_with(&ex, &solidcore_ops::isolated::pcurves::SmlibImportTrims);
+    let read = solidcore_step::topology::read_solids_with(&ex, &solidcraft_smlib::pcurves::SmlibImportTrims);
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     let bodies: Vec<RecordBody> = read
         .solids
@@ -34,6 +34,7 @@ fn kept(text: &str) -> ImportRecords {
     let tree = vec![StepNode {
         name: "part".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..bodies.len()).collect(),
         items: Vec::new(),
         left_out: Vec::new(),
@@ -370,7 +371,7 @@ fn coarse_accuracy_import(record: &Brep, accuracy: f64, spline_top: Option<usize
         // reader constructs pcurves from those edges, as in the STEP unit regression.
         ex.entities.get_mut(&written.faces[top]).unwrap().records[0].params[2] = Param::Ref(surface);
     }
-    let read = solidcore_step::topology::read_solids_with(&ex, &solidcore_ops::isolated::pcurves::SmlibTrims);
+    let read = solidcore_step::topology::read_solids_with(&ex, &solidcraft_smlib::pcurves::SmlibTrims);
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     assert_eq!(read.solids.len(), 1);
     let solid = read.solids.into_iter().next().unwrap();
@@ -591,6 +592,7 @@ fn parallel_records_import_preserves_order_geometry_copies_and_placements() {
     let tree = vec![StepNode {
         name: "Asm".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..8).collect(),
         items: Vec::new(),
         left_out: Vec::new(),
@@ -759,6 +761,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
     combined.tree.push(StepNode {
         name: "assembly".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: indices,
         items: Vec::new(),
         left_out: Vec::new(),

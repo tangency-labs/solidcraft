@@ -30,6 +30,10 @@ name = "boolean"
 path = "tests/boolean.rs"
 
 [[test]]
+name = "develop"
+path = "tests/develop.rs"
+
+[[test]]
 name = "fixes"
 path = "tests/fixes.rs"
 
@@ -45,11 +49,6 @@ path = "tests/issue_3045_round_at_plate_arc_end.rs"
 name = "round_between_crossing_cylinders"
 path = "tests/round_between_crossing_cylinders.rs"
 
-# The isolated calls' SSI corpus (tests/ssi-corpus at the repository root) and its scorer.
-[[test]]
-name = "ssi_corpus"
-path = "tests/isolated/ssi_corpus.rs"
-
 # Layers §3: ops sits on the kernel, the record and the conversion only.
 [dependencies]
 solidcore = { path = "../solidcore" }
@@ -57,9 +56,6 @@ solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
 serde = { version = "1", features = ["derive"] }
-# The isolated calls log a refused record and write a failure's dump as JSON.
-log = "0.4"
-serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [features]
 # Each ops call's kernel profile (`session::profiled`): the kernel's profiler (solidcore's
@@ -70,6 +66,7 @@ profile = ["solidcore/profile"]
 # (tests/kernel_cases.rs) and by the unit tests' corpus cases (src/test_corpus.rs).
 [dev-dependencies]
 flate2 = "1.1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

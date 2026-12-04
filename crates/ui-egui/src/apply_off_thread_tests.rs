@@ -104,6 +104,61 @@ fn cancel_while_computing_applies_nothing() {
 }
 
 #[test]
+fn applying_a_rectangular_hole_pattern_after_skipping_a_copy_finishes_on_the_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":90,"width":60,"height":8,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,10,8],"diameter":8,"depth":8,"name":"Seed hole"})).unwrap();
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"features":["Seed hole"],"dir1":[1,0,0],"count1":3,"spacing1":20,"dir2":[0,1,0],"count2":2,"spacing2":20,"name":"Grid"}),
+        )
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature":"Grid"}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[49,30,0],"distance":185}));
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"pattern:instance:3"}})).unwrap();
+    let skips = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(skips, [3]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    let faces = h.app.run("model.faces", json!({"body":"Plate"})).unwrap();
+    let bores = faces["faces"].as_array().unwrap().iter().filter(|face| face.get("cylinder").is_some_and(|c| !c.is_null())).count();
+    assert_eq!(bores, 5);
+}
+
+#[test]
+fn a_pattern_marker_cannot_change_the_copies_after_ok() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Copies", "skip": [3]}))
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature": "Copies"}));
+    h.settle();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(dialog.pattern_skip_active());
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, dialog), [3]);
+
+    let _finish = hold_result(&mut h, false);
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [3]);
+
+    h.app.applying = None;
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [2, 3]);
+}
+
+#[test]
 fn removing_the_edited_feature_discards_its_pending_result() {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -173,6 +228,33 @@ fn switching_tabs_cancels_the_transaction_without_changing_either_document() {
     assert!(std::sync::Arc::ptr_eq(&other_doc, &h.app.session.doc));
     crate::documents::switch(&mut h.app, 0);
     assert!(std::sync::Arc::ptr_eq(&original, &h.app.session.doc));
+}
+
+/// With "Keep dialogs and tools open when switching designs", a switch while OK computes still
+/// cancels the feature, but Parameters and Design Properties stay with their design, with what
+/// was typed in them: they hold no part of the feature (#26352).
+#[test]
+fn switching_tabs_while_ok_computes_keeps_parameters_and_design_properties_with_the_preference() {
+    let mut h = square_on_a_block();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    crate::params_dialog::open(&mut h.app);
+    h.app.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+    crate::design_properties::open(&mut h.app);
+    *h.app.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert!(progress.is_cancelled(), "the feature still computing is cancelled");
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(h.app.params.is_none() && h.app.design_properties.is_none(), "both windows stay with the first design");
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.dialog.is_none(), "the cancelled feature's dialog does not come back");
+    let held = h.app.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+    assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+    let typed = h.app.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+    assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
 }
 
 /// #2929: the feature must not appear in the frame OK starts computing in. The window thread

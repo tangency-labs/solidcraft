@@ -62,10 +62,11 @@ use crate::bspline::{self, MAX_DEGREE};
 use crate::outline::{Outline, Piece, Point, distance, less_gap, rotated};
 use crate::teeth_error::{FIT_DISTANCE, TeethFailure, Why};
 use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
-use cad_values::MAX_BEZIER_CTRL;
+use cad_values::{MAX_BEZIER_CTRL, Vec2};
 use solidcraft_kernel::affine::solve_banded;
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
 use solidcraft_math::interval::{gamma, next_up};
+use solidcraft_math::prelude::*;
 
 /// The degree [`fitted`] uses: cubic, as CAD kernels most often hold their curves.
 pub const DEFAULT_DEGREE: usize = 3;
@@ -235,35 +236,14 @@ pub(crate) fn fit_typed(outline: &Outline, tolerance: f64, degree: usize) -> Res
 // Joins and mirror images
 // -------------------------------------------------------------------------------------------------
 
-/// A point mirrored across the x axis.
-pub(super) fn mirror([x, y]: Point) -> Point {
-    [x, -y]
-}
-
 /// Whether two end directions ask the same of a spline: both free, or both given and the same to
 /// rounding.
 pub(super) fn same_direction(a: Option<Point>, b: Option<Point>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] > 0.0 && angle_between(a, b) < 1e-9,
+        (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] > 0.0 && Vec2::from(a).angle_between(Vec2::from(b)) < 1e-9,
         _ => false,
     }
-}
-
-/// A direction of length one, if it has a finite length above nothing.
-pub(super) fn unit([x, y]: Point) -> Option<Point> {
-    let length = x.hypot(y);
-    if length > 0.0 && length.is_finite() { Some([x / length, y / length]) } else { None }
-}
-
-/// `a - b`.
-pub(super) fn difference(a: Point, b: Point) -> Point {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-/// The angle between two directions, 0 to pi.
-pub(super) fn angle_between(a: Point, b: Point) -> f64 {
-    (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).abs()
 }
 
 /// One side of a join: the direction of travel there, whether it is exact, the join's point, and
@@ -287,19 +267,24 @@ impl Side {
     }
 }
 
+/// A point mirrored across the x axis.
+pub(super) fn mirror([x, y]: Point) -> Point {
+    [x, -y]
+}
+
 /// The direction of travel at the start of a run of points `p0, p1, p2`, from the parabola through
 /// them.
 pub(super) fn leaving(p0: Point, p1: Point, p2: Option<Point>) -> Option<Point> {
     let h1 = distance(p0, p1);
     let Some(p2) = p2 else {
-        return unit(difference(p1, p0));
+        return (Vec2::from(p1) - Vec2::from(p0)).unit_above(0.0).map(Point::from);
     };
     let h2 = distance(p1, p2);
     if !(h1 > 0.0 && h2 > 0.0) {
-        return unit(difference(p1, p0));
+        return (Vec2::from(p1) - Vec2::from(p0)).unit_above(0.0).map(Point::from);
     }
     let (a, b, c) = (-(2.0 * h1 + h2) / (h1 * (h1 + h2)), (h1 + h2) / (h1 * h2), -h1 / (h2 * (h1 + h2)));
-    unit([a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]])
+    Vec2::from([a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]]).unit_above(0.0).map(Point::from)
 }
 
 /// The side of `piece` at its start or its end, the direction always the direction of travel.
@@ -312,7 +297,9 @@ pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
             let at = if at_end { piece.end()? } else { piece.start()? };
             if *radius > 0.0 && *sweep != 0.0 { exact([-angle.sin() * s, angle.cos() * s], at) } else { None }
         }
-        Piece::Line { from, to, .. } => exact(unit(difference(*to, *from))?, if at_end { *to } else { *from }),
+        Piece::Line { from, to, .. } => {
+            exact((Vec2::from(*to) - Vec2::from(*from)).unit_above(0.0).map(Point::from)?, if at_end { *to } else { *from })
+        }
         Piece::Spline { control, .. } => {
             let (first, rest): (Point, Vec<Point>) = if at_end {
                 (*control.last()?, control.iter().rev().skip(1).copied().collect())
@@ -320,7 +307,7 @@ pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
                 (*control.first()?, control.iter().skip(1).copied().collect())
             };
             let other = rest.into_iter().find(|&p| p != first)?;
-            let away = unit(difference(other, first))?;
+            let away = (Vec2::from(other) - Vec2::from(first)).unit_above(0.0).map(Point::from)?;
             exact(if at_end { [-away[0], -away[1]] } else { away }, first)
         }
         Piece::Curve { points, .. } => {
@@ -342,7 +329,7 @@ pub(super) fn join_directions(outline: &Outline) -> Vec<Option<Point>> {
         .map(|i| {
             let before = side(tooth.get(i)?, true)?;
             let after = if i + 1 < count { side(tooth.get(i + 1)?, false)? } else { side(tooth.first()?, false)?.turned(outline.pitch_angle()) };
-            if !(angle_between(before.direction, after.direction) < SMOOTH_JOIN) {
+            if !(Vec2::from(before.direction).angle_between(Vec2::from(after.direction)) < SMOOTH_JOIN) {
                 return None;
             }
             if before.exact {
@@ -365,7 +352,7 @@ pub(super) fn join_directions(outline: &Outline) -> Vec<Option<Point>> {
                 w0 * (before.at[0] - p_before[0]) + w1 * (p_after[0] - before.at[0]),
                 w0 * (before.at[1] - p_before[1]) + w1 * (p_after[1] - before.at[1]),
             ];
-            unit(d).or(Some(before.direction))
+            Vec2::from(d).unit_above(0.0).map(Point::from).or(Some(before.direction))
         })
         .collect()
 }

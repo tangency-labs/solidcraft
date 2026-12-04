@@ -198,42 +198,6 @@ pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
     kernel().face_form_turns(record.faces.get(face)?)
 }
 
-/// How far face `face` of `body` rises along `axis` (a unit vector) above the plane through
-/// `foot` normal to `axis`, inside the cylinder of `radius` about the line through `foot` along
-/// `axis`. `face_normal` is the face's outward unit normal at `foot`; `tolerance` the model's
-/// length tolerance. `None` where the face is not reached.
-///
-/// # Errors
-/// The kernel's refusal: a face the body does not have, a body it cannot read, a failed query.
-pub fn face_rise_in_cylinder(
-    body: &crate::Body,
-    face: usize,
-    foot: [f64; 3],
-    face_normal: [f64; 3],
-    axis: [f64; 3],
-    radius: f64,
-    tolerance: f64,
-) -> Result<Option<f64>, QueryRefused> {
-    kernel().face_rise_in_cylinder(body, face, foot, face_normal, axis, radius, tolerance)
-}
-
-/// Where a ray from `origin` along `direction` re-enters `body`'s material after leaving it: the
-/// lowest such height among samples within `reach` of the ray's line, heights in `[0, top]`;
-/// `slack` is the separation a sample must clear. `None` where no sample re-enters.
-///
-/// # Errors
-/// The kernel's refusal: a body it cannot read, a failed ray or classification.
-pub fn material_reentry_along(
-    body: &crate::Body,
-    origin: [f64; 3],
-    direction: [f64; 3],
-    reach: f64,
-    top: f64,
-    slack: f64,
-) -> Result<Option<f64>, QueryRefused> {
-    kernel().material_reentry_along(body, origin, direction, reach, top, slack)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

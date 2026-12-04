@@ -31,7 +31,10 @@ pub(crate) use projection::Part;
 pub(crate) use projection::Path;
 pub(crate) use projection::View;
 pub(crate) use projection::clip;
+pub(crate) use scene::Index;
 pub(crate) use scene::drawing;
+pub(crate) use scene::drawing_from;
+pub(crate) use scene::index;
 
 /// Why a view's lines weren't made, as what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

@@ -346,8 +346,16 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
         None => {
             // SMLib numbers the moved body's faces afresh: each face's source and paint follow it
             // by the history (a face whose origin is not known keeps no source; with no history
-            // the paint stays as it was).
-            let placed = transformed(body, &m)?;
+            // the paint stays as it was). A mirror image of planes and splines is the record
+            // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
+            // any face made again (which took minutes for a sheet of a few thousand faces).
+            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
+                Some(part) => {
+                    let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
+                    Body::from_record(part.brep)?.with_history(history, &[body])?
+                }
+                None => transformed(body, &m)?,
+            };
             let origin: Vec<Option<usize>> = (0..placed.face_count()).map(|f| moved_from(placed.history(), f)).collect();
             let sources = sources.map(|s| std::sync::Arc::new(origin.iter().map(|o| o.and_then(|j| s.get(j).cloned().flatten())).collect()));
             let paint = body.paint().cloned().map(|mut p| {
@@ -379,7 +387,7 @@ fn moved_from(history: Option<&History>, f: usize) -> Option<usize> {
 
 /// `body` moved by a matrix that is not a rigid motion, in SMLib, its history from SMLib's tags.
 fn transformed(body: &Body, m: &[[f64; 4]; 4]) -> Result<Body> {
-    let failed = |what: &str, e: solidcore_ops::isolated::Error| KernelError::smlib(format!("SMLib transform: {what}"), e);
+    let failed = |what: &str, e: solidcraft_smlib::Error| KernelError::smlib(format!("SMLib transform: {what}"), e);
     let (handle, order) = crate::native::smlib_body_ordered(body)?;
     let moved = handle.tagged(0).map_err(|e| failed("tag", e))?.transformed(m).map_err(|e| failed("operation", e))?;
     let (result, result_order) = crate::native::body_from_smlib_ordered(&moved)?;

@@ -134,6 +134,19 @@ fn caught_but_refusal(result: Result<()>) -> Result<Result<()>> {
 
 /// [`failure`] keeping `cause`, the error of the stage that failed (guide rule 6, #13790):
 /// the same operation, phrase and status.
+/// (not the fork's, solidcraft#25137) Whether `e`, or an error it was caused by, is a rail's
+/// trim whose ends passed each other ([`BlendFailure::RailEndsCross`]).
+fn rail_ends_crossed(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(e) = at {
+        if matches!(e.blend_failure(), Some(BlendFailure::RailEndsCross { .. })) {
+            return true;
+        }
+        at = e.cause();
+    }
+    false
+}
+
 fn failure_after(cause: SolidError) -> SolidError {
     keeping_cause(failure(), cause)
 }
@@ -692,6 +705,9 @@ pub struct FilletExecutive<O> {
     /// [`crate::blend::fillet_corner::p3::FilletCorner::mitre`] is set), two by two, in
     /// corner order.
     pub mitred_edges: Vec<O>,
+    /// Edges whose ends must stay in the same overflow pass. One section runs
+    /// past the other's corner and would change its end boundary if built first.
+    pub overflow_end_pairs: Vec<[O; 2]>,
     /// `m_vFanSplitPoints` (the fork's, WR-665, tangency-labs/smlib@e418750; cleared by
     /// `JoinBlendedVertexFans` and when `SetFilletParameters` changes the target, kept
     /// across another preparation of the same target, which the fork clears): where a blended edge's vertex the body touches itself at
@@ -2163,6 +2179,24 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         Ok(None)
     }
 
+    /// Not the fork's (tangency-labs/solidcraft#3462):
+    /// `session::fit_size::end_short_of_its_face` on `corner` (`executive`'s): at an End left
+    /// to the global merge, the size past which its rail stops short of its face, where the end
+    /// face runs on smoothly into a face rising over the rail's line; with the blended edge.
+    /// `None` by default, and where that does not apply. Only a live session has corners to
+    /// judge.
+    ///
+    /// # Errors
+    /// The judging's own errors.
+    fn creation_end_short_of_its_face(
+        &mut self,
+        _k: &Kernel,
+        _corner: O,
+        _executive: &FilletExecutive<O>,
+    ) -> Result<Option<(f64, O)>> {
+        Ok(None)
+    }
+
     /// The fork's `sm_BlendAddsMaterial` then `SmFilletSolver::BandCutsThePart`
     /// (tangency-labs/smlib#79 862971f, e568e45, aac4288) on this solver: `None` for a
     /// concave blend (one that adds material) or one that keeps the part whole; otherwise
@@ -2811,16 +2845,20 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
     }
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` for `solver` (WR-631,
     /// tangency-labs/smlib `a307480`): whether its fillet's
-    /// end section at each Nx1 end lies on its end face.
+    /// end section at each Nx1 end lies on its end face. An accessor may also name
+    /// the other blended edge whose corner a convex planar section runs past; the
+    /// session does so only in an overflow-first call and for exactly one such edge,
+    /// every other accessor names none.
     ///
     /// # Errors
-    /// [`SolidError::Unported`] without live context; the classification's errors.
+    /// [`SolidError::Unported`] without live context; the classification's errors and
+    /// those of the topology lookups for the other edge.
     fn geometry_end_sections_fit(
         &mut self,
         k: &mut Kernel,
         solver: O,
         executive: &FilletExecutive<O>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<O>)> {
         let _ = (k, solver, executive);
         Err(SolidError::unported(
             "SmFilletSolver::EndSectionsFitTheirFaces (fork)",
@@ -2922,8 +2960,11 @@ where
         k: &mut Kernel,
         solver: O,
         _executive: &FilletExecutive<O>,
-    ) -> Result<bool> {
-        ExecutiveAccess::solver_end_sections_fit(self, k, solver)
+    ) -> Result<(bool, Option<O>)> {
+        Ok((
+            ExecutiveAccess::solver_end_sections_fit(self, k, solver)?,
+            None,
+        ))
     }
     fn geometry_faces_outlast(&mut self, k: &mut Kernel, solvers: &[O]) -> Result<bool> {
         ExecutiveAccess::solvers_faces_outlast(self, k, solvers)
@@ -3151,6 +3192,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
             if let Err(stage) = caught(access.geometry_calculate(k, solver, self))? {
+                // Not upstream (#18506): a round refused as larger than its faces where its
+                // trace found no point (noted with `FilletErrorType::NoRoom` by the access)
+                // keeps that refusal
+                if self.error.code == FilletErrorType::NoRoom as i32
+                    && matches!(stage.blend_failure(), Some(BlendFailure::NoRoom(_)))
+                {
+                    return Err(failure_after(stage));
+                }
                 return self.record_solver_failure(
                     access.geometry_edge(solver)?,
                     10,
@@ -3216,6 +3265,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut rolls_over = false;
         let mut wraps = false;
         let mut overflowing = Vec::new();
+        let mut overflow_end_pairs = Vec::new();
         // #20314: the overflowing rounds that are plain cliffs (they take material off, their
         // overflow neither bounded by a continued cliff nor a concave crash)
         let mut cliff_rounds = Vec::new();
@@ -3233,7 +3283,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             // the fork's tangency-labs/smlib@a307480: an end section that runs off its end
             // face overflows it the same way
-            let mut end_fit = judged.fit && access.geometry_end_sections_fit(k, solver, self)?;
+            let (mut end_fit, end_partner) = if judged.fit {
+                access.geometry_end_sections_fit(k, solver, self)?
+            } else {
+                (false, None)
+            };
             if judged.fit && end_fit && !continued {
                 continue;
             }
@@ -3241,11 +3295,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // the fork's (WR-634): the edges of the blends that overflow
             if let Some(edge) = access.geometry_overflow_edge(solver)? {
                 overflowing.push(edge);
+                if let Some(partner) = end_partner {
+                    overflow_end_pairs.push([edge, partner]);
+                }
             }
             let adds_material = access.geometry_blend_adds_material(k, solver)?;
             takes_overflow |= !adds_material;
             if adds_material && !judged.fit {
-                end_fit = access.geometry_end_sections_fit(k, solver, self)?;
+                end_fit = access.geometry_end_sections_fit(k, solver, self)?.0;
             }
             let bounded_cliff = continued && judged.fit && end_fit;
             let crashes = !bounded_cliff
@@ -3317,6 +3374,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 && !round_into_material)
         {
             self.overflow_edges = overflowing;
+            self.overflow_end_pairs = overflow_end_pairs;
             // The fork's (tangency-labs/smlib@9ba2b12): two blends mitred at a face's
             // concave corner meet in their mitre, each run on past the corner: one corner
             // of the two, built with both, whichever overflows.
@@ -3675,6 +3733,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.error.edge = Some(edge);
             return refused;
         }
+        // (not the fork's, solidcraft#25137) no corner past its face, but the corners at the
+        // blend's two ends cut its rail back past each other: no room, with the fit the access
+        // noted where the corners give one (`BlendFailure::RailEndsCross`)
+        if rail_ends_crossed(&failed) {
+            let refused = self.record_no_room(
+                NoRoomReason::CornersTakeWholeEdge,
+                "Fillet Error: the blend's corners take the whole of its edge: where they cut its rail back, the rail's ends pass each other (the blend is larger than its edge allows)",
+            );
+            self.error.edge = Some(edge);
+            return refused;
+        }
         Err(failed)
     }
 
@@ -3749,6 +3818,57 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             return Ok(Some(refused));
         }
         Ok(None)
+    }
+
+    /// Not the fork's (tangency-labs/solidcraft#3462): with the global merge to cut an End,
+    /// an End whose rail stops short of its face
+    /// ([`BrepCreationAccess::creation_end_short_of_its_face`]) leaves that face uncut, and the
+    /// merge's trim leaks. An end across the end face and the face it runs on into is not built
+    /// yet: the least such bound is open (at it the rail ends at the side edge's far end), and
+    /// the blend is refused as larger than its faces ([`NoRoomReason::RailLeavesFace`]), naming
+    /// it less the fit margin.
+    ///
+    /// # Errors
+    /// The refusal; those of the sizing.
+    fn refuse_end_short_of_its_face(
+        &mut self,
+        k: &Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+    ) -> Result<()> {
+        if !self.options.global_merge {
+            return Ok(());
+        }
+        let mut least: Option<(f64, O)> = None;
+        let mut c = 0;
+        while let Some(corner) = self.corners.get(c).copied() {
+            c += 1;
+            if let Some((bound, edge)) = access.creation_end_short_of_its_face(k, corner, self)? {
+                if least.is_none_or(|(l, _)| bound < l) {
+                    least = Some((bound, edge));
+                }
+            }
+        }
+        let Some((bound, edge)) = least else {
+            return Ok(());
+        };
+        let mut index = 0;
+        while let Some(solver) = self.solvers.get(index).copied() {
+            index += 1;
+            if access.geometry_edge(solver)? != edge {
+                continue;
+            }
+            self.note_open_fit(access, true, bound, FitKind::Radius, solver)?;
+            if self.fit_radius < 0.0 {
+                return Ok(());
+            }
+            let refused = self.record_no_room(
+                NoRoomReason::RailLeavesFace,
+                "Fillet Error: the round's contact line runs past the end of its end face's edge, where the end face runs on smoothly into a face that rises over it, and an end across both faces is not built yet (the blend is larger than the faces allow)",
+            );
+            self.error.edge = Some(edge);
+            return refused;
+        }
+        Ok(())
     }
 
     /// Not the fork's (#15767): a constant round whose rail rolled over a smooth edge of its
@@ -4930,6 +5050,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.refuse_overlapping_bands(k, access)?;
             self.ease_set_back_sections(k, access)?;
             self.calculate_corner_edges(k, access)?;
+            self.refuse_end_short_of_its_face(k, access)?;
             if let Err(failed) = self.trim_solver_rails(k, access) {
                 return self.refuse_corner_past_its_face(k, access, failed);
             }

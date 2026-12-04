@@ -5,7 +5,7 @@
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind, Probes};
 
-pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad};
+pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -210,29 +210,6 @@ pub fn zone_tolerance_for_size(size: f64) -> f64 {
     }
 }
 
-/// A proved lower bound, at most 0, of `(p - at) . (dx, dy)` over the outer outline of `region`:
-/// the control hulls of its segments and the supporting circles of its arcs, in outward-rounded
-/// interval arithmetic.
-///
-/// # Errors
-/// The kernel's refusal: a number not finite, or a segment the bound does not cover.
-pub fn region_inward_bound(region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.region_inward_bound(region, at, dx, dy),
-    }
-}
-
-/// As [`region_inward_bound`] along the direction `(x . radial, y . radial)`, each dot product
-/// taken in interval arithmetic so the bound holds for the rounding of its components.
-///
-/// # Errors
-/// As [`region_inward_bound`].
-pub fn region_inward_bound_dotted(region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.region_inward_bound_dotted(region, at, x, y, radial),
-    }
-}
-
 /// How far the box from `min` to `max` reaches from `origin` along `direction`, `[low,
 /// high]`.
 pub fn span_along(min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused> {
@@ -386,9 +363,18 @@ pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, 
 
 /// The signed area of the closed loop `lp` with the bound the kernel proves on its rounding. A
 /// malformed segment is refused, in the kernel's words.
-pub fn loop_signed_area(lp: &Loop2) -> Result<LoopArea, AffineRefused> {
+pub fn loop_signed_area(lp: &Loop2) -> Result<SignedArea, AffineRefused> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.loop_signed_area(lp),
+    }
+}
+
+/// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's own
+/// parameter), as the kernel evaluates the segment: a point that is no number for a malformed
+/// segment.
+pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.segment_point(seg, t),
     }
 }
 
@@ -414,6 +400,24 @@ pub fn points_along_segment(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<
 pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.segment_distance(seg, p),
+    }
+}
+
+/// The points where the lines or circles carrying `a` and `b` cross: none for parallel
+/// lines or circles that miss, two for a line through a circle or two circles that meet in
+/// two places.
+pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.segment_crossings(a, b),
+    }
+}
+
+/// The least distance between the closed loops `a` and `b` (in one frame): zero where they
+/// cross or touch within `tolerance`. `None` for a loop of other than lines and arcs, an
+/// empty or oversized loop, or a `tolerance` that is not positive and finite.
+pub fn loop_distance(a: &Loop2, b: &Loop2, tolerance: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_distance(a, b, tolerance),
     }
 }
 
@@ -478,6 +482,18 @@ mod tests {
         assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(AffineRefused(words)));
         let words = ops::chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0).unwrap_err().to_string();
         assert_eq!(chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0), Err(AffineRefused(words)));
+        // a loop's exact area and a segment's point are solidcore's, its refusal in its words
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0)]);
+        let area = prism::loop_area(&square).unwrap();
+        assert_eq!(loop_signed_area(&square), Ok(SignedArea { value: area.value, bound: area.bound }));
+        assert_eq!(loop_signed_area(&square).unwrap().sign(), Some(true));
+        let bad = Loop2 { segs: vec![Seg2::Arc { center: c, radius: f64::NAN, start: 0.0, sweep: 1.0 }] };
+        let words = prism::loop_area(&bad).unwrap_err().to_string();
+        assert_eq!(loop_signed_area(&bad), Err(AffineRefused(words)));
+        let arc = Seg2::Arc { center: c, radius: 2.0, start: 0.0, sweep: std::f64::consts::PI };
+        assert_eq!(segment_point(&arc, 0.5), prism::segment_point(&arc, 0.5));
+        let cubic = Seg2::Cubic { p0: c, p1: s, p2: e, p3: Vec2::new(1.0, 1.0) };
+        assert_eq!(segment_point(&cubic, 0.25), prism::segment_point(&cubic, 0.25));
         // the axis queries' refusals keep their kinds
         let id = ops::translation([0.0; 3]).unwrap();
         let flat = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -490,6 +506,18 @@ mod tests {
             square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
             Ok(ops::square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]).unwrap())
         );
+    }
+
+    #[test]
+    fn routed_segment_crossings_and_loop_distance_are_solidcores() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        assert_eq!(segment_crossings(&line((0.0, 0.0), (2.0, 2.0)), &line((0.0, 2.0), (2.0, 0.0))), vec![Vec2::new(1.0, 1.0)]);
+        assert!(segment_crossings(&line((0.0, 0.0), (1.0, 0.0)), &line((0.0, 1.0), (1.0, 1.0))).is_empty());
+        let square = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 1.0, 0.0), Vec2::new(x + 1.0, 1.0), Vec2::new(x, 1.0)]);
+        let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
+        assert!((gap - 2.0).abs() < 1e-9, "{gap}");
+        assert_eq!(loop_distance(&square(0.0), &square(3.0), 1e-9), prism::loop_distance(&square(0.0), &square(3.0), 1e-9));
+        assert_eq!(loop_distance(&square(0.0), &square(3.0), 0.0), None);
     }
 
     #[test]

@@ -159,6 +159,8 @@ mod stretch_cvs;
 mod sweep;
 #[path = "../sweep_upright.rs"]
 mod sweep_upright;
+#[path = "../swept_volume.rs"]
+mod swept_volume;
 #[path = "../tangent_chain.rs"]
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
@@ -167,6 +169,8 @@ mod tangent_rollover;
 mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
+#[path = "../tube_smb_round_trip.rs"]
+mod tube_smb_round_trip;
 #[path = "../turn_over.rs"]
 mod turn_over;
 #[path = "../turns_about.rs"]

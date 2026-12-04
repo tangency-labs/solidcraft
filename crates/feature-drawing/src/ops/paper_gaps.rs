@@ -9,7 +9,7 @@ pub fn straight_length(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 /// Whether a line's endpoints project to distinct points in the given view plane.
-pub fn projected_endpoints_are_distinct(basis: solidcore_record::Plane, ends: [solidcore_record::Vec3; 2]) -> bool {
+pub fn projected_endpoints_are_distinct(basis: cad_values::Plane, ends: [cad_values::Vec3; 2]) -> bool {
     crate::paper_gaps::projected_endpoints_are_distinct(basis.origin.into(), [basis.x.into(), basis.y.into()], ends.map(Into::into))
 }
 

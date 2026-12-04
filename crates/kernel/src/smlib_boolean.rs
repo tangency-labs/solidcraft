@@ -10,7 +10,7 @@
 pub(crate) use smlib::{boolean as smlib_boolean, union_all as smlib_union_all};
 
 mod smlib {
-    use solidcore_ops::isolated::{BooleanOp, CheckLevel};
+    use solidcraft_smlib::{BooleanOp, CheckLevel};
 
     use crate::body::Body;
     use crate::history::History;
@@ -25,10 +25,10 @@ mod smlib {
 
     /// An operand in SMLib, with where each of its faces and edges is in the body's order: the
     /// body's own form, shared, or one made for the operation. The operations only read it.
-    type Operand = (std::sync::Arc<solidcore_ops::isolated::Brep>, Option<solidcore_ops::isolated::history::Order>);
+    type Operand = (std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>);
 
     /// A form made for the operation as an [`Operand`].
-    fn made((brep, order): (solidcore_ops::isolated::Brep, Option<solidcore_ops::isolated::history::Order>)) -> Operand {
+    fn made((brep, order): (solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)) -> Operand {
         (std::sync::Arc::new(brep), order)
     }
 
@@ -72,7 +72,7 @@ mod smlib {
             let Some(r) = sa.boolean_tagged(&sb, kind).map_err(|e| failed("operation", e))? else { return Ok(None) };
             (r, Some((sa, sb)))
         } else {
-            let taken = |s: &mut Option<std::sync::Arc<solidcore_ops::isolated::Brep>>| match s.take().map(std::sync::Arc::try_unwrap) {
+            let taken = |s: &mut Option<std::sync::Arc<solidcraft_smlib::Brep>>| match s.take().map(std::sync::Arc::try_unwrap) {
                 Some(Ok(owned)) => Some(Err(owned)),
                 Some(Err(shared)) => {
                     *s = Some(shared);
@@ -92,7 +92,7 @@ mod smlib {
                 (None, Some(shared)) => Ok(shared),
                 (None, None) => return Err(KernelError::Internal("SMLib boolean: an operand went missing".into())),
             };
-            let first = solidcore_ops::isolated::Brep::boolean_tagged_owned(a_in, b_in, kind);
+            let first = solidcraft_smlib::Brep::boolean_tagged_owned(a_in, b_in, kind);
             let outcome = match first {
                 Ok(r) => Ok(r),
                 Err(ref err)
@@ -100,7 +100,7 @@ mod smlib {
                         && (ka.is_none() || kb.is_none())
                         && matches!(
                             err,
-                            solidcore_ops::isolated::Error::Solidcore(msg)
+                            solidcraft_smlib::Error::Solidcore(msg)
                                 if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
                         ) =>
                 {
@@ -115,7 +115,7 @@ mod smlib {
                     match (retry_a, retry_b) {
                         (Ok(ra), Ok(rb)) => match ra.boolean_tagged(&rb, kind) {
                             ok @ Ok(Some(_)) => ok,
-                            Err(e @ solidcore_ops::isolated::Error::Cancelled(_)) => Err(e),
+                            Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(e),
                             _ => first,
                         },
                         _ => first,
@@ -145,8 +145,8 @@ mod smlib {
     /// The union of `bodies` in one SMLib call, each tagged as its own operand, checked once:
     /// the result's history is over `bodies` in order. At least one body.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
-        if bodies.len() > solidcore_ops::isolated::MAX_UNION_BREPS {
-            return Err(KernelError::Invalid(format!("a union takes at most {} bodies", solidcore_ops::isolated::MAX_UNION_BREPS)));
+        if bodies.len() > solidcraft_smlib::MAX_UNION_BREPS {
+            return Err(KernelError::Invalid(format!("a union takes at most {} bodies", solidcraft_smlib::MAX_UNION_BREPS)));
         }
         let mut shared = Vec::with_capacity(bodies.len());
         for body in bodies {
@@ -182,9 +182,9 @@ mod smlib {
                 v
             });
         }
-        let operand_refs: Vec<&solidcore_ops::isolated::Brep> = operands.iter().map(|s| &**s).collect();
+        let operand_refs: Vec<&solidcraft_smlib::Brep> = operands.iter().map(|s| &**s).collect();
         // The operands tagged each as its own and united, the tagged copies consumed (solidcore#3359).
-        let r = solidcore_ops::isolated::Brep::union_all_tagged(&operand_refs).map_err(|e| failed("operation", e))?;
+        let r = solidcraft_smlib::Brep::union_all_tagged(&operand_refs).map_err(|e| failed("operation", e))?;
         let step = crate::validation::step();
         let (body, or) = body_from_smlib_ordered(&r)?;
         if step == Step::Check {
@@ -208,7 +208,7 @@ mod smlib {
 
     /// An error when SMLib's check refuses `record` as [`Body::smlib`] imports it (for a
     /// non-manifold result, already the separate solids export split it into; #22138).
-    fn checked_decoded(record: &solidcore_record::brep::Brep, operands: &[&solidcore_ops::isolated::Brep]) -> Result<()> {
+    fn checked_decoded(record: &solidcore_record::brep::Brep, operands: &[&solidcraft_smlib::Brep]) -> Result<()> {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", record)? else {
             return Ok(());
         };

@@ -36,11 +36,11 @@ pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod faces;
 pub mod foot_blend;
 pub mod hatch;
 pub mod held;
 pub mod lines;
-pub mod mesh;
 pub mod modelling;
 pub mod planar;
 pub mod points;
@@ -56,9 +56,9 @@ pub mod tessellate;
 pub mod threads;
 pub mod topology;
 
-pub use affine::{Affine, AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad, SquareFaceLevel};
+pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use curves::{CurveRefused, CurveSample, Curves};
-pub use developables::{Developables, FlatMap, FlatRefusal};
+pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
@@ -69,7 +69,6 @@ pub use held::{
     HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
 };
 pub use lines::Lines;
-pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
@@ -157,8 +156,6 @@ pub enum OpKind {
     Affine,
     /// Curves queried and splines fitted ([`Curves`]).
     Curves,
-    /// Source meshes rebuilt as solids ([`Meshes`]).
-    Mesh,
     /// Developable surfaces laid flat, and curves carried into the flat by proved cubic pieces
     /// ([`Developables`]).
     Developables,
@@ -207,7 +204,6 @@ impl OpKind {
         OpKind::Projection,
         OpKind::Affine,
         OpKind::Curves,
-        OpKind::Mesh,
         OpKind::Developables,
         OpKind::Threads,
         OpKind::Dxf,
@@ -245,7 +241,6 @@ impl OpKind {
             OpKind::Projection => "projection",
             OpKind::Affine => "affine",
             OpKind::Curves => "curves",
-            OpKind::Mesh => "mesh",
             OpKind::Developables => "developables",
             OpKind::Threads => "threads",
             OpKind::Dxf => "dxf",

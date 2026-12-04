@@ -46,10 +46,10 @@ pub struct MassMeasure {
 }
 
 /// The relative accuracy SMLib integrates at: the finest the C API takes
-/// ([`solidcore_ops::isolated::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
+/// ([`solidcraft_smlib::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
 /// kernel's integration directly because SmApiBrepComputeMassProperties clamps to [1e-4, 1e-1],
 /// which leaves curved faces off by 1e-5 to 1e-3; asking 1e-4 here threw that away.
-const ACCURACY: f64 = solidcore_ops::isolated::MEASURE_ACCURACY;
+const ACCURACY: f64 = solidcraft_smlib::MEASURE_ACCURACY;
 
 /// Measure a body. A B-rep body's volume, area and centre are SMLib's, integrated on its exact
 /// surfaces over its material regions (a sheet's: its faces' area and their centre, volume 0),
@@ -238,6 +238,15 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
     let (o, x, y) = (plane.origin, plane.x, plane.y);
     ops.levels_along([o.x, o.y, o.z], [x.x, x.y, x.z], [y.x, y.y, y.z])
         .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
+}
+
+/// [`levels_along`] the plane through `at` square to `dir`: how far `b` reaches along `dir`, measured
+/// from `at`. Refused when `dir` is not a direction.
+pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]> {
+    use solidcraft_geom::PlaneGeom;
+    let plane = solidcore_record::Plane::from_normal(at, dir)
+        .ok_or_else(|| crate::KernelError::Invalid("the reach along a direction needs a direction that is not zero".into()))?;
+    levels_along(b, &plane)
 }
 
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own

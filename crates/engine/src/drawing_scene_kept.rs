@@ -114,13 +114,14 @@ pub(super) fn from_file(d: &Drawing, filed: &solidcraft_io::FiledSheet) -> Kept 
             owners: None,
             why: saved.why,
             hatches: Vec::new(),
+            chord_mm: Some(super::view_chord_mm(&view)),
         };
         let shows = Some(Arc::new(SourceKey(shows)));
         // With its own choices alone: the file doesn't say what the design hid, so a view that shows
         // only what the design shows is drawn again before its lines are current.
         let view = DrawnView::own(view);
         let pixels = saved.pictures.into_iter().filter_map(|picture| filed_pixels(&drawn, picture)).collect();
-        Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels }))
+        Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels, retold: false }))
     };
     Kept { views: solidcraft_io::sheet_views(filed).into_iter().filter_map(kept).collect(), ..Kept::default() }
 }

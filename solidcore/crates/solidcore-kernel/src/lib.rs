@@ -59,7 +59,6 @@ pub mod hlr;
 pub mod intersect;
 pub mod line_split;
 pub mod mass;
-pub mod mesh_reconstruction;
 pub mod mesh_reduce;
 pub mod nurbs;
 pub mod offset;

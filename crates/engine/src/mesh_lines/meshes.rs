@@ -48,6 +48,7 @@ impl EdgeClip {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Placement {
     pub mesh: usize,
     pub transform: Mat,
@@ -64,6 +65,7 @@ pub(crate) struct Placement {
     /// A reference part: its lines merge apart from the model's, as both are drawn.
     pub reference: bool,
 }
+#[derive(Clone)]
 pub(crate) struct Scene {
     pub meshes: Vec<Arc<Mesh>>,
     pub placements: Vec<Placement>,

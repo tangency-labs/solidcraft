@@ -32,7 +32,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("canvas.to_sketch", "Ca
         "canvas?: id or name (default: the last canvas); name?: the new sketch's name. Traces the canvas image (dark drawing on a light background, ",
         "or the reverse) into a new sketch on the canvas plane, lying exactly on the image: lines, splines and holes. ",
         "at?: [x, y] a point on the canvas plane (mm), or a list of such points; given, only the region joined to each point whose colour is within ",
-        "tolerance of the colour there is traced, the regions of all the points together as one sketch; tolerance?: colour difference 0-100 (default 20), with at"
+        "tolerance of the colour there is traced, the regions of all the points together as one sketch; tolerance?: colour difference 0-100 (default 20), with at. ",
+        "regions?: [{at: [x, y], tolerance: 0-100}, ...] (1-64 regions) traces regions with independent tolerances; cannot be combined with at or tolerance"
     ))];
 
 const WORK_RES: u32 = 512;
@@ -117,10 +118,10 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Vec2::new(center.x + u * cos - v * sin, center.y + u * sin + v * cos)
     };
     let (ink, threshold) = match region {
-        Some((points, tolerance)) => {
+        Some(regions) => {
             // The regions of all the points, together: a pixel is in when any region has it.
             let mut mask = vec![0.0; w * h];
-            for at in points {
+            for (at, tolerance) in regions {
                 let (px, py) = inv(at).ok_or_else(|| bad(cmd, "`at` is not on the canvas plane's image"))?;
                 let (x, y) = (px.floor(), py.floor());
                 if !(x >= 0.0 && y >= 0.0 && x < wf && y < hf) {
@@ -146,7 +147,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if loops.is_empty() {
         return Err(bad(
             cmd,
-            if p.get("at").is_some_and(|v| !v.is_null()) {
+            if p.get("at").is_some_and(|v| !v.is_null()) || p.get("regions").is_some_and(|v| !v.is_null()) {
                 "no outline found for that region (it is too small; raise the tolerance or pick a larger shape)"
             } else {
                 "no outline found in the image (it needs a drawing that stands out from its background)"
@@ -212,9 +213,32 @@ struct Loaded {
     rgb: Vec<[f64; 3]>,
 }
 
-/// `at` (a point, or a list of points) and `tolerance` as given: `None` without `at`; refused
-/// when either cannot be read.
-fn region_params(p: &Value, cmd: &str) -> Result<Option<(Vec<Vec2>, f64)>> {
+/// Independent `regions`, or legacy `at` points sharing `tolerance`: `None` without a pick.
+/// Refused when the forms are mixed or a region cannot be read.
+fn region_params(p: &Value, cmd: &str) -> Result<Option<Vec<(Vec2, f64)>>> {
+    if let Some(regions) = p.get("regions").filter(|v| !v.is_null()) {
+        if ["at", "tolerance"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "`regions` cannot be combined with `at` or `tolerance`"));
+        }
+        let list = regions
+            .as_array()
+            .filter(|list| !list.is_empty() && list.len() <= MAX_REGIONS)
+            .ok_or_else(|| bad(cmd, format!("`regions` takes 1 to {MAX_REGIONS} regions")))?;
+        return list
+            .iter()
+            .map(|region| {
+                let at =
+                    region.get("at").and_then(crate::params::vec2).ok_or_else(|| bad(cmd, "each region needs an `at` point [x, y] of numbers"))?;
+                let tolerance = region
+                    .get("tolerance")
+                    .and_then(Value::as_f64)
+                    .filter(|t| (0.0..=100.0).contains(t))
+                    .ok_or_else(|| bad(cmd, "each region needs a `tolerance` number from 0 to 100"))?;
+                Ok((at, tolerance))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some);
+    }
     let tolerance = match p.get("tolerance") {
         None | Some(Value::Null) => DEFAULT_TOLERANCE,
         Some(v) => v.as_f64().filter(|t| (0.0..=100.0).contains(t)).ok_or_else(|| bad(cmd, "`tolerance` must be a number from 0 to 100"))?,
@@ -234,7 +258,7 @@ fn region_params(p: &Value, cmd: &str) -> Result<Option<(Vec<Vec2>, f64)>> {
             }
         },
     };
-    Ok(Some((points, tolerance)))
+    Ok(Some(points.into_iter().map(|at| (at, tolerance)).collect()))
 }
 
 /// 1.0 for the pixels joined (4-way) to `seed` whose colour is within `tolerance` percent of the
@@ -855,6 +879,63 @@ mod tests {
     }
 
     #[test]
+    fn regions_keep_independent_tolerances_and_share_one_sketch() {
+        let mut s = placed();
+        let before = s.doc.features.len();
+        let r = s
+            .execute(
+                "canvas.to_sketch",
+                &json!({"regions": [
+                    {"at": at(75.0, 50.0), "tolerance": 0},
+                    {"at": at(150.0, 50.0), "tolerance": 20}
+                ]}),
+            )
+            .unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(2), Some(1)), "{r}");
+        assert_eq!(s.doc.features.len(), before + 1);
+        let r = s
+            .execute(
+                "canvas.to_sketch",
+                &json!({"regions": [
+                    {"at": at(75.0, 50.0), "tolerance": 20},
+                    {"at": at(150.0, 50.0), "tolerance": 0}
+                ]}),
+            )
+            .unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(2), Some(0)), "{r}");
+        let legacy = s.execute("canvas.to_sketch", &json!({"at": [at(75.0, 50.0), at(150.0, 50.0)], "tolerance": 20})).unwrap();
+        assert_eq!(areas(&s, &r), areas(&s, &legacy));
+    }
+
+    /// The new input form keeps the old tracing policy and does not rewrite saved sketches.
+    #[test]
+    fn equal_region_tolerances_keep_legacy_geometry_and_saved_sketches() {
+        let mut s = placed();
+        let legacy = s.execute("canvas.to_sketch", &json!({"at": [at(75.0, 50.0), at(150.0, 50.0)], "tolerance": 20})).unwrap();
+        let old_id = legacy["sketch"].as_u64().unwrap();
+        let old_kind = serde_json::to_value(&s.doc.feature(old_id).unwrap().kind).unwrap();
+        let old_areas = areas(&s, &legacy);
+        let independent = s
+            .execute(
+                "canvas.to_sketch",
+                &json!({"regions": [
+                    {"at": at(75.0, 50.0), "tolerance": 20},
+                    {"at": at(150.0, 50.0), "tolerance": 20}
+                ]}),
+            )
+            .unwrap();
+        for field in ["curves", "outlines", "holes"] {
+            assert_eq!(legacy[field], independent[field], "{field}");
+        }
+        assert_eq!(old_areas, areas(&s, &independent));
+        assert_eq!(old_kind, serde_json::to_value(&s.doc.feature(old_id).unwrap().kind).unwrap());
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(old_kind, serde_json::to_value(&reopened.doc.feature(old_id).unwrap().kind).unwrap());
+        assert_eq!(old_areas, areas(&reopened, &legacy));
+        assert_eq!(areas(&s, &independent), areas(&reopened, &independent));
+    }
+
+    #[test]
     fn touching_picked_regions_make_one_outline() {
         let mut s = placed();
         // At tolerance 0 the bright ring and the darker centre are two regions that touch:
@@ -948,6 +1029,30 @@ mod tests {
             let _ = s.execute("canvas.to_sketch", &p);
         }
         assert!(s.active_sketch.is_none());
+    }
+
+    #[test]
+    fn independent_regions_keep_legacy_defaults_and_refuse_mixed_forms() {
+        let cmd = "canvas.to_sketch";
+        let legacy = super::region_params(&json!({"at": [[1, 2], [3, 4]]}), cmd).unwrap().unwrap();
+        let independent =
+            super::region_params(&json!({"regions": [{"at": [1, 2], "tolerance": 20}, {"at": [3, 4], "tolerance": 20}]}), cmd).unwrap().unwrap();
+        assert_eq!(legacy, independent);
+        assert!(super::region_params(&json!({"regions": null}), cmd).unwrap().is_none());
+        for p in [
+            json!({"regions": []}),
+            json!({"regions": vec![json!({"at": [1, 2], "tolerance": 20}); 65]}),
+            json!({"regions": [{"at": [1, 2]}]}),
+            json!({"regions": [{"at": [1], "tolerance": 20}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": -1}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": 101}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": "high"}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": 20}], "at": [1, 2]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": 20}], "tolerance": 20}),
+        ] {
+            assert!(super::region_params(&p, cmd).is_err(), "{p}");
+        }
+        assert_eq!(super::WORK_RES, 512);
     }
 
     /// A PNG header declaring a 100 000 x 100 000 image (no pixel data) is refused from its

@@ -121,3 +121,42 @@ fn emboss_reports_kept_trimmed_and_profile_faces() {
         }
     }
 }
+
+/// #25861: a dome replaces only the picked face, so every other face of the body is reported as
+/// kept from its original face index and the new cap face is generated.
+#[test]
+fn dome_reports_kept_and_generated_faces() {
+    let cyl = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 13.0, 14.0).unwrap();
+    let bottom = cyl.faces(1e-3).unwrap().iter().find(|f| f.centroid.z.abs() < 1e-6).unwrap().index;
+    let domed_cyl = solidcraft_kernel::dome(&cyl, bottom, 3.0, solidcraft_kernel::DomeShape::Elliptical, false).unwrap();
+    check_kept(&domed_cyl, &cyl);
+    let h = domed_cyl.history().unwrap();
+    assert_eq!(h.faces.iter().filter(|f| f.change == Change::Kept).count(), cyl.face_count() - 1);
+    assert_eq!(h.faces.iter().filter(|f| f.change == Change::Generated && f.origins.is_empty()).count(), 1);
+    let cyl_sources = cyl.face_sources().unwrap();
+    let domed_cyl_sources = domed_cyl.face_sources().unwrap();
+    for (prov, src) in h.faces.iter().zip(domed_cyl_sources) {
+        match (prov.change, prov.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => assert_eq!(src, &cyl_sources[*face]),
+            (Change::Generated, []) => assert!(src.is_none()),
+            other => panic!("unexpected dome face provenance: {other:?}"),
+        }
+    }
+
+    let bx = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let box_bottom = bx.faces(1e-3).unwrap().iter().find(|f| f.centroid.z.abs() < 1e-6).unwrap().index;
+    let domed_box = solidcraft_kernel::dome(&bx, box_bottom, 4.0, solidcraft_kernel::DomeShape::Elliptical, false).unwrap();
+    check_kept(&domed_box, &bx);
+    let hb = domed_box.history().unwrap();
+    assert_eq!(hb.faces.iter().filter(|f| f.change == Change::Kept).count(), bx.face_count() - 1);
+    assert!(hb.faces.iter().any(|f| f.change == Change::Generated && f.origins.is_empty()));
+    let box_sources = bx.face_sources().unwrap();
+    let domed_box_sources = domed_box.face_sources().unwrap();
+    for (prov, src) in hb.faces.iter().zip(domed_box_sources) {
+        match (prov.change, prov.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => assert_eq!(src, &box_sources[*face]),
+            (Change::Generated, []) => assert!(src.is_none()),
+            other => panic!("unexpected dome face provenance: {other:?}"),
+        }
+    }
+}

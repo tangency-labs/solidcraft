@@ -24,7 +24,7 @@
 
 use crate::dogbone;
 use crate::{Refused, Result};
-use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement};
+use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 
@@ -931,9 +931,9 @@ fn invalid(reason: &'static str) -> Refused {
 }
 
 /// The least distance between the closed loops `a` and `b`, within `tol`: `None` where it is
-/// not decided. No router entry gives it yet.
+/// not decided.
 fn loop_nearest(a: &Loop2, b: &Loop2, tol: f64) -> Option<f64> {
-    solidcore_convert::loop2(a).nearest(&solidcore_convert::loop2(b), tol)
+    loop_distance(a, b, tol)
 }
 
 #[cfg(test)]
