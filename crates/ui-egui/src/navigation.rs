@@ -2466,76 +2466,39 @@ fn roll_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Po
     }
 }
 
-/// FreeCAD's fillet constants in `FCSphereSheetProjector::project`: the sphere and the flat
-/// sheet are joined by a quarter-circle in the "squished space" scaled by `r_a = 1 + border`.
-const ARCBALL_BORDER: f64 = 0.5;
-const ARCBALL_RA: f64 = 1.0 + ARCBALL_BORDER;
-const ARCBALL_RI: f64 = 2.0 / (ARCBALL_RA + 1.0 / ARCBALL_RA);
-
-/// `NavigationStyle::spinInternal` moves the sphere centre to the rotation centre in NDC (only
-/// for the cursor pivot) and multiplies sensitivity by `1 + |centre|`. Coin's sphere radius is
-/// `0.8 * scale`, but the rounded-sheet formula below works in NDC units, so the radius itself
-/// never appears in it.
+/// The sheet's centre in NDC and its sensitivity scale. `NavigationStyle::spinInternal` moves the
+/// sphere to the rotation centre and multiplies sensitivity by `1 + |centre|`; Coin's sphere
+/// radius is `0.8 * that`, which the sheet's NDC formula already carries.
+///
+/// The projection uses the camera the picture is actually drawn with: `view_fov()` differs from
+/// `app.cam.fov` when the perspective switch is on, and a projection at the wrong fov puts the
+/// centre and its scale at the wrong screen position.
 fn arcball_centre(app: &SolveApp, rect: Rect, pivot: Option<Vec3>) -> ((f64, f64), f64) {
     let w = rect.width().max(1.0) as f64;
     let h = rect.height().max(1.0) as f64;
-    if let Some(p) = pivot {
-        // Use the camera the picture is actually drawn with: `view_fov()` differs from
-        // `app.cam.fov` when the perspective switch is on, and a projection at the wrong fov
-        // puts the sphere centre and its sensitivity scale at the wrong screen position.
-        if let Some((x, y, _)) = crate::viewport::drawn_camera(app).to_screen(p, w, h, 0.0) {
-            let cx = 2.0 * x / w - 1.0;
-            let cy = 1.0 - 2.0 * y / h;
-            return ((cx, cy), 1.0 + cx.hypot(cy));
-        }
-    }
-    ((0.0, 0.0), 1.0)
+    let Some(p) = pivot else { return ((0.0, 0.0), 1.0) };
+    let Some((x, y, _)) = crate::viewport::drawn_camera(app).to_screen(p, w, h, 0.0) else {
+        return ((0.0, 0.0), 1.0);
+    };
+    let centre = (2.0 * x / w - 1.0, 1.0 - 2.0 * y / h);
+    (centre, solidcraft_viewport::arcball::sphere_scale(centre))
 }
 
-/// Project an NDC screen point onto FreeCAD's rounded sheet: sphere inside the fillet, a smooth
-/// quarter-circle at its edge, flat plane outside. Exactly `FCSphereSheetProjector::project`:
-/// `distance = (planeIntersection - planePoint).length()` uses NDC units (no division by the
-/// sphere radius), and `result = planeIntersection + offset * offsetDist` adds the height
-/// directly (no multiplication by the sphere radius).
-fn arcball_sheet_point(rect: Rect, at: Pos2, center: (f64, f64)) -> Vec3 {
+/// A pointer position in the viewport's normalised device coordinates, the sheet's own space.
+fn arcball_ndc(rect: Rect, at: Pos2) -> (f64, f64) {
     let w = rect.width().max(1.0) as f64;
     let h = rect.height().max(1.0) as f64;
-    let nx = 2.0 * f64::from(at.x - rect.left()) / w - 1.0;
-    let ny = 1.0 - 2.0 * f64::from(at.y - rect.top()) / h;
-    let distance = (nx - center.0).hypot(ny - center.1);
-    let d_2 = distance * distance * ARCBALL_RA * ARCBALL_RA;
-    let d = d_2.sqrt();
-    let offset_dist = if d > ARCBALL_RA {
-        0.0 // on the plane
-    } else if d < ARCBALL_RI {
-        (1.0 - d_2).max(0.0).sqrt() // on the sphere
-    } else {
-        // On the fillet. `a = border * (1 + border / 2) = 0.625`, the exact constant
-        // FreeCAD uses; a = 1 would move the sphere/plane junction to the wrong radius.
-        let d_r = ARCBALL_RA - d;
-        let a = ARCBALL_BORDER * (1.0 + ARCBALL_BORDER / 2.0);
-        a - ((a + d_r) * (a - d_r)).max(0.0).sqrt()
-    };
-    Vec3::new(nx, ny, offset_dist)
+    (2.0 * f64::from(at.x - rect.left()) / w - 1.0, 1.0 - 2.0 * f64::from(at.y - rect.top()) / h)
 }
 
-/// Rotate the camera by the arcball rotation from the previous pointer position to the current
-/// one. Coin's `getRotation` is `SbRotation(point1 - planePoint, point2 - planePoint)`: both
-/// vectors are relative to the sphere centre, not the NDC origin. FreeCAD's `r.invert()` matches
-/// the negative sign here. The sign matches SolidCraft's view-axis orbit: dragging right turns
-/// the model right.
+/// Rotate the camera by the sheet's rotation from the previous pointer position to the current
+/// one. The maths is [`solidcraft_viewport::arcball`]; FreeCAD's `r.invert()` is the negative sign
+/// below, which also matches SolidCraft's view-axis orbit: dragging right turns the model right.
 fn arcball_camera_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, current: Pos2, pivot: Option<Vec3>) {
-    let (center, scale) = arcball_centre(app, rect, pivot);
+    let (centre, scale) = arcball_centre(app, rect, pivot);
     let previous = current - vec2(dx as f32, dy as f32);
-    let plane_point = Vec3::new(center.0, center.1, 0.0);
-    let from = arcball_sheet_point(rect, previous, center) - plane_point;
-    let to = arcball_sheet_point(rect, current, center) - plane_point;
-    let cross = from.cross(to);
-    let Some(axis) = cross.normalized() else { return };
-    let angle = cross.len().atan2(from.dot(to));
-    if angle.abs() < 1e-9 {
-        return;
-    }
+    let turn = solidcraft_viewport::arcball::rotation(arcball_ndc(rect, previous), arcball_ndc(rect, current), centre);
+    let Some((axis, angle)) = turn else { return };
     let keep = pivot.map(|p| app.cam.frame_coords(p));
     let turns = -angle * f64::from(app.preferences.arcball_sensitivity) * scale;
     app.cam.rotate_in_view(axis * turns);
@@ -2568,50 +2531,6 @@ mod tests {
     use super::Vec3;
     use solidcraft_engine::geom::prelude::*;
     use solidcraft_ui_kit::panel_scroll_offset;
-
-    #[test]
-    fn arcball_maps_the_view_centre_to_the_unit_pole_and_the_corner_to_the_plane() {
-        use egui::{Rect, pos2, vec2};
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
-        let centre = super::arcball_sheet_point(rect, rect.center(), (0.0, 0.0));
-        assert!((centre.x).abs() < 1e-9 && (centre.y).abs() < 1e-9);
-        assert!((centre.z - 1.0).abs() < 1e-9, "height is offsetDist in NDC units, not scaled by a radius");
-        let corner = super::arcball_sheet_point(rect, pos2(0.0, 0.0), (0.0, 0.0));
-        assert!((corner.z).abs() < 1e-9, "outside the fillet the sheet is flat");
-    }
-
-    #[test]
-    fn arcball_fillet_uses_freeCADs_625_constant_and_meets_the_sphere_at_r_i() {
-        use egui::{Rect, pos2, vec2};
-        // The fillet joins the sphere at r_i = 2/(r_a + 1/r_a) and the plane at r_a = 1 + border.
-        // With border = 0.5, a = 0.625. At d = r_i the fillet's height must equal the sphere's.
-        assert!((super::ARCBALL_BORDER - 0.5).abs() < 1e-12);
-        assert!((super::ARCBALL_RA - 1.5).abs() < 1e-12);
-        let a = super::ARCBALL_BORDER * (1.0 + super::ARCBALL_BORDER / 2.0);
-        assert!((a - 0.625).abs() < 1e-12, "a is border*(1+border/2), not 1");
-        let d_r = super::ARCBALL_RA - super::ARCBALL_RI;
-        let fillet_height = a - ((a + d_r) * (a - d_r)).sqrt();
-        let sphere_height = (1.0 - super::ARCBALL_RI * super::ARCBALL_RI).sqrt();
-        assert!((fillet_height - sphere_height).abs() < 1e-9, "the fillet meets the sphere continuously at r_i");
-        // A point at NDC radius r_i / r_a from the centre is exactly the sphere/fillet junction.
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
-        let at = pos2(50.0 + (super::ARCBALL_RI / super::ARCBALL_RA * 50.0) as f32, 50.0);
-        let joined = super::arcball_sheet_point(rect, at, (0.0, 0.0));
-        assert!((joined.z - (1.0 - super::ARCBALL_RI * super::ARCBALL_RI).sqrt()).abs() < 1e-6);
-    }
-
-    #[test]
-    fn arcball_off_centre_sphere_uses_the_centre_as_the_rotation_origin() {
-        use egui::{Rect, pos2, vec2};
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
-        let centre = (0.2, -0.1); // NDC (0.2,-0.1) is pixel (60,55) in this 100x100 rect
-        // (65,50) and (55,60) are ±(0.1,0.1) in NDC about the sphere centre: their projected
-        // vectors relative to the centre have the same length. Relative to the NDC origin
-        // they would not, which is the bug this guards against.
-        let left = super::arcball_sheet_point(rect, pos2(65.0, 50.0), centre) - Vec3::new(centre.0, centre.1, 0.0);
-        let right = super::arcball_sheet_point(rect, pos2(55.0, 60.0), centre) - Vec3::new(centre.0, centre.1, 0.0);
-        assert!((left.len() - right.len()).abs() < 1e-6);
-    }
 
     #[test]
     fn panel_wheel_consumes_only_axes_that_move_and_clamps_to_their_limits() {
