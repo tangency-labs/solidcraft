@@ -475,7 +475,8 @@ With `{part_number}_rev{revision}`, a design with part number RV-102 and revisio
 `Bracket-Base.stl`. Characters that file names cannot hold (`/ \ : * ? " < > |`) become `_`. A
 name that Windows keeps for a device, such as `CON` or `NUL`, gets a `_` in front. A long name is
 cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, File → Export
-offers the design's name, and Save As Mesh and a body's Export… offer the body's name. The control
+offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
+is exported is exactly the bodies of one browser group, they offer the group's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
 
 **Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
