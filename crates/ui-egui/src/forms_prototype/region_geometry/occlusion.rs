@@ -9,6 +9,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// A borrowed hull can come from an edited surface or an application curve.
+/// Read one coefficient at a time without allocating a converted control net.
+pub(super) trait HullControl: Copy {
+    fn homogeneous(self) -> HPoint;
+}
+impl HullControl for HPoint {
+    fn homogeneous(self) -> HPoint {
+        self
+    }
+}
+impl HullControl for super::native_face::Control {
+    fn homogeneous(self) -> HPoint {
+        HPoint { x: self.x, y: self.y, z: self.z, w: self.w }
+    }
+}
+
 const MAX_TRIANGLES: usize = 2_000_000;
 const MAX_SOURCES: usize = 256;
 const MAX_CONTROLS: usize = 1089;
@@ -689,8 +705,11 @@ struct Hull {
     scale: f64,
 }
 impl Snapshot {
-    fn hull(&self, controls: &[HPoint], budget: &mut usize) -> Result<Option<Hull>, String> {
-        if controls.is_empty() || controls.len() > MAX_CONTROLS || controls.iter().any(|p| !p.is_finite() || p.w < f64::MIN_POSITIVE) {
+    fn hull(&self, controls: &[impl HullControl], budget: &mut usize) -> Result<Option<Hull>, String> {
+        if controls.is_empty()
+            || controls.len() > MAX_CONTROLS
+            || controls.iter().map(|p| p.homogeneous()).any(|p| !p.is_finite() || p.w < f64::MIN_POSITIVE)
+        {
             return Err("invalid positive-weight Form occlusion hull".into());
         }
         // Point-weight quotients need one division each, and screen bounds
@@ -701,7 +720,7 @@ impl Snapshot {
         let mut world = [I { lo: f64::INFINITY, hi: f64::NEG_INFINITY }; 3];
         let mut weights = [f64::INFINITY, 0.0_f64];
         let mut world_scale = magnitude(v(self.chart.eye)).max(magnitude(v(self.chart.target))).max(self.proj.cam.distance);
-        for p in controls {
+        for p in controls.iter().map(|p| p.homogeneous()) {
             weights[0] = weights[0].min(p.w);
             weights[1] = weights[1].max(p.w);
             let q = [p.x, p.y, p.z].map(|coordinate| {
@@ -848,7 +867,7 @@ impl Snapshot {
         let pixel = if self.chart.perspective { 0.0 } else { (2.0 + rounding) * 2.0 * hh / height * norm(v(self.chart.r)).hi };
         Some(Rays { origin, end, direction, depth, bounds: Bounds::empty(), bias: pixel.max(3.0 * self.fit.max(0.05)) })
     }
-    pub(super) fn occludes_hull(&self, controls: &[HPoint], budget: &mut usize) -> Result<bool, String> {
+    pub(super) fn occludes_hull(&self, controls: &[impl HullControl], budget: &mut usize) -> Result<bool, String> {
         self.occludes_with_depth(controls, true, budget)
     }
     pub(super) fn occludes_curve_hull(&self, controls: &[HPoint], budget: &mut usize) -> Result<bool, String> {
@@ -856,7 +875,7 @@ impl Snapshot {
         // for additional endpoint bounds and larger triangle unions.
         self.occludes_with_depth(controls, false, budget)
     }
-    fn occludes_with_depth(&self, controls: &[HPoint], tight_endpoint: bool, budget: &mut usize) -> Result<bool, String> {
+    fn occludes_with_depth(&self, controls: &[impl HullControl], tight_endpoint: bool, budget: &mut usize) -> Result<bool, String> {
         if self.tree.is_none() {
             return Err("prepare Form occlusion on the region worker before querying it".into());
         }

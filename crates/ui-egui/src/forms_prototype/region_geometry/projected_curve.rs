@@ -9,6 +9,9 @@ use solidcraft_kernel::services::forms_view_queries::native_face::{
     self as exact, RegionBoundary, contains, segment_touches_box, visibility_outside,
 };
 impl RegionBoundary for BoxSel {
+    fn crossing(&self) -> bool {
+        self.crossing
+    }
     fn rect_bounds(&self) -> [f64; 4] {
         [self.rect.min.x, self.rect.min.y, self.rect.max.x, self.rect.max.y].map(f64::from)
     }

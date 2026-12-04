@@ -80,8 +80,13 @@ impl PreparedFace {
     /// Crossing uses any material-point witness; window/lasso requires the
     /// complete trimmed image. UV subdivision covers interior silhouettes and
     /// folds as well as the visible boundary. Occlusion is a separate UI query.
-    pub fn takes(&self, proj: &Proj, region: &Region, remaining: &mut usize) -> Result<bool> {
-        region.validate()?;
+    pub fn takes(
+        &self,
+        proj: &Proj,
+        region: &impl RegionBoundary,
+        remaining: &mut usize,
+    ) -> Result<bool> {
+        screen::validate(region, remaining)?;
         self.qualify_join_bands(proj, region, remaining)?;
         let mut front = 0;
         for tile in &self.tiles {
@@ -94,7 +99,7 @@ impl PreparedFace {
         if front != self.tiles.len() {
             return Err("the Form face crosses the camera near plane; rotate or zoom out".into());
         }
-        let crossing = region.crossing && !region.is_lasso();
+        let crossing = region.crossing() && region.vertices().len() == 0;
         let mut uncertain = None;
         for tile in &self.tiles {
             match self.classify(proj, region, tile, remaining, 0) {
@@ -113,7 +118,7 @@ impl PreparedFace {
     pub fn has_visible<V, O>(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         remaining: &mut usize,
         visible: &mut V,
         occluded_hull: &mut O,
@@ -142,7 +147,7 @@ impl PreparedFace {
     pub fn group_has_visible<V, O>(
         faces: &[Self],
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         remaining: &mut usize,
         visible: &mut V,
         occluded_hull: &mut O,
@@ -151,8 +156,7 @@ impl PreparedFace {
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
         O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
     {
-        region.validate()?;
-        spend(remaining, region.lasso.len())?;
+        screen::validate(region, remaining)?;
         if faces.is_empty() {
             return Err("no prepared native Form pieces for visibility".into());
         }
@@ -219,7 +223,7 @@ impl PreparedFace {
     fn visible_through<V, O>(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         tile: &Tile,
         search: &mut FaceVisibilitySearch<'_>,
         visible: &mut V,
@@ -311,7 +315,7 @@ impl PreparedFace {
     fn visible_tile<V, O>(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         tile: &Tile,
         remaining: &mut usize,
         visible: &mut V,
@@ -348,7 +352,7 @@ impl PreparedFace {
             .len()
             .checked_mul(2 * (p + q + 2) + 16)
             .and_then(|work| {
-                work.checked_add(region.lasso.len() * (2 + witnesses) + 4 * witnesses + 12)
+                work.checked_add(region.vertices().len() * (2 + witnesses) + 4 * witnesses + 12)
             })
             .ok_or("Form visibility work size overflowed")?;
         spend(remaining, work)?;
@@ -413,7 +417,7 @@ impl PreparedFace {
     fn root_corner_visible<V>(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         tile: &Tile,
         remaining: &mut usize,
         visible: &mut V,
@@ -437,7 +441,7 @@ impl PreparedFace {
                     if self.inside(uv, &mut work)? != Some(true) {
                         continue;
                     }
-                    spend(&mut work, tensor + region.lasso.len() + 16)?;
+                    spend(&mut work, tensor + region.vertices().len() + 16)?;
                     if witness_visible(proj, region, eval_tile(tile, local)?, &mut work, visible)? {
                         return Ok(true);
                     }
@@ -458,7 +462,7 @@ impl PreparedFace {
     pub fn visibility_diagnostic<V, O>(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         budget: usize,
         visible: &mut V,
         occluded_hull: &mut O,
@@ -483,7 +487,7 @@ impl PreparedFace {
                         spend(
                             &mut remaining,
                             tile.controls.len() * (tile.degree[0] + tile.degree[1] + 2)
-                                + region.lasso.len()
+                                + region.vertices().len()
                                 + 4,
                         )?;
                         if self.inside(uv, &mut remaining)? != Some(true) {
@@ -546,7 +550,7 @@ impl PreparedFace {
     fn classify(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         tile: &Tile,
         remaining: &mut usize,
         depth: usize,
@@ -556,14 +560,14 @@ impl PreparedFace {
             .controls
             .len()
             .checked_mul(p + q + 2)
-            .and_then(|work| work.checked_add(region.lasso.len() * 6))
+            .and_then(|work| work.checked_add(region.vertices().len() * 6))
             .ok_or("Form face work size overflowed")?;
         spend(remaining, work)?;
         let projected = project_tile(proj, tile)?
             .ok_or("Form face projection changed its near-plane coverage")?;
         let bounds = bounds(&projected)?;
-        let rect = region.bounds;
-        let crossing = region.crossing && !region.is_lasso();
+        let rect = region.rect_bounds();
+        let crossing = region.crossing() && region.vertices().len() == 0;
         if disjoint(bounds, rect) && (crossing || self.empty_tile(tile, remaining)?) {
             return Ok(!crossing);
         }
@@ -621,11 +625,11 @@ impl PreparedFace {
     fn qualify_join_bands(
         &self,
         proj: &Proj,
-        region: &Region,
+        region: &impl RegionBoundary,
         remaining: &mut usize,
     ) -> Result<()> {
         for join in &self.joins {
-            spend(remaining, 8 + region.lasso.len() * 4)?;
+            spend(remaining, 8 + region.vertices().len() * 4)?;
             let corners: Vec<_> = join.world[0]
                 .into_iter()
                 .flat_map(|x| {
@@ -904,7 +908,7 @@ fn curve_clear(
 }
 fn witness_visible<V>(
     proj: &Proj,
-    region: &Region,
+    region: &impl RegionBoundary,
     world: HPoint,
     remaining: &mut usize,
     visible: &mut V,

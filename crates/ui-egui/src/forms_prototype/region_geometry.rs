@@ -146,7 +146,7 @@ impl Query {
         self.visibility.visible(point, work)
     }
 
-    fn occludes_hull(&self, controls: &[HPoint], work: &mut usize) -> Result<bool, String> {
+    fn occludes_hull(&self, controls: &[native_face::Control], work: &mut usize) -> Result<bool, String> {
         self.check_running()?;
         self.visibility.occludes_hull(controls, work)
     }
@@ -406,7 +406,6 @@ impl Query {
         let window = !self.region.crossing || self.region.is_lasso();
         let mut prepared = Vec::new();
         let mut uncertain = None;
-        let area = native_face::region(&self.region)?;
         for &native_face in native {
             self.check_running()?;
             match native_face::prepare(&self.exact.body, native_face, work) {
@@ -415,7 +414,7 @@ impl Query {
                         return Err("the exact Form preview changed native face identity".into());
                     }
                     if window {
-                        match face.takes(&super::curves::projection(&self.projection), &area, work) {
+                        match face.takes(&super::curves::projection(&self.projection), &self.region, work) {
                             Ok(false) => return Ok(false),
                             Ok(true) => {}
                             Err(error) => uncertain = Some(error),
@@ -451,7 +450,7 @@ impl Query {
         let visibility = native_face::group_has_visible(
             &prepared,
             &self.projection,
-            &area,
+            &self.region,
             work,
             &mut |point, budget| self.visible(point, budget),
             &mut |controls, budget| self.occludes_hull(controls, budget),
@@ -476,7 +475,7 @@ impl Query {
             let replay = native_face::group_has_visible(
                 &prepared,
                 &self.projection,
-                &area,
+                &self.region,
                 &mut fresh,
                 &mut |point, budget| self.visibility.visible(point, budget),
                 &mut |controls, budget| self.visibility.occludes_hull(controls, budget),
@@ -496,7 +495,7 @@ impl Query {
                         native_face::diagnostic(
                             face,
                             &self.projection,
-                            &area,
+                            &self.region,
                             QUERY_WORK,
                             &mut |point, budget| self.visibility.visible(point, budget),
                             &mut |controls, budget| self.visibility.occludes_hull(controls, budget),

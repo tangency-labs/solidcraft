@@ -9,31 +9,19 @@ pub struct Region {
     /// True for crossing selection.
     pub crossing: bool,
 }
-impl Region {
-    pub(super) fn is_lasso(&self) -> bool {
-        !self.lasso.is_empty()
-    }
-    pub(super) fn validate(&self) -> Result<()> {
-        if self.bounds.iter().any(|v| !v.is_finite())
-            || self.bounds[0] > self.bounds[2]
-            || self.bounds[1] > self.bounds[3]
-            || (self.is_lasso()
-                && (!(3..=4096).contains(&self.lasso.len())
-                    || self.lasso.iter().flatten().any(|v| !v.is_finite())))
-        {
-            return Err("invalid Form face selection region".into());
-        }
-        Ok(())
-    }
-}
 /// Screen boundary shared by native-face and curve region queries.
 pub trait RegionBoundary {
+    /// Whether touching part of the rectangular region suffices.
+    fn crossing(&self) -> bool;
     /// Rectangle enclosing the selection.
     fn rect_bounds(&self) -> [f64; 4];
     /// Polygon vertices in traversal order, or no vertices for a rectangle.
     fn vertices(&self) -> impl ExactSizeIterator<Item = [f64; 2]> + Clone;
 }
 impl RegionBoundary for Region {
+    fn crossing(&self) -> bool {
+        self.crossing
+    }
     fn rect_bounds(&self) -> [f64; 4] {
         self.bounds
     }
@@ -41,6 +29,25 @@ impl RegionBoundary for Region {
         self.lasso.iter().copied()
     }
 }
+/// Reject malformed bounds or a malformed lasso within the shared query budget.
+pub(super) fn validate(region: &impl RegionBoundary, remaining: &mut usize) -> Result<()> {
+    let [left, top, right, bottom] = region.rect_bounds();
+    let mut vertices = region.vertices();
+    let n = vertices.len();
+    if [left, top, right, bottom].iter().any(|v| !v.is_finite())
+        || left > right
+        || top > bottom
+        || (n != 0 && !(3..=4096).contains(&n))
+    {
+        return Err("invalid Form face selection region".into());
+    }
+    super::spend(remaining, n)?;
+    if vertices.any(|p| p.into_iter().any(|v| !v.is_finite())) {
+        return Err("invalid Form face selection region".into());
+    }
+    Ok(())
+}
+
 /// Project an exact world-space homogeneous Bezier restriction. A curve wholly
 /// behind the near plane contributes nothing. Mixed coverage is refused until
 /// the adapter can clip its exact parameter interval.
@@ -136,7 +143,7 @@ pub fn contains(region: &impl RegionBoundary, point: [f64; 2]) -> bool {
     }
     inside
 }
-pub(super) fn region_contains_box(region: &Region, bounds: [f64; 4]) -> bool {
+pub(super) fn region_contains_box(region: &impl RegionBoundary, bounds: [f64; 4]) -> bool {
     if !contains(region, [bounds[0], bounds[1]]) || !contains(region, [bounds[2], bounds[3]]) {
         return false;
     }

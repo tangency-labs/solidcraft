@@ -1,59 +1,43 @@
 //! Convert viewport inputs and display-occlusion callbacks for the native-face query.
 use super::super::curves::projection;
 use crate::{selection::BoxSel, viewport::Proj};
-pub(super) use exact::PreparedFace;
-use solidcraft_engine::{doc::kernel::Body, geom::bspline::HPoint};
+pub(super) use exact::{Control, PreparedFace};
+use solidcraft_engine::doc::kernel::Body;
 use solidcraft_kernel::{api::Vec3, services::forms_view_queries::native_face as exact};
 
 type Result<T> = std::result::Result<T, String>;
 pub(super) fn prepare(body: &Body, native_face: usize, remaining: &mut usize) -> Result<PreparedFace> {
     exact::prepare(body.record(), native_face, remaining)
 }
-pub(super) fn region(area: &BoxSel) -> Result<exact::Region> {
-    if area.lasso.len() > 4096 {
-        return Err("invalid Form visibility lasso".into());
-    }
-    use exact::RegionBoundary;
-    Ok(exact::Region { bounds: area.rect_bounds(), lasso: area.vertices().collect(), crossing: area.crossing })
-}
-fn world_hull(points: &[exact::Control]) -> Vec<HPoint> {
-    points.iter().map(|p| HPoint { x: p.x, y: p.y, z: p.z, w: p.w }).collect()
-}
 pub(super) fn group_has_visible(
     faces: &[PreparedFace],
     proj: &Proj,
-    area: &exact::Region,
+    area: &BoxSel,
     remaining: &mut usize,
     visible: &mut impl FnMut(Vec3, &mut usize) -> Result<bool>,
-    occluded: &mut impl FnMut(&[HPoint], &mut usize) -> Result<bool>,
+    occluded: &mut impl FnMut(&[Control], &mut usize) -> Result<bool>,
 ) -> Result<bool> {
-    PreparedFace::group_has_visible(
-        faces,
-        &projection(proj),
-        area,
-        remaining,
-        &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget),
-        &mut |h, budget| occluded(&world_hull(h), budget),
-    )
+    PreparedFace::group_has_visible(faces, &projection(proj), area, remaining, &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget), occluded)
 }
 #[cfg(test)]
 pub(super) fn diagnostic(
     face: &PreparedFace,
     proj: &Proj,
-    area: &exact::Region,
+    area: &BoxSel,
     budget: usize,
     visible: &mut impl FnMut(Vec3, &mut usize) -> Result<bool>,
-    occluded: &mut impl FnMut(&[HPoint], &mut usize) -> Result<bool>,
+    occluded: &mut impl FnMut(&[Control], &mut usize) -> Result<bool>,
 ) -> String {
-    face.visibility_diagnostic(&projection(proj), area, budget, &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget), &mut |h, budget| {
-        occluded(&world_hull(h), budget)
-    })
+    face.visibility_diagnostic(&projection(proj), area, budget, &mut |p, budget| visible(Vec3::new(p.x, p.y, p.z), budget), occluded)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Rect, pos2};
-    use solidcraft_engine::{doc::kernel, geom::bspline::NurbsSurface};
+    use solidcraft_engine::{
+        doc::kernel,
+        geom::bspline::{HPoint, NurbsSurface},
+    };
     use solidcraft_kernel::api::record::brep::Curve2;
     use solidcraft_kernel::services::forms_view_queries::pcurve_pieces;
     use solidcraft_viewport::{Camera, Mat4};
@@ -88,8 +72,8 @@ mod tests {
         .unwrap();
         let face = prepare(&body, 0, &mut 1_000_000).unwrap();
         assert_eq!(face.native_face, 0);
-        assert!(face.takes(&projection(&viewport()), &region(&box_region(true, [3.0, 3.0], [5.0, 5.0])).unwrap(), &mut 1_000_000).unwrap());
-        assert!(!face.takes(&projection(&viewport()), &region(&box_region(true, [9.0, 9.0], [11.0, 11.0])).unwrap(), &mut 1_000_000).unwrap());
+        assert!(face.takes(&projection(&viewport()), &box_region(true, [3.0, 3.0], [5.0, 5.0]), &mut 1_000_000).unwrap());
+        assert!(!face.takes(&projection(&viewport()), &box_region(true, [9.0, 9.0], [11.0, 11.0]), &mut 1_000_000).unwrap());
         assert!(prepare(&body, 100, &mut 1_000_000).is_err());
     }
 

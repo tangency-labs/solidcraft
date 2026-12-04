@@ -1110,3 +1110,40 @@ fn elevated_diagonal_pcurve_has_half_open_parity_within_its_shared_budget() {
     );
     assert!(ray_crosses(&controls, [0.2, 0.6], &mut 600, 0).is_err());
 }
+
+#[test]
+fn exhausted_face_budget_does_not_visit_the_borrowed_lasso_or_call_visibility() {
+    use std::cell::Cell;
+    struct Lasso<'a>(&'a Cell<usize>);
+    impl RegionBoundary for Lasso<'_> {
+        fn crossing(&self) -> bool {
+            false
+        }
+        fn rect_bounds(&self) -> [f64; 4] {
+            [-1., -1., 21., 21.]
+        }
+        fn vertices(&self) -> impl ExactSizeIterator<Item = [f64; 2]> + Clone {
+            [[-1., -1.], [21., -1.], [21., 21.], [-1., 21.]]
+                .into_iter()
+                .inspect(|_| self.0.set(self.0.get() + 1))
+        }
+    }
+    let face = square_with_hole();
+    let reads = Cell::new(0);
+    let lasso = Lasso(&reads);
+    for budget in [0, 1, 3] {
+        let mut remaining = budget;
+        assert!(face.takes(&projection(), &lasso, &mut remaining).is_err());
+        let mut remaining = budget;
+        assert!(face
+            .has_visible(
+                &projection(),
+                &lasso,
+                &mut remaining,
+                &mut |_, _| panic!("unexpected point query"),
+                &mut |_, _| panic!("unexpected hull query")
+            )
+            .is_err());
+    }
+    assert_eq!(reads.get(), 0);
+}
