@@ -11,20 +11,7 @@ fn chord_parts(chord: &str) -> Vec<&str> {
         parts.push("+");
         parts
     } else {
-        // A plus with a space on each side is part of one keycap ("Middle + Right drag"), not
-        // a separator.
-        let bytes = chord.as_bytes();
-        let mut parts = Vec::new();
-        let mut start = 0;
-        for (i, c) in chord.char_indices() {
-            let spaced = i > 0 && bytes.get(i - 1) == Some(&b' ') && bytes.get(i + 1) == Some(&b' ');
-            if c == '+' && !spaced {
-                parts.push(chord.get(start..i).unwrap_or_default());
-                start = i + 1;
-            }
-        }
-        parts.push(chord.get(start..).unwrap_or_default());
-        parts
+        chord.split('+').collect()
     }
 }
 

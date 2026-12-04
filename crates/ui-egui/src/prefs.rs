@@ -12603,6 +12603,9 @@ mod tests {
             if preset.id == "nx" {
                 let chord = |action| table.of(action).any(|e| matches!(e.binding.trigger, Trigger::Buttons(set, _) if set.len() == 2));
                 assert!(chord(NavAction::Pan) && chord(NavAction::Zoom));
+                // A keycap each, as Shift and Middle drag are.
+                let labels: Vec<String> = table.of(NavAction::Pan).map(|e| navigation::binding_label(&e.binding)).collect();
+                assert!(labels.iter().any(|l| l == "Middle+Right drag"), "{labels:?}");
             }
             if preset.id == TOUCHPAD_NAV {
                 assert!(table.of(NavAction::Pan).any(|e| e.binding.text() == "shift:move"));
@@ -12723,15 +12726,15 @@ mod tests {
         h.call("ui.prefs", json!({"nav_custom": true}));
         assert!(h.app.preferences.nav_custom && h.app.preferences.nav == "fusion");
         assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::ALT), Some(NavMode::Orbit), "Roll's Alt+right drag is an orbit");
-        // Remove at the row's end takes all of Roll's bindings; Reset gives back the mapping's.
+        // Remove at the row's end takes all of an action's bindings. There is no Reset: Custom has
+        // nothing to go back to.
         h.frames(3);
+        assert!(crate::scenario::handle_at("nav_binding:reset:pan").is_none());
         scroll_to_and_click(&mut h, "nav_binding:remove:roll");
         assert!(crate::nav_bindings::table(&h.app.preferences).of(crate::nav_bindings::NavAction::Roll).next().is_none());
+        assert!(crate::scenario::handle_at("nav_binding:remove:roll").is_none(), "nothing left to remove");
         scroll_to_and_click(&mut h, "nav_binding:remove:pan");
         assert_eq!(nav_mode(&h.app, NavButton::Middle, Modifiers::NONE), None, "Fusion's middle drag panned");
-        scroll_to_and_click(&mut h, "nav_binding:reset:pan");
-        assert_eq!(nav_mode(&h.app, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
-        assert!(crate::scenario::handle_at("nav_binding:reset:pan").is_none(), "nothing left to reset");
         // On a preset, Remove asks before it overwrites the Custom mapping.
         let custom = h.app.preferences.nav_bindings.clone();
         scroll_to_and_click(&mut h, "prefs:nav");

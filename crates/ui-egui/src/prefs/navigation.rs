@@ -44,8 +44,6 @@ enum Change {
     /// The action, the binding it replaces, the binding, and whether to take it from another action.
     Set(NavAction, Option<Binding>, Binding, bool),
     Remove(NavAction, Binding),
-    /// The action's bindings back to its mapping's.
-    Reset(NavAction),
     /// Every binding of the action taken away.
     Clear(NavAction),
 }
@@ -53,7 +51,7 @@ enum Change {
 impl Change {
     fn action(self) -> NavAction {
         match self {
-            Change::Set(action, ..) | Change::Remove(action, _) | Change::Reset(action) | Change::Clear(action) => action,
+            Change::Set(action, ..) | Change::Remove(action, _) | Change::Clear(action) => action,
         }
     }
 }
@@ -106,10 +104,10 @@ pub(crate) fn binding_label(b: &Binding) -> String {
                 Gesture::Drag => tr!("nav.binding.drag", button = &last),
                 Gesture::Click => tr!("nav.binding.click", button = &last),
             };
-            // Several buttons dragged together are one keycap: "Middle + Right drag".
+            // Several buttons dragged together are a keycap each, as keys are: "Middle+Right drag".
             let mut parts = rest;
             parts.push(done);
-            parts.join(" + ")
+            parts.join("+")
         }
         Trigger::Wheel(WheelAxis::Vertical) => tr!("nav.binding.wheel").to_owned(),
         Trigger::Wheel(WheelAxis::Side) => tr!("nav.binding.side_wheel").to_owned(),
@@ -254,8 +252,6 @@ struct ActionRow {
     editable: bool,
     /// ＋ can add one more.
     room: bool,
-    /// The action's bindings differ from its mapping's (Reset is offered).
-    changed: bool,
     search_label: String,
 }
 
@@ -265,13 +261,12 @@ enum RowEvent {
     /// A keycap (a binding, the unassigned cap or the new binding's button).
     Cap(usize),
     Add,
-    Reset,
     Clear,
 }
 
 /// The actions and their bindings as the Keyboard Shortcuts page lists commands: a table with the
-/// action's icon and name, its bindings as keycaps (＋ on hover adds one) and Reset and Remove at
-/// the end. A keycap opens its binding for changing in the editor under the row.
+/// action's icon and name, its bindings as keycaps (＋ on hover adds one) and Remove at the end.
+/// A keycap opens its binding for changing in the editor under the row.
 fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Editor) {
     let filtering = crate::ui_kit::settings_search::querying(ui);
     let query = crate::ui_kit::settings_search::query(ui);
@@ -309,7 +304,6 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
                 label,
                 note,
                 room: editable && !adding && !bindings.is_empty() && bindings.len() < nb::MAX_PER_ACTION,
-                changed: editable && nb::changed(&app.preferences, action),
                 bindings,
                 caps,
                 open,
@@ -324,7 +318,7 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
     }
     let unassigned = tr!(app, "prefs.shortcuts_not_assigned");
     let cap_hint = tr!(app, "nav.bindings.cap_hint");
-    let (add_label, reset_label, remove_label) = (app.tr_label("Add"), app.tr_label("Reset"), app.tr_label("Remove"));
+    let (add_label, remove_label) = (app.tr_label("Add"), app.tr_label("Remove"));
     let cap_width = |ui: &egui::Ui, row: &ActionRow, i: usize, text: &str| {
         if row.adding && i + 1 == row.caps.len() { ui_kit::ContentWidth::button(ui, text) } else { ui_kit::shortcut_binding_width(ui, text, unassigned) }
     };
@@ -342,9 +336,9 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
         .map(|width| width + t.space_16 + t.space_8)
         .fold(t.form_label_width, f32::max);
     let columns = [
-        ui_kit::Column::new("action", 1.0).flex().min_content_width(name_width).frozen(),
-        ui_kit::Column::new("bindings", 1.5).flex().min_content_width(bindings_width),
-        ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height * 2.0 + t.space_4),
+        ui_kit::Column::new(tr!(app, "nav.bindings.column.action"), 1.0).flex().min_content_width(name_width).frozen(),
+        ui_kit::Column::new(tr!(app, "nav.bindings.column.bindings"), 1.5).flex().min_content_width(bindings_width),
+        ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height),
     ];
     let mut found = Vec::new();
     if filtering {
@@ -352,6 +346,7 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
         crate::ui_kit::settings_search::push_force(ui);
     }
     ui_kit::table_custom(ui, "nav_bindings", &columns, "", |ui, table| {
+        table.headers(ui, |_, _| false);
         for row in &rows {
             let id = row.action.id();
             let mut event = None;
@@ -377,11 +372,14 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
                 cells.cell(|ui| {
                     let cell = ui.max_rect();
                     crate::scenario::publish_rect(&format!("nav_binding:bindings:{id}"), cell);
-                    // From the cell's start, not centred as keyboard chords are: mouse bindings are
-                    // long, and ＋ follows them where it can be seen.
+                    // Centred, as the Keyboard Shortcuts page's are, leaving room for ＋ after them;
+                    // a wider row scrolls sideways.
+                    let width = caps_width(ui, row);
+                    let room = if row.room { t.control_height + t.space_8 } else { 0.0 };
+                    let left = (cell.left() + (cell.width() - width) * 0.5).min(cell.right() - room - width).max(cell.left());
                     let bounds = egui::Rect::from_min_size(
-                        egui::pos2(cell.left(), cell.center().y - t.control_height * 0.5),
-                        egui::vec2(caps_width(ui, row), t.control_height),
+                        egui::pos2(left, cell.center().y - t.control_height * 0.5),
+                        egui::vec2(width, t.control_height),
                     );
                     ui.scope_builder(
                         egui::UiBuilder::new().id_salt("bindings").max_rect(bounds).layout(egui::Layout::left_to_right(egui::Align::Center)),
@@ -429,25 +427,18 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
                     }
                 });
                 cells.cell(|ui| {
-                    if !row.editable {
+                    // Remove takes all of the action's bindings. There is no Reset: a changed
+                    // preset is the Custom mapping, which has nothing to go back to.
+                    if !row.editable || row.bindings.is_empty() {
                         return;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = t.space_4;
-                        for (kind, icon, shown, label, chosen) in [
-                            ("remove", "close", !row.bindings.is_empty(), remove_label, RowEvent::Clear),
-                            ("reset", "undo", row.changed, reset_label, RowEvent::Reset),
-                        ] {
-                            if !shown {
-                                continue;
-                            }
-                            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(t.control_height), egui::Sense::hover());
-                            let button = ui_kit::bare_icon_button_at(ui, rect, icon, label);
-                            crate::scenario::publish_target(&format!("nav_binding:{kind}:{id}"), button.rect);
-                            crate::scenario::publish_handle(&format!("nav_binding:{kind}:{id}"), button.rect.center());
-                            if button.clicked() {
-                                event = Some(chosen);
-                            }
+                        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(t.control_height), egui::Sense::hover());
+                        let button = ui_kit::bare_icon_button_at(ui, rect, "close", remove_label);
+                        crate::scenario::publish_target(&format!("nav_binding:remove:{id}"), button.rect);
+                        crate::scenario::publish_handle(&format!("nav_binding:remove:{id}"), button.rect.center());
+                        if button.clicked() {
+                            event = Some(RowEvent::Clear);
                         }
                     });
                 });
@@ -458,19 +449,20 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
                 Some(RowEvent::Cap(slot)) if row.open == Some(slot) => *ed = Editor { mapping: ed.mapping.take(), ..Editor::default() },
                 Some(RowEvent::Cap(slot)) => open_binding(ed, row.action, row.bindings.get(slot).copied()),
                 Some(RowEvent::Add) => open_binding(ed, row.action, None),
-                Some(RowEvent::Reset) => change_row(app, ed, Change::Reset(row.action)),
                 Some(RowEvent::Clear) => change_row(app, ed, Change::Clear(row.action)),
                 None => {}
             }
-            if ed.editing.is_some_and(|(a, _, _)| a == row.action) {
-                ui.add_space(t.space_4);
-                edit_panel(app, ui, t, ed, row.action);
-                ui.add_space(t.space_4);
-            } else if ed.replace.is_some_and(|change| change.action() == row.action) {
-                // Reset or Remove on a preset while a Custom mapping exists asks here first.
-                ui.add_space(t.space_4);
-                ui_kit::settings_card(ui, |ui| ui.horizontal_wrapped(|ui| outcome(app, ui, ed)));
-                ui.add_space(t.space_4);
+            let editing = ed.editing.is_some_and(|(a, _, _)| a == row.action);
+            // Remove on a preset while a Custom mapping exists asks under its row first.
+            let asking = !editing && ed.replace.is_some_and(|change| change.action() == row.action);
+            if editing || asking {
+                under_row(ui, t, |ui| {
+                    if editing {
+                        edit_panel(app, ui, t, ed, row.action);
+                    } else {
+                        ui_kit::settings_card(ui, |ui| ui.horizontal_wrapped(|ui| outcome(app, ui, ed)));
+                    }
+                });
             }
         }
     });
@@ -495,7 +487,20 @@ fn open_binding(ed: &mut Editor, action: NavAction, binding: Option<Binding>) {
     });
 }
 
-/// Reset or Remove at a row's end: closes the editor, then makes the change (or asks first).
+/// A card under a table row, inset from the table's visible edges as the cells' contents are,
+/// whichever way the table is scrolled.
+fn under_row(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) {
+    let visible = ui.clip_rect().intersect(ui.max_rect());
+    let left = visible.left() + t.space_12;
+    let right = (visible.right() - t.space_12).max(left);
+    ui.add_space(t.space_8);
+    let top = ui.cursor().top();
+    let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, top + ui.available_height().max(0.0)));
+    ui.scope_builder(egui::UiBuilder::new().id_salt("under_row").max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), add);
+    ui.add_space(t.space_8);
+}
+
+/// Remove at a row's end: closes the editor, then makes the change (or asks first).
 fn change_row(app: &mut SolveApp, ed: &mut Editor, change: Change) {
     *ed = Editor { mapping: ed.mapping.take(), ..Editor::default() };
     if apply_change(app, ed, change, false) {
@@ -526,10 +531,6 @@ fn apply_change(app: &mut SolveApp, ed: &mut Editor, change: Change, confirmed: 
             true
         }
         Change::Set(action, replacing, binding, force) => commit(app, ed, action, replacing, binding, force),
-        Change::Reset(action) => {
-            nb::reset_action(&mut app.preferences, action);
-            true
-        }
         Change::Clear(action) => {
             nb::clear_action(&mut app.preferences, action);
             true
@@ -696,7 +697,7 @@ fn applied(ed: &mut Editor, change: Change) {
     ed.replace = None;
     match change {
         Change::Set(action, _, binding, _) => ed.editing = Some((action, Some(binding), binding)),
-        Change::Remove(..) | Change::Reset(_) | Change::Clear(_) => ed.editing = None,
+        Change::Remove(..) | Change::Clear(_) => ed.editing = None,
     }
 }
 
