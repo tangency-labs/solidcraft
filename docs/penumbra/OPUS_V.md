@@ -33,3 +33,38 @@ Both modes require a new output directory. The private source design must carry 
 - Built-in catalog matches worth binding later include brushed/milled metals, satin paint, rubber, oak, walnut and polyamide. Verify authored asset licensing, loader/binding behavior and color space; do not treat illustrative samples as measured PBR references.
 
 The eventual one-minute 4K film is a later acceptance deliverable. Use defined camera, light and geometry motion, immutable raw masters and independently validated denoising. Measure frame completion, missing/corrupt outputs, temporal consistency and cost before a final run.
+
+## Whole-scene compatibility pilot
+
+An isolated Radeon run on the separate M2 connectivity derivative completed
+all 609 bodies, 798,044 triangles and 11 authored lights at 384×216 and one
+sample per pixel. It emitted a decoded PNG and a finite raw linear EXR.
+The original Opus IV file and its original saved setup were not changed.
+The private pilot used explicitly selected compatibility models for the three
+glass-to-rough-metal contacts, derived from the stored air-F0 appearance,
+not measured conductor constants. It disabled only the straight transparent
+shadow flags in an additional trial setup; this retains the light rig and
+stochastic glass/refraction paths, but is not finite-light caustic parity.
+
+This was the first complete frame from the private candidate, not qualified
+high-quality output and not a release claim. A 768×432, 12-sample stress test
+is still exposing optical-boundary ambiguities and is intentionally refused.
+The pilot image and EXR remain private; the repository contains no original
+CAD asset, retained coordinates, renderer captures of the full private project
+or material-identifying data.
+
+The same full-scene compatibility composition subsequently completed at
+768×432 and 12 samples per pixel on Radeon, with verified finite PNG and
+raw Float32 EXR. The experiment corrected distinct failure modes before
+the successful run: an exposed carrier underside mistaken for a shared
+optical interface, a nominally wrong-orientation self-hit only at a retained
+shared mesh edge, the artificial seam between coplanar support triangles,
+the duplicate geometric event on the two sides of the actual bonded plane,
+and screen-space edge rounding that lost the first intersection of a
+distant curved lens (the independent exact witness found both entry and
+exit). The compensated path only replaces the uncertain intersection
+calculation; diagnostic errors are not dropped from the image.
+
+This still qualifies only the expressly named compatibility trial, not the
+unmodified source render settings, a production contact material, or final
+quality. Wider raster and higher sample-count runs remain acceptance tests.
