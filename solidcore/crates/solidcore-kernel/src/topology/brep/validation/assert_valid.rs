@@ -1617,6 +1617,51 @@ mod tests {
         assert_eq!(written_fields(&b), written_fields(&full_b));
     }
 
+    /// The UV trims `b` lacks, counted as the builds that give a copy of it its missing
+    /// trims ([`create_missing_uv_trim_curves`](crate::topology::brep::p2::create_missing_uv_trim_curves)).
+    fn missing_builds(k: &Kernel, b: &Brep) -> u64 {
+        let mut copy = b.clone_standing_for_self().unwrap();
+        let before = k.work_counters.uv_trim_builds();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(k, &mut copy).unwrap();
+        k.work_counters.uv_trim_builds() - before
+    }
+
+    /// #21131: a check of a body whose faces lack UV trims builds each missing trim once,
+    /// on its copy: `check_brep` at levels 2 and 0, with the memoized pointer pass and
+    /// without it (where the second pointer pass runs), and `assert_valid` with the walk.
+    #[test]
+    fn a_check_builds_each_missing_trim_once() {
+        for memoize in [true, false] {
+            for level in [CheckLevel::Level2, CheckLevel::Level0] {
+                let (mut k, mut b) = box_and_cylinder(memoize);
+                let missing = missing_builds(&k, &b);
+                assert!(missing > 0, "the united body already has every trim");
+                let before = k.work_counters.uv_trim_builds();
+                let check = check_brep(&mut k, &mut b, level).unwrap();
+                assert!(check.is_valid(), "{level:?}: {:?}", check.lines());
+                assert_eq!(
+                    k.work_counters.uv_trim_builds() - before,
+                    missing,
+                    "{level:?}, memoize {memoize}: trims built by one check"
+                );
+            }
+            let (mut k, mut b) = box_and_cylinder(memoize);
+            let missing = missing_builds(&k, &b);
+            let naming = b.naming();
+            let recorded = b.geometry_owner_keys().clone();
+            let keys = |e: EntityRef| {
+                crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+            };
+            let before = k.work_counters.uv_trim_builds();
+            assert!(assert_valid(&mut k, &mut b, None, 2, true, &keys).unwrap());
+            assert_eq!(
+                k.work_counters.uv_trim_builds() - before,
+                missing,
+                "memoize {memoize}: trims built by AssertValid with the walk"
+            );
+        }
+    }
+
     /// #18212: the two edges of face 9 of the `blend.feature_executive` case
     /// `single_face_fillet1019_6` (its base body) that start at the same vertex: e21, a
     /// line along -y, and e24, a cubic B-spline. e24 leaves the vertex with a hook (its
