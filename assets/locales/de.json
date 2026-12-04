@@ -4510,7 +4510,7 @@
   "prefs.paste_components_at_origin": "Komponenten aus einer anderen Konstruktion im Ursprung einfügen",
   "prefs.paste_components_at_origin_help": "Eine Komponente oder ganze Konstruktion, die aus einem anderen Tab eingefügt wird, kommt in den Ursprung der Komponente, in die sie eingefügt wird, und behält ihren eigenen Ursprung. Mehrere Komponenten werden gemeinsam verschoben und behalten ihre Lage zueinander. Aus: Komponenten kommen dorthin, wo sie in ihrer Konstruktion waren, eine ganze Konstruktion unter den Zeiger.",
   "prefs.pencil_mode": "Stiftmodus",
-  "prefs.pencil_mode_tip": "In der Web-App: Tippe mit dem Stift auf ein Element, um es zur Auswahl hinzuzufügen oder daraus zu entfernen, tippe doppelt darauf, um seinen ganzen Körper oder seine ganze Skizze auszuwählen, und tippe auf eine freie Stelle, um die Auswahl aufzuheben. Finger in der Ansicht bewegen nur die Ansicht, und ein Doppeltipp mit dem Finger auf eine ebene Fläche beginnt darauf eine Skizze. Schaltflächen und Bereiche nehmen Fingertipps wie gewohnt an.",
+  "prefs.pencil_mode_tip": "In der Web-App: Tippen Sie mit einem Stift auf ein Element, um es zur Auswahl hinzuzufügen oder daraus zu entfernen. Doppeltes Tippen wählt den gesamten Körper oder die gesamte Skizze aus. Tippen auf eine freie Stelle hebt die Auswahl auf. Ein kurzes Tippen mit dem Finger wählt beim Anheben aus; Ziehen mit dem Finger bewegt die Ansicht. Doppeltes Tippen mit dem Finger auf eine ebene Fläche beginnt dort eine Skizze. Schaltflächen und Bedienfelder reagieren wie gewohnt auf Fingertipps.",
   "prefs.persistent_ribbon_pressed": "Aktive Menübandbefehle hervorheben",
   "prefs.picker.carousel": "Karussell",
   "prefs.picker.change": "Ändern",

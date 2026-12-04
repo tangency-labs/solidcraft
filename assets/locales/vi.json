@@ -4555,7 +4555,7 @@
   "prefs.paste_components_at_origin": "Dán thành phần từ thiết kế khác tại gốc tọa độ",
   "prefs.paste_components_at_origin_help": "Thành phần hoặc toàn bộ thiết kế được dán từ thẻ khác sẽ đặt tại gốc tọa độ của thành phần được dán vào, giữ nguyên gốc tọa độ của chính nó. Nhiều thành phần di chuyển cùng nhau, giữ nguyên vị trí tương đối. Tắt: thành phần đặt ở vị trí cũ trong thiết kế của nó, còn toàn bộ thiết kế đặt dưới con trỏ.",
   "prefs.pencil_mode": "Chế độ bút",
-  "prefs.pencil_mode_tip": "Trong ứng dụng web: chạm bút vào một mục để thêm hoặc bỏ mục đó khỏi vùng chọn, chạm hai lần để chọn toàn bộ khối hoặc bản phác thảo của mục đó, và chạm vào chỗ trống để bỏ chọn tất cả. Ngón tay trong khung nhìn chỉ di chuyển khung nhìn, và chạm hai lần bằng ngón tay vào một mặt phẳng sẽ bắt đầu một bản phác thảo trên mặt đó. Các nút và bảng vẫn nhận thao tác chạm bằng ngón tay như bình thường.",
+  "prefs.pencil_mode_tip": "Trong ứng dụng web: chạm bút vào một mục để thêm hoặc bỏ mục đó khỏi vùng chọn, chạm đúp để chọn toàn bộ khối hoặc bản phác thảo, và chạm vào vùng trống để xóa vùng chọn. Chạm nhanh bằng ngón tay sẽ chọn khi nhấc ngón tay lên; kéo bằng ngón tay sẽ di chuyển khung nhìn. Chạm đúp bằng ngón tay vào một mặt phẳng sẽ bắt đầu bản phác thảo trên mặt đó. Các nút và bảng vẫn nhận thao tác chạm bằng ngón tay như bình thường.",
   "prefs.persistent_ribbon_pressed": "Tô sáng lệnh đang bật trên dải băng",
   "prefs.placement": "Vị trí đặt",
   "prefs.plugin_approved": "Đã cho phép: {list}",
