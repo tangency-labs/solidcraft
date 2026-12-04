@@ -378,8 +378,13 @@ test('addedSlowdowns reads only the cases a PR newly accepts', () => {
   assert.deepEqual(pc.addedSlowdowns([slowdowns([' # header', '+ladder/04-x/012-loft\t3x the exact fit, fixes #25995', '+# a comment', '+', ' areas/old kept'])]), [
     { case: 'ladder/04-x/012-loft', reason: '3x the exact fit, fixes #25995' },
   ]);
-  // A reworded reason or a moved line accepts nothing new; a removed line is the list shrinking.
-  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a old words', '+areas/a new words', '-areas/b gone'])]), []);
+  // A reworded reason, a lower limit or a moved line accepts nothing new; a removed line is the list shrinking.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 2x old words', '+areas/a 2x new words', '-areas/b 3x gone'])]), []);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 2x why'])]), []);
+  // A raised limit lets the case get slower: it needs the label like a new line (as the gate counts it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 40x why'])]), [{ case: 'areas/a', reason: '40x why' }]);
+  // A line whose limit can't be read is never covered by the old one: a maintainer looks at it.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a lots why'])]), [{ case: 'areas/a', reason: 'lots why' }]);
   // The same case twice is one acceptance; a case with no reason is still shown (the gate refuses it).
   assert.deepEqual(pc.addedSlowdowns([slowdowns(['+areas/c why', '+areas/c why again', '+areas/d'])]), [
     { case: 'areas/c', reason: 'why' }, { case: 'areas/d', reason: '' },

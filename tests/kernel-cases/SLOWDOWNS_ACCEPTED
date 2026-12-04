@@ -16,6 +16,7 @@
 # maintainer adds the `slowdown-accepted` label (scripts/pr-checks/pr-checks.js, checkSlowdown);
 # once the pull request adds no line, the label is taken off again (syncSlowdownLabel).
 #
-# A line counts only for the change that adds it (CI compares the list with the base's): once it
+# A line counts only for the change that adds it or raises its limit (CI compares the list with the
+# base's; a raised limit needs the label too, a reworded reason does not): once it
 # is in main, the base build has the slowdown too, and the line stays as the record of why the case
 # got slower. A line for a case the change does not make slower or worse fails the gate.

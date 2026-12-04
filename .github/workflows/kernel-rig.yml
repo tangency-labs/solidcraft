@@ -233,9 +233,14 @@ jobs:
       # tree, and the next only what the change itself touches. A base that does not build, fetch or
       # check out leaves the gate out of this run (with a warning) rather than failing the change for
       # it; whatever happens, the checkout goes back to the change (the trap, and the next step checks).
+      # Its own time limit keeps a stalled base build from eating the job's 60 minutes: past it the
+      # step is stopped (the trap may not run then, so the next step checks out the change itself),
+      # the gate is left out, and the change's own build keeps the rest of the hour.
       - name: Build the base's CLI (release), for the speed and quality gate
+        id: base_cli
         if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
         continue-on-error: true
+        timeout-minutes: 25
         env:
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event.merge_group.base_sha }}
         run: |
@@ -254,6 +259,12 @@ jobs:
           else
             warn "the base ($BASE_SHA) did not build"
           fi
+      # A base build stopped by its time limit (or failing outside its own checks) says nothing itself.
+      - name: Say that the speed and quality gate is left out
+        if: steps.base_cli.outcome == 'failure'
+        run: |
+          rm -rf "$RUNNER_TEMP/bin/base"
+          echo "::warning::The speed and quality gate is left out of this run: building main's CLI to compare with did not finish (time limit or error; see the step above). The cases still run and are graded as usual."
       - name: Build the CLI (release) and the rig's runner
         run: |
           # The change, never the base: the step above returns to it, and this makes sure.

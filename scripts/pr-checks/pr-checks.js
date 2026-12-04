@@ -270,8 +270,10 @@ async function checkTestChange({ github, context, core }) {
 }
 
 // The cases a PR adds to SLOWDOWNS_ACCEPTED, as `{ case, reason }`: an added line that is not blank or
-// a comment, for a case no removed line held (a reworded reason or a moved line is not a new
-// acceptance). `files` are REST pull-file objects. Without a patch (GitHub leaves it out of very large
+// a comment, for a case no removed line held, or with a higher limit than the removed line had (`3x`
+// to `40x` lets the case get slower, so it needs the label like a new line). A reworded reason, a
+// lower limit or a moved line is not a new acceptance. The gate counts the same lines
+// (`new_acceptances` in xtask/src/kernel_perf.rs). `files` are REST pull-file objects. Without a patch (GitHub leaves it out of very large
 // diffs) any added line could be one, so it counts as one the maintainer must look at.
 function addedSlowdowns(files) {
   const f = files.find((x) => x.filename === SLOWDOWNS_FILE);
@@ -286,12 +288,19 @@ function addedSlowdowns(files) {
     return { case: m[1], reason: m[2].trim() };
   };
   const lines = f.patch.split('\n').filter((l) => !l.startsWith('+++') && !l.startsWith('---'));
-  const removed = new Set(lines.filter((l) => l.startsWith('-')).map(entry).filter(Boolean).map((e) => e.case));
+  // A limit as the gate reads it (`3x`, `1.5×`); NaN when there is none, which no removed line covers.
+  const factor = (reason) => {
+    const m = /^(\d+(?:\.\d+)?)[xX×](?:\s|$)/.exec(reason);
+    return m ? Number(m[1]) : NaN;
+  };
+  const removed = new Map(lines.filter((l) => l.startsWith('-')).map(entry).filter(Boolean).map((e) => [e.case, factor(e.reason)]));
+  // Not new: a removed line held this case with a limit at least as high (NaN compares false).
+  const held = (e) => removed.has(e.case) && removed.get(e.case) >= factor(e.reason);
   const seen = new Set();
   return lines
     .filter((l) => l.startsWith('+'))
     .map(entry)
-    .filter((e) => e && !removed.has(e.case) && !seen.has(e.case) && seen.add(e.case));
+    .filter((e) => e && !held(e) && !seen.has(e.case) && seen.add(e.case));
 }
 
 const SLOWDOWN_HELP =

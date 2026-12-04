@@ -156,10 +156,26 @@ pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], bas
     }
     if let (Some(now), Some(then)) = (fastest(pr_runs), fastest(base_runs)) {
         out.ratio = (then > 0.0).then(|| now / then);
-        let confirmed = pr_runs.len() > 1;
-        if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
-            let runs = if confirmed { format!(", fastest of {} runs each", pr_runs.len()) } else { String::new() };
-            out.fails.push(format!("slower: {}{runs}{}", times(now, then), time_went(pr, base)));
+        // A slowdown fails only when it held over the first run and every confirming run, on both
+        // builds: a confirming run that crashed, hung or ended otherwise gives no time, and then the
+        // slowdown is not proven, so it is a warning (the outputs are still graded below).
+        let confirmed = pr_runs.len() > CONFIRM_RUNS && base_runs.len() > CONFIRM_RUNS;
+        if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) && confirmed {
+            out.fails.push(format!(
+                "slower: {}, fastest of {} runs each{}",
+                times(now, then),
+                pr_runs.len().min(base_runs.len()),
+                time_went(pr, base)
+            ));
+        } else if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
+            out.warns.push(format!(
+                "slower: {}{}, not confirmed: {} of {} runs on this build and {} on main completed",
+                times(now, then),
+                time_went(pr, base),
+                pr_runs.len(),
+                CONFIRM_RUNS + 1,
+                base_runs.len()
+            ));
         } else if grew(now, then, WARN_FACTOR, SLOWDOWN_MIN_S) {
             out.warns.push(format!("slower: {}{}", times(now, then), time_went(pr, base)));
         } else if grew(then, now, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
@@ -313,12 +329,21 @@ fn covered(f: &Finding, accepted: &BTreeMap<String, String>) -> bool {
     })
 }
 
-/// The acceptances that count for this change: the lines of `now` that `base` (the list as the
-/// base has it) does not have. A line the base has was a change before this one: the base build
-/// already has that slowdown, so it no longer shows here.
+/// The acceptances that count for this change: a case `base` (the list as the base has it) does
+/// not accept, or one whose limit this change raises. A line the base has was a change before this
+/// one: the base build already has that slowdown, so it no longer shows here; a reworded reason or a
+/// lower limit accepts nothing new. The PR checks count the same lines (`addedSlowdowns`), so a
+/// raised limit needs a maintainer's label as a new line does.
 pub(crate) fn new_acceptances(now: &str, base: &str) -> Result<BTreeMap<String, String>, String> {
     let (now, base) = (accepted(now)?, accepted(base)?);
-    Ok(now.into_iter().filter(|(case, why)| base.get(case) != Some(why)).collect())
+    let factor = |why: &str| limit(why).map(|(x, _)| x);
+    Ok(now
+        .into_iter()
+        .filter(|(case, why)| match (base.get(case).and_then(|b| factor(b)), factor(why)) {
+            (Some(was), Some(is)) => is > was,
+            _ => true,
+        })
+        .collect())
 }
 
 /// The acceptances for the cases this run compared (`ran`), and the cases accepted that do not
@@ -498,9 +523,12 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
         if needs_confirming(pr, b) && o.cli.is_some() {
             println!("speed and quality: {} looks slower, confirming", rel(case));
+            // A confirming run's time counts only when it did the same work as the first run: it
+            // ended with the same status. A run that crashed or failed partway is no time for it.
+            let same = |again: &Value, first: &Value| (ran(again) && again["status"] == first["status"]).then(|| f(again, "seconds")).flatten();
             for _ in 0..CONFIRM_RUNS {
-                base_runs.extend(f(&crate::kernel_cases::run_case_once(&base_one, case), "seconds"));
-                pr_runs.extend(f(&crate::kernel_cases::run_case_once(&pr_one, case), "seconds"));
+                base_runs.extend(same(&crate::kernel_cases::run_case_once(&base_one, case), b));
+                pr_runs.extend(same(&crate::kernel_cases::run_case_once(&pr_one, case), pr));
             }
         }
         let finding = compare(&rel(case), pr, b, &pr_runs, &base_runs);
@@ -582,19 +610,14 @@ pub fn run_local(rest: &[&str]) -> Result<(), String> {
     println!("perf: comparing with {base_ref} at {}: {}", short(merge_base), areas.join(", "));
     let cli = match arg("--cli") {
         Some(c) => c,
-        None => {
-            build(&root(), None)?;
-            fresh_exe(&root().join("target/release"))
-        }
+        None => build(&root(), None)?,
     };
     let perf_base = root().join("target/perf-base");
     let base_cli = match arg("--base-cli") {
         Some(c) => c,
         None => {
             let src = base_tree(&perf_base, merge_base)?;
-            let target = perf_base.join("target");
-            build(&src, Some(&target))?;
-            fresh_exe(&target.join("release"))
+            build(&src, Some(&perf_base.join("target")))?
         }
     };
     // The base's list of accepted slowdowns: its lines are history, not this change's.
@@ -730,16 +753,36 @@ fn fresh_exe(release: &Path) -> String {
     pick.to_string_lossy().to_string()
 }
 
-/// `cargo build --release -p solidcraft-cli` in `dir`, into `target` when given.
-fn build(dir: &Path, target: Option<&Path>) -> Result<(), String> {
+/// `cargo build --release -p solidcraft-cli` in `dir`, into `target` when given, and the CLI it
+/// made. The path is the one Cargo reports for the build, so a target directory set elsewhere
+/// (`CARGO_TARGET_DIR`, a Cargo config) is followed and an old binary in `target/release` is never
+/// compared instead; [`fresh_exe`] then picks the build itself over a link a process holds.
+fn build(dir: &Path, target: Option<&Path>) -> Result<String, String> {
     println!("perf: building solidcraft-cli (release) in {}", dir.display());
     let mut c = crate::cargo();
-    c.current_dir(dir).args(["build", "--release", "--locked", "-p", "solidcraft-cli"]);
+    c.current_dir(dir).args(["build", "--release", "--locked", "-p", "solidcraft-cli", "--message-format=json-render-diagnostics"]);
     if let Some(t) = target {
         c.env("CARGO_TARGET_DIR", t);
     }
-    let status = c.status().map_err(|e| format!("cargo: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("perf: building solidcraft-cli in {} failed ({status})", dir.display())) }
+    // Cargo's messages are read from stdout; its progress and errors still show on stderr.
+    let out = c.stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("cargo: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("perf: building solidcraft-cli in {} failed ({})", dir.display(), out.status));
+    }
+    let exe = built_exe(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| format!("perf: cargo built solidcraft-cli in {} but named no executable", dir.display()))?;
+    let release = Path::new(&exe).parent().ok_or_else(|| format!("perf: {exe} has no folder"))?;
+    Ok(fresh_exe(release))
+}
+
+/// The `solidcraft-cli` executable a build made, from Cargo's JSON messages (`compiler-artifact`).
+fn built_exe(messages: &str) -> Option<String> {
+    messages
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "solidcraft-cli")
+        .filter_map(|m| m["executable"].as_str().map(str::to_string))
+        .next_back()
 }
 
 /// The commands that show a failing case on the author's machine: the gate on its area (or the
@@ -791,8 +834,9 @@ mod tests {
     }
 
     fn cmp(pr: &Value, base: &Value) -> Finding {
-        // As the gate reads them: a result without a time has no run to compare.
-        let runs = |r: &Value| f(r, "seconds").into_iter().collect::<Vec<_>>();
+        // As the gate reads them, once confirmed: the first run and every confirming run took the
+        // same time. A result without a time has no run to compare.
+        let runs = |r: &Value| f(r, "seconds").map(|s| vec![s; CONFIRM_RUNS + 1]).unwrap_or_default();
         compare("a/x", pr, base, &runs(pr), &runs(base))
     }
 
@@ -1072,6 +1116,22 @@ echo 'RESULT'
         assert!(md.contains("| a/b | better | faster |"), "{md}");
     }
 
+    /// The CLI compared is the one Cargo reports building, wherever its target directory is.
+    #[test]
+    fn the_cli_is_the_one_cargo_reports_building() {
+        // Cargo's messages: a library, a stray line, the CLI (where CARGO_TARGET_DIR put it), the end.
+        let messages = [
+            r#"{"reason":"compiler-artifact","target":{"name":"solidcore"},"executable":null}"#,
+            "not json, a stray line",
+            r#"{"reason":"compiler-artifact","target":{"name":"solidcraft-cli"},"executable":"/elsewhere/target/release/solidcraft-cli"}"#,
+            r#"{"reason":"build-finished","success":true}"#,
+        ]
+        .join("\n");
+        assert_eq!(built_exe(&messages).as_deref(), Some("/elsewhere/target/release/solidcraft-cli"));
+        // No CLI artifact (a build that made something else): no path, and `perf` says so.
+        assert_eq!(built_exe(r#"{"reason":"build-finished","success":true}"#), None);
+    }
+
     /// The CLI just built is the newer file: the linked one when its link worked, the one in
     /// `deps/` when a running process kept the old link (Windows), whichever exists otherwise.
     #[test]
@@ -1110,7 +1170,7 @@ echo 'RESULT'
         assert_eq!(
             f.fails,
             [
-                "slower: 20.50 s vs 1.00 s (20.5×); the time went to solidcore smlib_loft 19.0 s vs 800 ms, solidcore check 600 ms vs 100 ms, solidcore new_step 300 ms vs 0 ms"
+                "slower: 20.50 s vs 1.00 s (20.5×), fastest of 4 runs each; the time went to solidcore smlib_loft 19.0 s vs 800 ms, solidcore check 600 ms vs 100 ms, solidcore new_step 300 ms vs 0 ms"
             ]
         );
         // A warning says it too.
@@ -1123,12 +1183,12 @@ echo 'RESULT'
         assert_eq!(
             cmp(&pr, &old).fails,
             [
-                "slower: 20.50 s vs 1.00 s (20.5×); most of its time: solidcore smlib_loft 19.0 s, solidcore check 600 ms, solidcore new_step 300 ms (main recorded no span times)"
+                "slower: 20.50 s vs 1.00 s (20.5×), fastest of 4 runs each; most of its time: solidcore smlib_loft 19.0 s, solidcore check 600 ms, solidcore new_step 300 ms (main recorded no span times)"
             ]
         );
         // Nothing recorded on this build either: no line about it at all.
         let bare = json!({"status": "pass", "seconds": 20.5});
-        assert_eq!(cmp(&bare, &old).fails, ["slower: 20.50 s vs 1.00 s (20.5×)"]);
+        assert_eq!(cmp(&bare, &old).fails, ["slower: 20.50 s vs 1.00 s (20.5×), fastest of 4 runs each"]);
         // A span new on this build counts from 0 ms when the base did record its spans.
         assert!(cmp(&pr, &base).fails[0].contains("solidcore new_step 300 ms vs 0 ms"));
     }
@@ -1361,6 +1421,20 @@ echo 'RESULT'
         // Slower on every run: it fails, and says how it was measured.
         let real = compare("a/x", &pr, &base, &[3.0, 2.9, 3.1, 3.0], &[1.0, 1.0, 0.95, 1.1]);
         assert_eq!(real.fails, ["slower: 2.90 s vs 0.95 s (3.1×), fastest of 4 runs each"]);
+        // A confirming run that crashed or ended otherwise gives no time (the gate drops it): with
+        // runs missing on either build the slowdown is not proven, so it warns, saying so.
+        for (pr_runs, base_runs) in
+            [(&[3.0][..], &[1.0][..]), (&[3.0, 2.9][..], &[1.0, 1.0, 0.95, 1.1][..]), (&[3.0, 2.9, 3.1, 3.0][..], &[1.0, 1.0][..])]
+        {
+            let partial = compare("a/x", &pr, &base, pr_runs, base_runs);
+            assert!(partial.fails.is_empty(), "{partial:?}");
+            assert_eq!(partial.warns.len(), 1, "{partial:?}");
+            assert!(partial.warns[0].contains("not confirmed:") && partial.warns[0].contains("of 4 runs on this build"), "{partial:?}");
+        }
+        // Output failures are graded whatever the confirming runs did: they need no repeating.
+        let mut opened = case(3.0, 10, 100, 6);
+        opened["mesh"]["open_edges"] = json!(4);
+        assert_eq!(compare("a/x", &opened, &base, &[3.0], &[1.0]).fails.len(), 1);
         assert!(!needs_confirming(&case(1.2, 10, 100, 6), &base));
         assert_eq!(fastest(&[2.0, f64::NAN, 1.5]), Some(1.5));
         assert_eq!(fastest(&[]), None);
@@ -1431,10 +1505,13 @@ echo 'RESULT'
         assert!(accepted("a/x the reason but no limit\n").unwrap_err().contains("needs a limit and a reason"));
         assert!(accepted("a/x 3x\n").unwrap_err().contains("gives no reason"));
         assert!(accepted("a/x 2x one\na/x 2x two\n").unwrap_err().contains("listed twice"));
-        // A line the base has is history; a new or changed line counts.
+        // A line the base has is history; a new case or a raised limit counts.
         assert!(new_acceptances(list, list).unwrap().is_empty());
         assert_eq!(new_acceptances(list, "").unwrap().len(), 1);
-        assert_eq!(new_acceptances("a/x 2x newer reason\n", "a/x 2x old reason\n").unwrap().len(), 1);
+        assert_eq!(new_acceptances("a/x 40x same reason\n", "a/x 3x same reason\n").unwrap().len(), 1);
+        // A reworded reason or a lower limit accepts nothing new (the PR checks agree: no label).
+        assert!(new_acceptances("a/x 2x newer reason\n", "a/x 2x old reason\n").unwrap().is_empty());
+        assert!(new_acceptances("a/x 2x lower\n", "a/x 3x higher\n").unwrap().is_empty());
     }
 
     #[test]
