@@ -374,9 +374,34 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
         (!path.is_empty()).then_some(Item::Stroke { path, closed, width_mm, pattern })
     };
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
-        let pieces = lines.lines.iter().enumerate().filter(move |(_, l)| l.reference == reference);
-        let pieces = pieces.flat_map(|(at, l)| l.pieces.iter().map(move |p| (at, p)));
-        pieces.filter(move |(_, p)| p.visibility == visibility).filter_map(move |(at, p)| Some((stroke(p, width_mm)?, Some(at))))
+        let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
+        pieces.flat_map(move |(at, line)| {
+            let mut phase_mm = 0.0;
+            let mut previous_end: Option<Vec2> = None;
+            line.pieces.iter().filter_map(move |piece| {
+                if piece.visibility != visibility {
+                    previous_end = None;
+                    return None;
+                }
+                let mut item = stroke(piece, width_mm)?;
+                // A source can retain adjacent hidden pieces after tiny visibility islands are
+                // absorbed. Keep their dashes continuous while retaining each stroke's owner.
+                if let Item::Stroke { path, closed, pattern: Some(pattern), .. } = &mut item {
+                    let connected = !*closed && previous_end.zip(path.first()).is_some_and(|(previous, first)| previous.dist(first.start()) <= EPS);
+                    if !connected {
+                        phase_mm = 0.0;
+                    }
+                    pattern.phase_mm = phase_mm;
+                    let length: f64 = path.iter().map(Seg2::length).sum();
+                    let period: f64 = pattern.lengths_mm.iter().sum();
+                    phase_mm = (phase_mm + length).rem_euclid(period);
+                    previous_end = if *closed { None } else { path.last().map(Seg2::end) };
+                } else {
+                    previous_end = None;
+                }
+                Some((item, Some(at)))
+            })
+        })
     };
     // A thread's piece is one segment: a limit line at the width given, a root line thin.
     let thin_mm = LineKind::Thin.width_mm(group);
