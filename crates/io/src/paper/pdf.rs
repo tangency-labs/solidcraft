@@ -179,10 +179,10 @@ pub fn paper_pdf_pages_with_metadata(
     pictures: Option<PdfPictures<'_>>,
     metadata: Option<PdfMetadata<'_>>,
 ) -> Result<(Vec<u8>, Vec<PdfReport>)> {
-    if let Some(metadata) = metadata {
-        if metadata.info.iter().any(|(key, _)| key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic())) {
-            return Err(IoError::Invalid("a sheet PDF's Info keys are letters only".into()));
-        }
+    if let Some(metadata) = metadata
+        && metadata.info.iter().any(|(key, _)| key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return Err(IoError::Invalid("a sheet PDF's Info keys are letters only".into()));
     }
     let title = options.title.as_deref().filter(|t| !t.is_empty());
     if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {

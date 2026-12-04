@@ -392,10 +392,10 @@ fn from_step(list: &[String]) -> Option<ExportStamp> {
     let mut stamp = ExportStamp::default();
     for entry in list {
         let decoded = p21_decode(entry);
-        if let Some((key, value)) = decoded.strip_prefix("solidcraft:").and_then(|rest| rest.split_once('=')) {
-            if KEYS.contains(&key) {
-                stamp.set(key, value.to_owned());
-            }
+        if let Some((key, value)) = decoded.strip_prefix("solidcraft:").and_then(|rest| rest.split_once('='))
+            && KEYS.contains(&key)
+        {
+            stamp.set(key, value.to_owned());
         }
     }
     (!stamp.design_hash.is_empty()).then_some(stamp)
