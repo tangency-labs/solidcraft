@@ -502,26 +502,32 @@ pub struct CreaseGap {
     pub gap_mm: f64,
 }
 
-/// The kind of a gap law.
+/// Which way a run's gaps (outliers left out) go along it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum LawKind {
-    /// gap = a + b·s.
-    Linear,
-    /// gap = a·e^(b·s).
-    Exponential,
+pub enum LawTrend {
+    /// No step that counts: an even crease.
+    Steady,
+    /// Never shrinking: the crease softens along the run.
+    Rising,
+    /// Never growing: the crease sharpens along the run.
+    Falling,
+    /// Shrinking and growing again: the crease comes and goes.
+    Turning,
 }
 
-/// The smooth law fitted to a run's gaps (outliers left out), `s` the position along the run.
+/// The monotonic law a run's gaps keep (outliers left out). No curve is fitted: a crease that is
+/// hard along part of the run and then fades smoothly is a design.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CreaseLaw {
-    pub kind: LawKind,
-    /// The gap at the run's start.
-    pub a_mm: f64,
-    /// The slope (linear, mm per mm) or the rate (exponential, per mm).
-    pub b: f64,
-    /// The root mean square of the fitted gaps off the law.
-    pub rms_mm: f64,
+    pub trend: LawTrend,
+    /// The first gap kept.
+    pub start_mm: f64,
+    /// The last gap kept.
+    pub end_mm: f64,
+    /// The first and last index along the run of the hard stretch (gaps of at most a tenth of
+    /// `crease_gap_mm`) at the run's start or end; null for none.
+    pub hard: Option<[usize; 2]>,
 }
 
 /// A gap off its run's law.
@@ -531,7 +537,7 @@ pub struct CreaseOutlier {
     /// The point of the two that is off its line's course, `[i, j]`: the one to move back.
     pub point: [usize; 2],
     pub gap_mm: f64,
-    /// The law's gap there.
+    /// The gap the law expects there: between its kept neighbours' gaps, by position.
     pub law_gap_mm: f64,
     /// How far the gap is off the law.
     pub off_mm: f64,
@@ -562,8 +568,8 @@ pub enum LineDirection {
     V,
 }
 
-/// Two neighbouring lines of the net that nearly meet along a run, but unevenly: the gaps jump
-/// off a smooth law or change direction.
+/// Two neighbouring lines of the net that nearly meet along a run, but unevenly: a gap sticks
+/// out of its neighbours' (a slipped point) or the gaps shrink and grow again.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CreaseFinding {
     /// Stable while the net is unchanged: `uneven_crease:u2-3:0-7` (direction, lines, run).

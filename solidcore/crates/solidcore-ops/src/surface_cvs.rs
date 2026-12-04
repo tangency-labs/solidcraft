@@ -14,7 +14,7 @@ use solidcore::nurbs::knots::{clamped_uniform, is_periodic, KnotVector, Side};
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::nurbs::net_check::check_net;
 pub use solidcore::nurbs::net_check::{
-    CreaseRun, GapLaw, GapLawKind, GapOutlier, NearPair, NetFindings, RunGap,
+    CreaseRun, GapLaw, GapOutlier, GapTrend, NearPair, NetFindings, RunGap,
 };
 pub use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_basic::{

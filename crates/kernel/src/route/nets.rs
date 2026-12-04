@@ -5,8 +5,8 @@
 use solidcraft_kernel_api::{ControlNets, OpKind};
 
 pub use solidcraft_kernel_api::nets::{
-    CreaseRun, FaceNet, GapLaw, GapLawKind, GapOutlier, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetRefused,
-    RemovedKnot, RunGap,
+    CreaseRun, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetRefused, RemovedKnot,
+    RunGap,
 };
 
 use super::{Which, which};

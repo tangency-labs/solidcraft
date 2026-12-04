@@ -2,11 +2,11 @@
 //! the body's record, its answer copied into the interface's types.
 
 use solidcore_ops::surface_cvs::{
-    CreaseRun as OpsRun, Direction, FaceNet as OpsNet, GapLawKind as OpsLawKind, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck,
+    CreaseRun as OpsRun, Direction, FaceNet as OpsNet, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck,
     NetRefusal, RemovedKnot as OpsRemoved, face_net_check, face_surface_net,
 };
 use solidcraft_kernel_api::nets::{
-    CreaseRun, GapLaw, GapLawKind, GapOutlier, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, RemovedKnot, RunGap,
+    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -55,13 +55,15 @@ fn crease(r: OpsRun) -> CreaseRun {
         run: r.run,
         gaps: r.gaps.into_iter().map(|g| RunGap { index: g.index, position: g.position, gap: g.gap }).collect(),
         law: GapLaw {
-            kind: match r.law.kind {
-                OpsLawKind::Linear => GapLawKind::Linear,
-                OpsLawKind::Exponential => GapLawKind::Exponential,
+            trend: match r.law.trend {
+                OpsTrend::Steady => GapTrend::Steady,
+                OpsTrend::Rising => GapTrend::Rising,
+                OpsTrend::Falling => GapTrend::Falling,
+                OpsTrend::Turning => GapTrend::Turning,
             },
-            a: r.law.a,
-            b: r.law.b,
-            rms: r.law.rms,
+            start: r.law.start,
+            end: r.law.end,
+            hard: r.law.hard,
         },
         outliers: r
             .outliers

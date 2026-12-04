@@ -138,25 +138,31 @@ pub struct NearPair {
     pub join_bound: Option<f64>,
 }
 
-/// The kind of a crease run's gap law ([`GapLaw`]).
+/// Which way a crease run's gaps (slips left out) go along it ([`GapLaw`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GapLawKind {
-    /// `gap = a + b s`.
-    Linear,
-    /// `gap = a e^(b s)`.
-    Exponential,
+pub enum GapTrend {
+    /// No step that counts: an even crease.
+    Steady,
+    /// Never shrinking: the crease softens along the run.
+    Rising,
+    /// Never growing: the crease sharpens along the run.
+    Falling,
+    /// Shrinking and growing again: the crease comes and goes.
+    Turning,
 }
 
-/// The smooth law of a crease run's gaps along it, `s` the distance from the run's start.
+/// The monotonic law a crease run's gaps keep, slips left out (no fitted curve: a hard stretch
+/// and then any smooth fade is a design).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GapLaw {
-    pub kind: GapLawKind,
-    /// The gap at the run's start.
-    pub a: f64,
-    /// The slope (linear) or the rate (exponential), per unit of length.
-    pub b: f64,
-    /// The root mean square of the fitted gaps' residuals.
-    pub rms: f64,
+    pub trend: GapTrend,
+    /// The first gap kept.
+    pub start: f64,
+    /// The last gap kept.
+    pub end: f64,
+    /// The first and last index along the run of the hard stretch (gaps about 0) at its start or
+    /// end, if any.
+    pub hard: Option<[usize; 2]>,
 }
 
 /// One gap of a crease run.
@@ -178,7 +184,7 @@ pub struct GapOutlier {
     /// The point of the two that is off its line's course, `[u index, v index]`.
     pub point: [usize; 2],
     pub gap: f64,
-    /// The law's gap there.
+    /// The gap the law expects there (between its kept neighbours' gaps).
     pub law_gap: f64,
     /// `|gap - law_gap|`.
     pub off: f64,
@@ -208,7 +214,7 @@ pub struct CreaseRun {
     /// The first and last index along the run.
     pub run: [usize; 2],
     pub gaps: Vec<RunGap>,
-    /// The smooth law fitted to the gaps that are not outliers.
+    /// The monotonic law of the gaps that are not outliers.
     pub law: GapLaw,
     pub outliers: Vec<GapOutlier>,
     /// How often the gaps (outliers left out) turn from shrinking to growing or back.

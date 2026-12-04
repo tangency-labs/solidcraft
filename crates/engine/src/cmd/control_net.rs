@@ -6,11 +6,11 @@ use serde_json::Value;
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
-use crate::kernel::nets::{FaceNet, GapLawKind, KnotCheck, MAX_NET_POINTS, NetCheck, NetDirection, NetRefused, RemovedKnot};
+use crate::kernel::nets::{FaceNet, GapTrend, KnotCheck, MAX_NET_POINTS, NetCheck, NetDirection, NetRefused, RemovedKnot};
 use crate::params::{bad, vec3};
 use crate::schema::control_net::{
     BODY, BOTH, CHECK_VERSION, CheckThresholds, CheckTolerance, CheckedNet, ControlNet, ControlNetParams, CreaseFinding, CreaseGap, CreaseKnot,
-    CreaseLaw, CreaseOutlier, DistinctKnot, FACE, FRAME, InspectNetParams, InspectNetReply, KnotRemoved, KnotsFinding, LawKind, LineDirection,
+    CreaseLaw, CreaseOutlier, DistinctKnot, FACE, FRAME, InspectNetParams, InspectNetReply, KnotRemoved, KnotsFinding, LawTrend, LineDirection,
     NET_VERSION, NearFinding, NetCheckParams, NetCheckReply, NetEditable, NetFace, NetFinding, NetFrame, NetShow, NetSurface, PRESET, SHOW, ShownNet,
     ShownNets, SkippedCheck, TOLERANCE, TolerancePreset, Uv, body_name, net_face, net_frame, net_preset, net_show, net_tolerance,
 };
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              -> findings on the control net of the B-spline surface the face lies on, each with a stable id and kind: \
              near_coincident (two points much closer than the net's typical spacing: points, distance_mm, at, \
              join_moves_at_most_mm, within_tolerance), uneven_crease (two neighbouring rows or columns that nearly meet along \
-             a run but unevenly: direction, lines, run, gaps, law {kind: linear|exponential, a_mm, b, rms_mm}, outliers \
+             a run but unevenly: direction, lines, run, gaps, law {trend: steady|rising|falling|turning, start_mm, end_mm, hard: [first, last] | null}, outliers \
              [{index, point, gap_mm, law_gap_mm, off_mm, along_mm, across_mm, along_run}], turns, knot {value, multiplicity}, \
              at) and removable_knots (knots the kernel removes within the tolerance: removed {u,v}, points_before, \
              points_after, count_after, bound_mm, the kernel's certified bound). Also tolerance, net, thresholds \
@@ -105,13 +105,15 @@ fn check_reply(body: String, face: usize, face_name: Option<String>, tolerance: 
             run: c.run,
             gaps: c.gaps.iter().map(|g| CreaseGap { index: g.index, position_mm: g.position, gap_mm: g.gap }).collect(),
             law: CreaseLaw {
-                kind: match c.law.kind {
-                    GapLawKind::Linear => LawKind::Linear,
-                    GapLawKind::Exponential => LawKind::Exponential,
+                trend: match c.law.trend {
+                    GapTrend::Steady => LawTrend::Steady,
+                    GapTrend::Rising => LawTrend::Rising,
+                    GapTrend::Falling => LawTrend::Falling,
+                    GapTrend::Turning => LawTrend::Turning,
                 },
-                a_mm: c.law.a,
-                b: c.law.b,
-                rms_mm: c.law.rms,
+                start_mm: c.law.start,
+                end_mm: c.law.end,
+                hard: c.law.hard,
             },
             outliers: c
                 .outliers

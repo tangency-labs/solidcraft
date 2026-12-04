@@ -14,13 +14,15 @@
 //!   surface moves by at most that much ([`NearPair::join_bound`]).
 //! - **Uneven creases.** Where two neighbouring lines of the net (two u indices, or two v
 //!   indices) run close along a stretch, the surface has a crease there whose sharpness follows
-//!   the gaps between the lines' points. Gaps that follow a smooth law along the stretch (linear,
-//!   or exponential: a crease that softens evenly) are a design; gaps that jump off that law or
-//!   change direction are a crease that comes and goes ([`CreaseRun`]). The law is a least-squares
-//!   fit with outliers left out one at a time (the largest residual first, while it is past three
-//!   robust standard deviations of the rest: the median absolute deviation, scaled by 1.4826 for
-//!   normal errors; Rousseeuw and Croux, "Alternatives to the median absolute deviation", JASA
-//!   88, 1993).
+//!   the gaps between the lines' points. A designer's crease keeps its gaps monotonic along the
+//!   stretch: steady, softening or sharpening, or hard (gaps about 0) along part of it and then
+//!   fading smoothly. Such a run is a design, whatever the shape of its fade (no straight-line or
+//!   other fitted law is assumed). Gaps that break the monotony are a crease that comes and goes
+//!   ([`CreaseRun`]): a single gap that sticks out of its neighbours (a slipped point,
+//!   [`GapOutlier`]), or gaps that shrink and grow again (turns). A gap is a slip when it lies
+//!   outside the range of its neighbours' gaps by more than [`OUTLIER_FLOOR`] times the crease
+//!   limit and the gaps around it are monotonic without it; slips are left out one at a time, the
+//!   largest first.
 //!
 //! Every number is computed from the control points and knots, exactly as stored: no sampling,
 //! no mesh. Deterministic: results are sorted by index. Deviations: none (no upstream
@@ -30,7 +32,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::math::det;
 use crate::nurbs::srf_basic::{Direction, Surface};
 
 /// A control point by its u and v indices.
@@ -46,21 +47,19 @@ pub const CREASE_RATIO: f64 = 0.25;
 /// The fewest points along a stretch of two close lines that make a crease run.
 pub const MIN_RUN: usize = 3;
 
-/// The smallest residual off a run's gap law that is an outlier, as a share of the run's median
-/// gap (so a law fitted exactly does not call rounding an outlier).
+/// The smallest change of gap that counts, as a share of the crease limit (the largest gap of a
+/// run): a gap outside its neighbours' range by more is a slip, a step of more a rise or fall, a
+/// gap of no more is hard.
 pub const OUTLIER_FLOOR: f64 = 0.1;
 
 /// The most nearly coincident pairs reported; past it [`NetFindings::near_truncated`] says so.
 pub const MAX_NEAR_PAIRS: usize = 1000;
 
-/// The median absolute deviation's scale to a standard deviation for normal errors.
-const MAD_SCALE: f64 = 1.4826;
-
-/// How many robust standard deviations off the law make an outlier.
-const OUTLIER_SIGMAS: f64 = 3.0;
-
-/// The fewest gaps a law is fitted to: an outlier is left out only while more remain.
+/// The fewest gaps kept: a slip is left out only while more remain.
 const MIN_FIT: usize = 3;
+
+/// How many kept gaps on each side of a gap show whether the gaps around it are monotonic.
+const WINDOW: usize = 2;
 
 /// Two control points that nearly coincide.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,37 +77,32 @@ pub struct NearPair {
     pub join_bound: Option<f64>,
 }
 
-/// The kind of a run's gap law.
+/// Which way a run's gaps (slips left out) go along it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GapLawKind {
-    /// `gap = a + b s`.
-    Linear,
-    /// `gap = a e^(b s)`.
-    Exponential,
+pub enum GapTrend {
+    /// No step past the floor: an even crease.
+    Steady,
+    /// Never shrinking: a crease that softens along the run.
+    Rising,
+    /// Never growing: a crease that sharpens along the run.
+    Falling,
+    /// Shrinking and growing again: a crease that comes and goes.
+    Turning,
 }
 
-/// A smooth law of a run's gaps along it, `s` the distance along the run from its start.
+/// The monotonic law a run's gaps keep (slips left out): no fitted curve, so a hard stretch
+/// followed by any smooth fade is a design.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GapLaw {
-    /// Linear or exponential.
-    pub kind: GapLawKind,
-    /// The gap at the run's start.
-    pub a: f64,
-    /// The slope (linear: gap per length) or the rate (exponential: per length).
-    pub b: f64,
-    /// The root mean square of the fitted gaps' residuals.
-    pub rms: f64,
-}
-
-impl GapLaw {
-    /// The law's gap at `s`.
-    #[must_use]
-    pub fn at(&self, s: f64) -> f64 {
-        match self.kind {
-            GapLawKind::Linear => self.a + self.b * s,
-            GapLawKind::Exponential => self.a * det::exp(self.b * s),
-        }
-    }
+    /// Which way the gaps go.
+    pub trend: GapTrend,
+    /// The first gap kept.
+    pub start: f64,
+    /// The last gap kept.
+    pub end: f64,
+    /// The first and last index along the run of the hard stretch at the run's start or end: gaps
+    /// kept of no more than the floor (the longer one when both ends are hard; `None` for none).
+    pub hard: Option<[usize; 2]>,
 }
 
 /// One gap of a run: between the two lines' points at one index along the run.
@@ -133,7 +127,8 @@ pub struct GapOutlier {
     pub point: Index,
     /// The gap.
     pub gap: f64,
-    /// The law's gap there.
+    /// The gap the law expects there: between its kept neighbours' gaps, by position (the
+    /// nearest kept gap at the run's ends).
     pub law_gap: f64,
     /// How far the gap is off the law: `|gap - law_gap|`.
     pub off: f64,
@@ -157,11 +152,12 @@ pub struct CreaseRun {
     pub run: [usize; 2],
     /// Each gap along the run.
     pub gaps: Vec<RunGap>,
-    /// The smooth law fitted to the gaps that are not outliers.
+    /// The monotonic law of the gaps that are not outliers.
     pub law: GapLaw,
     /// The gaps off the law.
     pub outliers: Vec<GapOutlier>,
-    /// How often the gaps (outliers left out) turn from shrinking to growing or back.
+    /// How often the gaps (outliers left out) turn from shrinking to growing or back: past 0 the
+    /// law is [`GapTrend::Turning`].
     pub turns: usize,
     /// The parameter a crease knot would take: midway between the two lines' Greville
     /// abscissae in their direction.
@@ -251,78 +247,157 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
-/// The least-squares line `y = a + b x` through the points `(x, y)` that `used` keeps; `b = 0`
-/// when their `x` are all one.
-fn line_fit(x: &[f64], y: &[f64], used: &[bool]) -> (f64, f64) {
-    let pts: Vec<(f64, f64)> = x
-        .iter()
-        .zip(y)
-        .zip(used)
-        .filter(|(_, &u)| u)
-        .map(|((&x, &y), _)| (x, y))
-        .collect();
-    let n = pts.len() as f64;
-    if n == 0.0 {
-        return (0.0, 0.0);
-    }
-    let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
-    let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
-    let sxx: f64 = pts.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
-    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
-    let b = if sxx > 0.0 && (sxy / sxx).is_finite() {
-        sxy / sxx
-    } else {
-        0.0
+/// Which way `g` first goes by more than `floor` (+1 growing, -1 shrinking, 0 neither) and how
+/// often it turns after: it turns when it comes back from its furthest value that way by more
+/// than `floor` (so slow drifts count as well as single steps, and wobbles within `floor` do
+/// not).
+fn course_of(g: &[f64], floor: f64) -> (i8, usize) {
+    let Some((&g0, rest)) = g.split_first() else {
+        return (0, 0);
     };
-    (my - b * mx, b)
+    let (mut lo, mut hi, mut far) = (g0, g0, g0);
+    let (mut dir, mut first, mut turns) = (0_i8, 0_i8, 0_usize);
+    for &v in rest {
+        match dir {
+            0 => {
+                if v - lo > floor {
+                    (dir, far) = (1, v);
+                } else if hi - v > floor {
+                    (dir, far) = (-1, v);
+                } else {
+                    (lo, hi) = (lo.min(v), hi.max(v));
+                }
+                first = dir;
+            }
+            1 if v >= far => far = v,
+            1 if far - v > floor => (dir, far, turns) = (-1, v, turns.saturating_add(1)),
+            -1 if v <= far => far = v,
+            -1 if v - far > floor => (dir, far, turns) = (1, v, turns.saturating_add(1)),
+            _ => {}
+        }
+    }
+    (first, turns)
 }
 
-/// The root mean square of `gaps` off `law` over the gaps `used` keeps.
-fn rms(law: &GapLaw, s: &[f64], gaps: &[f64], used: &[bool]) -> f64 {
-    let r: Vec<f64> = s
+/// How often `g` turns from shrinking to growing or back by more than `floor`.
+fn turns_of(g: &[f64], floor: f64) -> usize {
+    course_of(g, floor).1
+}
+
+/// How far gap `x` lies outside the range monotonic gaps allow it, given the kept gaps `used`
+/// leaves: between its kept neighbours' gaps inside the run; at an end, on the side of its kept
+/// neighbour the next step goes (no limit when that step is within `floor`).
+fn violation(gaps: &[f64], used: &[bool], x: usize, floor: f64) -> f64 {
+    let kept = |i: &usize| used.get(*i).copied().unwrap_or(false);
+    let gap = |i: usize| gaps.get(i).copied().unwrap_or(0.0);
+    let before: Vec<usize> = (0..x).rev().filter(kept).take(2).collect();
+    let after: Vec<usize> = (x + 1..gaps.len()).filter(kept).take(2).collect();
+    let g = gap(x);
+    match (before.first(), after.first()) {
+        (Some(&p), Some(&n)) => {
+            let (lo, hi) = (gap(p).min(gap(n)), gap(p).max(gap(n)));
+            (g - hi).max(lo - g).max(0.0)
+        }
+        (None, Some(&n)) | (Some(&n), None) => {
+            let next = if before.is_empty() {
+                after.get(1)
+            } else {
+                before.get(1)
+            };
+            let Some(&m) = next else { return 0.0 };
+            // the step away from the end, from the neighbour to the one past it
+            let step = gap(m) - gap(n);
+            if step > floor {
+                (g - gap(n)).max(0.0)
+            } else if step < -floor {
+                (gap(n) - g).max(0.0)
+            } else {
+                0.0
+            }
+        }
+        (None, None) => 0.0,
+    }
+}
+
+/// Whether the kept gaps around `x` (up to [`WINDOW`] on each side) are monotonic without it: a
+/// slip, not a turn of the run.
+fn monotonic_without(gaps: &[f64], used: &[bool], x: usize, floor: f64) -> bool {
+    let kept = |i: &usize| used.get(*i).copied().unwrap_or(false);
+    let mut around: Vec<usize> = (0..x).rev().filter(kept).take(WINDOW).collect();
+    around.reverse();
+    around.extend((x + 1..gaps.len()).filter(kept).take(WINDOW));
+    let g: Vec<f64> = around
+        .iter()
+        .filter_map(|&i| gaps.get(i).copied())
+        .collect();
+    turns_of(&g, floor) == 0
+}
+
+/// The gap the law expects at `x`: between its nearest kept neighbours' gaps, linearly by
+/// position, or the nearest kept gap at the run's ends.
+fn expected(pos: &[f64], gaps: &[f64], used: &[bool], x: usize) -> f64 {
+    let kept = |i: &usize| used.get(*i).copied().unwrap_or(false);
+    let at = |i: usize| {
+        (
+            pos.get(i).copied().unwrap_or(0.0),
+            gaps.get(i).copied().unwrap_or(0.0),
+        )
+    };
+    let before = (0..x).rev().find(kept);
+    let after = (x + 1..gaps.len()).find(kept);
+    let here = pos.get(x).copied().unwrap_or(0.0);
+    match (before, after) {
+        (Some(p), Some(n)) => {
+            let ((s0, g0), (s1, g1)) = (at(p), at(n));
+            let t = if s1 > s0 {
+                ((here - s0) / (s1 - s0)).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            g0 + (g1 - g0) * t
+        }
+        (Some(i), None) | (None, Some(i)) => at(i).1,
+        (None, None) => gaps.get(x).copied().unwrap_or(0.0),
+    }
+}
+
+/// The law of the kept gaps (`ks` the indices along the run).
+fn law_of(ks: &[usize], gaps: &[f64], used: &[bool], floor: f64) -> GapLaw {
+    let kept: Vec<(usize, f64)> = ks
         .iter()
         .zip(gaps)
         .zip(used)
         .filter(|(_, &u)| u)
-        .map(|((&s, &g), _)| (g - law.at(s)) * (g - law.at(s)))
+        .map(|((&k, &g), _)| (k, g))
         .collect();
-    if r.is_empty() {
-        return 0.0;
-    }
-    (r.iter().sum::<f64>() / r.len() as f64).sqrt()
-}
-
-/// The smooth law fitted to the gaps `used` keeps: the linear one, or the exponential one (a
-/// line through the gaps' logarithms, when every gap kept is positive) where its residuals are
-/// smaller.
-fn fit(s: &[f64], gaps: &[f64], used: &[bool]) -> GapLaw {
-    let (a, b) = line_fit(s, gaps, used);
-    let mut law = GapLaw {
-        kind: GapLawKind::Linear,
-        a,
-        b,
-        rms: 0.0,
+    let values: Vec<f64> = kept.iter().map(|&(_, g)| g).collect();
+    let trend = match course_of(&values, floor) {
+        (_, t) if t > 0 => GapTrend::Turning,
+        (1, _) => GapTrend::Rising,
+        (-1, _) => GapTrend::Falling,
+        _ => GapTrend::Steady,
     };
-    law.rms = rms(&law, s, gaps, used);
-    let positive = gaps.iter().zip(used).all(|(&g, &u)| !u || g > 0.0);
-    if positive {
-        let logs: Vec<f64> = gaps
-            .iter()
-            .map(|g| det::ln(g.max(f64::MIN_POSITIVE)))
-            .collect();
-        let (la, b) = line_fit(s, &logs, used);
-        let mut exp = GapLaw {
-            kind: GapLawKind::Exponential,
-            a: det::exp(la),
-            b,
-            rms: 0.0,
-        };
-        exp.rms = rms(&exp, s, gaps, used);
-        if exp.rms.is_finite() && exp.rms < law.rms {
-            law = exp;
-        }
+    let hard_len =
+        |it: &mut dyn Iterator<Item = &(usize, f64)>| it.take_while(|&&(_, g)| g <= floor).count();
+    let lead = hard_len(&mut kept.iter());
+    let trail = hard_len(&mut kept.iter().rev());
+    let span = |a: usize, b: usize| match (kept.get(a), kept.get(b)) {
+        (Some(x), Some(y)) => Some([x.0, y.0]),
+        _ => None,
+    };
+    let hard = if lead == 0 && trail == 0 {
+        None
+    } else if lead >= trail {
+        span(0, lead - 1)
+    } else {
+        span(kept.len() - trail, kept.len() - 1)
+    };
+    GapLaw {
+        trend,
+        start: values.first().copied().unwrap_or(0.0),
+        end: values.last().copied().unwrap_or(0.0),
+        hard,
     }
-    law
 }
 
 /// The Greville abscissa of control point `i` of degree `p` on `knots`: the mean of knots
@@ -411,9 +486,15 @@ fn bend(g: &Grid, d: Direction, line: usize, k: usize) -> f64 {
     }
 }
 
-/// The crease run of stretch `st`, when its gaps are uneven: an outlier off their law, or a
-/// turn. `None` for an even one.
-fn crease(g: &Grid, s: &Surface, st: Stretch, coincident: f64) -> Option<CreaseRun> {
+/// The crease run of stretch `st`, when its gaps are uneven: a slip off their monotonic law, or
+/// a turn. `None` for a monotonic one.
+fn crease(
+    g: &Grid,
+    s: &Surface,
+    st: Stretch,
+    crease_limit: f64,
+    coincident: f64,
+) -> Option<CreaseRun> {
     let Stretch { d, a, k0, k1 } = st;
     let ks: Vec<usize> = (k0..=k1).collect();
     let mut gapv: Vec<Vec3> = Vec::new();
@@ -440,68 +521,42 @@ fn crease(g: &Grid, s: &Surface, st: Stretch, coincident: f64) -> Option<CreaseR
         }
     }
     let n = gaps.len();
-    let floor = (OUTLIER_FLOOR * median(gaps.clone())).max(coincident);
+    let floor = (OUTLIER_FLOOR * crease_limit).max(coincident);
+    // leave slips out one at a time, the largest first: gaps outside their neighbours' range
+    // past the floor, the gaps around them monotonic without them
     let mut used = vec![true; n];
-    let (law, threshold) = loop {
-        let law = fit(&pos, &gaps, &used);
-        let res: Vec<f64> = pos
-            .iter()
-            .zip(&gaps)
-            .map(|(&s, &g)| (g - law.at(s)).abs())
-            .collect();
-        let kept: Vec<f64> = res
-            .iter()
-            .zip(&used)
-            .filter(|(_, &u)| u)
-            .map(|(&r, _)| r)
-            .collect();
-        let threshold = (OUTLIER_SIGMAS * MAD_SCALE * median(kept)).max(floor);
-        let worst = res
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| used.get(*i).copied().unwrap_or(false))
-            .max_by(|x, y| x.1.total_cmp(y.1));
-        let count = used.iter().filter(|&&u| u).count();
-        match worst {
-            Some((i, &r)) if count > MIN_FIT && r > threshold => {
-                if let Some(u) = used.get_mut(i) {
-                    *u = false;
-                }
-            }
-            _ => break (law, threshold),
+    loop {
+        if used.iter().filter(|&&u| u).count() <= MIN_FIT {
+            break;
         }
-    };
-    // the turns of the gaps kept: sign changes of their steps past the floor
+        let worst = (0..n)
+            .filter(|&x| used.get(x).copied().unwrap_or(false))
+            .map(|x| (x, violation(&gaps, &used, x, floor)))
+            .filter(|&(x, v)| v > floor && monotonic_without(&gaps, &used, x, floor))
+            .max_by(|p, q| p.1.total_cmp(&q.1));
+        match worst.and_then(|(x, _)| used.get_mut(x)) {
+            Some(u) => *u = false,
+            None => break,
+        }
+    }
+    let law = law_of(&ks, &gaps, &used, floor);
     let kept: Vec<f64> = gaps
         .iter()
         .zip(&used)
         .filter(|(_, &u)| u)
         .map(|(&g, _)| g)
         .collect();
-    let mut turns = 0;
-    let mut last_sign = 0.0_f64;
-    for w in kept.windows(2) {
-        if let [x, y] = w {
-            let step = y - x;
-            if step.abs() > floor {
-                let sign = step.signum();
-                if last_sign != 0.0 && sign != last_sign {
-                    turns += 1;
-                }
-                last_sign = sign;
-            }
-        }
-    }
+    let turns = turns_of(&kept, floor);
     let mut outliers = Vec::new();
     for (x, &k) in ks.iter().enumerate() {
-        let (Some(&gap), Some(&at)) = (gaps.get(x), pos.get(x)) else {
-            continue;
-        };
-        let law_gap = law.at(at);
-        let off = (gap - law_gap).abs();
-        if off <= threshold {
+        if used.get(x).copied().unwrap_or(true) {
             continue;
         }
+        let Some(&gap) = gaps.get(x) else {
+            continue;
+        };
+        let law_gap = expected(&pos, &gaps, &used, x);
+        let off = (gap - law_gap).abs();
         // the gap vector's difference from its kept neighbours' mean, split along the run
         let near: Vec<Vec3> = [x.checked_sub(1), x.checked_add(1)]
             .into_iter()
@@ -641,7 +696,7 @@ pub fn check_net(s: &Surface, ties: &[Vec<Index>], coincident: f64) -> Result<Ne
     }
     findings.creases = runs
         .iter()
-        .filter_map(|&st| crease(&g, s, st, coincident))
+        .filter_map(|&st| crease(&g, s, st, crease_limit, coincident))
         .collect();
     if near_limit <= coincident {
         return Ok(findings);
@@ -787,7 +842,7 @@ mod tests {
 
     /// Two neighbouring rows (u indices 2 and 3) run close, their gaps shrinking linearly from
     /// 0.8 to 0.1 along v; one point of the second row slipped 1.5 along the run is the
-    /// outlier, found as an along-run slip of that point, and the law is the linear one.
+    /// outlier, found as an along-run slip of that point, against a falling law.
     #[test]
     fn a_crease_with_a_linear_law_and_one_slipped_point_flags_the_point() {
         let cols = 8;
@@ -809,12 +864,13 @@ mod tests {
             (Direction::U, [2, 3], [0, cols - 1]),
             "{c:?}"
         );
-        assert_eq!(c.law.kind, GapLawKind::Linear, "{c:?}");
-        // 0.8 at the run's start, 0.1 less every 10 along it
+        // 0.8 at the run's start, falling to 0.1; the last two gaps are within the floor (0.25)
+        assert_eq!(c.law.trend, GapTrend::Falling, "{c:?}");
         assert!(
-            (c.law.a - 0.8).abs() < 1e-9 && (c.law.b + 0.01).abs() < 1e-9,
+            (c.law.start - 0.8).abs() < 1e-9 && (c.law.end - 0.1).abs() < 1e-9,
             "{c:?}"
         );
+        assert_eq!(c.law.hard, Some([6, 7]), "{c:?}");
         assert_eq!(c.outliers.len(), 1, "{c:?}");
         let o = &c.outliers[0];
         assert_eq!((o.index, o.point), (4, (3, 4)), "{o:?}");
@@ -832,6 +888,58 @@ mod tests {
         assert_eq!(c.multiplicity, 3);
         assert!(c.parameter > 0.0 && c.parameter < 1.0, "{c:?}");
         assert!(f.near.is_empty(), "the run's pairs are its own: {f:?}");
+    }
+
+    /// Rows 2 and 3 of a net with the given gaps along v (row 3 off row 2 along x).
+    fn crease_net(gaps: &[f64]) -> Vec<Vec<[f64; 3]>> {
+        let mut net = grid(6, gaps.len());
+        let second = net[2].clone();
+        for ((q, p), g) in net[3].iter_mut().zip(&second).zip(gaps) {
+            *q = [p[0] + g, p[1], p[2]];
+        }
+        net
+    }
+
+    /// A crease hard (gaps 0) along part of the run and then fading smoothly, not linearly, is a
+    /// design; so is a fade that doubles every step. One point slipped 1.5 along the run in the
+    /// fade is the one outlier, judged against its neighbours' gaps, not against a fitted line.
+    #[test]
+    fn a_hard_then_fading_crease_is_a_design_and_a_slip_in_it_is_found() {
+        let hard_then_fade = [0.0, 0.0, 0.0, 0.05, 0.2, 0.45, 0.8, 1.25];
+        let f = check_net(&surface(&crease_net(&hard_then_fade), 3, 3), &[], 1e-9).unwrap();
+        assert!(f.creases.is_empty() && f.near.is_empty(), "{f:?}");
+        let doubling: Vec<f64> = (0..8).map(|j| 0.015 * f64::from(1_u32 << j)).collect();
+        let f = check_net(&surface(&crease_net(&doubling), 3, 3), &[], 1e-9).unwrap();
+        assert!(f.creases.is_empty() && f.near.is_empty(), "{f:?}");
+
+        let mut net = crease_net(&hard_then_fade);
+        net[3][5][1] += 1.5;
+        let f = check_net(&surface(&net, 3, 3), &[], 1e-9).unwrap();
+        assert_eq!(f.creases.len(), 1, "{f:?}");
+        let c = &f.creases[0];
+        assert_eq!(
+            (c.direction, c.lines, c.run),
+            (Direction::U, [2, 3], [0, 7]),
+            "{c:?}"
+        );
+        assert_eq!(c.law.trend, GapTrend::Rising, "{c:?}");
+        // the hard stretch: the gaps within the floor (0.25) at the run's start
+        assert_eq!(c.law.hard, Some([0, 4]), "{c:?}");
+        assert!(
+            c.law.start.abs() < 1e-12 && (c.law.end - 1.25).abs() < 1e-9,
+            "{c:?}"
+        );
+        assert_eq!(c.outliers.len(), 1, "{c:?}");
+        let o = &c.outliers[0];
+        assert_eq!((o.index, o.point), (5, (3, 5)), "{o:?}");
+        // across: the fade bends between the neighbours' gaps (0.5 expected, 0.45 there)
+        assert!(
+            o.along_run && (o.along - 1.5).abs() < 1e-9 && (o.across - 0.05).abs() < 1e-9,
+            "{o:?}"
+        );
+        // expected midway between its neighbours' gaps, 0.2 and 0.8
+        assert!((o.law_gap - 0.5).abs() < 1e-9, "{o:?}");
+        assert_eq!(c.turns, 0, "{c:?}");
     }
 
     /// Gaps that shrink and grow again (the edge that comes and goes) turn, with or without an
@@ -853,13 +961,29 @@ mod tests {
             (Direction::V, [1, 2], [0, rows - 1]),
             "{c:?}"
         );
-        assert!(c.turns + c.outliers.len() >= 1, "{c:?}");
+        // the valleys and the peak are turns, not slips
+        assert_eq!((c.turns, c.outliers.len()), (2, 0), "{c:?}");
+        assert_eq!(c.law.trend, GapTrend::Turning, "{c:?}");
         assert_eq!(c.gaps.len(), rows);
         assert!(
             c.gaps
                 .iter()
                 .zip(gaps)
                 .all(|(r, g)| (r.gap - g).abs() < 1e-12),
+            "{c:?}"
+        );
+    }
+
+    /// A crease that comes and goes slowly, every step within the floor, turns all the same.
+    #[test]
+    fn gaps_that_drift_back_turn() {
+        let gaps = [0.8, 0.7, 0.6, 0.5, 0.4, 0.5, 0.6, 0.7];
+        let f = check_net(&surface(&crease_net(&gaps), 3, 3), &[], 1e-9).unwrap();
+        assert_eq!(f.creases.len(), 1, "{f:?}");
+        let c = &f.creases[0];
+        assert_eq!(
+            (c.turns, c.outliers.len(), c.law.trend),
+            (1, 0, GapTrend::Turning),
             "{c:?}"
         );
     }
