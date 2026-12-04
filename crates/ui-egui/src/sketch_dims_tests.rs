@@ -1730,5 +1730,11 @@ fn newly_activated_dimension_preserves_focus_through_area_sizing() {
             super::boxes(&h.app, ui, &proj, &mut tool);
         });
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(crate::sketch_dims::box_id(0)), "{command}");
+        let _ =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::Text("25".to_owned())], ..Default::default() }, |ui| {
+                super::boxes(&h.app, ui, &proj, &mut tool);
+            });
+        assert_eq!(tool.dims[0].value, "25", "{command}: typing must reach the newly visible field");
+        assert!(tool.dims[0].locked, "{command}: typing must lock the dimension");
     }
 }
