@@ -1286,6 +1286,7 @@ crates/ui-egui/src/navigation.rs:zoom_point dot
 crates/ui-egui/src/occurrence_drag.rs:to dot
 crates/ui-egui/src/pencil.rs:filter distance
 crates/ui-egui/src/pencil.rs:is_pen_release distance
+crates/ui-egui/src/pencil.rs:pen_hold_menu distance
 crates/ui-egui/src/pick_index.rs:PickIndexes::get triangles
 crates/ui-egui/src/pick_index.rs:PickIndexes::prefetch triangles
 crates/ui-egui/src/pick_index.rs:raycast raycast
