@@ -14214,6 +14214,103 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
     }
 }
 
+/// SolidCraft #25576 (the case #19679 left): a sphere r 2 cut flat at z = 1.2 (its rim a circle
+/// r 1.6), a notch r 0.19 from z = -0.4 up through the rim, its axis at 1.6 (cos a, sin a), then
+/// R0.22 on the rim (its smooth chain: every edge it is split into) and on the notch's edge on the flat, the notch
+/// built as SolidCraft's cylinder is (its circle from 0.6131 rad). Before the notch the body is a solid of
+/// revolution about z, so where the notch lies along the rim cannot change the result: turned
+/// by t about z, the part is the first one turned by t. At a = 6.805 degrees the notch's side
+/// lies beside the sphere's seam meridian and the round failed ("failure to calculate
+/// intersection of fillet surface with side face"); 20 and 45 degrees further on it built, both
+/// to 29.823861188 (0.53.0 and main 23ccfa4da2). All three build valid, to that volume and to
+/// each other's; and the one beside the seam, its sphere's seam left turned, takes a cut after it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
+fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
+    all_fixes();
+    // the notch as SolidCraft's `solid.cylinder` makes it: its circle from SEAM_ANGLE
+    // (0.6131 rad) about +z, extruded up
+    let notch = |axis: [f64; 2]| {
+        let circle = Curve::Arc {
+            center: [axis[0], axis[1], -0.4],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.19,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.6,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let mut volumes = Vec::new();
+    for turn in [20.0_f64, 45.0, 0.0] {
+        // the issue's own coordinates at no turn, the same turned about z otherwise
+        let (c, s) = if turn == 0.0 {
+            (1.0, 0.0)
+        } else {
+            let t = turn.to_radians();
+            (det::cos(t), det::sin(t))
+        };
+        let at = |[x, y]: [f64; 2]| [c * x - s * y, s * x + c * y];
+        let axis = at([1.588_729_631_161_595, 0.189_573_624_402_610_83]);
+        let pick = at([1.400_067_987_461_155_7, 0.167_061_756_504_800_82]);
+        let sphere = solidcore_ops::make_sphere([0.0; 3], 2.0).unwrap();
+        let cut = solidcore_ops::boolean::boolean(
+            sphere,
+            make_box([-3.0, -3.0, 1.2], [6.0, 6.0, 2.0]).unwrap(),
+            solidcore_ops::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let part =
+            solidcore_ops::boolean::boolean(cut, notch(axis), solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        // the issue's two picks, the rim's and the notch's edge on the flat, each with its smooth
+        // chain, as SolidCraft's fillet takes them: the rim is split where the sphere's seam
+        // crosses it (into a piece 0.00002 long beside the notch, before the turn)
+        let rim = at([0.0, -1.6]);
+        let picks = [
+            edge_at(&part, [rim[0], rim[1], 1.2]),
+            edge_at(&part, [pick[0], pick[1], 1.2]),
+        ];
+        let edges = tangent_chain(&part, None, &picks, &[], PI / 90.0)
+            .unwrap()
+            .members;
+        blend(&part, Blend::Round, &edges, &[0.22], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("turned {turn}: {e:?}"));
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "turned {turn}"
+        );
+        let v = volume(&part);
+        assert!((v - 29.823_861_188).abs() < 1e-6, "turned {turn}: {v}");
+        volumes.push(v);
+        // beside the seam the sphere's seam is left turned into the notch's gap: the body takes
+        // the next operation as any other, here a unit cube cut from its middle (wholly inside
+        // it, so it takes off exactly 1)
+        if turn == 0.0 {
+            let cube = make_box([-0.5, -0.5, -0.5], [1.0, 1.0, 1.0]).unwrap();
+            let cut =
+                solidcore_ops::boolean::boolean(part, cube, solidcore_ops::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+            assert!((volume(&cut) - (v - 1.0)).abs() < 1e-6, "{}", volume(&cut));
+        }
+    }
+    for v in &volumes {
+        assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");
+    }
+}
+
 /// A 20 x 20 x 10 block with the corner under V = (0, 0, 10) cut off by the plane
 /// x + y + z = 10 through V, so four edges meet at V: the top's edges along x and y and the
 /// cut's edges down the faces x = 0 and y = 0. The cut is the tetrahedron (0, 0, 0),
