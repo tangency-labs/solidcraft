@@ -99,7 +99,9 @@
 //!   `replace_edge_curves` keeps an offset edge whose ends match the lifted curve only where
 //!   no point of it is proved farther than the edge's tolerance from that curve
 //!   (`curve_lies_on`, `proved_apart`: on the Bézier pieces' control points, whatever the
-//!   parameterisations); the three points along them that the test reads took two such
+//!   parameterisations) or, with "Certify geometry" off, seen farther (`seen_apart`: the
+//!   proof's own points, four inside each span of the edge's breakpoints, dropped onto the
+//!   curve); the three points along them that the test reads took two such
 //!   offsets for one curve, each face kept its own edge, and the merge imprinted the two
 //!   where they crossed. Otherwise the lifted curve is both faces' edge. Of the pieces its
 //!   drop onto the other extended surface gives, only one that holds the edge is its trim;
@@ -2360,7 +2362,8 @@ fn drop_index<T>(list: &mut Vec<T>, index: usize) {
 /// Not upstream (tangency-labs/solidcraft#16727): whether `old` on `old_ivl` lies on `new` on
 /// `new_ivl`: its points a quarter, a half and three quarters of the way along its interval each
 /// drop onto `new` within `tol` (a global drop, so the two curves' parameterisations need not
-/// agree), and no point of it is proved farther than `tol` from `new` ([`proved_apart`]). Ends
+/// agree), and no point of it between its breakpoints is farther than `tol` from `new`
+/// ([`proved_apart`], or [`seen_apart`] with "Certify geometry" off). Ends
 /// that agree prove nothing about the curve between them: a face turned about a hinge
 /// through both ends of one of its edges keeps those ends while the edge between them moves. With
 /// the two ends, these are five points: for a line or a conic (the exact class of a plane
@@ -2372,8 +2375,13 @@ fn drop_index<T>(list: &mut Vec<T>, index: usize) {
 /// edge on its two faces, tangent there only within the tangency angle `θ`, are `E + d n_1` and
 /// `E + d n_2`: they agree at both ends and wherever the faces' normals do (a Form's patches
 /// at their shared stations, a quarter, a half and three quarters among them) and lie up to
-/// `2 d sin(θ / 2)` apart between. A point of `old` proved farther than `tol` from `new` settles
-/// that `old` does not lie on it, whatever the five points read.
+/// `2 d sin(θ / 2)` apart between. A point of `old` inside a span of its breakpoints that is
+/// farther than `tol` from `new` settles that `old` does not lie on it, whatever the five
+/// points read. With "Certify geometry" on that distance is proved ([`proved_apart`]); with it
+/// off ([`Kernel::uncertified`]) the same points are dropped onto `new` and the distance is
+/// the one seen ([`seen_apart`]), as the setting samples a sheet's or a trim's distance
+/// instead of proving it (#25785, #25794). The five points alone are not the sampled check:
+/// they are where such a pair agrees.
 ///
 /// # Errors
 ///
@@ -2386,7 +2394,12 @@ fn curve_lies_on(
     new_ivl: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
-    if proved_apart(old, old_ivl, new, new_ivl, tol)? {
+    let apart = if k.uncertified() {
+        seen_apart(k, old, old_ivl, new, new_ivl, tol)?
+    } else {
+        proved_apart(old, old_ivl, new, new_ivl, tol)?
+    };
+    if apart {
         return Ok(false);
     }
     for f in [0.25, 0.5, 0.75] {
@@ -2397,6 +2410,61 @@ fn curve_lies_on(
         }
     }
     Ok(true)
+}
+
+/// [`proved_apart`] for "Certify geometry" off (not upstream, #24961): whether some point of
+/// `old` over `old_ivl` is seen farther than `tol` from `new` over `new_ivl`. The points are
+/// the proof's own
+/// ([`tried_farther_than`](crate::nurbs::crv_deviation::tried_farther_than): four inside each
+/// span of `old`'s breakpoints, where two curves that agree at the breakpoints are apart), each
+/// dropped onto `new`: from the parameter the point before it reached, and where that drop
+/// ends farther than `tol`, globally, so a nearer point of `new` elsewhere is found whatever
+/// the two parameterisations. A point whose global drop fails or ends farther than `tol` is
+/// seen apart. MEASURED, not a bound: a drop gives a point of `new`, so its distance is at
+/// least the true one, and every point the proof proves farther than `tol` is seen farther
+/// too; a point seen within `tol` is within it. Nothing is read between the points, as the
+/// proof reads nothing there. `false` for the pairs the proof does not read (two curves that
+/// are not both B-splines with a non-rational 3D form).
+///
+/// # Errors
+///
+/// Those of the evaluations and the drops.
+fn seen_apart(
+    k: &Kernel,
+    old: &Curve,
+    old_ivl: &Extent1d,
+    new: &Curve,
+    new_ivl: &Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    let (CurveKind::BSpline(old_spline), CurveKind::BSpline(new_spline)) = (old.kind(), new.kind())
+    else {
+        return Ok(false);
+    };
+    let (Ok(old_nurb), Ok(new_nurb)) = (old_spline.nurb_ref(), new_spline.nurb_ref()) else {
+        return Ok(false);
+    };
+    let tried = crate::nurbs::crv_deviation::tried_farther_than(
+        old_nurb,
+        [old_ivl.min(), old_ivl.max()],
+        new_nurb,
+        [new_ivl.min(), new_ivl.max()],
+        tol,
+    );
+    let within = |d: &crate::curve::curve::p6::DroppedPoint| d.success && d.distance <= tol;
+    let mut reached = None;
+    for t in tried {
+        let p = old.evaluate_point(k, t)?;
+        let mut d = new.drop_point(k, new_ivl, p, None, tol, reached, SolverOperation::Minimize)?;
+        if reached.is_some() && !within(&d) {
+            d = new.drop_point(k, new_ivl, p, None, tol, None, SolverOperation::Minimize)?;
+        }
+        if !within(&d) {
+            return Ok(true);
+        }
+        reached = Some(d.parameter);
+    }
+    Ok(false)
 }
 
 /// Whether some point of `old` over `old_ivl` is proved farther than `tol` from every point of
@@ -10355,10 +10423,15 @@ mod tests {
     /// `0, a, a, 0`): on the segment at `t = 0, 1/4, 1/2, 3/4, 1` and `3 a / 4` off it in the
     /// middle of each piece. Run from `x = 1` back to `0` with `reversed`.
     fn bowed_between_stations(a: f64, reversed: bool) -> Curve {
+        bowed_over(1.0, a, reversed)
+    }
+
+    /// [`bowed_between_stations`] over the segment from `(0, 0, 0)` to `(length, 0, 0)`.
+    fn bowed_over(length: f64, a: f64, reversed: bool) -> Curve {
         let mut pw = Vec::new();
         for i in 0..=12 {
             let y = if i % 3 == 0 { 0.0 } else { a };
-            pw.push(CPoint::new(f64::from(i) / 12.0, y, 0.0, NOW));
+            pw.push(CPoint::new(f64::from(i) / 12.0 * length, y, 0.0, NOW));
         }
         if reversed {
             pw.reverse();
@@ -10412,6 +10485,94 @@ mod tests {
             assert!(curve_lies_on(&k, &straight, &ivl, &near, &ivl, tol).unwrap());
             assert!(curve_lies_on(&k, &near, &ivl, &straight, &ivl, tol).unwrap());
         }
+    }
+
+    /// A kernel with "Certify geometry" off, as a new design's work runs.
+    fn uncertified() -> Kernel {
+        let mut k = Kernel::new(&crate::kernel::KernelOptions::default());
+        k.certify_geometry = false;
+        assert!(k.uncertified());
+        k
+    }
+
+    /// #24961 with "Certify geometry" off: the pair of
+    /// `a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`, on each other
+    /// at the three points the test reads and 3e-3 apart between, is not one curve at 1e-5
+    /// either, run either way: the points between the stations are dropped onto the other
+    /// curve instead of proved far from it. Bowed by 7.5e-7 they are one curve.
+    #[test]
+    fn a_curve_that_bows_off_another_between_shared_points_is_seen_off_it_uncertified() {
+        let k = uncertified();
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let tol = 1.0e-5;
+        let straight = bowed_between_stations(0.0, false);
+        for reversed in [false, true] {
+            let bowed = bowed_between_stations(4.0e-3, reversed);
+            assert!(seen_apart(&k, &straight, &ivl, &bowed, &ivl, tol).unwrap());
+            assert!(seen_apart(&k, &bowed, &ivl, &straight, &ivl, tol).unwrap());
+            assert!(!curve_lies_on(&k, &straight, &ivl, &bowed, &ivl, tol).unwrap());
+            assert!(!curve_lies_on(&k, &bowed, &ivl, &straight, &ivl, tol).unwrap());
+
+            let near = bowed_between_stations(1.0e-6, reversed);
+            assert!(!seen_apart(&k, &straight, &ivl, &near, &ivl, tol).unwrap());
+            assert!(!seen_apart(&k, &near, &ivl, &straight, &ivl, tol).unwrap());
+            assert!(curve_lies_on(&k, &straight, &ivl, &near, &ivl, tol).unwrap());
+            assert!(curve_lies_on(&k, &near, &ivl, &straight, &ivl, tol).unwrap());
+        }
+    }
+
+    /// The points read with "Certify geometry" off are the proof's: at 1/8, 3/8, 5/8 and 7/8
+    /// of each span of the old curve's breakpoints. A piece bowed to `y = 3 a s (1 - s)` is
+    /// `21 a / 64` off the segment at the first and last of them and `45 a / 64` at the two
+    /// between, and `3 a / 4` in its middle, which is not read. At a tolerance of 1e-5:
+    /// `a` = 1.4e-5 is 9.84e-6 at the farthest point read (and 1.05e-5 in the middle), not
+    /// seen apart; `a` = 1.5e-5 is 1.0547e-5 there, seen apart. From the segment's side the
+    /// same points are as far from the bowed curve, less its slope there (`12 a (1 - 2 s)`,
+    /// 4.5e-5 at 3/8: a part in 1e9 of the distance).
+    #[test]
+    fn the_points_seen_between_the_stations_are_the_proofs() {
+        let k = uncertified();
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let tol = 1.0e-5;
+        let straight = bowed_between_stations(0.0, false);
+        for reversed in [false, true] {
+            let under = bowed_between_stations(1.4e-5, reversed);
+            assert!(!seen_apart(&k, &under, &ivl, &straight, &ivl, tol).unwrap());
+            assert!(!seen_apart(&k, &straight, &ivl, &under, &ivl, tol).unwrap());
+            let over = bowed_between_stations(1.5e-5, reversed);
+            assert!(seen_apart(&k, &over, &ivl, &straight, &ivl, tol).unwrap());
+            assert!(seen_apart(&k, &straight, &ivl, &over, &ivl, tol).unwrap());
+        }
+        // over a stretch of the old curve: its second quarter alone, against the whole segment
+        let over = bowed_between_stations(1.5e-5, false);
+        let quarter = Extent1d::from_min_max(0.25, 0.5);
+        assert!(seen_apart(&k, &over, &quarter, &straight, &ivl, tol).unwrap());
+        // nothing is seen of a pair the proof does not read: a line is not a B-spline
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::X, 3));
+        assert!(!seen_apart(&k, &over, &ivl, &line, &ivl, tol).unwrap());
+        assert!(!seen_apart(&k, &line, &ivl, &over, &ivl, tol).unwrap());
+    }
+
+    /// Which of the two reads the points between the stations is the kernel's "Certify
+    /// geometry". Over a segment 1e6 long a piece bowed with `a` = 4e-8 is `21 a / 64` =
+    /// 1.3125e-8 off it at the first point read and 3e-8 in its middle. At a tolerance of 1e-8
+    /// the drop sees the first point farther; the proof counts its own rounding on numbers
+    /// of that size (its halvings alone `2 γ_90` of 1e6, 2e-8, so it needs more than 3e-8) and
+    /// proves no point of the bowed curve farther. The three points the test reads lie on the
+    /// segment, so with the proof the pair is one curve and with the drop it is not.
+    #[test]
+    fn certify_geometry_decides_whether_the_points_between_are_proved_or_seen() {
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let (length, tol) = (1.0e6, 1.0e-8);
+        let straight = bowed_over(length, 0.0, false);
+        let bowed = bowed_over(length, 4.0e-8, false);
+        let certified = Kernel::new(&crate::kernel::KernelOptions::default());
+        assert!(!certified.uncertified());
+        assert!(!proved_apart(&bowed, &ivl, &straight, &ivl, tol).unwrap());
+        assert!(curve_lies_on(&certified, &bowed, &ivl, &straight, &ivl, tol).unwrap());
+        let k = uncertified();
+        assert!(seen_apart(&k, &bowed, &ivl, &straight, &ivl, tol).unwrap());
+        assert!(!curve_lies_on(&k, &bowed, &ivl, &straight, &ivl, tol).unwrap());
     }
 
     /// WR-530: a tangent edge's drop passes only within its limit; a drop or limit that

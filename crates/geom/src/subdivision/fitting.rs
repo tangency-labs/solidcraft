@@ -299,6 +299,33 @@ impl Cage {
         let tags: Vec<_> = (0..self.faces.len()).map(|f| (f, [[0, 0], [n, 0], [n, n], [0, n]])).collect();
         sample_grids(self.clone(), tags, level, n, self.faces.len())
     }
+    /// [`Self::patch_grids`] at `level` and at the next level, the pair a root fit takes its
+    /// samples from and checks them on, with the cage stepped once. The finer grid goes on
+    /// from the cage and the tags the coarser one was read from, one more step: the very
+    /// steps a call of its own makes again from the start, so both grids are those two
+    /// calls', to the bit, and so are their refusals, checked in the calls' order.
+    pub(in crate::subdivision) fn patch_grid_pair(&self, level: usize) -> Result<[Vec<Vec<Vec3>>; 2]> {
+        if self.faces.iter().any(|f| f.len() != 4) {
+            return Err(bad("CAD fitting currently requires quad root patches"));
+        }
+        let roots = self.faces.len();
+        self.refined_budget_at(level, 7, super::MAX_EVAL_FACES)?;
+        let n = 1_usize << level;
+        if grid_samples_exceed_budget(roots, n + 1) {
+            return Err(bad("patch sample budget exceeded"));
+        }
+        let tags: Vec<_> = (0..roots).map(|f| (f, [[0, 0], [n, 0], [n, n], [0, n]])).collect();
+        let (cage, tags) = step_tagged(self.clone(), tags, level)?;
+        let grids = limit_grids(&cage, &tags, n, roots)?;
+        self.refined_budget_at(level + 1, 7, super::MAX_EVAL_FACES)?;
+        if grid_samples_exceed_budget(roots, 2 * n + 1) {
+            return Err(bad("patch sample budget exceeded"));
+        }
+        // On the finer grid every parameter is twice the coarser grid's.
+        let doubled = tags.into_iter().map(|(root, uv)| (root, uv.map(|[u, v]| [2 * u, 2 * v]))).collect();
+        let (cage, tags) = step_tagged(cage, doubled, 1)?;
+        Ok([grids, limit_grids(&cage, &tags, 2 * n, roots)?])
+    }
 
     pub fn fit_patches(&self, tolerance: f64) -> Result<Fit> {
         if !tolerance.is_finite() || !(1e-6..=1.0).contains(&tolerance) {
@@ -387,17 +414,19 @@ impl Cage {
     }
 }
 
-pub(super) fn sample_grids(
-    mut cage: Cage,
-    mut tags: Vec<(usize, [[usize; 2]; 4])>,
-    steps: usize,
-    span: usize,
-    roots: usize,
-) -> Result<Vec<Vec<Vec3>>> {
-    let width = span + 1;
-    if grid_samples_exceed_budget(roots, width) {
+pub(super) fn sample_grids(cage: Cage, tags: Vec<(usize, [[usize; 2]; 4])>, steps: usize, span: usize, roots: usize) -> Result<Vec<Vec<Vec3>>> {
+    if grid_samples_exceed_budget(roots, span + 1) {
         return Err(bad("patch sample budget exceeded"));
     }
+    let (cage, tags) = step_tagged(cage, tags, steps)?;
+    limit_grids(&cage, &tags, span, roots)
+}
+
+/// A root's face corners in its grid's parameters, one entry for each face of the cage.
+type GridTags = Vec<(usize, [[usize; 2]; 4])>;
+
+/// The cage after `steps` subdivision steps, with each face's tag split into its four children's.
+fn step_tagged(mut cage: Cage, mut tags: GridTags, steps: usize) -> Result<(Cage, GridTags)> {
     for _ in 0..steps {
         let mut next = Vec::with_capacity(tags.len() * 4);
         for (root, uv) in tags {
@@ -412,10 +441,16 @@ pub(super) fn sample_grids(
         cage = cage.step()?;
         tags = next;
     }
+    Ok((cage, tags))
+}
+
+/// The limit points of a stepped cage's vertices, laid out on each root's grid by the tags.
+fn limit_grids(cage: &Cage, tags: &GridTags, span: usize, roots: usize) -> Result<Vec<Vec<Vec3>>> {
+    let width = span + 1;
     let limit = cage.limit_vertices()?;
     let mut grids = vec![vec![None; width * width]; roots];
     for (face, (root, uv)) in cage.faces.iter().zip(tags) {
-        let grid = grids.get_mut(root).ok_or_else(|| bad("invalid root patch"))?;
+        let grid = grids.get_mut(*root).ok_or_else(|| bad("invalid root patch"))?;
         for (&vertex, uv) in face.iter().zip(uv) {
             let slot = grid.get_mut(uv[0] * width + uv[1]).ok_or_else(|| bad("patch parameter outside its grid"))?;
             *slot = Some(*limit.get(vertex).ok_or_else(|| bad("invalid limit vertex"))?);
@@ -867,6 +902,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_grid_pair_is_the_two_grids_sampled_on_their_own() {
+        // The pair steps the cage once and reads both grids from it; each is the grid a call
+        // of its own gives, to the bit: smooth, creased (a semi-sharp edge and point, whose
+        // limits are iterated) and with five-patch points.
+        let cube = super::super::primitive("box", 40.0, 1).unwrap();
+        let creased = cube.with_creases(&[[cube.faces[0][0], cube.faces[0][1]]], &[cube.faces[0][2]], 2.5).unwrap();
+        let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
+        for (name, cage) in [("box", cube), ("creased box", creased), ("quadball", quadball), ("extruded box", ridged)] {
+            for level in 2..=4 {
+                let [grids, fine] = cage.patch_grid_pair(level).unwrap();
+                assert!(grids == cage.patch_grids(level).unwrap(), "{name}: level {level}");
+                assert!(fine == cage.patch_grids(level + 1).unwrap(), "{name}: level {}", level + 1);
+                // (and the finer grid holds the coarser one's parameters at every second sample)
+                let (width, wide) = ((1 << level) + 1, (2 << level) + 1);
+                assert_eq!((grids[0].len(), fine[0].len()), (width * width, wide * wide), "{name}");
+            }
+        }
+        // Refused as the two calls refuse, the coarser grid's first: a level past the most, and
+        // a finer grid past the mesh budget (150 roots are 153600 faces at level 5 and 614400
+        // at level 6, past 500000) though the coarser one is within it.
+        let cube = super::super::primitive("box", 40.0, 1).unwrap();
+        assert!(cube.patch_grid_pair(8).is_err_and(|e| e.to_string().ends_with("subdivision level budget exceeded")));
+        assert!(cube.patch_grids(8).is_err_and(|e| e.to_string().ends_with("subdivision level budget exceeded")));
+        let many = super::super::primitives::Parameters { segments: [5; 3], dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        assert_eq!(many.faces.len(), 150);
+        assert!(many.patch_grids(5).is_ok());
+        assert!(many.patch_grids(6).is_err_and(|e| e.to_string().ends_with("mesh budget exceeded")));
+        assert!(many.patch_grid_pair(5).is_err_and(|e| e.to_string().ends_with("mesh budget exceeded")));
     }
 
     #[test]

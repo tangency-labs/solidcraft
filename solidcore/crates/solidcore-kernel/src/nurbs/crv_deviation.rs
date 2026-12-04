@@ -12,6 +12,7 @@
 //! | [`SpanDistance`]               | none     |
 //! | [`certified_hausdorff`]        | none     |
 //! | [`proved_farther_than`]        | none     |
+//! | [`tried_farther_than`]         | none     |
 //! | [`interpolation_bound`]        | none     |
 //!
 //! [`certified_distance_by_span`] gives one bound per common span of the two curves (the
@@ -412,19 +413,7 @@ pub fn proved_farther_than(
     ib: [f64; 2],
     tol: f64,
 ) -> Result<bool> {
-    let inside = |c: &Curve, [lo, hi]: [f64; 2]| {
-        lo.is_finite()
-            && hi.is_finite()
-            && lo < hi
-            && c.knots().first().is_some_and(|&k| k <= lo)
-            && c.knots().last().is_some_and(|&k| hi <= k)
-    };
-    if check(a, OP_FARTHER).is_err()
-        || check(b, OP_FARTHER).is_err()
-        || !inside(a, ia)
-        || !inside(b, ib)
-        || !(tol.is_finite() && tol >= 0.0)
-    {
+    if !farther_reads(a, ia, b, ib, tol) {
         return Ok(false);
     }
     // in the curves' own frame, as [`certified_hausdorff`] takes them: the rounding counted
@@ -454,7 +443,55 @@ pub fn proved_farther_than(
     let eval_err = gamma(a.degree().saturating_mul(12).saturating_add(4)) * size;
     let halved_err = gamma(p.saturating_mul(FARTHER_HALVINGS)) * size;
     let need = (tol + 2.0 * (eval_err + cut_err + halved_err + 2.0 * moved)) * (1.0 + gamma(16));
-    // `a`'s breakpoints within `ia`, its ends included
+    for t in farther_parameters(a, ia) {
+        let Some(&at) = a.derivs(t, Side::Left, 0)?.first() else {
+            continue;
+        };
+        if farther_than_every_piece(Vec3::new(at.x, at.y, at.z), &over, p, need)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The parameters of the points of `a` over `ia` that [`proved_farther_than`] tries against
+/// `b` over `ib` at `tol`, in its order: four inside each span of `a`'s breakpoints within
+/// `ia`, at 1/8, 3/8, 5/8 and 7/8 of the span. None for a pair the proof does not read (as
+/// there: a curve rational, 2D, not clamped or not finite, an interval not inside its curve's
+/// domain or reversed, a tolerance not finite or negative). For a caller that reads the same
+/// points without the proof: a distance measured at each says where the curves are seen apart,
+/// and proves nothing.
+#[must_use]
+pub fn tried_farther_than(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2], tol: f64) -> Vec<f64> {
+    if farther_reads(a, ia, b, ib, tol) {
+        farther_parameters(a, ia)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether [`proved_farther_than`] reads `a` over `ia` against `b` over `ib` at `tol`: both
+/// curves ones [`check`] takes, each interval inside its curve's domain and not reversed, the
+/// tolerance finite and not negative.
+fn farther_reads(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2], tol: f64) -> bool {
+    let inside = |c: &Curve, [lo, hi]: [f64; 2]| {
+        lo.is_finite()
+            && hi.is_finite()
+            && lo < hi
+            && c.knots().first().is_some_and(|&k| k <= lo)
+            && c.knots().last().is_some_and(|&k| hi <= k)
+    };
+    check(a, OP_FARTHER).is_ok()
+        && check(b, OP_FARTHER).is_ok()
+        && inside(a, ia)
+        && inside(b, ib)
+        && tol.is_finite()
+        && tol >= 0.0
+}
+
+/// The parameters [`proved_farther_than`] tries on `a` over `ia`: [`FARTHER_FRACTIONS`] of
+/// each span of `a`'s breakpoints within `ia`, its ends included, in order.
+fn farther_parameters(a: &Curve, ia: [f64; 2]) -> Vec<f64> {
     let mut breaks: Vec<f64> = std::iter::once(ia[0])
         .chain(
             a.knots()
@@ -465,21 +502,14 @@ pub fn proved_farther_than(
         .chain(std::iter::once(ia[1]))
         .collect();
     breaks.dedup();
+    let mut tried = Vec::new();
     for span in breaks.windows(2) {
         let (Some(&lo), Some(&hi)) = (span.first(), span.get(1)) else {
             continue;
         };
-        for f in FARTHER_FRACTIONS {
-            let t = lo + f * (hi - lo);
-            let Some(&at) = a.derivs(t, Side::Left, 0)?.first() else {
-                continue;
-            };
-            if farther_than_every_piece(Vec3::new(at.x, at.y, at.z), &over, p, need)? {
-                return Ok(true);
-            }
-        }
+        tried.extend(FARTHER_FRACTIONS.map(|f| lo + f * (hi - lo)));
     }
-    Ok(false)
+    tried
 }
 
 /// Whether the point `at` is farther than `need` from the box of the control points of every
@@ -842,6 +872,41 @@ mod tests {
         pw[1].w = 2.0;
         let rational = Curve::new(pw, 3, far.knots().to_vec()).unwrap();
         assert!(!proved_farther_than(&rational, whole, &straight, whole, 1.0e-5).unwrap());
+    }
+
+    /// The points the proof tries are four inside each span of the first curve's breakpoints
+    /// within its interval: over `[0, 1]` with breakpoints at the quarters, the odd
+    /// thirty-seconds; over `[1/8, 1/2]`, the spans `[1/8, 1/4]` and `[1/4, 1/2]`, an eighth
+    /// and a quarter long. None for a pair the proof does not read.
+    #[test]
+    fn the_points_tried_are_four_inside_each_span_of_the_first_curves_breakpoints() {
+        let whole = [0.0, 1.0];
+        let (straight, far) = (bowed(0.0), bowed(4.0e-3));
+        let odd: Vec<f64> = (0..16).map(|i| f64::from(2 * i + 1) / 32.0).collect();
+        assert_eq!(
+            tried_farther_than(&far, whole, &straight, whole, 1.0e-5),
+            odd
+        );
+        assert_eq!(
+            tried_farther_than(&far, [0.125, 0.5], &straight, whole, 1.0e-5),
+            [0.140_625, 0.171_875, 0.203_125, 0.234_375, 0.281_25, 0.343_75, 0.406_25, 0.468_75]
+        );
+        // one span: a segment's own
+        let segment = spline(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], 1);
+        assert_eq!(
+            tried_farther_than(&segment, whole, &far, whole, 0.0),
+            [0.125, 0.375, 0.625, 0.875]
+        );
+        // not read: a tolerance that is not a number, an interval past the curve's domain or
+        // reversed, a rational curve on either side
+        assert!(tried_farther_than(&far, whole, &straight, whole, f64::NAN).is_empty());
+        assert!(tried_farther_than(&far, [0.0, 1.5], &straight, whole, 1.0e-5).is_empty());
+        assert!(tried_farther_than(&far, [0.5, 0.25], &straight, whole, 1.0e-5).is_empty());
+        let mut pw = far.cpts().to_vec();
+        pw[1].w = 2.0;
+        let rational = Curve::new(pw, 3, far.knots().to_vec()).unwrap();
+        assert!(tried_farther_than(&rational, whole, &straight, whole, 1.0e-5).is_empty());
+        assert!(tried_farther_than(&straight, whole, &rational, whole, 1.0e-5).is_empty());
     }
 
     /// Two parallel segments `d` apart are proved apart below `d` and not above it, also

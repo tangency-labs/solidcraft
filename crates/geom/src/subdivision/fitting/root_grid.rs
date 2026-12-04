@@ -23,8 +23,7 @@ impl Cage {
         let rings = self.star_rings()?;
         let levels = |levels: std::ops::RangeInclusive<usize>, last: &mut f64| -> Result<Option<Fit>> {
             for level in levels {
-                let grids = self.patch_grids(level)?;
-                let fine = self.patch_grids(level + 1)?;
+                let [grids, fine] = self.patch_grid_pair(level)?;
                 if let Some(fit) = fit(&grids, &fine, level, tolerance, last, Some(&exact), &rings)? {
                     return Ok(Some(fit));
                 }

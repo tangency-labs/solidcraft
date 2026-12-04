@@ -444,7 +444,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   and three points along it lie on that curve, and no point of it is proved farther than the
   edge's tolerance from the curve (`curve_lies_on`; `nurbs::crv_deviation::proved_farther_than`,
   on the control points of the curve's Bézier pieces, whatever the two parameterisations).
-  The points alone do not decide it: at a quarter, a half and three quarters the two offsets
+  With "Certify geometry" off the points the proof tries (four inside each span of the edge's
+  breakpoints, `tried_farther_than`) are dropped onto the curve instead, and one seen farther
+  than the tolerance decides it (`seen_apart`): measured, not proved. A point proved that far
+  is seen that far, so every edge the proof tells from the curve is told from it this way too.
+  The three points alone do not decide it: at a quarter, a half and three quarters the two offsets
   of a Form's seam read as one curve, each face kept its own, and the merge imprinted the
   pair wherever they crossed (19 pieces a seam at a wall of 0.8, solidcraft#24961). Where the
   two offsets leave a gap the lifted curve runs past the second face's box, and that face
@@ -745,7 +749,7 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
-| a seam tangent only within the tangency angle | `nurbs/crv_deviation.rs` tests (`curves_that_bow_apart_between_shared_points_are_proved_apart`); `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`); `offset/offset_executive/edgeuse.rs` tests (`a_trim_past_its_faces_box_is_on_the_extension`, `a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance`, `a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most`); kernel cases `shell/24961-shell-finished-form-box-08` and `-20` (one edge a seam, the wall's volume by Steiner's formula) |
+| a seam tangent only within the tangency angle | `nurbs/crv_deviation.rs` tests (`curves_that_bow_apart_between_shared_points_are_proved_apart`); `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`; with "Certify geometry" off `a_curve_that_bows_off_another_between_shared_points_is_seen_off_it_uncertified`, `the_points_seen_between_the_stations_are_the_proofs`, `certify_geometry_decides_whether_the_points_between_are_proved_or_seen`); `offset/offset_executive/edgeuse.rs` tests (`a_trim_past_its_faces_box_is_on_the_extension`, `a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance`, `a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most`); kernel cases `shell/24961-shell-finished-form-box-08` and `-20` (one edge a seam, the wall's volume by Steiner's formula) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
