@@ -3675,7 +3675,7 @@ pub(super) fn residual_of(sk: &Sketch, id: &str) -> Option<f64> {
 /// Coincident coordinates alone are not enough: the Midpoint relationship must exist.
 fn existing_midpoint(sk: &Sketch, l: usize) -> Option<usize> {
     sk.constraints.iter().find_map(|c| match c.kind {
-        ConstraintKind::Midpoint { p, l: line } if line == l && !c.driven => Some(p),
+        ConstraintKind::Midpoint { p, l: line } if line == l && !c.driven && c.drives() => Some(p),
         _ => None,
     })
 }
@@ -3944,6 +3944,7 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
         if let ConstraintKind::PointOnCurve { p: q, c } = k
             && let Some(existing) = sk.constraints.iter().find(|con| {
                 !con.driven
+                    && con.drives()
                     && match con.kind {
                         ConstraintKind::Midpoint { p: mp, l } => l == c && same_coincident_cluster(sk, mp, q),
                         ConstraintKind::PointOnCurve { p: qp, c: qc } => qc == c && same_coincident_cluster(sk, qp, q),
@@ -4015,8 +4016,8 @@ fn coincident_circles(s: &mut Session, p: &Value, cmd: &str, a: usize, b: usize)
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
         let rep = solve(&mut sk.clone());
         let pair = |x: usize, y: usize| (x, y) == (a, b) || (x, y) == (b, a);
-        let concentric = sk.constraints.iter().any(|c| !c.driven && matches!(c.kind, ConstraintKind::Concentric { a: x, b: y } if pair(x, y)));
-        let equal = sk.constraints.iter().any(|c| !c.driven && matches!(c.kind, ConstraintKind::Equal { a: x, b: y } if pair(x, y)));
+        let concentric = sk.constraints.iter().any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Concentric { a: x, b: y } if pair(x, y)));
+        let equal = sk.constraints.iter().any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Equal { a: x, b: y } if pair(x, y)));
         let mut ids = Vec::new();
         if !concentric {
             ids.push(add_c(sk, ConstraintKind::Concentric { a, b })?);
@@ -4116,15 +4117,15 @@ fn already_held(sk: &Sketch, k: &ConstraintKind) -> bool {
             || sk
                 .constraints
                 .iter()
-                .any(|c| !c.driven && matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x, y) == (p, q) || (x, y) == (q, p)))
+                .any(|c| !c.driven && c.drives() && matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x, y) == (p, q) || (x, y) == (q, p)))
     };
     match *k {
         ConstraintKind::Coincident { p, q } => joined(p, q),
         ConstraintKind::PointOnCurve { p, c } => {
             sk.curves.get(c).and_then(|curve| curve.kind.ends()).is_some_and(|(start, end)| joined(p, start) || joined(p, end))
-                || sk.constraints.iter().any(|x| !x.driven && x.kind == *k)
+                || sk.constraints.iter().any(|x| !x.driven && x.drives() && x.kind == *k)
         }
-        _ => sk.constraints.iter().any(|c| !c.driven && c.kind == *k),
+        _ => sk.constraints.iter().any(|c| !c.driven && c.drives() && c.kind == *k),
     }
 }
 
@@ -4469,7 +4470,7 @@ fn line_stays(s: &Session, p: &Value, cmd: &str) -> Value {
 
 /// Point `q` is already tied to the middle of line `l`.
 fn existing_midpoint_of(sk: &Sketch, q: usize, l: usize) -> bool {
-    sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Midpoint { p, l: line } if p == q && line == l) && !c.driven)
+    sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Midpoint { p, l: line } if p == q && line == l) && !c.driven && c.drives())
 }
 
 /// The centre of a symmetry about a point (#1075): `point`, or `line` naming a point rather than
@@ -5403,7 +5404,7 @@ fn direction_fixed(sk: &Sketch, l: usize) -> bool {
             Some(CurveKind::Line { a, b }) => Some((*a, *b)),
             _ => None,
         };
-        sk.constraints.iter().filter(|c| !c.driven).any(|c| match c.kind {
+        sk.constraints.iter().filter(|c| !c.driven && c.drives()).any(|c| match c.kind {
             ConstraintKind::HorizontalPoints { p, q } | ConstraintKind::VerticalPoints { p, q } => {
                 ends.is_some_and(|(a, b)| (p == a && q == b) || (p == b && q == a))
             }
@@ -5418,7 +5419,7 @@ fn direction_fixed(sk: &Sketch, l: usize) -> bool {
         if absolute(x) || (x != l && linked(x)) {
             return true;
         }
-        for c in sk.constraints.iter().filter(|c| !c.driven) {
+        for c in sk.constraints.iter().filter(|c| !c.driven && c.drives()) {
             let other = match c.kind {
                 ConstraintKind::Parallel { a, b }
                 | ConstraintKind::Collinear { a, b }
@@ -5498,7 +5499,7 @@ const HALF_AXIS_DEAD_ZONE: f64 = 1.25;
 fn half_axes_held(sk: &Sketch, e: usize, c: usize, m: usize, major: Option<(usize, usize)>, minor: Option<(usize, usize, usize)>) -> (bool, bool) {
     let pair = |p: usize, q: usize, a: usize, b: usize| (p == a && q == b) || (p == b && q == a);
     let mut held = (false, false);
-    for k in sk.constraints.iter().filter(|k| !k.driven) {
+    for k in sk.constraints.iter().filter(|k| !k.driven && k.drives()) {
         match k.kind {
             ConstraintKind::Distance { p, q, .. } => {
                 let minor_end = |x: usize| minor.is_some_and(|(_, n1, n2)| x == n1 || x == n2);
@@ -6250,7 +6251,7 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); sk.curves.len()];
         let mut incident_ids: Vec<String> = Vec::new();
         for c in &sk.constraints {
-            if c.driven {
+            if c.driven || !c.drives() {
                 continue;
             }
             if let Some((a, b)) = matches_kind(&c.kind)
