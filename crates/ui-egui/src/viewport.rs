@@ -5680,6 +5680,7 @@ struct PickOptions<'a> {
     include_midpoints: bool,
     through: bool,
     inner_faces: bool,
+    faces_only: bool,
     feedback: Option<&'a egui::Context>,
     tool: Option<&'a crate::tools::Tool>,
     #[cfg(test)]
@@ -5759,7 +5760,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         Some(moved)
     };
-    let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
+    let sketches = if options.faces_only {
+        Vec::new()
+    } else if through {
+        st.sketches.iter().map(|s| s.feature).collect()
+    } else {
+        visible_sketches(app)
+    };
     let mut hits = Vec::new();
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
@@ -6069,6 +6076,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // enabled face lies along the ray, and is picked as any face when none does.
     let mut bestd: Option<(f64, Hit)> = None;
     let mut faces = Near::new(all);
+    let mut unverified_faces = Vec::new();
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
     // preserving tie-breaking identically to a linear scan).
@@ -6115,6 +6123,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 }
                 continue;
             }
+            if options.faces_only {
+                unverified_faces.push(&b.name);
+            }
         }
         // A placed part is picked in its own frame, from its shared mesh and index: the ray is
         // moved there (a rigid move keeps distances along it), so no moved copy is made.
@@ -6153,6 +6164,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if bestf.is_none() {
         bestf = bestd;
     }
+    // The mesh can occlude a marquee probe if an exact ray fails on this body.
+    if options.faces_only && matches!(&bestf, Some((_, Hit::Face { body, .. })) if unverified_faces.contains(&body)) {
+        bestf = None;
+    }
     if crate::render_workspace::active(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
     }
@@ -6169,6 +6184,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             bestf = None;
         }
         faces.v.retain(|(t, _)| *t <= t_cap);
+    }
+    if options.faces_only {
+        return Some(bestf.into_iter().map(|(_, hit)| hit).collect());
     }
     let hidden_from = enabled_t.filter(|t| cap.is_none_or(|c| *t <= c)).or(cap);
     let slack = scene_pick_slack(app);
@@ -11849,8 +11867,9 @@ pub(crate) fn measurement_selection(s: &solidcraft_engine::Session, sel: &Sel) -
 }
 
 /// What a box selects: sketch entities while sketching, otherwise what the open
-/// dialog's active input takes (edges, faces, bodies or regions), otherwise the
-/// bodies of the design and the regions of its shown sketches under the box. A
+/// dialog's active input takes (edges, faces, bodies or regions). Otherwise a
+/// rectangular marquee takes a body it encloses and visible faces of partially
+/// enclosed bodies in Faces mode. It also takes the regions of shown sketches. A
 /// design with no body (an imported SVG leaves a sketch and no body) has only its
 /// regions (profiles) to select, so the marquee takes those too. An input that asks
 /// for edges or faces never takes a region: the regions are neither. A region a
@@ -11875,6 +11894,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     let to2 = |pts: &[Vec3]| -> Vec<Pos2> { pts.iter().filter_map(|p| proj.to_screen(*p)).collect() };
     let sketch_dialog = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::SketchModify(_)));
     let accepts = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
+    let idle_rectangle = app.dialog.is_none() && app.tool.is_none() && !bx.is_lasso() && crate::sketch_view::active_sketch(app).is_none();
     if (app.dialog.is_none() || sketch_dialog)
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
@@ -11935,12 +11955,11 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
         }
     } else {
-        // With no dialog the marquee takes what a click takes: the bodies and the regions of the
-        // shown sketches under it. A design whose only feature is an imported SVG has no body at
-        // all, and its regions are what there is to select (#7058); a body elsewhere in the
-        // design does not put regions out of reach.
-        let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
+        let dialog_accept = accepts;
         let accept = dialog_accept.unwrap_or(BODIES | PROFILES);
+        let idle_faces = idle_rectangle
+            && crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Faces
+            && !app.ui.pick_off.iter().any(|k| k == "faces");
         // Bulk body selection follows the active component, just like its unfaded bodies.
         // Keep other dialogs and Move's reference inputs free to pick across components.
         let scoped_bodies =
@@ -12007,10 +12026,20 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                     }
                 }
             } else if accept & BODIES != 0 {
-                let crossing_hit = m.edges.iter().any(|e| bx.takes(&to2(e)));
-                let all_in = m.edges.iter().all(|e| bx.takes(&to2(e)));
-                if (bx.crossing && crossing_hit) || (!bx.crossing && all_in && !m.edges.is_empty()) {
-                    out.push(Sel::Body { name: b.name.clone() });
+                if idle_faces && !b.body.is_mesh() {
+                    // Use the existing window test for whole bodies in either drag direction.
+                    let window = BoxSel::from_drag(bx.rect.left_top(), bx.rect.right_bottom());
+                    if !m.edges.is_empty() && m.edges.iter().all(|edge| window.takes(&to2(edge))) {
+                        out.push(Sel::Body { name: b.name.clone() });
+                    } else if !frame_ghosted(app, b) && !wire_ghost(app, b) {
+                        box_faces(app, proj, &bx, b, &mut out);
+                    }
+                } else {
+                    let crossing_hit = m.edges.iter().any(|e| bx.takes(&to2(e)));
+                    let all_in = m.edges.iter().all(|e| bx.takes(&to2(e)));
+                    if (bx.crossing && crossing_hit) || (!bx.crossing && all_in && !m.edges.is_empty()) {
+                        out.push(Sel::Body { name: b.name.clone() });
+                    }
                 }
             }
         }
@@ -12174,7 +12203,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     let measuring = measuring_mesh_edges(app);
     let mut grouped = Vec::new();
     for item in out {
-        let pieces = if measuring && matches!(item, Sel::Edge { .. }) { vec![item] } else { grouped_selection(&app.session, &item) };
+        // Idle marquee faces have each passed containment and visibility. Expanding a seam
+        // patch here could include faces outside the marquee or behind the visible pieces.
+        let keep_item = (idle_rectangle && matches!(item, Sel::Face { .. })) || (measuring && matches!(item, Sel::Edge { .. }));
+        let pieces = if keep_item { vec![item] } else { grouped_selection(&app.session, &item) };
         for piece in pieces {
             if !grouped.iter().any(|x| crate::selection::same_item(x, &piece)) {
                 grouped.push(piece);
@@ -12187,10 +12219,92 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         app.dialog = Some(d);
         return;
     }
+    let (mut out, mut add) = (out, add);
+    if idle_rectangle
+        && add
+        && !out.is_empty()
+        && let Ok(current) = app.session.selected_items()
+    {
+        // Compare targets by identity, so another pick on the same face counts as one item.
+        let same = crate::selection::same_item;
+        if allow_toggle {
+            let kept = current.iter().filter(|item| !out.iter().any(|picked| same(item, picked)));
+            let added = out.iter().filter(|picked| !current.iter().any(|item| same(item, picked)));
+            out = kept.chain(added).cloned().collect();
+            add = false;
+        } else {
+            out.retain(|picked| !current.iter().any(|item| same(item, picked)));
+        }
+    }
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
         for (sketch, id, path) in ink_paths {
             crate::brush_3d::remember_ink_placement(app, sketch, &id, path);
+        }
+    }
+}
+
+// A curved face can project beyond its edges. Project the corners of its exact 3D box,
+// which still enclose the face in perspective as long as the entire box is in front of the eye.
+fn face_screen_bounds(proj: &Proj, body: &solidcraft_kernel::Body, face: usize) -> Option<Rect> {
+    let bounds = body.exact_face_bounds(face).ok()?;
+    screen_box(proj, &bounds, 0.0).filter(|rect| rect.is_finite() && rect.is_positive())
+}
+
+/// Face extents come from B-rep geometry, independently of display tessellation. The nearest
+/// kept face along a view ray supplies both visibility and the point for the selection.
+fn box_faces(app: &SolveApp, proj: &Proj, bx: &BoxSel, body: &solidcraft_engine::doc::ModelBody, out: &mut Vec<Sel>) {
+    const MAX_BOUNDARY_PROBES: usize = 24;
+    for face in 0..body.body.face_count() {
+        let planar = body.body.planar_face(face).is_some();
+        let outline = body
+            .body
+            .face_edge_polylines(face)
+            .into_iter()
+            .map(|edge| edge.into_iter().map(|p| proj.to_screen(p).filter(|at| at.is_finite())).collect::<Option<Vec<_>>>())
+            .collect::<Option<Vec<_>>>();
+        let edges = outline.as_deref().unwrap_or_default();
+        let bounds = if planar {
+            let outline_bounds = edges.iter().flatten().fold(Rect::NOTHING, |rect, &p| rect.union(Rect::from_min_max(p, p)));
+            outline_bounds.is_positive().then_some(outline_bounds)
+        } else {
+            face_screen_bounds(proj, &body.body, face)
+        };
+        if !bx.crossing && bounds.is_none_or(|bounds| !bx.rect.contains_rect(bounds)) {
+            continue;
+        }
+        let overlap = bx.rect.intersect(bounds.unwrap_or(bx.rect)).intersect(proj.rect);
+        if !overlap.is_positive() || !overlap.is_finite() {
+            continue;
+        }
+        // A crossing rectangle can be entirely inside a face. Probe its overlap as well as
+        // the boundary it touches, including a boundary segment with both endpoints outside.
+        let centre = overlap.center();
+        let boundary_probes: Vec<_> = edges
+            .iter()
+            .flat_map(|edge| edge.windows(2))
+            .filter_map(|pair| {
+                let [a, b] = pair else { return None };
+                if bx.crossing && !crate::selection::segment_hits_rect(*a, *b, overlap) {
+                    return None;
+                }
+                let at = a.lerp(*b, crate::view_pick::seg_param(centre, *a, *b));
+                Some(overlap.clamp(at).lerp(centre, 0.05))
+            })
+            .collect();
+        let stride = boundary_probes.len().div_ceil(MAX_BOUNDARY_PROBES).max(1);
+        let probes = std::iter::once(centre)
+            .chain([overlap.left_top(), overlap.right_top(), overlap.right_bottom(), overlap.left_bottom()].map(|p| p.lerp(centre, 0.1)))
+            .chain(boundary_probes.into_iter().step_by(stride));
+        for at in probes {
+            let hits = pick_hits(app, proj, at, PickOptions { inner_faces: true, faces_only: true, ..Default::default() });
+            if let Some(Hit::Face { body: name, index, point }) = hits.and_then(|hits| hits.into_iter().next())
+                && name == body.name
+                && index == face
+            {
+                out.push(Sel::Face { body: name, index, point });
+                break;
+            }
         }
     }
 }

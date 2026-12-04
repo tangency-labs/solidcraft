@@ -2639,6 +2639,12 @@ impl Body {
         Ok(b)
     }
 
+    /// The box of one exact face, including any part of its surface that extends
+    /// beyond its edges. Refused for mesh bodies or a face index outside the body.
+    pub fn exact_face_bounds(&self, face: usize) -> Result<Aabb3> {
+        crate::surfaces::face_sheet(self, face)?.exact_bounds()
+    }
+
     /// The body's volume: measured with exact mass properties via SMLib for B-rep bodies,
     /// or from mesh triangles for mesh bodies.
     pub fn volume_at(&self, _tol: f64) -> Option<f64> {
