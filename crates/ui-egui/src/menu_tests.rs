@@ -2715,33 +2715,44 @@ fn appearance_browser_selection_reaches_the_editor_without_other_bodies() {
     }
 }
 
-/// A right-click on one of several selected browser bodies keeps the whole selection for
-/// Move/Copy and Create Components (#12746). A body outside that selection stays on its own.
+/// #26303 and #12746: a selected Browser row acts on all selected bodies, and a row
+/// outside the selection acts only on itself.
 #[test]
 fn a_browser_body_menu_keeps_every_selected_body() {
-    let mut app = sample_app();
-    let original = body(&app);
-    app.run("solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "body_name": "Left"})).unwrap();
-    app.run("solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "body_name": "Right"})).unwrap();
-    let names = ["Left".to_string(), "Right".to_string(), original];
-    app.run("select.set", json!({"items": names.iter().map(|name| json!({"type": "body", "name": name})).collect::<Vec<_>>()})).unwrap();
-    let clicked = names[1].clone();
-    let items = context_menu::items(&app, &Target::Body { name: clicked });
-    let listed = |item: &Item| item.params.as_ref().and_then(|p| p["bodies"].as_array()).cloned().unwrap_or_default();
-    let expect: Vec<_> = names.iter().map(|name| json!(name)).collect();
-    assert_eq!(listed(&find(&items, "Move/Copy")), expect);
-    assert_eq!(listed(&find(&items, "Create Components from Bodies")), expect);
-    context_menu::run_item(&mut app, &find(&items, "Move/Copy"), pos2(0.0, 0.0));
-    let dialog = app.dialog.as_ref().expect("Move/Copy opens");
-    let moved = crate::dialogs_move::params(&app, dialog).expect("the dialog lists bodies");
-    assert_eq!(moved["bodies"], json!(names));
-    // A body that is not part of the selection is the only one the menu offers.
-    app.dialog = None;
-    let alone = names[2].clone();
-    app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
-    let items = context_menu::items(&app, &Target::Body { name: alone.clone() });
-    assert_eq!(listed(&find(&items, "Move/Copy")), vec![json!(alone.clone())]);
-    assert_eq!(listed(&find(&items, "Create Components from Bodies")), vec![json!(alone)]);
+    let names = ["One", "Two", "Other"];
+    for (selection, clicked, expected) in [(&names[..], "Two", &names[..]), (&names[..2], "Other", &names[2..])] {
+        let mut app = appearance_selection_app();
+        let selected: Vec<_> = selection.iter().map(|name| json!({"type": "body", "name": name})).collect();
+        app.run("select.set", json!({"items": selected})).unwrap();
+        let row = Target::Body { name: clicked.into() };
+
+        act(&mut app, &row, "Move/Copy");
+        let dialog = app.dialog.take().expect("Move/Copy opens");
+        let moved = crate::dialogs_move::params(&app, &dialog).unwrap();
+        assert_eq!(moved["bodies"], json!(expected), "Move/Copy on {clicked}");
+
+        app.run("select.set", json!({"items": selected})).unwrap();
+        act(&mut app, &row, "Create Components from Bodies");
+        let listed = app.run("component.list", json!({})).unwrap();
+        let components = listed["components"].as_array().unwrap();
+        assert_eq!(components.len(), expected.len() + 1, "one component per target plus the root");
+        for name in expected {
+            assert!(components.iter().any(|c| c["id"] != 0 && c["bodies"] == json!([name])), "missing component for {name}");
+        }
+        let root = components.iter().find(|c| c["id"] == 0).unwrap();
+        let remaining: Vec<_> = names.iter().filter(|name| !expected.contains(name)).collect();
+        assert_eq!(root["bodies"], json!(remaining));
+    }
+}
+
+#[test]
+fn a_browser_move_cannot_include_a_locked_sibling() {
+    let mut app = appearance_selection_app(); // One and Two are selected.
+    app.session.visibility.locked_bodies.push("One".into());
+    let can_move = |name: &str| find(&context_menu::items(&app, &Target::Body { name: name.into() }), "Move/Copy").enabled;
+    assert!(!can_move("One"));
+    assert!(!can_move("Two"));
+    assert!(can_move("Other"));
 }
 
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every
