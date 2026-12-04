@@ -85,7 +85,19 @@ and such faces keep silhouettes of their own.
 ## Visibility
 
 Projected curves are split where they cross or touch, found on a screen grid and
-refined on the exact curves. Each piece is classified by rays toward the viewer against
+refined on the exact curves. The grid's cells are sized from the number of chords in the whole
+scene, while a curve is cut into chords by its sag, so a small curved feature puts hundreds of
+chords, each far shorter than a cell, in one cell. A cell holding more than 32 chords finds its
+pairs through a finer grid of its own, about a chord across: of the chords that lie wholly in
+the cell, two are tested only when their boxes share one of its cells. A box holds its chord
+grown by the chord's sag and the tolerance, so two chords whose boxes are apart can neither
+cross, touch nor lie on each other, and the crossings found are the same, in the same order.
+`Drawing::stats.crossing_tests` counts the pairs tested.
+
+![One cell of the crossing grid holding a small circle cut into many short chords, drawn twice: on the left the cell as it is, on the right the same cell with a finer grid over it.](drawing-hlr/crowded-cell.svg)
+
+*A small curved edge in one cell of the grid: every pair of its chords was tested (left); on the cell's own finer grid each chord meets only its neighbours (right).*
+ Each piece is classified by rays toward the viewer against
 every trimmed face: closed forms for planes and quadrics, a sampled quartic for tori.
 A ray that grazes a face, meets one within its boundary tolerance or meets another body
 right at its start makes the piece `Uncertain`; nothing is guessed.
@@ -172,7 +184,7 @@ does not depend on the number of threads or on their scheduling:
 | Curves: drawable edges and silhouette pieces | `Options::max_tracks`, default `hlr::MAX_ITEMS` | `Budget("curve")` |
 | Visibility rays | `Options::max_rays`, default 20 000 000 | `Budget("ray")` |
 | Crossing grid entries | 50 million | `Budget("crossing grid")` |
-| Crossing candidate pairs, counted before the search | 500 million | `Budget("crossing pair")` |
+| Crossing candidate pairs, counted before the search (in a crowded cell, the pairs its finer grid leaves) | 500 million | `Budget("crossing pair")` |
 | Crossings | 50 million | `Budget("crossing")` |
 | Left-out face grid entries | 50 million | `Budget("shadow grid")` |
 | Left-out face box checks | 500 million | `Budget("shadow")` |
@@ -213,7 +225,7 @@ Other limits:
 
 ## Fixtures
 
-`solidcore/crates/solidcore/src/hlr/tests.rs` builds kernel bodies and checks analytic positions
+`solidcore/crates/solidcore-kernel/src/hlr/tests.rs` builds kernel bodies and checks analytic positions
 and intervals:
 
 - a cube in an isometric view hides its three back edges; a box in front hides the

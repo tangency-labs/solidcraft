@@ -7,10 +7,10 @@ use solidcore_record::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{CircularEdge, MAX_GROUP_EDGES, MarkCandidate, circular_edges, group_candidates, resolve_exclusions};
 use solidcraft_doc::drawing::view::ResolvedView;
+use solidcraft_feature_drawing::drawing_centre_mark;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::drawing_centre_mark;
 
 use super::CMD;
 use crate::drawing_view::{self, ShownSet, Unmeasured};
@@ -53,14 +53,15 @@ pub(super) fn groups(
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
+    let gdt = super::gdt::groups(s, drawing, frames);
     if marks.is_empty() && lines.is_empty() && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some())) {
-        return Vec::new();
+        return gdt;
     }
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
     let wanted_lines: Vec<_> = lines.iter().map(|line| line.id).collect();
     let resolved_lines = s.doc.resolve_centre_lines(&s.model, drawing, &wanted_lines);
-    let mut groups = Vec::new();
+    let mut groups = gdt;
     for (i, mark) in marks.into_iter().enumerate() {
         let result = if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, mark.view) {
             Err(format!("centre annotations on {apart} are not supported yet"))
@@ -256,7 +257,7 @@ pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Resul
 
 fn stroke(line: solidcore_record::Seg2) -> Item {
     let (a, b) = (line.start(), line.end());
-    let length = solidcraft_kernel::planar::straight_length([a.x, a.y], [b.x, b.y]);
+    let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let long = 3.6;
     let lengths_mm = vec![long, 0.54, 0.18, 0.54];
     let period = lengths_mm.iter().sum();

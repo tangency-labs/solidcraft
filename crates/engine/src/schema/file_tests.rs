@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportSdfParams, ExportStepParams, ExportStlParams, ExportUrdfParams,
@@ -14,7 +15,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "path"]);
+    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path"]);
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
     assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
     assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);

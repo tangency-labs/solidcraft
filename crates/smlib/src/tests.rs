@@ -174,12 +174,14 @@ const ANSWERING: &[&str] = &[
     "chamfer",
     "blend",
     "blend_dropping",
+    "blend_dropping_turns",
     "blend_setback",
     "blend_setback_open",
     "fillet_variable",
     "fillet_variable_chain",
     "chamfer_sides",
     "shell",
+    "shell_faces",
     "offset_faces",
     "transform_face",
     "thicken",
@@ -325,6 +327,10 @@ fn every_entry_point_answers() {
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
     says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
     says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+    says(
+        "blend_dropping_turns",
+        a.blend_dropping_turns(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &edge, &[1.0], 0.1),
+    );
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
@@ -333,6 +339,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("shell", a.shell(&top, 0.1, 1.0));
+    says("shell_faces", a.shell_faces(&[0], 1.0));
+    assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());

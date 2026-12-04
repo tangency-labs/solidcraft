@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::{IoError, Result};
 
@@ -960,7 +960,7 @@ fn pad_drill(transform: &Mat, pad: &KicadPad) -> Option<KicadDrill> {
     // The pad's own X axis, turned by its rotation in the footprint frame, on the board.
     let [ux, uy] = pad_axis(pad);
     let ahead = apply2(transform, pad.at[0] + ux, pad.at[1] + uy);
-    let angle = solidcraft_kernel::planar::direction_angle(center, ahead);
+    let angle = solidcraft_feature_holes::ops::board_drill::direction_angle(center, ahead);
     Some(KicadDrill { center, size: [drill[0].abs(), drill[1].abs()], angle, plated: pad.kind == "thru_hole" })
 }
 
@@ -1013,7 +1013,7 @@ fn keep_holes(board: &mut KicadBoard, holes: KicadHoles) {
 /// Does a drill reach an outline, the board's edge or a cutout's? Measured to the drill's own
 /// shape, so a slot counts when its end comes to an edge and not when it only lies beside one.
 fn reaches_an_outline(outlines: &[Vec<[f64; 2]>], drill: &KicadDrill) -> bool {
-    solidcraft_kernel::planar::hole_reaches_loops(drill.center, drill.size, drill.angle, outlines)
+    solidcraft_feature_holes::ops::board_drill::hole_reaches_loops(drill.center, drill.size, drill.angle, outlines)
 }
 
 /// The matrix that maps a board point (KiCad's Y down) to SolidCraft's Y up.
@@ -1208,8 +1208,8 @@ fn arc_segment(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Seg2 {
         return line();
     }
     // The arc runs anticlockwise when the middle point comes before the end, going anticlockwise from the start.
-    let from = planar::direction_angle(center, start);
-    let turn = |to: [f64; 2]| (planar::direction_angle(center, to) - from).rem_euclid(std::f64::consts::TAU);
+    let from = solidcraft_feature_holes::ops::board_drill::direction_angle(center, start);
+    let turn = |to: [f64; 2]| (solidcraft_feature_holes::ops::board_drill::direction_angle(center, to) - from).rem_euclid(std::f64::consts::TAU);
     let anticlockwise = turn(mid) <= turn(end);
     Seg2::Arc { center: Vec2::new(center[0], center[1]), radius, start: from, sweep: if anticlockwise { sweep.abs() } else { -sweep.abs() } }
 }
@@ -1705,7 +1705,7 @@ fn board_bodies(board: &KicadBoard, thickness: f64, plating: bool) -> Result<(Ve
 /// kernel's test allows for that.
 fn on_drill_wall(drill: &KicadDrill, segment: &Seg2) -> bool {
     let points = [segment.start(), segment.mid(), segment.end()].map(|p| [p.x, p.y]);
-    solidcraft_kernel::planar::side_on_hole_wall(drill.center, drill.size, drill.angle, &points, CURVE_TOLERANCE)
+    solidcraft_feature_holes::ops::board_drill::side_on_hole_wall(drill.center, drill.size, drill.angle, &points, CURVE_TOLERANCE)
 }
 
 /// The board substrate as exact solids, exported as a STEP file: the engine adds it as an Import

@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::view::SetBy;
-use solidcraft_engine::doc::drawing::{Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet, dimension::DimensionKind};
+use solidcraft_engine::doc::drawing::{
+    Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
+    dimension::DimensionKind,
+    measure::{LinearDirection, Reading},
+};
 use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
 use solidcraft_engine::drawing_view::Filter;
 
@@ -26,6 +30,10 @@ pub(super) enum Tool {
     Edit(Option<u64>),
     Dimension(Option<u64>),
     Note(Option<u64>),
+    /// A feature control frame: the tool, or the editor of a placed one.
+    Gdt(Option<u64>),
+    /// A datum feature: the tool, or the editor of a placed one.
+    Datum(Option<u64>),
     PartsList(Option<u64>),
     Export,
     Detail,
@@ -36,7 +44,9 @@ impl Tool {
     pub(super) fn object(self) -> Option<u64> {
         match self {
             Self::Base | Self::Projected | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) => object,
+            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::Gdt(object) | Self::Datum(object) | Self::PartsList(object) => {
+                object
+            }
         }
     }
 
@@ -47,6 +57,8 @@ impl Tool {
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
             "drawing.note" => Some(Self::Note(None)),
+            "drawing.gdt" => Some(Self::Gdt(None)),
+            "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
@@ -61,6 +73,8 @@ impl Tool {
             Self::Edit(_) => tr!("ui.drawing_panel.edit"),
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
+            Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
+            Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
@@ -131,6 +145,8 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
     close
 }
 
+/// The tool's panel. A control that already works returns its command, which the caller runs
+/// (the panel only reads the app).
 pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
     let drawing = app.session.drawing("drawing.inspect").ok().map(|drawing| drawing.as_ref());
     let sheet = active_sheet(app);
@@ -140,7 +156,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail => {}
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail => {}
     }
 }
 
@@ -376,6 +392,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let Some((view, scale, style, from, inherited, flat, has_parent, exploded)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
+    // The press-in hardware holes a flat pattern view can have a callout of (#20112).
+    let holes = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
+        .unwrap_or_default();
+    let mut callout = None;
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
         view,
         scale: scale.to_string(),
@@ -449,6 +473,24 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 ui_kit::text(ui, tr!("ui.drawing_panel.too_many"), ui_kit::Text::Error("ui.drawing_panel.too_many"));
             }
         }
+        if !holes.is_empty() {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.press_in_hardware"));
+            // One button per callout: holes alike read the same ("2× FLUSH NUT M5") and a drawing calls out
+            // one of them, so a second button with the same words would only leave the user guessing which
+            // hole it is. `drawing.hardware_callout.add` still takes any hole by feature and copy.
+            let mut shown: Vec<&str> = Vec::new();
+            for (feature, copy, label) in &holes {
+                if shown.contains(&label.as_str()) {
+                    continue;
+                }
+                shown.push(label.as_str());
+                ui.push_id((feature, copy), |ui| {
+                    if ui_kit::button(ui, label.as_str(), Button::Normal).clicked() {
+                        callout = Some((*feature, *copy));
+                    }
+                });
+            }
+        }
         ui.separator();
         ui.horizontal(|ui| {
             let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
@@ -460,6 +502,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     });
     if cancel {
         return true;
+    }
+    if let Some((feature, copy)) = callout {
+        let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
+        if let Err(error) = app.run("drawing.hardware_callout.add", params) {
+            app.set_status(error, true);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
     }
     let mut settings = serde_json::Map::new();
     if let Ok(value) = edit.scale.trim().parse::<Scale>()
@@ -518,7 +568,24 @@ pub(super) struct DimensionEdit {
     dimension: u64,
     offset: String,
     decimals: usize,
+    /// Which of the reading choices is picked: 0 projected, 1 the true model's.
+    reading: usize,
     text: String,
+}
+
+/// A dimension's reading choice, where it has one: its linear and length dimensions only along
+/// the segment (`aligned`, the one direction that can read the true length), and its angles.
+fn reading_choice(kind: &DimensionKind) -> Option<usize> {
+    let reading = match kind {
+        DimensionKind::Linear { direction: LinearDirection::Aligned, reading, .. }
+        | DimensionKind::Length { direction: LinearDirection::Aligned, reading, .. }
+        | DimensionKind::Angle { reading, .. } => reading,
+        _ => return None,
+    };
+    Some(match reading {
+        Reading::Projected => 0,
+        Reading::True => 1,
+    })
 }
 
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
@@ -526,8 +593,9 @@ fn offset_mm(typed: &str) -> Option<f64> {
     typed.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
-/// A placed dimension's options: how far its line sits from what it measures, how many decimals
-/// its number shows, and the text shown instead of the number (none: the number). Apply and OK
+/// A placed dimension's options: how far its line sits from what it measures, whether it reads
+/// the length or angle as the view shows it or as the model has it, how many decimals its number
+/// shows, and the text shown instead of the number (none: the number). Apply and OK
 /// change it through `drawing.dimension.edit`, in one undo step. Returns whether to close.
 pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
@@ -537,15 +605,16 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
-        Some((kind, item.offset_mm, usize::from(item.decimals), item.override_text.clone().unwrap_or_default()))
+        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default()))
     });
-    let Some((kind, offset, decimals, text)) = placed else {
+    let Some((kind, offset, decimals, reading, text)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
         dimension: selected,
         offset: format!("{offset} mm"),
         decimals,
+        reading: reading.unwrap_or(0),
         text: text.clone(),
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
@@ -559,6 +628,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         });
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
         ui_kit::text_row(ui, tr!("ui.drawing_panel.offset"), &mut edit.offset, "mm");
+        if reading.is_some() {
+            let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
+        }
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
@@ -584,6 +657,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if edit.decimals != decimals {
         set.insert("decimals".into(), json!(edit.decimals));
+    }
+    if reading.is_some_and(|now| now != edit.reading) {
+        set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));
     }
     let typed = edit.text.trim();
     if typed != text {

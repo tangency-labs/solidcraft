@@ -395,6 +395,101 @@ fn multiline_text_retains_focus_id_and_three_line_geometry() {
 }
 
 #[test]
+fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
+    use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};
+
+    for multiline in [false, true] {
+        let ctx = context();
+        // On macOS egui reads Ctrl as Emacs keys, which ignore End; pin the OS so every host checks scrolling.
+        ctx.set_os(egui::os::OperatingSystem::Nix);
+        let id = egui::Id::unique("text_overflow");
+        let original = if multiline {
+            (1..=20).map(|i| format!("Line {i:02}")).collect::<Vec<_>>().join("\n")
+        } else {
+            format!("Start {} End", "0123456789 ".repeat(12))
+        };
+        let mut value = original.clone();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 1.0 / 30.0;
+            let mut field = Rect::NOTHING;
+            let mut next = Rect::NOTHING;
+            let output = raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let at = Rect::from_min_size(ui.cursor().min + vec2(600.0, 0.0), vec2(280.0, 300.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                    scope(ui, |ui| {
+                        if multiline {
+                            field = multiline_text_field(ui, "Text", id, &mut value).rect;
+                        } else {
+                            row(ui, "Text", |ui| {
+                                // Finish is drawn right-to-left to leave space for its picker.
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_space(row_height());
+                                    scrollable_text_field(ui, &mut value, "");
+                                });
+                            });
+                            field = registry::rect_of("dialog:widget:Text").unwrap();
+                        }
+                        row(ui, "Next", |_| {});
+                        next = registry::rect_of("dialog:row:Next").unwrap();
+                    })
+                });
+            });
+            let text = text_shapes(&output).find(|text| text.galley.text() == original).unwrap();
+            (field, next, text.pos, text.galley.rect.size())
+        };
+        let wheel = |delta| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta,
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        };
+        let (field, _, first, _) = draw(vec![]);
+        assert!(first.x >= field.left() && first.x - field.left() < row_height(), "the first text starts at the left of the field");
+        let at = field.center();
+        draw(pointer(at, true));
+        draw(pointer(at, false));
+        let (field, next, start, _) = draw(vec![]);
+        let axis = usize::from(multiline);
+        assert_eq!(field.height(), row_height() * if multiline { 3.0 } else { 1.0 });
+        assert!(next.top() >= field.bottom() && next.top() - field.bottom() < row_height(), "the next row follows the viewport, not the text");
+        let (along, across) = if multiline { (vec2(0.0, -60.0), vec2(-60.0, 0.0)) } else { (vec2(-60.0, 0.0), vec2(0.0, -60.0)) };
+        draw(vec![wheel(across)]);
+        assert_eq!(draw(vec![]).2, start, "the other axis must not scroll the field");
+        draw(vec![wheel(along)]);
+        let (scrolled_field, scrolled_next, scrolled, _) = draw(vec![]);
+        assert_eq!((scrolled_field, scrolled_next), (field, next));
+        assert!(scrolled[axis] < start[axis], "wheel moves the text inside its fixed viewport, multiline={multiline}");
+
+        let modifiers = if multiline { Modifiers::CTRL | Modifiers::COMMAND } else { Modifiers::NONE };
+        let boundary = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        draw(boundary(Key::End));
+        for _ in 0..15 {
+            draw(vec![]);
+        }
+        let (_, _, end, text_size) = draw(vec![]);
+        assert!(end[axis] < scrolled[axis], "End scrolls to the caret, multiline={multiline}");
+        let last = end[axis] + text_size[axis];
+        assert!(last > field.min[axis] && last <= field.max[axis] + 1.0, "the end of the text is visible, multiline={multiline}");
+
+        for (key, away, wanted) in [(Key::End, -along, end), (Key::Home, along, start)] {
+            draw(boundary(key));
+            draw(vec![wheel(away * 10.0)]);
+            for _ in 0..15 {
+                draw(vec![]);
+            }
+            let hidden = draw(vec![]).2;
+            assert!((hidden[axis] - wanted[axis]).abs() > field.size()[axis]);
+            draw(boundary(key));
+            let revealed = draw(vec![]).2;
+            assert!((revealed[axis] - wanted[axis]).abs() < row_height(), "{key:?} reveals the unchanged caret, multiline={multiline}");
+        }
+        assert_eq!(value, original, "scrolling and caret motion do not edit the text");
+    }
+}
+
+#[test]
 fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
     for custom in [false, true] {
         let ctx = crate::test_support::context();
@@ -689,9 +784,9 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     let custom = std::cell::Cell::new(true);
     let enabled = std::cell::Cell::new(true);
     let choices = [
-        SearchChoice { value: "a/one", label: "One", tip: "The first model", group: None },
-        SearchChoice { value: "b/two", label: "Two", tip: "The second model", group: Some("Group") },
-        SearchChoice { value: "b/three", label: "Three", tip: "", group: Some("Group") },
+        SearchChoice { value: "a/one", label: "One", tip: "The first model", group: None, ..Default::default() },
+        SearchChoice { value: "b/two", label: "Two", tip: "The second model", group: Some("Group"), ..Default::default() },
+        SearchChoice { value: "b/three", label: "Three", tip: "", group: Some("Group"), ..Default::default() },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Model", |ui| {
@@ -708,6 +803,7 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
                     note: Some("Listing models…"),
                     open_group: None,
                     enabled: enabled.get(),
+                    ..Default::default()
                 },
             );
             picked.borrow_mut().extend(shown.inner);
@@ -811,6 +907,96 @@ fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     assert!(!is_open());
 }
 
+/// Rows are found by their aliases too; a greyed row stays listed with its reason but neither a
+/// click nor Enter takes it; symbols are drawn before the labels and on the closed control; the
+/// heading over the list is the caller's.
+#[test]
+fn search_picker_finds_aliases_greys_rows_and_draws_symbols() {
+    let ctx = crate::test_support::context();
+    let picked = std::cell::RefCell::new(Vec::new());
+    let painted = std::cell::RefCell::new(Vec::new());
+    let mark = |painter: &egui::Painter, rect: egui::Rect, ink: egui::Color32| {
+        painted.borrow_mut().push(rect);
+        painter.circle_stroke(rect.center(), rect.width() / 2.0, egui::Stroke::new(1.0, ink));
+    };
+    let choices = [
+        SearchChoice { value: "position", label: "Position", aliases: &["pos", "true position"], icon: Some(&mark), ..Default::default() },
+        SearchChoice {
+            value: "flatness",
+            label: "Flatness",
+            aliases: &["flat"],
+            icon: Some(&mark),
+            disabled: Some("Needs a surface"),
+            ..Default::default()
+        },
+        SearchChoice { value: "profile", label: "Profile of a Surface", aliases: &["flat profile"], icon: Some(&mark), ..Default::default() },
+    ];
+    let draw = |ui: &mut Ui| {
+        row(ui, "Type", |ui| {
+            let shown = search_picker(
+                ui,
+                SearchPicker {
+                    id: "search_picker_symbols",
+                    handles: "sym",
+                    current: "Position",
+                    current_value: "position",
+                    choices: &choices,
+                    heading: Some("Characteristics"),
+                    current_icon: Some(&mark),
+                    ..Default::default()
+                },
+            );
+            picked.borrow_mut().extend(shown.inner);
+        });
+    };
+    let click = |name: &str| {
+        let at = registry::handle_at(name).unwrap_or_else(|| panic!("no {name}"));
+        frame(&ctx, pointer(at, true), draw);
+        frame(&ctx, pointer(at, false), draw);
+        frame(&ctx, vec![], draw);
+    };
+    let typing = |text: &str| {
+        frame(&ctx, vec![egui::Event::Text(text.into())], draw);
+        frame(&ctx, vec![], draw);
+    };
+    let has = |name: &str| registry::handle_at(name).is_some();
+    frame(&ctx, vec![], draw);
+    let control = registry::rect_of("sym").unwrap();
+    assert!(painted.borrow().iter().any(|square| control.contains_rect(*square)), "the closed control draws the current symbol");
+
+    click("sym");
+    let output = frame_output(&ctx, vec![], draw);
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "Characteristics"), "the caller's heading");
+    assert!(!text_shapes(&output).any(|text| text.galley.text() == solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading")));
+    let row = registry::rect_of("sym:position").unwrap();
+    painted.borrow_mut().clear();
+    frame(&ctx, vec![], draw);
+    assert!(painted.borrow().iter().any(|square| row.contains_rect(*square) && square.left() < row.left() + row.height()), "a row's symbol leads it");
+
+    // An alias finds a row its label doesn't name.
+    typing("pos");
+    assert!(has("sym:position") && !has("sym:flatness") && !has("sym:profile"));
+    click("sym:position");
+    assert_eq!(picked.take(), [Picked::Listed("position".into())]);
+
+    // A greyed row is listed but a click doesn't take it; Enter takes the first row it can.
+    click("sym");
+    typing("flat");
+    assert!(has("sym:flatness") && has("sym:profile"), "the greyed row stays listed");
+    click("sym:flatness");
+    assert!(picked.borrow().is_empty() && has("sym:search"), "a click on a greyed row picks nothing and keeps the list");
+    frame(&ctx, key(egui::Key::Enter), draw);
+    frame(&ctx, vec![], draw);
+    assert_eq!(picked.take(), [Picked::Listed("profile".into())], "Enter skips the greyed row");
+
+    // Its exact value doesn't make Enter take it either.
+    click("sym");
+    typing("flatness");
+    frame(&ctx, key(egui::Key::Enter), draw);
+    frame(&ctx, vec![], draw);
+    assert!(picked.borrow().is_empty() && has("sym:search"));
+}
+
 /// A long list costs only the rows in view, and a long label neither widens the popup past the
 /// window nor reaches past its edge.
 /// A popup can't grow once it is open, so what appears in it later must fit in the room it opened
@@ -832,7 +1018,7 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
                 crate::scope(ui, |ui| {
                     let values = values.borrow();
                     let choices: Vec<SearchChoice<'_>> =
-                        values.iter().map(|value| SearchChoice { value, label: value, tip: "", group: None }).collect();
+                        values.iter().map(|value| SearchChoice { value, label: value, tip: "", group: None, ..Default::default() }).collect();
                     let result = search_picker(
                         ui,
                         SearchPicker {
@@ -846,6 +1032,7 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
                             note: note.get(),
                             open_group: None,
                             enabled: true,
+                            ..Default::default()
                         },
                     );
                     if let Some(pick) = result.inner {
@@ -931,7 +1118,8 @@ fn search_picker_keeps_every_row_reachable_as_its_contents_change() {
 fn search_picker_lays_out_the_rows_in_view_inside_a_narrow_window() {
     let ctx = crate::test_support::context();
     let values: Vec<String> = (0..2000).map(|n| format!("vendor/a-model-with-a-rather-long-name-{n:04}-and-then-some-more-of-it-and-more")).collect();
-    let choices: Vec<SearchChoice<'_>> = values.iter().map(|v| SearchChoice { value: v, label: v, tip: "", group: None }).collect();
+    let choices: Vec<SearchChoice<'_>> =
+        values.iter().map(|v| SearchChoice { value: v, label: v, tip: "", group: None, ..Default::default() }).collect();
     let draw = |ui: &mut Ui| {
         ui.allocate_ui(egui::vec2(120.0, 28.0), |ui| {
             search_picker(
@@ -947,6 +1135,7 @@ fn search_picker_lays_out_the_rows_in_view_inside_a_narrow_window() {
                     note: None,
                     open_group: None,
                     enabled: true,
+                    ..Default::default()
                 },
             );
         });
@@ -975,10 +1164,10 @@ fn search_picker_folds_groups_under_their_headers() {
     let open_group = std::cell::Cell::new(None::<&'static str>);
     let current = std::cell::Cell::new("b1");
     let choices = [
-        SearchChoice { value: "a1", label: "Alpha one", tip: "", group: Some("A") },
-        SearchChoice { value: "b1", label: "Beta one", tip: "", group: Some("B") },
-        SearchChoice { value: "a2", label: "Alpha two", tip: "", group: Some("A") },
-        SearchChoice { value: "c1", label: "Gamma one", tip: "", group: Some("C") },
+        SearchChoice { value: "a1", label: "Alpha one", tip: "", group: Some("A"), ..Default::default() },
+        SearchChoice { value: "b1", label: "Beta one", tip: "", group: Some("B"), ..Default::default() },
+        SearchChoice { value: "a2", label: "Alpha two", tip: "", group: Some("A"), ..Default::default() },
+        SearchChoice { value: "c1", label: "Gamma one", tip: "", group: Some("C"), ..Default::default() },
     ];
     let draw = |ui: &mut Ui| {
         row(ui, "Model", |ui| {
@@ -995,6 +1184,7 @@ fn search_picker_folds_groups_under_their_headers() {
                     note: None,
                     open_group: open_group.get(),
                     enabled: true,
+                    ..Default::default()
                 },
             );
             picked.borrow_mut().extend(shown.inner);

@@ -509,13 +509,13 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     let group = group["group"].as_u64().unwrap();
     open_move(&mut h);
     h.frames(2);
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()), "{names:?}");
     assert!(!h.app.tree.collapsed.contains(&format!("c0/g{group}")), "the group label selects; it does not fold");
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     assert!(body_names(&h.app).is_empty(), "clicking the group again clears those bodies");
-    click(&mut h, "fold:Pair (2)");
+    click(&mut h, "fold:Pair");
     assert!(h.app.tree.collapsed.contains(&format!("c0/g{group}")), "the arrow still folds the group");
     assert!(body_names(&h.app).is_empty());
 
@@ -632,7 +632,7 @@ fn browser_rows_still_fold_or_select_when_move_copy_is_not_open() {
     click(&mut h, "row:Left");
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.selection, vec![Sel::Body { name: "Left".into() }]);
-    click(&mut h, "row:Pair (2)");
+    click(&mut h, "row:Pair");
     assert!(h.app.tree.collapsed.contains(&format!("c0/g{group}")), "a group click folds when no command wants bodies");
     click(&mut h, "row:Bodies");
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
@@ -770,7 +770,7 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
             h.app.run("browser.order", json!({"folder":"bodies","order":saved})).unwrap();
         }
         // The old layout: groups in creation order, then the loose items by their saved place.
-        let mut expected: Vec<String> = groups.iter().map(|(n, items)| format!("{{{n} ({}): {}}}", items.len(), items.join(","))).collect();
+        let mut expected: Vec<String> = groups.iter().map(|(n, items)| format!("{{{n}: {}}}", items.join(","))).collect();
         let mut loose: Vec<&str> = BODIES.into_iter().filter(|b| !groups.iter().any(|(_, items)| items.contains(b))).collect();
         loose.sort_by_key(|b| saved.iter().position(|s| s == b).unwrap_or(usize::MAX));
         expected.extend(loose.into_iter().map(String::from));
@@ -789,6 +789,9 @@ fn placements_start_closed_and_the_preference_opens_them_as_before() {
         super::drawn_occurrences().into_iter().map(|(path, _, _, open)| (path, open)).collect()
     }
     let mut h = crate::scenario::Harness::new();
+    // Tall enough that Expand All, which opens Document Settings and the folders above the
+    // placements too, leaves every placement row on screen (rows out of view are not drawn).
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
     h.app.ui.show_browser = true;
     let sub = h.app.run("component.create", json!({"name":"Sub"})).unwrap();
     let outer = vec![sub["occurrence"].as_u64().unwrap()];
@@ -989,6 +992,30 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
 
 /// Building the Browser's body-by-component index uses `Document::model_body_components` (one
 /// pass over features and bodies) and groups every body into its exact owning component.
+#[test]
+fn body_rename_reuses_the_browser_history_index() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "base": [20, 0, 0], "operation": "new"})).unwrap();
+    let feature = h.app.session.doc.features[0].id;
+    super::prepare_model(&mut h.app);
+    let model = h.app.tree.model.as_mut().unwrap();
+    assert_eq!(model.position(&h.app.session, feature), Some(0));
+    assert_eq!(model.feature_bodies(feature, Some((0, &[]))), ["Body1"]);
+    let builds = super::model::PLACES_BUILT.with(std::cell::Cell::get);
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        h.app.run(command, params).unwrap();
+        super::prepare_model(&mut h.app);
+        let model = h.app.tree.model.as_mut().unwrap();
+        assert_eq!(model.position(&h.app.session, feature), Some(0));
+        assert_eq!(model.feature_bodies(feature, Some((0, &[]))), [name]);
+        assert_eq!(super::model::PLACES_BUILT.with(std::cell::Cell::get), builds, "{command} rebuilt the history index");
+    }
+}
+
 #[test]
 fn browser_model_groups_multi_component_bodies_identically() {
     let mut h = Harness::new();

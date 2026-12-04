@@ -38,6 +38,9 @@ pub(super) struct Draft {
     row_height: String,
     /// One per column of the saved list, in its order.
     columns: Vec<ColumnDraft>,
+    /// Whether the list has a row for each kind of press-in hardware: as saved, and as ticked.
+    saved_hardware: bool,
+    hardware: bool,
     /// The definition the fields make, or why they make none.
     checked: Result<Table, String>,
 }
@@ -48,7 +51,7 @@ struct ColumnDraft {
 }
 
 impl Draft {
-    fn of(table: u64, saved: &Table) -> Self {
+    fn of(table: u64, saved: &Table, hardware: bool) -> Self {
         let columns =
             saved.columns.iter().map(|c| ColumnDraft { shown: c.printed, width: c.width_mm.map_or_else(String::new, |w| w.to_string()) }).collect();
         Draft {
@@ -57,6 +60,8 @@ impl Draft {
             heading: usize::from(saved.heading == Heading::Bottom),
             row_height: saved.row_height_mm.to_string(),
             columns,
+            saved_hardware: hardware,
+            hardware,
             checked: Ok(saved.clone()),
         }
     }
@@ -75,8 +80,8 @@ impl Draft {
         Ok(table)
     }
 
-    /// What `drawing.table.edit` is given to make the saved list into `table`: the fields that
-    /// differ.
+    /// What `drawing.table.edit` is given to make the saved list into `table` with the ticked
+    /// hardware rows: the fields that differ.
     fn changes(&self, table: &Table) -> Map<String, Value> {
         let mut set = Map::new();
         if table.heading != self.saved.heading {
@@ -87,6 +92,9 @@ impl Draft {
         }
         if table.columns != self.saved.columns {
             set.insert("columns".into(), json!(table.columns));
+        }
+        if self.hardware != self.saved_hardware {
+            set.insert("list".into(), json!({"press_in_hardware": self.hardware}));
         }
         set
     }
@@ -104,9 +112,11 @@ fn millimetres(text: &str) -> Result<f64, String> {
 pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) {
     let saved = selected.and_then(|id| {
         let drawing = app.session.drawing("drawing.inspect").ok()?;
-        drawing.tables.by_id(id).filter(|table| matches!(table.kind, Kind::PartsList(_))).map(|table| (id, table.table.clone()))
+        let table = drawing.tables.by_id(id)?;
+        let Kind::PartsList(list) = &table.kind else { return None };
+        Some((id, table.table.clone(), list.hardware))
     });
-    let Some((id, saved)) = saved else {
+    let Some((id, saved, hardware)) = saved else {
         // Placing, or an undo took the list away: nothing to edit.
         let cancel = super::inset(ui, |ui| {
             if selected.is_none() {
@@ -120,7 +130,12 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
         }
         return;
     };
-    let mut draft = app.drawing_workspace.parts_list.take().filter(|d| d.table == id && d.saved == saved).unwrap_or_else(|| Draft::of(id, &saved));
+    let mut draft = app
+        .drawing_workspace
+        .parts_list
+        .take()
+        .filter(|d| d.table == id && d.saved == saved && d.saved_hardware == hardware)
+        .unwrap_or_else(|| Draft::of(id, &saved, hardware));
     let model = app.session.doc.name.clone();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         let mut changed = false;
@@ -145,6 +160,8 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
                 });
             });
         }
+        let press_in = ui_kit::checkbox(ui, tr!("ui.drawing_panel.press_in_hardware"), &mut draft.hardware);
+        crate::scenario::publish_target("drawing:parts_list:press_in_hardware", press_in.rect);
         if changed {
             draft.checked = draft.definition();
         }

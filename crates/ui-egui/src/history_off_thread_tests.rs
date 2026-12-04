@@ -553,10 +553,11 @@ fn switching_from_a_sketch_to_a_feature_defers_a_new_command_until_restoration()
     assert_eq!(marker(&h), None);
     assert_eq!(h.app.dialog.as_ref().unwrap().editing, None);
     let undo = h.app.session.undo.len();
-    // Wait for the box's preview, as a person does: the window's height changes while it
-    // computes, and a click aimed at OK a frame earlier can miss it.
+    // Wait for the box's preview and its automatic operation, as a person does: the window's
+    // height changes while the preview computes, and again when the operation turns to Join
+    // (Target Bodies come with it), and a click aimed at OK a frame earlier can miss it.
     for _ in 0..3000 {
-        if !h.app.preview.busy && h.app.applying.is_none() {
+        if !h.app.preview.busy && h.app.applying.is_none() && !h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending) {
             break;
         }
         h.frames(1);
@@ -1205,6 +1206,7 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let untimed = |mut v: serde_json::Value| {
         if let Some(o) = v.as_object_mut() {
             o.remove("ms");
+            o.remove("elapsed_ms");
         }
         v
     };
