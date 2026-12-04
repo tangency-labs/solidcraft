@@ -829,6 +829,38 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A hole whose rims are two half circles each, with no seam edge in the file
+/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`). Import gives the wall a seam at
+/// x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half circles,
+/// which meet at both vertices, so their names alone find two corners. Picked as a point, the vertex
+/// at 25 is saved with the end its first edge runs to, and both read as they are: 25 and 35 from the
+/// block's left side. A corner that its edges find alone (the vertex at 35, the block's corner)
+/// saves no end.
+#[test]
+fn a_corner_where_two_half_circles_meet_at_both_ends_reads_the_end_picked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("block.step");
+    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")).unwrap();
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+    let import = ins["feature"].as_u64().unwrap();
+    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut s, view) = drawn_from_the_front(s);
+    let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
+    let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+    assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{set}");
+    let ordinate = &set["record"]["kind"]["ordinate"];
+    let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
+    let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
+    assert_eq!((edges(near), near["end_of_first"].as_bool()), (2, Some(true)), "{set}");
+    assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{set}");
+    assert!(ordinate["origin"].get("end_of_first").is_none(), "{set}");
+    let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+    assert_eq!(again["status"].as_str(), Some("ok"), "{again}");
+}
+
 /// A block whose top-back-right vertex is written 0.0005 mm off the corner (40, 30, 20) on each axis
 /// (`tests/step-regressions/block_vertex_off_its_edges.step`): each of its three edges then ends
 /// 0.0005 mm from the corner along a different axis. A corner picked at any of those exact ends, or
@@ -893,38 +925,6 @@ fn an_exact_corner_of_another_body_inside_an_imported_vertex_tolerance_is_that_b
     let block = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[40.0, 30.0, 20.0]], "direction": "horizontal"}}));
     let value = block["members"][0]["value"].as_f64().unwrap();
     assert!((value - 40.0).abs() <= 1e-3, "the block's corner reads {value}: {block}");
-}
-
-/// A hole whose rims are two half circles each, with no seam edge in the file
-/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`). Import gives the wall a seam at
-/// x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half circles,
-/// which meet at both vertices, so their names alone find two corners. Picked as a point, the vertex
-/// at 25 is saved with the end its first edge runs to, and both read as they are: 25 and 35 from the
-/// block's left side. A corner that its edges find alone (the vertex at 35, the block's corner)
-/// saves no end.
-#[test]
-fn a_corner_where_two_half_circles_meet_at_both_ends_reads_the_end_picked() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let step = dir.join("block.step");
-    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")).unwrap();
-    let mut s = Session::default();
-    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
-    let import = ins["feature"].as_u64().unwrap();
-    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let (mut s, view) = drawn_from_the_front(s);
-    let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
-    let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
-    assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{set}");
-    let ordinate = &set["record"]["kind"]["ordinate"];
-    let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
-    let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
-    assert_eq!((edges(near), near["end_of_first"].as_bool()), (2, Some(true)), "{set}");
-    assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{set}");
-    assert!(ordinate["origin"].get("end_of_first").is_none(), "{set}");
-    let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
-    assert_eq!(again["status"].as_str(), Some("ok"), "{again}");
 }
 
 /// An ordinate set from the box's bottom front corner to the box's top corner over it and holes at

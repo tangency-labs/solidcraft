@@ -118,14 +118,34 @@ struct Iges {
     resolution: f64,
     /// Global section field 5: the system that wrote the file.
     native_system: String,
+    /// What the Global section got wrong or left unsaid (units, string lengths, model scale).
+    warnings: Vec<String>,
 }
 
 /// Split parameter text into fields at `delim`, stopping at `rdelim`; Hollerith strings (`nH…`)
 /// may contain either.
-fn tokens(mut input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -> String) -> Vec<String> {
+fn tokens(input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -> String) -> Vec<String> {
+    tokens_from(input, delim, rdelim, decode, None)
+}
+
+/// The most Global-section fields read: IGES 5.3 defines 26, so the rest of a longer section is
+/// ignored.
+const GLOBAL_FIELDS_MAX: usize = 64;
+
+/// [`tokens`]; with `warnings` (the Global section: its fields number from 3) a string that
+/// claims more characters than it has is ended at the next delimiter, and says so. A claim is
+/// believed (so a string may hold delimiters) when the count ends the string at a delimiter,
+/// the end of the text, or only blanks before one; otherwise the count has swallowed the
+/// fields that follow.
+fn tokens_from(mut input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -> String, mut warnings: Option<&mut Vec<String>>) -> Vec<String> {
     let separator = |b: &u8| *b == delim || *b == rdelim;
     let mut out = Vec::new();
     while !input.is_empty() {
+        // The Global section has 26 fields (IGES 5.3); stopping well past that keeps a hostile
+        // section's scans, and its warnings, bounded.
+        if warnings.is_some() && out.len() >= GLOBAL_FIELDS_MAX {
+            break;
+        }
         let end = input.iter().position(separator).unwrap_or(input.len());
         let field = &input[..end];
         // Only the length prefix is syntax. A name can contain separators and span cards.
@@ -138,7 +158,19 @@ fn tokens(mut input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -> Str
             Some((h + 1, n))
         });
         let end = if let Some((start, n)) = counted {
-            let after = start.saturating_add(n).min(input.len());
+            let take = start.saturating_add(n);
+            let mut after = take.min(input.len());
+            if let Some(w) = warnings.as_deref_mut() {
+                let actual = input[start..].iter().position(separator).unwrap_or(input.len() - start);
+                let ends_cleanly = take <= input.len() && input[take..].iter().take_while(|b| !separator(b)).all(u8::is_ascii_whitespace);
+                if n > actual && !ends_cleanly {
+                    after = start + actual;
+                    w.push(format!(
+                        "IGES Global field {}: the string declares {n} characters but has {actual}; it ends at the next delimiter",
+                        out.len() + 3
+                    ));
+                }
+            }
             out.push(decode(&input[start..after]));
             after + input[after..].iter().position(separator).unwrap_or(input.len() - after)
         } else {
@@ -174,7 +206,7 @@ fn int(s: &str) -> Option<i64> {
 /// The global section's parameter and record delimiters (`,` and `;` unless it names others) and
 /// its fields from field 3 on (field k, 1-based, is `[k - 3]`), from its text (columns 1–72 of
 /// its lines run on).
-fn global_fields(mut g: &[u8], decode: &dyn Fn(&[u8]) -> String) -> (u8, u8, Vec<String>) {
+fn global_fields(mut g: &[u8], decode: &dyn Fn(&[u8]) -> String, warnings: &mut Vec<String>) -> (u8, u8, Vec<String>) {
     fn delimiter(input: &mut &[u8], default: u8) -> u8 {
         if let [b'1', b'H' | b'h', value, rest @ ..] = *input {
             *input = rest;
@@ -187,7 +219,7 @@ fn global_fields(mut g: &[u8], decode: &dyn Fn(&[u8]) -> String) -> (u8, u8, Vec
     g = g.strip_prefix(&[delim]).unwrap_or(g);
     let rdelim = delimiter(&mut g, b';');
     g = g.strip_prefix(&[delim]).unwrap_or(g);
-    (delim, rdelim, tokens(g, delim, rdelim, decode))
+    (delim, rdelim, tokens_from(g, delim, rdelim, decode, Some(warnings)))
 }
 
 /// The global section's native system ID (field 5) as the restated STEP header names it: ASCII
@@ -219,7 +251,7 @@ pub fn iges_native_system_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) 
             _ => {}
         }
     }
-    let (_, _, gf) = global_fields(&g, decode);
+    let (_, _, gf) = global_fields(&g, decode, &mut Vec::new());
     header_system(gf.get(2).map_or("", |s| s.trim())).trim().to_string()
 }
 
@@ -245,30 +277,14 @@ fn parse(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> R<Iges> {
             return Err("too many entities".into());
         }
     }
-    let (delim, rdelim, gf) = global_fields(&g, decode);
+    let mut warnings = Vec::new();
+    let (delim, rdelim, gf) = global_fields(&g, decode, &mut warnings);
     // Field k (1-based) is gf[k - 3].
     let field = |k: usize| gf.get(k.wrapping_sub(3)).map(String::as_str).unwrap_or("");
-    let unit = match int(field(14)).unwrap_or(2) {
-        1 => 25.4,
-        2 => 1.0,
-        3 => match field(15).trim().to_ascii_uppercase().as_str() {
-            "IN" | "INCH" => 25.4,
-            "FT" => 304.8,
-            "M" => 1000.0,
-            "CM" => 10.0,
-            "UM" => 1e-3,
-            _ => 1.0,
-        },
-        4 => 304.8,
-        5 => 1_609_344.0,
-        6 => 1000.0,
-        7 => 1e6,
-        8 => 0.0254,
-        9 => 1e-3,
-        10 => 10.0,
-        11 => 2.54e-5,
-        _ => 1.0,
-    };
+    let unit = units(field(14), field(15), &mut warnings);
+    if let Some(scale) = num(field(13)).filter(|s| *s > 0.0 && (s - 1.0).abs() > 1e-9) {
+        warnings.push(format!("IGES Global field 13: the model scale is {scale}, which is not applied"));
+    }
     let resolution = num(field(19)).filter(|x| *x > 0.0).unwrap_or(1e-6);
     // Directory: two lines per entity, nine 8-column fields each.
     let mut des = HashMap::new();
@@ -311,7 +327,82 @@ fn parse(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> R<Iges> {
     if des.is_empty() {
         return Err("the file has no entities".into());
     }
-    Ok(Iges { des, params, unit, resolution, native_system: field(5).trim().to_string() })
+    Ok(Iges { des, params, unit, resolution, native_system: field(5).trim().to_string(), warnings })
+}
+
+/// Millimetres per unit for a unit flag (Global field 14) in IGES 5.3 table.
+fn flag_unit(flag: i64) -> Option<f64> {
+    Some(match flag {
+        1 => 25.4,
+        2 => 1.0,
+        4 => 304.8,
+        5 => 1_609_344.0,
+        6 => 1000.0,
+        7 => 1e6,
+        8 => 0.0254,
+        9 => 1e-3,
+        10 => 10.0,
+        11 => 2.54e-5,
+        _ => return None,
+    })
+}
+
+/// Millimetres per unit for a unit label (Global field 15), upper case.
+fn label_unit(label: &str) -> Option<f64> {
+    Some(match label {
+        "IN" | "INCH" | "INCHES" => 25.4,
+        "FT" | "FEET" => 304.8,
+        "MI" => 1_609_344.0,
+        "M" | "METER" | "METRE" => 1000.0,
+        "KM" => 1e6,
+        "MIL" => 0.0254,
+        "UM" => 1e-3,
+        "CM" => 10.0,
+        "UIN" => 2.54e-5,
+        "MM" => 1.0,
+        _ => return None,
+    })
+}
+
+/// Millimetres per model unit from the unit flag (field 14) and label (field 15). The flag wins
+/// when it is valid, even against a label that says otherwise (and a mismatch is a warning); a
+/// blank or invalid flag falls back to a known label, and then to millimetres. Said in
+/// `warnings` whenever the file is not clear and whenever the unit is not the millimetre.
+fn units(flag_text: &str, label_text: &str, warnings: &mut Vec<String>) -> f64 {
+    let label = label_text.trim().to_ascii_uppercase();
+    let from_label = label_unit(&label);
+    let flag = int(flag_text).filter(|_| !flag_text.trim().is_empty());
+    let shown = format!("flag {}, label \"{}\"", flag_text.trim(), label_text.trim());
+    let unit = match flag {
+        Some(3) => match from_label {
+            Some(u) => u,
+            None => {
+                warnings.push(format!("IGES Global fields 14 and 15: unit flag 3 needs a known label ({shown}); reading millimetres"));
+                1.0
+            }
+        },
+        Some(f) if flag_unit(f).is_some() => {
+            let u = flag_unit(f).unwrap_or(1.0);
+            if from_label.is_some_and(|l| (l - u).abs() > u * 1e-9) {
+                warnings.push(format!("IGES Global fields 14 and 15 disagree ({shown}); using the flag"));
+            }
+            u
+        }
+        _ => match from_label {
+            Some(u) => {
+                warnings.push(format!("IGES Global field 14: the unit flag is blank or invalid; using the label ({shown})"));
+                u
+            }
+            None => {
+                warnings.push(format!("IGES Global fields 14 and 15: no usable unit ({shown}); reading millimetres"));
+                1.0
+            }
+        },
+    };
+    if (unit - 1.0).abs() > 1e-9 {
+        warnings.push(format!("IGES units: {shown}, {unit} mm per unit"));
+    }
+    unit
 }
 
 /// A model curve segment ready for an edge: STEP curve id, its end points, points a quarter and
@@ -1369,7 +1460,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     let mut t = Tr {
         f: &f,
         o: Out { lines: Vec::new() },
-        warnings: Vec::new(),
+        warnings: f.warnings.clone(),
         tol,
         surf_cache: HashMap::new(),
         curve_work: 0,
