@@ -93,6 +93,7 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
     let t = Tokens::get();
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
     let mut picked = None;
+    // Paint every wedge before its labels, which can reach the neighbouring wedge.
     for (k, item) in items.iter().take(8).enumerate() {
         let enabled = item.enabled && ui.is_enabled();
         let lit = enabled && hot == Some(k);
@@ -107,6 +108,14 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
             if lit { accent.soft } else { t.dialog_body },
             Stroke::new(if lit { 1.6 } else { 1.0 }, if lit { accent.color } else { t.dialog_border }),
         );
+    }
+    for (k, item) in items.iter().take(8).enumerate() {
+        let enabled = item.enabled && ui.is_enabled();
+        let lit = enabled && hot == Some(k);
+        let mut painter = ui.painter().clone();
+        if !enabled {
+            painter.multiply_opacity(0.4);
+        }
         let a = -FRAC_PI_2 + k as f32 * FRAC_PI_4;
         let at = center + unit(a) * 104.0;
         let target = Rect::from_center_size(at, vec2(t.space_24 * 2.0 + t.space_12, t.space_24 + t.space_16 + t.space_2));
@@ -184,6 +193,19 @@ mod tests {
             assert!(!text.galley.elided, "the complete action name remains visible: {label}");
             assert!(text.galley.size().x <= 74.5);
         }
+    }
+
+    #[test]
+    fn wheel_backgrounds_do_not_cover_previous_wedge_labels() {
+        let ctx = egui::Context::default();
+        let items = vec![Item::action("test.radial_transform", "Repeat Transform Face", ""); 8];
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            radial_menu(ui, egui::pos2(300.0, 300.0), &items, None);
+        });
+        let first_label = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Text(_))).unwrap();
+        assert!(output.shapes[first_label + 1..].iter().all(|shape| {
+            !matches!(&shape.shape, egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == Tokens::get().dialog_body))
+        }), "later wedges must not paint over the action labels");
     }
 
     #[test]
