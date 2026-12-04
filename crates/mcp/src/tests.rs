@@ -7472,6 +7472,7 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
     struct DesktopCoreBackend {
         headless: Headless,
         in_app_assistant: bool,
+        fail_app_options: bool,
     }
     impl crate::Backend for DesktopCoreBackend {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -7484,6 +7485,9 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
             "desktop mock".into()
         }
         fn app_options(&mut self) -> Result<Option<Value>, String> {
+            if self.fail_app_options {
+                return Err("busy".into());
+            }
             Ok(Some(json!({"compact": false, "in_app_assistant": self.in_app_assistant})))
         }
     }
@@ -7493,7 +7497,7 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
         listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
     };
 
-    let mut external = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false }))
+    let mut external = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: false }))
         .with_options(crate::Options { core_tools: true, ..Default::default() });
     let external_names = list_names(&mut external);
     for name in crate::CORE_TOOLS {
@@ -7504,10 +7508,16 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
     }
     assert_eq!(external_names.len(), crate::CORE_TOOLS.len() + crate::ASSISTANT_TOOLS.len());
 
-    let mut in_app = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: true }))
+    let mut in_app = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: true, fail_app_options: false }))
         .with_options(crate::Options { core_tools: true, ..Default::default() });
     let in_app_names = list_names(&mut in_app);
     assert_eq!(in_app_names, crate::CORE_TOOLS);
+
+    let mut unavailable =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: true }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let unavailable_names = list_names(&mut unavailable);
+    assert_eq!(unavailable_names, crate::CORE_TOOLS);
 }
 
 /// The core instructions name only tools the core listing has (or batch steps), and real commands.
