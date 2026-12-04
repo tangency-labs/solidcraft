@@ -103,6 +103,8 @@ pub struct Stats {
     pub segments: usize,
     /// Bodies the view prepared for its exact lines; an earlier view of its sheet lent it the rest.
     pub prepared: usize,
+    /// Scenes the view had `hlr` draw for its exact lines; it took the rest as drawn before.
+    pub scenes: usize,
     pub prepare_ms: f64,
     pub projection_ms: f64,
     pub occlusion_ms: f64,
@@ -170,6 +172,7 @@ fn lines_with(
     let mut stats = Stats {
         bodies: placed.len(),
         prepared: drawn.prepared,
+        scenes: drawn.scenes,
         prepare_ms: drawn.prepare_ms,
         projection_ms: drawn.projection_ms,
         occlusion_ms: drawn.occlusion_ms,
@@ -272,7 +275,9 @@ fn meshed(
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
-    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
+    // Hidden pieces only when some are drawn: an assembly's are most of its pieces.
+    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis()), hidden || reference_hidden)
+        .map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {

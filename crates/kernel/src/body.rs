@@ -1710,24 +1710,25 @@ impl Body {
     }
 
     /// This body as the rounds of `edges` (each an edge of `before`, in its edge order, with its
-    /// radius) made it from `before` ([`crate::blend_corner::Rounds`]).
-    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>) -> Self {
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges }));
+    /// radius), turning at sharp side edges as `turn` says, made it from `before`
+    /// ([`crate::blend_corner::Rounds`]).
+    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
         self
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
-    /// on, and each edge they rounded (its index in that body's edge order) with its radius. A
-    /// later round at a corner where they meet blends them again with it, so a saved model
-    /// keeps this with the body ([`Body::with_rounds_of`]).
-    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)])> {
-        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice()))
+    /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
+    /// they turn at sharp side edges. A later round at a corner where they meet blends them again
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
+    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
+        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
-    /// This body as the rounds of `edges` made it from `before`, as [`Body::rounds`] gave them
-    /// (read back from a saved model). Refused unless every edge is one of `before`'s, every
-    /// radius a fillet's, and this body's history is over `before`.
-    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>) -> Result<Body> {
+    /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
+    /// [`Body::rounds`] gave them (read back from a saved model). Refused unless every edge is
+    /// one of `before`'s, every radius a fillet's, and this body's history is over `before`.
+    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Result<Body> {
         let bad = |what: &str| KernelError::Invalid(format!("rounds: {what}"));
         if edges.is_empty() || edges.len() > before.edge_count() {
             return Err(bad("no edges, or more than the body has"));
@@ -1737,7 +1738,7 @@ impl Body {
         }
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
         history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
-        Ok(self.with_rounds(before, edges))
+        Ok(self.with_rounds(before, edges, turn))
     }
 
     /// This body with no history: an operation whose history is not known.
@@ -2372,7 +2373,7 @@ impl Body {
         let movable = *self.placing.movable.get_or_init(|| {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
-            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved(&source, &id)).is_some();
+            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved_record(&source, &id)).is_some();
             let blended = source
                 .faces
                 .iter()
@@ -4689,7 +4690,7 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
     solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
 }
 
-fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: {e}")),
         solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("{what}: {message}")),

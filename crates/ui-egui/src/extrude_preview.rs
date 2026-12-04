@@ -169,6 +169,7 @@ impl StraightPreview {
             centrelines: Vec::new(),
             report: None,
             tapered: Vec::new(),
+            grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
             replaced: Vec::new(),

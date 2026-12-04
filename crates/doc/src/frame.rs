@@ -256,8 +256,13 @@ impl ProfileSpec {
 
     /// The spec of a standard size: its kind and each dimension with its unit.
     pub fn of_size(size: &sizes::StandardSize) -> ProfileSpec {
+        ProfileSpec { size: Some(size.name.clone()), ..ProfileSpec::of_profile(&size.profile) }
+    }
+
+    /// The spec of a profile: its kind and each dimension as a number with its unit.
+    pub fn of_profile(profile: &Profile) -> ProfileSpec {
         let mut dims = BTreeMap::new();
-        if let serde_json::Value::Object(o) = serde_json::to_value(&size.profile).unwrap_or_default() {
+        if let serde_json::Value::Object(o) = serde_json::to_value(profile).unwrap_or_default() {
             for (name, v) in o {
                 if let Some(x) = v.as_f64() {
                     let unit = if dimension_kind(&name) == Kind::Angle { "deg" } else { "mm" };
@@ -265,7 +270,7 @@ impl ProfileSpec {
                 }
             }
         }
-        ProfileSpec { kind: size.profile.kind().to_string(), dims, size: Some(size.name.clone()) }
+        ProfileSpec { kind: profile.kind().to_string(), dims, size: None }
     }
 }
 

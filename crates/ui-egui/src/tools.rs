@@ -526,7 +526,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     // A click away dismisses the inline editor; it must not also pick the first entity of
     // the next dimension before that cancellation has been processed. The type-first value
     // of the Dimension tool takes clicks itself (a second pick, or where its text goes).
-    if crate::dim_view::editing() && crate::dim_view::live().is_none() {
+    if crate::dim_view::editing() && (crate::dim_view::live().is_none() || crate::dim_view::on_pad(pos)) {
         return;
     }
     let Some(mut tool) = app.tool.take() else { return };
@@ -659,6 +659,13 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     Hit::Axis { name } => axis_pick(app, &tool, name),
                     _ => None,
                 })
+            };
+            // Coincident at a sketch line's middle takes that middle, as the model edge's below
+            // (#26244): the line's middle goes onto the other pick instead of the two lines
+            // becoming collinear. A point there keeps the pick.
+            let entity = match (tool.cmd == "sketch.constraint.coincident", midpoint_of(app, proj, &hits, pos, LINE_MIDDLE_PX)) {
+                (true, Some((_, line))) if entity.as_deref() == Some(line.as_str()) => Some(json!({"midpoint": line}).to_string()),
+                _ => entity,
             };
             // Fix never projects model or foreign-sketch geometry.
             let projects = tool.cmd != "sketch.constraint.fix";
@@ -1118,7 +1125,16 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
     sketch.and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci))).is_some_and(|sh| matches!(sh, solidcraft_engine::sketch::Shape::Line { .. }))
 }
 
+/// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
+/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+}
+
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
+    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
+        return takes_drawn_3d_line(cmd);
+    }
     match cmd {
         "sketch.constraint.horizontal"
         | "sketch.constraint.vertical"
@@ -1204,6 +1220,10 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
                 Some(json!({"sketch": s, "curve": id}).to_string())
             }
             SketchPoint { id } if takes_points => Some(id.clone()),
+            // A line's middle is Coincident's point: the line it meets goes with `{midpoint}` (#26244).
+            SketchMidpoint { id } if tool.cmd == "sketch.constraint.coincident" && is_line_curve(sketch, id) => {
+                Some(json!({"midpoint": id}).to_string())
+            }
             Edge { body, point, .. } if takes_external => Some(json!({"edge": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchCurve { sketch: s, id }
                 if takes_external && curve_compatible_with_constraint(tool.cmd, state.sketch(*s).map(|ss| &ss.sketch), id) =>
