@@ -11183,7 +11183,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
-            if app.tool.is_some() {
+            if crate::dim_view::placing_radial(app).is_some() {
+                crate::context_menu::open_for(app, p, crate::context_menu::Target::DimensionPlacement);
+            } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);
                 }

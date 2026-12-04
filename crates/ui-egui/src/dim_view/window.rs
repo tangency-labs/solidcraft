@@ -308,9 +308,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
     } else {
         crate::prefs::format_length(step_mm, &app.session.doc.units, app.preferences.length_decimals)
     };
+    let prefix = super::radial_prefix(app, e);
     let last = ctx.memory(|m| m.area_rect(area));
     let arrows = 2.0 * (t.form_close_size - t.space_4) + t.space_2;
-    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows);
+    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows, prefix.is_some());
     let guess = egui::vec2(width + t.space_6 * 2.0, t.control_height * 2.0 + t.space_6 * 3.0);
     let anchor = place(app, ctx, e.opened, at, last.map_or(guess, |r| r.size()));
     super::own_moved(ctx, e.opened);
@@ -364,11 +365,26 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
                 }
                 // The value, with its arrows at its right (the kit's own up and down arrows).
+                let had_focus = ui.memory(|m| m.had_focus_last_frame(id) || m.has_focus(id));
+                let tab_toggle = had_focus
+                    && e.draft.is_some()
+                    && ui.input(|i| {
+                        i.raw.events.iter().any(|ev| {
+                            matches!(ev, egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } if !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.shift)
+                        })
+                    });
                 let (row, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
-                let (r, up, down) = ui
+                let (r, up, down, completed) = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                         ui.spacing_mut().item_spacing.x = t.space_2;
-                        let field = egui::vec2((row.width() - arrows - t.space_2).max(t.space_24), t.control_height);
+                        let prefix_w = if let Some(prefix) = prefix {
+                            let mark = crate::ui_kit::text(ui, prefix, crate::ui_kit::Text::Inline);
+                            crate::scenario::publish_target("dimwin:radial_prefix", mark.rect);
+                            mark.rect.width() + t.space_2
+                        } else {
+                            0.0
+                        };
+                        let field = egui::vec2((row.width() - prefix_w - arrows - t.space_2).max(t.space_24), t.control_height);
                         let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)).inner;
                         crate::scenario::publish_target("dimwin:value", r.rect);
                         if r.has_focus() {
@@ -395,9 +411,15 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         crate::scenario::publish_target("dimwin:up", up.rect);
                         let down = crate::ui_kit::compact_button(ui, crate::ui_kit::MOVE_DOWN, &tip("dialog.dimension_step_down"), can_step, false);
                         crate::scenario::publish_target("dimwin:down", down.rect);
-                        (r, up.clicked(), down.clicked())
+                        (r, up.clicked(), down.clicked(), completed)
                     })
                     .inner;
+                if !completed && tab_toggle && super::toggle_radial_in_edit(app, e) {
+                    ctx.memory_mut(|m| {
+                        m.move_focus(egui::FocusDirection::None);
+                        m.request_focus(id);
+                    });
+                }
                 // A press into the field puts the caret where it landed, so typing goes there.
                 e.owned |= r.hovered() && ui.input(|i| i.pointer.any_pressed());
                 if up {
@@ -445,7 +467,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     left || (e.live.is_none() && (r.has_focus() || row_state.focused) && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                 let field = if left && enter {
                     Some(true)
-                } else if in_row && !left_click_outside {
+                } else if crate::context_menu::dimension_placement_open(app) || (in_row && !left_click_outside) {
                     None
                 } else if e.fresh > 0 || on_window || grabbed || by != 0.0 || (lost_or_outside_press && press_on_reference) {
                     if !r.has_focus() {
@@ -498,15 +520,16 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
 /// The window's inner width. With parameter rows under the value it widens, up to twice its
 /// usual width, so the value's whole expression shows instead of scrolling; without rows it
 /// keeps its usual width.
-fn window_width(ctx: &egui::Context, expr: &str, rows: bool, arrows: f32) -> f32 {
+fn window_width(ctx: &egui::Context, expr: &str, rows: bool, arrows: f32, has_prefix: bool) -> f32 {
     let t = Tokens::get();
-    let usual = t.space_24 * 8.0;
+    let usual = t.space_24 * 8.0 + if has_prefix { t.space_12 } else { 0.0 };
     if !rows {
         return usual;
     }
     let font = egui::FontId::monospace(t.font_label);
     let text = ctx.layer_painter(egui::LayerId::background()).layout_no_wrap(expr.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
-    let needed = text + 2.0 * t.form_inset + t.space_4 + arrows + t.space_2;
+    let extra = if has_prefix { t.space_12 } else { 0.0 };
+    let needed = text + 2.0 * t.form_inset + t.space_4 + arrows + t.space_2 + extra;
     if needed.is_finite() { needed.ceil().clamp(usual, usual * 2.0) } else { usual }
 }
 

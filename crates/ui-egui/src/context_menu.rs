@@ -94,6 +94,8 @@ pub enum Target {
     SelectionFilter,
     /// Selection mode: what a click on the model picks, the current one marked (#4255).
     SelectionMode,
+    /// Placing a radial dimension on a circle or arc: switch between radius and diameter.
+    DimensionPlacement,
     /// The mouse mappings (Preferences › Navigation), from the status bar (#7023).
     Navigation,
     /// An assembly joint.
@@ -876,6 +878,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 })
                 .collect()
         }
+        Target::DimensionPlacement => crate::dim_view::placing_radial(app)
+            .map(|diameter| {
+                vec![act("ui.togglePlacementDiameter", if diameter { "Switch to Radius" } else { "Switch to Diameter" }, "dimension").key("Tab")]
+            })
+            .unwrap_or_default(),
     };
     if !crate::render_workspace::active(app) {
         v.extend(crate::browser::folded_folder_items(app, target));
@@ -2546,6 +2553,13 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         v.push(cmd(app, "sketch.dimension", "Arc Length Dimension").with(json!({ "entities": [arc], "type": "arc_length" })));
     }
+    if curves.len() == 1
+        && points.is_empty()
+        && dims.is_empty()
+        && let Some(cid) = crate::dim_view::single_radial_dimension(&ss.sketch, &curves[0])
+    {
+        v.push(cmd(app, "sketch.toggle_diameter", "Toggle Radius / Diameter").with(json!({ "constraint": cid })));
+    }
     // The constraints whose commands take this selection (`CommandSpec::for_selection`, #5501).
     // Fix/Unfix has its own row above. The rules read only the selection's sketch geometry: a
     // box that also took constraint icons still offers what its lines and points take.
@@ -2734,6 +2748,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             crate::dialogs_frame::remove_picked(app);
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
+        "ui.togglePlacementDiameter" => {
+            crate::dim_view::toggle_radial_placement(app);
+        }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
             let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));
@@ -3979,6 +3996,11 @@ fn radial_active(app: &SolveApp) -> bool {
     app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
 }
 
+/// Whether the right-click radius/diameter placement menu for `sketch.dimension` is open.
+pub(crate) fn dimension_placement_open(app: &SolveApp) -> bool {
+    app.viewport.context_menu.is_some() && matches!(app.menu.target, Target::DimensionPlacement)
+}
+
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
     app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.target = target;
@@ -4098,6 +4120,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::NamedViews
         | Target::ViewGizmo
         | Target::Quick => true,
+        Target::DimensionPlacement => crate::dim_view::placing_radial(app).is_some(),
         Target::Body { name } => crate::open_meshing::session_world(&app.session).body(name).is_some(),
         Target::Sketch { id } | Target::ReplaceSketchFile { sketch: id, .. } => {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
@@ -6227,5 +6250,68 @@ mod workspace_menu_tests {
         assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &world, [placed]), Some(placed.to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #26227: selecting a circle or arc with exactly one radial dimension offers Toggle Radius /
+    /// Diameter in its context menu and via shortcut/command search; 0 or 2+ radial dimensions
+    /// never guess.
+    #[test]
+    fn selected_circle_or_arc_toggles_unique_radial_dimension() {
+        use solidcraft_engine::sketch::ConstraintKind;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let c = h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        let a = h.app.run("sketch.arc.center_point", json!({"center": [40, 0], "start": [50, 0], "end": [40, 10]})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let dim_for = |h: &crate::scenario::Harness, param: &str| {
+            crate::open_meshing::session_world(&h.app.session)
+                .sketch(sid)
+                .unwrap()
+                .sketch
+                .constraints
+                .iter()
+                .find(|k| k.param.as_deref() == Some(param))
+                .unwrap()
+                .clone()
+        };
+
+        // 0 radial dimensions on circle: menu omits toggle and shortcut asks to select a dimension.
+        h.app.session.selection = vec![Sel::SketchCurve { id: c.clone(), sketch: None }];
+        assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_diameter"));
+        h.app.start("sketch.toggle_diameter");
+        assert!(h.app.status.is_some());
+
+        // 1 radial dimension on circle: both menu and shortcut toggle Diameter <-> Radius.
+        let pc = h.app.run("sketch.dimension", json!({"entities": [c.clone()]})).unwrap()["param"].as_str().unwrap().to_owned();
+        assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+        h.app.session.selection = vec![Sel::SketchCurve { id: c.clone(), sketch: None }];
+        let item = items(&h.app, &Target::Viewport)
+            .into_iter()
+            .find(|i| i.id == "sketch.toggle_diameter")
+            .expect("circle with 1 radial dimension offers Toggle Radius / Diameter");
+        run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Radius { .. }));
+        h.app.start("sketch.toggle_diameter");
+        assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+
+        // 1 radial dimension on arc: shortcut and menu toggle Radius <-> Diameter.
+        let pa = h.app.run("sketch.dimension", json!({"entities": [a.clone()]})).unwrap()["param"].as_str().unwrap().to_owned();
+        assert!(matches!(dim_for(&h, &pa).kind, ConstraintKind::Radius { .. }));
+        h.app.session.selection = vec![Sel::SketchCurve { id: a.clone(), sketch: None }];
+        assert!(items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_diameter"));
+        h.app.start("sketch.toggle_diameter");
+        assert!(matches!(dim_for(&h, &pa).kind, ConstraintKind::Diameter { .. }));
+
+        // 2 radial dimensions on the same circle: ambiguous, so never toggle or offer in menu.
+        let _pc2 = h.app.run("sketch.dimension", json!({"entities": [c.clone()], "type": "radius", "driven": true})).unwrap();
+        h.app.session.selection = vec![Sel::SketchCurve { id: c, sketch: None }];
+        assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_diameter"));
+        h.app.start("sketch.toggle_diameter");
+        assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
     }
 }
