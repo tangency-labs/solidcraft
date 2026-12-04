@@ -137,8 +137,8 @@ A Hole already made keeps its sites. Preferences › Sketch › *X switches sele
 fillet, chamfer, offset (O), mirror, patterns, move/copy and scale. With trim on, click a
 piece to remove it, or press and drag a path across several pieces: the ones it crosses light up
 and all go when you let go, in one undo step (`sketch.trim.path`). Removing a whole curve
-that an offset of lines and arcs was made from releases that offset: the copy stays, held at its
-distance by dimensions. Fillet also rounds a corner
+that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
+keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner
 where a conic or a non-periodic control-point spline meets a line, an arc, a conic or another
 such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
