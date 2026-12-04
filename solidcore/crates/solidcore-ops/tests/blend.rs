@@ -14610,3 +14610,100 @@ fn a_rail_past_the_end_of_its_side_edge_at_a_vertex_of_four_edges_is_refused_in_
         "has a rail whose end was not found on the edge between its other face and the face",
     );
 }
+
+/// A disc of radius 25 and height 10, its top rim chamfered 1 and, with `both`, its bottom rim
+/// too, split along its diameter in the plane y = 0: the half with y >= 0. The disc's cylinder
+/// and the rim chamfers' cones start their turn at +X, so the split edge at x = 25 lies on
+/// their seams. Each straight edge where the split face meets the cylinder ends on the cones,
+/// 1 wide.
+fn split_disc_rim_chamfered(both: bool) -> Body {
+    let r = 25.0;
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let b = extrude(
+        &circle,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let mut rims = vec![[0.0, r, 10.0]];
+    if both {
+        rims.push([0.0, r, 0.0]);
+    }
+    for rim in rims {
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[edge_at(&b, rim)],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    // the part behind the plane y = 0 (its normal x cross z = -y points out of what is kept)
+    let tool = solidcore_ops::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-100.0, 100.0], [-100.0, 100.0]],
+    };
+    solidcore_ops::split::split_body(&b, &tool)
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// #26203: a chamfer or round on either straight edge of a rim-chamfered disc split in half,
+/// on the edge at x = -25 and on the one at x = 25 that lies on the cylinder's and the cones'
+/// seams. Wider than the rim chamfers' cones, the blend runs past the cones' edges at its ends
+/// onto the top and bottom faces: its wedge, run on through the cones, is cut off by the
+/// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
+/// as a planar one is, rather than refused as larger than its faces allow at the largest size
+/// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
+/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
+/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
+/// about it. What each takes off, slice by slice through the cones, is the closed form below,
+/// the same on both edges.
+#[test]
+fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
+    all_fixes();
+    for x in [-25.0, 25.0] {
+        for (both, kind, d, removed) in [
+            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
+            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
+            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
+            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
+            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (true, Blend::Round, 0.4, 0.288_027_579_4),
+            (false, Blend::Round, 0.5, 0.504_564_681_1),
+            (false, Blend::Round, 2.0, 9.243_631_012_4),
+            (true, Blend::Round, 2.0, 8.690_545_619_9),
+        ] {
+            let at = format!("{kind:?} {d} on x = {x} (both rims {both})");
+            let b = split_disc_rim_chamfered(both);
+            let before = volume(&b);
+            let e = edge_at(&b, [x, 0.0, 4.5]);
+            blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            b.check_solid().unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            let took = before - volume(&b);
+            assert!(
+                (took - removed).abs() < 1e-8,
+                "{at}: took off {took}, not {removed}"
+            );
+        }
+    }
+}
