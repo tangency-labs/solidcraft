@@ -138,7 +138,13 @@ pub(super) fn rebase(link: &str, from: Option<&str>, to: &str) -> String {
 
 /// Every link path of `doc`, a design saved at `from`, made whole ([`map_paths`]).
 pub(super) fn located(doc: &mut Document, from: Option<&str>) {
-    let whole = mapped(doc, &|path: &str| absolute(&resolve(from, path)).to_string_lossy().into_owned());
+    let whole = mapped(doc, &|path: &str| {
+        let whole = absolute(&resolve(from, path));
+        // The Mac App Store build starts access through a bookmark of the file or a folder
+        // holding it (#26091); a no-op in every other build.
+        solidcraft_bookmarks::restore(&whole);
+        whole.to_string_lossy().into_owned()
+    });
     put(doc, whole);
     // A sketch text's font file is read against the design's folder too (#20502).
     let fonts = {
