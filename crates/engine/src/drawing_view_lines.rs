@@ -1196,11 +1196,12 @@ mod tests {
         }
     }
     /// One projected edge, split as HLR can leave it after absorbing tiny visibility islands.
-    fn fragmented_hidden_edge() -> Lines {
-        let pieces = (0..200)
+    fn fragmented_hidden_edge(count: usize) -> Lines {
+        let step_mm = 20.0 / count as f64;
+        let pieces = (0..count)
             .map(|index| {
-                let a = Vec2::new(2.0 + index as f64 * 0.1, 5.0);
-                let b = Vec2::new(2.0 + (index + 1) as f64 * 0.1, 5.0);
+                let a = Vec2::new(2.0 + index as f64 * step_mm, 5.0);
+                let b = Vec2::new(2.0 + (index + 1) as f64 * step_mm, 5.0);
                 piece(Visibility::Hidden, vec![Seg2::Line { a, b }])
             })
             .collect();
@@ -1209,7 +1210,7 @@ mod tests {
 
     #[test]
     fn hidden_dash_run_continues_across_adjacent_pieces_of_one_edge() {
-        let (group, owners) = paper_lines(&fragmented_hidden_edge(), 7, LineGroup::DEFAULT);
+        let (group, owners) = paper_lines(&fragmented_hidden_edge(200), 7, LineGroup::DEFAULT);
         assert_eq!(owners, vec![Some(0); 200], "each piece keeps its source owner");
         let at_four_mm = group.items.get(40).unwrap();
         let Item::Stroke { pattern: Some(pattern), .. } = at_four_mm else { panic!("a hidden stroke") };
@@ -1258,22 +1259,48 @@ mod tests {
         use solidcraft_geom::paper::{NoPictures, Scene};
         use solidcraft_io::paper::{PngColour, PngOptions, paper_png, paper_svg};
 
-        let group = paper_group(&fragmented_hidden_edge(), 7, LineGroup::DEFAULT);
-        let scene = Scene::new(Vec2::new(24.0, 10.0), vec![group]);
-        let prepared = scene.prepare().unwrap();
-        let (svg, _) = paper_svg(&prepared, &NoPictures, 300.0).unwrap();
-        let mut png = Vec::new();
-        paper_png(&prepared, PngOptions { dpi: 254.0, colour: PngColour::Grey }, &NoPictures, &mut png).unwrap();
-        if let Some(dir) = std::env::var_os("SOLIDCRAFT_DRAWING_REVIEW_DIR") {
-            let evidence = std::path::PathBuf::from(dir);
-            std::fs::create_dir_all(&evidence).unwrap();
-            std::fs::write(evidence.join("segmented-hidden-edge.svg"), &svg).unwrap();
-            std::fs::write(evidence.join("segmented-hidden-edge.png"), &png).unwrap();
+        let evidence = std::env::var_os("SOLIDCRAFT_DRAWING_REVIEW_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
         }
-        let svg = String::from_utf8(svg).unwrap();
-        assert!(svg.contains("stroke-dasharray=\"2.75 1\""));
-        let pixels = image::load_from_memory(&png).unwrap().to_luma8();
-        assert!(pixels.get_pixel(30, 50).0[0] < 32, "3 mm lies inside the first dash");
-        assert!(pixels.get_pixel(53, 50).0[0] > 240, "the pixel at x = 5.3 mm lies inside the first gap");
+        let export = |group| {
+            let scene = Scene::new(Vec2::new(24.0, 10.0), vec![group]);
+            let prepared = scene.prepare().unwrap();
+            let (svg, _) = paper_svg(&prepared, &NoPictures, 300.0).unwrap();
+            let mut png = Vec::new();
+            paper_png(&prepared, PngOptions { dpi: 254.0, colour: PngColour::Grey }, &NoPictures, &mut png).unwrap();
+            (svg, png)
+        };
+        let write = |name: &str, svg: &[u8], png: &[u8]| {
+            if let Some(dir) = &evidence {
+                std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+                std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+            }
+        };
+        for (count, name) in [(200, "segmented-hidden-edge-0p10mm-corrected"), (80, "segmented-hidden-edge-0p25mm-corrected")] {
+            let group = paper_group(&fragmented_hidden_edge(count), 7, LineGroup::DEFAULT);
+            let (svg, png) = export(group.clone());
+            write(name, &svg, &png);
+            let svg = String::from_utf8(svg).unwrap();
+            assert!(svg.contains("stroke-dasharray=\"2.75 1\""));
+            let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+            assert!(pixels.get_pixel(30, 50).0[0] < 32, "{count} pieces: 3 mm lies inside the first dash");
+            assert!(pixels.get_pixel(53, 50).0[0] > 240, "{count} pieces: the pixel at x = 5.3 mm lies inside the first gap");
+            if count == 80 {
+                // Synthetic phase-reset control, not the ticket's Y-pipe: each 0.25 mm
+                // piece restarts the dash. Round caps bridge the neighbouring pieces,
+                // so a point inside the intended gap is painted instead of blank.
+                let mut reset = group;
+                for item in &mut reset.items {
+                    if let Item::Stroke { pattern: Some(pattern), .. } = item {
+                        pattern.phase_mm = 0.0;
+                    }
+                }
+                let (svg, png) = export(reset);
+                write("synthetic-phase-reset-control-0p25mm", &svg, &png);
+                let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+                assert!(pixels.get_pixel(53, 50).0[0] < 32, "the synthetic phase-reset control paints inside the intended gap");
+            }
+        }
     }
 }
