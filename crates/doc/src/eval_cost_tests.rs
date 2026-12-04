@@ -663,6 +663,26 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
 }
 
+/// A sketch's own colour (#18115): a design saved without one reads and saves as before, and a
+/// colour given to one sketch is read back from the file on that sketch only.
+#[test]
+fn a_sketch_colour_is_saved_only_when_set() {
+    let mut doc = Document::new("Colours");
+    let first = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
+    let second = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(5.0, 2.0)), None).unwrap();
+    let plain = doc.to_json();
+    assert!(!plain.contains("\"color\""), "a design without sketch colours saves no colour key");
+    let old = Document::from_json(&plain).unwrap();
+    assert_eq!((old.sketch_color(first), old.sketch_color(second)), (None, None));
+    assert_eq!(old.to_json(), plain, "a file without colours saves unchanged");
+
+    let given = crate::component_color::PALETTE[4];
+    doc.sketch_mut(first).unwrap().view.color = Some(given);
+    let saved = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(saved.sketch_color(first), Some(given));
+    assert_eq!(saved.sketch_color(second), None, "only the sketch given a colour has one");
+}
+
 /// Construction geometry can follow another part in a sketch while the whole boundary extruded
 /// from it stays put. A shared point still moves the drawn curve, and a missing boundary fails.
 #[test]
