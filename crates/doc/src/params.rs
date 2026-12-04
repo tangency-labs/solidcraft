@@ -552,12 +552,26 @@ impl Document {
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).
     pub fn design_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 6)
+    }
+
+    /// [`Document::design_length`] for a measured value that must not move its geometry (Auto
+    /// Constrain, #26188): kept to a picometre, which only drops floating-point noise.
+    pub fn measured_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 12)
+    }
+
+    /// `mm` as an expression in the design's units, to `places` decimal places of a millimetre.
+    fn design_length_to(&self, mm: f64, places: i32) -> (String, String) {
         let u = self.units.trim();
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
-            _ => return ("mm".into(), format!("{} mm", (mm * 1e6).round() / 1e6)),
+            _ => {
+                let scale = 10f64.powi(places);
+                return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
+            }
         };
-        let decimals = (-(1e-6 / per_unit).log10()).ceil().clamp(0.0, 12.0) as usize;
+        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };

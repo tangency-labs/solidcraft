@@ -9285,3 +9285,337 @@ fn a_torus_grown_past_its_hole_is_trimmed_at_its_axis() {
     assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
     assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
 }
+
+/// #26102: a bracket with a base, an end wall, a triangular gusset between them, and R 4 root
+/// rounds where the gusset meets the base and the wall drafts 1.5° about `z = 0` in every
+/// root-round configuration, matching the exact post-draft blend oracle for each:
+/// - base root round only (side edge along the 45° gusset slope shortens during removal);
+/// - both root rounds, drafting only the planar vertical walls (both rounds removed via
+///   neighbour-trimming and reblended without being mistaken for a passed notch);
+/// - both root rounds, drafting the vertical walls together with the vertical wall root round
+///   as a cone (the exact `#26102` script: base root round removed against the cylindrical wall
+///   root round and reblended).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form pick point for drafted edge, not ops geometry
+fn gusset_bracket_with_root_rounds_drafts_all_configurations() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+    all_fixes();
+
+    let angle = 1.5 * PI / 180.0;
+    let tan_a = det::tan(angle);
+    let cross_z = |u: [f64; 3], v: [f64; 3]| u[0] * v[1] - u[1] * v[0];
+
+    let build_sharp = || -> Body {
+        let base = make_box([-60.0, -40.0, 0.0], [120.0, 80.0, 10.0]).unwrap();
+        let wall = make_box([-60.0, -40.0, 10.0], [10.0, 80.0, 80.0]).unwrap();
+        let bw = crate::boolean::boolean(base, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        let tri = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(-50.0, 10.0),
+                Vec2::new(20.0, 10.0),
+                Vec2::new(-50.0, 80.0),
+            ]),
+            holes: vec![],
+        };
+        let gusset = crate::prism::extrude_planar_regions(&plane, &[tri], -4.0, 4.0).unwrap();
+        crate::boolean::boolean(bw, gusset, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+
+    let draft_vertical = |body: &Body, include_wall_round: bool| {
+        let o = order(body);
+        let (rec, _) = body.to_record().unwrap();
+        let k = Kernel::default();
+        let mut draft_faces = Vec::new();
+        for (idx, f) in rec.faces.iter().enumerate() {
+            let pick =
+                if let solidcore_record::brep::Surface::Plane { u_axis, v_axis, .. } = &f.surface {
+                    cross_z(*u_axis, *v_axis).abs() < 1e-6
+                } else {
+                    let bx = face_bounding_box(&k, &body.lock(), o.faces[idx], true).unwrap();
+                    include_wall_round && (bx.max().z - bx.min().z) > 30.0
+                };
+            if pick {
+                draft_faces.push(idx);
+            }
+        }
+        super::draft(
+            body,
+            &o,
+            &draft_faces,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            angle,
+        )
+        .unwrap();
+    };
+
+    let base_root_post = [-15.0, 4.0 - 10.0 * tan_a, 10.0];
+    let wall_root_post = [-50.0 - 45.0 * tan_a, 4.0 - 45.0 * tan_a, 45.0];
+
+    // 1. Base root round only -> matches sharp -> draft -> base root round
+    let base_only = build_sharp();
+    let e_base = edge_at(&base_only, [-15.0, 4.0, 10.0]);
+    blend(
+        &base_only,
+        Blend::Round,
+        &[e_base],
+        &[4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    draft_vertical(&base_only, false);
+
+    let oracle_base = build_sharp();
+    draft_vertical(&oracle_base, false);
+    let e_base_post = edge_at(&oracle_base, base_root_post);
+    blend(
+        &oracle_base,
+        Blend::Round,
+        &[e_base_post],
+        &[4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    assert!(base_only.is_manifold_solid().unwrap());
+    assert_eq!(base_only.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert_eq!(
+        base_only.to_record().unwrap().0.faces.len(),
+        oracle_base.to_record().unwrap().0.faces.len()
+    );
+    assert!(
+        rel(volume(&base_only), volume(&oracle_base)) < 1e-9,
+        "base_only: {} vs {}",
+        volume(&base_only),
+        volume(&oracle_base)
+    );
+
+    // 2. Both root rounds, drafting planar walls only -> matches sharp -> draft -> both rounds
+    let both_planar = build_sharp();
+    let e_both = [
+        edge_at(&both_planar, [-15.0, 4.0, 10.0]),
+        edge_at(&both_planar, [-50.0, 4.0, 45.0]),
+    ];
+    blend(
+        &both_planar,
+        Blend::Round,
+        &e_both,
+        &[4.0, 4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    draft_vertical(&both_planar, false);
+
+    let oracle_both_planar = build_sharp();
+    draft_vertical(&oracle_both_planar, false);
+    let e_both_post = [
+        edge_at(&oracle_both_planar, base_root_post),
+        edge_at(&oracle_both_planar, wall_root_post),
+    ];
+    blend(
+        &oracle_both_planar,
+        Blend::Round,
+        &e_both_post,
+        &[4.0, 4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    assert!(both_planar.is_manifold_solid().unwrap());
+    assert_eq!(
+        both_planar.check(crate::CheckLevel::All).unwrap().failures,
+        0
+    );
+    assert_eq!(
+        both_planar.to_record().unwrap().0.faces.len(),
+        oracle_both_planar.to_record().unwrap().0.faces.len()
+    );
+    assert!(
+        rel(volume(&both_planar), volume(&oracle_both_planar)) < 1e-9,
+        "both_planar: {} vs {}",
+        volume(&both_planar),
+        volume(&oracle_both_planar)
+    );
+
+    // 3. Both root rounds, drafting planar walls + vertical wall root round (exact #26102)
+    //    -> matches wall root round -> draft (walls + wall round) -> base root round
+    let both_with_wall = build_sharp();
+    let e_both = [
+        edge_at(&both_with_wall, [-15.0, 4.0, 10.0]),
+        edge_at(&both_with_wall, [-50.0, 4.0, 45.0]),
+    ];
+    blend(
+        &both_with_wall,
+        Blend::Round,
+        &e_both,
+        &[4.0, 4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    draft_vertical(&both_with_wall, true);
+
+    let oracle_with_wall = build_sharp();
+    let e_wall = edge_at(&oracle_with_wall, [-50.0, 4.0, 45.0]);
+    blend(
+        &oracle_with_wall,
+        Blend::Round,
+        &[e_wall],
+        &[4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    draft_vertical(&oracle_with_wall, true);
+    let e_base_post = edge_at(&oracle_with_wall, base_root_post);
+    blend(
+        &oracle_with_wall,
+        Blend::Round,
+        &[e_base_post],
+        &[4.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    assert!(both_with_wall.is_manifold_solid().unwrap());
+    assert_eq!(
+        both_with_wall
+            .check(crate::CheckLevel::All)
+            .unwrap()
+            .failures,
+        0
+    );
+    assert_eq!(
+        both_with_wall.to_record().unwrap().0.faces.len(),
+        oracle_with_wall.to_record().unwrap().0.faces.len()
+    );
+    assert!(
+        rel(volume(&both_with_wall), volume(&oracle_with_wall)) < 1e-9,
+        "both_with_wall: {} vs {}",
+        volume(&both_with_wall),
+        volume(&oracle_with_wall)
+    );
+}
+
+/// Whole-neighbour shrinking defeaturing (`trim_neighbours`) in a multi-feature `FeatureExecutive`
+/// batch leaves no uncapped `fbrep` on the rebuilt feature and translates disjoint pending
+/// features' face and loop-edge IDs so subsequent features in the same batch still defeature
+/// cleanly.
+#[test]
+fn trim_neighbours_batch_defeature_translates_pending_feature_ids() {
+    use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    let build_sharp = || -> Body {
+        let base = make_box([-60.0, -40.0, 0.0], [120.0, 80.0, 10.0]).unwrap();
+        let wall = make_box([-60.0, -40.0, 10.0], [10.0, 80.0, 80.0]).unwrap();
+        let bw = crate::boolean::boolean(base, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        let tri = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(-50.0, 10.0),
+                Vec2::new(20.0, 10.0),
+                Vec2::new(-50.0, 80.0),
+            ]),
+            holes: vec![],
+        };
+        let gusset = crate::prism::extrude_planar_regions(&plane, &[tri], -4.0, 4.0).unwrap();
+        crate::boolean::boolean(bw, gusset, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+
+    let sharp = build_sharp();
+    let pocket = make_box([40.0, 20.0, -1.0], [10.0, 10.0, 5.0]).unwrap();
+    let body = crate::boolean::boolean(build_sharp(), pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e_base = edge_at(&body, [-15.0, 4.0, 10.0]);
+    blend(&body, Blend::Round, &[e_base], &[4.0], &[], Corners::Filled).unwrap();
+
+    let o = order(&body);
+    let (rec, _) = body.to_record().unwrap();
+    let mut k = Kernel::default();
+    let mut round_faces = Vec::new();
+    let mut pocket_faces = Vec::new();
+    {
+        let b = body.lock();
+        for (idx, f) in rec.faces.iter().enumerate() {
+            let fid = o.faces[idx];
+            if !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }) {
+                round_faces.push(fid);
+                continue;
+            }
+            let bx = face_bounding_box(&k, &b, fid, true).unwrap();
+            if bx.min().x >= 39.5
+                && bx.max().x <= 50.5
+                && bx.min().y >= 19.5
+                && bx.max().y <= 30.5
+                && bx.min().z >= -0.1
+                && bx.max().z <= 4.5
+            {
+                pocket_faces.push(fid);
+            }
+        }
+    }
+    assert_eq!(round_faces.len(), 1);
+    assert_eq!(pocket_faces.len(), 5);
+
+    {
+        let mut b = body.lock();
+        let mut ex = FeatureExecutive::new(&mut k, &mut b).unwrap();
+        ex.add_feature(
+            &mut k,
+            &round_faces,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )
+        .unwrap()
+        .unwrap();
+        ex.add_feature(
+            &mut k,
+            &pocket_faces,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )
+        .unwrap()
+        .unwrap();
+        let kept = ex.do_defeature(&mut k).unwrap();
+        assert!(kept.is_empty(), "both features must be removed: {kept:?}");
+        let fbreps = ex.into_feature_breps();
+        assert!(
+            fbreps[0].is_none(),
+            "whole-neighbour rebuild must not expose an uncapped feature B-rep"
+        );
+    }
+
+    assert!(body.is_manifold_solid().unwrap());
+    assert_eq!(body.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert!(
+        rel(volume(&body), volume(&sharp)) < 1e-9,
+        "batch defeature volume: {} vs {}",
+        volume(&body),
+        volume(&sharp)
+    );
+}
