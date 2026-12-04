@@ -3129,12 +3129,16 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
     moved
 }
 
-/// The first face with a trim lying wholly past its surface's parameter range along a closed
-/// direction (beyond the period's rounding): a face whose trims, lifted round the period, were
-/// kept off the base period.
+/// The first face on its own spline surface (no separate NURBS form) with a trim lying wholly
+/// past the surface's parameter range along a closed direction (beyond the period's rounding):
+/// a face whose trims, lifted round the period, were kept off the base period, where the spline
+/// has no points of its own, only its last span's polynomial carried on.
 fn face_with_trim_past_range(brep: &Brep) -> Option<usize> {
     brep.faces.iter().position(|face| {
-        let Ok(eval) = SurfaceEval::new(face.parameters()) else { return false };
+        if face.nurbs.is_some() {
+            return false;
+        }
+        let Ok(eval) = SurfaceEval::new(&face.surface) else { return false };
         let dom = eval.domain();
         (0..2).any(|d| {
             let (Some(Some(period)), Some(Some((lo, hi)))) = (dom.period.get(d).copied(), dom.range.get(d).copied()) else { return false };
