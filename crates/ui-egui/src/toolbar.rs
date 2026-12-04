@@ -7204,15 +7204,11 @@ mod app_bar_tests {
         }
     }
 
-    /// Save writes on a worker thread: frames until it has finished.
+    /// Let the picker answer, then join the save worker before checking its outcome.
+    /// Saving includes the model preview and can outlast a wall-clock frame budget.
     fn wait_for_save(h: &mut crate::scenario::Harness) {
-        for _ in 0..500 {
-            if h.app.saving.is_none() {
-                break;
-            }
-            h.frames(1);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        h.frames(1);
+        crate::save_job::tick(&mut h.app, true);
         h.frames(1);
     }
 
