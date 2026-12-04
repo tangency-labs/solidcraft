@@ -3247,3 +3247,349 @@ fn oversized_tolerances_on_stepped_body_tighten_for_partial_and_loop() {
     assert!(rec_after.tolerance < rec_before.tolerance);
     assert!((healed.volume(1e-6).unwrap() - v0).abs() < 1e-6);
 }
+
+#[test]
+fn oversized_sub_centi_tolerances_tighten_for_partial_and_loop() {
+    // Same geometry pattern as `oversized_tolerances_on_stepped_body_tighten_for_partial_and_loop`
+    // scaled down below 1e-2 (spacing = 0.002 mm, oversized tol = 0.005 mm).
+    let clean_tols = Tols {
+        body: 1.0e-5,
+        edge: 1.0e-5,
+        vertex: 1.0e-5,
+    };
+    let outer_rec = polyhedron(
+        &[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+        clean_tols,
+    );
+    let hole_rec = polyhedron(
+        &[
+            [4.0, 0.002, -1.0],
+            [6.0, 0.002, -1.0],
+            [6.0, 2.002, -1.0],
+            [4.0, 2.002, -1.0],
+            [4.0, 0.002, 11.0],
+            [6.0, 0.002, 11.0],
+            [6.0, 2.002, 11.0],
+            [4.0, 2.002, 11.0],
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+        clean_tols,
+    );
+    let (outer, _) = Body::from_record(&outer_rec, true).unwrap();
+    let (hole, _) = Body::from_record(&hole_rec, true).unwrap();
+    let diff = solidcore_ops::boolean::boolean(outer, hole, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (mut rec, _) = diff.to_record().unwrap();
+    rec.tolerance = 0.005;
+    for v in &mut rec.vertices {
+        v.tolerance = 0.005;
+    }
+    for e in &mut rec.edges {
+        e.tolerance = 0.005;
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(
+        check.failed_tests().contains(&34),
+        "expected #34 before heal:\n{}",
+        check.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.after.as_ref().map(|a| a.failures), Some(0));
+    let healed = healed.unwrap().body;
+    healed.check_solid().unwrap();
+    let (rec_after, _) = healed.to_record().unwrap();
+    no_tolerance_grew(&rec, &rec_after, 1.0e-5);
+    assert!(rec_after.tolerance < rec.tolerance);
+    assert!(rec_after.edges.iter().any(|e| e.tolerance < 0.005));
+    assert!(rec_after.vertices.iter().any(|v| v.tolerance < 0.005));
+    let (rt_body, _) = Body::from_record(&rec_after, true).unwrap();
+    assert!(
+        rt_body.check(CheckLevel::All).unwrap().is_valid(),
+        "round-tripped record must stay valid without tolerance re-inflation"
+    );
+}
+
+#[test]
+fn oversized_tolerances_tighten_past_tenth_to_clear_face34_without_edge_inflation() {
+    // Wall spacing = 3.0e-4 mm while imported zone tolerance = 6.0e-3 mm (`0.012` record
+    // intersection tolerance): `0.1 * 6.0e-3 = 6.0e-4 > 3.0e-4` still fails `SmFace::Test #34`,
+    // so clearing `#34` requires descending to the `1e-4` floor without inflating clean edges.
+    let clean_tols = Tols {
+        body: 1.0e-5,
+        edge: 1.0e-5,
+        vertex: 1.0e-5,
+    };
+    let outer_rec = polyhedron(
+        &[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+        clean_tols,
+    );
+    let hole_rec = polyhedron(
+        &[
+            [4.0, 0.0003, -1.0],
+            [6.0, 0.0003, -1.0],
+            [6.0, 2.0003, -1.0],
+            [4.0, 2.0003, -1.0],
+            [4.0, 0.0003, 11.0],
+            [6.0, 0.0003, 11.0],
+            [6.0, 2.0003, 11.0],
+            [4.0, 2.0003, 11.0],
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+        clean_tols,
+    );
+    let (outer, _) = Body::from_record(&outer_rec, true).unwrap();
+    let (hole, _) = Body::from_record(&hole_rec, true).unwrap();
+    let diff = solidcore_ops::boolean::boolean(outer, hole, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (mut rec, _) = diff.to_record().unwrap();
+    rec.tolerance = 0.012;
+    for v in &mut rec.vertices {
+        v.tolerance = 0.012;
+    }
+    for e in &mut rec.edges {
+        e.tolerance = 0.012;
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(
+        check.failed_tests().contains(&34),
+        "expected #34 before heal:\n{}",
+        check.text
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.after.as_ref().map(|a| a.failures), Some(0), "{report:?}");
+    let healed = healed.unwrap().body;
+    healed.check_solid().unwrap();
+    let (rec_after, _) = healed.to_record().unwrap();
+    no_tolerance_grew(&rec, &rec_after, 1.0e-5);
+    assert!(rec_after.tolerance < rec.tolerance);
+    assert!(rec_after.edges.iter().any(|e| e.tolerance < 0.012));
+    assert!(rec_after.vertices.iter().any(|v| v.tolerance < 0.012));
+    let (rt_body, _) = Body::from_record(&rec_after, true).unwrap();
+    assert!(
+        rt_body.check(CheckLevel::All).unwrap().is_valid(),
+        "round-tripped record must stay valid"
+    );
+}
+
+#[test]
+fn oversized_tolerances_preserve_cusp_edge_while_clearing_face34() {
+    // Wall spacing = 3.0e-4 mm with imported zone tolerance = 6.0e-3 mm (`0.012` record tol),
+    // while an unrelated back edge carries a small-radius spline hook failing Test #14/#13.
+    // Tightening must clear #34 without crushing the cusp edge's tolerance below its hook deviation.
+    let clean_tols = Tols {
+        body: 1.0e-5,
+        edge: 1.0e-5,
+        vertex: 1.0e-5,
+    };
+    let outer_rec = polyhedron(
+        &[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+        clean_tols,
+    );
+    let hole_rec = polyhedron(
+        &[
+            [4.0, 0.0003, -1.0],
+            [6.0, 0.0003, -1.0],
+            [6.0, 2.0003, -1.0],
+            [4.0, 2.0003, -1.0],
+            [4.0, 0.0003, 11.0],
+            [6.0, 0.0003, 11.0],
+            [6.0, 2.0003, 11.0],
+            [4.0, 2.0003, 11.0],
+        ],
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+        clean_tols,
+    );
+    let (outer, _) = Body::from_record(&outer_rec, true).unwrap();
+    let (hole, _) = Body::from_record(&hole_rec, true).unwrap();
+    let diff = solidcore_ops::boolean::boolean(outer, hole, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (mut rec, _) = diff.to_record().unwrap();
+
+    // Inject a 3D spline hook onto the unrelated back-top edge (y=10, z=10, x in [0, 10])
+    // keeping its endpoint tangent along (x=10, y=10, z=10).
+    let ei = rec
+        .edges
+        .iter()
+        .position(|e| match e.curve {
+            Curve::Line { start, end } => {
+                (start[1] - 10.0).abs() < 1e-9
+                    && (end[1] - 10.0).abs() < 1e-9
+                    && (start[2] - 10.0).abs() < 1e-9
+                    && (end[2] - 10.0).abs() < 1e-9
+            }
+            _ => false,
+        })
+        .expect("back-top edge") as u32;
+    let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
+        unreachable!()
+    };
+    let dir = sub(b, a);
+    let pt_along = |s: f64, dz: f64| -> [f64; 3] {
+        [
+            a[0] + s * dir[0],
+            a[1] + s * dir[1],
+            a[2] + s * dir[2] + dz,
+        ]
+    };
+    let knots = vec![
+        -0.1, -0.1, -0.1, -0.1, -0.02, -0.02, -0.004, -0.004, -0.002, -0.002, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let pts = vec![
+        pt_along(0.0, 0.0),
+        pt_along(0.28, 0.0),
+        pt_along(0.62, 0.0),
+        pt_along(0.995, 0.0),
+        pt_along(0.9985, 0.0),
+        pt_along(0.9998, 0.0005),
+        pt_along(1.00035, 0.0009),
+        pt_along(1.00025, 0.0006),
+        pt_along(1.0001, 0.0002),
+        pt_along(1.0, 0.0),
+    ];
+    rec.edges[ei as usize].interval = [-0.1, 0.0];
+    rec.edges[ei as usize].curve = Curve::Spline {
+        knots: knots.clone(),
+        points: pts.clone(),
+    };
+    // Update the y=10 face pcurve too so the 2D UV trim stays within edge tolerance.
+    for face in &mut rec.faces {
+        if let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = &face.surface
+        {
+            let uv = |p: [f64; 3]| -> [f64; 2] {
+                let d = sub(p, *origin);
+                [dot(d, *u_axis), dot(d, *v_axis)]
+            };
+            let pts2: Vec<[f64; 2]> = pts.iter().map(|&p| uv(p)).collect();
+            for l in &mut face.loops {
+                if let Loop::Edges { edges } = l {
+                    for oe in edges {
+                        if oe.edge == ei {
+                            oe.pcurve = Curve2::Spline {
+                                knots: knots.clone(),
+                                points: pts2.clone(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rec.tolerance = 0.012;
+    for v in &mut rec.vertices {
+        v.tolerance = 0.012;
+    }
+    for e in &mut rec.edges {
+        e.tolerance = 0.012;
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(before.failed_tests().contains(&34), "{}", before.text);
+    assert!(before.failed_tests().contains(&14), "{}", before.text);
+
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let after_tol = report.after.as_ref().unwrap();
+    assert!(!after_tol.failed_tests().contains(&34), "{}", after_tol.text);
+
+    let healed_body = healed.unwrap().body;
+    let (cusp_rec, _) = healed_body.to_record().unwrap();
+    no_tolerance_grew(&rec, &cusp_rec, 1.0e-5);
+    assert!(
+        cusp_rec.edges[ei as usize].tolerance >= 0.012 - 1.0e-9,
+        "cusp edge tolerance was crushed: {}",
+        cusp_rec.edges[ei as usize].tolerance
+    );
+    assert!(
+        cusp_rec.edges.iter().any(|e| e.tolerance < 0.012),
+        "expected at least one non-cusp edge to tighten below 0.012"
+    );
+}

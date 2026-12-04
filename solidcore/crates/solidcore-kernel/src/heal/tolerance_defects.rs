@@ -1249,6 +1249,7 @@ pub fn heal_short_edges_and_slivers(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Healed> {
+    let initial_snap = b.snapshot()?;
     let mut healed = Healed::default();
     cut_degenerate_pieces(k, b, env, &mut healed)?;
     let targets = squeeze_targets(k, b)?;
@@ -1268,6 +1269,14 @@ pub fn heal_short_edges_and_slivers(
     }
     (healed.tightened_edges, healed.tightened_vertices) =
         super::bad_gaps::tighten_wide_tolerances(k, b)?;
+    let prior_snap = healed.any_edit().then_some(initial_snap);
+    if super::partial_coincidence::tighten_oversized_tolerances_for_partial_and_loop(
+        k, b, prior_snap,
+    )?
+    .is_some()
+    {
+        healed.tightened_tolerances = true;
+    }
     Ok(healed)
 }
 

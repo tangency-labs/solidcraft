@@ -31,7 +31,9 @@ use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1;
 use crate::topology::brep::p3::delete_face_preserving_edges_in_edit;
 use crate::topology::brep::p9::{self, CurveIdentity};
-use crate::topology::brep::validation::{validate_pointers, PointerCheck};
+use crate::topology::brep::validation::{
+    check_brep_local, validate_pointers, BrepCheck, CheckLevel, PointerCheck,
+};
 use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
@@ -87,6 +89,216 @@ fn ignore_soft<T>(r: Result<T>) -> Result<()> {
     }
 }
 
+fn affected_faces(b: &Brep, edges: &[EdgeId], extra_vertices: &[VertexId]) -> Result<Vec<FaceId>> {
+    let mut faces = BTreeSet::new();
+    for &e in edges {
+        for f in edge::faces(b, e, None)? {
+            faces.insert(f);
+        }
+    }
+    for &v in extra_vertices {
+        for vu in vertex::vertexuses(b, v)? {
+            if let Some(fu) = vertexuse::faceuse(b, vu)? {
+                if let Some(f) = b.faceuse(fu)?.face {
+                    faces.insert(f);
+                }
+            }
+        }
+    }
+    Ok(faces.into_iter().collect())
+}
+
+fn face_incident_edges(b: &Brep, faces: &[FaceId]) -> Result<Vec<EdgeId>> {
+    let mut edges = BTreeSet::new();
+    for &f in faces {
+        if b.face(f).is_err() {
+            continue;
+        }
+        for l in face2::loops(b, f, false, None)? {
+            if let Some(lu) = b.loop_(l)?.loopuse {
+                for eu in lu1::edgeuses(b, lu, None, None)? {
+                    if let Some(e) = eu1::edge(b, eu)? {
+                        edges.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(edges.into_iter().collect())
+}
+
+fn reset_vertex_gap_caches(b: &mut Brep, v: VertexId) -> Result<()> {
+    for vu in vertex::vertexuses(b, v)? {
+        let rec = b.vertexuse_mut(vu)?;
+        rec.vertex_face_gap.reset();
+        rec.vertex_edge_gap.reset();
+    }
+    Ok(())
+}
+
+fn grow_plane_domain_for_trim(b: &mut Brep, f: FaceId, trim: &Curve) -> Result<()> {
+    if !b
+        .face(f)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+    {
+        return Ok(());
+    }
+    let Some(s) = b_spline_of(trim) else {
+        return Ok(());
+    };
+    let nurb = s.nurb_ref()?;
+    let mut trim_box = crate::geom::extent2d::Extent2d::new();
+    for q in nurb.cpts() {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        if !positive(w) {
+            return Ok(());
+        }
+        trim_box.add_point(Point2::new(q.x / w, q.y / w));
+    }
+    if trim_box.is_init() || trim_box.has_negative_area() {
+        return Ok(());
+    }
+    let cur = b.face(f)?.uv_domain;
+    if trim_box.is_contained_by(&cur, 0.0) {
+        return Ok(());
+    }
+    let grown = cur.union(&trim_box);
+    face2::set_uv_domain(b, f, &grown)?;
+    if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+        if let SurfaceKind::Plane(plane) = surface.kind_mut() {
+            let basis = plane.natural_uv_domain();
+            if !grown.is_contained_by(&basis, 0.0) {
+                plane.update_analytical_domain(&grown.union(&basis));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct LocalCheck {
+    brep: BrepCheck,
+    trim_domain_failures: [usize; 3],
+    domain_bounds_failures: usize,
+}
+
+impl LocalCheck {
+    fn regressed_from(&self, before: &Self) -> bool {
+        !self.brep.failures_beyond(&before.brep).is_empty()
+            || self
+                .trim_domain_failures
+                .iter()
+                .zip(before.trim_domain_failures)
+                .any(|(after, before)| *after > before)
+            || self.domain_bounds_failures > before.domain_bounds_failures
+    }
+}
+
+fn local_check(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    edges: &[EdgeId],
+) -> Result<Option<LocalCheck>> {
+    if b.naming() == NamingScheme::Unknown {
+        return Ok(None);
+    }
+    let live_faces: Vec<FaceId> = faces
+        .iter()
+        .copied()
+        .filter(|&f| b.face(f).is_ok())
+        .collect();
+    let mut edge_set: BTreeSet<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|&e| b.edge(e).is_ok())
+        .collect();
+    let mut edgeuses = BTreeSet::<EdgeuseId>::new();
+    for &f in &live_faces {
+        for l in face2::loops(b, f, false, None)? {
+            if let Some(lu) = b.loop_(l)?.loopuse {
+                for eu in lu1::edgeuses(b, lu, None, None)? {
+                    edgeuses.insert(eu);
+                    if let Some(e) = eu1::edge(b, eu)? {
+                        edge_set.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    let live_edges: Vec<EdgeId> = edge_set.into_iter().collect();
+    for &e in &live_edges {
+        for &eu in &b.edge(e)?.edgeuses {
+            edgeuses.insert(eu);
+        }
+    }
+    let brep = check_brep_local(k, b, CheckLevel::Level2, &live_faces, &live_edges)?;
+    let mut domain_bounds_failures = 0usize;
+    for &f in &live_faces {
+        let face = b.face(f)?;
+        if let Some(surface) = face.surface.as_ref() {
+            let natural = surface.natural_uv_domain_with_nurb(k)?;
+            if !face.uv_domain.is_contained_by(&natural, crate::math::EFF_ZERO) {
+                domain_bounds_failures += 1;
+            }
+        }
+    }
+    let mut trim_domain_failures = [0usize; 3];
+    for eu in edgeuses {
+        if let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 {
+            let (Some(f), Some(e)) = (eu1::face(b, eu)?, eu1::edge(b, eu)?) else {
+                continue;
+            };
+            let domain = b.face(f)?.uv_domain;
+            let ivl = b.edge(e)?.interval;
+            let mut point = crate::math::Vec3::UNDEF;
+            for (slot, t) in [
+                (0, ivl.min()),
+                (1, ivl.max()),
+                (2, (ivl.min() + ivl.max()) / 2.0),
+            ] {
+                match trim.evaluate_point(k, t) {
+                    Ok(p) => point = p,
+                    Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                    Err(_) => {}
+                }
+                if !domain.contains_point(Point2::new(point.x, point.y), 0.0001) {
+                    if let Some(count) = trim_domain_failures.get_mut(slot) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(LocalCheck {
+        brep,
+        trim_domain_failures,
+        domain_bounds_failures,
+    }))
+}
+
+fn rebind_affected_edges(b: &mut Brep, env: &NotifyEnv<'_>, edges: &[EdgeId]) -> Result<()> {
+    let naming = b.naming();
+    if !matches!(naming, NamingScheme::Notify | NamingScheme::Arena) {
+        return Ok(());
+    }
+    for &e in edges {
+        if b.edge(e).is_err() {
+            continue;
+        }
+        let ent = EntityRef::Edge(e);
+        let expected = crate::topology::scheme_owner_identity(naming, ent);
+        if let Some(curve) = b.edge_mut(e)?.curve.as_mut() {
+            if curve.owner() == Some((env.key_of)(ent)) {
+                let _ = curve.set_owner(Some(expected), None);
+                b.set_geometry_owner_key(ent, Some(expected));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs certified partial-coincidence, hairpin-folding, pinched-vertex-merge, and degenerate-trim
 /// repair passes across `b` up to the bounded round count, recording edits in `healed`.
 pub(super) fn heal_partial_coincidence_and_loops(
@@ -106,10 +318,6 @@ pub(super) fn heal_partial_coincidence_and_loops(
         if !trims_rebuilt && !poles_repaired && !collapsed_two && !folded {
             break;
         }
-        any = true;
-    }
-    if tighten_oversized_tolerances_for_partial_and_loop(k, b)? {
-        healed.tightened_tolerances = true;
         any = true;
     }
     Ok(any)
@@ -209,8 +417,8 @@ fn face_has_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> bool {
 }
 
 /// Runs `op` inside a standing snapshot of `b`, verifying `validate_pointers`, zero tolerance
-/// growth, and no newly introduced loop crossing or missing-seam sector on `watch_faces`. Rolls
-/// `b` back cleanly when `op` returns `Ok(false)` or a check fails.
+/// growth, local check non-regression, and no newly introduced loop crossing or missing-seam
+/// sector on `watch_faces`. Rolls `b` back cleanly when `op` returns `Ok(false)` or a check fails.
 fn try_with_rollback<F>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -225,6 +433,9 @@ where
     let mut tol_snap = TolSnapshot::capture(b)?;
     tol_snap.extra_max_edge_tol = extra_edge_tol_cap;
     tol_snap.extra_max_vertex_tol = extra_vertex_tol_cap;
+
+    let before_edges = face_incident_edges(b, watch_faces)?;
+    let before_local = local_check(k, b, watch_faces, &before_edges)?;
 
     let mut before_state = Vec::new();
     for &f in watch_faces {
@@ -283,34 +494,27 @@ where
             }
         }
     }
-    Ok(true)
-}
 
-/// Grows a planar face's `uv_domain` just enough to enclose `trim`'s UV control points so
-/// certified re-endings within tolerance never leave a planar trim outside `uv_domain`.
-fn grow_plane_domain_for_trim(b: &mut Brep, f: FaceId, trim: &Curve) -> Result<()> {
-    let is_plane = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
-    if !is_plane {
-        return Ok(());
-    }
-    let Some(bs) = b_spline_of(trim) else {
-        return Ok(());
-    };
-    let nurb = bs.nurb_ref()?;
-    let mut dom = b.face(f)?.uv_domain;
-    for q in nurb.cpts() {
-        let w = if q.w == NOW { 1.0 } else { q.w };
-        if !positive(w) {
-            continue;
+    if let Some(before_local) = before_local.as_ref() {
+        let live_after_edges: Vec<EdgeId> = before_edges
+            .into_iter()
+            .filter(|&e| b.edge(e).is_ok())
+            .collect();
+        let regressed = match local_check(k, b, watch_faces, &live_after_edges) {
+            Ok(Some(after_local)) => after_local.regressed_from(before_local),
+            Ok(None) => false,
+            Err(e) if e.is_cancelled() => {
+                b.restore(backup);
+                return Err(e);
+            }
+            Err(_) => true,
+        };
+        if regressed {
+            b.restore(backup);
+            return Ok(false);
         }
-        dom.add_point(Point2::new(q.x / w, q.y / w));
     }
-    b.face_mut(f)?.uv_domain = dom;
-    Ok(())
+    Ok(true)
 }
 
 /// Converts a curve's STEP parameter interval `[a, b]` to a B-spline curve and matching B-spline
@@ -1362,7 +1566,10 @@ fn merge_vertex_into(
     for vu in vertex::vertexuses(b, del_vertex)? {
         b.vertex_mut(del_vertex)?.vertexuses.retain(|&x| x != vu);
         b.vertex_mut(survivor)?.vertexuses.push(vu);
-        b.vertexuse_mut(vu)?.vertex = Some(survivor);
+        let v_rec = b.vertexuse_mut(vu)?;
+        v_rec.vertex = Some(survivor);
+        v_rec.vertex_face_gap.reset();
+        v_rec.vertex_edge_gap.reset();
     }
     for e in vertex::edges(b, survivor, None)? {
         let verts = &mut b.edge_mut(e)?.vertices;
@@ -1736,7 +1943,7 @@ fn plan_three_face_stitch(
                         let blends: &[f64] = if matches!(c_keep.kind(), CurveKind::Line(_))
                             && matches!(c_gone.kind(), CurveKind::Line(_))
                         {
-                            &[0.5]
+                            &[0.5, 0.75, 0.25, 1.0]
                         } else {
                             &[0.5, 1.0, 0.85, 0.25]
                         };
@@ -1842,6 +2049,7 @@ fn apply_three_face_stitch(
     if plan.need_replace_curve {
         let nat = plan.new_curve.natural_interval();
         edge::replace_3d_curve(b, plan.keep, Some(plan.new_curve), env)?;
+        rebind_affected_edges(b, env, &[plan.keep])?;
         b.edge_mut(plan.keep)?.interval = nat;
     }
     remake_trims_certified(k, b, plan.keep, &plan.new_gaps)?;
@@ -1890,6 +2098,52 @@ fn fold_three_face_equal_pair(
     Ok(Some(bound))
 }
 
+/// Plans collapsing `f` into its two adjacent faces when `f` is a single-loop two-edge sliver
+/// whose two distinct edges are certified coincident without tolerance growth.
+fn plan_two_edge_face_collapse(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<ThreeFaceStitchPlan>> {
+    if b.face(f).is_err() {
+        return Ok(None);
+    }
+    let loops = face2::loops(b, f, false, None)?;
+    let [loop_id] = loops[..] else {
+        return Ok(None);
+    };
+    let (lu0, Some(_lu1)) = lu1::loop_loopuses(b, loop_id)? else {
+        return Ok(None);
+    };
+    let eus = lu1::edgeuses(b, lu0, None, None)?;
+    let [eu_a, eu_b] = eus[..] else {
+        return Ok(None);
+    };
+    let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
+        return Ok(None);
+    };
+    let coincident = crate::topology::face::assert_tests::has_coincident_edges(k, b, f, true)
+        .is_ok_and(|c| c.found);
+    let pair_tol_limit = if coincident {
+        let ta = edge::tolerance(b, e_a)?;
+        let tb = edge::tolerance(b, e_b)?;
+        let (sa, ea) = edge::start_end_vertices(b, e_a)?;
+        let v_tol = [sa, ea]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| vertex::tolerance(b, v).ok())
+            .fold(0.0_f64, f64::max);
+        Some(
+            ta.max(tb)
+                .max(v_tol)
+                .max(crate::geom::tol::xsect_tol_3d_from_zones(k, ta, tb)),
+        )
+    } else {
+        None
+    };
+    plan_three_face_stitch(k, b, f, e_a, e_b, true, pair_tol_limit)
+}
+
 /// Collapses any single-loop 2-edge sliver face whose two distinct edges are certified coincident
 /// without tolerance growth, including curved/line pairs that two-edge rigid curve bounds miss.
 fn collapse_certified_two_edge_faces_round(
@@ -1901,43 +2155,7 @@ fn collapse_certified_two_edge_faces_round(
     let mut any = false;
     for f in p1::faces(b, None)? {
         k.check_cancelled(OP)?;
-        if b.face(f).is_err() {
-            continue;
-        }
-        let loops = face2::loops(b, f, false, None)?;
-        let [loop_id] = loops[..] else {
-            continue;
-        };
-        let (lu0, Some(_lu1)) = lu1::loop_loopuses(b, loop_id)? else {
-            continue;
-        };
-        let eus = lu1::edgeuses(b, lu0, None, None)?;
-        let [eu_a, eu_b] = eus[..] else {
-            continue;
-        };
-        let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
-            continue;
-        };
-        let coincident = crate::topology::face::assert_tests::has_coincident_edges(k, b, f, true)
-            .is_ok_and(|c| c.found);
-        let pair_tol_limit = if coincident {
-            let ta = edge::tolerance(b, e_a)?;
-            let tb = edge::tolerance(b, e_b)?;
-            let (sa, ea) = edge::start_end_vertices(b, e_a)?;
-            let v_tol = [sa, ea]
-                .into_iter()
-                .flatten()
-                .filter_map(|v| vertex::tolerance(b, v).ok())
-                .fold(0.0_f64, f64::max);
-            Some(
-                ta.max(tb)
-                    .max(v_tol)
-                    .max(crate::geom::tol::xsect_tol_3d_from_zones(k, ta, tb)),
-            )
-        } else {
-            None
-        };
-        let Some(plan) = plan_three_face_stitch(k, b, f, e_a, e_b, true, pair_tol_limit)? else {
+        let Some(plan) = plan_two_edge_face_collapse(k, b, f)? else {
             continue;
         };
         let bound = plan.bound;
@@ -2194,9 +2412,11 @@ fn certify_and_reend_vertex_group(
     if let Some(vd) = v_drop {
         merge_vertex_into(b, env, v_keep, vd)?;
     }
+    reset_vertex_gap_caches(b, v_keep)?;
     for (n, c, gaps) in plans {
         let nat = c.natural_interval();
         edge::replace_3d_curve(b, n, Some(c), env)?;
+        rebind_affected_edges(b, env, &[n])?;
         b.edge_mut(n)?.interval = nat;
         remake_trims_certified(k, b, n, &gaps)?;
     }
@@ -2266,10 +2486,14 @@ fn try_vertex_close_merge_and_fold(
     let p_mid = midpoint(pa, pb);
     let p_keep = vertex::point(b, v_keep)?;
     let p_drop = vertex::point(b, v_drop)?;
+    let mut watch = affected_faces(b, &[e_a, e_b], &[va, vb])?;
+    if !watch.contains(&face) {
+        watch.push(face);
+    }
 
     for target_p in [p_mid, p_keep, p_drop] {
         let mut bound_out = 0.0_f64;
-        let ok = try_with_rollback(k, b, 0.0, 0.0, &[face], |k, b| {
+        let ok = try_with_rollback(k, b, 0.0, 0.0, &watch, |k, b| {
             if !certify_and_reend_vertex_group(
                 k,
                 b,
@@ -2308,7 +2532,7 @@ fn try_split_hairpin(
     loop_id: LoopId,
     eu_a: EdgeuseId,
     eu_b: EdgeuseId,
-) -> Result<Option<f64>> {
+) -> Result<Option<(f64, Option<f64>)>> {
     let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
         return Ok(None);
     };
@@ -2356,11 +2580,30 @@ fn try_split_hairpin(
             continue;
         }
 
-        let long_faces = edge::faces(b, e_long, None)?;
         let mut watch = vec![face];
-        for f in long_faces {
+        for e_watch in [e_long, e_short] {
+            for f in edge::faces(b, e_watch, None)? {
+                if !watch.contains(&f) {
+                    watch.push(f);
+                }
+            }
+        }
+        for f in affected_faces(b, &[], &[v_mid, v_shared, v_far])? {
             if !watch.contains(&f) {
                 watch.push(f);
+            }
+        }
+        let (lu0_watch, _) = lu1::loop_loopuses(b, loop_id)?;
+        let eus_watch = lu1::edgeuses(b, lu0_watch, None, None)?;
+        if eus_watch.len() <= 3 {
+            for eu in eus_watch {
+                if let Some(ed) = eu1::edge(b, eu)? {
+                    for f in edge::faces(b, ed, None)? {
+                        if !watch.contains(&f) {
+                            watch.push(f);
+                        }
+                    }
+                }
             }
         }
         let max_v_tol = vertex::tolerance(b, v_shared)?
@@ -2379,6 +2622,7 @@ fn try_split_hairpin(
                 }
             }
             let mut bound_out = 0.0_f64;
+            let mut collapsed_bound_out: Option<f64> = None;
             let ok = try_with_rollback(k, b, long_tol, max_v_tol, &watch, |k, b| {
                 let mut split_res = p9::make_vertex_split_edge_with_curve_identity(
                     k,
@@ -2394,6 +2638,7 @@ fn try_split_hairpin(
                 let Some([e1, e2]) = split_res.edges.take() else {
                     return Ok(false);
                 };
+                rebind_affected_edges(b, env, &[e1, e2])?;
                 let Some(v_split) = split_res.vertex else {
                     return Ok(false);
                 };
@@ -2446,16 +2691,21 @@ fn try_split_hairpin(
                     return Ok(false);
                 };
                 let Some(d) =
-                    try_fold_equal_pair(k, b, env, face, loop_id, eu1, eu2, snap_opt.is_some())?
+                    try_fold_equal_pair(k, b, env, face, loop_id, eu1, eu2, true)?
                 else {
                     return Ok(false);
                 };
+                if let Some(cplan) = plan_two_edge_face_collapse(k, b, face)? {
+                    collapsed_bound_out = Some(cplan.bound);
+                    delete_face_preserving_edges_in_edit(k, b, env, face)?;
+                    apply_three_face_stitch(k, b, env, cplan)?;
+                }
                 bound_out = d;
                 let _ = eu_long;
                 Ok(true)
             })?;
             if ok {
-                return Ok(Some(bound_out));
+                return Ok(Some((bound_out, collapsed_bound_out)));
             }
         }
     }
@@ -2522,8 +2772,26 @@ fn fold_hairpins_round(
                 if eus.len() >= 4 {
                     // 1. Equal-endpoint hairpin fold (`oa == ob` mutual slit OR `oa != ob` 3-face fold).
                     if edges_share_both_vertices(b, eu_a, eu_b)? {
+                        let mut eq_edges = Vec::new();
+                        let mut eq_verts = Vec::new();
+                        for eu in [eu_a, eu_b] {
+                            if let Some(ed) = eu1::edge(b, eu)? {
+                                eq_edges.push(ed);
+                                let (sa, ea) = edge::start_end_vertices(b, ed)?;
+                                if let Some(v) = sa {
+                                    eq_verts.push(v);
+                                }
+                                if let Some(v) = ea {
+                                    eq_verts.push(v);
+                                }
+                            }
+                        }
+                        let mut watch = affected_faces(b, &eq_edges, &eq_verts)?;
+                        if !watch.contains(&f) {
+                            watch.push(f);
+                        }
                         let mut bound_out = 0.0_f64;
-                        let equal_ok = try_with_rollback(k, b, 0.0, 0.0, &[f], |k, b| {
+                        let equal_ok = try_with_rollback(k, b, 0.0, 0.0, &watch, |k, b| {
                             if let Some(d) =
                                 try_fold_equal_pair(k, b, env, f, loop_id, eu_a, eu_b, true)?
                             {
@@ -2544,11 +2812,11 @@ fn fold_hairpins_round(
                     }
 
                     // 2. Pinched vertex-close merge + fold.
-                    if let Some((d, merged)) =
+                    if let Some((d, skipped)) =
                         try_vertex_close_merge_and_fold(k, b, env, f, loop_id, eu_a, eu_b)?
                     {
                         healed.folded_hairpins += 1;
-                        if merged {
+                        if skipped {
                             healed.collapsed_sliver_vertices += 1;
                         }
                         healed.largest_partial_bound = healed.largest_partial_bound.max(d);
@@ -2559,10 +2827,16 @@ fn fold_hairpins_round(
                 }
 
                 // 3. Asymmetric partial-coincidence split + fold (works on >= 3 edges because splitting increases edge count by 1 before folding 2).
-                if let Some(d) = try_split_hairpin(k, b, env, f, loop_id, eu_a, eu_b)? {
+                if let Some((d, collapsed_bound)) =
+                    try_split_hairpin(k, b, env, f, loop_id, eu_a, eu_b)?
+                {
                     healed.folded_hairpins += 1;
                     healed.collapsed_sliver_vertices += 1;
                     healed.largest_partial_bound = healed.largest_partial_bound.max(d);
+                    if let Some(cbound) = collapsed_bound {
+                        healed.collapsed.push((f, cbound));
+                        healed.largest_partial_bound = healed.largest_partial_bound.max(cbound);
+                    }
                     any = true;
                     edited_face = true;
                     break;
@@ -2879,23 +3153,161 @@ fn assert_failure_counts(arr: &crate::geom::assert_array::AssertArray) -> Failur
     (total, counts)
 }
 
+type ExactCheckResult = (
+    usize,
+    std::collections::BTreeMap<(i64, u64), usize>,
+    BTreeSet<FaceId>,
+);
+
+fn check_brep_exact(k: &mut Kernel, b: &mut Brep) -> Result<Option<ExactCheckResult>> {
+    use crate::geom::attribute::ObjectKey;
+    use crate::topology::brep::validation::{check_brep_scoped, CheckLevel, ValidityScope};
+
+    let saved_key = b.key();
+    if crate::geom::context::is_reserved_key(saved_key) {
+        b.set_key(ObjectKey(0));
+    }
+    let copy_res = crate::topology::brep::p3::brep_copy_mapped(k, b);
+    b.set_key(saved_key);
+    let (mut copy, map) = copy_res?;
+    let mut copy_face_to_orig = std::collections::BTreeMap::new();
+    for &orig_f in b.face_list() {
+        if let Ok(Some(EntityRef::Face(copy_f))) = map.get_at(Some(EntityRef::Face(orig_f))) {
+            copy_face_to_orig.insert(copy_f, orig_f);
+        }
+    }
+    copy.set_editing_enabled(false);
+    let chk = check_brep_scoped(k, &mut copy, CheckLevel::Level2, ValidityScope::Body)?;
+    if !chk.pointers.is_passed() || chk.assert_valid.is_none() {
+        return Ok(None);
+    }
+    if chk
+        .pointer_reports
+        .reports()
+        .iter()
+        .any(|r| !r.ok && !r.is_warning())
+    {
+        return Ok(None);
+    }
+    let mut total = 0usize;
+    let mut classes = std::collections::BTreeMap::new();
+    let mut seam36_faces = BTreeSet::new();
+    for r in chk.reports.reports() {
+        if !r.ok && !r.is_warning() {
+            total += 1;
+            *classes.entry((r.reporting_type, r.test_index)).or_insert(0) += 1;
+            if r.reporting_type == 16002 && r.test_index == 36 {
+                if let Some(key) = r.owner {
+                    if let Some(EntityRef::Face(copy_f)) =
+                        crate::topology::loopuse::entity_of_notify_key(ObjectKey(key.0))
+                    {
+                        if let Some(&orig_f) = copy_face_to_orig.get(&copy_f) {
+                            seam36_faces.insert(orig_f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some((total, classes, seam36_faces)))
+}
+
+fn edges_with_curve_cusps(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[(EdgeId, f64)],
+) -> Result<BTreeSet<EdgeId>> {
+    use crate::geom::assert_array::{AssertArray, ObjectKey};
+
+    let mut out = BTreeSet::new();
+    for &(e, _) in edges {
+        let mut has_cusp = false;
+        if let Some(CurveKind::BSpline(bs)) = b.edge(e)?.curve.as_ref().map(Curve::kind) {
+            let mut copy = bs.clone();
+            if copy.nurb.is_none() {
+                let _ = ignore_soft(copy.make_nurb())?;
+            }
+            let mut list = AssertArray::new();
+            let _ = copy.assert_valid_on_edge(k, Some(&mut list), false, ObjectKey(0), None, None)?;
+            if list
+                .reports()
+                .iter()
+                .any(|r| !r.ok && !r.is_warning() && r.test_index == 14)
+            {
+                has_cusp = true;
+            }
+        }
+        if !has_cusp {
+            for eu in edge::edgeuses(b, e, None, None)? {
+                let Some(f) = eu1::face(b, eu)? else {
+                    continue;
+                };
+                let Some(surf) = b.face(f)?.surface.as_ref() else {
+                    continue;
+                };
+                if let Some(CurveKind::BSpline(bs)) =
+                    b.edgeuse(eu)?.uv_trim_curve.as_ref().map(Curve::kind)
+                {
+                    let mut copy = bs.clone();
+                    if copy.nurb.is_none() {
+                        let _ = ignore_soft(copy.make_nurb())?;
+                    }
+                    let mut list = AssertArray::new();
+                    let _ = copy.assert_valid_on_edge(
+                        k,
+                        Some(&mut list),
+                        false,
+                        ObjectKey(0),
+                        Some(surf),
+                        None,
+                    )?;
+                    if list
+                        .reports()
+                        .iter()
+                        .any(|r| !r.ok && !r.is_warning() && r.test_index == 13)
+                    {
+                        has_cusp = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if has_cusp {
+            out.insert(e);
+        }
+    }
+    Ok(out)
+}
+
 /// Tightens oversized uniform/imported tolerances using certified gap bounds (`validate_and_update_tolerances`)
-/// when `SmFace::Test #34` (partially coincident edges) or `SmLoop::Test #2` (bad loop orientation)
-/// still fails solely because tolerances exceed real geometric feature spacing. Never grows any tolerance.
-fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+/// when `SmFace::Test #33`/`#34` (coincident / partially coincident edges) or `SmLoop::Test #2`
+/// (bad loop orientation) still fails solely because tolerances exceed real geometric feature
+/// spacing. Never grows any tolerance.
+pub(super) fn tighten_oversized_tolerances_for_partial_and_loop(
+    k: &mut Kernel,
+    b: &mut Brep,
+    initial_snap: Option<crate::topology::Snapshot>,
+) -> Result<Option<(usize, usize)>> {
     use crate::geom::assert_array::AssertArray;
     use crate::topology::brep::validation::{
-        assert_test_face34, assert_valid_scoped, validate_and_update_tolerances, ValidityScope,
+        assert_test_face34, validate_and_update_tolerances,
     };
 
+    const MIN_TIGHTEN_FLOOR: f64 = 1e-4;
+    const WIDE_TOL_GATE: f64 = 1.5e-4;
+
+    let mut failing_33_faces = Vec::new();
     let mut failing_34_faces = Vec::new();
     let mut failing_2_loops = Vec::new();
-    let mut has_wide_tol = b.tolerance() > 1e-2;
+    let mut has_wide_tol = b.tolerance() > WIDE_TOL_GATE;
     for f in p1::faces(b, None)? {
         k.check_cancelled(OP)?;
-        let f_wide = face2::tolerance(b, f)? > 1e-2;
+        let f_wide = face2::tolerance(b, f)? > WIDE_TOL_GATE;
         if f_wide {
             has_wide_tol = true;
+        }
+        if !crate::topology::face::assert_tests::assert_test_face33(k, b, f)? {
+            failing_33_faces.push(f);
         }
         if !assert_test_face34(k, b, f)? {
             failing_34_faces.push(f);
@@ -2911,13 +3323,15 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
             }
         }
     }
-    if (failing_34_faces.is_empty() && failing_2_loops.is_empty()) || !has_wide_tol {
-        return Ok(false);
+    if (failing_33_faces.is_empty() && failing_34_faces.is_empty() && failing_2_loops.is_empty())
+        || !has_wide_tol
+    {
+        return Ok(None);
     }
 
     let before_brep_tol = b.tolerance();
-    if !before_brep_tol.is_finite() || before_brep_tol <= 1e-2 {
-        return Ok(false);
+    if !before_brep_tol.is_finite() || before_brep_tol <= WIDE_TOL_GATE {
+        return Ok(None);
     }
     let before_faces: Vec<(FaceId, f64)> = p1::faces(b, None)?
         .into_iter()
@@ -2932,6 +3346,26 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
         .map(|v| Ok((v, vertex::tolerance(b, v)?)))
         .collect::<Result<_>>()?;
 
+    let old_face_tol: std::collections::BTreeMap<FaceId, f64> =
+        before_faces.iter().copied().collect();
+    let old_edge_tol: std::collections::BTreeMap<EdgeId, f64> =
+        before_edges.iter().copied().collect();
+    let old_vert_tol: std::collections::BTreeMap<VertexId, f64> =
+        before_verts.iter().copied().collect();
+
+    let mut target_edges = BTreeSet::new();
+    for &f in failing_33_faces.iter().chain(&failing_34_faces) {
+        if let Ok(es) = crate::topology::topology_traverser::face_edges(b, f) {
+            target_edges.extend(es);
+        }
+    }
+    for &l in &failing_2_loops {
+        let f = b.loop_(l)?.face;
+        if let Ok(es) = crate::topology::topology_traverser::face_edges(b, f) {
+            target_edges.extend(es);
+        }
+    }
+
     let naming = match b.naming() {
         NamingScheme::Unknown => NamingScheme::Arena,
         other => other,
@@ -2942,26 +3376,47 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
     let mut before_ptr_arr = AssertArray::new();
     let before_ptr = validate_pointers(k, b, Some(&mut before_ptr_arr), 0, false, &key_fn)?;
     if before_ptr != PointerCheck::Passed {
-        return Ok(false);
+        return Ok(None);
     }
     let (_, before_ptr_classes) = assert_failure_counts(&before_ptr_arr);
-    let mut before_rep = AssertArray::new();
-    let prev_memo = std::mem::replace(&mut k.memoize_curve_caches, false);
-    let before_av = assert_valid_scoped(
-        k,
-        b,
-        Some(&mut before_rep),
-        2,
-        true,
-        &key_fn,
-        ValidityScope::Body,
-    );
-    k.memoize_curve_caches = prev_memo;
-    before_av?;
-    let (before_fail_count, before_classes) = assert_failure_counts(&before_rep);
-    for scale in [0.5, 0.25, 0.1] {
-        let floor = (before_brep_tol * scale).max(1e-4).min(before_brep_tol);
-        let ok = try_with_rollback(k, b, 0.0, 0.0, &[], |k, b| {
+    let Some((before_fail_count, before_classes, before_seam36)) = check_brep_exact(k, b)? else {
+        return Ok(None);
+    };
+    let cusp_protected_edges: BTreeSet<EdgeId> = if before_classes
+        .get(&(14033, 13))
+        .copied()
+        .unwrap_or(0)
+        > 0
+        || before_classes.get(&(14033, 14)).copied().unwrap_or(0) > 0
+    {
+        edges_with_curve_cusps(k, b, &before_edges)?
+            .into_iter()
+            .filter(|e| !target_edges.contains(e))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let init_baseline = if let Some(init_snap) = initial_snap {
+        let post_edit_snap = b.snapshot()?;
+        b.restore(init_snap);
+        let res = check_brep_exact(k, b);
+        b.restore(post_edit_snap);
+        res?
+    } else {
+        None
+    };
+    let tol_snap = TolSnapshot::capture(b)?;
+    let mut backup = b.snapshot()?;
+    let mut best = None;
+    let mut floors: Vec<f64> = [0.5, 0.25, 0.1, 0.05]
+        .into_iter()
+        .map(|scale| (before_brep_tol * scale).max(MIN_TIGHTEN_FLOOR))
+        .chain(std::iter::once(MIN_TIGHTEN_FLOOR))
+        .filter(|&fl| fl < before_brep_tol * 0.99)
+        .collect();
+    floors.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    for floor in floors {
+        let attempt: Result<Option<usize>> = (|| {
             b.set_tolerance(floor);
             for &(f, old) in &before_faces {
                 face3::set_tolerance(b, f, floor.min(old), false, false)?;
@@ -2974,7 +3429,14 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
             }
             for &(v, _) in &before_verts {
                 for vu in vertex::vertexuses(b, v)? {
-                    b.vertexuse_mut(vu)?.vertex_face_gap.reset();
+                    let rec = b.vertexuse_mut(vu)?;
+                    rec.vertex_face_gap.reset();
+                    rec.vertex_edge_gap.reset();
+                }
+            }
+            for &(e, _) in &before_edges {
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    b.edgeuse_mut(eu)?.max_edge_face_gap.reset();
                 }
             }
 
@@ -3003,13 +3465,42 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
             }
 
             for &(e, old) in &before_edges {
-                if edge::tolerance(b, e)? > old {
+                let cur = edge::tolerance(b, e)?;
+                if cur > old {
                     edge::set_tolerance(b, e, old, false, false)?;
                 }
             }
             for &(v, old) in &before_verts {
-                if vertex::tolerance(b, v)? > old {
-                    vertex::set_tolerance(b, v, old, false, false)?;
+                let cur = vertex::tolerance(b, v)?;
+                let mut target = if cur > old {
+                    old
+                } else if cur > floor {
+                    (cur * 1.05).min(old)
+                } else {
+                    cur
+                };
+                for e in vertex::edges(b, v, None)? {
+                    if let Ok(et) = edge::tolerance(b, e) {
+                        target = target.max(et);
+                    }
+                }
+                let target = target.min(old);
+                if target != cur {
+                    vertex::set_tolerance(b, v, target, false, false)?;
+                }
+            }
+            for &e in &cusp_protected_edges {
+                if let Some(&old_e) = old_edge_tol.get(&e) {
+                    edge::set_tolerance(b, e, old_e, false, false)?;
+                    let (vs, ve) = edge::start_end_vertices(b, e)?;
+                    for v in [vs, ve].into_iter().flatten() {
+                        if let Some(&old_v) = old_vert_tol.get(&v) {
+                            let need = old_e.min(old_v);
+                            if vertex::tolerance(b, v)? < need {
+                                vertex::set_tolerance(b, v, need, false, false)?;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3027,13 +3518,17 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
             }
             let mut face_tols = Vec::new();
             for &(f, old) in &before_faces {
-                let mut max_inc = 0.0_f64;
+                let mut min_inc = f64::INFINITY;
                 for e in crate::topology::topology_traverser::face_edges(b, f)? {
                     if let Ok(t) = edge::tolerance(b, e) {
-                        max_inc = max_inc.max(t);
+                        min_inc = min_inc.min(t);
                     }
                 }
-                let ft = floor.max(0.6 * max_inc).min(old);
+                let ft = if min_inc.is_finite() {
+                    min_inc.max(floor).min(old)
+                } else {
+                    floor.min(old)
+                };
                 max_ent = max_ent.max(ft);
                 min_ent = min_ent.min(ft);
                 face_tols.push((f, old, ft));
@@ -3066,7 +3561,7 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
             for &(e, _) in &before_edges {
                 let et = edge::tolerance(b, e)?;
                 if et >= brep_tol * 1000.0 || et <= brep_tol * 0.99 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let c = curve_of(b, e)?;
                 let ivl = edge::interval(b, e)?;
@@ -3076,7 +3571,7 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
                         .evaluate_point(k, ivl.min())?
                         .distance(vertex::point(b, v)?);
                     if d > vertex::tolerance(b, v)? + et {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
                 if let Some(v) = ve {
@@ -3084,7 +3579,7 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
                         .evaluate_point(k, ivl.max())?
                         .distance(vertex::point(b, v)?);
                     if d > vertex::tolerance(b, v)? + et {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             }
@@ -3092,22 +3587,33 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
             let mut after_ptr_arr = AssertArray::new();
             let after_ptr = validate_pointers(k, b, Some(&mut after_ptr_arr), 0, false, &key_fn)?;
             if after_ptr != PointerCheck::Passed {
-                return Ok(false);
+                return Ok(None);
             }
             let (_, after_ptr_classes) = assert_failure_counts(&after_ptr_arr);
             if after_ptr_classes
-                .into_iter()
-                .any(|(cls, n)| n > before_ptr_classes.get(&cls).copied().unwrap_or(0))
+                .iter()
+                .any(|(cls, &n)| n > before_ptr_classes.get(cls).copied().unwrap_or(0))
             {
-                return Ok(false);
+                return Ok(None);
+            }
+            if !tol_snap.verify_no_growth(b)? {
+                return Ok(None);
             }
             // Fast target check: only pay for full `assert_valid_scoped` when at least one target
-            // `#34` or `#2` defect was actually resolved by this scale.
+            // `#33`, `#34`, or `#2` defect was actually resolved by this scale.
             let mut fixed_any = false;
-            for &f in &failing_34_faces {
-                if assert_test_face34(k, b, f)? {
+            for &f in &failing_33_faces {
+                if crate::topology::face::assert_tests::assert_test_face33(k, b, f)? {
                     fixed_any = true;
                     break;
+                }
+            }
+            if !fixed_any {
+                for &f in &failing_34_faces {
+                    if assert_test_face34(k, b, f)? {
+                        fixed_any = true;
+                        break;
+                    }
                 }
             }
             if !fixed_any {
@@ -3125,33 +3631,151 @@ fn tighten_oversized_tolerances_for_partial_and_loop(k: &mut Kernel, b: &mut Bre
                 }
             }
             if !fixed_any {
-                return Ok(false);
+                return Ok(None);
             }
-            let mut after_rep = AssertArray::new();
-            let prev_m = std::mem::replace(&mut k.memoize_curve_caches, false);
-            let after_av = assert_valid_scoped(
-                k,
-                b,
-                Some(&mut after_rep),
-                2,
-                true,
-                &key_fn,
-                ValidityScope::Body,
-            );
-            k.memoize_curve_caches = prev_m;
-            after_av?;
-
-            let (after_fail_count, after_classes) = assert_failure_counts(&after_rep);
-            let regressed = after_classes
+            let Some((mut after_fail_count, mut after_classes, after_seam36)) =
+                check_brep_exact(k, b)?
+            else {
+                return Ok(None);
+            };
+            let new_seam36: Vec<FaceId> = after_seam36
                 .into_iter()
-                .any(|(cls, n)| n > before_classes.get(&cls).copied().unwrap_or(0));
-            Ok(!regressed && after_fail_count < before_fail_count)
-        })?;
-        if ok {
-            return Ok(true);
+                .filter(|f| !before_seam36.contains(f))
+                .collect();
+            if !new_seam36.is_empty() {
+                for &f in &new_seam36 {
+                    if let Some(&old_f) = old_face_tol.get(&f) {
+                        face3::set_tolerance(b, f, old_f, false, false)?;
+                    }
+                    let f_edges = crate::topology::topology_traverser::face_edges(b, f)?;
+                    let any_non_target = f_edges.iter().any(|e| !target_edges.contains(e));
+                    for e in f_edges {
+                        if any_non_target && target_edges.contains(&e) {
+                            continue;
+                        }
+                        if let Some(&old_e) = old_edge_tol.get(&e) {
+                            edge::set_tolerance(b, e, old_e, false, false)?;
+                            let (vs, ve) = edge::start_end_vertices(b, e)?;
+                            for v in [vs, ve].into_iter().flatten() {
+                                if let Some(&old_v) = old_vert_tol.get(&v) {
+                                    vertex::set_tolerance(b, v, old_v, false, false)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut max_ent2 = floor;
+                let mut min_ent2 = f64::INFINITY;
+                for &(f, _) in &before_faces {
+                    let t = face2::tolerance(b, f)?;
+                    max_ent2 = max_ent2.max(t);
+                    min_ent2 = min_ent2.min(t);
+                }
+                for &(e, _) in &before_edges {
+                    let t = edge::tolerance(b, e)?;
+                    max_ent2 = max_ent2.max(t);
+                    min_ent2 = min_ent2.min(t);
+                }
+                for &(v, _) in &before_verts {
+                    let t = vertex::tolerance(b, v)?;
+                    max_ent2 = max_ent2.max(t);
+                    min_ent2 = min_ent2.min(t);
+                }
+                let brep_tol2 = min_ent2.max(max_ent2 / 950.0).min(before_brep_tol);
+                b.set_tolerance(brep_tol2);
+                let ratio_floor2 = brep_tol2 * 1.005;
+                for &(f, old) in &before_faces {
+                    if face2::tolerance(b, f)? < ratio_floor2 {
+                        face3::set_tolerance(b, f, ratio_floor2.min(old), false, false)?;
+                    }
+                }
+                for &(e, old) in &before_edges {
+                    if edge::tolerance(b, e)? < ratio_floor2 {
+                        edge::set_tolerance(b, e, ratio_floor2.min(old), false, false)?;
+                    }
+                }
+                for &(v, old) in &before_verts {
+                    if vertex::tolerance(b, v)? < ratio_floor2 {
+                        vertex::set_tolerance(b, v, ratio_floor2.min(old), false, false)?;
+                    }
+                }
+                if !tol_snap.verify_no_growth(b)? {
+                    return Ok(None);
+                }
+                let Some((rf, rc, _)) = check_brep_exact(k, b)? else {
+                    return Ok(None);
+                };
+                after_fail_count = rf;
+                after_classes = rc;
+            }
+            let before_regressed_vs_init = init_baseline.as_ref().is_some_and(|(_, ic, _)| {
+                before_classes
+                    .iter()
+                    .any(|(cls, &n)| n > ic.get(cls).copied().unwrap_or(0))
+            });
+            let target_limit = if before_regressed_vs_init {
+                init_baseline.as_ref().map_or(before_fail_count, |(c, _, _)| *c)
+            } else {
+                before_fail_count
+            };
+            let regressed_vs_init = init_baseline.as_ref().is_some_and(|(_, ic, _)| {
+                after_classes
+                    .iter()
+                    .any(|(cls, &n)| n > ic.get(cls).copied().unwrap_or(0))
+            });
+            let regressed_vs_before = !before_regressed_vs_init
+                && after_classes
+                    .iter()
+                    .any(|(cls, &n)| n > before_classes.get(cls).copied().unwrap_or(0));
+            let accepted =
+                !regressed_vs_init && !regressed_vs_before && after_fail_count < target_limit;
+            Ok(accepted.then_some(after_fail_count))
+        })();
+        match attempt {
+            Ok(Some(0)) => return Ok(Some(count_tightened(b, &before_edges, &before_verts))),
+            Ok(Some(n)) => {
+                if best.as_ref().is_none_or(|(bn, _)| n < *bn) {
+                    best = Some((n, b.snapshot()?));
+                }
+                b.restore(backup);
+                backup = b.snapshot()?;
+            }
+            Ok(None) => {
+                b.restore(backup);
+                backup = b.snapshot()?;
+            }
+            Err(e) if e.is_unported_or_cancelled() => {
+                b.restore(backup);
+                return Err(e);
+            }
+            Err(_) => {
+                b.restore(backup);
+                backup = b.snapshot()?;
+            }
         }
     }
-    Ok(false)
+    if let Some((_, win_snap)) = best {
+        b.restore(win_snap);
+        Ok(Some(count_tightened(b, &before_edges, &before_verts)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn count_tightened(
+    b: &Brep,
+    before_edges: &[(EdgeId, f64)],
+    before_verts: &[(VertexId, f64)],
+) -> (usize, usize) {
+    let te = before_edges
+        .iter()
+        .filter(|&&(e, old)| edge::tolerance(b, e).is_ok_and(|t| t < old))
+        .count();
+    let tv = before_verts
+        .iter()
+        .filter(|&&(v, old)| vertex::tolerance(b, v).is_ok_and(|t| t < old))
+        .count();
+    (te, tv)
 }
 
 #[cfg(test)]
