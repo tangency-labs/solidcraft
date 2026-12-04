@@ -100,3 +100,20 @@ PENUMBRA_CAPACITY_8K=1 cargo run --release -p solidcraft-gpu --example penumbra_
 With the same 603-body Opus V derivative, the 4K native check passed beyond
 the old geometry refusal but still refused the bounded optical placement.
 No complete Opus V frame was emitted.
+
+## Dispersed optical placement
+
+Tiled Final accepts certified closed meshes and the exact axis-aligned box
+subset up to 2,048 mm from the camera target. Local shell spans do not grow:
+1,024 mm for retained meshes and 512 mm for boxes. Shell topology, eye
+exclusion, exact interfaces and inter-object separation remain mandatory.
+The older diagnostic and interactive profiles retain their previous limits.
+
+Thirteen closed-mesh regressions passed, including translation-invariant
+plane IDs and refusal for an interior eye, oversize shell and out-of-range
+placement. Radeon rendered all 98 Opus V additions together, including six
+glass bodies at the optical bench and circuit. Full original-derived Opus V
+still refuses an authored self-contact; on the explicitly separate M2
+candidate it reaches the original toroid/cradle contact. Stable occurrence
+identities were matched before and after the additions. Neither candidate
+has started a full native render.
