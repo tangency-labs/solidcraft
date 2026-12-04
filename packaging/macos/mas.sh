@@ -39,7 +39,10 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --adhoc) ADHOC=1; shift ;;
     --upload) UPLOAD=1; shift ;;
-    --build-only) BUILD_ONLY="$2"; shift 2 ;;
+    --build-only)
+      BUILD_ONLY="${2:-}"
+      if [ -z "$BUILD_ONLY" ]; then echo "--build-only needs a target" >&2; exit 2; fi
+      shift 2 ;;
     -h | --help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
