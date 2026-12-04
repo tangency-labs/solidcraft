@@ -12616,10 +12616,10 @@ mod tests {
     }
 
     /// The SolidWorks variation the per-action table exists for: right drag orbits, Ctrl+right pans
-    /// and Shift+right zooms. ＋ adds a middle drag that the editor changes, each change applying at
+    /// and Shift+right zooms. ＋ adds a binding that the editor changes, each change applying at
     /// once, and the first change makes the Custom mapping; a binding another action has waits for
-    /// "Use anyway"; going back to a preset closes the editor and keeps Custom, and a change there
-    /// asks before replacing it.
+    /// "Move … from … to …"; going back to a preset closes the editor and keeps Custom, and a change
+    /// there asks before replacing it. Reset and Remove at a row's end do the same.
     #[test]
     fn navigation_bindings_make_the_custom_mapping_move_a_taken_binding_and_ask_before_replacing_it() {
         let mut h = crate::scenario::Harness::new();
@@ -12632,9 +12632,23 @@ mod tests {
         h.frames(3);
         // ＋ opens a new binding with nothing chosen; the editor makes it a right drag with `key`
         // held, each click applying at once.
+        // A row without bindings adds one from its unassigned cap, one with bindings from the ＋ that
+        // its bindings cell shows under the pointer.
+        let open_new = |h: &mut crate::scenario::Harness, action: &str, slot: usize| {
+            if slot == 0 {
+                scroll_to_and_click(h, &format!("nav_binding:{action}"));
+                return;
+            }
+            let first = format!("nav_binding:{action}");
+            reveal_preference(h, &first);
+            let at = crate::scenario::handle_at(&first).unwrap();
+            h.frame_with(vec![egui::Event::PointerMoved(at)]);
+            h.frames(2);
+            h.step(&json!({"click":{"handle":format!("nav_binding:add:{action}")}})).unwrap();
+            h.frames(3);
+        };
         let add = |h: &mut crate::scenario::Harness, action: &str, slot: usize, key: Option<&str>| {
-            // A row's first keycap is named after the action alone.
-            scroll_to_and_click(h, &if slot == 0 { format!("nav_binding:{action}") } else { format!("nav_binding:{action}:{slot}") });
+            open_new(h, action, slot);
             for control in ["right"].into_iter().chain(key) {
                 scroll_to_and_click(h, &format!("prefs:nav_binding_editor:{control}"));
             }
@@ -12643,11 +12657,12 @@ mod tests {
         // SolidWorks: Orbit has the middle drag and Ctrl+left on empty space, Pan Ctrl+middle and
         // Space+left, Zoom Shift+middle and the wheel; the next cap adds one. Opened, it has
         // nothing chosen and changes nothing.
-        scroll_to_and_click(&mut h, "nav_binding:orbit:2");
-        h.frames(3);
+        open_new(&mut h, "orbit", 2);
         assert!(!h.app.preferences.nav_custom && h.app.preferences.nav_bindings.is_empty(), "nothing is chosen yet");
+        assert!(h.widget("New binding").is_some(), "the new binding shows as the primary button");
         scroll_to_and_click(&mut h, "nav_binding:orbit:2");
         h.frames(2);
+        assert!(crate::scenario::rect_of("prefs:nav_binding_editor:right").is_none(), "its button closes it again");
         add(&mut h, "orbit", 2, None);
         assert!(h.app.preferences.nav_custom && h.app.preferences.nav_custom_base == "solidworks", "the first change makes Custom");
         add(&mut h, "pan", 2, Some("ctrl"));
@@ -12662,10 +12677,11 @@ mod tests {
         assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::NONE), Some(NavMode::Orbit));
         assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::CTRL), Some(NavMode::Pan));
         assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::SHIFT), Some(NavMode::Zoom));
-        // The right drag is Orbit's: added to Pan it waits for "Use anyway", which moves it.
+        // The right drag is Orbit's: added to Pan it waits for the button that says it moves it.
         add(&mut h, "pan", 3, None);
-        assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::NONE), Some(NavMode::Orbit), "nothing moves before Use anyway");
-        scroll_to_and_click(&mut h, "prefs:nav_binding_use_anyway");
+        assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::NONE), Some(NavMode::Orbit), "nothing moves before the click");
+        assert!(h.widget("Move Right drag from Orbit to Pan").is_some(), "the button names the binding and both actions");
+        scroll_to_and_click(&mut h, "prefs:nav_binding_move");
         assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::NONE), Some(NavMode::Pan));
         // The open keycap closes the editor; another opens it again.
         assert!(crate::scenario::rect_of("prefs:nav_binding_editor:shift").is_some(), "the editor stays open after each change");
@@ -12707,6 +12723,24 @@ mod tests {
         h.call("ui.prefs", json!({"nav_custom": true}));
         assert!(h.app.preferences.nav_custom && h.app.preferences.nav == "fusion");
         assert_eq!(nav_mode(&h.app, NavButton::Right, Modifiers::ALT), Some(NavMode::Orbit), "Roll's Alt+right drag is an orbit");
+        // Remove at the row's end takes all of Roll's bindings; Reset gives back the mapping's.
+        h.frames(3);
+        scroll_to_and_click(&mut h, "nav_binding:remove:roll");
+        assert!(crate::nav_bindings::table(&h.app.preferences).of(crate::nav_bindings::NavAction::Roll).next().is_none());
+        scroll_to_and_click(&mut h, "nav_binding:remove:pan");
+        assert_eq!(nav_mode(&h.app, NavButton::Middle, Modifiers::NONE), None, "Fusion's middle drag panned");
+        scroll_to_and_click(&mut h, "nav_binding:reset:pan");
+        assert_eq!(nav_mode(&h.app, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
+        assert!(crate::scenario::handle_at("nav_binding:reset:pan").is_none(), "nothing left to reset");
+        // On a preset, Remove asks before it overwrites the Custom mapping.
+        let custom = h.app.preferences.nav_bindings.clone();
+        scroll_to_and_click(&mut h, "prefs:nav");
+        h.step(&json!({"click":{"handle":"dialog:list:fusion"}})).unwrap();
+        h.frames(3);
+        scroll_to_and_click(&mut h, "nav_binding:remove:zoom");
+        assert!(!h.app.preferences.nav_custom && h.app.preferences.nav_bindings == custom, "nothing changes before Overwrite Custom");
+        scroll_to_and_click(&mut h, "prefs:nav_binding_replace");
+        assert!(h.app.preferences.nav_custom && crate::nav_bindings::table(&h.app.preferences).of(crate::nav_bindings::NavAction::Zoom).next().is_none());
     }
     #[test]
     fn mouse3d_button_table_edits_and_resets_only_the_connected_device() {

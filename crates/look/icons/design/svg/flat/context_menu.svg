@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Context Menu</title>
+  <path d="M27 5L55 5A3 3 0 0 1 58 8L58 36A3 3 0 0 1 55 39L27 39A3 3 0 0 1 24 36L24 8A3 3 0 0 1 27 5Z" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 14L50 14M32 22L50 22M32 30L50 30" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6 30L6 53.65L11.78 48.43L15.63 56.95L19.75 55.03L15.9 46.78L23.6 46.78Z" fill="currentColor" stroke="currentColor" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

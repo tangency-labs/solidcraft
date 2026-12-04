@@ -86,6 +86,18 @@ impl NavAction {
     pub fn locked(self) -> bool {
         matches!(self, NavAction::Select | NavAction::ContextMenu)
     }
+
+    /// The icon before its name in Preferences (Select, Orbit, Pan and Zoom share their commands').
+    pub fn icon(self) -> &'static str {
+        match self {
+            NavAction::Select => "select",
+            NavAction::ContextMenu => "context_menu",
+            NavAction::Orbit => "orbit",
+            NavAction::Pan => "pan",
+            NavAction::Zoom => "zoom",
+            NavAction::Roll => "roll",
+        }
+    }
 }
 
 /// The keys a binding needs held: Shift, Ctrl (Cmd on macOS), Alt (Option) and one ordinary key.
@@ -1207,6 +1219,44 @@ pub fn remove(prefs: &mut Prefs, action: NavAction, binding: Binding) {
     prefs.nav_bindings = diff(&prefs.nav, &entries);
 }
 
+/// Whether `action`'s bindings differ from the ones its mapping starts with.
+pub fn changed(prefs: &Prefs, action: NavAction) -> bool {
+    let now: Vec<Binding> = table(prefs).of(action).map(|e| e.binding).collect();
+    let was: Vec<Binding> = base(&prefs.nav).into_iter().filter(|e| e.action == action).map(|e| e.binding).collect();
+    now.len() != was.len() || now.iter().any(|b| !was.contains(b))
+}
+
+/// Gives `action` back the bindings its mapping starts with, taking them from any action that has
+/// them now.
+pub fn reset_action(prefs: &mut Prefs, action: NavAction) {
+    if action.locked() {
+        return;
+    }
+    if !prefs.nav_custom {
+        start_custom(prefs);
+    }
+    let mut entries = apply(&prefs.nav, &prefs.nav_bindings);
+    entries.retain(|e| e.action != action);
+    for entry in base(&prefs.nav).into_iter().filter(|e| e.action == action) {
+        entries.retain(|e| e.action.locked() || !e.binding.same_input(&entry.binding));
+        entries.push(entry);
+    }
+    prefs.nav_bindings = diff(&prefs.nav, &entries);
+}
+
+/// Takes every binding away from `action`.
+pub fn clear_action(prefs: &mut Prefs, action: NavAction) {
+    if action.locked() {
+        return;
+    }
+    if !prefs.nav_custom {
+        start_custom(prefs);
+    }
+    let mut entries = apply(&prefs.nav, &prefs.nav_bindings);
+    entries.retain(|e| e.action != action);
+    prefs.nav_bindings = diff(&prefs.nav, &entries);
+}
+
 /// The Custom mapping's id, where a mapping is chosen by id (the status bar's menu).
 pub const CUSTOM: &str = "custom";
 
@@ -1596,6 +1646,34 @@ mod tests {
         };
         sanitize(&mut junk);
         assert_eq!(junk.nav_bindings.get("orbit"), Some(&vec!["alt+middle:drag".to_string()]));
+    }
+
+    #[test]
+    fn an_action_resets_to_its_mapping_and_clears() {
+        let b = |t: &str| Binding::parse(t).unwrap_or_else(|| panic!("{t}"));
+        let mut prefs = crate::prefs::Prefs::default();
+        crate::prefs::choose_nav_preset(&mut prefs, crate::prefs::nav_preset("fusion"));
+        assert!(NavAction::ALL.iter().all(|a| !changed(&prefs, *a)), "a preset as it is");
+        // Pan takes Orbit's right drag; resetting Orbit takes it back.
+        assert_eq!(set(&mut prefs, Pan, None, b("right:drag"), true), Ok(()));
+        assert!(changed(&prefs, Orbit) && changed(&prefs, Pan));
+        reset_action(&mut prefs, Orbit);
+        assert!(!changed(&prefs, Orbit), "{:?}", prefs.nav_bindings);
+        assert!(!table(&prefs).of(Pan).any(|e| e.binding == b("right:drag")), "taken back from Pan");
+        clear_action(&mut prefs, Zoom);
+        assert_eq!(table(&prefs).of(Zoom).count(), 0);
+        assert!(check(&prefs.nav, &prefs.nav_bindings).is_ok());
+        reset_action(&mut prefs, Zoom);
+        assert!(!changed(&prefs, Zoom));
+        // Select and Context menu never change.
+        clear_action(&mut prefs, NavAction::Select);
+        assert_eq!(table(&prefs).of(NavAction::Select).count(), 1);
+        // On a preset, either starts the Custom mapping from it.
+        let mut preset = crate::prefs::Prefs::default();
+        crate::prefs::choose_nav_preset(&mut preset, crate::prefs::nav_preset("solidworks"));
+        clear_action(&mut preset, Pan);
+        assert!(preset.nav_custom && preset.nav_custom_base == "solidworks" && table(&preset).of(Pan).count() == 0);
+        assert!(NavAction::ALL.iter().all(|a| !a.icon().is_empty()));
     }
 
     #[test]

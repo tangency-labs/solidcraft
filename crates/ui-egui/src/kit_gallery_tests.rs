@@ -12,32 +12,13 @@ use solidcraft_theme::Tokens;
 
 const APP_ELEMENTS: &[Element] = &[
     element!("navigation_bindings", |ui, _| {
-        let app = crate::test_support::sample_app();
-        let table = crate::nav_bindings::table(&app.preferences);
-        let slots = table
-            .of(crate::nav_bindings::NavAction::Orbit)
-            .map(|e| BindingSlot { text: crate::prefs::navigation::binding_label(&e.binding), empty: false })
-            .chain(std::iter::once(BindingSlot { text: String::new(), empty: true }))
-            .collect();
-        let row = BindingRow {
-            id: "orbit",
-            label: "Orbit",
-            note: Some("Changed by you".into()),
-            hover: "Turns the view around the Orbit around point.",
-            slots,
-            editing: true,
-            recording: None,
-            selected: None,
-            unassigned: "Not assigned",
-            cap_hint: "Click to change or remove",
-            actions: vec![("reset", "undo", true, "Reset")],
-            prefix: "nav_binding",
-            handle: "nav_binding",
-            search_label: "Orbit",
-            filtering: false,
-        };
-        binding_row(ui, &row);
-    }),    element!("history_icons", |ui, _| history_example(ui, false)),
+        // Fusion with its right drag moved to Pan: Orbit and Pan can be reset.
+        let mut app = crate::test_support::sample_app();
+        let right_drag = crate::nav_bindings::Binding::parse("right:drag").unwrap_or_else(crate::nav_bindings::new_binding);
+        let _ = crate::nav_bindings::set(&mut app.preferences, crate::nav_bindings::NavAction::Pan, None, right_drag, true);
+        crate::prefs::navigation::bindings_specimen(&mut app, ui);
+    }),
+    element!("history_icons", |ui, _| history_example(ui, false)),
     element!("history_names", |ui, _| history_example(ui, true)),
     element!("radial_menu", |ui, _| {
         let (r, _) = ui.allocate_exact_size(vec2(360.0, 360.0), egui::Sense::hover());
@@ -84,11 +65,13 @@ const APP_ELEMENTS: &[Element] = &[
 ];
 
 #[test]
-fn navigation_bindings_fixture_lays_out_the_real_default_orbit_row() {
+fn navigation_bindings_fixture_lays_out_the_real_bindings_table() {
     let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_bindings").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
     assert!(crate::scenario::rect_of("nav_binding:bindings:orbit").is_some());
     assert!(crate::scenario::rect_of("nav_binding:reset:orbit").is_some());
+    assert!(crate::scenario::rect_of("nav_binding:remove:pan").is_some());
+    assert!(crate::scenario::rect_of("nav_binding:icon:orbit").is_some());
 }
 
 #[test]
