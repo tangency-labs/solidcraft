@@ -2794,12 +2794,71 @@ fn a_closed_host_keeps_to_its_limit_while_the_running_jobs_status_is_locked() {
     };
     on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
     assert!(!host.close(Duration::from_millis(20)), "the worker waits for the lock, so it cannot have exited");
-    assert!(job.0.cancel.is_cancelled(), "the job is cancelled without its status lock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !job.0.cancel.is_cancelled() {
+        assert!(std::time::Instant::now() < deadline, "the job is cancelled without its status lock");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     release.send(()).unwrap();
     holder.join().unwrap();
     assert!(host.close(Duration::from_secs(60)));
     assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+}
+
+/// The limit covers the whole close: a queued job's status lock, held by any other thread, doesn't
+/// hold the close past it. Once the lock is free, the queued job ends cancelled too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_keeps_to_its_limit_while_a_queued_jobs_status_is_locked() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Pending(CancelToken);
+    impl ImageWork for Pending {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.0.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct Executor(SyncSender<()>);
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let _ = self.0.try_send(());
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let host = ImageHost::with_executor(Arc::new(Executor(began))).unwrap();
+    let running = host.submit_with_options(id(26384, 3), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+    let queued = host.submit_with_options(id(26384, 4), 2, empty(), request(), JobOptions::default()).unwrap();
+    assert_eq!(queued.status().unwrap().progress.phase, Phase::Queued);
+
+    let (locked, on_locked) = sync_channel(0);
+    let (release, on_release) = sync_channel::<()>(0);
+    let holder = {
+        let queued = queued.clone();
+        std::thread::spawn(move || {
+            let _data = queued.0.data.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = on_release.recv_timeout(Duration::from_secs(60));
+        })
+    };
+    on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(!host.close(Duration::from_millis(20)), "cancelling the queued job waits for its lock");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(host.close(Duration::from_secs(60)));
+    for job in [&running, &queued] {
+        assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

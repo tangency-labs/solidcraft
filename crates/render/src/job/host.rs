@@ -1912,14 +1912,27 @@ impl ImageHost {
     /// the device, while the driver's exit handlers run can crash the process (seen on Linux
     /// with NVIDIA, #26384). A cancelled job stops at its next unit of work, so the wait is
     /// short; the limit is for a driver call that never returns.
+    ///
+    /// The limit covers the whole close. Cancelling takes each job's status lock, and anyone
+    /// may hold one, so it runs on a thread of its own, and the close waits for that thread as it
+    /// waits for the worker.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close(&self, within: std::time::Duration) -> bool {
         let started = std::time::Instant::now();
-        self.0.shut_down();
-        let Some(worker) = &self.0._worker else {
+        let Some(worker) = self.0._worker.as_ref().filter(|worker| !worker.is_finished()) else {
+            // No worker, or one closed before: nothing runs that a lock could be waiting for.
+            self.0.shut_down();
             return true;
         };
-        while !worker.is_finished() {
+        let owner = Arc::clone(&self.0);
+        let cancelling = match std::thread::Builder::new().name("solidcraft-render-close".into()).spawn(move || owner.shut_down()) {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                self.0.shut_down();
+                None
+            }
+        };
+        while !worker.is_finished() || cancelling.as_ref().is_some_and(|thread| !thread.is_finished()) {
             if started.elapsed() >= within {
                 return false;
             }
