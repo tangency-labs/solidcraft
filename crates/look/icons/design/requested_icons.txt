@@ -117,6 +117,7 @@ drawing_base_view	false
 drawing_centre_mark	false
 drawing_chamfer_note	false
 drawing_check	false
+drawing_datum	false
 drawing_detail_view	false
 drawing_dimension	false
 drawing_dimension_chain	false
@@ -167,6 +168,7 @@ export	false
 export_tray	false
 extend	false
 extrude	false
+extrude_cut	false
 eye	false
 fastener	false
 feature_group	false
@@ -428,13 +430,10 @@ update	false
 warning	false
 web	false
 weld	false
-weld_both_sides	false
 weld_face_concave	false
 weld_face_convex	false
 weld_face_flat	false
 weld_flag_tack	false
-weld_new_bead	false
-weld_tangent_chain	false
 weld_type_fillet	false
 weld_type_groove	false
 weld_type_spot	false

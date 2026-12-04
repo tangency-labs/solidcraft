@@ -211,7 +211,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     crate::lists::run(root, false)?;
     crate::skills::run(root)?;
     gate("scripts/test-format-pending.sh")?;
-    crate::cmd_layers()?;
+    // The same base again (#22688): the kernel-coupling ratchet judges what this branch adds to it.
+    crate::cmd_layers(o.base.as_deref())?;
     crate::package_includes::run(root)?;
     crate::shared::run(root)?;
     crate::ui_containers::run(root)?;

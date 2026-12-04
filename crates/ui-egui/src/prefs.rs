@@ -1082,6 +1082,55 @@ impl StandUpUnknown {
     }
 }
 
+/// How hard a save compresses the saved model, the part of a design file that lets it open
+/// without rebuilding (Preferences, General, Files: "Saved model compression", #19988). Only the
+/// file's size and the time a save takes change; every choice opens the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedModelCompression {
+    /// Deflate level 1: the quickest save and the largest file.
+    Fastest,
+    /// Deflate level 9: the smallest file and the slowest save.
+    Smallest,
+    /// Deflate level 6 (the default). A saved value this version doesn't know reads as this, so
+    /// it is the last variant; [`Self::ALL`] has the order the dropdown shows.
+    #[default]
+    #[serde(other)]
+    Balanced,
+}
+
+impl SavedModelCompression {
+    pub const ALL: [Self; 3] = [Self::Fastest, Self::Balanced, Self::Smallest];
+
+    /// The choice as `ui.prefs`, the saved preferences and the `SavedModelCompression` policy
+    /// spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Balanced => "balanced",
+            Self::Smallest => "smallest",
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Fastest => "prefs.saved_model_compression.fastest",
+            Self::Balanced => "prefs.saved_model_compression.balanced",
+            Self::Smallest => "prefs.saved_model_compression.smallest",
+        }
+    }
+
+    /// The level `file.save` takes as `cache_level`.
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Fastest => 1,
+            Self::Balanced => 6,
+            Self::Smallest => 9,
+        }
+    }
+}
+
 /// Where a new Extrude dialog starts its distance (Preferences, Tools: "New extrude distance").
 /// Editing an extrude always keeps its own distance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2340,6 +2389,7 @@ pub fn apply_network(p: &Prefs) {
 /// Callers: a launch with no file, New on a design that is already empty, `file.new`, and the
 /// blank design left when the last tab closes. A design that already has features is unchanged.
 pub fn apply_new_design(app: &mut SolveApp) {
+    app.seed_personal_materials();
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
@@ -3349,15 +3399,37 @@ fn button_job_value(job: Option<&crate::space_mouse::ButtonJob>) -> String {
     }
 }
 
-/// A button's job, chosen from nothing, the 3D mouse settings, the views, the keys, then any
-/// command, in the kit's searchable dropdown. `Some` with the new job when one is picked.
-fn button_job_picker(
-    app: &SolveApp,
-    ui: &mut egui::Ui,
-    number: u8,
-    long: bool,
-    current: Option<&crate::space_mouse::ButtonJob>,
-) -> Option<Option<crate::space_mouse::ButtonJob>> {
+/// A job picker's rows as (value, label), told apart where two rows show the same label: a command
+/// among them gets its place in the ribbon as Search commands shows it, "Fillet (SKETCH › MODIFY)",
+/// or its id where it has none (#25978). The other rows keep their label.
+fn distinct_job_labels(app: &SolveApp, mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, label) in &entries {
+        *count.entry(label.clone()).or_default() += 1;
+    }
+    for (value, label) in &mut entries {
+        if count.get(label.as_str()).is_some_and(|&n| n > 1)
+            && let Some(id) = value.strip_prefix("cmd:")
+        {
+            let place = solidcraft_engine::find_command(id).and_then(crate::workspace::destination).map_or_else(
+                || id.to_owned(),
+                |(tab, panel)| format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(panel)),
+            );
+            *label = format!("{label} ({place})");
+        }
+    }
+    entries
+}
+
+/// The label a picker shows for its `current` value: that row's, so a command told apart in the
+/// list stays told apart once picked, else `fallback`.
+fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOnce() -> String) -> String {
+    entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
+}
+
+/// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
+/// views, the keys, then any command), with each job's (value, label).
+fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
@@ -3366,12 +3438,26 @@ fn button_job_picker(
     let commands = solidcraft_engine::command_specs().into_iter().map(|spec| ButtonJob::Command(spec.id.into()));
     let jobs: Vec<Option<ButtonJob>> =
         [None, Some(ButtonJob::Settings)].into_iter().chain(views.into_iter().chain(keys).chain(commands).map(Some)).collect();
-    let entries: Vec<(String, String)> = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    let entries = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    (jobs, distinct_job_labels(app, entries))
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
+/// the new job when one is picked.
+fn button_job_picker(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    number: u8,
+    long: bool,
+    current: Option<&crate::space_mouse::ButtonJob>,
+) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    let (jobs, entries) = button_job_entries(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let chosen = ui_kit::searchable_dropdown(ui, &id, &button_job_label(app, long, current), &mut filter, &options, None, None);
+    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
     jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
@@ -4632,6 +4718,11 @@ fn prepare_preferences(
         && !StandUpUnknown::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
         return Err("`stand_up_unknown` must be ask, note or off".into());
+    }
+    if let Some(v) = p.get("saved_model_compression")
+        && !SavedModelCompression::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`saved_model_compression` must be fastest, balanced or smallest".into());
     }
     if let Some(v) = p.get("extrude_start")
         && !ExtrudeStart::ALL.iter().any(|c| v.as_str() == Some(c.id()))
@@ -7652,6 +7743,39 @@ mod tests {
             assert_eq!(h.app.preferences, applied);
             assert_eq!(h.app.session.doc.to_json(), doc);
         }
+    }
+
+    /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the
+    /// dropdown and `ui.prefs` set it, a word that is none of the three is refused, and
+    /// Restore Defaults on the page puts Balanced back.
+    #[test]
+    fn saved_model_compression_is_a_files_preference_balanced_by_default() {
+        use super::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert_eq!(Compression::ALL.map(Compression::level), [1, 6, 9]);
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        super::reveal_preference(&mut h, "prefs:saved_model_compression");
+        h.step(&json!({"click":{"handle":"prefs:saved_model_compression"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:list:prefs.saved_model_compression.smallest"}})).unwrap();
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["saved_model_compression"], json!("smallest"));
+        assert_eq!(h.call("ui.prefs", json!({"saved_model_compression": "fastest"}))["ok"], json!(true));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        for refused in [json!("best"), json!(9), json!(null)] {
+            let reply = h.call("ui.prefs", json!({"saved_model_compression": refused}));
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(reply["error"].as_str().unwrap_or_default().contains("fastest, balanced or smallest"), "{reply}");
+        }
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        // A value a newer version saved reads as the default instead of losing the preferences.
+        assert_eq!(super::lenient(&json!({"saved_model_compression": "extreme"})).saved_model_compression, Compression::Balanced);
+        super::reset_preferences(&mut h.app.preferences, super::PAGE_GENERAL);
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
     }
 
     #[test]
@@ -16437,5 +16561,71 @@ mod appearance_kit_tests {
         assert_eq!((p.ui_font.as_str(), p.color_vision), ("Test Sans", ColorVision::Deutan));
         assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
         assert_eq!(p.default_units, "in", "a preference of another page loads");
+    }
+}
+
+/// The job pickers tell commands with the same label apart by their place in the ribbon (#25978).
+#[cfg(test)]
+mod job_picker_label_tests {
+    use super::*;
+
+    fn label<'a>(entries: &'a [(String, String)], value: &str) -> Option<&'a str> {
+        entries.iter().find(|(v, _)| v == value).map(|(_, label)| label.as_str())
+    }
+
+    /// The sketch and the solid Fillet (and Rectangular Pattern) show where they sit in the ribbon,
+    /// as Search commands does; a command whose label is its own keeps it.
+    #[test]
+    fn the_button_job_picker_tells_commands_with_the_same_label_apart() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        assert_eq!(label(&entries, "cmd:sketch.fillet"), Some("Fillet (SKETCH › MODIFY)"));
+        assert_eq!(label(&entries, "cmd:solid.fillet"), Some("Fillet (MODEL › MODIFY)"));
+        assert_ne!(label(&entries, "cmd:sketch.pattern.rectangular"), label(&entries, "cmd:solid.pattern.rectangular"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Extrude"), "a label no other row shows stays as it is");
+        assert_eq!(label(&entries, "view:front"), Some("Front"));
+    }
+
+    /// A command with no place in the ribbon is told apart by its id; rows that are not commands
+    /// keep their label even when another row shares it.
+    #[test]
+    fn a_command_without_a_ribbon_place_is_told_apart_by_its_id() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let entries = distinct_job_labels(
+            &app,
+            vec![("cmd:no.such.command".into(), "Twice".into()), ("view:twice".into(), "Twice".into()), ("cmd:solid.extrude".into(), "Once".into())],
+        );
+        assert_eq!(label(&entries, "cmd:no.such.command"), Some("Twice (no.such.command)"));
+        assert_eq!(label(&entries, "view:twice"), Some("Twice"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Once"));
+    }
+
+    /// A picked command shows the told-apart label on the closed control too; a value the list
+    /// leaves out shows its own label.
+    #[test]
+    fn the_picked_job_keeps_its_told_apart_label() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        let picked = crate::space_mouse::ButtonJob::Command("sketch.fillet".into());
+        let shown = picked_label(&entries, &button_job_value(Some(&picked)), || button_job_label(&app, false, Some(&picked)));
+        assert_eq!(shown, "Fillet (SKETCH › MODIFY)");
+        assert_eq!(picked_label(&entries, "cmd:not.listed", || "own".into()), "own");
+    }
+
+    /// The Buttons section draws a key's closed picker with the told-apart label of its job.
+    #[test]
+    fn the_buttons_section_shows_the_picked_command_told_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"language": "en"}));
+        let device = "smed 256f:c633";
+        h.app.space_mouse.device = Some(device.into());
+        // Key 1 of the SpaceMouse Enterprise is button 13.
+        let jobs = std::collections::BTreeMap::from([(13, crate::space_mouse::ButtonJob::Command("sketch.fillet".into()))]);
+        h.app.preferences.space_mouse_buttons.insert(device.into(), jobs);
+        h.call("ui.resize", serde_json::json!({"width": 1600, "height": 4000}));
+        open_at(&mut h.app, PAGE_MOUSE3D);
+        h.frames(10);
+        assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
     }
 }

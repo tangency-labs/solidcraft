@@ -829,6 +829,38 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A hole whose rims are two half circles each, with no seam edge in the file
+/// (`tests/step-regressions/block_hole_two_half_arc_rims.step`). Import gives the wall a seam at
+/// x = 35, so the rim vertex there has three edges; the one at x = 25 has only its two half circles,
+/// which meet at both vertices, so their names alone find two corners. Picked as a point, the vertex
+/// at 25 is saved with the end its first edge runs to, and both read as they are: 25 and 35 from the
+/// block's left side. A corner that its edges find alone (the vertex at 35, the block's corner)
+/// saves no end.
+#[test]
+fn a_corner_where_two_half_circles_meet_at_both_ends_reads_the_end_picked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-half-arcs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("block.step");
+    std::fs::write(&step, include_str!("../../../../tests/step-regressions/block_hole_two_half_arc_rims.step")).unwrap();
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+    let import = ins["feature"].as_u64().unwrap();
+    s.model.result(import).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut s, view) = drawn_from_the_front(s);
+    let set = add(&mut s, view, json!({"ordinate": {"origin": [0, 0, 20], "targets": [[25, 20, 20], [35, 20, 20]], "direction": "horizontal"}}));
+    let texts: Vec<&str> = set["members"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+    assert_eq!((set["status"].as_str(), texts), (Some("ok"), vec!["25.00", "35.00"]), "{set}");
+    let ordinate = &set["record"]["kind"]["ordinate"];
+    let (near, far) = (&ordinate["targets"][0], &ordinate["targets"][1]);
+    let edges = |t: &Value| t["edges"].as_array().map_or(0, Vec::len);
+    assert_eq!((edges(near), near["end_of_first"].as_bool()), (2, Some(true)), "{set}");
+    assert_eq!((edges(far), far.get("end_of_first")), (3, None), "{set}");
+    assert!(ordinate["origin"].get("end_of_first").is_none(), "{set}");
+    let again = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+    assert_eq!(again["status"].as_str(), Some("ok"), "{again}");
+}
+
 /// An ordinate set from the box's bottom front corner to the box's top corner over it and holes at
 /// x = 10, 30 and 60 (z = 15), read horizontally: 0, 10, 30 and 60, in target order, its value the
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
@@ -1930,8 +1962,14 @@ fn an_edge_whose_name_is_past_512_bytes_is_dimensioned_and_found_again_after_reo
 #[test]
 fn each_slot_reaches_its_own_reference() {
     let edge = |name: &str| ModelEdge { body: "Box".into(), origin_feature: 1, name: format!("edge {name}"), path: Vec::new() };
-    let point =
-        |name: &str| ModelPoint { body: "Box".into(), origin_feature: 1, edges: vec![format!("corner {name}")], centre: false, path: Vec::new() };
+    let point = |name: &str| ModelPoint {
+        body: "Box".into(),
+        origin_feature: 1,
+        edges: vec![format!("corner {name}")],
+        centre: false,
+        end_of_first: false,
+        path: Vec::new(),
+    };
     let face = |name: &str| ModelFace { body: "Box".into(), origin_feature: 1, name: format!("face {name}"), path: Vec::new() };
     let side = |name: &str| Silhouette { face: face(name), side: solidcraft_doc::drawing::measure::SilhouetteSide::Far };
     let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);

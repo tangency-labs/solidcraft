@@ -10,6 +10,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         device(app, ui);
         reports(app, ui);
         touch(app, ui);
+        ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
     });
 }
 
@@ -65,6 +66,123 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
     });
+}
+
+/// What each pen button does: a row for each button the pen has shown it has, or that has a job
+/// saved, with the same searchable list of jobs a 3D mouse button gets, plus the pen's own.
+fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::pen_buttons::PenButton;
+    let caps = app.pointers.pen_caps();
+    let has = |button: PenButton| match button {
+        PenButton::Barrel => caps.barrel,
+        PenButton::Side => caps.side,
+        PenButton::Eraser => caps.eraser,
+    };
+    let shown: Vec<PenButton> = PenButton::ALL.into_iter().filter(|&b| has(b) || app.preferences.pen_buttons.contains_key(&b)).collect();
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        hint_under_controls(ui, tr!(app, "ui.pen_buttons_hint"), "pen_buttons");
+    });
+    if shown.is_empty() {
+        return;
+    }
+    let columns =
+        [ui_kit::Column::new(tr!("ui.3d_mouse_buttons"), 1.0).flex(), ui_kit::Column::new(solidcraft_ui_text::tr_label("Actions"), 2.0).flex()];
+    let mut picked = Vec::new();
+    let mut rows = Vec::new();
+    ui_kit::table_fitted(ui, "pen_buttons", &columns, tr!(app, "ui.pen_buttons_hint"), |ui, table| {
+        if !ui_kit::settings_search::suppress_chrome(ui) {
+            table.headers(ui, |_, _| false);
+        }
+        for &button in &shown {
+            let name = app.tr_by_id(button.label()).to_string();
+            let current = crate::pen_buttons::job(app, button);
+            ui_kit::settings_search::set_control(ui, &name);
+            let response = table.row(ui, &name, false, |row| {
+                row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
+                if let Some(choice) = row.cell(|ui| ui_kit::named_control(ui, &name, |ui| pen_job_picker(app, ui, button, current.as_ref()))) {
+                    picked.push((button, choice));
+                }
+            });
+            rows.push((name, response.rect));
+        }
+    });
+    for (name, rect) in rows {
+        ui_kit::settings_search::remember(ui, &name, rect);
+        crate::scenario::publish_target(&format!("dialog:row:{name}"), rect);
+    }
+    for (button, choice) in picked {
+        match choice {
+            Some(job) => app.preferences.pen_buttons.insert(button, job),
+            None => app.preferences.pen_buttons.remove(&button),
+        };
+    }
+    if !app.preferences.pen_buttons.is_empty() {
+        ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+            ui_kit::row(ui, "", |ui| {
+                if ui_kit::button(ui, tr!(app, "ui.3d_mouse_buttons_reset"), ui_kit::Button::Normal).clicked() {
+                    app.preferences.pen_buttons.clear();
+                }
+            });
+        });
+    }
+}
+
+/// The jobs a pen button can have: as the system reports it (none), the pen's own, then the 3D
+/// mouse's views, keys that need no holding, and every command.
+fn pen_jobs() -> Vec<Option<crate::pen_buttons::PenJob>> {
+    use crate::pen_buttons::PenJob;
+    use crate::space_mouse::{ButtonJob, ButtonKey};
+    let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
+    let keys = [ButtonKey::Esc, ButtonKey::Enter, ButtonKey::Delete, ButtonKey::Tab, ButtonKey::Space].map(ButtonJob::Key);
+    let commands = solidcraft_engine::command_specs().into_iter().map(|spec| ButtonJob::Command(spec.id.into()));
+    [None, Some(PenJob::RightClick), Some(PenJob::Orbit), Some(PenJob::Nothing)]
+        .into_iter()
+        .chain(views.into_iter().chain(keys).chain(commands).map(|job| Some(PenJob::Run(job))))
+        .collect()
+}
+
+/// A pen job as the picker's value and label.
+fn pen_job_entry(app: &SolveApp, job: Option<&crate::pen_buttons::PenJob>) -> (String, String) {
+    use crate::pen_buttons::PenJob;
+    match job {
+        None => ("none".into(), tr!(app, "ui.pen_button_as_reported").to_string()),
+        Some(PenJob::RightClick) => ("right_click".into(), tr!(app, "ui.pen_button_right_click").to_string()),
+        Some(PenJob::Orbit) => ("orbit".into(), tr!(app, "ui.pen_button_orbit").to_string()),
+        Some(PenJob::Nothing) => ("nothing".into(), tr!(app, "ui.3d_mouse_button_nothing").to_string()),
+        Some(PenJob::Run(job)) => (button_job_value(Some(job)), button_job_label(app, false, Some(job))),
+    }
+}
+
+/// A pen button's jobs in its picker's order, with each job's (value, label); without "as
+/// reported" for a button that `has_default`.
+fn pen_job_entries(app: &SolveApp, has_default: bool) -> (Vec<Option<crate::pen_buttons::PenJob>>, Vec<(String, String)>) {
+    let jobs: Vec<_> = pen_jobs().into_iter().filter(|job| job.is_some() || !has_default).collect();
+    let entries = distinct_job_labels(app, jobs.iter().map(|job| pen_job_entry(app, job.as_ref())).collect());
+    (jobs, entries)
+}
+
+/// A pen button's job, picked in the kit's searchable dropdown. `Some` with the new job when one
+/// is picked.
+fn pen_job_picker(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    button: crate::pen_buttons::PenButton,
+    current: Option<&crate::pen_buttons::PenJob>,
+) -> Option<Option<crate::pen_buttons::PenJob>> {
+    // A pen's only side button is a right-click until another job is set: "as reported" would be
+    // the same choice under another name, so it isn't offered.
+    let has_default = crate::pen_buttons::only_side_button(app.pointers.pen_caps()) == Some(button);
+    let (jobs, entries) = pen_job_entries(app, has_default);
+    let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
+    let filter_id = egui::Id::unique(("sc_pen_button_filter", button));
+    let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
+    let id = format!("sc_pen_button_{button:?}");
+    let (current_value, fallback) = pen_job_entry(app, current);
+    let shown = picked_label(&entries, &current_value, || fallback);
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
+    ui.data_mut(|data| data.insert_temp(filter_id, filter));
+    let chosen = chosen?;
+    jobs.into_iter().zip(entries).find_map(|(job, (value, _))| (value == chosen).then_some(job))
 }
 
 /// What the pen and the fingers report, as the app reads them (a platform's own button numbering
@@ -136,6 +254,17 @@ fn button_bits(buttons: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The pen buttons' picker tells the sketch and the solid Fillet apart, as the 3D mouse's does
+    /// (#25978).
+    #[test]
+    fn the_pen_job_picker_tells_commands_with_the_same_label_apart() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = super::pen_job_entries(&app, false);
+        let label = |value: &str| entries.iter().find(|(v, _)| v == value).map(|(_, label)| label.as_str());
+        assert_eq!(label("cmd:sketch.fillet"), Some("Fillet (SKETCH › MODIFY)"));
+        assert_eq!(label("cmd:solid.fillet"), Some("Fillet (MODEL › MODIFY)"));
+    }
+
     #[test]
     fn mouse_pointer_leaves_readings_under_last_pen_sample() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
