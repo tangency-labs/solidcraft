@@ -863,13 +863,14 @@ fn trims_present(b: &Brep, f: crate::topology::FaceId) -> bool {
 /// ([`create_uv_trim_curves`](crate::topology::trimming_tools::create_uv_trim_curves)), in
 /// the pointer pass's face order, with the raise of their edges' and vertices' tolerances held
 /// ([`Kernel::with_held_trim_raise_ref`]), so every test of the check still judges the body's
-/// own tolerances. Returns the faces it built trims for: the pointer pass checks them on a copy
-/// of its own made from this one, as it checks a face without trims, so it builds none of them
-/// again and writes nothing for them on this copy (so the second pass may still be skipped),
-/// and the walk builds none. Without this the pointer pass builds them on a copy of its own,
-/// which it drops, and the walk builds them again on this one. A face whose neighbourhood
-/// passed the check before ([`face_clean`](crate::geom::check_memo::face_clean)) is left to the
-/// check, which skips its tests. A face whose trims cannot all be built (a failed build, a broken link) keeps on the
+/// own tolerances. Returns the faces it built trims for or tried to: the pointer pass checks
+/// them on a copy of its own made from this one, as it checks a face without trims, so it
+/// builds none of the trims built here again and writes nothing for those faces on this copy
+/// (so the second pass may still be skipped), and the walk builds none. Without this the
+/// pointer pass builds them on a copy of its own, which it drops, and the walk builds them
+/// again on this one. A face whose neighbourhood passed the check before
+/// ([`face_clean`](crate::geom::check_memo::face_clean)) is left to the check, which skips its
+/// tests. A face whose trims cannot all be built (a failed build, a broken link) keeps on the
 /// copy those that were, like every other face, and is left to the check: `CheckFace` finds
 /// its trims missing and reports its `UVTrimCurve` test
 /// ([`check_face`](crate::topology::trimming_tools::check_face)), as on a copy nothing was
@@ -1049,8 +1050,8 @@ pub fn curve_assert_valid(
 struct Cx<'a> {
     rep: Rep<'a>,
     keys: &'a dyn Fn(EntityRef) -> ObjectRef,
-    /// The faces whose trims the check built before its passes ([`give_face_trims`]), which
-    /// its `ValidatePointers` checks on a copy.
+    /// The faces whose trims the check built, or tried to, before its passes
+    /// ([`give_face_trims`]), which its `ValidatePointers` checks on a copy.
     given: &'a BTreeSet<FaceId>,
     index: base::Index,
     edge_sets: edge::EdgeSets,
@@ -1820,6 +1821,7 @@ mod tests {
     /// its surface cache, whose trims grow the corner's tolerance over the gap they find; the
     /// check builds those trims before its passes, so its pointer pass checks those faces on a
     /// copy of its own, as it checks a face without trims, and the corner keeps its tolerance.
+    /// `assert_valid`, whose only pointer pass is `AssertValid`'s own, reports it too.
     #[test]
     fn a_check_of_faces_without_trims_reports_a_corner_off_its_edges() {
         let (mut k, mut b) = checked_box(true);
@@ -1845,6 +1847,17 @@ mod tests {
                 c.lines()
             );
         }
+        let naming = b.naming();
+        let recorded = b.geometry_owner_keys().clone();
+        let keys =
+            |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
+        let mut reports = AssertArray::new();
+        assert!(!assert_valid(&mut k, &mut b, Some(&mut reports), 2, true, &keys).unwrap());
+        let lines: Vec<String> = reports.reports().iter().map(report_line).collect();
+        assert!(
+            lines.iter().any(|l| l.contains("Test #61")),
+            "assert_valid: {lines:?}"
+        );
     }
 
     /// #18212: the two edges of face 9 of the `blend.feature_executive` case
