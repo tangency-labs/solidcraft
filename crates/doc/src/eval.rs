@@ -105,6 +105,11 @@ pub struct ModelBody {
     /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
     /// is worked out from, guard direct replacement.
     running_on: Arc<OnceLock<(Body, Arc<kernel::RunningOn>)>>,
+    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
+    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
+    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
+    /// snapshots of this geometry; the body's shape guards direct replacement.
+    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -358,6 +363,7 @@ impl ModelBody {
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
+            blend_edge_lines: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -591,6 +597,18 @@ impl ModelBody {
         let work = || Arc::new(kernel::RunningOn::of(&self.body));
         let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
+    }
+
+    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
+    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
+    /// them. Worked out once and shared by the snapshots of this geometry.
+    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
+        let work = || {
+            let size = self.body.size();
+            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
+        };
+        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
+        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -12185,13 +12203,12 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Vec<kernel::EdgeInfo>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
+    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
     let mut out = Vec::with_capacity(pts.len());
     for (p, ti) in pts.iter().zip(on) {
         let found = seen.entry(ti).or_insert_with(|| {
             let mb = st.bodies.get(ti)?;
-            let size = mb.body.size();
-            Some((mb.body.edges((size * 1e-3).max(1e-3)).ok()?, mb.mesh().bounds()))
+            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
         });
         let Some((edges, bb)) = found else { return Vec::new() };
         let e = edges.iter().min_by(|x, y| {
