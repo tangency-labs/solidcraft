@@ -8316,6 +8316,9 @@ impl Model {
                         let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
                         let mut at = first;
                         loop {
+                            // A fast run's refusal is dropped for the certified run: it need not be
+                            // worded beyond its cause (kernel::rigor::CertifiedRetry).
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
@@ -8365,6 +8368,7 @@ impl Model {
                                     }
                                 })
                             });
+                            drop(retried);
                             let again =
                                 r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
                             match retry.as_ref().filter(|_| again) {
