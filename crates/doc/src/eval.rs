@@ -2231,11 +2231,7 @@ const CHANGE_BYTES: usize = 2 << 30;
 /// A byte budget given in MiB by environment variable `var` (a positive whole number), else
 /// `default`: for trying a larger or smaller cache on a large design without a new build.
 fn budget_from_env(var: &str, default: usize) -> usize {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|mb| *mb > 0)
-        .map_or(default, |mb| mb.saturating_mul(1 << 20))
+    std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|mb| *mb > 0).map_or(default, |mb| mb.saturating_mul(1 << 20))
 }
 
 /// [`CHANGE_BYTES`], or `SOLIDCRAFT_CHANGE_CACHE_MB`.
