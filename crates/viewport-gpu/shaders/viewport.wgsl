@@ -216,6 +216,21 @@ struct TOut {
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
 };
 
+/// Fragment-stage counterpart to `TOut`: omits `@invariant` on `pos` so naga's GLSL backend
+/// does not emit `invariant gl_FragCoord;` (which GLSL < 4.20 and TeraScale OpenGL drivers
+/// reject, #11357), while `TOut` keeps vertex depth invariance intact.
+struct TIn {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) n: vec3<f32>,
+    @location(1) c: vec4<f32>,
+    @location(2) wp: vec3<f32>,
+    @location(3) @interpolate(flat) h: u32,
+    @location(4) v: f32,
+    @location(5) @interpolate(flat) hv: u32,
+    @location(6) @interpolate(flat) turn_at: vec4<f32>,
+    @location(7) @interpolate(flat) turn_along: vec3<f32>,
+};
+
 /// A built triangle's vertex: its value word is an f32's bits, or all ones for none
 /// (`NO_VALUE`).
 @vertex
@@ -307,6 +322,14 @@ struct FOut {
     @location(2) @interpolate(flat) h: u32,
 };
 
+/// Fragment-stage counterpart to `FOut`: omits `@invariant` on `pos` (#11357).
+struct FIn {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rp: vec3<f32>,
+    @location(1) c: vec4<f32>,
+    @location(2) @interpolate(flat) h: u32,
+};
+
 @vertex
 fn vs_tri_inst_flat(
     @location(0) p: vec3<f32>,
@@ -331,12 +354,12 @@ fn vs_tri_inst_flat(
 /// The fragment of a flat-shaded placement as the other triangles' fragments are: its normal
 /// the outward normal of its triangle (toward the eye on a front face, away on a back face, as
 /// the triangles are wound outward).
-fn flat_fragment(i: FOut, front: bool) -> TOut {
+fn flat_fragment(i: FIn, front: bool) -> TIn {
     var n = cross(dpdx(i.rp), dpdy(i.rp));
     let toward = select(u.back.xyz, -i.rp, u.eye.w > 0.5);
     n = n * inverseSqrt(max(dot(n, n), 1e-30));
     if ((dot(n, toward) < 0.0) == front) { n = -n; }
-    var o: TOut;
+    var o: TIn;
     o.pos = i.pos;
     o.n = n;
     o.c = i.c;
@@ -346,7 +369,7 @@ fn flat_fragment(i: FOut, front: bool) -> TOut {
 }
 
 @fragment
-fn fs_solid_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid_flat(i: FIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     let c = solid(t, front);
     return c;
@@ -354,14 +377,14 @@ fn fs_solid_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
 /// `fs_solid_flat` while no section is shown (`solid_whole`).
 @fragment
-fn fs_solid_whole_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid_whole_flat(i: FIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     let c = solid_whole(t, front);
     return c;
 }
 
 @fragment
-fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
+fn fs_solid_cut_flat(i: FIn, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
     var o: CutOut;
     o.depth = pushed(cap_depth(t.wp, t.pos.z));
@@ -390,13 +413,13 @@ fn oit(c: vec4<f32>, z: f32) -> Oit {
 }
 
 @fragment
-fn fs_oit(i: TOut) -> Oit {
+fn fs_oit(i: TIn) -> Oit {
     if (clipped(i.wp)) { discard; }
     return oit(shade(i), i.pos.z);
 }
 
 @fragment
-fn fs_oit_flat(i: FOut, @builtin(front_facing) front: bool) -> Oit {
+fn fs_oit_flat(i: FIn, @builtin(front_facing) front: bool) -> Oit {
     let t = flat_fragment(i, front);
     let o = oit(shade(t), t.pos.z);
     if (clipped(t.wp)) { discard; }
@@ -405,7 +428,7 @@ fn fs_oit_flat(i: FOut, @builtin(front_facing) front: bool) -> Oit {
 
 /// A see-through flat-shaded placement (faded or glass), shaded like `fs_tri`.
 @fragment
-fn fs_tri_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_tri_flat(i: FIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     let c = shade(t);
     if (clipped(t.wp)) { discard; }
@@ -413,7 +436,7 @@ fn fs_tri_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4
 }
 
 @fragment
-fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
+fn fs_ao_depth_flat(i: FIn, @builtin(front_facing) front: bool) -> AoDepth {
     let t = flat_fragment(i, front);
     return opaque_depth(t, front);
 }
@@ -421,14 +444,14 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 
 /// Opaque model surfaces: cut by the section, the inside shows as a hatched cap.
 @fragment
-fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid(i: TIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid(i, front);
     return c;
 }
 
 /// `fs_solid` while no section is shown (`solid_whole`).
 @fragment
-fn fs_solid_whole(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid_whole(i: TIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid_whole(i, front);
     return c;
 }
@@ -437,13 +460,13 @@ fn fs_solid_whole(i: TOut, @builtin(front_facing) front: bool) -> @location(0) v
 /// there is the inside of an open body (a surface body, a solid with faces left out), lit as it
 /// is without a section rather than hatched, since there is no cut face to show.
 @fragment
-fn fs_solid_open(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid_open(i: TIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid(i, true);
     return c;
 }
 
 @fragment
-fn fs_solid_open_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_solid_open_flat(i: FIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     let c = solid(t, true);
     return c;
@@ -458,7 +481,7 @@ struct CutOut {
 /// back faces where the stencil marks it) at the section plane rather than at the far wall, so
 /// the cut face hides what lies inside the body instead of showing it like a pane of glass.
 @fragment
-fn fs_solid_cut(i: TOut, @builtin(front_facing) front: bool) -> CutOut {
+fn fs_solid_cut(i: TIn, @builtin(front_facing) front: bool) -> CutOut {
     var o: CutOut;
     // Derivatives (in `pushed`) first, before the discard.
     o.depth = pushed(cap_depth(i.wp, i.pos.z));
@@ -532,7 +555,7 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
 /// 0), plain in the body's own colour.
-fn cap_color(i: TOut) -> vec4<f32> {
+fn cap_color(i: TIn) -> vec4<f32> {
     if (u.cap.a < 0.5) { return out_color(vec4<f32>(i.c.rgb, 1.0)); }
     var tint = u.cap.rgb;
     var s = u.plane_hatch[min(kept_span(i.wp).k, 5u)].xy;
@@ -550,13 +573,13 @@ fn cap_color(i: TOut) -> vec4<f32> {
 /// comes into what the section keeps steps the stencil, back faces up and front faces down,
 /// leaving whether that point (the cap) is inside a body. The colour is not written.
 @fragment
-fn fs_section_count(i: TOut) -> @location(0) vec4<f32> {
+fn fs_section_count(i: TIn) -> @location(0) vec4<f32> {
     if (!past_entry(kept_span(i.wp))) { discard; }
     return vec4<f32>(0.0);
 }
 
 @fragment
-fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
+fn fs_section_count_flat(i: FIn) -> @location(0) vec4<f32> {
     if (!past_entry(kept_span(i.rp + u.eye.xyz))) { discard; }
     return vec4<f32>(0.0);
 }
@@ -566,19 +589,19 @@ fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
 /// hidden itself, where the material behind the cut reaches past another plane before its far
 /// wall.
 @fragment
-fn fs_section_fill(i: TOut) -> @location(0) vec4<f32> {
+fn fs_section_fill(i: TIn) -> @location(0) vec4<f32> {
     if (!past_entry(kept_span(i.wp))) { discard; }
     return cap_color(i);
 }
 
 @fragment
-fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_section_fill_flat(i: FIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     if (!past_entry(kept_span(t.wp))) { discard; }
     return cap_color(t);
 }
 
-fn solid(i: TOut, front: bool) -> vec4<f32> {
+fn solid(i: TIn, front: bool) -> vec4<f32> {
     // Derivatives first, in uniform control flow (browsers' WGSL compilers reject them after
     // a branch that returns; the whole shader module then fails and nothing is drawn).
     let k = curvature(i);
@@ -592,7 +615,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
 /// that defers shading until it knows which fragment is nearest (Apple's hidden surface removal)
 /// can't do so for a shader that may discard, and then shades every face under a pixel that
 /// passes the depth test when drawn, back faces too, since these pipelines cull none.
-fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
+fn solid_whole(i: TIn, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
@@ -600,7 +623,7 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
 }
 
 /// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
-fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
+fn solid_shaded(i: TIn, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
@@ -638,13 +661,13 @@ struct AoDepth {
 };
 
 @fragment
-fn fs_ao_depth(i: TOut, @builtin(front_facing) front: bool) -> AoDepth {
+fn fs_ao_depth(i: TIn, @builtin(front_facing) front: bool) -> AoDepth {
     return opaque_depth(i, front);
 }
 
 // The virtual ground preserves the viewport background; only contact occlusion is blended.
 @fragment
-fn fs_ground_ao(i: TOut) -> @location(0) vec4<f32> {
+fn fs_ground_ao(i: TIn) -> @location(0) vec4<f32> {
     if (clipped(i.wp)) { discard; }
     return vec4<f32>(0.0, 0.0, 0.0, 1.0 - occlusion(i));
 }
@@ -652,7 +675,7 @@ fn fs_ground_ao(i: TOut) -> @location(0) vec4<f32> {
 /// The AO prepass's depth of an opaque surface's fragment, at its own depth: a section's caps
 /// neither cast nor take occlusion (a cap's depth on a back face behind a kept face would be a
 /// wall in mid-air, darkening the faces beside the cut).
-fn opaque_depth(i: TOut, front: bool) -> AoDepth {
+fn opaque_depth(i: TIn, front: bool) -> AoDepth {
     if (clipped(i.wp) || length(i.n) < 0.5) { discard; }
     let takes = select(0.0, 1.0, front || !sectioned());
     return AoDepth(i.pos.z, bitcast<u32>(i.pos.z), vec4<f32>(normalize(i.n) * 0.5 + 0.5, takes));
@@ -670,7 +693,7 @@ fn fs_ao_term_screen(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32
     let uv = pos.xy / vec2<f32>(textureDimensions(ao_depth));
     let h = u.inv_vp * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
     if (abs(h.w) < 1e-30) { return vec4<f32>(1.0); }
-    var t: TOut;
+    var t: TIn;
     t.pos = vec4<f32>(pos.xy, z, 1.0);
     t.n = normal.xyz * 2.0 - 1.0;
     t.wp = h.xyz / h.w;
@@ -732,7 +755,7 @@ fn ao_turn(pos: vec2<f32>) -> f32 {
 
 /// The lit pass's occlusion: the blurred term where this point falls in the map, whatever the
 /// window's viewport offset and supersampling.
-fn occlusion(i: TOut) -> f32 {
+fn occlusion(i: TIn) -> f32 {
     let size = vec2<i32>(textureDimensions(ao_map));
     // The maps are 1 × 1 stand-ins until a frame draws into them (the product preview draws no
     // prepass, and AO off releases them): they tell nothing, so leave the surface unoccluded.
@@ -747,7 +770,7 @@ fn occlusion(i: TOut) -> f32 {
 // Projecting the sample and a point one radius toward the eye supplies a depth range in both
 // orthographic and perspective views; distant foreground geometry cannot cast a dark halo onto
 // a background surface.
-fn occlusion_term(i: TOut) -> f32 {
+fn occlusion_term(i: TIn) -> f32 {
     let radius = u.ao.x;
     if (radius <= 0.0 || length(i.n) < 0.5) { return 1.0; }
     var n = normalize(i.n);
@@ -800,7 +823,7 @@ fn occlusion_term(i: TOut) -> f32 {
 }
 
 /// How fast the normal turns across the pixel (per mm).
-fn curvature(i: TOut) -> f32 {
+fn curvature(i: TIn) -> f32 {
     let nn = normalize(i.n);
     let kx = length(dpdx(nn)) / max(length(dpdx(i.wp)), 1e-6);
     let ky = length(dpdy(nn)) / max(length(dpdy(i.wp)), 1e-6);
@@ -809,7 +832,7 @@ fn curvature(i: TOut) -> f32 {
 
 /// Surface analysis colours: zebra stripes, draft angle bands, curvature map (`k`: the
 /// surface's curvature here, worked out by the caller).
-fn analysis(i: TOut, k: f32) -> vec4<f32> {
+fn analysis(i: TIn, k: f32) -> vec4<f32> {
     let v = normalize(u.back.xyz);
     var n = normalize(i.n);
     if (dot(n, v) < 0.0) { n = -n; }
@@ -889,19 +912,19 @@ fn ramp(t: f32) -> vec3<f32> {
 
 /// A "bad" analysis face (negative draft, blocked): with the stripes on (colour vision modes), the
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
-fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
+fn stripe(i: TIn, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
     let h = fract((i.pos.x + i.pos.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
 }
 
 @fragment
-fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
+fn fs_tri(i: TIn) -> @location(0) vec4<f32> {
     if (clipped(i.wp)) { discard; }
     return shade(i);
 }
 
-fn hover_color(i: TOut) -> vec4<f32> {
+fn hover_color(i: TIn) -> vec4<f32> {
     if (clipped(i.wp)) { discard; }
     // An opaque body keeps its finish under the hover; a faded or see-through one stays plain.
     return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99);
@@ -909,19 +932,19 @@ fn hover_color(i: TOut) -> vec4<f32> {
 
 /// A hovered body or face, lit over the model in a lifted colour.
 @fragment
-fn fs_hl_hover(i: TOut) -> @location(0) vec4<f32> {
+fn fs_hl_hover(i: TIn) -> @location(0) vec4<f32> {
     return hover_color(i);
 }
 
 @fragment
-fn fs_hl_hover_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_hl_hover_flat(i: FIn, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     return hover_color(t);
 }
 
 /// A whole selected body, lit over the model from its own plan triangles in the selection colour.
 @fragment
-fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
+fn fs_hl_selected(i: TIn) -> @location(0) vec4<f32> {
     if (clipped(i.wp)) { discard; }
     // The selection colour stays flat and plain, so it reads the same on every finish.
     return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
@@ -929,12 +952,12 @@ fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
 
 /// Reference planes: shaded like `fs_tri`, but never cut by the section plane.
 @fragment
-fn fs_tri_all(i: TOut) -> @location(0) vec4<f32> {
+fn fs_tri_all(i: TIn) -> @location(0) vec4<f32> {
     return shade(i);
 }
 
 /// See-through, faded and reference faces: lit as before, without a material finish.
-fn shade(i: TOut) -> vec4<f32> {
+fn shade(i: TIn) -> vec4<f32> {
     return lit_color(i, 1.0, i.c, false);
 }
 
@@ -969,7 +992,7 @@ fn product_light_sample(k: u32, p: vec3<f32>) -> mat2x3<f32> {
 }
 
 /// An opaque face, with its material finish where the viewport shows them.
-fn lit(i: TOut, visibility: f32) -> vec4<f32> {
+fn lit(i: TIn, visibility: f32) -> vec4<f32> {
     return lit_color(i, visibility, i.c, true);
 }
 
@@ -1197,7 +1220,7 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// eye is lit the same from any orbit angle. Ambient occlusion (`visibility`) shades the diffuse
 /// light and, by Lagarde's approximation, the specular (Filament). Khronos PBR Neutral, then
 /// encoded as `lit_color` does.
-fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
+fn finished(i: TIn, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
     let pbr = (i.h >> 24u) != 0u;
     let metallic = select(0.0, f32((i.h >> 8u) & 255u) / 255.0, pbr);
     let satin = select(0.5, f32((i.h >> 16u) & 255u) / 255.0, pbr);
@@ -1242,7 +1265,7 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
 /// [`lit`] in a colour of its own: a whole highlighted body is lit in its colour lifted by the
 /// hover amount, or in the selection colour, from the model's own plan triangles. `finish`: an
 /// opaque face, which takes its material finish (`finished`) where the viewport shows them.
-fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f32> {
+fn lit_color(i: TIn, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f32> {
     // A zero normal marks flat colour (selection fills, translucent planes).
     if (length(i.n) < 0.5) {
         return out_color(base);
