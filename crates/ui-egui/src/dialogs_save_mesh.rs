@@ -796,17 +796,21 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     Ok(())
 }
 
-/// Run `file.save_mesh` into `path` and report what happened.
-fn save(app: &mut SolveApp, mut params: Value, path: &str) {
+/// Queue the mesh export after the save picker has returned its destination.
+fn save(app: &mut SolveApp, params: Value, path: &str) {
     // Runs from the file picker's answer, outside the frame's language scope.
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    params["path"] = json!(path);
-    let Ok(result) = app.run("file.save_mesh", params) else { return };
-    report(app, &result);
+    let Value::Object(options) = params else { return };
+    let mut request = crate::file_load::Request::new(path, crate::file_load::Kind::ExportMesh);
+    request.options = options;
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = crate::file_load::queue(app, request);
+    #[cfg(target_arch = "wasm32")]
+    let _ = crate::file_load::begin_request(app, request);
 }
 
 /// The status line after a save or a send.
-fn report(app: &mut SolveApp, result: &Value) {
+pub(crate) fn report(app: &mut SolveApp, result: &Value) {
     let path = crate::display_user_path(result.get("path").and_then(Value::as_str).unwrap_or_default());
     let skipped = result.get("skipped").and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     // Bodies left out of the file: said plainly, naming each one, in a warning that stays until it is dismissed.
@@ -852,6 +856,64 @@ fn report(app: &mut SolveApp, result: &Value) {
 mod tests {
     use super::*;
     use solidcraft_engine::Sel;
+
+    #[test]
+    fn save_as_mesh_can_draw_frames_while_the_export_worker_is_held() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Base"})).unwrap();
+        let before = h.app.session.doc.clone();
+        let out = h.dir.join("worker.stl");
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+
+        let mut params = json!({"quality": "finest", "bodies": ["Base"]});
+        save(&mut h.app, params.clone(), &out.to_string_lossy());
+        assert!(h.app.file_load.busy(), "the picked file starts a background export");
+        let worker = started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_ne!(worker, std::thread::current().id());
+        h.frames(3);
+        assert!(h.app.file_load.busy());
+        assert!(!out.exists(), "the worker has yet to write the mesh");
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+
+        release.send(()).unwrap();
+        h.settle();
+        assert!(h.app.file_load.idle());
+        let bytes = std::fs::read(out).unwrap();
+        let facets = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 84 + 50 * facets);
+        assert!(facets >= 12);
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before));
+
+        // Finest can subdivide planar faces. Compare the complete file with the engine's direct export.
+        let direct = h.dir.join("direct");
+        std::fs::create_dir(&direct).unwrap();
+        let direct = direct.join("worker.stl");
+        params["path"] = json!(direct);
+        h.app.session.execute("file.save_mesh", &params).unwrap();
+        assert_eq!(bytes, std::fs::read(direct).unwrap());
+    }
+
+    #[test]
+    fn cancelling_save_as_mesh_keeps_an_existing_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let out = h.dir.join("existing.stl");
+        std::fs::write(&out, b"existing file").unwrap();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+
+        save(&mut h.app, json!({"quality": "finest"}), &out.to_string_lossy());
+        started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        h.app.file_load.cancel();
+        release.send(()).unwrap();
+        h.settle();
+
+        assert!(h.app.file_load.idle());
+        assert_eq!(std::fs::read(out).unwrap(), b"existing file");
+    }
 
     #[test]
     fn without_a_program_dialog_send_to_slicer_is_unavailable_and_starts_nothing() {

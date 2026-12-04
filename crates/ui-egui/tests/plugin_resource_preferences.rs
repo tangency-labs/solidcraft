@@ -1,6 +1,5 @@
 //! Exercise the visible plugin ceiling fields and rasterise their actual egui meshes.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use egui::{ColorImage, Event, Key, Modifiers, PointerButton, TextureId};
 use serde_json::json;

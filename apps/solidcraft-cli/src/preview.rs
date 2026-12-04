@@ -161,6 +161,78 @@ fn assign(s: &mut Session, look: &BodyLook) -> Result<(), String> {
     s.execute("appearance.assign", &params).map(|_| ()).map_err(|e| format!("drawing `{name}`: {e}"))
 }
 
+/// A name in the design that is not a body's own: a component or one of its placements, and the
+/// bodies it draws. `parts.insert` and `file.insert_step` give a name to a *component*; the body
+/// inside it answers to a generated name (`Body1`), which the script asking for the picture has
+/// no way to know, and with several inserted parts not even a stable one.
+struct Part {
+    name: String,
+    bodies: Vec<String>,
+}
+
+/// The bodies a component draws: its own, plus those of every component placed under it. An
+/// imported STEP assembly names a component with no bodies of its own; its parts sit in the
+/// subcomponents below it. Each component is walked once: the same component can be placed twice
+/// under one parent, and a component placed under itself would otherwise never end.
+fn component_bodies(components: &[&Value], id: u64) -> Vec<String> {
+    let find = |wanted: u64| components.iter().find(|c| c.get("id").and_then(Value::as_u64) == Some(wanted));
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut below = vec![id];
+    while let Some(next) = below.pop() {
+        if !seen.insert(next) {
+            continue;
+        }
+        let Some(c) = find(next) else { continue };
+        for body in c.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !out.iter().any(|b| b.as_str() == body) {
+                out.push(body.to_owned());
+            }
+        }
+        // A child entry is a placement, which says what it places, or with `compact` an id.
+        below.extend(
+            c.get("children")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|child| child.get("component").and_then(Value::as_u64).or_else(|| child.as_u64())),
+        );
+    }
+    out
+}
+
+/// Every part and placement the design has, with the bodies each draws, by `component.list`. The
+/// design itself (id 0) is left out: naming it would ask to draw everything solid.
+fn named_parts(s: &mut Session) -> Vec<Part> {
+    let Ok(reply) = s.execute("component.list", &json!({})) else { return Vec::new() };
+    let components: Vec<&Value> = reply.get("components").and_then(Value::as_array).into_iter().flatten().collect();
+    let mut out = Vec::new();
+    for c in components.iter().filter(|c| c.get("id").and_then(Value::as_u64).is_some_and(|id| id != 0)) {
+        let Some(id) = c.get("id").and_then(Value::as_u64) else { continue };
+        let bodies = component_bodies(&components, id);
+        if bodies.is_empty() {
+            continue;
+        }
+        // A placement's name means the same bodies: an appearance is on the component's bodies, so
+        // every copy of the part is drawn the same way.
+        let names = std::iter::once(c.get("name").and_then(Value::as_str))
+            .chain(c.get("occurrences").and_then(Value::as_array).into_iter().flatten().map(|o| o.get("name").and_then(Value::as_str)));
+        for name in names.flatten() {
+            out.push(Part { name: name.to_owned(), bodies: bodies.clone() });
+        }
+    }
+    out
+}
+
+/// What else a `--tool` could name, for an error that says what the design has.
+fn part_list(parts: &[Part]) -> String {
+    if parts.is_empty() {
+        return "no part or placement is named".to_owned();
+    }
+    let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+    format!("or name a part or placement: {}", names.join(", "))
+}
+
 /// The design's bodies, named, for an error message.
 fn body_list(s: &Session) -> String {
     let names = body_names(s);
@@ -176,16 +248,37 @@ pub fn apply(s: &mut Session, bodies: &[&str], tools: &[&str], section: Option<&
     let section = section.map(parse_section).transpose()?;
     if !tools.is_empty() {
         let names = body_names(s);
+        let parts = named_parts(s);
+        // What is drawn solid: every body a `--tool` names, whether it names it directly or
+        // names the part or placement that holds it.
+        let mut solid: Vec<String> = Vec::new();
+        let mut add = |bodies: &[String]| {
+            for b in bodies {
+                if !solid.iter().any(|x| x == b) {
+                    solid.push(b.clone());
+                }
+            }
+        };
         for t in tools {
-            if !names.iter().any(|b| b == t) {
-                return Err(format!("--tool: no body `{t}` in the design (it has {})", body_list(s)));
+            if names.iter().any(|b| b == t) {
+                add(&[t.to_string()]);
+                continue;
+            }
+            // A part's name is not unique: `component.create` and `component.rename` take a name
+            // another part already has, so a name that matches several parts draws them all.
+            let named: Vec<&Part> = parts.iter().filter(|p| p.name == *t).collect();
+            if named.is_empty() {
+                return Err(format!("--tool: no body `{t}` in the design (it has {}; {})", body_list(s), part_list(&parts)));
+            }
+            for part in named {
+                add(&part.bodies);
             }
         }
         // Everything but the tool see-through, in the colour it already has, so the tool reads
         // against the material it meets. Bodies that share a colour are assigned together: a
         // design of many bodies then costs a command or two rather than one for each.
         let mut around: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-        for name in names.iter().filter(|n| !tools.contains(&n.as_str())) {
+        for name in names.iter().filter(|n| !solid.iter().any(|b| b == *n)) {
             around.entry(current_look(s, name)?.0).or_default().push(name.clone());
         }
         for (hex, sharing_it) in around {
@@ -193,7 +286,7 @@ pub fn apply(s: &mut Session, bodies: &[&str], tools: &[&str], section: Option<&
             s.execute("appearance.assign", &params).map_err(|e| format!("--tool: {e}"))?;
         }
         // Then the tool itself, solid in the tool colour.
-        let params = json!({"bodies": tools, "color": TOOL_COLOR, "opacity": 1.0});
+        let params = json!({"bodies": solid, "color": TOOL_COLOR, "opacity": 1.0});
         s.execute("appearance.assign", &params).map_err(|e| format!("--tool: {e}"))?;
     }
     for look in &looks {

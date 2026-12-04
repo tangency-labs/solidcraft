@@ -16,8 +16,9 @@
 //! Ctrl+V pastes (one value over a range fills it), Ctrl+D fills the top row down, Delete and
 //! Backspace clear, Ctrl+A selects everything.
 //!
-//! Rows have one fixed height ([`table_row_height`]) and only the rows on screen are built,
-//! with one spacer above and one below, so a grid of 10,000 rows costs what its visible rows do.
+//! Rows have one fixed height ([`crate::table_row_height`], or [`crate::compact_table_row_height`]
+//! with [`Grid::compact`]) and only the rows on screen are built, with one spacer above and one
+//! below, so a grid of 10,000 rows costs what its visible rows do.
 
 use std::borrow::Cow;
 
@@ -26,7 +27,7 @@ use egui::{Event, Key, Response, Ui, vec2};
 use solidcraft_theme::Tokens;
 
 use super::grid_tsv::{read_tsv, write_tsv};
-use super::metrics::table_row_height;
+use super::metrics::TableDensity;
 use super::{Column, Table, table_custom};
 
 /// What a cell holds, which decides how it is drawn, edited and pasted into.
@@ -358,6 +359,7 @@ pub struct Grid<'a> {
     empty: &'a str,
     resize: Option<egui::Id>,
     filter: Option<&'a dyn Fn(usize) -> bool>,
+    density: TableDensity,
 }
 
 fn focus_id(state: egui::Id) -> egui::Id {
@@ -413,7 +415,21 @@ impl<'a> Grid<'a> {
     /// A grid whose state and handles go by `id` (as [`table_custom`]'s: its rows publish
     /// `dialog:table:{id}:{row key}`, and each cell `grid:{id}:{row key}:{column key}`).
     pub fn new(id: &'a str) -> Self {
-        Grid { id, state: None, empty: "", resize: None, filter: None }
+        Grid { id, state: None, empty: "", resize: None, filter: None, density: TableDensity::Regular }
+    }
+
+    /// Use denser rows ([`crate::compact_table_row_height`]) for long lists, dropping the extra
+    /// `space_8` from row height and matching cell padding. Regular grids stay unchanged unless
+    /// opted in. When embedded via [`Grid::show_in`], the outer [`Table`]'s density applies.
+    pub fn compact(mut self) -> Self {
+        self.density = TableDensity::Compact;
+        self
+    }
+
+    /// Set the grid's row density (`Regular` or `Compact`).
+    pub fn density(mut self, density: TableDensity) -> Self {
+        self.density = density;
+        self
     }
 
     /// Where the grid keeps its view state when not under [`Grid::state_of`] its id: a window
@@ -551,7 +567,7 @@ impl<'a> Grid<'a> {
             if target.has_focus() {
                 ui.memory_mut(|m| m.set_focus_lock_filter(focus, KEYS_STAY));
             }
-            let height = table_row_height();
+            let height = table.row_height();
             let top = ui.cursor().top();
             let clip = ui.clip_rect();
             let rows = shown.len();
@@ -625,9 +641,13 @@ impl<'a> Grid<'a> {
                 }
             }
         };
+        let density = self.density;
         match table {
             Some(table) => draw(ui, table),
-            None => table_custom(ui, id, &layout, self.empty, draw),
+            None => table_custom(ui, id, &layout, self.empty, |ui, table| {
+                table.density(density);
+                draw(ui, table);
+            }),
         }
         pointer(ui, &mut state, source, &shown, &columns, &cells, clicks, &mut out);
         if !source.cell_ranges() {
@@ -841,9 +861,10 @@ fn draw_cell<S: GridSource>(
         _ => source.draw(ui, cell.source_row, col),
     };
     if drawn.is_none() {
-        let inset = t.form_inset;
+        let inset = super::table::cell_inset(ui);
+        let control_height = super::table::cell_control_height(ui);
         if kind.types() {
-            ui.painter().rect_filled(rect.shrink2(vec2(0.0, (rect.height() - t.control_height).max(0.0) / 2.0)), t.control_radius, t.input_fill());
+            ui.painter().rect_filled(rect.shrink2(vec2(0.0, (rect.height() - control_height).max(0.0) / 2.0)), t.control_radius, t.input_fill());
         }
         let ink = if error {
             t.form_error
@@ -917,8 +938,9 @@ fn cell_name(cell: &Cell<'_>) -> String {
 /// The character a click at `pos` lands before, in a cell showing `text` from `rect`'s left inset.
 fn caret_at(ui: &Ui, text: &str, rect: egui::Rect, pos: egui::Pos2) -> usize {
     let t = Tokens::get();
+    let inset = super::table::cell_inset(ui);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::monospace(t.font_label), t.form_ink);
-    galley.cursor_from_pos(vec2(pos.x - rect.left() - t.form_inset, galley.size().y / 2.0)).index.0
+    galley.cursor_from_pos(vec2(pos.x - rect.left() - inset, galley.size().y / 2.0)).index.0
 }
 
 /// Hand back one cell's value as a gesture of its own (a dropdown pick, a check), unless the

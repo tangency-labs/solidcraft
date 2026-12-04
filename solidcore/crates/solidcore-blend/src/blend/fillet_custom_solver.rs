@@ -329,6 +329,49 @@ pub(crate) fn surface_global_point_solve(
         .collect()
 }
 
+/// The single 3D surface foot among `sols`, collapsing multiple UV solutions that represent the
+/// same point on a periodic seam of `surface` (parameters differing only by full periods of
+/// `domain` in periodic directions, evaluating to the same 3D point within [`EFF_ZERO`]).
+/// Returns `Ok(None)` when `sols` is empty or contains genuinely distinct 3D feet.
+///
+/// # Errors
+/// Those of [`Surface::evaluate_point`].
+pub(crate) fn unique_surface_foot(
+    k: &Kernel,
+    surface: &Surface,
+    periodic: [i32; 2],
+    domain: &Extent2d,
+    sols: &[Point2],
+) -> Result<Option<Point2>> {
+    let Some((&first, rest)) = sols.split_first() else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(first));
+    }
+    if periodic[0] == 0 && periodic[1] == 0 {
+        return Ok(None);
+    }
+    let du = domain.max().x - domain.min().x;
+    let dv = domain.max().y - domain.min().y;
+    let u_periodic = periodic[0] != 0 && du.is_finite() && du > 0.0;
+    let v_periodic = periodic[1] != 0 && dv.is_finite() && dv > 0.0;
+    let u_tol = crate::math::EFF_ZERO * (1.0 + du.abs());
+    let v_tol = crate::math::EFF_ZERO * (1.0 + dv.abs());
+    let p0 = surface.evaluate_point(k, first)?;
+    for &s in rest {
+        let dx = (s.x - first.x).abs();
+        let dy = (s.y - first.y).abs();
+        let u_same = dx <= crate::math::EFF_ZERO || (u_periodic && (dx - du).abs() <= u_tol);
+        let v_same = dy <= crate::math::EFF_ZERO || (v_periodic && (dy - dv).abs() <= v_tol);
+        let dist = surface.evaluate_point(k, s)?.distance(p0);
+        if !u_same || !v_same || !dist.is_finite() || dist > crate::math::EFF_ZERO {
+            return Ok(None);
+        }
+    }
+    Ok(Some(first))
+}
+
 /// The B-rep and face owning a base surface: `GetOwner()` of a face's surface.
 pub(crate) fn face_owner(brep: Option<&mut Brep>, base: SurfaceId) -> Option<(&mut Brep, FaceId)> {
     match (brep, base) {
@@ -725,15 +768,23 @@ fn initial_setup(
         uv2 = guess2;
         fillet_edge = Some((curve, t));
     } else {
+        let base2_domain = base2.natural_uv_domain_with_nurb(k)?;
         let sols = surface_global_point_solve(
             k,
             base2,
             face_owner(brep, surface2.base_id),
-            &base2.natural_uv_domain_with_nurb(k)?,
+            &base2_domain,
             pnt,
             EFF_ZERO_SQ,
         )?;
-        let [sol] = *sols.as_slice() else {
+        let Some(sol) = unique_surface_foot(
+            k,
+            base2,
+            surface2.surface.is_periodic(),
+            &base2_domain,
+            &sols,
+        )?
+        else {
             return Err(SolidError::blend_trace(
                 op,
                 TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
@@ -2628,5 +2679,50 @@ mod tests {
         // no match: next two parameters
         let off = surface_offset(&mut np, &load, 1, SurfaceId::Free(9), OP).expect("off");
         assert_eq!((off, np), (2, 4));
+    }
+
+    /// Two global-solve feet on opposite ends of a periodic surface's seam represent one 3D foot
+    /// and collapse cleanly; genuinely distinct 3D feet stay rejected (`None`).
+    #[test]
+    fn unique_surface_foot_collapses_periodic_seam_feet_only() {
+        let mut k = Kernel::default();
+        let cyl = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            5.0,
+            10.0,
+        )
+        .unwrap();
+        let surf = cyl
+            .faces()
+            .ids()
+            .filter_map(|f| crate::topology::face::p2::surface(&cyl, f).ok().flatten())
+            .find(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid_v = 0.5 * (dom.min().y + dom.max().y);
+        let seam_feet = [
+            Point2::new(dom.min().x, mid_v),
+            Point2::new(dom.max().x, mid_v),
+        ];
+        // Same 3D seam point on a u-periodic cylinder collapses to the first foot.
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 0], &dom, &seam_feet).unwrap(),
+            Some(seam_feet[0])
+        );
+        // Non-periodic flag refuses multiple solutions even if 3D points match.
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [0, 0], &dom, &seam_feet).unwrap(),
+            None
+        );
+        // Distinct 3D points on opposite sides of the cylinder are never collapsed.
+        let mid_u = 0.5 * (dom.min().x + dom.max().x);
+        let distinct = [Point2::new(dom.min().x, mid_v), Point2::new(mid_u, mid_v)];
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 0], &dom, &distinct).unwrap(),
+            None
+        );
     }
 }

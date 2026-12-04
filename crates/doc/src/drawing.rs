@@ -80,6 +80,7 @@ pub mod dimension;
 pub mod fields;
 mod fill;
 pub mod fold;
+pub mod gdt;
 pub mod hardware_callout;
 pub mod hatch;
 pub mod hole_callout;
@@ -221,6 +222,15 @@ pub struct Drawing {
     /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub placed_symbols: ById<PlacedSymbol>,
+    /// ISO or ASME for its GD&T, once chosen ([`Drawing::gdt_standard_in_use`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdt_standard: Option<solidcraft_geom::gdt::Standard>,
+    /// Its feature control frames, by id ([`gdt`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub feature_frames: ById<gdt::FeatureFrame>,
+    /// Its datum features, by id ([`gdt`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub datum_features: ById<gdt::DatumFeature>,
     /// Behind an `Arc` as the sheets are, so an undo step shares it while it doesn't change.
     #[serde(default, skip_serializing_if = "no_revisions")]
     pub revisions: Arc<RevisionRecord>,
@@ -271,6 +281,9 @@ const RECORD_FIELDS: &[&str] = &[
     "centre_lines",
     "symbols",
     "placed_symbols",
+    "gdt_standard",
+    "feature_frames",
+    "datum_features",
     "revisions",
     // Where image files, placements and logos are set aside (`image::set_aside`).
     "image_files",
@@ -431,6 +444,10 @@ pub struct OnSheet {
     pub fills: Vec<u64>,
     /// The symbols placed on it and in its views.
     pub placed_symbols: Vec<u64>,
+    /// The feature control frames in its views.
+    pub feature_frames: Vec<u64>,
+    /// The datum features in its views.
+    pub datum_features: Vec<u64>,
 }
 
 impl OnSheet {
@@ -448,6 +465,8 @@ impl OnSheet {
             && self.sketches.is_empty()
             && self.fills.is_empty()
             && self.placed_symbols.is_empty()
+            && self.feature_frames.is_empty()
+            && self.datum_features.is_empty()
     }
 }
 
@@ -508,6 +527,9 @@ impl Drawing {
             centre_lines: ById::default(),
             symbols: ById::default(),
             placed_symbols: ById::default(),
+            gdt_standard: None,
+            feature_frames: ById::default(),
+            datum_features: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
             load_warnings: Vec::new(),
@@ -680,6 +702,8 @@ impl Drawing {
         d.patterns.sort_by_key(|record| record.id);
         d.symbols.put_in_order();
         d.placed_symbols.put_in_order();
+        d.feature_frames.put_in_order();
+        d.datum_features.put_in_order();
         d.validate().map_err(damaged)?;
         for index in 0..d.sketches.len() {
             let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
@@ -767,6 +791,8 @@ impl Drawing {
             || self.notes.by_id(id).is_some()
             || self.placed_symbols.by_id(id).is_some()
             || self.sheet_images.by_id(id).is_some()
+            || self.feature_frames.by_id(id).is_some()
+            || self.datum_features.by_id(id).is_some()
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.
@@ -802,6 +828,8 @@ impl Drawing {
         sketches.sort_unstable();
         let mut fills: Vec<u64> = self.fills.iter().filter(|fill| sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
         fills.sort_unstable();
+        let feature_frames = self.feature_frames.iter().filter(|f| views.binary_search(&f.view).is_ok()).map(|f| f.id).collect();
+        let datum_features = self.datum_features.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
         OnSheet {
             views,
             dimensions,
@@ -815,6 +843,8 @@ impl Drawing {
             sketches,
             fills,
             placed_symbols,
+            feature_frames,
+            datum_features,
         }
     }
 
@@ -842,6 +872,10 @@ impl Drawing {
         self.tables.retain(|t| objects.tables.binary_search(&t.id).is_err());
         self.notes.retain(|n| objects.notes.binary_search(&n.id).is_err());
         self.placed_symbols.retain(|p| objects.placed_symbols.binary_search(&p.id).is_err());
+        // A frame or a datum on a dimension goes with it, as an annotation in a view goes with the view.
+        let on_gone = |c: &gdt::Controls| c.dimension().is_some_and(|d| objects.dimensions.binary_search(&d).is_ok());
+        self.feature_frames.retain(|f| objects.feature_frames.binary_search(&f.id).is_err() && !on_gone(&f.controls));
+        self.datum_features.retain(|d| objects.datum_features.binary_search(&d.id).is_err() && !on_gone(&d.controls));
         // A balloon outlives the list it named, and goes back to the lists it could read.
         for balloon in self.balloons.iter_mut() {
             if balloon.parts_list.is_some_and(|list| objects.tables.binary_search(&list).is_ok()) {
@@ -889,6 +923,8 @@ impl Drawing {
             .chain(self.centre_lines.iter().map(|line| line.id))
             .chain(self.symbols.iter().map(|s| s.id))
             .chain(self.placed_symbols.iter().map(|p| p.id))
+            .chain(self.feature_frames.iter().map(|f| f.id))
+            .chain(self.datum_features.iter().map(|d| d.id))
             .chain(self.revisions.ids())
             .chain(self.sketches.iter().map(|s| s.id))
             .chain(self.fills.iter().map(|fill| fill.id))
@@ -946,6 +982,7 @@ impl Drawing {
         self.check_notes()?;
         self.check_symbols()?;
         self.check_placed_symbols()?;
+        self.check_gdt()?;
         fill::check_drawing(self)
     }
 
@@ -1248,6 +1285,12 @@ struct DrawingWire<'a> {
     #[serde(default)]
     placed_symbols: ById<PlacedSymbol>,
     #[serde(default)]
+    gdt_standard: Option<solidcraft_geom::gdt::Standard>,
+    #[serde(default)]
+    feature_frames: ById<gdt::FeatureFrame>,
+    #[serde(default)]
+    datum_features: ById<gdt::DatumFeature>,
+    #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
     sketches: Vec<Arc<SheetSketch>>,
@@ -1291,6 +1334,9 @@ impl DrawingWire<'_> {
             centre_lines: self.centre_lines,
             symbols: self.symbols,
             placed_symbols: self.placed_symbols,
+            gdt_standard: self.gdt_standard,
+            feature_frames: self.feature_frames,
+            datum_features: self.datum_features,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,

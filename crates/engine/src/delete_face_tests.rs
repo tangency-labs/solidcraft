@@ -142,3 +142,81 @@ fn a_stale_name_deletes_nothing_when_the_point_holds_no_face_or_several() {
         assert!(volume(&mut s, "B") < 24000.0 - 1.0, "{point:?}: the fillet stays");
     }
 }
+
+/// A 60 x 40 x 10 plate with a blind hole, r3 and 5 deep from the top at (30, 20), and a point on
+/// the hole's wall. The wall alone leaves the floor with no edge, so the plain heal refuses it.
+fn blind_hole() -> (Session, Value) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 20, 5], "radius": 3, "height": 6, "body_name": "Drill"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Drill"], "operation": "cut"}));
+    assert!(volume(&mut s, "Plate") < 24000.0 - 100.0);
+    (s, json!([[33, 20, 7.5]]))
+}
+
+fn faces(s: &Session, body: &str) -> usize {
+    s.model.state().body(body).map_or(0, |b| b.body.face_count())
+}
+
+/// The wall alone deletes the floor it closes in too: the plate heals whole, the model names the
+/// face it added (no warning stays on the feature), and one undo puts the hole back.
+#[test]
+fn a_blind_holes_wall_alone_takes_its_floor_and_says_so() {
+    let (mut s, wall) = blind_hole();
+    let holed = volume(&mut s, "Plate");
+    let r = run(&mut s, "face.delete", json!({"faces": wall, "body": "Plate"}));
+    assert!((volume(&mut s, "Plate") - 24000.0).abs() < 1e-3 * 24000.0, "{}", volume(&mut s, "Plate"));
+    assert_eq!(faces(&s, "Plate"), 6);
+    let id = r["feature"].as_u64().unwrap();
+    let grown = s.model.result(id).and_then(|r| r.state.grown_faces(id).cloned()).expect("the floor went too");
+    assert_eq!((grown.body.as_str(), grown.faces.len()), ("Plate", 1));
+    assert_eq!(grown.notice(), "Delete Face: also removed 1 face (the face closed in by the pick)");
+    assert!(r.get("warning").is_none_or(Value::is_null), "no lasting warning on the feature: {r}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s, "Plate") - holed).abs() < 1e-6 * holed, "one undo step");
+}
+
+/// A Delete Face saved before growth (no `grow` in its JSON) keeps the plain refusal, and an edit
+/// that names no `grow` keeps it off.
+#[test]
+fn a_delete_face_saved_without_grow_stays_refused() {
+    let (mut s, wall) = blind_hole();
+    let plain = s.execute("face.delete", &json!({"faces": wall, "body": "Plate", "grow": false})).unwrap_err().to_string();
+    run(&mut s, "face.delete", json!({"faces": wall, "body": "Plate"}));
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    let f = s.doc_mut().feature_mut(id).unwrap();
+    let mut saved = serde_json::to_value(&f.kind).unwrap();
+    assert_eq!(saved["grow"], json!(true), "{saved}");
+    saved.as_object_mut().unwrap().remove("grow");
+    f.kind = serde_json::from_value(saved).unwrap();
+    s.refresh();
+    let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(!error.is_empty() && plain.contains(&error), "{error} / {plain}");
+    assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
+    let edit = json!({"feature": id, "command": "face.delete", "params": {"faces": wall, "body": "Plate"}});
+    assert!(s.execute("timeline.redefine", &edit).is_err(), "an edit keeps growth off");
+    assert!(matches!(s.doc.feature(id).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::DeleteFace { grow: false, .. })));
+}
+
+/// The Delete key on the wall grows the same way, and its reply carries the note.
+#[test]
+fn deleting_a_blind_holes_wall_from_the_selection_takes_its_floor() {
+    let (mut s, _) = blind_hole();
+    let r = run(&mut s, "selection.delete", json!({"items": [{"type": "face", "body": "Plate", "index": 0, "point": [33, 20, 7.5]}]}));
+    assert!((volume(&mut s, "Plate") - 24000.0).abs() < 1e-3 * 24000.0, "{}", volume(&mut s, "Plate"));
+    assert_eq!(r["warnings"], json!(["Delete Face: also removed 1 face (the face closed in by the pick)"]), "{r}");
+}
+
+/// A pick that heals on its own deletes nothing more and says nothing of it.
+#[test]
+fn a_pick_that_heals_alone_adds_no_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [25, 15, -1], "radius": 4, "height": 12, "body_name": "Drill"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Drill"], "operation": "cut"}));
+    let r = run(&mut s, "face.delete", json!({"faces": [[29, 15, 5]], "body": "Plate"}));
+    assert!((volume(&mut s, "Plate") - 15000.0).abs() < 1e-3 * 15000.0);
+    assert!(r.get("warning").is_none_or(Value::is_null), "{r}");
+    let id = r["feature"].as_u64().unwrap();
+    assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
+}
