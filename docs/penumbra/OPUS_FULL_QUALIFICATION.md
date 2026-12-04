@@ -598,6 +598,28 @@ oblique-bond diagnostic outputs were unchanged.
 
 ![Independent native effects from GGX alpha and complex index in a synthetic bond](gallery/optical-contact-explicit-conductors.png)
 
+### Native final tiled ImageHost execution
+
+A separately registered native final ImageHost now processes one bounded
+film tile at a time, keeping GPU geometry and pipelines across tiles.
+The scheduler can cancel between passes and scanlines. The display is
+encoded in complete output rows while one scanline band, not a full
+linear framebuffer, bridges GPU tile output. The host bills GPU scratch,
+band, final RGBA and encoded PNG/EXR before allocation. No provisional or
+cancelled frame is published.
+
+At 287 × 151 with thin lens and partial final row and column tiles, 1×
+PNG/EXR were byte-identical to the ordinary native job on Radeon and
+software Vulkan. The 2× EXR was byte-identical to the independent
+scanline job using 37 × 31 tiles. Cancellation produced no PNG, EXR or
+preview on either backend; an unsupported 3× request refused.
+Radeon also published a real 3840 × 2160 PNG and EXR from the new host,
+where the unchanged interactive host refused the same size. This was a
+procedural calibration, not Opus: scene complexity limits, authored
+optics and saved-workspace integration remain separate gates.
+
+[Tiled ImageHost evidence](../../tools/penumbra/evidence/tiled-final-image-host.json).
+
 ### Copy-only repair witness for the crossed filter
 
 The small mesh contains two identical five-point rims separated by 0.5 mm.

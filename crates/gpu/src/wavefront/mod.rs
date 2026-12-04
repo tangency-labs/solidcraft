@@ -13,7 +13,7 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod core;
 mod film;
 mod hdr_environment;
-pub use film::{FilmPlan, render_linear_scanlines};
+pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
 mod textured;
