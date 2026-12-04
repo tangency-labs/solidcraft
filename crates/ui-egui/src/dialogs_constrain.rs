@@ -324,9 +324,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         }
     }
     let center = f.center;
-    let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode")];
+    let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode").reveals(&[PART, PART_FACE_1])];
     if center {
-        options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair"));
+        options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
     } else if !fit.is_empty() {
         options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
     }
