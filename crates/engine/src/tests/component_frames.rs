@@ -84,7 +84,7 @@ fn extrude_in_a_moved_component_from_a_root_sketch() {
 #[test]
 fn loft_in_a_moved_component_keeps_a_section_of_another_component_in_place() {
     let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "A", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "A", "parent": "root", "grounded": false}));
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Circ"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
     run(&mut s, "sketch.finish", json!({}));
@@ -105,7 +105,7 @@ fn loft_in_a_moved_component_keeps_a_section_of_another_component_in_place() {
 
     // A loft to a point of another component: the apex is where that component shows it.
     let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "A", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "A", "parent": "root", "grounded": false}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Top"}));
     run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
     run(&mut s, "sketch.finish", json!({}));
