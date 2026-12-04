@@ -752,6 +752,11 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &group_bodies(app, id)));
     }
+    let path = scope_path(scope);
+    let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
+    v.push(Item::sep());
+    v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+    v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     v
 }
 
@@ -790,6 +795,14 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     v.push(Item::action("ui.showAll", "Show All", "eye"));
+    if matches!(folder, "bodies" | "sketches" | "construction") {
+        let path = scope_path(scope);
+        let fold_params =
+            if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
+        v.push(Item::sep());
+        v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+        v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
+    }
     v
 }
 
@@ -1391,8 +1404,12 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 /// They count as folded by hand: the next Find in Browser leaves them as they are.
 pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String]) {
     app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row));
+    let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
         set_open(app, key, false, open);
+        if !open && searching {
+            app.tree.search.close(key);
+        }
     }
 }
 
@@ -3783,14 +3800,21 @@ fn folder_level(
             }
             cache::Row::Group(g) => g,
         };
-        if app.tree.search.hits().is_some_and(|h| !group.any_entry(&|e| h.row(at, fstatic, &e.key))) {
+        let (id, gkey) = (group.id, &group.key);
+        let group_matches = app.tree.search.hits().is_some_and(|h| h.group(at, fstatic, id));
+        let has_match_inside = app
+            .tree
+            .search
+            .hits()
+            .is_none_or(|h| group.any_entry(&|e| h.row(at, fstatic, &e.key)) || group.any_group(&|gid| h.group(at, fstatic, gid)));
+        if searching && !group_matches && !has_match_inside {
             continue;
         }
-        let (id, gkey) = (group.id, &group.key);
         let gopen = is_open(app, gkey, start_open);
         let gshown = !app.session.folder_hidden(gkey);
         let group_faded = faded || !gshown;
         let label = group.label.as_str();
+        let emphasis = app.tree.search.hits().filter(|_| group_matches).and_then(|h| h.span(label));
         // Keep the group's exact name in the label and show its item count in the muted
         // trailing count column, so a two-item group does not look like a duplicate "(2)" rename (#25301).
         let count = if render {
@@ -3821,14 +3845,15 @@ fn folder_level(
             },
             Row {
                 depth,
-                fold: Some(gopen),
+                fold: (!searching || has_match_inside).then_some(gopen),
                 eye: (!render || gopen).then_some(gshown),
                 icon: if render { "" } else { "folder" },
                 label,
                 name: true,
                 rename: true,
-                dim: group_faded || (render && !gopen) || searching,
+                dim: group_faded || (render && !gopen) || (searching && !group_matches),
                 count: &count,
+                emphasis,
                 mark: if acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None },
                 ..Default::default()
             },
@@ -3895,7 +3920,7 @@ fn folder_level(
                 },
             );
         }
-        if gopen {
+        if gopen && (!searching || has_match_inside) {
             folder_level(app, rows, comp, path, fstatic, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts);
         }
     }
