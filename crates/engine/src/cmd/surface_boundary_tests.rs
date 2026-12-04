@@ -618,3 +618,43 @@ fn a_bow_that_turns_tightly_into_the_keel_lofts() {
     let faces = run(&mut s, "model.faces", json!({"body": first(&made["created_bodies"])}));
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
 }
+
+/// #26358: a network through drawn 3D splines states how far its sides are from the splines. Each
+/// side was proved against the straight lines between the spline's display points (24 a span,
+/// one kernel proof each, which made the command take tens of seconds), so its edges carried
+/// the sag of those lines instead.
+///
+/// Three splines of six fit points across an arch (`z = 12 sin(πx/100)` at y = 0, 20 and 40)
+/// and six along it through the same points (straight, the arch does not change with y): one
+/// face with four edges, of the arch's length times 40, `40 ∫ √(1 + (12π/100)² cos²(πx/100)) dx`
+/// (the splines follow the arch to a fraction of a millimetre, the area to under half a per
+/// cent). A line between two display points sags from the arch by up to `c²κ/8` = 1.0e-3 mm
+/// (`c` ≥ 20/24 mm, `κ = 12 (π/100)²`), and an edge's tolerance is twice the distance proved,
+/// so the arches' edges carried about two sags. The spline is not a sag away from the surface:
+/// every edge's tolerance is under one.
+#[test]
+fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Net"}));
+    let (xs, ys) = ([0.0, 20.0, 40.0, 60.0, 80.0, 100.0], [0.0, 20.0, 40.0]);
+    let at = |x: f64, y: f64| [x, y, 12.0 * (PI * x / 100.0).sin()];
+    let mut spline = |points: Vec<[f64; 3]>| first(&run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"]);
+    let across: Vec<String> = ys.iter().map(|&y| spline(xs.iter().map(|&x| at(x, y)).collect())).collect();
+    let along: Vec<String> = xs.iter().map(|&x| spline(ys.iter().map(|&y| at(x, y)).collect())).collect();
+    run(&mut s, "sketch.finish", json!({}));
+    let curves = |ids: &[String]| ids.iter().map(|id| json!({"sketch": "Net", "curves": [id]})).collect::<Vec<_>>();
+    let made = run(&mut s, "surface.boundary", json!({"u": curves(&across), "v": curves(&along)}));
+    let body = first(&made["created_bodies"]);
+    let (face, total) = areas(&mut s, &body);
+    let n = 2000;
+    let arch: f64 =
+        (0..n).map(|k| (1.0 + (0.12 * PI * (PI * (f64::from(k) + 0.5) / f64::from(n)).cos()).powi(2)).sqrt() * 100.0 / f64::from(n)).sum();
+    let want = 40.0 * arch;
+    assert!((face - want).abs() < 1e-2 * want && (total - want).abs() < 5e-3 * want, "{face} / {total} vs {want}");
+    let st = s.world_state().unwrap();
+    let tolerances: Vec<f64> = st.body(&body).map(|b| b.body.record().edges.iter().map(|e| e.tolerance).collect()).unwrap_or_default();
+    assert_eq!(tolerances.len(), 4, "four sides: {tolerances:?}");
+    let sag = (20.0_f64 / 24.0).powi(2) * 12.0 * (PI / 100.0).powi(2) / 8.0;
+    assert!(tolerances.iter().all(|t| *t < sag), "a side's tolerance is under one sag ({sag}): {tolerances:?}");
+}

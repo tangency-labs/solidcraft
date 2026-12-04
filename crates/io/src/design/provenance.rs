@@ -637,54 +637,86 @@ pub(super) fn read_chain<R: Read + Seek>(reader: &mut PackageReader<R>) -> Optio
 /// entry that cannot be read or does not verify is a report, never an error, so a design still
 /// opens.
 pub(super) fn verify<R: Read + Seek>(reader: &mut PackageReader<R>) -> Option<ProvenanceReport> {
+    verify_with_contents(reader).map(|(report, _)| report)
+}
+
+/// [`verify`], with the content fingerprint each verified record signed
+/// ([`manifest_content_sha256`]), oldest first: empty when the chain does not verify. An export
+/// stamp names that fingerprint, so a check can tell which signed save an export was made from.
+pub(super) fn verify_with_contents<R: Read + Seek>(reader: &mut PackageReader<R>) -> Option<(ProvenanceReport, Vec<[u8; 32]>)> {
     if !reader.has_part(ENTRY) {
         return None;
     }
+    let invalid_report = |why: String| Some((report_invalid(why), Vec::new()));
     let bytes = match reader.limited_part(ENTRY, MAX_ENTRY_BYTES) {
         Ok(bytes) => bytes,
-        Err(why) => return Some(report_invalid(format!("cannot read the entry: {why}"))),
+        Err(why) => return invalid_report(format!("cannot read the entry: {why}")),
     };
     // Ask the version first, with unknown fields ignored: a newer envelope may have a different
     // shape, and guessing at it would report a valid newer file as corrupt.
     let probe: VersionProbe = match decode(&bytes) {
         Ok(probe) => probe,
-        Err(why) => return Some(report_invalid(format!("the entry is not valid CBOR: {why}"))),
+        Err(why) => return invalid_report(format!("the entry is not valid CBOR: {why}")),
     };
     if probe.v > VERSION {
-        return Some(ProvenanceReport { chain: ProvenanceChain::default(), records: Vec::new(), status: ProvenanceStatus::Unsupported(probe.v) });
+        let report = ProvenanceReport { chain: ProvenanceChain::default(), records: Vec::new(), status: ProvenanceStatus::Unsupported(probe.v) };
+        return Some((report, Vec::new()));
     }
     if probe.v != VERSION {
-        return Some(report_invalid(format!("unsupported entry version {}", probe.v)));
+        return invalid_report(format!("unsupported entry version {}", probe.v));
     }
     let envelope: Envelope = match decode(&bytes) {
         Ok(envelope) => envelope,
-        Err(why) => return Some(report_invalid(format!("the entry is not a version {VERSION} provenance log: {why}"))),
+        Err(why) => return invalid_report(format!("the entry is not a version {VERSION} provenance log: {why}")),
     };
     if envelope.kind != KIND {
-        return Some(report_invalid("the entry is not a SolidCraft provenance log".to_owned()));
+        return invalid_report("the entry is not a SolidCraft provenance log".to_owned());
     }
     let content = match read_content(reader) {
         Ok(content) => content,
-        Err(why) => return Some(report_invalid(format!("cannot bind the content: {why}"))),
+        Err(why) => return invalid_report(format!("cannot bind the content: {why}")),
     };
     let raw: Vec<Vec<u8>> = envelope.records.iter().map(|record| record.to_vec()).collect();
     match parse_chain(&raw) {
         Ok(parsed) => {
             let truncated = parsed.first().is_some_and(|(_, manifest)| manifest.prev.is_some());
             let mut records = Vec::with_capacity(parsed.len());
+            let mut contents = Vec::with_capacity(parsed.len());
             for (mut record, manifest) in parsed {
                 match covers(&manifest, &content) {
                     Ok(covered) => record.covered = covered,
-                    Err(why) => return Some(report_invalid(why)),
+                    Err(why) => return invalid_report(why),
+                }
+                match manifest_content_sha256(&manifest) {
+                    Ok(digest) => contents.push(digest),
+                    Err(why) => return invalid_report(why),
                 }
                 records.push(record);
             }
             let covered = records.last().is_some_and(|record| record.covered);
             let status = if covered { ProvenanceStatus::Valid } else { ProvenanceStatus::NotCovered };
-            Some(ProvenanceReport { chain: ProvenanceChain { records: raw, truncated }, records, status })
+            Some((ProvenanceReport { chain: ProvenanceChain { records: raw, truncated }, records, status }, contents))
         }
-        Err(why) => Some(report_invalid(why)),
+        Err(why) => invalid_report(why),
     }
+}
+
+/// The content fingerprint `design_content_sha256` gives a container, worked out from what a
+/// record signed instead of from the file: the document's digest, then each authoritative part's
+/// name and digest in name order. A record that signed exactly a file's content gives that file's
+/// fingerprint.
+fn manifest_content_sha256(manifest: &Manifest) -> std::result::Result<[u8; 32], String> {
+    let mut hash = Sha256::new();
+    hash.update(b"container\0");
+    hash.update(digest_of(&manifest.document, "the document digest")?);
+    let mut parts: Vec<&PartEntry> = manifest.parts.iter().collect();
+    parts.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for part in parts {
+        hash.update((part.name.len() as u64).to_le_bytes());
+        hash.update(part.name.as_bytes());
+        hash.update(digest_of(&part.sha256, "a part digest")?);
+    }
+    Ok(hash.finalize().into())
 }
 
 /// The authoritative content a manifest must cover.

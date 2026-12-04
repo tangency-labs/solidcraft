@@ -302,6 +302,7 @@ pub struct WorkCounters {
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
+    moved_trims_proved: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
@@ -787,6 +788,15 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.get()
     }
 
+    /// Trims a rigid move proved covered again (`topology::edgeuse::p3::cover_moved_trims`),
+    /// counted per trim whose proof ran, whether its bound settled at once or bisected, so a
+    /// far-origin boolean test can check that a cut proves only the trims it makes, not those
+    /// of every earlier cut (#22596). Not the fork's.
+    #[must_use]
+    pub fn moved_trims_proved(&self) -> u64 {
+        self.moved_trims_proved.get()
+    }
+
     /// Tight boxes of edge curves solved
     /// (`query::edge::calculate_tight_bounding_box`, for an edge whose curve's loose box
     /// is not already inside its vertices' box), so a test can check that a B-rep's tight
@@ -872,6 +882,7 @@ impl WorkCounters {
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
+        self.moved_trims_proved.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
@@ -881,6 +892,12 @@ impl WorkCounters {
     pub(crate) fn add_edge_tight_box_solve(&self) {
         self.edge_tight_box_solves
             .set(self.edge_tight_box_solves.get().saturating_add(1));
+    }
+
+    /// Counts one trim a rigid move proved covered again.
+    pub(crate) fn add_moved_trim_proved(&self) {
+        self.moved_trims_proved
+            .set(self.moved_trims_proved.get().saturating_add(1));
     }
 
     /// Counts `pieces` bisection pieces evaluated while certifying a moved trim's gap.

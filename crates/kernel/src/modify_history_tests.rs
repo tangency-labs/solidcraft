@@ -805,6 +805,10 @@ mod smlib {
                 typed(Why::Collapses { distance: -2.0, radius: 1.5 }),
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
+            (
+                typed(Why::SeamIncidence { face: Some(2), ends: 1, rims: 1 }),
+                "the kernel refuses the offset: the offset of face 2 loses its surface's seam, which meets the face's boundary at 1 end on 1 rim",
+            ),
         ];
         for (failure, why) in cases {
             let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
