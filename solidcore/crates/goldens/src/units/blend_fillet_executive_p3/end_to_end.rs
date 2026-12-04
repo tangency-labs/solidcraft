@@ -3634,6 +3634,78 @@ mod wr664_near_knot_trims {
         loops_close(ROWS[4].0);
     }
 
+    /// #19075: no rail edge of `name`'s round has a knot span inside it shorter than the
+    /// B-rep's zone tolerance, at either end or between, and the Level 2 check reports no
+    /// internal coincident control points (`SmBSplineCurve` Test #15) on any of its curves.
+    /// Each span is measured by the chord between its ends inside the edge's interval, a
+    /// lower bound of its length. A span that short holds its control points within the
+    /// zone tolerance of each other: an internal point singularity of the rail and of the
+    /// face curves trimmed with it.
+    fn rail_spans_reach_the_zone_tolerance(name: &str) {
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        let input = inputs(name).real_solid.expect("a real solid");
+        let mut k = Kernel::default();
+        let mut body = build(&mut k, &input).unwrap().unwrap();
+        let (selected, _) = select_edges(&k, &body, &input).ok().unwrap();
+        k.blend_face_log = Some(BlendFaceLog::default());
+        let result = fillet_selected(&mut k, &mut body, &selected, &input).ok().unwrap();
+        assert!(result.is_ok(), "{name}: {result:?}");
+        let made: Vec<_> = k.blend_face_log.as_ref().unwrap().last().iter().map(|m| m.face).collect();
+        let zone = brep_zone_tol_3d(&k, &body, SmallTopoType::NormalSize);
+        let mut short = Vec::new();
+        for e in p1::edges(&body, None).unwrap() {
+            let faces = edge::faces(&body, e, None).unwrap();
+            if faces.iter().filter(|f| made.contains(f)).count() != 1 {
+                continue;
+            }
+            let curve = edge::curve(&body, e).unwrap().expect("an edge curve");
+            let ivl = edge::interval(&body, e).unwrap();
+            let (knots, _) = curve.knots(&k, None).unwrap();
+            let mut ends = vec![ivl.min()];
+            ends.extend(knots.iter().copied().filter(|&t| t > ivl.min() && t < ivl.max()));
+            ends.push(ivl.max());
+            ends.dedup();
+            for pair in ends.windows(2) {
+                let a = curve.evaluate_point(&k, pair[0]).unwrap();
+                let b = curve.evaluate_point(&k, pair[1]).unwrap();
+                let chord = a.distance(b);
+                println!("19075 {name}: rail edge {e:?} span [{}, {}] chord {chord:e}", pair[0], pair[1]);
+                if chord < zone {
+                    short.push((e, pair[0], pair[1], chord));
+                }
+            }
+        }
+        assert!(short.is_empty(), "{name}: rail spans shorter than the zone tolerance {zone:e}: {short:?}");
+        let check = check_brep(&mut Kernel::default(), &mut body, CheckLevel::Level2).unwrap();
+        let repeated: Vec<_> = check.failures().filter(|f| f.name == "Bad Repeated CPts").map(|f| f.reporter).collect();
+        assert!(repeated.is_empty(), "{name}: Test #15 on {repeated:?}");
+    }
+
+    #[test]
+    fn bottle_e8_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[0].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e1_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[1].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e1_r0_5_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[2].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e4_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[3].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e4_r0_5_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[4].0);
+    }
+
     #[test]
     fn bottle_e8_r0_1() {
         check(ROWS[0].0, ROWS[0].1, ROWS[0].2);
