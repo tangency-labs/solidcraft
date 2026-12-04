@@ -1653,7 +1653,8 @@ fn large_sketch_solves_fast() {
         sk.add_constraint(Length { l: l[0], value: 40.0 }, None).unwrap();
         sk.add_constraint(Length { l: l[1], value: 30.0 }, None).unwrap();
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time, not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve(&mut sk);
     let ms = t.elapsed().as_millis();
     assert!(rep.ok());
@@ -1725,7 +1726,9 @@ fn long_connected_chain_solves() {
         sk.add_constraint(ConstraintKind::Length { l, value: 10.0 }, None).unwrap();
         prev = p;
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time (70 s against this
+    // 10 s bound with every test binary running at once), not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve(&mut sk);
     let ms = t.elapsed().as_millis();
     eprintln!("chain: {ms} ms, iters {}", rep.iterations);

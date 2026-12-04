@@ -537,7 +537,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
         .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
         .map_err(|e| bad(cmd, e.to_string()))?;
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
-    let on = crate::drawing_view::dimension_view_on_sheet(s, d, dimension, cmd).map_err(|why| bad(cmd, why))?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
     dragged(dimension, &r, &on.frame, on.rotation, &lettering, drag.seen_from(on.centre)).map_err(|why| {
         let words = match why {
@@ -712,6 +712,30 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
     }
 }
 
+/// The offset and text place that move dimension `id` of `d`'s text by `by` on paper: from where its
+/// text's centre is now, as inspect lays it out, by the drag that `drawing.dimension.edit`'s
+/// `text_to_mm` is ([`drag_on_sheet`]). Refused in the drag's words where it can't go, such as a
+/// chain's texts, which sit on its members.
+pub(super) fn text_moved(s: &Session, d: &Drawing, id: u64, by: Vec2, cmd: &str) -> Result<(f64, TextPlace)> {
+    let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
+    let (paper, centre, _) = alone_on_sheet(s, d, dimension, &r).map_err(|why| bad(cmd, why.unwrap_or_else(|| NO_PLACE.to_owned())))?;
+    let corners = paper.layout.text_boxes.first().ok_or_else(|| bad(cmd, "its text has no box on the sheet to move"))?;
+    let text = corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + centre;
+    drag_on_sheet(s, d, id, Drag::Text(text + by), cmd)
+}
+
+/// Dimension `id` of `d` given `offset` and `text`, as a drag places them.
+pub(super) fn place_text(d: &mut Drawing, id: u64, (offset, text): (f64, TextPlace)) {
+    if let Some(dimension) = d.dimension_index(id).and_then(|at| d.dimensions.get_mut(at)).map(Arc::make_mut) {
+        dimension.offset_mm = offset;
+        dimension.text = text;
+    }
+}
+
 /// `cmd`'s error for a dimension `id` the open drawing doesn't have.
 fn no_dimension(cmd: &str, id: u64) -> EngineError {
     bad(cmd, format!("the drawing has no dimension {}", ids::encode(id)))
@@ -867,21 +891,28 @@ fn alone_on_sheet(
 ) -> std::result::Result<(crate::drawing_dimension_paper::OnPaper, Vec2, Scene), Option<String>> {
     // The view draws from where the design places its parts, as the sheet does; a dimension reads the
     // same either way, as it reads the model, not the session's moves.
-    let on = crate::drawing_view::dimension_view_on_sheet(s, d, dimension, INSPECT).map_err(|why| Some(why.to_string()))?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, INSPECT).map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &PaperFonts::new(&d.font, &d.language, false)) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
-    // No layout at all until the font is found: a short span's lines depend on its text's width.
-    if paper.pending {
-        return Err(Some(TEXT_WAITS.to_string()));
-    }
-    // As the sheet takes it: alone on its sheet, its group must pass the paper scene's checks.
-    let mut alone = Scene::new(on.size, vec![moved(&paper.group, centre)]);
-    alone.add_fonts(paper.fonts.clone());
-    alone.validate().map_err(|e| Some(e.to_string()))?;
+    let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;
     Ok((paper, centre, alone))
+}
+
+/// `paper` (a dimension's or a note's) alone on a sheet `size` in paper mm, moved to `centre`, as the
+/// sheet takes its group: a scene that passes the paper scene's checks, or the sheet's words for why
+/// not. None at all while its text waits for a font ([`TEXT_WAITS`]), as a short span's lines depend
+/// on its text's width. Inspect's layout is measured as it stands in this scene.
+pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centre: Vec2, size: Vec2) -> std::result::Result<Scene, String> {
+    if paper.pending {
+        return Err(TEXT_WAITS.to_string());
+    }
+    let mut alone = Scene::new(size, vec![moved(&paper.group, centre)]);
+    alone.add_fonts(paper.fonts.clone());
+    alone.validate().map_err(|e| e.to_string())?;
+    Ok(alone)
 }
 
 /// The dimension `params` (as `drawing.dimension.add` takes them) would add, alone on its sheet and

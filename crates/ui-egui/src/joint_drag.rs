@@ -561,6 +561,30 @@ mod tests {
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
     }
 
+    /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating
+    /// panel (the Bill of Materials), and the release there points the arm at the pointer (#25872).
+    #[test]
+    fn a_jointed_part_keeps_turning_with_the_pointer_over_a_floating_panel() {
+        let (mut h, end, a, _) = hinged_arm();
+        h.call("ui.start", json!({"command": "assembly.bom"}));
+        h.frames(3);
+        let hinge = screen(&mut h, Vec3::new(0.0, 0.0, 10.0));
+        let panel = crate::shell::covered_rects(&h.app)
+            .into_iter()
+            .filter(|r| r.min.x > a.x && r.contains(egui::pos2(r.center().x, a.y)))
+            .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+            .expect("the Bill of Materials floats beside the arm's end");
+        let b = egui::pos2(panel.min.x + (panel.width() * 0.6).min(200.0), (a.y - 150.0).max(panel.min.y + 10.0));
+        assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_some());
+        release(&mut h, b);
+        // Seen from the top, screen y runs along world -Y.
+        let want = (-(b.y - hinge.y) as f64).atan2((b.x - hinge.x) as f64);
+        let got = arm_at(&h, end);
+        assert!((got.y.atan2(got.x) - want).abs() < 0.02, "arm end {got:?}, want angle {want}");
+    }
+
     /// #15648: a grounded cover over the arm's far end hides that end from above. With nothing
     /// selected, a drag there draws a selection box; with the arm selected in the Browser, the
     /// same drag turns the arm.

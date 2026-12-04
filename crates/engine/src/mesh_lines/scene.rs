@@ -23,6 +23,10 @@ const MAX_SHARED_TRIANGLES: usize = 2_000_000;
 const VIEW_NODES_MIB: usize = 256;
 const MAX_VIEW_NODES: usize = VIEW_NODES_MIB * 1024 * 1024 / std::mem::size_of::<Aabb3>();
 const WORK: usize = 200_000_000;
+/// The occlusion work each projected segment adds to [`WORK`]: a scene of many bodies makes many
+/// segments, each tested against what lies in front of it (about 100 to 200 each in an assembly
+/// of 2,244 bodies), so its views get the work they need, up to [`MAX_SEGMENTS`] of them.
+const WORK_PER_SEGMENT: usize = 400;
 /// The cosine under which a surface normal (or a facet's) counts as square to the view: well above
 /// the rounding of an exactly side-on view and the lean a mesh's chord error gives a thin facet.
 const EDGE_ON: f64 = 1e-3;
@@ -521,7 +525,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     let start = Instant::now();
     let index = index(scene, sketch)?;
     let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
-    let mut drawing = drawing_from(scene, &index, sketch, view)?;
+    let mut drawing = drawing_from(scene, &index, sketch, view, true)?;
     drawing.projection_ms += indexed_ms;
     Ok(drawing)
 }
@@ -560,8 +564,11 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
     Ok(Index { eps, shared })
 }
 
-/// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]).
-pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View) -> Result<Drawing, Refused> {
+/// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]). Without
+/// `hidden`, the scene's lines come without their hidden pieces: none is made, so none counts
+/// against [`MAX_LINES`]. The visible ones are the same, as a visible stretch is drawn over a hidden
+/// one.
+pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View, hidden: bool) -> Result<Drawing, Refused> {
     let start = Instant::now();
     let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
@@ -593,7 +600,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
     let projection_ms = start.elapsed().as_secs_f64() * 1000.;
     let start = Instant::now();
     let depth_eps = view.depth_eps(eps);
-    let global = AtomicUsize::new(WORK);
+    let global = AtomicUsize::new(WORK.max(segment_count.saturating_mul(WORK_PER_SEGMENT)));
     let output = AtomicUsize::new(0);
     let chunks = projected.iter().flat_map(|p| p.segments.chunks(128)).collect::<Vec<_>>();
     let progress = Stage::new("dxf_occlusion", segment_count);
@@ -619,14 +626,14 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
             };
             query.instance_node(0)?;
             let mut cursor = 0.;
-            let mut emit = |lo: f64, hi: f64, hidden: bool| -> Result<(), Refused> {
+            let mut emit = |lo: f64, hi: f64, is_hidden: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
-                if p.dist(q) > eps {
+                if p.dist(q) > eps && (hidden || !is_hidden) {
                     if !claim(&output, 1, MAX_LINES) {
                         return Err(Refused::Work);
                     }
                     let depth = a.z + (b.z - a.z) * (lo + hi) / 2.;
-                    lines.push(Line { a: p, b: q, hidden, owner, covered: false, depth });
+                    lines.push(Line { a: p, b: q, hidden: is_hidden, owner, covered: false, depth });
                 }
                 Ok(())
             };
@@ -848,9 +855,16 @@ mod tests {
         for (yaw, pitch, roll) in [(0., std::f64::consts::FRAC_PI_2, 0.), (0.7, 0.4, 0.2), (0., 0., 0.)] {
             for fov in [0., 0.6] {
                 let cam = Camera { target: Vec3::new(4., 3., 1.), yaw, pitch, roll, fov, distance: 100., ..Default::default() };
-                let expected = super::super::projection::reference_drawing(&flat, &cam).unwrap();
+                let expected = canonical(super::super::projection::reference_drawing(&flat, &cam).unwrap());
                 let actual = drawing(&scene, &[], &View::from_camera(&cam)).unwrap();
-                assert_eq!(canonical(actual.lines), canonical(expected), "yaw={yaw}, pitch={pitch}, fov={fov}");
+                assert_eq!(canonical(actual.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
+                // Without hidden pieces: the same visible ones, and nothing else.
+                let index = index(&scene, &[]).unwrap();
+                let visible = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false).unwrap();
+                let mut expected = expected;
+                assert!(expected.iter().any(|(.., hidden)| *hidden), "yaw={yaw}, pitch={pitch}, fov={fov}: the boxes hide each other");
+                expected.retain(|(.., hidden)| !hidden);
+                assert_eq!(canonical(visible.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
             }
         }
     }
