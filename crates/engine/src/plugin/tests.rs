@@ -7956,6 +7956,35 @@ mod page {
         assert_eq!(crate::plugin::command_group("page.layers"), None);
     }
 
+    /// A picture has one ink: a fill that something painted later reaches into is pictured as its
+    /// outline, so what lies on it shows; a fill nothing lies on stays filled.
+    #[test]
+    fn page_picture_draws_a_fill_with_something_on_it_as_its_outline() {
+        let mut s = page_session(&["sample"]);
+        set(&mut s, "sample", json!({"page":"plan","name":"rooms","items":[square("hall", 0.0, 0.0), square("yard", 50.0, 0.0)]})).unwrap();
+        let line = json!({"id":"door","kind":"polyline","points":[2, 5, 8, 5]});
+        set(&mut s, "sample", json!({"page":"plan","name":"doors","z":1,"items":[line]})).unwrap();
+        let svg = s.execute("page.picture", &json!({"plugin":"sample","page":"plan"})).unwrap();
+        let text = svg["svg"].as_str().unwrap();
+        // 60 by 10 mm framed with 5 mm: the hall's corners at x 5 to 15, the yard's at 55 to 65.
+        assert_eq!(svg["size_mm"], json!([70.0, 20.0]), "{svg}");
+        assert!(text.contains(r#"<path stroke-width="0.25" d="M5 15L15 15L15 5L5 5Z"/>"#), "the hall, under the door, as its outline: {text}");
+        assert!(
+            !text.contains(r#"d="M5 15L15 15L15 5L5 5Z" fill"#) && !text.contains(r##"fill="#000" stroke="none" fill-rule="evenodd" d="M5 15"##),
+            "{text}"
+        );
+        assert!(
+            text.contains(r##"<path fill="#000" stroke="none" fill-rule="evenodd" d="M55 15L65 15L65 5L55 5Z"/>"##),
+            "the yard stays filled: {text}"
+        );
+        assert!(text.contains(r#"<path stroke-width="0.25" d="M7 10L13 10"/>"#), "the door is drawn over the hall: {text}");
+
+        // Pictured without the doors, the hall has nothing on it and is filled again.
+        let rooms = s.execute("page.picture", &json!({"plugin":"sample","page":"plan","layers":["rooms"]})).unwrap();
+        let text = rooms["svg"].as_str().unwrap();
+        assert_eq!(text.matches(r##"fill="#000" stroke="none" fill-rule="evenodd""##).count(), 2, "{text}");
+    }
+
     #[test]
     fn page_picture_refuses_what_it_cannot_draw_and_stops_at_100000_records() {
         let mut s = page_session(&["sample"]);

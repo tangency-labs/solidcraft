@@ -725,7 +725,9 @@ with a 5 mm margin. It returns the SVG text when no `path` is given; a PNG needs
 greyscale, because a picture has one ink (`dpi` 25 to 2,400). A page larger than 5,000 mm a side,
 margin included, is drawn smaller to fit, and `scale` is the picture millimetres for each page
 millimetre (1 when it fits). A page that needs more than 100,000 paper records is refused with the
-count and the layers, so the caller can picture fewer.
+count and the layers, so the caller can picture fewer. One ink would let a fill hide what lies on
+it, so a fill that an item painted after it reaches into is pictured as its outline, a 0.25 mm line;
+a fill with nothing on it stays filled.
 
 ### Layers and items
 

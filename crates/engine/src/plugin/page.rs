@@ -311,6 +311,41 @@ impl Grid {
         }
         found.into_iter().map(|index| index as usize).collect()
     }
+
+    /// The items whose box may meet `bounds`: each once, in the order sent.
+    pub fn meeting(&self, bounds: &BoundsMm) -> Vec<usize> {
+        if self.side == 0 || !bounds.iter().all(|value| value.is_finite()) {
+            return Vec::new();
+        }
+        let mut found: BTreeSet<u32> = self.wide.iter().copied().collect();
+        let (columns, rows) = self.span(bounds, 0.0);
+        for row in rows {
+            for column in columns.clone() {
+                let cell = row * self.side + column;
+                let (Some(start), Some(end)) = (self.starts.get(cell), self.starts.get(cell + 1)) else { continue };
+                found.extend(self.items.get(*start as usize..*end as usize).unwrap_or_default());
+            }
+        }
+        found.into_iter().map(|index| index as usize).collect()
+    }
+}
+
+/// Whether two boxes share a point.
+fn meets(a: &BoundsMm, b: &BoundsMm) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+/// A fill as its outline: each loop of the region as a closed line `width_mm` wide. Other items are
+/// left as they are.
+fn outlined(item: paper::Item, width_mm: f64) -> Vec<paper::Item> {
+    match item {
+        paper::Item::Fill { region } => region
+            .loops()
+            .filter(|ring| !ring.segs.is_empty())
+            .map(|ring| paper::Item::Stroke { path: ring.segs.clone(), closed: true, width_mm, pattern: None })
+            .collect(),
+        other => vec![other],
+    }
 }
 
 fn union(a: BoundsMm, b: BoundsMm) -> BoundsMm {
@@ -869,7 +904,8 @@ fn no_page(plugin: &str, page: &str) -> String {
 
 /// `page.picture`: the visible layers of a page, or the named ones, in paint order, as one SVG or
 /// greyscale PNG framed to their boxes with a 5 mm margin. A page larger than a paper scene's
-/// longest side is drawn smaller to fit, by the reply's `scale`.
+/// longest side is drawn smaller to fit, by the reply's `scale`. A fill that something painted
+/// later reaches into is pictured as its outline, so the one ink does not hide what lies on it.
 pub fn picture(s: &Session, request: &PagePictureParams) -> Result<PagePicture> {
     const CMD: &str = "page.picture";
     let bad = |reason: String| crate::params::bad(CMD, reason);
@@ -945,6 +981,20 @@ pub fn picture(s: &Session, request: &PagePictureParams) -> Result<PagePicture> 
             limit: format!("paper records: page {} asks for {records}, at most {most}; picture fewer layers ({layers})", quoted(&request.page)),
         }
         .into());
+    }
+    // A picture has one ink, so a fill would hide whatever is painted over it: a fill that an item
+    // painted after it reaches into is pictured as its outline, a line as wide as the default.
+    let boxes: Vec<BoundsMm> = layers.iter().flat_map(|layer| layer.items.iter().map(|item| item.reach)).collect();
+    let grid = Grid::new(&boxes);
+    let hair = (contract::DEFAULT_WIDTH_MM * scale).clamp(THINNEST_LINE_MM, paper::MAX_LINE_MM);
+    for (index, group) in groups.iter_mut().enumerate() {
+        let Some(own) = boxes.get(index) else { continue };
+        if !group.items.iter().any(|item| matches!(item, paper::Item::Fill { .. })) {
+            continue;
+        }
+        if grid.meeting(own).into_iter().any(|later| later > index && boxes.get(later).is_some_and(|other| meets(own, other))) {
+            group.items = std::mem::take(&mut group.items).into_iter().flat_map(|item| outlined(item, hair)).collect();
+        }
     }
     let mut scene = Scene::new(size.into(), groups);
     scene.add_fonts(fonts);
