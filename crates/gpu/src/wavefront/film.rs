@@ -142,6 +142,7 @@ pub fn render_linear_scanlines(
         None,
         textures,
         None,
+        options.aging.active(),
     )
     .map_err(device_error)?;
     let [width, height] = plan.output;

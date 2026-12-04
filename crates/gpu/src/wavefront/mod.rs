@@ -606,7 +606,6 @@ fn check_request(request: &ImageRequest, o: JobOptions) -> Result<()> {
         || request.studio_weights.is_some()
         || o.texture_filtering
         || o.caustics.is_some()
-        || !o.aging.is_empty()
         || o.nested_media
         || o.volume.is_some()
         || o.adaptive.is_some()
@@ -957,6 +956,7 @@ fn lower_scene_profile(
                 occurrence,
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
+                passive_stage: body.name.starts_with("__render_stage__/"),
                 brush: [0.0; 4],
                 multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
                 vertices: p,
@@ -1120,10 +1120,14 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
         }
     }
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
+    let aging = if o.aging.active() { o.aging.gpu_layers([c.target.x,c.target.y,c.target.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
+    for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 
 impl ImageExecutor for Executor {
+    fn supports_aging(&self) -> bool { self.brush.is_empty() && self.caustic.is_none() }
+
     fn supports_linear_exr(&self) -> bool {
         true
     }
@@ -1180,6 +1184,10 @@ impl ImageExecutor for Executor {
             return Err(device_error("experimental Render v2 device is unavailable"));
         }
         check_request(request, o)?;
+        if o.aging.active() && !self.supports_aging() {
+            return Err(invalid("Penumbra aging is not yet qualified with brushed overrides or fixture caustics"));
+        }
+        o.aging.validate_scene(scene)?;
         for brush in &self.brush { brush.validate(scene,request,o)?; }
         if self.gpu.benchmark_panels.is_some() &&
             (scene.has_transmission() || request.textures.is_some() || o.lens.is_some()) {
@@ -1331,7 +1339,7 @@ impl ImageExecutor for Executor {
         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
         let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive).map_err(device_error)?;
+        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active()).map_err(device_error)?;
         cancel.check()?;
         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
     }

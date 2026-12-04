@@ -13,7 +13,10 @@ struct Camera {
     optical_meta: vec4<u32>, // count, dispersion, number of mesh shells, straight-shadow slot mask
     optical: array<OpticalVolume, 4>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
+    aging: array<vec4<f32>,40>,
+
 };
+const AGING_ENABLED: bool = false;
 struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
     color: vec4<f32>, // w is emitted radiance multiplier
@@ -1050,16 +1053,30 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     var ggx=t.b.w;
     let dielectric_f0=t.na.w;
     let opaque_dielectric=dielectric_f0>0.0;
-    let opaque_coat=t.glass.w==0.0 && t.glass.x>0.0;
     var metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
     var albedo=t.color.xyz;
     let v=-ray.d.xyz;
     // PENUMBRA_TEXTURE_SHADE
+    var evaluated_coat=t.glass.xyz;
+    var aged=false;
+    if AGING_ENABLED {
+        let closure=weathered_material(ray.hit.xyz,unflipped,t.a.w,t.nb.w>0.0,albedo,metallic,ggx,evaluated_coat);
+        if closure.applied {
+            aged=true;
+            albedo=closure.color;
+            metallic=closure.metallic;
+            let roughness=max(0.02,closure.roughness);
+            ggx=roughness*roughness;
+            evaluated_coat=closure.coat;
+        }
+    }
+    let opaque_coat=t.glass.w==0.0 && evaluated_coat.x>0.0;
+    let weather_f0=select(0.04,dielectric_f0,opaque_dielectric);
     // PENUMBRA_FIXTURE_SHADE
     let mixed_metal=metallic>0.0 && metallic<1.0;
     // Keep endpoint programs and RNG draws unchanged. The conductor and
     // Lambert terms share the final authored normal and geometry gates.
-    if metallic==0.0 && !opaque_dielectric {ggx=0.0;}
+    if metallic==0.0 && !opaque_dielectric && !aged {ggx=0.0;}
     let ms_blend=select(0.0,smoothstep(0.20,0.30,sqrt(ggx)),t.c.w>0.0);
     var ggx_frame=SurfaceFrame(n,n,n,vec2<f32>(0));
     // Build the microfacet frame AFTER the normal map. The world-space
@@ -1086,7 +1103,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         // A narrow coat proposal shares the uniform panel's support. It is
         // sampled only when the mirror direction lands on the chosen panel.
         // Leave the previous pure glossy-conductor lane and its RNG intact.
-        if opaque_coat && t.glass.y<=0.0625 {
+        if opaque_coat && evaluated_coat.y<=0.0625 {
             proposal_frame=SurfaceFrame(ggx_frame.n,ggx_frame.t,ggx_frame.b,vec2(t.glass.y));
             glossy_weight=t.glass.x*0.5;
         } else if !opaque_dielectric && !mixed_metal && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
@@ -1130,7 +1147,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 let end=length(segment);
                 if end>2.0*EPS {
                     ray.shadow_segment=vec4(segment/end,end-EPS);
-                    if opaque_coat {
+                    if aged {
+                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*evaluate_weathered(ggx_frame,v,omega,albedo,metallic,weather_f0,evaluated_coat,ms_blend)*(pick.inverse_pmf*geometry),0);
+                    } else if opaque_coat {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_coated_opaque(ggx_frame,v,omega,albedo,dielectric_f0,t.glass.xyz,ms_blend)*(pick.inverse_pmf*geometry),0);
                     } else if opaque_dielectric {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_opaque_dielectric(ggx_frame,v,omega,albedo,dielectric_f0)*(pick.inverse_pmf*geometry),0);
@@ -1151,7 +1170,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
-            if opaque_coat {
+            if aged {
+                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
+            } else if opaque_coat {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_coated_opaque(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
             } else if opaque_dielectric {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_opaque_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0),0);
@@ -1168,14 +1189,18 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     var rng=ray.state.x;
-    var sample_conductor=ggx>0.0;
+    var sample_conductor=select(ggx>0.0,metallic==1.0,aged);
     if mixed_metal {
         // Sample the weighted sum by selecting a closure with its own weight
         // as probability. The selected closure's coefficient cancels its
         // selection PDF; its internal directional PDF remains unchanged.
         sample_conductor=random(&rng)<metallic;
     }
-    if opaque_coat {
+    if aged {
+        let draw=sample_weathered(ggx_frame,v,albedo,sample_conductor,weather_f0,evaluated_coat,ms_blend,&rng);
+        ray.d=vec4(draw.direction,0.0);
+        ray.weight=vec4(incoming_weight*draw.weight,1.0);
+    } else if opaque_coat {
         let draw=sample_coated_opaque(ggx_frame,v,albedo,dielectric_f0,t.glass.xyz,ms_blend,&rng);
         ray.d=vec4(draw.direction,0.0);
         ray.weight=vec4(incoming_weight*draw.weight,1.0);

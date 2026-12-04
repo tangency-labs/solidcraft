@@ -9,6 +9,13 @@ use std::{
 use wgpu::util::DeviceExt;
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) type V3 = [f32; 3];
+fn aging_program() -> Result<&'static str> {
+    // Reuse the exact periodic mask code; the subsequent legacy closure is
+    // specific to the other Triangle ABI and is never imported here.
+    include_str!("../path/aging.wgsl").split_once("fn aged_surface(")
+        .map(|(shared, _)| shared).ok_or_else(|| "missing legacy aging mask boundary".into())
+}
+
 const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"));
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
@@ -30,6 +37,7 @@ pub(super) struct Triangle {
     pub(super) occurrence: u32,
     pub(super) ggx_alpha: f32,
     pub(super) dielectric_f0: f32,
+    pub(super) passive_stage: bool,
     pub(super) multiple_scattering: bool,
     pub(super) brush: [f32; 4],
     pub(super) vertices: [V3; 3],
@@ -128,7 +136,11 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
         words(&mut geom, t.color);
         words(&mut geom, t.brush);
         for (index, n) in t.normals.into_iter().enumerate() {
-            vec4(&mut geom, n, if index == 0 { t.dielectric_f0 } else { 0.0 });
+            vec4(&mut geom, n, match index {
+                0 => t.dielectric_f0,
+                1 => f32::from(u8::from(t.passive_stage)),
+                _ => 0.0,
+            });
         }
         words(&mut geom, t.optics_or_coat);
     }
@@ -251,6 +263,7 @@ mod layout_tests {
             occurrence: i + 1,
             ggx_alpha: 0.0,
             dielectric_f0: 0.0,
+            passive_stage: false,
             multiple_scattering: false,
             brush: [0.0; 4],
             vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
@@ -453,7 +466,8 @@ impl Device {
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Penumbra pinhole guide"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("guide_primary.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl([SHADER, "\n", include_str!("guide_primary.wgsl"), "\n",
+               aging_program()?, include_str!("aging_wavefront.wgsl")].concat().into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Penumbra pinhole guide"),
@@ -570,6 +584,7 @@ impl Run {
         layout:Option<(&LayoutCache,bool)>,
         texture_data:Option<Vec<u8>>,
         adaptive: Option<Arc<[u8]>>,
+        aging: bool,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
@@ -630,6 +645,21 @@ impl Run {
             let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
             std::borrow::Cow::Owned(s.replace(old,new))
         }else{source};
+        let source = if aging {
+            let switch = "const AGING_ENABLED: bool = false;";
+            if !source.contains(switch) { return Err("missing aging support switch".into()); }
+            let mut active = source.replace(switch, "const AGING_ENABLED: bool = true;");
+            active.push_str(aging_program()?);
+            active.push_str(include_str!("aging_wavefront.wgsl"));
+            std::borrow::Cow::Owned(active)
+        } else {
+            // Inactive shader never calls these definitions (constant branch).
+            // WGSL still resolves their names, so keep the original mask program.
+            let mut inactive = source.into_owned();
+            inactive.push_str(aging_program()?);
+            inactive.push_str(include_str!("aging_wavefront.wgsl"));
+            std::borrow::Cow::Owned(inactive)
+        };
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
