@@ -79,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "profiles?: all | [index] | [{curves: [ids]}] (the profile whose outer loop is made of exactly these curves, or pieces of them; found again on every recompute, so it follows parameter changes; islands inside are its holes; an error when no profile or several match) | [{point:[x,y]}] (index and point picks are stored by their curves when that finds the same profile; a pick on a drawn profile that reference geometry, such as the projected outline of the face the sketch is on, cuts into regions takes the whole drawn profile); ",
             "exact_regions?: bool (each index or point pick is exactly the region it names, as the dialogs send); ",
             "default: every drawn profile, except that a loop inside another is its hole and a loop inside that hole is material again, and a region that closed loops crossing each other shut off but none of them holds is left out; ",
-            "face?: [x,y,z] (extrude a planar body face instead of a sketch profile); ",
+            "face?: [x,y,z] (extrude a planar body face instead of a sketch profile; refused with sketch or profiles); ",
             "faces?: [[x,y,z],…] (coplanar faces of one body); ",
             "face_body?: name (whose face, where faces of several bodies meet at the point); ",
             "fixed?: true (with face or faces: start on the face's plane as a fixed plane, which won't follow later changes to the face; for a face whose history can't keep an attachment, such as a converted mesh's); ",
@@ -1555,6 +1555,10 @@ fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
         let (id, points, body) = super::face::sketch_of_faces(s, &points, cmd, str_(p, "face_body"), fixed)?;
         Some((id, Some(ProfileSel::Points { points }), Some(body)))
     } else {
+        // A face is the whole profile: a sketch or profiles beside it would be dropped unseen.
+        if p.get("face").is_some_and(|v| !v.is_null()) && (p.get("sketch").is_some_and(|v| !v.is_null()) || p.get("profiles").is_some()) {
+            return Err(bad(cmd, "an extrude's profile is either a face or a sketch, not both"));
+        }
         None
     };
     extrude_from(s, p, grouped)
@@ -3214,11 +3218,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
-    let picks = if p.get("edges").is_none() && !faces.is_empty() {
-        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string) }
-    } else {
-        edge_points(s, p, cmd)?
-    };
+    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
+    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3361,23 +3362,23 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
-    let mut out = add_feature(
-        s,
-        p,
-        FeatureKind::Fillet {
-            faces: faces.into_iter().map(FacePick).collect(),
-            edges: picks.points.into_iter().map(Position).collect(),
-            radius,
-            body: picks.body.map(BodyName::from),
-            style,
-            fit,
-            corner,
-            setbacks,
-            turn,
-            tangent_chain,
-            edge_radii,
-        },
-    )?;
+    let kind = FeatureKind::Fillet {
+        faces: faces.into_iter().map(FacePick).collect(),
+        edges: picks.points.into_iter().map(Position).collect(),
+        radius,
+        body: picks.body.map(BodyName::from),
+        style,
+        fit,
+        corner,
+        setbacks,
+        turn,
+        tangent_chain,
+        edge_radii,
+    };
+    let mut out = match &face_picked {
+        Some(picked) => add_face_feature(picked, s, p, kind)?,
+        None => add_feature(s, p, kind)?,
+    };
     // The radii the fillet used, when `fit: reduce` reduced it.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)
