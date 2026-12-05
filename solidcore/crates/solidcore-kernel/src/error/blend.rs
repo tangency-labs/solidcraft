@@ -228,8 +228,8 @@ pub enum BlendFailure {
     ChamferFaceNotOfEdge,
     /// The chamfer size given for an edge is not one it can take: a distance, chord or angle
     /// that is not finite and positive, setbacks at the edge's wedge that are not finite and
-    /// positive (an angle so small the second underflows to 0), distances that fold at the
-    /// wedge (each must be more than the other's cosine of it), any size where the edge's
+    /// positive (an angle so small the second underflows to 0), offsets that overflow,
+    /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
     /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
@@ -281,6 +281,12 @@ pub enum BlendFailure {
         /// The crossings found.
         crossings: usize,
     },
+    /// The step of the fillet executive that computes a corner's edges failed ("Fillet Corner
+    /// Error: Corner Edge Computation Failure" in its error info): [`Self::ExecutiveStepFailed`]
+    /// of that step, named apart so a caller can tell it by its kind
+    /// ([`ErrorKind::CornerEdgesNotComputed`]), neither a defect nor a refusal on its own, so
+    /// the kept cause decides; status `SM_ERR`.
+    CornerEdgesNotComputed,
     /// A fillet corner step is given a corner, or a pseudo-B-rep, that is not as the corner
     /// topology makes it: `input` names what it lacks or holds otherwise, `entity` the
     /// entity it is about (of the pseudo-B-rep, of the target body, or the corner's vertex)
@@ -971,6 +977,17 @@ pub enum BlendFailure {
     /// or a refusal (a drop that found no point is a [`BlendFailure::Defect`]). A failed
     /// stage ([`ErrorKind::Failed`]); status `SM_ERR`.
     RailEndNotDropped,
+    /// Not upstream (solidcraft#25137): where the blend's corners at its two ends cut its rail
+    /// back, the rail's ends pass each other along it by `overlap` (a length): the corners take
+    /// the whole of the rail, so the blend is larger than its edge allows. The executive refuses
+    /// it as no room (`NoRoomReason::CornersTakeWholeEdge`), with the largest size that fits
+    /// where that follows from the corners. ([`ErrorKind::CornersTakeWholeEdge`]); status
+    /// `SM_ERR_INVALID_INPUT`, the status of the negative interval upstream's trim makes there
+    /// (`SetMinMax`), so the goldens read the status upstream returns.
+    RailEndsCross {
+        /// How far the ends pass each other, along the rail.
+        overlap: f64,
+    },
     /// The rail's curve does not cross the end face's surface (its extension, or an end
     /// cap's plane) within `tolerance`, the solver's approximation tolerance: the rail end
     /// at a mixed-convexity end has no crossing. An empty search ([`ErrorKind::NotFound`]);
@@ -1452,6 +1469,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => SM_ERR,
             Self::CornerCurvesDoNotMeet => SM_ERR,
             Self::CornerCurvesMeetMoreThanOnce { .. } => SM_ERR,
+            Self::CornerEdgesNotComputed => SM_ERR,
             Self::CornerInputInvalid { input, .. } => input.upstream_status(),
             Self::CornerPatchFaceNotFound { .. } => SM_ERR_NULL_POINTER,
             Self::CornerPatchNotMade(miss) => miss.upstream_status(),
@@ -1546,6 +1564,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => SM_ERR,
             Self::RailEndMissesSideEdge { .. } => SM_ERR,
             Self::RailEndNotDropped => SM_ERR,
+            Self::RailEndsCross { .. } => SM_ERR_INVALID_INPUT,
             Self::RailMissesEndSurface { .. } => SM_ERR,
             Self::RailNotBlending { .. } => SM_ERR,
             Self::RationalRoundOutOfTolerance { .. } => SM_ERR,
@@ -1630,6 +1649,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
             Self::CornerCurvesDoNotMeet => ErrorKind::NotFound,
             Self::CornerCurvesMeetMoreThanOnce { .. } => ErrorKind::Unsupported,
+            Self::CornerEdgesNotComputed => ErrorKind::CornerEdgesNotComputed,
             Self::CornerInputInvalid { .. } => ErrorKind::InvalidInput,
             Self::CornerPatchFaceNotFound { .. } => ErrorKind::NotFound,
             Self::CornerPatchNotMade(miss) => miss.class(),
@@ -1725,6 +1745,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => ErrorKind::NotConverged,
             Self::RailEndMissesSideEdge { .. } => ErrorKind::NotFound,
             Self::RailEndNotDropped => ErrorKind::Failed,
+            Self::RailEndsCross { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::RailMissesEndSurface { .. } => ErrorKind::NotFound,
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
@@ -1821,6 +1842,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => true,
             Self::CornerCurvesDoNotMeet => true,
             Self::CornerCurvesMeetMoreThanOnce { .. } => true,
+            Self::CornerEdgesNotComputed => true,
             Self::CornerInputInvalid { .. } => true,
             Self::CornerPatchFaceNotFound { .. } => true,
             Self::CornerPatchNotMade(_) => true,
@@ -1915,6 +1937,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => true,
             Self::RailEndMissesSideEdge { .. } => true,
             Self::RailEndNotDropped => true,
+            Self::RailEndsCross { .. } => true,
             Self::RailMissesEndSurface { .. } => true,
             Self::RailNotBlending { .. } => true,
             Self::RationalRoundOutOfTolerance { .. } => true,
@@ -2035,7 +2058,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, distances that do not fold, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2064,6 +2087,12 @@ impl core::fmt::Display for BlendFailure {
             Self::CornerCurvesMeetMoreThanOnce { crossings } => write!(
                 f,
                 "{}: the corner's two intersection curves cross {crossings} times, not once",
+                self.class()
+            ),
+            Self::CornerEdgesNotComputed => write!(
+                f,
+                "{}: the fillet executive could not compute the edges of a corner (the error info \
+                 says which)",
                 self.class()
             ),
             Self::CornerInputInvalid { input, .. } => {
@@ -2478,6 +2507,11 @@ impl core::fmt::Display for BlendFailure {
             Self::RailEndNotDropped => write!(
                 f,
                 "{}: the drop of a processed end vertex onto its rail failed",
+                self.class()
+            ),
+            Self::RailEndsCross { overlap } => write!(
+                f,
+                "{}: where the corners cut the rail back, its ends pass each other by {overlap}",
                 self.class()
             ),
             Self::RailMissesEndSurface { tolerance } => write!(
@@ -3463,8 +3497,8 @@ mod tests {
         let shapes = [
             (S::MoreThanFourEdges, SM_ERR),
             (S::BlendedEdgeOffRing, SM_ERR),
-            (S::AdjacentBlendedEdges, SM_ERR),
             (S::RingEdgesShareNoFace, SM_ERR_NULL_POINTER),
+            (S::RingFaceRepeated, SM_ERR),
             (S::BevelNotOfThreeEdges, SM_ERR),
             (S::NoConvexSideEdge, SM_ERR_NULL_POINTER),
             (S::RingEdgeOffClosedBlendFaces, SM_ERR),
@@ -4508,6 +4542,35 @@ mod tests {
                 CornerStep::CommonFaceNotPlanar,
                 ErrorKind::NotWithinTolerance,
             ),
+            (
+                CornerStep::EndFaceMitreCreaseEndNotFound,
+                ErrorKind::NotFound,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseEndOffEndFace,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseLeavesRound,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreEdgesTurnBack,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailMissesSideEdge,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailsDoNotCrossAhead,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceMitreRailsRunOn, ErrorKind::Unsupported),
+            (
+                CornerStep::EndFaceMitreSideEdgeOtherConvexity,
+                ErrorKind::Unsupported,
+            ),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -4831,6 +4894,11 @@ mod tests {
             ),
             (BlendFailure::CornerRefused, ErrorKind::Failed, SM_ERR),
             (BlendFailure::ExecutiveStepFailed, ErrorKind::Failed, SM_ERR),
+            (
+                BlendFailure::CornerEdgesNotComputed,
+                ErrorKind::CornerEdgesNotComputed,
+                SM_ERR,
+            ),
         ];
         for (cause, class, status) in rows {
             assert!(!cause.is_phrase(), "{cause:?}");
@@ -5276,6 +5344,7 @@ mod tests {
     fn the_kept_feature_and_crease_trim_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
         for (stop, class) in [
+            (KeepStop::BossOnCurvedFace, ErrorKind::Unsupported),
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),

@@ -33,7 +33,7 @@ use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{ArcMap, Similarity2};
+use solidcraft_geom::{ArcMap, EPS, Similarity2};
 use solidcraft_kernel::api::curves::Curve;
 use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin, History};
@@ -166,7 +166,7 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         let segs = outline(&regions);
         Ok::<_, String>((regions, segs))
     });
-    let mut cut_faces: Vec<(usize, &str, Vec<Region2>)> = Vec::new();
+    let mut cut_faces = Vec::new();
     let mut outlines: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
     for ((at, body, telling), result) in candidates.into_iter().zip(extracted) {
         let (regions, segs) = match result {
@@ -186,35 +186,68 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         if *telling == CutFaces::InDoubt {
             out.doubted.push((at, DOUBT.into()));
         }
-        cut_faces.push((at, body.name.as_str(), regions));
+        let tolerance_mm = body.body.planar_edges_tolerance() * map.scale();
+        cut_faces.push((at, body.name.as_str(), regions, tolerance_mm));
         outlines.push(segs);
     }
     // The screen's rule picks each hatch from the cut faces' outlines on paper, flat on z = 0.
-    let parts: Vec<CutPart> = cut_faces.iter().zip(&outlines).map(|((_, name, _), segments)| CutPart { seed: seed(name), segments }).collect();
+    let parts: Vec<CutPart> = cut_faces.iter().zip(&outlines).map(|((_, name, _, _), segments)| CutPart { seed: seed(name), segments }).collect();
     let picked = pick(&parts, Vec3::Z);
     let base = SPACING_LINES * LineKind::Thin.width_mm(group);
-    let jobs: Vec<(usize, Vec<Region2>, f64, f64)> = cut_faces
+    let jobs: Vec<_> = cut_faces
         .into_iter()
         .zip(picked)
-        .map(|((shown, _, regions), hatch)| {
+        .map(|((shown, _, regions, tolerance_mm), hatch)| {
             let angle = if hatch.turned() { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 };
             let spacing_mm = base * SPACINGS.get(hatch.colour()).copied().unwrap_or(1.0);
-            (shown, regions, angle, spacing_mm)
+            (shown, regions, angle, spacing_mm, tolerance_mm)
         })
         .collect();
-    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm)| {
+    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, _)| {
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
         let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, offset) };
         (filled, strokes)
     });
-    for ((shown, regions, angle, spacing_mm), result) in jobs.into_iter().zip(hatched) {
+    for ((shown, mut regions, angle, spacing_mm, tolerance_mm), result) in jobs.into_iter().zip(hatched) {
         match result {
-            Some((filled, Ok(strokes))) => out.bodies.push(BodyHatch { shown, angle, spacing_mm, filled, regions, strokes }),
+            Some((filled, Ok(strokes))) => {
+                if filled {
+                    for region in &mut regions {
+                        for ring in std::iter::once(&mut region.outer).chain(&mut region.holes) {
+                            close_fill_loop(ring, tolerance_mm);
+                        }
+                    }
+                }
+                out.bodies.push(BodyHatch { shown, angle, spacing_mm, filled, regions, strokes });
+            }
             Some((_, Err(why))) => out.refused.push((shown, why)),
             None => out.refused.push((shown, "hatch worker failed".into())),
         }
     }
     out
+}
+
+/// Independently projected edges can miss at a shared vertex. Join those ends within the
+/// body's projection tolerance on paper, leaving any loop with a larger gap for the paper
+/// validator to reject.
+fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
+    if !tolerance_mm.is_finite() || ring.is_closed(EPS) {
+        return;
+    }
+    let mut closed = Vec::with_capacity(ring.segs.len());
+    for (seg, next) in ring.segs.iter().zip(ring.segs.iter().cycle().skip(1)) {
+        closed.push(*seg);
+        let (a, b) = (seg.end(), next.start());
+        let gap = a.dist(b);
+        if gap <= EPS {
+            continue;
+        }
+        if !gap.is_finite() || gap > tolerance_mm {
+            return;
+        }
+        closed.push(Seg2::Line { a, b });
+    }
+    ring.segs = closed;
 }
 
 /// Plain lines at `angle`, `spacing_mm` apart across the cut faces, each followed as a closed
@@ -477,6 +510,8 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
     let tol = body.planar_edges_tolerance();
     let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)));
     let mut out = Vec::new();
+    // One budget for the big spline nets of every face of the body: its faces share edges and curves.
+    let mut nets = solidcraft_kernel::projection::NET_WORK;
     for index in 0..body.face_count() {
         if let CutFaces::Coplanar(parts) = telling
             && let Some(part) = parts.get(&index)
@@ -493,7 +528,7 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
             continue;
         }
         out.push(
-            face_region(body, index, basis, false)
+            face_region(body, index, basis, false, &mut nets)
                 .ok_or_else(|| format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)"))?,
         );
     }
@@ -502,7 +537,7 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
 
 /// Read the trimmed face in plane coordinates. Exact curves are required before a Boolean;
 /// a spline sampled for the display hatcher cannot define the material on a jog.
-fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<Region2> {
+fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool, nets: &mut usize) -> Option<Region2> {
     let record = body.record();
     let face = record.faces.get(index)?;
     let loops: Vec<&[solidcore_record::brep::OrientedEdge]> = face
@@ -514,7 +549,7 @@ fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<
         })
         .collect();
     let edges: Vec<usize> = loops.iter().flat_map(|l| l.iter().map(|e| e.edge as usize)).collect();
-    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges(basis, &edges)).collect();
+    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges_within(basis, &edges, nets)).collect();
     let rings: Option<Vec<Loop2>> = loops
         .iter()
         .map(|l| {
@@ -539,6 +574,8 @@ fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<
 fn coplanar_faces(uncut: &Body, section: &Body, planes: &[Plane], history: &History) -> Result<BTreeMap<usize, CoplanarFace>, String> {
     let tol = uncut.planar_edges_tolerance();
     let mut parts = BTreeMap::new();
+    // One budget for each body's big spline nets, over all the faces read.
+    let (mut section_nets, mut uncut_nets) = (solidcraft_kernel::projection::NET_WORK, solidcraft_kernel::projection::NET_WORK);
     for (index, face) in history.faces.iter().enumerate() {
         // A face inherited solely from the body contains no newly cut material. A
         // cutter-only face needs no trimming. Only mixed provenance requires a Boolean.
@@ -560,11 +597,11 @@ fn coplanar_faces(uncut: &Body, section: &Body, planes: &[Plane], history: &Hist
         if own.is_empty() {
             continue;
         }
-        let read = |body: &Body, face| {
-            face_region(body, face, plane, true).ok_or_else(|| "a coplanar section face has an outline that cannot be read exactly".to_owned())
+        let read = |body: &Body, face, nets: &mut usize| {
+            face_region(body, face, plane, true, nets).ok_or_else(|| "a coplanar section face has an outline that cannot be read exactly".to_owned())
         };
-        let cap = read(section, index)?;
-        let walls = own.into_iter().map(|face| read(uncut, face)).collect::<Result<Vec<_>, _>>()?;
+        let cap = read(section, index, &mut section_nets)?;
+        let walls = own.into_iter().map(|face| read(uncut, face, &mut uncut_nets)).collect::<Result<Vec<_>, _>>()?;
         let material =
             solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&cap), &walls, solidcraft_kernel::BoolOp::Cut, tol.clamp(1e-9, 1.0))
                 .map_err(|e| format!("the original wall could not be separated from the cut face: {e}"))?;
@@ -641,6 +678,26 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, half_space};
 
     use super::*;
+
+    #[test]
+    fn a_solid_hatch_closes_only_gaps_within_the_projection_tolerance() {
+        let gap = 4.8e-5;
+        let a = Vec2::ZERO;
+        let b = Vec2::new(10.0, 0.0);
+        let c = Vec2::new(10.0, 1.0);
+        let open = Loop2 {
+            segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b + Vec2::new(0.0, gap / 2.0), b: c }, Seg2::Line { a: c, b: a + Vec2::new(gap, 0.0) }],
+        };
+        let mut closed = open.clone();
+        close_fill_loop(&mut closed, 5e-5);
+        assert!(closed.is_closed(EPS));
+        assert_eq!(closed.segs.len(), 5, "join both gaps, including the last to the first");
+
+        let mut refused = open.clone();
+        close_fill_loop(&mut refused, 4e-5);
+        assert_eq!(refused, open);
+        assert!(!refused.is_closed(EPS));
+    }
 
     /// A face whose record lists its hole first (truck does; the record tells the loops apart by
     /// orientation, not order), seen from either side: the region is the 10 mm square less the

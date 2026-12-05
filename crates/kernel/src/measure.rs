@@ -240,6 +240,15 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
         .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
 }
 
+/// [`levels_along`] the plane through `at` square to `dir`: how far `b` reaches along `dir`, measured
+/// from `at`. Refused when `dir` is not a direction.
+pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]> {
+    use solidcraft_geom::PlaneGeom;
+    let plane = solidcore_record::Plane::from_normal(at, dir)
+        .ok_or_else(|| crate::KernelError::Invalid("the reach along a direction needs a direction that is not zero".into()))?;
+    levels_along(b, &plane)
+}
+
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
 /// reach ([`levels_along`]), and only the box's corners to read.
 pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {

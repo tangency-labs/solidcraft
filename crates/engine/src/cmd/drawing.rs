@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
+use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
 use solidcraft_doc::drawing::{self, Drawing, Source, template};
@@ -64,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_SAVE_CONTRACT)
         .output(output_schema_for::<TemplateSaveResult>)
         .params(
-            "path: a .scdwg file (a .json path gets a .scdwg file beside it with the same stem) → {path: the file written, bytes, renamed_from?: the requested .json path}. Saves the open drawing as a template with its sheets, borders, title blocks with their logos and plain-text overrides, sheet notes and sketches with fills, table layouts and symbol definitions, projection, units, language, revision numbering, and drawing properties. It clears the drawing number, sources, views and their notes, dimensions, balloons, placed images, revision rows, table row overrides, and the component each sheet documents. A parts list reads the current design's root when a drawing is created from the template. drawing.create and drawing.template.apply accept the template file. A drawing made from the template gets its own copy.",
+            "path: a .scdwg file (a .json path gets a .scdwg file beside it with the same stem) → {path: the file written, bytes, renamed_from?: the requested .json path}. Saves the open drawing as a template with its sheets, borders, title blocks with their logos and plain-text overrides, sheet notes and sketches with fills, table layouts and symbol definitions, projection, units, language, revision numbering, and drawing properties. It clears the drawing number, sources, views with everything in them (notes, dimensions, balloons, placed symbols, GD&T frames and datum features), placed images, revision rows, table row overrides, and the component each sheet documents. A parts list reads the current design's root when a drawing is created from the template. drawing.create and drawing.template.apply accept the template file. A drawing made from the template gets its own copy.",
         ),
     CommandSpec::new("drawing.template.list", "List Drawing Templates", crate::checked!("drawing.template.list", template_list))
         .any_part()
@@ -98,14 +99,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
-        "→ {id, name, units, projection, updates: automatic or deferred, language, font, line_group, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
+        "→ {id, name, units, projection, updates: automatic or deferred, language, font, line_group, length_format: \"decimal\" or {fractional_inch: {denominator}}, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
     ),
     CommandSpec::new("drawing.set", "Drawing Settings", crate::checked!("drawing.set", set))
         .in_drawing()
         .icon("settings")
         .doc_only()
         .contract(&SET_CONTRACT)
-        .params("name?, language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). One undo step."),
+        .params("name?, language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. One undo step."),
     CommandSpec::new("drawing.properties", "Drawing Properties", properties).in_drawing().icon("settings").noundo().doc_only().params(
         "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description, material, finish and license, each its text or null. The design properties' rules (document.metadata).",
     ),
@@ -445,7 +446,7 @@ pub(super) fn view_label(d: &Drawing, view: &View) -> String {
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
             }
-            ViewKind::Auxiliary { parent, .. } => {
+            ViewKind::Auxiliary { parent, .. } | ViewKind::Looking { parent, .. } => {
                 label.push_str("Auxiliary of ");
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
@@ -574,6 +575,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "font": d.font,
         "line_group": d.line_group,
         "view_letters": d.view_letters,
+        "length_format": d.length_format,
         "font_note": solidcraft_sketch::paper_font_note(&solidcraft_sketch::font_dirs(), &d.font),
         "font_fallbacks": solidcraft_sketch::paper_fallback_notes(&solidcraft_sketch::font_dirs(), &d.font, &d.language, texts.iter().map(String::as_str)),
         "properties": d.properties,
@@ -695,9 +697,33 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(reuse) = request.view_letters_reuse {
             d.view_letters.reuse = reuse;
         }
+        if request.length_format.is_some() || request.fraction_denominator.is_some() {
+            d.length_format = length_format(cmd, d.length_format, request.length_format.as_deref(), request.fraction_denominator)?;
+        }
         Ok(())
     })?;
     inspect(s, &Value::Null)
+}
+
+/// The drawing's length format after `drawing.set` names a `format` and a `denominator`, either or
+/// both. Naming only a denominator changes the fraction of a drawing that is already fractional.
+fn length_format(cmd: &str, now: LengthFormat, format: Option<&str>, denominator: Option<u8>) -> Result<LengthFormat> {
+    let fractional = |denominator: u8| {
+        let next = LengthFormat::FractionalInch { denominator };
+        next.validate().map(|()| next).map_err(|why| crate::params::bad(cmd, why))
+    };
+    match (format, denominator) {
+        (Some("decimal"), None) => Ok(LengthFormat::Decimal),
+        (Some("decimal"), Some(_)) => Err(crate::params::bad(cmd, "fraction_denominator goes with length_format fractional_inch")),
+        (Some("fractional_inch"), given) => {
+            let kept = if let LengthFormat::FractionalInch { denominator } = now { denominator } else { DEFAULT_DENOMINATOR };
+            fractional(given.unwrap_or(kept))
+        }
+        (None, Some(denominator)) if matches!(now, LengthFormat::FractionalInch { .. }) => fractional(denominator),
+        (None, Some(_)) => Err(crate::params::bad(cmd, "fraction_denominator needs length_format fractional_inch")),
+        (Some(_), _) => Err(crate::params::bad(cmd, "length_format is decimal or fractional_inch")),
+        (None, None) => Ok(now),
+    }
 }
 
 fn properties(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -716,6 +742,9 @@ fn keep_properties(s: &mut Session, cmd: &str, next: solidcraft_doc::Metadata) -
 fn properties_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.properties.set";
     let (next, changed) = super::metadata::setting(cmd, &s.drawing(cmd)?.properties, p)?;
+    if changed.iter().any(|k| k == solidcraft_doc::metadata::PART_NUMBER_EXPRESSION) {
+        return Err(crate::params::bad(cmd, "a drawing's number is text: part_number_expression is a design's or a component's"));
+    }
     let metadata = keep_properties(s, cmd, next)?;
     Ok(json!({"metadata": metadata, "changed": changed}))
 }

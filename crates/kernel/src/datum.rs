@@ -188,7 +188,7 @@ pub fn record_curves(segs: &[PathSeg]) -> Result<Vec<(Curve, [f64; 2])>> {
     segs.iter().map(record_curve).collect()
 }
 
-fn record_curve(seg: &PathSeg) -> Result<(Curve, [f64; 2])> {
+pub(crate) fn record_curve(seg: &PathSeg) -> Result<(Curve, [f64; 2])> {
     match seg {
         PathSeg::Line { a, b } => Ok((Curve::Line { start: arr(*a), end: arr(*b) }, [0.0, 1.0])),
         PathSeg::Bezier(z) => {

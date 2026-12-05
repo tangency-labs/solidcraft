@@ -329,10 +329,20 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
         if !items.is_empty() {
             items.push(Item::sep());
         }
+        let contents = folder_features(app, &selected_groups);
+        // Roll the history marker to the end of the folders: after the last feature they hold, in
+        // timeline order, as a feature row's Roll Back Here rolls to after its own feature
+        // (#25954). A folder of joints alone has no feature to stop after. The feature menu is
+        // left out: it already offers Roll Back Here for the feature it was opened on.
+        if !feature_menu {
+            let roll = Item::action("ui.history.rollFolderBack", "Roll Back Here", "rollback")
+                .on_if(!contents.is_empty())
+                .with(json!({"groups":selected_groups}));
+            items.push(roll);
+        }
         let mut remove = Item::action("ui.history.deleteFolders", "Delete Selected Folders", "delete").with(json!({"groups":selected_groups}));
         remove.tip = Some(tr!("timeline.delete_folders_tip").to_string());
         items.push(remove);
-        let contents = folder_features(app, &selected_groups);
         let joints = folder_joints(app, &selected_groups);
         let has_contents = !contents.is_empty() || !joints.is_empty();
         let all_suppressed = has_contents
@@ -374,6 +384,15 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
         }
         "ui.history.removeFromFolder" => {
             let _ = app.run("timeline.move_to_group", p.clone());
+        }
+        "ui.history.rollFolderBack" => {
+            // The last feature the folders and the folders nested in them hold, which is the last
+            // one in timeline order: `timeline.roll_to` keeps that feature and everything before it
+            // active.
+            let groups = ids("groups");
+            if let Some(last) = folder_features(app, &groups).last().copied() {
+                let _ = app.run_heavy("timeline.roll_to", json!({"feature": last}));
+            }
         }
         "ui.history.deleteFolders" => {
             let _ = app.run("timeline.ungroup", p.clone());
@@ -643,58 +662,31 @@ fn timeline_group_name(
     faint: bool,
     t: &Tokens,
 ) -> bool {
-    let editing =
-        matches!(app.menu.rename.as_ref().map(|rename| &rename.what), Some(crate::context_menu::RenameWhat::TimelineGroup(id)) if *id == group.id);
-    if !editing {
-        if !names {
-            return false;
-        }
+    // The folder's name is edited in its row as a browser row's is, however the rename began.
+    let row = folder_row_id(group.id);
+    crate::row_rename::adopt(app, &crate::context_menu::RenameWhat::TimelineGroup(group.id), row);
+    let label_left = rect.left() + 40.0 + offset;
+    let label = Rect::from_min_max(pos2(label_left, rect.top() + 1.0), pos2(rect.right() - 3.0, rect.bottom() - 1.0));
+    if crate::row_rename::editor(app, ui, row, label, &format!("timeline-folder-rename:{}", group.name)).is_some() {
+        return true;
+    }
+    if names {
+        // Right-to-left folder names are painted in their visual order, as main paints them.
+        let display_name = solidcraft_ui_text::bidi::visual(&group.name);
         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
-            pos2(rect.left() + 40.0 + offset, rect.center().y),
+            pos2(label_left, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            &group.name,
+            &display_name,
             egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             if faint { t.text.gamma_multiply(0.42) } else { t.text },
         );
-        return false;
     }
+    false
+}
 
-    let Some(mut rename) = app.menu.rename.take() else { return false };
-    // F2 starts the rename before it is known where it is drawn; the row owns it from here (#16217).
-    if !rename.inline {
-        rename.inline = true;
-        rename.focused = false;
-    }
-    let left = rect.left() + 38.0 + offset;
-    let edit_rect = Rect::from_min_max(pos2(left, rect.top() + 1.0), pos2(rect.right() - 3.0, rect.bottom() - 1.0));
-    let edit_id = ui.scope_id().with(("timeline_group_rename", group.id));
-    let response = crate::ui_kit::inline_name(ui, edit_rect, edit_id, &mut rename.text);
-    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-    crate::scenario::publish_handle(&format!("timeline-folder-rename:{}", group.name), edit_rect.center());
-    if !rename.focused {
-        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
-            let end = rename.text.chars().count();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-            state.store(ui.ctx(), edit_id);
-        }
-        response.request_focus();
-        rename.focused = true;
-    }
-    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-    let commit = ui.input(|input| input.key_pressed(egui::Key::Enter)) || response.lost_focus();
-    if escape {
-        // Dropping the shared state cancels the edit and leaves the old name intact.
-    } else if commit {
-        // A refused name keeps the editor open, focused with the name selected; the status line
-        // says why.
-        if crate::context_menu::commit_rename(app, &rename).is_err() {
-            rename.focused = false;
-            app.menu.rename = Some(rename);
-        }
-    } else {
-        app.menu.rename = Some(rename);
-    }
-    true
+/// The History folder row `group`, for renaming it in place (`row_rename`).
+fn folder_row_id(group: u64) -> egui::Id {
+    egui::Id::unique(("history_folder_row", group))
 }
 
 fn vertical_group_row(
@@ -769,9 +761,16 @@ fn vertical_group_row(
     let fold_rect = Rect::from_min_max(pos2(rect.left() + offset, rect.top()), pos2(rect.left() + offset + 18.0, rect.bottom()));
     crate::scenario::publish_handle(&format!("timeline-folder-fold:{}", group.name), fold_rect.center());
     let fold = ui.interact(fold_rect, ui.scope_id().with(("timeline_group_fold", group.id)), Sense::click());
+    // A slower second click on the name renames the folder in its row, as in the browser; so does
+    // a double-click, as before.
+    let pressed = !renaming && !fold.clicked() && response.clicked();
+    let click = crate::row_rename::slow_click(ui, folder_row_id(group.id), pressed, pressed, response.double_clicked(), names);
     if fold.clicked() {
         crate::timeline_folders::set_open(app, group.id, !open);
-    } else if !renaming && response.clicked() {
+    } else if click.rename {
+        select_only(app, TimelineItem::Group(group.id));
+        crate::row_rename::start(app, crate::context_menu::RenameWhat::TimelineGroup(group.id), folder_row_id(group.id), rect.left_bottom());
+    } else if click.clicked {
         select_item(app, ui, TimelineItem::Group(group.id), order);
     }
     if !renaming && response.drag_started() {
@@ -1214,9 +1213,10 @@ fn feature_row_body(
     // Dragged features take the colour of their drop bar, with the sketches listed under them.
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
+    let display_name = crate::i18n::tr_name(name);
     crate::ui_kit::HistoryChip {
         icon,
-        name,
+        name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
@@ -1249,21 +1249,35 @@ fn feature_row_body(
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
-            let listed = tr!("ui.history_sketch_listed_under", feature = host);
+            let host = crate::i18n::tr_name(host);
+            let listed = tr!("ui.history_sketch_listed_under", feature = &host);
             crate::ui_kit::text(ui, &listed, crate::ui_kit::Text::Value("history_listed_under", false));
         }
     });
+    // A slower second click on the name renames the feature in its row, as a browser row does
+    // (`row_rename`); a sketch listed under its feature has its own row for that.
+    let pressed = response.clicked() && !on_fold;
+    let row_id = egui::Id::unique(("history_feature_row", id));
+    let click = crate::row_rename::slow_click(ui, row_id, pressed, pressed, response.double_clicked(), names && !reference);
     if response.clicked() && on_fold {
         if let Some((key, default)) = fold {
             crate::browser::toggle_fold(app, key, *default);
         }
-    } else if response.clicked() {
+    } else if click.rename {
+        select_only(app, TimelineItem::Feature(id));
+        crate::row_rename::start(app, crate::context_menu::RenameWhat::Feature(id), row_id, rect.left_bottom());
+    } else if click.clicked {
         let modifiers = ui.input(|i| i.modifiers);
         // A plain click on a sketch gives an open Extrude, Revolve or Emboss its profiles, as
         // the bottom History and the Browser's Sketches folder do (#23872).
         if !crate::timeline::pick_feature_into_dialog(app, id, modifiers) && !(!modifiers.any() && crate::browser::pick_sketch_into_dialog(app, id)) {
             select_item(app, ui, TimelineItem::Feature(id), order);
         }
+    }
+    if names && !reference {
+        let label =
+            Rect::from_min_max(pos2(crate::ui_kit::HistoryChip::name_left(chip), chip.top() + 1.0), pos2(chip.right() - 3.0, chip.bottom() - 1.0));
+        crate::row_rename::editor(app, ui, row_id, label, &format!("history-rename:{name}"));
     }
     if response.double_clicked() && !on_fold {
         rows.edit = Some(id);
@@ -1714,6 +1728,66 @@ mod tests {
         );
     }
 
+    /// #15331: a slower second click on a feature's name in the History edits it in the row, as
+    /// a browser row does; the whole name is selected, so typing replaces it. A double-click
+    /// still edits the feature.
+    #[test]
+    fn a_history_feature_renames_in_its_row_on_a_slow_second_click() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        let feature =
+            harness.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Feature"})).unwrap()["feature"].as_u64().unwrap();
+        harness.frames(4);
+
+        harness.step(&json!({"click": {"handle": "timeline:Feature"}})).unwrap();
+        assert!(harness.app.menu.rename.is_none(), "the first click only selects the feature");
+        harness.frames(30);
+        harness.step(&json!({"click": {"handle": "timeline:Feature"}})).unwrap();
+        assert!(harness.app.menu.rename.is_none(), "the rename waits out the double-click delay");
+        harness.frames(30);
+        assert!(matches!(
+            harness.app.menu.rename.as_ref(),
+            Some(crate::context_menu::Rename { what: crate::context_menu::RenameWhat::Feature(id), inline: true, .. }) if *id == feature
+        ));
+        assert!(handle_at("history-rename:Feature").is_some(), "the name is edited in its History row");
+        harness.step(&json!({"text": "Renamed"})).unwrap();
+        harness.step(&json!({"key": "Enter"})).unwrap();
+        harness.frames(2);
+        assert!(harness.app.menu.rename.is_none());
+        assert_eq!(harness.app.session.doc.feature(feature).map(|f| f.name.as_str()), Some("Renamed"));
+
+        harness.frames(30);
+        harness.step(&json!({"click": {"handle": "timeline:Renamed"}, "double": true})).unwrap();
+        harness.frames(30);
+        assert!(harness.app.menu.rename.is_none(), "a double-click does not rename");
+        assert!(harness.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == feature)), "a double-click edits the feature");
+    }
+
+    /// #15331: a slower second click on a History folder's name edits it in the row.
+    #[test]
+    fn a_history_folder_renames_in_its_row_on_a_slow_second_click() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        harness.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Feature"})).unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Feature"]})).unwrap()["group"].as_u64().unwrap();
+        harness.frames(4);
+
+        harness.step(&json!({"click": {"handle": "timeline-folder:Folder"}})).unwrap();
+        assert!(harness.app.menu.rename.is_none(), "the first click only selects the folder");
+        harness.frames(30);
+        harness.step(&json!({"click": {"handle": "timeline-folder:Folder"}})).unwrap();
+        harness.frames(30);
+        assert!(matches!(
+            harness.app.menu.rename.as_ref(),
+            Some(crate::context_menu::Rename { what: crate::context_menu::RenameWhat::TimelineGroup(id), inline: true, .. }) if *id == group
+        ));
+        assert!(handle_at("timeline-folder-rename:Folder").is_some(), "the name is edited in the folder's row");
+        harness.step(&json!({"text": "Parts"})).unwrap();
+        harness.step(&json!({"key": "Enter"})).unwrap();
+        harness.frames(2);
+        assert_eq!(harness.app.session.doc.timeline_groups.first().map(|g| g.name.as_str()), Some("Parts"));
+    }
+
     /// The upright History can be on screen with `timeline_left` off (a side zone, a tall narrow
     /// bottom section); its folder rows must still type the name in the row, never in the
     /// floating box at (0, 0) (#16217).
@@ -1842,6 +1916,50 @@ mod tests {
         harness.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(harness.app.session.doc.features.len(), 3);
         assert_eq!(harness.app.session.doc.timeline_groups.len(), 2, "one undo step");
+    }
+
+    /// A folder's menu rolls the history marker to the end of the folder, as a feature row's Roll
+    /// Back Here rolls to its own feature: what the folder and the folders nested in it hold stays
+    /// active, and everything after it is rolled back (#25954).
+    #[test]
+    fn folder_menu_rolls_the_history_marker_to_the_end_of_the_folder() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for (name, x) in [("Stock", 0), ("Inside", 20), ("Nested", 40), ("Later", 60)] {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name});
+            harness.app.run("solid.box", params).unwrap();
+        }
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Nested"]})).unwrap()["group"].as_u64().unwrap();
+        harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Inside"], "parent": outer})).unwrap();
+        harness.frames(4);
+        let drawn = |harness: &Harness| harness.app.session.model.state().bodies.len();
+        assert_eq!(drawn(&harness), 4, "the whole history is active to start with");
+
+        // The nested folder holds one feature: the marker stops after it.
+        folder_menu(&mut harness, "Inner", "Roll Back Here");
+        assert_eq!(harness.app.session.doc.marker, Some(2), "the marker sits after the folder's feature");
+        assert_eq!(drawn(&harness), 2);
+
+        // The outer folder holds its own feature and the nested one, so it ends later: the last
+        // feature in the history, not the last one grouped.
+        folder_menu(&mut harness, "Outer", "Roll Back Here");
+        assert_eq!(harness.app.session.doc.marker, Some(3));
+        assert_eq!(drawn(&harness), 3);
+    }
+
+    /// A folder of joints has no feature to stop after, so its menu's Roll Back Here is off.
+    #[test]
+    fn a_folder_of_joints_alone_cannot_roll_the_history_back() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        harness.app.run("component.create", json!({"name":"Part"})).unwrap();
+        let joint = harness.app.run("joint.as_built", json!({"type":"rigid", "a":0, "b":"Part", "name":"Glue"})).unwrap()["joint"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name":"Joints", "joints":[joint]})).unwrap()["group"].as_u64().unwrap();
+        harness.frames(4);
+        harness.app.tree.picked_timeline_groups = vec![group];
+        let groups = harness.app.session.doc.timeline_groups.clone();
+        let roll = selection_items(&harness.app, &groups, false).into_iter().find(|item| item.id == "ui.history.rollFolderBack");
+        assert!(roll.is_some_and(|item| !item.enabled), "a joint folder is not a place to roll back to");
     }
 
     /// When a feature outside the folder needs one inside, the delete asks first, and its Delete
@@ -2875,5 +2993,94 @@ mod tests {
 
         assert!(handle_at("timeline:HiddenExtrude").is_none(), "hidden feature is left out");
         assert!(handle_at("timeline:RootSketch").is_some(), "visible sketch keeps its own row");
+    }
+
+    /// Default auto-generated feature names in Historique (`timeline_left`) localize according to
+    /// the active UI locale while user-renamed features, `timeline:` handles, and underlying
+    /// document feature names remain unchanged.
+    #[test]
+    fn vertical_history_localizes_default_feature_names_while_preserving_handles_and_custom_names() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.app.preferences.language = "fr".into();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 1})).unwrap();
+        h.app.run("solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "name": "CustomBox", "body_name": "CustomBody"}),
+            )
+            .unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 5, "width": 5, "height": 5, "corner": [70, 0, 0], "operation": "new_body", "name": "Boss", "body_name": "BossBody"}),
+            )
+            .unwrap();
+        h.app.run("solid.pattern.rectangular", json!({"bodies": ["CustomBody"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})).unwrap();
+        h.settle();
+        h.frames(4);
+
+        // Underlying document feature names must remain intact for persistence and replay.
+        let doc_names: Vec<&str> = h.app.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(doc_names, ["Sketch1", "Extrude1", "Chamfer1", "Mirror1", "CustomBox", "Boss", "RectangularPattern1"]);
+
+        // Scenario handles remain keyed on the stable feature name.
+        for raw in &doc_names {
+            assert!(handle_at(&format!("timeline:{raw}")).is_some(), "missing handle timeline:{raw}");
+        }
+
+        let output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let painted: Vec<&str> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
+
+        for localized in ["Esquisse1", "Extrusion1", "Chanfrein1", "Symétrie1", "Répétition rectangulaire1", "CustomBox", "Boss"] {
+            assert!(painted.contains(&localized), "missing localized/custom feature name {localized:?} in painted texts: {painted:?}");
+        }
+        for untranslated in ["Sketch1", "Extrude1", "Chamfer1", "Mirror1", "RectangularPattern1"] {
+            assert!(!painted.contains(&untranslated), "raw English default name {untranslated:?} should not be painted in French: {painted:?}");
+        }
+
+        // Hovering Extrude1 shows localized feature name and type in tooltip.
+        let extrude_at = handle_at("timeline:Extrude1").unwrap();
+        h.app.synthetic.push(egui::Event::PointerMoved(extrude_at));
+        h.frames(90);
+        let tip_output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let tip_texts: Vec<&str> = crate::test_support::text_shapes(&tip_output).map(|t| t.galley.text()).collect();
+        assert!(tip_texts.contains(&"Extrusion1  (Extrusion)"), "expected localized tooltip header, got {tip_texts:?}");
+    }
+
+    #[test]
+    fn browser_history_localizes_default_feature_names_while_preserving_handles() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
+        h.app.preferences.language = "fr".into();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.app.run("solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 1})).unwrap();
+        h.settle();
+        h.frames(4);
+
+        for raw in ["Sketch1", "Extrude1", "Chamfer1"] {
+            assert!(handle_at(&format!("row:{raw}")).is_some(), "missing browser handle row:{raw}");
+        }
+
+        let output = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
+        let painted: Vec<&str> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
+        for localized in ["Esquisse1", "Extrusion1", "Chanfrein1"] {
+            assert!(painted.contains(&localized), "missing {localized:?} in browser history: {painted:?}");
+        }
+        for untranslated in ["Sketch1", "Extrude1", "Chamfer1"] {
+            assert!(!painted.contains(&untranslated), "raw {untranslated:?} should not be painted in French browser history: {painted:?}");
+        }
     }
 }

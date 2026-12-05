@@ -1,6 +1,6 @@
 //! Convert to Sheet Metal (#6748): no face is fixed, every face but the skipped
 //! ones converts, each a panel however thin the body, sharp edges are cut open until picked as
-//! bends, modeled rolls keep their radius, a ring of bends is refused, panels whose material
+//! bends, modeled rolls keep their radius, a ring of bends round a tube is refused, panels whose material
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 

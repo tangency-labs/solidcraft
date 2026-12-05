@@ -1343,6 +1343,45 @@ impl Sketch {
         self.constraints.iter().find(|c| key(&c.kind) == Some(want)).map(|c| c.id.as_str())
     }
 
+    /// The meeting end points `(end_of_a, end_of_b)` of two distinct open curves `a` and `b` for a
+    /// [`ConstraintKind::Smooth`] constraint: the same point index, two end points linked by a
+    /// `Coincident` constraint (e.g. a spline end tied to a projected curve's end), or two end
+    /// points already at the same position within 1e-6 mm.
+    pub fn smooth_ends(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        if a == b {
+            return None;
+        }
+        let (a0, a1) = self.curves.get(a)?.kind.ends()?;
+        let (b0, b1) = self.curves.get(b)?.kind.ends()?;
+        for pa in [a0, a1] {
+            for pb in [b0, b1] {
+                if pa == pb {
+                    return Some((pa, pb));
+                }
+            }
+        }
+        for pa in [a0, a1] {
+            for pb in [b0, b1] {
+                let linked = self
+                    .constraints
+                    .iter()
+                    .any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)));
+                if linked {
+                    return Some((pa, pb));
+                }
+            }
+        }
+        for pa in [a0, a1] {
+            let Some(qa) = self.point(pa) else { continue };
+            for pb in [b0, b1] {
+                if self.point(pb).is_some_and(|qb| qa.dist(qb) < 1e-6) {
+                    return Some((pa, pb));
+                }
+            }
+        }
+        None
+    }
+
     /// Check indices and entity kinds of a constraint.
     pub fn validate(&self, k: &ConstraintKind) -> Result<()> {
         use ConstraintKind::*;
@@ -1416,12 +1455,7 @@ impl Sketch {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
             }
             Smooth { a, b } => {
-                let ends = |i: usize| self.curves.get(i).and_then(|c| c.kind.ends());
-                let shared = match (ends(a), ends(b)) {
-                    (Some((a0, a1)), Some((b0, b1))) => a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1,
-                    _ => false,
-                };
-                if !shared || a == b {
+                if self.smooth_ends(a, b).is_none() {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
@@ -2196,26 +2230,29 @@ impl Sketch {
             return poly.windows(2).filter(|w| w[0].dist(w[1]) > 1e-12).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
         }
         match cu.kind {
-            CurveKind::Line { a, b } => match (self.point(a), self.point(b)) {
-                (Some(a), Some(b)) => vec![Seg2::Line { a, b }],
-                _ => Vec::new(),
-            },
             CurveKind::Circle { c, r } => match self.point(c) {
                 Some(c) => solidcraft_kernel::api::record::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
-            CurveKind::Arc { c, a, b } => match (self.point(c), self.point(a), self.point(b)) {
-                (Some(c), Some(pa), Some(pb)) => {
-                    let start = (pa - c).angle();
-                    let mut sweep = (pb - c).angle() - start;
-                    while sweep <= 1e-12 {
-                        sweep += std::f64::consts::TAU;
-                    }
-                    vec![Seg2::Arc { center: c, radius: c.dist(pa), start, sweep }]
+            _ => self.line_or_arc_seg(ci).into_iter().collect(),
+        }
+    }
+
+    /// The one segment of a line or an arc, without building a list ([`Sketch::segs`] for any
+    /// curve).
+    pub fn line_or_arc_seg(&self, ci: usize) -> Option<Seg2> {
+        match self.curves.get(ci)?.kind {
+            CurveKind::Line { a, b } => Some(Seg2::Line { a: self.point(a)?, b: self.point(b)? }),
+            CurveKind::Arc { c, a, b } => {
+                let (c, pa, pb) = (self.point(c)?, self.point(a)?, self.point(b)?);
+                let start = (pa - c).angle();
+                let mut sweep = (pb - c).angle() - start;
+                while sweep <= 1e-12 {
+                    sweep += std::f64::consts::TAU;
                 }
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
+                Some(Seg2::Arc { center: c, radius: c.dist(pa), start, sweep })
+            }
+            _ => None,
         }
     }
 

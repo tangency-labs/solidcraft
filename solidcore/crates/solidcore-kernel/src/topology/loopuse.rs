@@ -1139,6 +1139,35 @@ pub(crate) fn face_notify_data(
     face3::notify(b, f, &mut env, None, operation, data)
 }
 
+/// [`face_notify_edit`] passed on to the uses of `loops` only ([`face3::notify_loops`]):
+/// for an edit of those loops alone, such as a loop moved onto or off the face.
+pub(crate) fn face_notify_edit_loops(
+    b: &mut Brep,
+    f: FaceId,
+    operation: NotifyOperation,
+    loops: &[LoopId],
+) -> Result<()> {
+    let mut records = crate::topology::topology::NotifyRecords::new();
+    let mut attributes = AttributeStore::default();
+    let key_of = |e: EntityRef| notify_ref(e);
+    let mut env = NotifyEnv {
+        records: &mut records,
+        attributes: &mut attributes,
+        context: None,
+        key_of: &key_of,
+    };
+    let this = notify_ref(EntityRef::Face(f));
+    face3::notify_loops(
+        b,
+        f,
+        &mut env,
+        None,
+        operation,
+        [Some(this), None, None],
+        Some(loops),
+    )
+}
+
 /// [`face_notify_edit`] for a face notified under the identity `this` (the caller's
 /// `this` pointer, which is the notification's first data argument).
 pub(crate) fn face_notify_as(
@@ -1645,21 +1674,24 @@ pub fn is_loopuse_side_in_surface(
 
 /// The box of loop `l` in its face's surface parameters: the union of the tight boxes of its
 /// first loop use's edge uses' UV trim curves (made where the face has none yet), each the
-/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made or bounded
-/// (an upstream status), or the box isn't finite with some width both ways.
+/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made (the fetch
+/// records a failing status, or fails with an operation failure,
+/// [`SolidError::is_operation_failure`]) or bounded (an operation failure), or the box isn't
+/// finite with some width both ways.
 ///
 /// # Errors
 ///
-/// Those of the loop and edge use lookups, other than an upstream status.
+/// Those of the loop and edge use lookups, and the errors the trim curve's fetch or bound
+/// returns that are not operation failures.
 pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent2d>> {
     use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
-    let upstream = |e: &SolidError| e.sm_status().is_some();
+    let op_failure = SolidError::is_operation_failure;
     let (lu, _) = loop_loopuses(b, l)?;
     let mut span: Option<Extent2d> = None;
     for eu in eu1::loopuse_edgeuses(b, lu)? {
         let fetched = match get_or_create_uv_trim_curve(k, b, eu, false, false, true) {
             Ok(f) => f,
-            Err(e) if upstream(&e) => return Ok(None),
+            Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         if fetched.status.is_err() {
@@ -1670,7 +1702,7 @@ pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent
         };
         let e = match uv.calculate_tight_bounding_box(k, &uv.natural_interval()) {
             Ok(e) => e,
-            Err(e) if upstream(&e) => return Ok(None),
+            Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let e = Extent2d::from_bounds(e.min().x, e.min().y, e.max().x, e.max().y);

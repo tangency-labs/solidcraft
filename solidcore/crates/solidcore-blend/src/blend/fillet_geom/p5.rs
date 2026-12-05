@@ -46,7 +46,9 @@
 //! - **Near-knot rail trims (not upstream).** As the fork does (WR-664,
 //!   tangency-labs/smlib@7d79866), `TrimRailCurves` trims a rail at its knot next to a
 //!   vertex's drop when the rail between the two is no longer than the target B-rep's zone
-//!   tolerance (`snap_rail_end_to_knot`). The fork reads that tolerance through the solver's
+//!   tolerance (`snap_rail_end_to_knot`), and past every further knot within it of the
+//!   drop (not the fork's: the fork's nearest knot can leave the span to the next one as
+//!   the rail's end span, shorter than the tolerance). The fork reads that tolerance through the solver's
 //!   first edge use; it is read from `target`, where those edge uses live, so a solver
 //!   without edge uses trims too. Where the snap moves a rail end, the geometry's end
 //!   curves at that vertex follow it (`end_curves_follow_rail_end`); upstream's end curves
@@ -3279,6 +3281,18 @@ impl FilletBrep {
                     }
                 }
 
+                // (not upstream, solidcraft#25137) the corners at the rail's two ends cut it
+                // back past each other: the end lies before the start along the rail, where
+                // upstream's interval would be negative. Named, with how far they pass.
+                if v0_processed && v1_processed && param2 < param1 {
+                    let mut passed = Extent1d::default();
+                    passed.set_min_max(param2, param1)?;
+                    let overlap = rail_curve.length(k, &passed, EFF_ZERO)?;
+                    return Err(SolidError::blend(
+                        OP_TRIM,
+                        BlendFailure::RailEndsCross { overlap },
+                    ));
+                }
                 // clip the interval to drop points; fork 9b7cd48 passes this on (SER)
                 trim_ivl.set_min_max(param1, param2)?;
 
@@ -3837,16 +3851,22 @@ fn user_surface(
 /// to find degenerate end spans to remove.
 /// The fork's `sm_SnapRailEndToKnot` (tangency-labs/smlib@7d79866, WR-664), not
 /// upstream: where a rail is trimmed
-/// at an end vertex, the parameter `param` found for the vertex, or the rail's knot next
-/// to it inside `trim_ivl` (above it for the trim's start, below it for its end) when the
-/// rail between the two is no longer than `zone_tol`. A trim there would leave an end span
-/// shorter than the zone tolerance with coincident control points: an internal point
-/// singularity of the rail and of the face curves trimmed with it. `rail_tol` is the rail
-/// edge's zone tolerance, read by the length (`SmTol::GetZoneTol3d` of the curve).
+/// at an end vertex, the parameter `param` found for the vertex, or the farthest of the
+/// rail's knots inside `trim_ivl` past it (above it for the trim's start, below it for its
+/// end) that the rail reaches from `param` within `zone_tol`. A trim at `param` would leave
+/// an end span shorter than the zone tolerance with coincident control points: an internal
+/// point singularity of the rail and of the face curves trimmed with it. The fork takes the
+/// nearest such knot only; where a second one lies within the zone tolerance (two knots
+/// 2^-20 apart on `sphere_diff_3cylinders`' rails), that left the span between them as the
+/// end span (#19075). A knot past the zone tolerance from `param` can still lie closer
+/// than it to the one taken: the end moves at most `zone_tol` along the rail, as in the
+/// fork. `rail_tol` is the rail edge's zone tolerance, read by the length
+/// (`SmTol::GetZoneTol3d` of the curve).
 ///
 /// # Errors
 ///
-/// Those of the rail's knots (`GetKnots`), the interval and the length.
+/// Those of the rail's knots (`GetKnots`), its points, the interval and the length, and
+/// a cancellation.
 #[allow(clippy::too_many_arguments)]
 fn snap_rail_end_to_knot(
     k: &Kernel,
@@ -3858,37 +3878,52 @@ fn snap_rail_end_to_knot(
     param: f64,
 ) -> Result<f64> {
     let (knots, _) = rail.knots(k, None)?;
-    // the rail's knot next to param inside the trim
-    let mut knot = param;
-    let mut found = false;
-    for &kn in &knots {
-        let next = if start {
-            kn > param && kn < trim_ivl.max() && (!found || kn < knot)
-        } else {
-            kn < param && kn > trim_ivl.min() && (!found || kn > knot)
-        };
-        if next {
-            knot = kn;
-            found = true;
+    // the rail's knots inside the trim past param, nearest first
+    let mut inward: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|&kn| {
+            if start {
+                kn > param && kn < trim_ivl.max()
+            } else {
+                kn < param && kn > trim_ivl.min()
+            }
+        })
+        .collect();
+    inward.sort_by(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
+    inward.dedup();
+    if inward.is_empty() {
+        return Ok(param);
+    }
+    // (not the fork's, #19075) the farthest of them the rail reaches from param within the
+    // zone tolerance: a knot within it of the one the fork takes would leave the span
+    // between the two, shorter than the zone tolerance, as the rail's end span. Every
+    // length is measured from param, so the end moves no farther than the fork's bound;
+    // the length grows with the distance from param, so the first knot past the tolerance
+    // ends the walk. The chord is never longer than the rail between its ends, so a chord
+    // past the tolerance ends it without the length.
+    let start_pnt = rail.evaluate_point(k, param)?;
+    let mut snapped = param;
+    for kn in inward {
+        k.check_cancelled(OP_TRIM)?;
+        // (written to accept: a NaN chord goes on to the length)
+        let chord_past = start_pnt.distance(rail.evaluate_point(k, kn)?) > zone_tol;
+        if chord_past {
+            break;
         }
+        let mut between = Extent1d::default();
+        // smos_Min / smos_Max
+        let (lo, hi) = if param < kn { (param, kn) } else { (kn, param) };
+        between.set_min_max(lo, hi)?;
+        let length = rail.length_with_zone_tol(k, &between, 0.01 * zone_tol, Some(rail_tol))?;
+        // (written to accept: a NaN length takes no knot)
+        let within = length <= zone_tol;
+        if !within {
+            break;
+        }
+        snapped = kn;
     }
-    if !found {
-        return Ok(param);
-    }
-    // the rail between them, as long as the zone tolerance at most
-    let mut between = Extent1d::default();
-    // smos_Min / smos_Max
-    let (lo, hi) = if param < knot {
-        (param, knot)
-    } else {
-        (knot, param)
-    };
-    between.set_min_max(lo, hi)?;
-    let length = rail.length_with_zone_tol(k, &between, 0.01 * zone_tol, Some(rail_tol))?;
-    if length > zone_tol {
-        return Ok(param);
-    }
-    Ok(knot)
+    Ok(snapped)
 }
 
 pub(super) fn held_curve_zone_tol_3d(k: &Kernel, b: &Brep, holder: Option<EdgeId>) -> Result<f64> {
@@ -4629,6 +4664,73 @@ mod tests {
         assert_eq!(snap(&to_knot, true, 1.0 - 1e-8), 1.0 - 1e-8);
         let from_knot = Extent1d::from_min_max(1.0, 2.0);
         assert_eq!(snap(&from_knot, false, 1.0 + 1e-8), 1.0 + 1e-8);
+    }
+
+    /// The degree-1 rail along x with knots at 0, `inner` and 2, at x = `speed` times each:
+    /// its arc length is `speed` times its parameter.
+    fn knot_rail(inner: &[f64], speed: f64) -> Curve {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let mut ts = vec![0.0];
+        ts.extend_from_slice(inner);
+        ts.push(2.0);
+        let control: Vec<Point3> = ts
+            .iter()
+            .map(|&t| Point3::new(speed * t, 0.0, 0.0))
+            .collect();
+        let mut multiplicities = vec![1; ts.len()];
+        multiplicities[0] = 2;
+        multiplicities[ts.len() - 1] = 2;
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &control,
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &multiplicities,
+                knots: &ts,
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// #19075: where two knots lie within the zone tolerance of the drop (2^-20 apart, as
+    /// on `sphere_diff_3cylinders`' rails), the trim goes to the farther one; snapping to
+    /// the nearer one left the 2^-20 span between them as the rail's end span. A drop
+    /// 2.2e-8 past the second knot trims at x = 1 for an end, and one 2.2e-8 before the
+    /// first knot at x = 1 + 2^-20 for a start: the rail from the drop to either knot is at
+    /// most 9.8e-7 long, below the zone tolerance 1e-5. Where the farther knot is past the
+    /// zone tolerance (2e-5 away) the trim stays on the nearer one, as before.
+    ///
+    /// Every length is the rail's from the drop, not the parameter's and not the step from
+    /// the last knot taken: on a rail of speed 2 with knots 0.3 z apart in parameter
+    /// (0.6 z along the rail), an end dropped 1e-9 past the third knot goes to the second
+    /// (0.6 z + 2e-9 along the rail from the drop) and not to the first (1.2 z + 2e-9),
+    /// where a parameter distance (0.6 z) or a step from the second (0.6 z) would take it;
+    /// a start dropped before the first goes to the second too. A NaN drop takes no knot.
+    #[test]
+    fn rail_end_snaps_past_every_knot_within_the_zone_tolerance() {
+        let k = kernel();
+        let gap = 1.0 / 1_048_576.0; // 2^-20
+        let close = knot_rail(&[1.0, 1.0 + gap], 1.0);
+        let whole = Extent1d::from_min_max(0.0, 2.0);
+        let zone = 1e-5;
+        let snap = |rail: &Curve, start: bool, t: f64| {
+            snap_rail_end_to_knot(&k, rail, 0.0, &whole, zone, start, t).unwrap()
+        };
+        assert_eq!(snap(&close, false, 1.0 + gap + 2.2e-8), 1.0);
+        assert_eq!(snap(&close, true, 1.0 - 2.2e-8), 1.0 + gap);
+        let apart = knot_rail(&[1.0, 1.0 + 2e-5], 1.0);
+        assert_eq!(snap(&apart, false, 1.0 + 2e-5 + 2.2e-8), 1.0 + 2e-5);
+        assert_eq!(snap(&apart, true, 1.0 - 2.2e-8), 1.0);
+
+        let (first, second, third) = (1.0, 1.0 + 0.3 * zone, 1.0 + 0.6 * zone);
+        let fast = knot_rail(&[first, second, third], 2.0);
+        assert_eq!(snap(&fast, false, third + 1e-9), second);
+        assert_eq!(snap(&fast, true, first - 1e-9), second);
+        assert!(snap(&fast, false, f64::NAN).is_nan());
     }
 
     /// The read-only pre-filter of the tangent-seam check on an extended edge: a box's

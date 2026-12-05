@@ -1363,6 +1363,17 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn strip_rails(&self, face: Handle) -> Option<[Handle; 2]> {
+        match face.object {
+            Object::Topology(Arena::Original, EntityRef::Face(f)) => {
+                self.inner.eliminated_strips.get(&f).map(|rails| {
+                    rails.map(|e| Handle::topology(Arena::Original, EntityRef::Edge(e)))
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn offset_edgeuse(&self, original: Handle) -> Option<Handle> {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self
@@ -1376,6 +1387,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     fn note_unmated_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unmated_edgeuses.insert(u);
+        }
+    }
+
+    fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+            self.inner.closed_edgeuses.insert(u, point);
         }
     }
 
