@@ -467,7 +467,7 @@ impl Document {
         &self,
         anchor: &FaceAnchor,
         name: Option<&str>,
-        at: solidcore_record::Vec3,
+        at: Vec3,
         saved: &Plane,
         state: &ModelState,
     ) -> Option<(Plane, Option<String>)> {

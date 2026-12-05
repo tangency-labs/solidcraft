@@ -4316,5 +4316,5 @@ fn update_links_split_face_follows_each_stored_pick() {
     let body = state.bodies.iter().find(|b| b.definition_name() == anchor.target.body).unwrap();
     let indices = assembly.doc.configuration_face_indices(body, &anchor.target).unwrap();
     assert_eq!(indices.len(), 1);
-    assert!(body.body.point_lies_on_face(indices[0], solidcore_record::Vec3::new(30., 15., 10.), 1e-6).unwrap().is_some());
+    assert!(body.body.point_lies_on_face(indices[0], crate::Vec3::new(30., 15., 10.), 1e-6).unwrap().is_some());
 }
