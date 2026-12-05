@@ -23,6 +23,7 @@ use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::curve::ellipse::Ellipse;
 use solidcore::curve::line::Line;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::Point3;
@@ -227,62 +228,72 @@ fn ellipse_quarters() -> Vec<Curve> {
 /// edge on the profile plane its quarter of the ellipse as the profile has it, one rational
 /// quadratic span, not that quarter refined onto the knots of the wall's far rail (120
 /// rational cubic spans an edge before: a sketch on the end face projected all of them, and
-/// extruding it took about 0.2 s).
+/// extruding it took about 0.2 s). With the kernel's defaults and with every upstream fix on.
 #[test]
 fn a_drafted_ellipse_keeps_its_quarters_on_the_profile_plane() {
-    let mut k = kernel();
-    let quarters = ellipse_quarters();
-    let refs: Vec<Option<&Curve>> = quarters.iter().map(Some).collect();
-    let made = create_taper_extrude_with_corner(
-        &mut k,
-        &refs,
-        18.0,
-        5.0,
-        3,
-        OffsetCornerType::CurveExtension,
-    )
-    .unwrap();
-    let TaperExtrude::Solid(mut body) = made else {
-        panic!("refused {made:?}");
-    };
-    let topology = [
-        body.face_list().len(),
-        body.edge_list().len(),
-        body.vertex_list().len(),
-    ];
-    assert_eq!(topology, FRUSTUM);
-    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
-    let fails: Vec<String> = check.failures().map(|r| format!("{r:?}")).collect();
-    assert!(fails.is_empty(), "{fails:?}");
-    let [cx, a, b] = ELLIPSE;
-    let mut rim = 0;
-    for &e in body.edge_list() {
-        let interval = edge::interval(&body, e).unwrap();
-        let curve = body.edge(e).unwrap().curve.clone().unwrap();
-        if curve.evaluate_point(&k, interval.mid()).unwrap().z.abs() > 1e-12 {
-            continue;
-        }
-        rim += 1;
-        let CurveKind::BSpline(spline) = curve.clone().into_kind() else {
-            panic!("a rim edge is not a B-spline: {curve:?}");
+    // the kernel's defaults, and every upstream fix on as SolidCraft runs it (exact pcurves
+    // kept among them)
+    for (label, fixes) in [
+        ("default", UpstreamFixes::default()),
+        ("all fixes", UpstreamFixes::all()),
+    ] {
+        let mut k = Kernel { fixes, ..kernel() };
+        let quarters = ellipse_quarters();
+        let refs: Vec<Option<&Curve>> = quarters.iter().map(Some).collect();
+        let made = create_taper_extrude_with_corner(
+            &mut k,
+            &refs,
+            18.0,
+            5.0,
+            3,
+            OffsetCornerType::CurveExtension,
+        )
+        .unwrap();
+        let TaperExtrude::Solid(mut body) = made else {
+            panic!("{label}: refused {made:?}");
         };
-        let (knots, _) = spline.knots(Some(&interval)).unwrap();
-        println!(
-            "MEASURE ellipse: rim edge degree {} spans {}",
-            spline.degree().unwrap(),
-            knots.len() - 1
-        );
-        assert_eq!(spline.degree().unwrap(), 2);
-        assert_eq!(knots.len(), 2, "one span");
-        // on the ellipse along the whole edge
-        for i in 0..=16 {
-            let p = curve
-                .evaluate_point(&k, interval.evaluate(f64::from(i) / 16.0))
-                .unwrap();
-            let on = ((p.x - cx) / a).powi(2) + (p.y / b).powi(2) - 1.0;
-            assert!(on.abs() < 1e-12, "{p:?} off the ellipse by {on}");
+        let topology = [
+            body.face_list().len(),
+            body.edge_list().len(),
+            body.vertex_list().len(),
+        ];
+        assert_eq!(topology, FRUSTUM, "{label}");
+        let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+        let fails: Vec<String> = check.failures().map(|r| format!("{r:?}")).collect();
+        assert!(fails.is_empty(), "{label}: {fails:?}");
+        let [cx, a, b] = ELLIPSE;
+        let mut rim = 0;
+        for &e in body.edge_list() {
+            let interval = edge::interval(&body, e).unwrap();
+            let curve = body.edge(e).unwrap().curve.clone().unwrap();
+            if curve.evaluate_point(&k, interval.mid()).unwrap().z.abs() > 1e-12 {
+                continue;
+            }
+            rim += 1;
+            let CurveKind::BSpline(spline) = curve.clone().into_kind() else {
+                panic!("{label}: a rim edge is not a B-spline: {curve:?}");
+            };
+            let (knots, _) = spline.knots(Some(&interval)).unwrap();
+            println!(
+                "MEASURE ellipse {label}: rim edge degree {} spans {}",
+                spline.degree().unwrap(),
+                knots.len() - 1
+            );
+            assert_eq!(spline.degree().unwrap(), 2, "{label}");
+            assert_eq!(knots.len(), 2, "{label}: one span");
+            // on the ellipse along the whole edge
+            for i in 0..=16 {
+                let p = curve
+                    .evaluate_point(&k, interval.evaluate(f64::from(i) / 16.0))
+                    .unwrap();
+                let on = ((p.x - cx) / a).powi(2) + (p.y / b).powi(2) - 1.0;
+                assert!(on.abs() < 1e-12, "{label}: {p:?} off the ellipse by {on}");
+            }
         }
+        assert_eq!(rim, 4, "{label}: the rim's edges");
+        println!(
+            "MEASURE ellipse {label}: volume {:?}",
+            volume(&k, &mut body)
+        );
     }
-    assert_eq!(rim, 4, "the rim's edges");
-    println!("MEASURE ellipse: volume {:?}", volume(&k, &mut body));
 }
