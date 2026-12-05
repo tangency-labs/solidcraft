@@ -31,7 +31,7 @@ use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
 use super::{SectionEdges, ShownSet};
-use crate::mesh_lines::{self, Index, Placed, Scene, Stage};
+use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
 
 /// The edges the view draws of a body, in its record's order, and which of them are tangent edges.
 pub(super) type Edges<'a> = dyn Fn(&Placed) -> (Vec<bool>, Vec<bool>) + Sync + 'a;
@@ -105,6 +105,8 @@ pub struct PreparedBodies {
     /// The meshes the last view that drew bodies from the mesh drew them from, with what finds
     /// their lines whatever the view: a view that asks for the same ones draws from them.
     meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
+    /// The bodies' meshes, each kept on its own: a design change meshes only the bodies it changed.
+    body_meshes: KeptMeshes,
     /// What `hlr` drew of scenes of these bodies, the latest last ([`FoundOf`]): a view that asks
     /// for a scene again, at another scale or in another style, draws from it.
     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
@@ -125,8 +127,11 @@ struct FoundOf {
 
 /// The lines `hlr` drew that are kept at most, over all the scenes kept: the oldest scene goes first.
 const KEPT_LINES: usize = 400_000;
-/// The faces of the bodies kept prepared at most once no view waits ([`PreparedBodies::rest`]).
-const KEPT_FACES: usize = 200_000;
+/// The heap the bodies kept prepared may hold at most once no view waits, as
+/// [`hlr::Prepared::heap_bytes`] estimates it ([`PreparedBodies::rest`]). A face's trim is sampled
+/// whatever the face's size, so the faces alone don't say: a 2,244-body assembly whose faces were
+/// well under a count of 200,000 kept about 7.5 GB.
+const KEPT_BYTES: usize = 256 << 20;
 
 /// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
 /// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
@@ -144,20 +149,22 @@ impl PreparedBodies {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
     }
 
-    /// The meshes `of` asks for and what finds their lines, as `make` makes them: the last view's
-    /// when it asked for the same ones of `state`, and kept for the next view. The meshing is the
-    /// same for every view of one scale, and on freeform bodies it is most of a view's work (#25781).
+    /// The meshes `of` asks for and what finds their lines, as `make` makes them from the bodies'
+    /// meshes kept so far: the last view's when it asked for the same ones of `state`, and kept for
+    /// the next view. The meshing is the same for every view of one scale, and on freeform bodies it
+    /// is most of a view's work (#25781).
     pub(super) fn meshes(
         &mut self,
         state: &Arc<ModelState>,
         of: MeshesOf,
-        make: impl FnOnce() -> crate::Result<(Scene, Index)>,
+        make: impl FnOnce(&mut KeptMeshes) -> crate::Result<(Scene, Index)>,
     ) -> crate::Result<(Scene, Arc<Index>)> {
         let serves = self.serves(state);
         if serves && let Some((_, scene, index)) = self.meshes.as_ref().filter(|(kept, ..)| *kept == of) {
             return Ok((scene.clone(), index.clone()));
         }
-        let (scene, index) = make()?;
+        let mut own = KeptMeshes::default();
+        let (scene, index) = make(if serves { &mut self.body_meshes } else { &mut own })?;
         let index = Arc::new(index);
         if serves {
             self.meshes = Some((of, scene.clone(), index.clone()));
@@ -165,13 +172,18 @@ impl PreparedBodies {
         Ok((scene, index))
     }
 
-    /// Lets go of what only a view still to draw is worth keeping for: the meshes, which are most of
-    /// the bytes, and the prepared bodies when they are many ([`KEPT_FACES`]). What stays serves the
-    /// next view of this model state without preparing a body again or asking `hlr` for a scene it
-    /// drew: a view whose scale or style changes, or a view added to the sheet.
+    /// Lets go of what only a view still to draw is worth keeping for: the meshes as a scene (each
+    /// body's stays, [`KeptMeshes`]), and the prepared bodies when they hold more than [`KEPT_BYTES`]. What stays serves the next view of this model
+    /// state without preparing a body again or asking `hlr` for a scene it drew: a view whose scale
+    /// or style changes, or a view added to the sheet.
     pub fn rest(&mut self) {
+        self.rest_within(KEPT_BYTES);
+    }
+
+    /// [`PreparedBodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
+    fn rest_within(&mut self, most: usize) {
         self.meshes = None;
-        if self.defs.iter().map(|def| def.report.faces).fold(0usize, usize::saturating_add) > KEPT_FACES {
+        if self.defs.iter().map(hlr::Prepared::heap_bytes).fold(0usize, usize::saturating_add) > most {
             self.defs = Vec::new();
             self.bodies.retain(|_, def| def.is_err());
         }
@@ -191,10 +203,12 @@ impl PreparedBodies {
     /// moves no geometry, gives the model a new state. A body the new state holds unchanged (by its
     /// name, as the same display cell: the same geometry at the same place, with the same edges)
     /// stays prepared, or stays known as one `hlr` can't draw. A scene stays as `hlr` drew it when
-    /// every body in it does. The meshes go, and so does what was prepared of bodies that changed.
+    /// every body in it does. The meshes go as a scene, and so does what was prepared or meshed of
+    /// bodies that changed.
     pub fn carry(&mut self, state: &Arc<ModelState>) {
         let Some(old) = self.state.clone().filter(|old| !Arc::ptr_eq(old, state)) else { return };
         self.meshes = None;
+        self.body_meshes.only_of(state);
         let at: BTreeMap<&str, usize> = state.bodies.iter().enumerate().map(|(index, body)| (body.name.as_str(), index)).collect();
         let cell = |body: &solidcraft_doc::ModelBody| Arc::as_ptr(&body.display_identity()) as *const ();
         // Where a body of the old state is in the new one, when it is there unchanged. The old
@@ -940,13 +954,41 @@ mod tests {
         assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
     }
 
+    /// Once no view waits, the prepared bodies stay only while what they hold is small (#25781): a
+    /// block holds a few kilobytes and stays, and past the bytes allowed every prepared body goes,
+    /// while a body `hlr` can't draw stays known as one.
+    #[test]
+    fn prepared_bodies_stay_only_while_they_are_small() {
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"})).unwrap();
+        let shown = crate::drawing_view::shown(&s).unwrap();
+        let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let prepare_once = || {
+            let mut prepared = PreparedBodies::default();
+            prepare(&placed, &shown, &options(), false, &edges, &|| false, &|| {}, &mut prepared).unwrap();
+            prepared.bodies.insert((usize::MAX, false), Err(Fallback::MeshBody));
+            prepared
+        };
+        let mut small = prepare_once();
+        let bytes = small.defs.iter().map(hlr::Prepared::heap_bytes).sum::<usize>();
+        assert!(bytes > 0 && bytes < KEPT_BYTES, "{bytes}");
+        small.rest();
+        assert_eq!((small.defs.len(), small.bodies.len()), (1, 2));
+        let mut past = prepare_once();
+        past.rest_within(bytes - 1);
+        assert!(past.defs.is_empty());
+        assert_eq!(past.bodies.into_values().collect::<Vec<_>>(), [Err(Fallback::MeshBody)]);
+    }
+
     /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
     /// the next view draws from them, a view at another chord makes its own, which are then the
     /// ones kept, and a view of another state makes its own and leaves the kept ones alone.
     #[test]
     fn views_asking_for_the_same_meshes_share_them() {
         let made = std::cell::Cell::new(0);
-        let make = || {
+        let make = |_: &mut KeptMeshes| {
             made.set(made.get() + 1);
             let scene = Scene { meshes: Vec::new(), placements: Vec::new(), triangles: 0, bytes: 0, sources: true, reference_hides_model: true };
             let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;

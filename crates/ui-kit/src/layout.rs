@@ -991,11 +991,17 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
 /// Tokens: control_height, space_8, font_label, text and icon-button tokens.
 /// Picked-item row with a remove action. Tokens: `control_height, space_8, font_label, text; icon-button tokens`.
 pub fn list_row(ui: &mut Ui, key: &str, text: &str) -> Response {
+    list_row_inked(ui, key, text, Tokens::get().form_ink)
+}
+
+/// [`list_row`] with its text in `ink`: `form_error` for a saved pick that no longer finds its
+/// geometry (#26245). Tokens: `control_height, space_8, font_label; icon-button tokens`.
+pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) -> Response {
     let t = Tokens::get();
     let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
     let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()), rect.max);
     let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
-    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), t.form_ink, false);
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
     let row = if elided { row.backing_on_hover_text(text) } else { row };
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
@@ -1059,6 +1065,7 @@ pub enum Text<'a> {
     Note(&'a str),
     MonoNote(&'a str),
     Report(&'a str, bool),
+    SuccessReport(&'a str),
     Error(&'a str),
     Heading(&'a str),
     Inline,
@@ -1161,6 +1168,7 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
         Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
         Text::Report(_, true) | Text::Value(_, true) | Text::Error(_) => t.form_error,
+        Text::SuccessReport(_) => t.form_success,
         Text::SelectedNameCell => t.selected_ink,
         _ => t.form_ink,
     };
@@ -1169,6 +1177,7 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
         Text::NameCell(true) | Text::SelectedNameCell => crate::type_face::semibold(t.font_label),
         Text::NameCell(false) => crate::type_face::medium(t.font_label),
         Text::Heading(_) => crate::type_face::semibold(t.font_button),
+        Text::SuccessReport(_) => crate::type_face::bold(t.font_label),
         Text::MonoCell | Text::MonoInline | Text::Value(_, _) => egui::FontId::monospace(t.font_body),
         Text::MonoNote(_) => egui::FontId::monospace(t.font_small),
         Text::Hint(_) | Text::Error(_) => egui::FontId::proportional(t.font_body),
@@ -1228,7 +1237,7 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
     let (kind, key) = match style {
         Text::Hint(key) => ("hint", key),
         Text::Note(key) | Text::MonoNote(key) => ("note", key),
-        Text::Report(key, _) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
+        Text::Report(key, _) | Text::SuccessReport(key) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
         Text::Inline | Text::MonoInline => ("inline", text),
         Text::Cell | Text::MonoCell | Text::NameCell(_) | Text::SelectedNameCell => ("cell", text),
     };

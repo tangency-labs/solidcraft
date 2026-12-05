@@ -515,7 +515,7 @@ impl Document {
             // not it. Else by the point.
             if let Some(n) = &f.name {
                 let named: Vec<usize> = (0..b.body.face_count()).filter(|i| crate::name_lookup::face_has_name(b, *i, n)).collect();
-                let hits = if crate::history_names::names_split_piece(n) {
+                let hits = if crate::name_lookup::is_split_piece_match(b, n, &named) {
                     named
                 } else if named.is_empty() {
                     near_pieces(b, crate::naming::faces_with_stem(b, n), p)

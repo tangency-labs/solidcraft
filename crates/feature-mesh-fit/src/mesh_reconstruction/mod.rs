@@ -160,9 +160,7 @@ pub(crate) fn reconstruct_with_diagnostics(
         let entry = axes.entry(key).or_insert((n, 0.));
         entry.1 += cross.length();
     }
-    if edges.values().any(|&(count, balance)| count != 2 || balance != 0) {
-        return Err(invalid("mesh must be closed and consistently oriented, with two triangles per edge").into());
-    }
+    check_edge_uses(&mesh, &edges)?;
     let mut axes: Vec<_> = axes.into_values().collect();
     axes.sort_by(|a, b| b.1.total_cmp(&a.1));
     for &(axis, _) in axes.iter().take(16) {
@@ -177,6 +175,26 @@ pub(crate) fn reconstruct_with_diagnostics(
         return Ok(MeshReconstruction { body, kind: ReconstructionKind::Analytic });
     }
     Ok(MeshReconstruction { body: faceted::build(k, &mesh)?, kind: ReconstructionKind::Faceted })
+}
+
+/// Count every invalid edge use and give one deterministic example in mesh coordinates.
+fn check_edge_uses(mesh: &TriMesh, edges: &BTreeMap<(u32, u32), (usize, i32)>) -> Result<()> {
+    let (mut open, mut nonmanifold, mut inconsistent) = (0, 0, 0);
+    let mut first = None;
+    for (&edge, &(count, balance)) in edges {
+        match count {
+            1 => open += 1,
+            2 if balance == 0 => continue,
+            2 => inconsistent += 1,
+            _ => nonmanifold += 1,
+        }
+        first.get_or_insert(edge);
+    }
+    if let Some((a, b)) = first {
+        let point = |i: u32| mesh.positions.get(i as usize).map(|p| [p.x, p.y, p.z]).ok_or_else(|| invalid("triangle refers to a missing vertex"));
+        return Err(SolidError::MeshTopology { open, nonmanifold, inconsistent, start: point(a)?, end: point(b)? });
+    }
+    Ok(())
 }
 
 fn check_budget(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<()> {
@@ -253,6 +271,7 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
             );
         }
     }
+    remove_fins(&mut kept);
     resolve_slivers(&mut kept, &slivers)?;
     let mut used: Vec<Option<u32>> = vec![None; positions.len()];
     let mut kept_positions = Vec::new();
@@ -278,6 +297,36 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     // before testing manifoldness and orient a closed shell outward.
     parts::orient(&mut mesh);
     Ok(mesh)
+}
+
+/// Remove fins: two triangles on the same three corners that run opposite ways. Their signed
+/// areas and volumes cancel, so the pair bounds nothing and adds no surface to the solid; it
+/// only puts four triangles on an edge. A triangle given twice the same way is not a fin and
+/// stays, for the closed-mesh check to refuse.
+fn remove_fins(kept: &mut Vec<[u32; 3]>) {
+    let mut ways = BTreeMap::<[u32; 3], (Vec<usize>, Vec<usize>)>::new();
+    for (i, &[a, b, c]) in kept.iter().enumerate() {
+        let mut corners = [a, b, c];
+        corners.sort_unstable();
+        // The corners run in ascending cyclic order exactly when two of the three steps rise.
+        let rising = usize::from(a < b) + usize::from(b < c) + usize::from(c < a);
+        let entry = ways.entry(corners).or_default();
+        if rising == 2 {
+            entry.0.push(i);
+        } else {
+            entry.1.push(i);
+        }
+    }
+    let mut fin = vec![false; kept.len()];
+    for (forward, backward) in ways.values() {
+        for i in forward.iter().zip(backward).flat_map(|(&f, &b)| [f, b]) {
+            if let Some(slot) = fin.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let mut fin = fin.into_iter();
+    kept.retain(|_| !fin.next().unwrap_or(false));
 }
 
 /// Resolve the source's collinear slivers without inventing surface or losing edge subdivisions.
