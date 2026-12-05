@@ -4634,3 +4634,26 @@ fn mixed_face_fillet_replay_keeps_nominal_and_explicit_radii() {
     assert_eq!(replay[0].1, 2.0);
     assert!(replay[1..].iter().all(|(_, r)| *r == 1.0));
 }
+
+#[test]
+fn timeline_reorder_before_sketch_names_the_sketch_and_tracks_rename() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "HolePts"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pts_id = s.doc.find_feature("HolePts").unwrap().id;
+    run(&mut s, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 5, "name": "Holes"}));
+    let holes_id = s.doc.find_feature("Holes").unwrap().id;
+    let err = s.execute("timeline.reorder", &json!({"feature": "Holes", "position": 1})).unwrap_err().to_string();
+    assert!(err.contains("unknown sketch `HolePts` (it must come earlier in the timeline)"), "{err}");
+    assert!(!err.contains(&format!("sketch {pts_id}")), "must not leak raw numeric sketch id: {err}");
+
+    run(&mut s, "timeline.reorder", json!({"feature": "Holes", "position": 1, "allow_errors": true}));
+    let err_after = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
+    assert!(err_after.contains("unknown sketch `HolePts` (it must come earlier in the timeline)"), "{err_after}");
+
+    run(&mut s, "timeline.rename", json!({"feature": "HolePts", "name": "DrillPts"}));
+    let err_renamed = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
+    assert!(err_renamed.contains("unknown sketch `DrillPts` (it must come earlier in the timeline)"), "{err_renamed}");
+}
