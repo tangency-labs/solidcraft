@@ -34,6 +34,7 @@ mod soft_selection;
 mod surface;
 mod tool_panel;
 mod tools;
+pub(crate) use tools::{can_undo_insert_point, undo_insert_point};
 mod transform_feedback;
 mod transform_job;
 mod translation_snap;
@@ -763,6 +764,12 @@ fn select_all(app: &mut SolveApp) {
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {
         return false;
+    }
+    if can_undo_insert_point(app) {
+        let backspace = mods.is_none() && key == egui::Key::Backspace;
+        if backspace || crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"edit.undo") {
+            return undo_insert_point(app);
+        }
     }
     if (tools::active(app) || tool_panel::active(app) || transform_job::active(app))
         && (matches!(key, egui::Key::Delete | egui::Key::Backspace) || (mods.command && matches!(key, egui::Key::A | egui::Key::Z | egui::Key::Y)))
