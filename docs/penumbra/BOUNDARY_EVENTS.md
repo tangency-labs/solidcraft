@@ -332,3 +332,22 @@ evaluations (including the incident facet) after conservative traversal.
 These two isolated scene rays are not a throughput estimate or proof of
 production GPU traversal, light visibility, contact meshes, or full-image
 quality. Neither the installed renderer nor the design was changed.
+
+### Native storage split before any origin-policy change
+
+The wavefront path state now carries a dedicated continuation low word
+and a distinct shadow origin. The shadow segment represents only
+direction and range, so a sentinel in a visibility payload no longer
+decides which low components intersection will read. The effective
+shadow and transport positions remain as before; this commit does not
+remove an offset, certify an edge, or enable the new anchor policy.
+
+The Rust allocation/admission and report estimates include the 32-byte
+increase per active sample. Naga confirms a 176-byte shader path stride
+with non-overlapping shadow segment, shadow origin and transport low.
+Before and after the change the Radeon renderer produced byte-identical
+13 PNGs and 13 linear EXRs on the disjoint-optics suite, including
+receiver shadows, a rectangle light and large placement. An additional
+private authored 4K-lattice tile gave identical validated raw float
+samples. These are storage/addressing regressions, not a claim that the
+previous offsets correctly handle every optical contact.

@@ -19,6 +19,8 @@ fn aging_program() -> Result<&'static str> {
 const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
+pub(super) const PATH_BYTES: u64 = 11 * 16;
+pub(super) const PATH_EXTRA_BYTES: u64 = PATH_BYTES - 144;
 pub(super) const NODE_BYTES: u64 = 32;
 
 #[derive(Clone, Copy)]
@@ -783,7 +785,7 @@ impl Run {
         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
         let triangles = init("triangles", &geo, B::STORAGE);
         let bvh = init("nodes", &node, B::STORAGE);
-        let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
+        let paths = empty("path states", u64::from(pixels) * PATH_BYTES, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };

@@ -1645,7 +1645,7 @@ impl ImageExecutor for Executor {
                     },
                 })
                 .collect(),
-            scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 },
+            scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192 + core::PATH_EXTRA_BYTES, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 },
         })
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions) -> Result<Admission> {
@@ -1828,7 +1828,7 @@ impl ImageExecutor for Executor {
             )));
         }
         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
-        let pixel_scratch_bytes = pixels * 240;
+        let pixel_scratch_bytes = pixels * (240 + core::PATH_EXTRA_BYTES);
         let adaptive_bytes=if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() {pixels*5} else {0};
         let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
             else if matches!(self.workload, Workload::AuthoredLargeOpticalMesh | Workload::ExtendedOpticalPlacement) { 128 << 20 }

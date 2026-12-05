@@ -31,7 +31,9 @@ struct HdrDraw { direction: vec3<f32>, radiance: vec3<f32>, pdf: f32 };
 struct Ray {
     o: vec4<f32>, d: vec4<f32>, weight: vec4<f32>, value: vec4<f32>,
     hit: vec4<f32>, shadow: vec4<f32>,
-    shadow_segment: vec4<f32>, // shadow direction & limit, or certified origin lows when w=-1
+    shadow_segment: vec4<f32>, // shadow direction and limit only
+    shadow_origin: vec4<f32>, // offset used only by the optional NEE ray
+    transport_low: vec4<f32>, // low components for continued geometry traversal
     state: vec4<u32>, // RNG, intersected triangle, pending shadow, diagnostic
     medium: vec4<f32>, // RGB extinction per mm and occupied occurrence
 };
@@ -792,7 +794,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
         initial=vec4(0.0,0.0,0.0,1.0);
         initial[lane]=3.0;
     }
-    rays[i]=Ray(vec4(o,0),vec4(d,0),initial,vec4(0),vec4(0),vec4(0),vec4(0),vec4(rng,MISS,0,0),vec4(0));
+    rays[i]=Ray(vec4(o,0),vec4(d,0),initial,vec4(0),vec4(0),vec4(0),vec4(0),vec4(0),vec4(0),vec4(rng,MISS,0,0),vec4(0));
     incoming.ids[i]=i;
     if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}
 }
@@ -800,7 +802,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
 fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
     let i=incoming.ids[id.x]; var ray=rays[i];
-    let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
+    let low=ray.transport_low.xyz;
     let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
@@ -1084,8 +1086,10 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
     let i=incoming.ids[id.x];var ray=rays[i];ray.state.z=0u;
-    let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
+    let low=ray.transport_low.xyz;
     ray.shadow_segment=vec4(0.0);
+    ray.shadow_origin=vec4(0.0);
+    ray.transport_low=vec4(0.0);
     if ray.state.y==EMITTER {
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*ray.shadow.xyz,ray.value.w);
         rays[i]=ray;return;
@@ -1251,7 +1255,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             delta[k]=-dot(delta,n0)/n0[k];
             let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
             ray.o=vec4(origin.hi,ray.o.w);
-            ray.shadow_segment=vec4(origin.lo,-1.0);
+            ray.transport_low=vec4(origin.lo,0.0);
         } else {
             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
         }
@@ -1362,6 +1366,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ggx==0.0 {ray.weight=vec4(incoming_weight*albedo,1);}
     let to_scene=ray.hit.xyz+ng*(4.0*EPS);
     ray.o=vec4(to_scene,ray.o.w);
+    ray.shadow_origin=vec4(to_scene,0.0);
     let count=u32(camera.back.w);
     let hdr_diffuse=HDR_ENABLED && ggx==0.0;
     let analytic=count>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
@@ -1599,11 +1604,11 @@ fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
     // triangle cannot occlude its outward segment, but any other
     // triangle (even on the same captured body) still can.
     if (camera.optical_meta.w|camera.optical_upper.x)!=0u {
-        let visibility=straight_shadow_visibility(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);
+        let visibility=straight_shadow_visibility(ray.shadow_origin.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);
         ray.state.w|=visibility.error;
         ray.value=vec4(ray.value.xyz+ray.shadow.xyz*visibility.transmission,ray.value.w);
     } else {
-        let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,vec3(0.0));ray.state.w|=h.error;
+        let h=trace(ray.shadow_origin.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,vec3(0.0));ray.state.w|=h.error;
         if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}
     }
     rays[i]=ray;
