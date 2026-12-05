@@ -2171,6 +2171,7 @@ fn evaluate_parsed_design(
             }
         }
     }
+    settle_pending_import_checks(&mut part);
     let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)?;
     if let Some(file) = source.file() {
         remember_read(
@@ -2281,6 +2282,14 @@ fn step_label(shown: &str) -> String {
     }
 }
 
+fn settle_pending_import_checks(part: &mut Session) {
+    let pending: Vec<_> = part.model.results.iter().filter_map(|r| r.import_report.clone().filter(|rep| rep.checking())).collect();
+    for report in pending {
+        let _ = report.settled();
+    }
+    part.settle_import_checks();
+}
+
 /// The solid bodies of `part`, the design saved as `shown`, as an Import feature.
 ///
 /// With `structure`, a design that places components also gives its structure
@@ -2379,8 +2388,32 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             sources.push(body);
         }
     }
-    let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> =
-        record_bodies.iter().map(|(body_name, body)| solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body }).collect();
+    let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> = record_bodies
+        .iter()
+        .zip(&sources)
+        .map(|((body_name, body), source)| {
+            let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::body_import_issues(&part.model, source)
+                .into_iter()
+                .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
+                .cloned()
+                .collect();
+            if let Some(refusal) = body.smlib_refusal()
+                && !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair)
+            {
+                let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+                issues.push(solidcraft_kernel::ImportIssue {
+                    kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                    item: None,
+                    part: body_name.clone(),
+                    paths: Vec::new(),
+                    faces: usize::from(refusal.face.is_some()),
+                    times: 1,
+                    detail: format!("solid '{body_name}': needs repair before it can be modelled: {}{at}", refusal.why),
+                });
+            }
+            solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body, issues }
+        })
+        .collect();
     let mut feature = solidcraft_io::native_records_import_feature(&name, &inputs, shown).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // Placed bodies already carry indexed triangles in world coordinates. Their display meshes
     // duplicate shared vertices and have generated normals even when the source has none.
@@ -9984,5 +10017,169 @@ mod tests {
         assert_eq!(out.inherited, vec![props("Aluminum"), props("Steel"), props("Brass")]);
         assert_eq!(out.old_slots, vec![Some(1), Some(0), Some(2)]);
         assert_eq!(out.matched_count, 3);
+    }
+
+    /// Linked `.sc` designs keep unresolved `needs_repair` import defects (and clean healthy
+    /// sibling bodies defect-free) across `component.insert_design`, cold JSON / `.sc` reopen,
+    /// and `component.update_links` (including upgrading a stale pre-fix link and clearing
+    /// resolved defects after `body.repair`).
+    #[test]
+    fn linked_design_preserves_needs_repair_defects_on_insert_update_and_reload() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-needs-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let step_file = dir.join("defective.step");
+        let part_file = dir.join("part.sc");
+        let asm_file = dir.join("assembly.sc");
+        let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        std::fs::write(&step_file, step).unwrap();
+
+        let mut part = Session::default();
+        let step_feat = run(&mut part, "file.insert_step", json!({"path": step_file}))["feature"].as_u64().unwrap();
+        part.model.result(step_feat).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check ends");
+        part.settle_import_checks();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Healthy"}));
+        run(&mut part, "file.save", json!({"path": &part_file}));
+
+        let child_inspect = run(&mut part, "document.inspect", json!({"bodies": "names", "timeline": "summary"}));
+        let child_defects = child_inspect["defects"].as_array().unwrap();
+        assert!(
+            child_defects.iter().any(|d| d["body"] == "Bloco" && d["kind"] == "needs_repair"),
+            "precondition: child design must have needs_repair on Bloco: {child_defects:?}"
+        );
+        assert!(!child_defects.iter().any(|d| d["body"] == "Healthy"), "{child_defects:?}");
+
+        // 1. `component.insert_design` forwards `needs_repair` and feature warning, leaving Healthy clean.
+        let mut asm = Session::default();
+        let inserted = run(&mut asm, "component.insert_design", json!({"path": &part_file}));
+        let feat_id = inserted["feature"].as_u64().unwrap();
+        let insert_warnings = inserted["warnings"].as_array().unwrap();
+        assert!(insert_warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("needs repair"))), "{inserted}");
+
+        let check_parent = |sess: &mut Session, label: &str| {
+            let insp = run(sess, "document.inspect", json!({"bodies": "names", "timeline": "summary"}));
+            let defects = insp["defects"].as_array().unwrap();
+            assert!(
+                defects.iter().any(|d| d["body"] == "Bloco" && d["kind"] == "needs_repair"),
+                "{label}: expected needs_repair on Bloco, got {defects:?}"
+            );
+            assert!(!defects.iter().any(|d| d["body"] == "Healthy"), "{label}: Healthy must have no defects: {defects:?}");
+            let row = insp["timeline"].as_array().unwrap().iter().find(|r| r["id"] == feat_id).unwrap();
+            assert!(row["warning"].as_str().is_some_and(|w| w.contains("needs repair")), "{label}: expected BaseFeature warning: {row}");
+        };
+        check_parent(&mut asm, "after insert_design");
+
+        // 2. `.sc` reopen AND cacheless JSON reopen both preserve the defect without SMLib.
+        run(&mut asm, "file.save", json!({"path": &asm_file}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": &asm_file}));
+        check_parent(&mut reopened, "after doc.open");
+
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&asm.doc.to_json()).unwrap());
+        assert!(cold.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()), "cold native records restore without SMLib");
+        check_parent(&mut cold, "after cold JSON reload");
+
+        // 3. `component.update_links` restores defects even when upgrading a stale pre-fix link
+        //    whose stored `ImportRecords` had empty `warnings`.
+        let mut stale_doc = (*asm.doc).clone();
+        if let Some(FeatureKind::Import { records: Some(r), .. }) = stale_doc.feature_mut(feat_id).map(|f| &mut f.kind) {
+            let mut stripped = (**r).clone();
+            stripped.warnings.clear();
+            stripped.invalidate_digest();
+            *r = solidcraft_kernel::SharedRecords::new(stripped);
+        }
+        let mut stale = Session::new(stale_doc);
+        stale.path = Some(asm_file.to_string_lossy().into_owned());
+        let stale_insp = run(&mut stale, "document.inspect", json!({"bodies": "names", "timeline": false}));
+        assert!(stale_insp.get("defects").is_none(), "simulated pre-fix parent has no defects before update_links: {stale_insp}");
+
+        let updated = run(&mut stale, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["part"]), "{updated}");
+        check_parent(&mut stale, "after update_links on stale parent");
+
+        // 4. Repairing the child clears the defect in the parent on `component.update_links`.
+        run(&mut part, "body.repair", json!({"body": "Bloco"}));
+        run(&mut part, "file.save", json!({}));
+        let repaired_update = run(&mut stale, "component.update_links", json!({}));
+        assert_eq!(repaired_update["updated"], json!(["part"]), "{repaired_update}");
+        let cleared = run(&mut stale, "document.inspect", json!({"bodies": "names", "timeline": "summary"}));
+        assert!(cleared.get("defects").is_none(), "repaired child should clear parent defects: {cleared}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linked `.sc` designs preserve unresolved `open_body` / `imported_as_surfaces` defects on
+    /// imported open shells across `component.insert_design`, `component.update_links`, and reload,
+    /// while keeping healthy native surface bodies (`surface.extrude`) free of spurious `open_body`
+    /// defects.
+    #[test]
+    fn linked_design_preserves_open_body_and_does_not_flag_healthy_surfaces() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-open-body-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let step_file = dir.join("open.step");
+        let part_file = dir.join("part.sc");
+
+        // Build a STEP file whose shell is missing a face (`imported_as_surfaces` / `open_body`).
+        {
+            let mut seed = Session::default();
+            run(&mut seed, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Torn"}));
+            run(&mut seed, "file.export", json!({"path": &step_file}));
+        }
+        let text = std::fs::read_to_string(&step_file).unwrap();
+        let solid_line = text.lines().find(|l| l.contains("MANIFOLD_SOLID_BREP") && l.contains("'Torn'")).unwrap().to_string();
+        let shell_id = solid_line.rsplit_once('#').unwrap().1.trim_end_matches([')', ';']).to_string();
+        let shell_line = text.lines().find(|l| l.starts_with(&format!("#{shell_id}="))).unwrap();
+        let (head, faces) = shell_line.rsplit_once(",#").unwrap();
+        let torn_shell = format!("{head}{}", &faces[faces.find(')').unwrap()..]);
+        std::fs::write(&step_file, text.replacen(shell_line, &torn_shell, 1)).unwrap();
+
+        let mut part = Session::default();
+        let step_feat = run(&mut part, "file.insert_step", json!({"path": &step_file}))["feature"].as_u64().unwrap();
+        part.model.result(step_feat).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check ends");
+        part.settle_import_checks();
+        // Add a healthy native surface body (`SurfaceExtrude`), which must NOT produce `open_body`.
+        let sk = run(&mut part, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut part, "sketch.line", json!({"points": [[30, 0], [40, 0]], "ids": ["l1"]}));
+        run(&mut part, "sketch.finish", json!({}));
+        run(&mut part, "surface.extrude", json!({"sketch": sk, "curves": ["l1"], "distance": 10, "body_name": "HealthySheet"}));
+        run(&mut part, "file.save", json!({"path": &part_file}));
+
+        let child_insp = run(&mut part, "document.inspect", json!({"bodies": "names", "timeline": false}));
+        let child_defects = child_insp["defects"].as_array().unwrap();
+        let expected_kinds: Vec<&str> = child_defects.iter().filter(|d| d["body"] == "Torn").filter_map(|d| d["kind"].as_str()).collect();
+        assert!(
+            expected_kinds.iter().any(|k| *k == "imported_as_surfaces" || *k == "open_body"),
+            "precondition: child Torn must have open/surface defect: {child_defects:?}"
+        );
+        assert!(!child_defects.iter().any(|d| d["body"] == "HealthySheet"), "{child_defects:?}");
+
+        let mut asm = Session::default();
+        run(&mut asm, "component.insert_design", json!({"path": &part_file}));
+        let check = |sess: &mut Session, label: &str| {
+            let insp = run(sess, "document.inspect", json!({"bodies": "names", "timeline": false}));
+            let defects = insp["defects"].as_array().unwrap();
+            let got_kinds: Vec<&str> = defects.iter().filter(|d| d["body"] == "Torn").filter_map(|d| d["kind"].as_str()).collect();
+            assert_eq!(got_kinds, expected_kinds, "{label}: {defects:?}");
+            assert!(!defects.iter().any(|d| d["body"] == "HealthySheet"), "{label}: HealthySheet must stay defect-free: {defects:?}");
+        };
+        check(&mut asm, "after insert_design");
+
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&asm.doc.to_json()).unwrap());
+        check(&mut cold, "after cold reload");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
