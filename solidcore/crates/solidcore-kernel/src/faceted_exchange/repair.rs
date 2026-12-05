@@ -3677,6 +3677,16 @@ impl FacetGrid {
         }
         let size = |p: [f64; 2]| p[0].abs().max(p[1].abs());
         // A hair over the rounding of a crossing: a share of the bounds and of the coordinates.
+        // A crossing is `y = across(p) + d (r / l)` with `d = across(q) - across(p)`,
+        // `r = x - along(p)` and `l = along(q) - along(p)`, at a wall `x` as computed (the
+        // slab's own bound, so its rounding does not count). Each difference of two stored
+        // numbers rounds once, to within `u` of itself, however small it is, so `r / l` is
+        // within `γ_3` of itself, and `|r / l| <= 1` as `x` lies between the two ends: an
+        // edge nearly parallel to the walls (`l` small) brings no larger error. With the
+        // product and the sum, `y` is within `γ_6 (|across(p)| + 2 |d|)` of the exact
+        // crossing, below `1e-14` of the coordinates plus `1e-9` of the bounds across (`|d|`
+        // is at most those bounds). Where `r / l` underflows, the error is a subnormal times
+        // `|d|`, far below the same hair.
         let hair = (across(hi) - across(lo)) * 1e-9 + size(a).max(size(b)).max(size(c)) * 1e-14;
         let wall = |k: u32| {
             if k == 0 {
