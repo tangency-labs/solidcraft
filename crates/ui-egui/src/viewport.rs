@@ -10739,12 +10739,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
-    // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
-    if let Some(p) = app.viewport.fingers.double_tap.take()
-        && app.preferences.pencil_mode
-    {
-        crate::pencil::finger_double_tap(app, &proj, p);
-    }
+    // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
+    let finger_double_tap =
+        app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
@@ -10857,7 +10854,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::on_hover(app, &proj, p, mods.shift);
         crate::tools::on_click(app, &proj, p, mods.shift);
     }
-    if let Some(p) = hover.filter(|_| inside) {
+    if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
         let pen_select =
             app.preferences.pencil_mode && resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
         if app.tool.is_some() && !freehand {
@@ -14345,6 +14342,56 @@ mod tests {
         assert_eq!(h.app.session.selection.len(), 2, "Shift-click still adds a pick");
     }
 
+    /// A finger double-tap owns the primary clicks a selecting finger backend replays.
+    #[test]
+    fn pencil_mode_finger_double_tap_zoom_does_not_also_edit_the_feature() {
+        let mut h = pencil_box();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.cylinder", json!({"radius":5,"height":10,"base":[100,0,0],"operation":"new"})).unwrap();
+        h.app.animate_fit_all();
+        h.frames(30);
+        let before = h.app.cam.target;
+        let side = screen(&mut h, [100.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, -5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0]);
+        let button = |pressed| egui::Event::PointerButton { pos: side, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        finger_tap(&mut h, side, 1);
+        h.frame_with(vec![egui::Event::PointerMoved(side), button(true), button(false), egui::Event::PointerGone]);
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]));
+        h.frame_with_taps(
+            vec![egui::Event::PointerMoved(side), button(true)],
+            crate::pencil::PlatformTaps { finger_down: Some(side), ..Default::default() },
+        );
+        h.frame_with(vec![
+            button(true),
+            egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase: egui::TouchPhase::Start, pos: side, force: None },
+        ]);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(h.ctx.viewport_rect()),
+            time: Some(h.ctx.input(|i| i.time) + 1.0 / 60.0),
+            focused: true,
+            events: vec![
+                button(false),
+                egui::Event::PointerGone,
+                egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase: egui::TouchPhase::End, pos: side, force: None },
+            ],
+            ..Default::default()
+        };
+        h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, Default::default());
+        assert!(h.app.viewport.fingers.double_tap.is_some());
+        raw.events.extend([egui::Event::PointerMoved(side), button(true), button(false), egui::Event::PointerGone]);
+        let app = &mut h.app;
+        let mut out = h.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        assert!(h.ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+        h.frames(8);
+        assert!(h.app.pending_feature_edit.is_none(), "the finger's zoom must not also start a feature edit");
+        assert!(h.app.dialog.is_none(), "the zoom leaves the feature editor closed");
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]));
+        assert!(h.app.cam.target.x > before.x + 20.0);
+    }
+
     /// A 10 mm box in view, with Pencil mode on.
     fn pencil_box() -> crate::scenario::Harness {
         let mut h = crate::scenario::Harness::new();
@@ -14550,6 +14597,25 @@ mod tests {
         finger_tap(&mut h, top, 6);
         h.frames(30);
         assert!(h.app.session.active_sketch.is_some(), "a double-tap on the top face sketches on it");
+    }
+
+    /// Pencil mode: a finger double-tap on a curved face selects it and zooms to it; there is no
+    /// plane there to sketch on.
+    #[test]
+    fn pencil_mode_finger_double_tap_on_a_curved_face_zooms_to_it() {
+        let mut h = pencil_box();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [100, 0, 0], "operation": "new"})).unwrap();
+        h.app.animate_fit_all();
+        h.frames(30);
+        let target = h.app.cam.target;
+        let side = screen(&mut h, [100.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, -5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0]);
+        finger_tap(&mut h, side, 1);
+        finger_tap(&mut h, side, 2);
+        h.frames(30);
+        assert!(h.app.session.active_sketch.is_none(), "no sketch on a curved face");
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
+        assert!(h.app.cam.target.x > target.x + 20.0, "the view framed the cylinder: {:?} from {:?}", h.app.cam.target, target);
     }
 
     /// Pencil mode: a pen double-tap selects the whole body under it, and keeps what was
