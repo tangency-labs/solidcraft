@@ -1,0 +1,350 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 1.6,
+        "draft": 0.0,
+        "profile": [
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                2.0,
+                2.0,
+                3.0,
+                3.0,
+                4.0,
+                4.0,
+                4.0
+              ],
+              "points": [
+                [
+                  28.4,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  28.4,
+                  15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  0.0,
+                  15.2,
+                  0.0,
+                  1.0
+                ],
+                [
+                  -28.4,
+                  15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  -28.4,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  -28.4,
+                  -15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  0.0,
+                  -15.2,
+                  0.0,
+                  1.0
+                ],
+                [
+                  28.4,
+                  -15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  28.4,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.2,
+        "draft": 0.0,
+        "profile": [
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                2.0,
+                2.0,
+                3.0,
+                3.0,
+                4.0,
+                4.0,
+                4.0
+              ],
+              "points": [
+                [
+                  30.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  30.0,
+                  16.8,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  0.0,
+                  16.8,
+                  0.0,
+                  1.0
+                ],
+                [
+                  -30.0,
+                  16.8,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  -30.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  -30.0,
+                  -16.8,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  0.0,
+                  -16.8,
+                  0.0,
+                  1.0
+                ],
+                [
+                  30.0,
+                  -16.8,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  30.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          },
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                2.0,
+                2.0,
+                3.0,
+                3.0,
+                4.0,
+                4.0,
+                4.0
+              ],
+              "points": [
+                [
+                  28.4,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  28.4,
+                  -15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  0.0,
+                  -15.2,
+                  0.0,
+                  1.0
+                ],
+                [
+                  -28.4,
+                  -15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  -28.4,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  -28.4,
+                  15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  0.0,
+                  15.2,
+                  0.0,
+                  1.0
+                ],
+                [
+                  28.4,
+                  15.2,
+                  0.0,
+                  0.7071067811865476
+                ],
+                [
+                  28.4,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b4",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "case": "6848-ellipse-ring-joined-taller-round-its-plate",
+  "expected": {
+    "body_count": 1,
+    "faces": 5,
+    "method": "Plate pi 28.4 * 15.2 * 1.6 = 2169.851144, ring pi (30 * 16.8 - 28.4 * 15.2) * 3.2 = 727.049141 (an ellipse's area is pi a b); V = 2896.900285. Faces: the bottom, the outer wall, the ring's top, the ring's inner wall above the plate and the plate's top = 5.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#6848"
+    ],
+    "tolerance": {
+      "rel": 1e-6
+    },
+    "volume_mm3": 2896.900284986992,
+    "what": "a ring between two concentric ellipses (semi-axes 30 x 16.8 and 28.4 x 15.2) extruded 3.2 and joined to the plate the inner ellipse makes, 1.6 thick: the ring's inner wall lies on the plate's wall. The join failed with 'boolean Union: no result' (0.22-0.30) and with a bad loop orientation (0.40.0-rc.3)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 6,
+      "faces": 5,
+      "vertices": 4
+    }
+  },
+  "records": "6848-ellipse-ring-joined-taller-round-its-plate.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b6"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 3870.8237961208847,
+      "body_count": 1,
+      "edges": 6,
+      "faces": 5,
+      "vertices": 4,
+      "volume_mm3": 2896.9002849869917
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#6848"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "a ring between two concentric ellipses (semi-axes 30 x 16.8 and 28.4 x 15.2) extruded 3.2 and joined to the plate the inner ellipse makes, 1.6 thick: the ring's inner wall lies on the plate's wall. The join failed with 'boolean Union: no result' (0.22-0.30) and with a bad loop orientation (0.40.0-rc.3)",
+  "why_not": []
+}

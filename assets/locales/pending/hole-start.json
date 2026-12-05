@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "timeline.hole_start_moved": "انتقلت نقطة البداية {distance} مم على طول المحور إلى الوجه الأول."
+  },
+  "de": {
+    "timeline.hole_start_moved": "Startpunkt entlang der Achse um {distance} mm bis zur ersten Fläche verschoben."
+  },
+  "en": {
+    "timeline.hole_start_moved": "Start moved {distance} mm to the first face along the axis."
+  },
+  "he": {
+    "timeline.hole_start_moved": "נקודת ההתחלה נעה {distance} מ״מ לאורך הציר עד לפאה הראשונה."
+  },
+  "ja": {
+    "timeline.hole_start_moved": "開始位置を軸に沿って {distance} mm 移動し、最初の面に合わせました。"
+  },
+  "ko": {
+    "timeline.hole_start_moved": "시작 위치가 축을 따라 {distance} mm 이동하여 첫 번째 면에 닿았습니다."
+  },
+  "vi": {
+    "timeline.hole_start_moved": "Vị trí bắt đầu đã dịch {distance} mm dọc theo trục đến mặt đầu tiên."
+  },
+  "zh": {
+    "timeline.hole_start_moved": "起始位置已沿轴线移动 {distance} mm 至第一个面。"
+  }
+}

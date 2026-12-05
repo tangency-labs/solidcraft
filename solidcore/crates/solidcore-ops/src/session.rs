@@ -48,16 +48,39 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
-use solidcore::topology::brep::p3::brep_copy;
+use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
+use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::EntityRef;
 use solidcore::{Brep, SolidError};
 
 use crate::body::Body;
 use crate::error::status;
-use crate::{Error, FailureCode, Result};
+use crate::{Error, ErrorClass, FailureCode, Result};
 
 /// The kernels waiting between calls, the one given back last at the end.
 static IDLE: Mutex<Vec<Kernel>> = Mutex::new(Vec::new());
 static FIXES: Mutex<Option<UpstreamFixes>> = Mutex::new(None);
+
+/// The memos the application's kernels share ([`SharedMemos`]: the blends recertified, the
+/// loop area signs certified, the neighbourhoods a check found clean), so that what one
+/// pool's kernel worked out serves every other kernel too (a hit returns what working it out
+/// again returns, so sharing them changes no answer, only the work). A check runs on
+/// whichever of the session's kernels is free, after the operation that made its body ran
+/// on another, so without them a check meets only what its own kernel happened to see.
+/// `None` until the application names them ([`set_shared_memos`]): the session's own
+/// kernels then each keep their own, as before.
+/// Their type, at the seam: the application's wrapper names it through this crate, not
+/// through solidcore's internals (`cargo xtask layers`).
+pub use solidcore::kernel::SharedMemos;
+
+static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
+
+/// Names the memos this session's kernels share ([`fresh`] gives them to every kernel the
+/// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
+/// own kernel pool shares.
+pub fn set_shared_memos(m: SharedMemos) {
+    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
+}
 
 /// A failed call, as the failure callback sees it. More fields come (the call's arguments,
 /// `docs/failure-codes-and-reproduction.md` 3.2): read it by its fields, never build it.
@@ -155,6 +178,33 @@ pub fn set_thread_fixes<'a>(
     Ok(())
 }
 
+/// Runs `f` with this thread's calls on "Certify geometry" `on` (solidcore's
+/// `Kernel::certify_geometry`), restoring the thread's own setting afterwards, also when `f`
+/// panics. A thread outside it certifies (every proof, as before the setting): the application
+/// names the setting around the work of a design whose setting is off, nothing else does.
+pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CERTIFY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CERTIFY.with(|c| c.replace(on)));
+    f()
+}
+
+/// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
+/// giving the setting before, for the caller to put back.
+pub fn set_thread_certify(on: bool) -> bool {
+    CERTIFY.with(|c| c.replace(on))
+}
+
+/// Whether this thread's calls certify their geometry ([`certifying`]; `true` outside it).
+#[must_use]
+pub fn certifies() -> bool {
+    CERTIFY.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -200,6 +250,13 @@ pub(crate) fn counted<T>(counter: Counter, f: impl FnOnce() -> T) -> (T, u64) {
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = current_fixes();
+    if let Some(m) = SHARED_MEMOS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        k.share_memos(m);
+    }
     k
 }
 
@@ -243,6 +300,178 @@ fn give_back(k: Kernel) {
     drop(surplus);
 }
 
+/// Runs `work` over `items` in parallel using up to [`most_idle`] pooled kernels on native
+/// targets (or serially on `k` when `items.len() <= 1`, on `wasm32`, on single-core hosts,
+/// when collecting a call profile, or when counting exact fuel/cancellation polls), returning
+/// results in the exact input order.
+///
+/// Every worker kernel starts clean ([`start_clean`]) with the same `fixes`, `cancel` token, and
+/// `memoize_curve_caches` flag as `k`, and is returned to the idle pool only if it finishes
+/// without cancellation or panic. On error, unstarted items are skipped and the first error in
+/// deterministic input order is returned once in-flight workers complete.
+pub(crate) fn run_parallel<T, R, F>(
+    k: &mut Kernel,
+    items: Vec<T>,
+    work: F,
+) -> solidcore::Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(&mut Kernel, T) -> solidcore::Result<R> + Sync,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        return items.into_iter().map(|item| work(k, item)).collect();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct WorkerDepth;
+        impl Drop for WorkerDepth {
+            fn drop(&mut self) {
+                CURRENT.with(|c| c.set(None));
+                IN_CALL.with(|d| d.set(0));
+            }
+        }
+
+        let n = items.len();
+        let workers = n.min(most_idle());
+        #[cfg(feature = "profile")]
+        let force_serial = PROFILES.with(|p| p.borrow().is_some());
+        #[cfg(not(feature = "profile"))]
+        let force_serial = false;
+        let counting_polls = TANK.with(|t| t.borrow().is_some())
+            || k.cancel.as_ref().is_some_and(|c| c.polls().is_some());
+        if workers <= 1 || force_serial || counting_polls {
+            return items.into_iter().map(|item| work(k, item)).collect();
+        }
+        let inputs: Vec<Mutex<Option<T>>> = items
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        let outputs: Vec<Mutex<Option<solidcore::Result<R>>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let fixes = k.fixes;
+        let cancel = k.cancel.clone();
+        let memoize = k.memoize_curve_caches;
+        let certify = k.certify_geometry;
+        let call = CURRENT.with(Cell::get);
+        #[cfg(test)]
+        let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
+
+        let run_loop = |wk: &mut Kernel| loop {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let idx = next.fetch_add(1, Ordering::AcqRel);
+            let Some(slot) = inputs.get(idx) else {
+                break;
+            };
+            let Some(item) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+                continue;
+            };
+            let res = work(wk, item);
+            if res.is_err() {
+                stop.store(true, Ordering::Release);
+            }
+            if let Some(out) = outputs.get(idx) {
+                *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+            }
+        };
+
+        #[cfg(test)]
+        let mut workers_grew = 0_u64;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                let run_loop = &run_loop;
+                let stop = &stop;
+                let cancel = cancel.clone();
+                handles.push(scope.spawn(move || {
+                    CURRENT.with(|c| c.set(call));
+                    IN_CALL.with(|d| d.set(1));
+                    let _depth = WorkerDepth;
+                    let mut wk = take();
+                    start_clean(&mut wk);
+                    wk.fixes = fixes;
+                    wk.cancel.clone_from(&cancel);
+                    wk.memoize_curve_caches = memoize;
+                    wk.certify_geometry = certify;
+                    #[cfg(test)]
+                    let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
+                    run_loop(&mut wk);
+                    #[cfg(test)]
+                    let w_grew = match (counter_fn, w_start) {
+                        (Some(counter), Some(s)) => counter(&wk.work_counters).saturating_sub(s),
+                        _ => 0,
+                    };
+                    let unfit = stop.load(Ordering::Acquire)
+                        || wk.cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+                    wk.cancel = None;
+                    if !unfit {
+                        give_back(wk);
+                    }
+                    #[cfg(test)]
+                    return w_grew;
+                }));
+            }
+            // The calling thread participates using its own kernel `k`.
+            run_loop(k);
+            for h in handles {
+                match h.join() {
+                    Ok(grew) => {
+                        #[cfg(test)]
+                        {
+                            workers_grew = workers_grew.saturating_add(grew);
+                        }
+                        #[cfg(not(test))]
+                        let () = grew;
+                    }
+                    Err(payload) => resume_unwind(payload),
+                }
+            }
+        });
+
+        #[cfg(test)]
+        if workers_grew > 0 {
+            COUNTED.with(|c| {
+                if let Some((counter, n)) = c.get() {
+                    c.set(Some((counter, n.saturating_add(workers_grew))));
+                }
+            });
+        }
+
+        let mut results = Vec::with_capacity(n);
+        let mut first_err = None;
+        for slot in outputs {
+            match slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                Some(Ok(v)) if first_err.is_none() => results.push(v),
+                Some(Err(e)) if first_err.is_none() => first_err = Some(e),
+                Some(Ok(_) | Err(_)) | None => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        if results.len() != n {
+            return Err(
+                if k.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    SolidError::cancelled("solidcore_ops::session::run_parallel")
+                } else {
+                    SolidError::invalid_input(
+                        "solidcore_ops::session::run_parallel",
+                        "parallel worker stopped without producing a result",
+                    )
+                },
+            );
+        }
+        Ok(results)
+    }
+}
+
 /// A call's fuel as [`with_body`] found it: `(spent, limit)` when the tank was empty.
 #[derive(Clone, Copy)]
 struct Empty(Option<(u64, u64)>);
@@ -250,6 +479,8 @@ struct Empty(Option<(u64, u64)>);
 thread_local! {
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
+    /// This thread's "Certify geometry" ([`certifying`]).
+    static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -272,24 +503,24 @@ thread_local! {
     /// The code of the last failed call on this thread ([`take_failure_code`]).
     static CODE: Cell<Option<FailureCode>> = const { Cell::new(None) };
     /// The last kernel error the call running on this thread typed into an [`Error`] ([`noted`]):
-    /// its kind's code, its operation, and the name of the variant it became.
-    static NOTED: Cell<Option<(u16, &'static str, &'static str)>> = const { Cell::new(None) };
+    /// its kind's code, its operation, its class, and the name of the variant it became.
+    static NOTED: Cell<Option<(u16, &'static str, ErrorClass, &'static str)>> = const { Cell::new(None) };
 }
 
 /// `r`, the kernel's error `e` as ops types it, noted for the call running on this thread: when
 /// the call's answer refuses with an error of `r`'s variant (`r` itself, or `r` with what the
-/// call adds to it, a point, an index), its [`FailureCode`] is `e`'s kind and operation, not a
+/// call adds to it, a point, an index), its [`FailureCode`] is `e`'s kind, operation and class, not a
 /// failure ops decided itself. Every place ops types a kernel error into an [`Error`] passes it
 /// here; outside a call it is `r`, untouched. The last note wins: a call that types two kernel
 /// errors into one variant, drops one and refuses with the other, reports the later one's code,
 /// so a call that tries and gives up something puts its earlier note back ([`note_back`]).
 pub(crate) fn noted(e: &SolidError, r: Error) -> Error {
-    noted_as(e.kind().code(), e.operation(), r)
+    noted_as(e.kind().code(), e.operation(), e.class(), r)
 }
 
 /// What the call running on this thread noted last ([`noted`]), for work that tries something
 /// and gives it up to put back ([`note_back`]): a refusal it returns is the one noted before.
-pub(crate) type Note = Option<(u16, &'static str, &'static str)>;
+pub(crate) type Note = Option<(u16, &'static str, ErrorClass, &'static str)>;
 
 /// The note of the call running on this thread, to put back with [`note_back`].
 pub(crate) fn note() -> Note {
@@ -301,11 +532,12 @@ pub(crate) fn note_back(n: Note) {
     let _ = NOTED.try_with(|c| c.set(n));
 }
 
-/// [`noted`] for a kernel error already taken apart: its kind's code and its operation.
-pub(crate) fn noted_as(kind: u16, operation: &'static str, r: Error) -> Error {
+/// [`noted`] for a kernel error already taken apart: its kind's code, its operation and its
+/// class.
+pub(crate) fn noted_as(kind: u16, operation: &'static str, class: ErrorClass, r: Error) -> Error {
     if in_call() {
         // (a thread being torn down notes nothing)
-        let _ = NOTED.try_with(|n| n.set(Some((kind, operation, r.name()))));
+        let _ = NOTED.try_with(|n| n.set(Some((kind, operation, class, r.name()))));
     }
     r
 }
@@ -421,7 +653,7 @@ pub fn take_failure_code() -> Option<FailureCode> {
 }
 
 /// How a call's value reads: whether it is a refusal, for the calls whose answer can carry one.
-pub(crate) trait Answer {
+pub trait Answer {
     /// The refusal this value carries, if it is one.
     fn refusal(&self) -> Option<Error> {
         None
@@ -447,6 +679,7 @@ plain!(
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,
+    Vec<Vec<[f64; 3]>>,
     Brep,
 );
 
@@ -456,11 +689,41 @@ impl<T> Answer for Option<T> {}
 ///
 /// # Errors
 /// As [`run_on`].
-pub(crate) fn run<T: Answer>(
+pub fn run<T: Answer>(
     call: &'static str,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
 ) -> Result<T> {
     run_on(call, &[], f)
+}
+
+/// The answer of work that may decline its input ([`run_declining`]).
+struct Declining<T, R> {
+    answer: std::result::Result<T, R>,
+    kind: &'static str,
+}
+
+impl<T, R: std::fmt::Display> Answer for Declining<T, R> {
+    fn refusal(&self) -> Option<Error> {
+        self.answer.as_ref().err().map(|r| Error::Declined {
+            kind: self.kind,
+            words: r.to_string(),
+        })
+    }
+}
+
+/// Runs `f`, a caller's own work that may decline its input, as a kernel call of its own
+/// ([`run`]): a panic in it comes back as [`Error::Internal`], and a declined answer is this
+/// call's failure as the kernel's own refusals are ([`Error::Declined`]: its failure code names
+/// `kind`, and a failure callback gets its words), then is given back as it is.
+///
+/// # Errors
+/// As [`run`]; never for a declined answer, which is the inner `Err`.
+pub fn run_declining<T, R: std::fmt::Display>(
+    call: &'static str,
+    kind: &'static str,
+    f: impl FnOnce() -> std::result::Result<T, R>,
+) -> Result<std::result::Result<T, R>> {
+    run(call, |_| Ok(Declining { answer: f(), kind })).map(|d| d.answer)
 }
 
 /// The panic's message.
@@ -478,7 +741,7 @@ fn message(p: &(dyn std::any::Any + Send)) -> String {
 /// # Errors
 /// [`Error::Reentered`] from inside a kernel call or the failure callback; the kernel's error
 /// as [`status`] types it; [`Error::Internal`] for a panic.
-pub(crate) fn run_on<T: Answer>(
+pub fn run_on<T: Answer>(
     call: &'static str,
     inputs: Inputs<'_>,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
@@ -525,6 +788,7 @@ fn run_with<T: Answer>(
     let mut k = take();
     start_clean(&mut k);
     k.fixes = current_fixes();
+    k.certify_geometry = certifies();
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
@@ -608,6 +872,7 @@ fn run_with<T: Answer>(
                 call,
                 kind: solidcore::error::ErrorKind::OutOfFuel.code(),
                 operation,
+                class: ErrorClass::Unclassed,
             });
             (Err(e), false)
         }
@@ -637,10 +902,11 @@ fn run_with<T: Answer>(
     let why = failed.map(|e| {
         // the kernel's error the call failed with, or the one its refusal is as ops typed it
         let code = kernel_code.unwrap_or_else(|| match noted {
-            Some((kind, operation, typed)) if typed == e.name() => FailureCode {
+            Some((kind, operation, class, typed)) if typed == e.name() => FailureCode {
                 call,
                 kind,
                 operation,
+                class,
             },
             _ => FailureCode::of_ops(call, &e),
         });
@@ -739,7 +1005,7 @@ pub(crate) fn answer<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>>
 /// [`Error::Unsupported`] up front, the body untouched, for a body the kernel cannot snapshot
 /// (its refusal, [`Brep::with_rollback`]); [`Error::Internal`] for a body an earlier panic left
 /// unfinished; those of [`run_on`].
-pub(crate) fn with_body<T: Answer>(
+pub fn with_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
@@ -751,7 +1017,108 @@ pub(crate) fn with_body<T: Answer>(
         let mut b = body.lock();
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
-        let r = catch_unwind(AssertUnwindSafe(|| b.with_rollback(|br| f(k, br), kept)));
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            b.with_rollback(
+                |br| f(k, br),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
+/// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
+/// call): `f` gets, beside the B-rep, the proof and template the body held
+/// ([`crate::body::Proof`], for [`crate::body::Expect::of_held`] to take where it stands
+/// instead of proving the input again), and a slot for the proof of the B-rep it leaves (its
+/// result contract's, [`crate::body::finish_proved`]; or the one it was given, for an edit that
+/// leaves the B-rep as it was), which the body keeps when the edit is kept, so the next
+/// operation on it is not made to prove it again. Everything else is
+/// [`with_body`]'s: the snapshot put back on a refusal, a failure, a cancellation or a panic
+/// (and then no proof is kept), a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_proof<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(
+        &mut Kernel,
+        &mut Brep,
+        crate::body::Proof,
+        &mut crate::body::Proof,
+    ) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, proof) = b.take_proof();
+        let mut made = crate::body::Proof::default();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, proof, &mut made),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        } else {
+            b.keep_proof(made);
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
+/// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
+/// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
+/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
+/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
+/// the proof and the template dropped, a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_rays<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, rays) = b.for_rays();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, rays),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
@@ -841,7 +1208,7 @@ pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard
 ///
 /// # Errors
 /// As [`with_body`]; those of the kernel's copy.
-pub(crate) fn measure_body<T: Answer>(
+pub fn measure_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
@@ -855,6 +1222,28 @@ pub(crate) fn measure_body<T: Answer>(
         drop(b);
         let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
         f(k, &mut copy)
+    })
+}
+
+/// [`measure_body`] on a copy that maps the body's entities to their copies
+/// ([`brep_copy_mapped`]): `f` gets the map from each of the body's entities to its copy.
+///
+/// # Errors
+/// Those of [`measure_body`].
+pub(crate) fn measure_body_mapped<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &CopyBrepMap<EntityRef>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let b = body.lock();
+        let copy = catch_unwind(AssertUnwindSafe(|| brep_copy_mapped(k, &b)));
+        drop(b);
+        let (mut copy, map) = copy.unwrap_or_else(|p| resume_unwind(p))?;
+        f(k, &mut copy, &map)
     })
 }
 

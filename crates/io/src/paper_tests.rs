@@ -1,6 +1,6 @@
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Clip, Dashes, Group, Item, NoPictures, ObjectKind, Picture, Scene};
+use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
 
 use super::png::tests::{Image, Provider, read};
 use super::*;

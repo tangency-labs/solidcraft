@@ -30,7 +30,7 @@ tool built from a sketch, cut from each target, the cut body split into lumps) i
 | a body of the model before the feature | as they were |
 | a moved copy of one (pattern, mirror) | `<name>@F<feature>.<instance>` |
 | the cavity side of a shell grown outward | `F<feature>:inner(<name>)` |
-| a body the feature built | by role: `F<feature>:side:<sketch curve>`, `start`/`top`/`bottom`/`end` caps, `+x`… box sides, `face:<k>` imported faces, `link:<digest>` faces of a linked design (see below) |
+| a body the feature built | by role: `F<feature>:side:<sketch curve>`, `start`/`top`/`bottom`/`end` caps, `+x`… box sides, `side` for a sphere’s surface, `face:<k>` imported faces, `link:<digest>` faces of a linked design (see below) |
 | a copied tool of a patterned feature | `F<feature>:<role>@F<pattern>.<instance>` |
 
 `crates/doc/src/history_names.rs` names each face of the result from its origins: a kept or
@@ -89,7 +89,10 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
    piece, which the faces listed in its name still bound;
 3. the pieces of it (it was split, or it is on several bodies): the one nearest the reference's
    point, and the feature says it was split;
-4. nothing: the feature falls back to the geometry it recorded and says the face no longer exists.
+4. for a sphere face numbered in an older boolean result, the one side of that sphere under the
+   saved point. The same rule applies to an old edge or vertex pick that names that face.
+   A missing or ambiguous pick leaves the reference unresolved.
+5. nothing: the feature falls back to the geometry it recorded and says the face no longer exists.
 
 An edge name is found as the edge between the two faces it names, each found as above: when
 exactly one edge runs between them it is that edge, even after a split of one of its faces.
@@ -107,7 +110,7 @@ found by the edge nearest its point, as it always was, and takes that edge's nam
 sketch is next edited.
 
 A command that takes a face as a point can be given a name `model.faces` lists instead
-(`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.split_face`, the `faces`
+(`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces`
 of `solid.replace_face`, the `face` of `sheet.convert`). It is found with the same lookup
 (`naming::locate_one`: the face with that name, or the one face answering to it, on the given
 body or any body; a name that finds several faces is refused). The command takes a point on that
@@ -135,8 +138,18 @@ best match and warns, instead of failing and taking its body and everything afte
 A line, arc or circle listed twice (the pieces a circle was cut into when the pick was saved) is
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the
 outputs of an analytic offset take step 1 only, never step 2 (#9368). Loops of free-form offset
-curves, free curves and legacy graph-span multisets keep their exact meaning. Commands still
-check a pick with the exact rule, so a curve list that names no profile is refused when given.
+curves, loops with a free curve and an analytic offset's output, and graph-span multisets of free
+curves keep their exact meaning. The one exception is a multiset whose other spans all still match
+one profile exactly and that lost only free curves it named once, which are still drawn (not
+offset outputs) with an end on that profile's loop: a hairline spline piece the profile search no
+longer puts in the loop (#25597). It falls back to that profile, with a note. A pick of a region
+with a free curve (a conic, an ellipse, a spline) and no offset output is saved with one curve ID
+per span only where the span counts are what tells the region from another bounded by the same
+curves; else it names each curve once, so a parameter that changes how many spans a free curve is
+flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A free-curve pick an older version saved span
+by span keeps its exact meaning: after such a change it is an error until the profile is picked
+again. Commands still check a pick with the exact rule, so a curve list that names no profile is
+refused when given.
 A sketch on such an extrude's cap falls back the same way: its certificate names the loop, and
 the cap of the same solid extrude at the same end, from the same sketch and on the same body,
 that shares the most (at least half) of its curves stands for it, unless the exact cap is still

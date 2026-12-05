@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Seg2;
 use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Beside, Diagonal, QuarterTurn, ViewPlace};
-use solidcraft_doc::drawing_view::{MAX_JOINT_VALUES, MAX_POSE_JOINTS, TangentEdges, ViewDirection, ViewSettings};
+use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
 use solidcraft_geom::paper::line::LineGroup;
@@ -70,6 +71,10 @@ pub struct SnapshotParams {
     pub source: Option<SourceParam>,
     /// Occurrence paths left out of this view, with everything under them (none when not given).
     pub hide: Vec<Vec<u64>>,
+    /// Bodies of its parts left out of this view, each on its own (none when not given).
+    pub hide_bodies: Vec<HiddenBodyParam>,
+    /// Which bodies it draws: `all` (the default), or `design`, only those the design shows.
+    pub shows: ShowsParam,
     /// Values to read on the view, as it shows them, with their labels: at most 100.
     pub measure: Vec<MeasureParam>,
     /// The length unit of the labels, `mm`, `cm`, `m`, `in` or `ft` (the design's when not given).
@@ -129,6 +134,30 @@ pub struct SourceParam {
     pub occurrences: Vec<Vec<u64>>,
 }
 
+/// One body of a part a view leaves out (#22107): the occurrences that place it, from the design's root
+/// (`[]`, the default, for the design's own bodies), and its definition's body name, as
+/// `drawing.view.inspect` lists the bodies a view draws.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct HiddenBodyParam {
+    #[serde(default)]
+    pub path: Vec<u64>,
+    pub body: String,
+}
+
+impl From<&HiddenBodyParam> for HiddenBody {
+    fn from(b: &HiddenBodyParam) -> HiddenBody {
+        HiddenBody { path: b.path.clone(), body: b.body.clone() }
+    }
+}
+
+impl From<&HiddenBody> for HiddenBodyParam {
+    fn from(b: &HiddenBody) -> HiddenBodyParam {
+        HiddenBodyParam { path: b.path.clone(), body: b.body.clone() }
+    }
+}
+
 impl SnapshotParams {
     pub fn settings(&self) -> ViewSettings {
         ViewSettings {
@@ -180,7 +209,7 @@ impl JsonSchema for ScaleParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ws = super::types::whitespace_class();
         json_schema!({
-            "description": "The scale as paper:model text, such as \"1:2\" or \"5:1\", from 1:100000 to 1000:1; spaces round each number are ignored. When not given, the largest ISO 5455 scale at which the view fits the sheet's drawing area.",
+            "description": "The scale as paper:model text, such as \"1:2\" or \"5:1\", from 1:100000 to 1000:1; spaces round each number are ignored. When not given, the largest preset scale at which the view keeps the room two rows of dimensions take to the sheet's drawing border and title block.",
             "type": "string",
             "pattern": format!("^[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*:[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*$")
         })
@@ -217,6 +246,24 @@ impl JsonSchema for TangentEdgesParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "Edges where faces meet smoothly: hide (the default) or show.", "type": "string", "enum": ["hide", "show"]})
+    }
+}
+
+/// Which bodies a view draws (#22107).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct ShowsParam(pub Shows);
+
+impl JsonSchema for ShowsParam {
+    fn schema_name() -> Cow<'static, str> {
+        "Shows".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Which bodies the view draws: all (the default, whatever the browser shows) or design (only those the design shows: the browser's eyes on bodies, placements, folders and groups).",
+            "type": "string",
+            "enum": ["all", "design"]
+        })
     }
 }
 
@@ -545,7 +592,7 @@ pub struct EditParams {
     pub set: ViewSet,
 }
 
-/// The settings `drawing.view.edit` changes, each only when given. For the eight that can follow
+/// The settings `drawing.view.edit` changes, each only when given. For those that can follow
 /// the view's parent, `null` means follow it (a base view's scale can't: it has no parent; a base
 /// view's line group follows its sheet's, then its drawing's).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -571,6 +618,12 @@ pub struct ViewSet {
     /// Occurrence paths it leaves out, with everything under them.
     #[serde(deserialize_with = "super::present")]
     pub hide: Option<Option<Vec<Vec<u64>>>>,
+    /// Bodies of its parts it leaves out, each on its own.
+    #[serde(deserialize_with = "super::present")]
+    pub hide_bodies: Option<Option<Vec<HiddenBodyParam>>>,
+    /// Which bodies it draws: every one, or only those the design shows.
+    #[serde(deserialize_with = "super::present")]
+    pub shows: Option<Option<ShowsParam>>,
     /// The state of the assembly it draws.
     #[serde(deserialize_with = "super::present")]
     pub exploded: Option<Option<ExplodedParam>>,
@@ -585,6 +638,13 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "f64")]
     pub reference_shown_percent: Option<f64>,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise (#13044): any angle,
+    /// kept as 0 up to 360 to 0.01°; 0 turns it back. Its lines, dimensions, notes and balloons turn with
+    /// it, the way it looks doesn't, and a view lined up with it, or it with its parent, is placed apart
+    /// where it is.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "f64")]
+    pub rotation: Option<f64>,
     /// A base view's direction.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
@@ -601,6 +661,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "LabelSet")]
     pub label: Option<LabelSet>,
+    /// A pictorial view's axonometry.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "AxonometryParam")]
+    pub axonometry: Option<AxonometryParam>,
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).
@@ -700,6 +764,10 @@ pub struct SettingsResult {
     pub occurrences: SettingResult<Option<Vec<Vec<u64>>>>,
     /// Occurrence paths it leaves out, with everything under them: none when null.
     pub hide: SettingResult<Option<Vec<Vec<u64>>>>,
+    /// Bodies of its parts it leaves out, each on its own: none when null.
+    pub hide_bodies: SettingResult<Option<Vec<HiddenBodyParam>>>,
+    /// Which bodies it draws: `all`, or `design` for only those the design shows.
+    pub shows: SettingResult<String>,
     /// The state of the assembly it draws: `"assembled"`, or `{"view": id}` for an exploded view.
     pub exploded: SettingResult<Value>,
     /// The position of its assembly it draws: `"designed"`, `{"joints": [...]}` as saved (radians
@@ -770,8 +838,20 @@ pub struct DrawnJointResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChoicesResult {
     pub visual_style: Vec<String>,
-    /// ISO 5455's preset scales, largest first.
+    /// The preset scales, largest first: ISO 5455's, with 1.5:1, 1:3, 1:4, 1:6 and 1:8.
     pub scale: Vec<String>,
+}
+
+/// One body a view's design places, as `drawing.view.inspect` lists it (#22107).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewBodyResult {
+    /// The occurrences that place it, from the design's root: `[]` for the design's own bodies.
+    pub path: Vec<u64>,
+    /// Its definition's body name.
+    pub body: String,
+    /// Whether the view draws it: false when its source doesn't choose it, a `hide` path covers it,
+    /// or `hide_bodies` names it.
+    pub drawn: bool,
 }
 
 /// What `drawing.view.inspect` returns.
@@ -791,11 +871,25 @@ pub struct InspectResult {
     /// The side of its parent an auxiliary view sits on: a unit `[dx, dy]` on the parent's paper.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toward: Option<[f64; 2]>,
+    /// A pictorial view's axonometry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axonometry: Option<AxonometryParam>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
     pub settings: SettingsResult,
+    /// The entries of its `hide_bodies` that name no body its design places there: a body renamed or
+    /// deleted since, which the view draws again if it comes back under its old name. Left out when
+    /// every entry matches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmatched: Vec<HiddenBodyParam>,
+    /// Every body its design places, in the order the design places them, before its source, `hide` and
+    /// `hide_bodies` leave any out, each by the key `hide_bodies` names it by, with whether it draws it
+    /// now. Empty when the design places nothing it can read (`extents.provenance` says why).
+    pub bodies: Vec<ViewBodyResult>,
     pub reference_shown_percent: f64,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise: 0 unturned.
+    pub rotation: f64,
     /// Where it sits on its sheet: its extents grown by `reference_shown_percent`, at its scale,
     /// with the model's middle on its centre; a placeholder 20 mm each way when there's nothing to measure.
     pub boundary_mm: BoxResult,
@@ -852,12 +946,15 @@ pub struct StandardParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// The scale they are all drawn at (when not given, the largest preset at which all of them lie
-    /// inside the sheet's drawing space and off its title block); saved either way.
+    /// The scale they are all drawn at (when not given, the largest preset at which they keep `gap_mm` to the
+    /// sheet's border and title block and twice it between them); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// The paper gap between neighbouring views, 0 to 1000 mm (20 when not given).
+    /// The least paper gap from each view to the sheet's border and title block, 0 to 1000 mm (when not given,
+    /// the room one row of dimensions takes, with the main view at most a third of the sheet's width, down to two
+    /// thirds of the scale at which they fit 20 mm apart; else 20 mm between the views and none to the border); the
+    /// views keep twice it between them.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub gap_mm: Option<f64>,
@@ -970,8 +1067,8 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// Its scale (when not given, the largest preset at which it lies inside the sheet's drawing
-    /// space, or 1:1 with nothing to measure); saved either way.
+    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
+    /// take to the sheet's drawing border and title block, or 1:1 with nothing to measure); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
@@ -1005,6 +1102,14 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Vec<u64>>")]
     pub hide: Option<Vec<Vec<u64>>>,
+    /// Bodies of its parts it leaves out, each on its own (none when not given).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<HiddenBodyParam>")]
+    pub hide_bodies: Option<Vec<HiddenBodyParam>>,
+    /// Which bodies it draws: `all` (the default) or `design`, only those the design shows.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ShowsParam")]
+    pub shows: Option<ShowsParam>,
     /// The state of the assembly it draws (assembled when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExplodedParam")]
@@ -1030,6 +1135,20 @@ pub struct ProjectedParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
+    /// A pictorial view's axonometry (isometric when not given); refused with a side.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxonometryParam")]
+    pub axonometry: Option<AxonometryParam>,
+}
+
+/// How an auxiliary view looks at the edge or face it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxiliaryMode {
+    /// Folded from its parent, square to the edge or along an edge-on face's normal.
+    Folded,
+    /// Looking along the edge or the face's normal.
+    AlongReference,
 }
 
 /// What `drawing.view.auxiliary` takes: its parent, the edge or the face it looks square to (one of
@@ -1039,6 +1158,12 @@ pub struct ProjectedParams {
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
     pub parent: ViewIdParam,
+    /// `folded` (when not given): the view looks square to the edge or along the normal of an
+    /// edge-on face, as its parent folds. `along_reference`: the view looks along the edge (seen
+    /// end-on) or square onto the face (at its true shape), whichever way the parent sees it.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AuxiliaryMode")]
+    pub mode: Option<AuxiliaryMode>,
     /// A straight edge the parent shows as a line: the view looks square to it, so it shows at its
     /// true length.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1074,8 +1199,8 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub body: Option<String>,
-    /// Its scale (when not given, the largest preset at which it lies inside the sheet's drawing
-    /// space); saved either way.
+    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
+    /// take to the sheet's drawing border and title block); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
@@ -1122,15 +1247,36 @@ impl JsonSchema for SideParam {
         let sides = ProjectedSide::ALL.map(Beside::Side).into_iter();
         let names: Vec<Value> = sides.chain(Diagonal::ALL.map(Beside::Diagonal)).filter_map(|s| serde_json::to_value(s).ok()).collect();
         json_schema!({
-            "description": "Where it sits by its parent: left, right, above or below for a projected view (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for an isometric (pictorial) view on that diagonal.",
+            "description": "Where it sits by its parent: left, right, above or below for a projected view (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for a pictorial view on that diagonal (isometric unless an axonometry is given).",
             "type": "string",
             "enum": names
         })
     }
 }
 
-/// What `drawing.view.projection_for` takes: the parent, and a point by its offset from the
-/// parent's centre.
+/// Which axonometry a pictorial view is (ISO 5456-3 §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct AxonometryParam(pub Axonometry);
+
+impl JsonSchema for AxonometryParam {
+    fn schema_name() -> Cow<'static, str> {
+        "Axonometry".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let scales = json!({"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 3, "maxItems": 3});
+        json_schema!({
+            "description": "A pictorial view's axonometry: isometric (the default: its parent's paper x, paper y and depth at one scale), dimetric (ISO 5456-3's: the depth at half, for a view of main importance), or {scales: [x, y, depth]}, any three scales in proportion (a trimetric view's; each squared at most the other two squared together).",
+            "oneOf": [
+                {"type": "string", "enum": ["isometric", "dimetric"]},
+                {"type": "object", "properties": {"scales": scales}, "required": ["scales"], "additionalProperties": false}
+            ]
+        })
+    }
+}
+
+/// What `drawing.view.projection_for` takes: the parent, a point by its offset from the parent's
+/// centre, and the axonometry of a pictorial view there.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -1139,12 +1285,17 @@ pub struct ProjectionForParams {
     /// The point, in paper millimetres from the parent's centre: `[dx, dy]`, each at most 10000
     /// either way.
     pub offset_mm: [f64; 2],
+    /// The axonometry of the pictorial view a diagonal gives (isometric when not given); a side's
+    /// view has none.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxonometryParam")]
+    pub axonometry: Option<AxonometryParam>,
 }
 
 /// What `drawing.view.projection_for` returns: the view `drawing.view.projected` would make there.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProjectionForResult {
-    /// `orthographic` (a projected view, lined up), `pictorial` (an isometric view, placed apart) or
+    /// `orthographic` (a projected view, lined up), `pictorial` (a pictorial view, placed apart) or
     /// `none`.
     pub kind: &'static str,
     /// Where it would sit, as `drawing.view.projected`'s `side` takes it.
@@ -1241,7 +1392,7 @@ impl JsonSchema for SectionKindParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let names: Vec<Value> = SectionKind::ALL.iter().filter_map(|k| serde_json::to_value(k).ok()).collect();
         json_schema!({
-            "description": "full: one straight cut; half: to the middle, then a square turn away from the arrows; offset: legs the first one's way joined by square steps; aligned: two arms about the middle point.",
+            "description": "full: one straight cut (the only kind supported so far); half, offset and aligned are refused as not supported yet.",
             "type": "string",
             "enum": names
         })
@@ -1417,11 +1568,11 @@ pub enum LineSourceResult {
     Silhouette { face: usize },
 }
 
-impl From<solidcraft_geom::hlr::Source> for LineSourceResult {
-    fn from(source: solidcraft_geom::hlr::Source) -> Self {
+impl From<solidcraft_kernel::hlr::Source> for LineSourceResult {
+    fn from(source: solidcraft_kernel::hlr::Source) -> Self {
         match source {
-            solidcraft_geom::hlr::Source::Edge { edge, tangent } => LineSourceResult::Edge { edge, tangent },
-            solidcraft_geom::hlr::Source::Silhouette { face } => LineSourceResult::Silhouette { face },
+            solidcraft_kernel::hlr::Source::Edge { edge, tangent } => LineSourceResult::Edge { edge, tangent },
+            solidcraft_kernel::hlr::Source::Silhouette { face } => LineSourceResult::Silhouette { face },
         }
     }
 }

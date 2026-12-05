@@ -1,6 +1,10 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
 
+fn any_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
+}
+
 #[test]
 fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     use crate::ui_kit::DetailValue as V;
@@ -38,6 +42,80 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
         crate::viewport_details::description(&h.app, &effect);
     }
     assert_eq!(h.app.session.analysis, before, "drawing never snaps arbitrary vectors to an axis");
+}
+
+/// Thickness Analysis's card edits its thinnest and thickest wall, in mm whatever the design's
+/// unit, and keeps the other: a bare number would be read in the design's unit.
+#[test]
+fn thickness_details_edit_each_limit_in_mm() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("inspect.thickness", json!({"min":2})).unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.settings.len(), 3);
+    assert_eq!(details.key.len(), 3);
+    // Without a thickest wall the card shows where the colours end: twice the thinnest.
+    assert!(matches!(details.settings[1].value, V::Check(false)));
+    assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
+    // Checking the limit makes that end the thickest wall.
+    assert_eq!(crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(true)).unwrap(), json!({"min": "2 mm", "max": "4 mm"}));
+    let inch = V::Length { value: 25.4, units: "in".into(), decimals: 2 };
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
+    assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    let effect = h.app.session.status_items().remove(0);
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
+    assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
+    // Unchecking the limit takes the thickest wall away and keeps the thinnest.
+    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
+    assert_eq!(params, json!({"min": "2 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+}
+
+#[test]
+fn overhang_details_keep_an_arbitrary_direction_when_the_angle_is_edited() {
+    use crate::ui_kit::DetailValue as V;
+    use solidcraft_engine::SurfaceAnalysis;
+
+    let mut h = Harness::new();
+    h.app.run("inspect.overhang", json!({"direction":[1,-2,3],"angle_tolerance_deg":0.05})).unwrap();
+    let before = h.app.session.analysis.unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.key.len(), 1);
+    assert!(details.key[0].label.contains("45.05"), "the key uses the effective angle");
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "angle", &V::Number { value: 60.0, min: 0.0, max: 90.0, suffix: "°".into() }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    let SurfaceAnalysis::Overhang { direction, .. } = before else { panic!("expected Overhang Analysis") };
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction: after, angle: 60.0, angle_tolerance_deg: 0.05 }) if (after - direction).len() < 1e-12
+        ),
+        "changing the angle keeps the direction and tolerance"
+    );
+
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let V::Choice { options, .. } = details.settings.into_iter().find(|field| field.id == "direction").unwrap().value else {
+        panic!("expected the six build directions")
+    };
+    let selected = options.iter().position(|option| option == "−Z").unwrap();
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "direction", &V::Choice { options, selected }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction, angle: 60.0, angle_tolerance_deg: 0.05 }) if direction == Vec3::new(0.0, 0.0, -1.0)
+        ),
+        "reversing the build direction keeps the angle and tolerance"
+    );
 }
 
 #[test]
@@ -216,6 +294,42 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
     }
 }
 
+/// #25933: with value stepping on, the wheel over the Section details' Offset (it holds the
+/// keyboard as the card opens) steps it as the arrow keys do, and the camera does not zoom. Off, it
+/// does nothing.
+#[test]
+fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [true, false] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        // The card opens with the Offset field holding the keyboard.
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!(offset(&h) > 4.0, "a notch up steps the focused Offset, got {}", offset(&h));
+            let up = offset(&h);
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!(offset(&h) < up, "notches down step it back");
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
+    }
+}
+
 #[test]
 fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_changes() {
     let mut h = Harness::new();
@@ -227,11 +341,11 @@ fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_cha
     h.frames(3);
     h.step(&json!({"click":{"handle":"details:field:record"}})).unwrap();
     h.frames(3);
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     let before = h.app.session.continuity.clone();
     h.call("ui.prefs", json!({"open":"Interface"}));
     h.frames(3);
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(crate::scenario::rect_of("viewport_status:card").is_none());
     assert!(!h.app.viewport_status.owns_focus(&h.ctx));
     assert_eq!(h.app.session.continuity, before);
@@ -241,7 +355,7 @@ fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_cha
     h.call("ui.prefs", json!({"viewport_status_details":false}));
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(!crate::ui_kit::details_field_owns_focus(&h.ctx));
     assert_eq!(h.app.session.continuity, before);
 }
@@ -367,7 +481,7 @@ fn details_document_identity_releases_equal_slot_owners_and_native_buffers() {
     h.frames(3);
     assert_eq!(h.app.session.uid, uid);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Draft{angle,..}) if angle==3.0));
 }
 
@@ -409,9 +523,9 @@ fn details_tool_and_native_record_menu_each_keep_the_first_escape() {
     assert!(!h.app.session.continuity.is_empty());
     h.step(&json!({"click":{"handle":"details:field:record"}})).unwrap();
     h.frames(3);
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     h.step(&json!({"key":"Escape"})).unwrap();
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(h.app.viewport_status.open_key.is_some());
     assert!(!h.app.session.continuity.is_empty());
 }
@@ -423,6 +537,8 @@ fn details_summary_owner_anchors_and_count_changes_release_stale_cards() {
     h.frames(3);
     let effect = h.app.session.status_items().into_iter().find(|effect| effect.command == "inspect.section").unwrap();
     let owner = crate::viewport_status::identity(&effect);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:item")}})).unwrap();
+    h.frames(2);
     h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:key")}})).unwrap();
     h.frames(3);
     let badge = crate::scenario::rect_of("viewport_status:summary").unwrap();
@@ -433,7 +549,7 @@ fn details_summary_owner_anchors_and_count_changes_release_stale_cards() {
         (outline.left() - card.left()).abs() < 1.0 && card.top() > outline.bottom(),
         "visible owner {outline:?}, target {badge:?}, card {card:?}"
     );
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     h.app.run("inspect.continuity", json!({"clear":true})).unwrap();
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
@@ -485,7 +601,15 @@ fn viewport_status_kinds_keep_shape_outline_and_typography_across_themes() {
             let t = Tokens::get();
             for (kind, outline) in [(StatusKind::Mode, t.accent), (StatusKind::Result, t.border), (StatusKind::Attention, t.warning)] {
                 let ctx = crate::fonts::test_context();
-                let item = StatusItem { id: "test".into(), kind, name: "Draft".into(), setting: "Z · 1°".into(), has_key: true, editable: false };
+                let item = StatusItem {
+                    id: "test".into(),
+                    kind,
+                    name: "Draft".into(),
+                    setting: "Z · 1°".into(),
+                    has_key: true,
+                    editable: false,
+                    clear_key: None,
+                };
                 let output = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
                     viewport_status_item(ui, &item, &mut StatusPresentation::default());
                 });
@@ -531,7 +655,8 @@ fn viewport_status_every_part_is_centred_within_its_pill_in_every_theme() {
                     ("Draft", "Z · 1°", true, true),
                 ] {
                     let ctx = crate::fonts::test_context();
-                    let item = StatusItem { id: "centred".into(), kind, name: name.into(), setting: setting.into(), has_key, editable };
+                    let item =
+                        StatusItem { id: "centred".into(), kind, name: name.into(), setting: setting.into(), has_key, editable, clear_key: None };
                     let output = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
                         viewport_status_item(ui, &item, &mut StatusPresentation::default());
                     });
@@ -618,6 +743,7 @@ fn viewport_status_close_hover_has_a_theme_fill_and_native_space_action_in_every
                 setting: "12 stripes".into(),
                 has_key: false,
                 editable: false,
+                clear_key: None,
             };
             let mut state = StatusPresentation::default();
             let (rest, action) = paint(&ctx, &item, &mut state, vec![]);
@@ -770,6 +896,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
     }
 }
 
+/// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
+/// (#25828): the refusal named every mesh, a message too tall for the toast, which then showed
+/// nothing, so the export seemed to end silently.
+#[test]
+fn a_refused_export_of_many_meshes_shows_its_refusal() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("solidcraft-many-meshes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 312 tetrahedra, an OBJ object (a mesh body) each, as a mesh model imported from 3DS.
+    let mut obj = String::new();
+    for k in 0..312 {
+        let (x, y, b) = ((k % 20) * 3, (k / 20) * 3, 4 * k);
+        obj += &format!("o Mesh{:03}\nv {x} {y} 0\nv {} {y} 0\nv {x} {} 0\nv {x} {y} 1\n", k + 1, x + 1, y + 1);
+        for [p, q, r] in [[1, 3, 2], [1, 2, 4], [2, 3, 4], [3, 1, 4]] {
+            obj += &format!("f {} {} {}\n", b + p, b + q, b + r);
+        }
+    }
+    let path = dir.join("many.obj");
+    std::fs::write(&path, obj).unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+    let refused = h.app.run("file.export", json!({"path": dir.join("many.step").to_string_lossy()})).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    h.frames(2);
+    let (text, _, error) = h.app.status.clone().unwrap();
+    assert!(error && text.contains("Convert Mesh"), "{text}");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the refusal shows in the toast: {text}");
+    assert!(refused.contains("the 312 bodies to export are all meshes") && refused.contains("and 309 more"), "{refused}");
+}
+
 #[test]
 fn toast_stays_in_free_content_above_history_and_navigation() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
@@ -786,7 +941,7 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                     } else {
                         h.app.dialog = None;
                     }
-                    h.app.status = Some(("Viewport message".into(), crate::now_ms(), false));
+                    h.app.status = Some(("Viewport message".into(), h.app.status_now_ms(), false));
                     h.frames(3);
                     let Some(layout) = h.app.viewport.layout.as_ref() else {
                         assert_eq!((width, height), (1, 1), "only a window without a viewport skips notices");
@@ -821,7 +976,7 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                 }
             }
             h.call("ui.resize", json!({"width":900,"height":720}));
-            h.app.status = Some(("Expired".into(), crate::now_ms() - 6001.0, true));
+            h.app.status = Some(("Expired".into(), h.app.status_now_ms() - 6001.0, true));
             h.frame();
             assert!(h.app.status.is_none());
             assert!(crate::scenario::rect_of("toast").is_none());
@@ -1175,6 +1330,34 @@ fn bottom_readouts_clear_floating_history_on_the_first_frame() {
         let readout = crate::scenario::rect_of(name).unwrap();
         assert!(!readout.intersects(history));
         assert!((readout.bottom() - (history.top() - solidcraft_theme::Tokens::get().space_8 - 12.0)).abs() < 0.01);
+    }
+}
+
+/// With the status bar on, the bottom readouts end above it: the bar is window chrome spanning
+/// the window's bottom edge, so a readout pinned to the view's bottom sits behind it (#22911).
+#[test]
+fn bottom_readouts_clear_the_status_bar() {
+    let mut h = Harness::new();
+    // The corner legend remains available through the analysis HUD compatibility setting.
+    h.app.preferences.viewport_analysis_status = false;
+    h.app.home.open = false;
+    h.app.ui.layout = LayoutMode::Floating;
+    h.app.preferences.timeline_left = false;
+    h.app.ui.show_timeline = false;
+    h.app.preferences.show_frame_rate = true;
+    h.app.run("inspect.draft", json!({})).unwrap();
+    h.call("ui.prefs", json!({"status_bar": true}));
+    h.settle();
+    let bar = crate::scenario::rect_of("status:bar").expect("the status bar is drawn");
+    let viewport = h.app.viewport.rect.unwrap();
+    for name in ["analysis:legend", "viewport:frame_rate"] {
+        let readout = crate::scenario::rect_of(name).unwrap();
+        assert!(viewport.contains_rect(readout), "{name}: {readout:?} outside {viewport:?}");
+        assert!(!readout.intersects(bar), "{name}: {readout:?} under the bar {bar:?}");
+        assert!(
+            (readout.bottom() - (bar.top() - solidcraft_theme::Tokens::get().space_8 - 12.0)).abs() < 0.01,
+            "{name}: {readout:?} just above the bar {bar:?}"
+        );
     }
 }
 
@@ -1650,7 +1833,7 @@ fn corner_toast_keeps_its_width_beside_a_docked_dialog() {
         h.call("ui.resize", json!({"width":1600,"height":1000}));
         let text = "Calibrating your 3D mouse fixes swapped or reversed axes and sets its speed and feel.";
         h.app.start("parts.insert");
-        h.app.status = Some((text.into(), crate::now_ms(), true));
+        h.app.status = Some((text.into(), h.app.status_now_ms(), true));
         h.frames(3);
         let dialog = h.app.viewport.dialog_rect.expect("the dialog is open");
         let layout = h.app.viewport.layout.as_ref().unwrap();
@@ -1663,7 +1846,7 @@ fn corner_toast_keeps_its_width_beside_a_docked_dialog() {
             assert!(!toast.intersects(covered), "{mode:?}: {toast:?} under {covered:?}");
         }
         h.app.dialog = None;
-        h.app.status = Some((text.into(), crate::now_ms(), true));
+        h.app.status = Some((text.into(), h.app.status_now_ms(), true));
         h.frames(3);
         let layout = h.app.viewport.layout.as_ref().unwrap();
         let content = crate::shell::content_rect(&h.app, layout.viewport);
@@ -1817,6 +2000,8 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),
         ("inspect.curvature_map", json!({"radius":12}), "R 12.00 mm", true),
+        ("inspect.thickness", json!({"min":2}), "≥ 2.00 mm", true),
+        ("inspect.thickness", json!({"min":2,"max":5}), "2.00 mm … 5.00 mm", true),
         ("inspect.continuity", json!({"edges":[[5,0,0]],"samples":5}), "1 edges", false),
     ] {
         h.app.run(command, params).unwrap();
@@ -1948,16 +2133,36 @@ fn analysis_status_ignores_invalid_layout_bounds_without_ending_the_effect() {
 }
 
 #[test]
+fn section_details_show_the_planes_name_and_its_angles_and_an_angle_turns_it() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"hatch":false})).unwrap();
+    let id = h.app.session.section[0].id;
+    h.app.run("inspect.section.save", json!({"name": "Mid cut", "plane": id})).unwrap();
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.caption.as_deref(), Some("Mid cut"));
+    let ids: Vec<_> = details.settings.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["plane", "offset", "angle_x", "angle_y", "flip", "hatch"]);
+    assert!(details.actions.iter().any(|(id, _)| id == "section_edit"));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "angle_y", &V::Angle(30.0)).unwrap();
+    h.app.run("inspect.section", params).unwrap();
+    assert_eq!(h.app.session.section.len(), 1, "the plane shown turns, no new one");
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    assert_eq!(crate::viewport_status::presentation(&h.app, &effect).unwrap().setting, "Y · 10.00 mm · 0° / 30°");
+}
+
+#[test]
 fn section_status_formats_actual_geometry_in_design_units_without_flip_sign_changes() {
     let mut h = Harness::new();
     h.app.preferences.viewport_status_details = false;
     for (params, metric, imperial) in [
-        (json!({"plane":"XY","at":25.4,"hatch":false}), "Z 25.40 mm", "Z 1.000 in"),
-        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y -25.40 mm · hatch", "Y -1.000 in · hatch"),
-        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X -25.40 mm", "X -1.000 in"),
-        (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z 25.40 mm", "Z 1.000 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "tilted · -14.40 mm", "tilted · -0.5669 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "tilted · -14.40 mm · hatch", "tilted · -0.5669 in · hatch"),
+        (json!({"plane":"XY","at":25.4,"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
+        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y · -25.40 mm", "Y · -1.000 in"),
+        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X · -25.40 mm", "X · -1.000 in"),
+        (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
     ] {
         h.app.session.doc_mut().units = "mm".into();
         h.app.run("inspect.section", params).unwrap();
@@ -2047,7 +2252,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
-        h.step(&json!({"widget":"OK"})).unwrap();
+        h.step(&json!({"widget":"Save"})).unwrap();
         h.frames(3);
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
         let cut = h.app.session.section.clone();
@@ -2226,7 +2431,7 @@ fn analysis_status_focused_dialog_and_real_text_popup_preserve_owner_priority_in
             assert!(h.ctx.memory(|memory| memory.focused().is_some()), "the real radius editor has focus");
             if popup {
                 h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"right"}));
-                assert!(egui::Popup::is_any_open(&h.ctx), "a real editor context menu is open");
+                assert!(any_popup_open(&h.ctx), "a real editor context menu is open");
                 let mut reached_guard = false;
                 let mut tap = crate::test_support::key(egui::Key::Escape);
                 tap.push(egui::Event::Key {
@@ -2247,7 +2452,7 @@ fn analysis_status_focused_dialog_and_real_text_popup_preserve_owner_priority_in
                     |ui| {
                         let first = ui.ctx().current_pass_index() == 0;
                         if first {
-                            assert!(egui::Popup::is_any_open(ui.ctx()), "the surviving popup predicate reaches the global guard");
+                            assert!(any_popup_open(ui.ctx()), "the surviving popup predicate reaches the global guard");
                             reached_guard = true;
                         }
                         h.app.logic(ui.ctx());
@@ -2260,7 +2465,7 @@ fn analysis_status_focused_dialog_and_real_text_popup_preserve_owner_priority_in
                     },
                 );
                 assert!(reached_guard);
-                assert!(!egui::Popup::is_any_open(&h.ctx));
+                assert!(!any_popup_open(&h.ctx));
                 assert!(h.app.dialog.is_some(), "the first Escape closes only the editor's menu");
                 assert!(h.app.session.analysis.is_some());
             }
@@ -2461,7 +2666,7 @@ fn the_status_toast_closes_with_its_x_and_shows_its_time_left() {
     let mut h = Harness::new();
     h.app.home.open = false;
     // Half its time gone.
-    h.app.status = Some(("Opened".into(), crate::now_ms() - STATUS_TOAST_MS / 2.0, false));
+    h.app.status = Some(("Opened".into(), h.app.status_now_ms() - STATUS_TOAST_MS / 2.0, false));
     h.frames(2);
     let toast = crate::scenario::rect_of("toast").expect("the status toast");
     let close = crate::scenario::handle_at("toast:status:close").expect("its ×");
@@ -2488,11 +2693,79 @@ fn the_status_toast_closes_with_its_x_and_shows_its_time_left() {
     assert!(!h.app.messages.open, "the × doesn't open the messages");
     assert!(crate::scenario::rect_of("toast").is_none());
     // A click elsewhere on it still opens them.
-    h.app.status = Some(("Opened".into(), crate::now_ms(), false));
+    h.app.status = Some(("Opened".into(), h.app.status_now_ms(), false));
     h.frames(2);
     h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
     h.frames(2);
     assert!(h.app.messages.open, "the card opens the messages");
+}
+
+/// The scenario harness ages the status message on its own clock, a frame each 1/60 s: on a machine
+/// so loaded that more than the toast's six seconds of wall time go by between a step's frames,
+/// the message the step posted is still there when the next step checks it, and it still goes
+/// after six seconds of harness frames. Under load, `move_disabled_in_sketch` and
+/// `print_face_ctrl_b` read no status at all.
+#[test]
+fn the_harness_ages_the_status_on_its_own_clock_not_the_wall_clock() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":10,"height":5})).unwrap();
+    h.settle();
+    // Posted during a frame: Ctrl+B with no face selected says what to select.
+    h.step(&json!({"key":"B","ctrl":true})).unwrap();
+    let posted = h.app.status.clone().expect("Ctrl+B says what to select");
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| &s.0), Some(&posted.0), "a stalled wall clock took the message away");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the toast still shows it");
+    // Posted between frames (as a control request does), then a frame shows it.
+    h.app.set_status("Between frames", false);
+    h.frame();
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
+    // The same six seconds on the harness clock: 360 frames.
+    h.frames(300);
+    assert!(h.app.status.is_some(), "gone before six seconds of frames");
+    h.frames(70);
+    assert!(h.app.status.is_none(), "still there after six seconds of frames: {:?}", h.app.status);
+    assert!(crate::scenario::rect_of("toast").is_none());
+}
+
+/// The same stall before the message's first frame: a
+/// message posted between frames, then more than six seconds of wall time before the next frame,
+/// is still there after that one frame.
+#[test]
+fn a_status_posted_between_frames_outlives_a_stall_before_its_first_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    h.app.set_status("Between frames", false);
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
+}
+
+/// The same stall in the middle of a frame: more than six
+/// seconds of wall time going by inside one frame, before the toast decides whether its message
+/// is due to go, does not take the message away.
+#[test]
+fn a_status_outlives_a_stall_in_the_middle_of_a_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    h.app.set_status("Seen once", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Seen once"));
+    let once = std::sync::Once::new();
+    h.ctx.on_begin_pass(
+        "stall",
+        std::sync::Arc::new(move |_| {
+            once.call_once(|| crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0));
+        }),
+    );
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Seen once"));
 }
 
 #[test]
@@ -2539,13 +2812,13 @@ fn section_only_status_real_editor_popup_then_dialog_own_escape_before_the_cut()
     h.call("ui.click", json!({"x":at.x,"y":at.y}));
     assert!(h.ctx.memory(|memory| memory.focused().is_some()));
     h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"right"}));
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     let cut = h.app.session.section.clone();
     analysis_escape_relayout_frame(&mut h, |app| {
         assert!(app.dialog.is_some(), "the real popup has first refusal before Dialog cancellation");
         assert_eq!(app.session.section, cut);
     });
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert!(h.app.dialog.is_some());
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.dialog.is_none());
@@ -2646,6 +2919,7 @@ fn summary_component_uses_supplied_newest_and_aggregate_attention_at_three_and_f
                         setting: format!("{i} mm"),
                         has_key: false,
                         editable: false,
+                        clear_key: None,
                     })
                     .collect();
                 for width in [320.0, 1600.0] {
@@ -2733,19 +3007,19 @@ fn summary_native_menu_escape_is_close_only_then_newest_replacement_clears_and_u
     assert!(crate::scenario::rect_of(&format!("viewport_status:{}:summary", item.id)).is_some());
     h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
     h.frames(3);
-    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert!(any_popup_open(&h.ctx));
     assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_some());
     let mut previous = f32::NEG_INFINITY;
     for effect in h.app.session.status_items() {
         let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
-        let close = crate::scenario::rect_of(&format!("viewport_status:{}:close", item.id)).unwrap();
-        assert!(close.top() > previous, "menu order follows oldest slots rather than newest activation");
-        previous = close.top();
+        let row = crate::scenario::rect_of(&format!("viewport_status:{}:item", item.id)).unwrap();
+        assert!(row.top() > previous, "menu order follows oldest slots rather than newest activation");
+        previous = row.top();
     }
     analysis_escape_relayout_frame(&mut h, |app| {
         assert_eq!(app.session.status_items().len(), 3, "footer Esc hint is not a clear-all binding");
     });
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(!any_popup_open(&h.ctx));
     assert_eq!(h.app.session.status_items().len(), 3);
     h.step(&json!({"key":"Escape"})).unwrap();
     h.frames(3);
@@ -2769,7 +3043,7 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         let frames = (h.ctx.global_style().animation_time * 60.0).ceil() as usize + 2;
         h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
         h.frames(frames);
-        assert!(egui::Popup::is_any_open(&h.ctx));
+        assert!(any_popup_open(&h.ctx));
         assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_some());
         let effects = h.app.session.status_items();
         let eligible = [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section];
@@ -2783,9 +3057,9 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
             h.call("ui.prefs", json!({"open":"Interface"}));
         }
         h.frames(frames);
-        assert!(!egui::Popup::is_any_open(&h.ctx), "{owner} dismisses the lower Summary popup");
+        assert!(!any_popup_open(&h.ctx), "{owner} dismisses the lower Summary popup");
         assert!(crate::scenario::rect_of("menu:viewport_status_clear_all").is_none());
-        let heading = solidcraft_ui_text::tr("ui.viewport_status_summary_heading").to_uppercase();
+        let heading = solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_heading").to_uppercase();
         assert!(!h.shapes.iter().any(|shape| contains_text(&shape.shape, &heading)), "no Summary list paints over {owner}");
         if owner != "command" {
             h.step(&json!({"click":{"handle":"prefs:search"}})).unwrap();
@@ -2800,7 +3074,7 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         assert_eq!(h.app.session.status_items(), effects);
         assert_eq!(h.app.session.newest_status_item(&eligible), newest);
         assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), document);
-        assert!(!egui::Popup::is_any_open(&h.ctx), "a dismissed Summary must not reopen after the owner closes");
+        assert!(!any_popup_open(&h.ctx), "a dismissed Summary must not reopen after the owner closes");
         if owner == "stacked" {
             h.step(&json!({"key":"Escape"})).unwrap();
             assert!(h.app.dialog.is_none());
@@ -2808,9 +3082,54 @@ fn summary_menu_yields_to_preferences_and_command_dialog_without_resuming_or_ste
         }
         h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
         h.frames(frames);
-        assert!(egui::Popup::is_any_open(&h.ctx), "a distinct native click can reopen Summary");
+        assert!(any_popup_open(&h.ctx), "a distinct native click can reopen Summary");
         assert_eq!(h.app.session.status_items(), effects);
     }
+}
+
+#[test]
+fn section_popup_opened_beside_a_command_dialog_edits_live_and_keeps_the_dialog() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[10,10,10],"length":20,"width":20,"height":20,"body_name":"Cutter"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":3})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.combine");
+    h.frames(4);
+    h.step(&json!({"click": {"browser": "Block"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": {"browser": "Cutter"}})).unwrap();
+    h.frames(1);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.inputs[0].items.is_empty() && !d.inputs[1].items.is_empty()), "Combine took target and tool");
+    let picks = |h: &Harness| h.app.dialog.as_ref().map(|d| (d.active, d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>()));
+    let before = picks(&h);
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+    h.step(&json!({"click":{"handle":format!("viewport_status:{}:key",item.id)}})).unwrap();
+    h.frames(4);
+    assert!(h.app.viewport_status.open_key.is_some(), "the chevron opens the details beside the dialog");
+    assert!(crate::scenario::rect_of("viewport_status:card").is_some());
+    assert!(h.app.dialog.is_some());
+    assert!(!crate::ui_kit::details_field_owns_focus(&h.ctx), "opening the popup leaves the dialog's focus alone");
+    assert_eq!(picks(&h), before, "the dialog keeps its picks and active input");
+    let owner = crate::viewport_status::identity(&effect);
+    let edit = V::Length { value: 8.0, units: "mm".into(), decimals: 2 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("offset".into(), edit));
+    h.frames(2);
+    assert!((h.app.session.section[0].origin.z - 8.0).abs() < 1e-9, "the offset changed live: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(picks(&h), before);
+    assert!(h.app.viewport_status.open_key.is_some());
+    // Enter in the popup's field commits that field only; the dialog is not applied or closed.
+    h.step(&json!({"click":{"handle":"details:field:offset"}})).unwrap();
+    h.step(&json!({"text":"6"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!((h.app.session.section[0].origin.z - 6.0).abs() < 1e-9, "Enter applied the offset: {:?}", h.app.session.section[0].origin);
+    assert!(h.app.dialog.is_some(), "Enter in the popup field must not apply the command dialog");
+    assert_eq!(picks(&h), before, "and the picks stay");
+    assert_eq!(h.app.session.doc.features.len(), 2, "Combine did not run");
 }
 
 #[test]
@@ -2824,9 +3143,10 @@ fn summary_menu_keeps_tool_owned_row_clear_available() {
     assert_eq!(h.app.session.status_items().len(), 3);
     h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
     h.frames(frames);
-    assert!(egui::Popup::is_any_open(&h.ctx), "a Tool is not a higher modal owner");
+    assert!(any_popup_open(&h.ctx), "a Tool is not a higher modal owner");
     let section = h.app.session.status_items().into_iter().find(|item| item.id == solidcraft_engine::status_items::StatusId::Section).unwrap();
     let section = crate::viewport_status::presentation(&h.app, &section).unwrap();
+    assert!(crate::scenario::rect_of(&format!("viewport_status:{}:close", section.id)).is_some(), "Summary exposes per-status Clear directly");
     h.step(&json!({"click":{"handle":format!("viewport_status:{}:close", section.id)}})).unwrap();
     assert!(h.app.session.section.is_empty());
     assert!(h.app.tool.is_some(), "row X retains the active Tool");
@@ -2839,7 +3159,7 @@ fn summary_popup_closes_on_preference_count_and_replacement_transitions() {
         let mut h = summary_three_effects();
         h.step(&json!({"click":{"handle":"viewport_status:summary"}})).unwrap();
         h.frames(3);
-        assert!(egui::Popup::is_any_open(&h.ctx));
+        assert!(any_popup_open(&h.ctx));
         match transition {
             "disable" => h.app.preferences.viewport_status_summary = false,
             "count" => {
@@ -2851,7 +3171,7 @@ fn summary_popup_closes_on_preference_count_and_replacement_transitions() {
             _ => crate::viewport_status::dispatch(&mut h.app, vec![crate::ui_kit::StatusAction::ClearAll]),
         }
         crate::viewport_status::reconcile(&mut h.app, &h.ctx);
-        assert!(!egui::Popup::is_any_open(&h.ctx), "{transition} closes only the stale summary owner");
+        assert!(!any_popup_open(&h.ctx), "{transition} closes only the stale summary owner");
         assert!(!h.app.viewport_status.owns_focus(&h.ctx));
         h.frames(3);
         if transition == "zero" {
@@ -2914,7 +3234,7 @@ fn summary_footer_pointer_and_native_keyboard_dispatch_clear_all_without_a_key_b
         }
         h.frames(3);
         assert!(h.app.session.status_items().is_empty());
-        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(!any_popup_open(&h.ctx));
         assert!(crate::scenario::rect_of("viewport_status:summary").is_none());
     }
 }
@@ -2941,9 +3261,10 @@ fn summary_preferences_cancel_restores_layout_independently_of_all_effect_polici
 #[test]
 fn a_section_card_shows_every_row_and_reads_like_its_pill() {
     // #10708: the card was cut off below Hatch (and Flip for a tilted plane), and showed
-    // "15.000000 mm" and a normal with 16 digits.
+    // "15.000000 mm" and a normal with 16 digits. A tilted plane now reads as its origin plane
+    // turned by its angles: (1, 1, 0) is XZ (Y) turned 45° about its y.
     use crate::ui_kit::DetailValue as V;
-    for (plane, rows, normal) in [(json!("XZ"), 3, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 3, Some("(0.707, 0.707, 0)"))] {
+    for (plane, rows, turned) in [(json!("XZ"), 5, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 5, Some(("Y", 45.0)))] {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         h.app.run("inspect.section", json!({"plane":plane,"offset":15})).unwrap();
@@ -2953,13 +3274,17 @@ fn a_section_card_shows_every_row_and_reads_like_its_pill() {
         h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
         h.frames(4);
         let card = crate::scenario::rect_of("viewport_status:card").expect("the card");
-        let fields: Vec<_> = ["offset", "flip", "hatch"].iter().filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}"))).collect();
+        let fields: Vec<_> = ["offset", "angle_x", "angle_y", "flip", "hatch"]
+            .iter()
+            .filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}")))
+            .collect();
         assert_eq!(fields.len(), rows);
         assert!(fields.iter().all(|f| card.contains_rect(*f)), "{plane}: card {card:?}, rows {fields:?}");
         let description = crate::viewport_details::description(&h.app, &effect);
         assert!(description.settings.iter().any(|s| matches!(&s.value, V::Length { decimals: 2, .. })));
-        if let Some(normal) = normal {
-            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == normal)), "{plane}");
+        if let Some((axis, angle)) = turned {
+            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == axis)), "{plane}");
+            assert!(description.settings.iter().any(|s| s.id == "angle_y" && matches!(s.value, V::Angle(a) if (a - angle).abs() < 1e-9)), "{plane}");
         }
     }
 }
@@ -2979,6 +3304,7 @@ fn status_item_actions_are_round_and_their_card_is_opaque() {
             setting: "Z · 1°".into(),
             has_key: true,
             editable: false,
+            clear_key: None,
         };
         let mut state = StatusPresentation::default();
         let mut draw = |input: egui::RawInput| {
@@ -3209,4 +3535,122 @@ fn a_long_note_wraps_inside_its_box() {
     assert!(painted.galley.rows.len() > 1, "the painted text wraps");
     let drawn = Rect::from_min_size(painted.pos, painted.galley.size());
     assert!(note.text_rect.expand(0.5).contains_rect(drawn), "painted text {drawn:?} inside box {:?}", note.text_rect);
+}
+
+/// #8120: while isolating, with no Isolate slot on the navigation bar, a status pill names the
+/// Isolation and how much it hid; its close exits the isolation, and Escape never does.
+#[test]
+fn the_isolation_pill_shows_off_the_bar_and_its_close_exits_isolation() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
+    let kept = h.app.session.model.state().bodies[0].name.clone();
+    h.app.run("browser.visibility", json!({"items": [kept], "visible": true, "isolate": true})).unwrap();
+    h.settle();
+    let isolate = |h: &Harness| h.app.session.status_items().into_iter().find(|e| e.id == solidcraft_engine::status_items::StatusId::Isolate);
+    let effect = isolate(&h).expect("an Isolate status");
+    let item = crate::viewport_status::presentation(&h.app, &effect).expect("a pill, the bar having no Isolate slot");
+    assert_eq!((item.name.as_str(), item.setting.as_str()), ("Isolation", "1 hidden"));
+    assert_eq!(item.clear_key.as_deref(), Some(crate::ui_kit::chord_label("Ctrl+Shift+I").as_str()), "its close names its own key, not Escape");
+    let close = format!("viewport_status:{}:close", item.id);
+    assert!(solidcraft_ui_registry::handle_at(&close).is_some(), "drawn with its close");
+    h.app.preferences.escape_closes_analyses = true;
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Escape never exits isolation");
+    h.app.preferences.navigation_bar.slots.push("isolate".into());
+    assert!(crate::viewport_status::presentation(&h.app, &effect).is_none(), "the bar's Isolate slot shows it instead");
+    h.app.ui.show_navigation_bar = false;
+    assert!(crate::viewport_status::presentation(&h.app, &effect).is_some(), "the bar hidden: the pill shows it");
+    h.app.ui.show_navigation_bar = true;
+    h.app.preferences.navigation_bar.slots.pop();
+    h.settle();
+    h.step(&json!({"click": {"handle": close}})).unwrap();
+    assert!(h.app.session.visibility.before_isolate.is_none() && h.app.session.visibility.hidden_bodies.is_empty(), "isolation exited");
+    assert!(isolate(&h).is_none());
+}
+
+/// #8120: with the view showing what an Isolate hid see-through or as edges, the bodies Isolate
+/// hid are drawn and can be picked (never ones the user hid before it, which stay hidden); the
+/// pill's details choose how.
+#[test]
+fn what_an_isolate_hid_shows_see_through_or_as_edges_and_can_be_picked() {
+    use solidcraft_engine::schema::view_navigation::IsolateShow;
+    let mut h = Harness::new();
+    for (corner, name) in [([0, 0, 0], "A"), ([20, 0, 0], "B"), ([40, 0, 0], "C")] {
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": corner, "body_name": name})).unwrap();
+    }
+    h.app.run("browser.visibility", json!({"items": ["C"], "visible": false})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["A"], "visible": true, "isolate": true})).unwrap();
+    h.settle();
+    assert_eq!(h.app.preferences.isolate_others, IsolateShow::Hidden, "hidden by default");
+    assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none());
+    // The pill's details offer the choice, at Hidden.
+    let effect = h.app.session.status_items().into_iter().find(|e| e.id == solidcraft_engine::status_items::StatusId::Isolate).unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let choice = details.settings.iter().find(|s| s.id == "show").expect("a choice of how the rest shows");
+    assert!(!details.settings.iter().any(|s| s.id == "pick"), "no click choice while the parts are hidden");
+    assert!(matches!(&choice.value, crate::ui_kit::DetailValue::Choice { selected: 0, options } if options.len() == 3));
+    let owner = crate::viewport_status::identity(&effect);
+    for (selected, show) in [(1, IsolateShow::Transparent), (2, IsolateShow::Wireframe)] {
+        let value = crate::ui_kit::DetailValue::Choice { selected, options: Vec::new() };
+        crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, crate::ui_kit::DetailEvent::Change("show".into(), value));
+        h.settle();
+        assert_eq!(h.app.preferences.isolate_others, show);
+        assert_eq!(crate::viewport::isolate_ghost(&h.app, "B"), Some(show), "what the Isolate hid");
+        assert!(crate::viewport::isolate_ghost(&h.app, "C").is_none(), "hidden before the Isolate: stays hidden");
+        assert!(crate::viewport::isolate_ghost(&h.app, "A").is_none(), "shown: drawn as it is");
+        assert!(!h.app.session.body_visible("B"), "still hidden in the design");
+        assert!(crate::viewport::body_shown(&h.app, "B"), "drawn, so it can be picked");
+        assert_eq!(
+            crate::viewport::wire_ghost(&h.app, h.app.session.model.state().body("B").unwrap()),
+            show == IsolateShow::Wireframe,
+            "only edges: its faces don't pick"
+        );
+        let card = crate::viewport_details::description(&h.app, &effect);
+        assert!(card.settings.iter().any(|s| s.id == "pick"), "the click choice shows while the parts are drawn");
+        h.app.run("view.isolate_others", json!({"pick": false})).unwrap();
+        assert!(!crate::viewport::body_shown(&h.app, "B"), "clicks go through");
+        h.app.run("view.isolate_others", json!({"pick": true})).unwrap();
+        assert!(!crate::viewport::body_shown(&h.app, "C"), "hidden before the Isolate: never picked");
+        h.app.run("browser.opacity", json!({"percent": 0, "bodies": ["B"]})).unwrap();
+        assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "at 0%: not drawn at all");
+        assert!(!crate::viewport::body_shown(&h.app, "B"), "nor picked");
+        h.app.run("browser.opacity", json!({"percent": 100, "bodies": ["B"]})).unwrap();
+    }
+    h.app.run("view.isolate_others", json!({"show": "hidden"})).unwrap();
+    assert_eq!(h.app.preferences.isolate_others, IsolateShow::Hidden);
+    assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none());
+    h.app.run("browser.unisolate", json!({})).unwrap();
+    h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
+    assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "nothing isolated: nothing ghosted");
+}
+
+/// A status posted on an app swapped into the harness before that app's first frame ages on the
+/// harness clock too, not the wall clock: with the wall clock 20 s ahead it is gone after 400
+/// frames (360 are six seconds).
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_slow_machine() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    crate::test_support::skip_wall_clock(20_000.0);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frames(400);
+    assert!(h.app.status.is_none(), "still there after 400 frames: {:?}", h.app.status);
+}
+
+/// The same with the harness clock far ahead of the wall clock (1200 frames, 20 s): the message
+/// is still there after its first frame.
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fast_frames() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.frames(1200);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
 }

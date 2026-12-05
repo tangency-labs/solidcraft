@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "windows")]
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[cfg(feature = "accesskit")]
 pub use accesskit_winit;
@@ -840,15 +841,10 @@ impl State {
             return false;
         }
 
-        let event = egui::Event::MouseMoved(Vec2 {
+        self.egui_input.events.push(egui::Event::MouseMoved(Vec2 {
             x: delta.0 as f32,
             y: delta.1 as f32,
-        });
-        push_motion(
-            &mut self.egui_input.events,
-            event,
-            self.any_pointer_button_down,
-        );
+        }));
         true
     }
 
@@ -956,11 +952,9 @@ impl State {
                 });
             }
         } else {
-            push_motion(
-                &mut self.egui_input.events,
-                egui::Event::PointerMoved(pos_in_points),
-                self.any_pointer_button_down,
-            );
+            self.egui_input
+                .events
+                .push(egui::Event::PointerMoved(pos_in_points));
         }
     }
 
@@ -1576,36 +1570,6 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
 }
 
-/// Queue pointer motion for the next frame. While no button is held, motion joins the motion of
-/// the same kind in the run of motion events at the end of the queue: a `PointerMoved` takes the
-/// later position, a `MouseMoved` adds the deltas (platforms report the two interleaved). An app
-/// that skips the frames pointer motion asks for (`RawInput::repaint_on_pointer_move`) then holds
-/// at most one of each between two other events, not one per platform report. Every other event
-/// keeps its place between the motions; with a button held every report is kept, so a drag sees
-/// the whole path.
-fn push_motion(events: &mut Vec<egui::Event>, event: egui::Event, button_down: bool) {
-    if !button_down {
-        let run = events
-            .iter_mut()
-            .rev()
-            .take_while(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)));
-        for queued in run {
-            match (queued, &event) {
-                (egui::Event::PointerMoved(last), egui::Event::PointerMoved(pos)) => {
-                    *last = *pos;
-                    return;
-                }
-                (egui::Event::MouseMoved(last), egui::Event::MouseMoved(delta)) => {
-                    *last += *delta;
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-    events.push(event);
-}
-
 fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
     match button {
         winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
@@ -2161,6 +2125,16 @@ fn process_viewport_command(
                 window.set_undecorated_shadow(!v && window.fullscreen().is_none());
             }
         }
+        ViewportCommand::TitlebarButtonsHidden(hidden) => {
+            #[cfg(target_os = "macos")]
+            {
+                use winit::platform::macos::WindowExtMacOS as _;
+
+                window.set_titlebar_buttons_hidden(hidden);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = hidden;
+        }
         ViewportCommand::WindowLevel(l) => window.set_window_level(match l {
             egui::viewport::WindowLevel::AlwaysOnBottom => WindowLevel::AlwaysOnBottom,
             egui::viewport::WindowLevel::AlwaysOnTop => WindowLevel::AlwaysOnTop,
@@ -2270,6 +2244,19 @@ pub fn create_window(
     event_loop: &ActiveEventLoop,
     viewport_builder: &ViewportBuilder,
 ) -> Result<Window, winit::error::OsError> {
+    create_window_with_owner(egui_ctx, event_loop, viewport_builder, None)
+}
+
+/// Creates a window with an optional native owner.
+///
+/// # Errors
+/// Returns an error if the native window cannot be created.
+pub fn create_window_with_owner(
+    egui_ctx: &egui::Context,
+    event_loop: &ActiveEventLoop,
+    viewport_builder: &ViewportBuilder,
+    owner: Option<&Arc<Window>>,
+) -> Result<Window, winit::error::OsError> {
     profiling::function_scope!();
 
     let window_attributes = apply_monitor_to_window_attributes(
@@ -2277,6 +2264,11 @@ pub fn create_window(
         viewport_builder,
         event_loop,
     );
+
+    let window_attributes = match owner {
+        Some(owner) => window_attributes.with_owned_by(Arc::clone(owner)),
+        None => window_attributes,
+    };
 
     let window = event_loop.create_window(window_attributes)?;
     apply_viewport_builder_to_window(egui_ctx, &window, viewport_builder);
@@ -2337,6 +2329,7 @@ pub fn create_winit_window_attributes(
         minimize_button,
         maximize_button,
         window_level,
+        native_owner: _, // Applied during creation, with the live owner window.
 
         // macOS:
         fullsize_content_view: _fullsize_content_view,
@@ -2757,8 +2750,6 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 
 #[cfg(test)]
 mod tests {
-    use super::push_motion;
-
     /// SolidCraft: a button past Back and Forward reaches egui as button 6 and up, by the code
     /// this platform's winit backend reports for it; codes for the first five buttons give none.
     #[test]
@@ -2787,49 +2778,5 @@ mod tests {
             assert_eq!(other_button_number(0x118), Some(7));
         }
         assert_eq!(translate_mouse_button(MouseButton::Other(u16::MAX)), None);
-    }
-    use egui::{Event, PointerButton, pos2, vec2};
-
-    /// Motion queued between frames collapses to one event of each run while no button is held,
-    /// and keeps its order around the other events; with a button held every report stays.
-    #[test]
-    fn queued_pointer_motion_collapses_between_other_events() {
-        let press = Event::PointerButton {
-            pos: pos2(3.0, 3.0),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        };
-        let mut events = Vec::new();
-        // Window and raw motion come interleaved, one of each per report.
-        for i in 0..1000 {
-            push_motion(&mut events, Event::PointerMoved(pos2(i as f32, 1.0)), false);
-            push_motion(&mut events, Event::MouseMoved(vec2(1.0, 0.5)), false);
-        }
-        assert_eq!(
-            events,
-            [
-                Event::PointerMoved(pos2(999.0, 1.0)),
-                Event::MouseMoved(vec2(1000.0, 500.0))
-            ]
-        );
-        events.push(press.clone());
-        push_motion(&mut events, Event::MouseMoved(vec2(1.0, 2.0)), false);
-        push_motion(&mut events, Event::MouseMoved(vec2(3.0, -1.0)), false);
-        push_motion(&mut events, Event::PointerMoved(pos2(5.0, 5.0)), false);
-        assert_eq!(
-            events,
-            [
-                Event::PointerMoved(pos2(999.0, 1.0)),
-                Event::MouseMoved(vec2(1000.0, 500.0)),
-                press,
-                Event::MouseMoved(vec2(4.0, 1.0)),
-                Event::PointerMoved(pos2(5.0, 5.0)),
-            ]
-        );
-        push_motion(&mut events, Event::PointerMoved(pos2(6.0, 6.0)), true);
-        push_motion(&mut events, Event::MouseMoved(vec2(1.0, 0.0)), true);
-        push_motion(&mut events, Event::MouseMoved(vec2(1.0, 0.0)), true);
-        assert_eq!(events.len(), 8, "a held button keeps the whole path: {events:?}");
     }
 }

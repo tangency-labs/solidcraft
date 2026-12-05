@@ -16,12 +16,13 @@ use solidcraft_doc::ids;
 use solidcraft_geom::paper::line::LineKind;
 use solidcraft_geom::paper::{GridReport, Pictures, Prepared};
 use solidcraft_io::MAX_DRAWING_BYTES;
-use solidcraft_io::paper::{DPI, PaperColour, PdfOptions, PdfPictures, PngColour, PngOptions};
+use solidcraft_io::paper::{DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
 use super::CommandSpec;
 use crate::drawing_pictures::SheetPictures;
 use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, sheet_id};
 use crate::params::bad;
+use crate::schema::drawing_check::Finding;
 use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -41,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Sheet", cr
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ExportResult>)
-    .params("sheet: id or name; format?: svg (default) | png | pdf | dxf (millimetres, layers VISIBLE, THIN, HIDDEN, DASHED, TEXT and FILL, each entity at its line's weight; pictures are left out and counted in report.pictures_left_out); pdf only: sheets?: [id or name, ...], one page each in that order (a pdf given neither sheet nor sheets holds every sheet, in the drawing's order), each page the sheet's paper size, its lines and text vector, shaded views and images embedded; path?: a file with the format's extension, required for png and pdf (else the reply holds an svg's or dxf's text, at most 64 MiB); png only: dpi?: 25 to 2400 (default the sheet's own), colour?: grey (default) | black_white | rgb | transparent; paper?: white (default) | blueprint | prussian_blue, whose png is rgb → {sheet, pages? (a pdf's sheets), format, bytes, path | svg | dxf, report: {widths_snapped, pieces_merged, pixels?: [width, height], pictures_left_out?}, views: [{view, status: drawn|placeholder|failed, reason?, stats?}]}. The sheet as drawing.scene draws it: its drawing border, each image on it, then each view's lines, then centre annotations, parts lists and revision tables, then its title block's lines. Refused, naming them, while any view or sketch on the sheet failed or any fill failed or lost its boundary or any image won't decode; a placeholder view draws nothing. Omitted centre annotations are listed in annotation_failures with their reasons. A view of another configuration evaluates a copy of the design; the design is unchanged."),
+    .params("sheet: id or name; format?: svg (default) | png | pdf | dxf (millimetres, layers VISIBLE, THIN, HIDDEN, DASHED, TEXT and FILL, each entity at its line's weight; pictures are left out and counted in report.pictures_left_out); pdf only: text?: text (default: real text in an embedded font, selectable and searchable, with the same look) | outlines (glyph outlines only, no text in the file), sheets?: [id or name, ...], one page each in that order (a pdf given neither sheet nor sheets holds every sheet, in the drawing's order), each page the sheet's paper size, its lines and text vector, shaded views and images embedded; path?: a file with the format's extension, required for png and pdf (else the reply holds an svg's or dxf's text, at most 64 MiB); png only: dpi?: 25 to 2400 (default the sheet's own), colour?: grey (default) | black_white | rgb | transparent; paper?: white (default) | blueprint | prussian_blue, whose png is rgb; stamp?: bool (pdf, svg and png; default true for pdf, false for svg and png; refused for dxf): a small provenance line in each sheet's bottom left corner, or above its title block where the line would run into it (`<design> | Rev <revision> | ID <12 hex> | Prov <12 hex> | Signed: <signer's name> (key <last 8 hex of its fingerprint>)`, never the user id's email address; `Unsigned` for a design with no signature), on a PROVENANCE layer, and in a pdf (XMP and Info entries) or svg (<metadata>) the full design hash, provenance head, drawing, revision, signer fingerprint and SolidCraft version, which file.verify_export checks → {sheet, pages? (a pdf's sheets), format, bytes, path | svg | dxf, report: {widths_snapped, pieces_merged, pixels?: [width, height], pictures_left_out?}, stamp?: {design, drawing?, revision?, design_hash, provenance_head?, signer?, signer_fingerprint?, version, line}, stamp_note? (why a stamp asked for is not in the file), views: [{view, status: drawn|placeholder|failed, reason?, stats?}]}. The sheet as drawing.scene draws it: its drawing border, each image on it, then each view's lines, then centre annotations, parts lists and revision tables, then its title block's lines. Refused, naming them, while any view or sketch on the sheet failed or any fill failed or lost its boundary or any image won't decode; a placeholder view draws nothing. Omitted centre annotations are listed in annotation_failures with their reasons. What lies outside a sheet written is listed in outside_sheet: [{kind: outside_sheet, sheet, object: {kind, id}, why}], as drawing.check lists it for those sheets, in page order (a view outside its sheet's drawing space or over its title block; a dimension, centre annotation, balloon, image or table off the paper); the file is written all the same. A view of another configuration evaluates a copy of the design; the design is unchanged."),
     CommandSpec::new(PRINT, "Print Drawing", crate::checked!("drawing.print", print))
         .at("DRAWING REVIEW", "OUTPUT")
         .icon("export")
@@ -51,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Sheet", cr
         .doc_only()
         .contract(&PRINT_CONTRACT)
         .output(output_schema_for::<ExportResult>)
-        .params("path: a .pdf file → as drawing.export's for a pdf. The whole drawing as one vector PDF for printing, one page per sheet in the drawing's order, each page its sheet's paper size and asking a viewer to print it at actual size (PrintScaling None): drawing.export with format pdf and no sheets named. The window opens it in the system's PDF viewer (a new tab in a browser) to print from there."),
+        .params("path: a .pdf file → as drawing.export's for a pdf. The whole drawing as one vector PDF for printing, one page per sheet in the drawing's order, each page its sheet's paper size and asking a viewer to print it at actual size (PrintScaling None): drawing.export with format pdf and no sheets named. Its outside_sheet lists what lies outside any sheet, as drawing.export's does; the PDF is written all the same. The window opens it in the system's PDF viewer (a new tab in a browser) to print from there."),
 ];
 
 /// A document held for the reply, refused once it passes `limit` bytes: a larger one goes to a file.
@@ -158,25 +159,38 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = request.path {
         params["path"] = Value::String(path);
     }
-    export_into(s, &params, None, true)
+    reply_value(export_reply(s, &params, None, true)?)
+}
+
+/// The open drawing's PDF for the app's own print.
+#[derive(Debug)]
+pub struct PrintedPdf {
+    /// The PDF, never as text.
+    pub bytes: Vec<u8>,
+    /// What lies outside its sheets, as `drawing.print`'s reply lists it.
+    pub outside_sheet: Vec<Finding>,
 }
 
 /// The open drawing's PDF for printing, every sheet a page, as `drawing.print` writes it: its bytes,
-/// for the app to hand to a viewer, never as text.
-pub fn print_pdf(s: &mut Session) -> Result<Vec<u8>> {
-    let mut document = Vec::new();
-    export_into(s, &serde_json::json!({"format": "pdf"}), Some(&mut document), true)?;
-    Ok(document)
+/// for the app to hand to a viewer, and what lies outside its sheets, as the command's reply says.
+pub fn print_pdf(s: &mut Session) -> Result<PrintedPdf> {
+    let mut bytes = Vec::new();
+    let outside_sheet = export_reply(s, &serde_json::json!({"format": "pdf"}), Some(&mut bytes), true)?.outside_sheet;
+    Ok(PrintedPdf { bytes, outside_sheet })
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    export_into(s, p, None, false)
+    reply_value(export_reply(s, p, None, false)?)
+}
+
+fn reply_value(reply: ExportResult) -> Result<Value> {
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// `drawing.export`; with `bytes` and no path, the document goes there rather than to a file or the
 /// reply. A PDF asks a viewer to print it at actual size when `actual_size` (Print), and leaves the
 /// viewer its own choice otherwise (Export), as it always has.
-fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actual_size: bool) -> Result<Value> {
+fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actual_size: bool) -> Result<ExportResult> {
     let request: ExportParams = crate::schema::read(CMD, p)?;
     let d = s.drawing(CMD)?.clone();
     let sheets = chosen_sheets(&d, &request)?;
@@ -211,6 +225,14 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
             None
         }
     };
+    if request.text.is_some() && request.format != ExportFormat::Pdf {
+        return Err(bad(CMD, "`text` is for pdf only"));
+    }
+    if request.stamp == Some(true) && request.format == ExportFormat::Dxf {
+        return Err(bad(CMD, "`stamp` is for pdf, svg and png: a dxf holds only lines"));
+    }
+    // A PDF is stamped unless the call says not to; an SVG or PNG only when it asks.
+    let wants_stamp = request.format != ExportFormat::Dxf && request.stamp.unwrap_or(request.format == ExportFormat::Pdf);
     if png.is_none() && (request.dpi.is_some() || request.colour.is_some()) {
         return Err(bad(CMD, "`dpi` and `colour` are for png only"));
     }
@@ -227,8 +249,25 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
         solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
     }
     let mut drawn = Vec::with_capacity(sheets.len());
+    // What lies outside each sheet is read before anything is written, by the check's own rule. It
+    // needs the sheet's border and title block laid out, as the scene just built does, so a sheet
+    // that is drawn is never refused here.
+    let mut outside_sheet = Vec::new();
     for &sheet in &sheets {
-        drawn.push(drawn_sheet(s, &d, sheet)?);
+        let built = drawn_sheet(s, &d, sheet)?;
+        outside_sheet.extend(super::drawing_check::outside_sheet(&d, sheet, &built, CMD)?);
+        drawn.push(built);
+    }
+    // The stamp's line goes over each sheet written, after what lies outside the sheet is read, so
+    // it is never among those findings. A stamp that can't be made leaves the file unstamped and
+    // says why; the file is written all the same.
+    let mut stamp = None;
+    let mut stamp_note = None;
+    if wants_stamp {
+        match stamp_sheets(s, &d, &sheets, &mut drawn) {
+            Ok(made) => stamp = Some(made),
+            Err(why) => stamp_note = Some(format!("not stamped: {why}")),
+        }
     }
     let mut pictures = Vec::with_capacity(sheets.len());
     for &sheet in &sheets {
@@ -254,10 +293,23 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
         }
         (ExportFormat::Pdf, _) => {
             let sources: Vec<&dyn Pictures> = pictures.iter().map(|p| p as &dyn Pictures).collect();
-            let options = PdfOptions { title: Some(d.name.clone()).filter(|name| !name.is_empty()), output_time: None, layers: true, actual_size };
-            let (pdf, reports) =
-                solidcraft_io::paper::paper_pdf_pages_with(&scenes, &options, Some(PdfPictures { pages: &sources, dpi: DEFAULT_DPI }))
-                    .map_err(|e| bad(CMD, e.to_string()))?;
+            let options = PdfOptions {
+                title: Some(d.name.clone()).filter(|name| !name.is_empty()),
+                output_time: None,
+                layers: true,
+                actual_size,
+                text: request.text.unwrap_or_default().into(),
+            };
+            let xmp = stamp.as_ref().map(|(stamp, _)| stamp.xmp()).unwrap_or_default();
+            let info = stamp.as_ref().map(|(stamp, _)| stamp.info()).unwrap_or_default();
+            let metadata = stamp.is_some().then_some(PdfMetadata { xmp: &xmp, info: &info });
+            let (pdf, reports) = solidcraft_io::paper::paper_pdf_pages_with_metadata(
+                &scenes,
+                &options,
+                Some(PdfPictures { pages: &sources, dpi: DEFAULT_DPI }),
+                metadata,
+            )
+            .map_err(|e| bad(CMD, e.to_string()))?;
             let mut grid = GridReport::default();
             for report in reports {
                 grid.widths_snapped += report.widths_snapped;
@@ -267,6 +319,10 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
         }
         (_, None) => {
             let (svg, grid) = solidcraft_io::paper::paper_svg_on(prepared, paper, &pictures[0], DEFAULT_DPI).map_err(|e| bad(CMD, e.to_string()))?;
+            let svg = match &stamp {
+                Some((stamp, _)) => stamp.into_svg(svg),
+                None => svg,
+            };
             (svg, grid, None)
         }
         (_, Some(options)) => {
@@ -311,11 +367,14 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
         dimensions: Vec::new(),
         notes: Vec::new(),
         annotation_failures: Vec::new(),
+        outside_sheet,
         balloons: Vec::new(),
         tables: Vec::new(),
         out_of_date: Vec::new(),
         sketches: Vec::new(),
         fills: Vec::new(),
+        stamp: stamp.map(|(stamp, line)| super::export_stamp::report(&stamp, Some(line))),
+        stamp_note,
         param_warnings: Vec::new(),
     };
     for built in drawn {
@@ -329,7 +388,34 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
         reply.sketches.extend(built.sketches.into_iter().map(Into::into));
         reply.fills.extend(built.fills.into_iter().map(Into::into));
     }
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    Ok(reply)
+}
+
+/// Stamp the sheets written: the stamp for the design as it is now, with the drawing and its
+/// revision (the first sheet's), and its line drawn over each sheet with that sheet's revision.
+/// The stamp and the first sheet's line; nothing is drawn unless every sheet's line could be set.
+fn stamp_sheets(
+    s: &Session,
+    d: &Drawing,
+    sheets: &[u64],
+    drawn: &mut [SheetScene],
+) -> std::result::Result<(solidcraft_io::export_stamp::ExportStamp, String), String> {
+    let mut stamp = super::export_stamp::design_stamp(s)?;
+    stamp.drawing = Some(d.name.clone()).filter(|name| !name.is_empty());
+    stamp.revision = sheets.first().and_then(|sheet| super::export_stamp::sheet_revision(d, *sheet));
+    let mut lines = Vec::with_capacity(sheets.len());
+    for &sheet in sheets {
+        let line = stamp.line(super::export_stamp::sheet_revision(d, sheet).as_deref());
+        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line)?;
+        lines.push((line, group, fonts));
+    }
+    let mut first = None;
+    for (built, (line, group, fonts)) in drawn.iter_mut().zip(lines) {
+        built.scene.groups.push(group);
+        built.scene.add_fonts(fonts);
+        first.get_or_insert(line);
+    }
+    Ok((stamp, first.unwrap_or_default()))
 }
 
 #[cfg(test)]

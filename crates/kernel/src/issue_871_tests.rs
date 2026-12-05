@@ -112,3 +112,47 @@ fn a_small_round_on_a_long_pin_is_not_refused_as_crossed() {
     let removed = crate::measure(&p).unwrap().volume - crate::measure(&b).unwrap().volume;
     assert!((removed - expected).abs() < 0.01 * expected, "removed {removed}, expected about {expected}");
 }
+
+/// The upper half of a torus (centre circle radius `major`, tube Ø1) turned 90° about Z, a
+/// Ø0.12 mm notch 0.25 mm deep centred on the outer rim of its flat face at +X, and that rim
+/// and the notch's edge rounded at 0.05 mm (#24998).
+fn notched_half_ring_rounded(major: f64) -> Body {
+    use std::f64::consts::FRAC_PI_2;
+    let t = crate::build::torus(Vec3::new(0.0, 0.0, 0.0), major, 0.5).unwrap();
+    let t = crate::ops::transform(&t, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), FRAC_PI_2).unwrap();
+    let m = major + 2.0;
+    let lower = box_solid(Vec3::new(-m, -m, -1.5), Vec3::new(m, m, 0.0)).unwrap();
+    let half = boolean(&t, &lower, BoolOp::Cut).unwrap().unwrap();
+    let notch = cylinder(Vec3::new(major + 0.5, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.06, 0.25).unwrap();
+    let p = boolean(&half, &notch, BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(p.crossed_face_loops().unwrap(), 0);
+    let b = crate::fillet(&p, &[Vec3::new(0.0, -(major + 0.5), 0.0), Vec3::new(major + 0.44, 0.0, 0.0)], 0.05).unwrap();
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    assert_eq!(b.crossed_face_loops().unwrap(), 0);
+    b
+}
+
+/// #24998: a 0.05 mm round of the notched outer rim of a large thin half torus (centre circle
+/// Ø1000, tube Ø1) fits as it does at Ø200. The check for crossed boundaries followed the flat
+/// face's two Ø1000 rims, 0.95 mm apart, at a thousandth of their size, so their polylines
+/// crossed and the round was refused. Only the ring's length changes with the centre circle's
+/// radius R (the notch and the rounds' corners at it are the same), so the volume is a R + b,
+/// a the volume per mm of R: the half tube's section π r²/2 (r = 0.5) swept round the axis,
+/// π² r², less the rim round's section S swept round it, 2π S. S lies between the flat face,
+/// the tube and the round's circle (radius ρ = 0.05, its centre C at (c, ρ) from the tube's
+/// centre O, c = √((r − ρ)² − ρ²), touching the tube at T on the ray OC at angle
+/// θ = atan(ρ / c)): the tube's sector OT less the triangle O (c, 0) C and the round's sector
+/// from (c, 0) round to T, S = r² θ / 2 − c ρ / 2 − ρ² (π/2 + θ) / 2 = 0.00063462 mm². So
+/// the Ø1000 body is 400 a more than the Ø200 one.
+#[test]
+fn a_small_round_on_a_large_thin_ring_is_not_refused_as_crossed() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (r, rho) = (0.5f64, 0.05f64);
+    let c = ((r - rho) * (r - rho) - rho * rho).sqrt();
+    let theta = (rho / c).atan();
+    let s = r * r * theta / 2.0 - c * rho / 2.0 - rho * rho * (FRAC_PI_2 + theta) / 2.0;
+    let a = PI * PI * r * r - 2.0 * PI * s;
+    let small = crate::measure(&notched_half_ring_rounded(100.0)).unwrap().volume;
+    let large = crate::measure(&notched_half_ring_rounded(500.0)).unwrap().volume;
+    assert!((large - small - 400.0 * a).abs() < 1e-3, "{large} - {small} vs {}", 400.0 * a);
+}

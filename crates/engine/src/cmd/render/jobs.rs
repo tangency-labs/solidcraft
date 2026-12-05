@@ -10,7 +10,7 @@ use solidcraft_doc::render_resources::{CpuHdrEnvironment, GpuHdrEnvironment};
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_render::{
     RenderOperation, RenderRequest,
-    job::{ImageRequest, Integrator, JobId, RaytraceOptions},
+    job::{ErrorCode, ImageRequest, Integrator, JobError, JobId, Phase, RaytraceOptions},
 };
 
 const DENOISE_OUTLIER_POLICY: &str = "suppress isolated high radiance on locally matching guides in display output";
@@ -607,6 +607,27 @@ pub(crate) fn prepare_with_metadata(
     } else {
         None
     };
+    let mut warnings = Vec::new();
+    if input.integrator == Integrator::Raytrace
+        && environment.is_none()
+        && settings.stage.is_empty()
+        && input.raytrace.as_ref().is_none_or(|options| {
+            options.environment.is_none()
+                && options.preset.is_none()
+                && options.lights.as_ref().is_none_or(Vec::is_empty)
+                && options.punctual_lights.as_ref().is_none_or(Vec::is_empty)
+                && options.area_lights.as_ref().is_none_or(Vec::is_empty)
+                && options.emissions.as_ref().is_none_or(Vec::is_empty)
+                && options.sun.is_none()
+                && options.sky.is_none()
+        })
+        && scene.has_fully_metallic_surface()
+    {
+        warnings
+            .push("Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.");
+    }
+    // Live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
+    let textures = if input.integrator == Integrator::Raytrace { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         environment: None,
@@ -682,6 +703,7 @@ pub(crate) fn prepare_with_metadata(
     };
     let reply = RenderChecked::Runtime(RuntimeChecked {
         checked,
+        warnings,
         ignored_controls: ignored,
         stage_transport,
         cpu_budget: retyped(command, &budget)?,
@@ -884,6 +906,15 @@ fn prepare_progressive(
     if !host.is_available() {
         return Err(bad(command, "image host is unavailable"));
     }
+    let textures = super::textures::capture_with_resources_and_filtering(
+        &scene,
+        &input.raytrace.textures,
+        Some(&s.doc.render.texture_resources),
+        command,
+        input.texture_filtering,
+    )?;
+    // Live plugin screens show their pictures in a progressive (path traced) image.
+    let textures = if input.progressive { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         integrator: Default::default(),
@@ -894,13 +925,7 @@ fn prepare_progressive(
         height: settings.height,
         background: settings.background,
         transparent_background: input.transparent_background,
-        textures: super::textures::capture_with_resources_and_filtering(
-            &scene,
-            &input.raytrace.textures,
-            Some(&s.doc.render.texture_resources),
-            command,
-            input.texture_filtering,
-        )?,
+        textures,
     };
     let refraction = input.progressive && scene.has_transmission();
     let mut submission = host.prepare_submission_with_metadata(scene, request, options, None, cancel.clone(), retained).map_err(job_error)?;
@@ -1007,7 +1032,7 @@ pub(super) fn preflight(s: &mut Session, params: &Value) -> Result<Value> {
 
 pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
     let p = prepare(s, params, "render.start", &solidcraft_render::job::CancelToken::default())?;
-    let status = s
+    let (status, replaced) = s
         .render_jobs
         .start_prepared(
             s.revision,
@@ -1016,25 +1041,34 @@ pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
             params.get("setup").and_then(Value::as_str).map(str::to_owned),
         )
         .map_err(job_error)?;
-    Ok(started("render.start", &status, &p.reply))
+    Ok(started("render.start", &status, &p.reply, &replaced))
 }
 
 /// What Render Image returns once its job is queued: the job's `status`, and for a runtime
 /// request the ignored controls of its preflight reply `checked`. The window's own preparation
 /// (`render_preparation`) returns it too.
-pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked) -> Value {
+pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked, replaced: &[JobId]) -> Value {
     let ignored_controls = match checked {
         RenderChecked::Runtime(runtime) => Some(runtime.ignored_controls.clone()),
         RenderChecked::Gpu(_) => None,
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
-    let typed =
-        retyped(command, status).and_then(|state| super::typed_reply(command, RenderStarted { state, ignored_controls: ignored_controls.clone() }));
+    let typed = retyped(command, status).and_then(|state| {
+        super::typed_reply(
+            command,
+            RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
+        )
+    });
     typed.unwrap_or_else(|_| {
         let mut reply = json!(status);
-        if let (Some(out), Some(ignored)) = (reply.as_object_mut(), ignored_controls) {
-            out.insert("ignored_controls".into(), json!(ignored));
+        if let Some(out) = reply.as_object_mut() {
+            if let Some(ignored) = ignored_controls {
+                out.insert("ignored_controls".into(), json!(ignored));
+            }
+            if !replaced.is_empty() {
+                out.insert("replaced".into(), json!(replaced));
+            }
         }
         reply
     })
@@ -1065,6 +1099,36 @@ fn retyped<T: serde::de::DeserializeOwned>(cmd: &str, value: &impl serde::Serial
 fn result_source(s: &mut Session, job: Option<JobId>, command: &str) -> Result<JobId> {
     s.render_jobs.collect().map_err(job_error)?;
     job.or_else(|| s.render_selected_result()).ok_or_else(|| bad(command, "no completed result is selected"))
+}
+
+/// The result to write when the caller named no job. Refused while the newest render ended
+/// without one: the selected result is then a picture from further back, and the only sign in a
+/// successful reply is the job serial inside `frame` (#23754: after a job that stopped at 54 %
+/// with its work budget exhausted, an export with no job wrote the image of the render two
+/// before it). A script that drives fabrication pictures must say which image it means.
+///
+/// The newest job's own code and message are carried into the refusal, so the caller reads the
+/// reason it has no image rather than a new one invented here.
+fn unnamed_result(s: &mut Session, command: &str) -> Result<JobId> {
+    s.render_jobs.collect().map_err(job_error)?;
+    if let Some(newest) = s.render_jobs.newest_terminal() {
+        let ended = match newest.progress.phase {
+            Phase::Failed => Some(("failed", newest.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::NotCompleted, "render job failed")))),
+            Phase::Cancelled => Some(("cancelled", JobError::new(ErrorCode::Cancelled, "render job was cancelled"))),
+            _ => None,
+        };
+        if let Some((word, reason)) = ended {
+            let id = newest.job;
+            return Err(job_error(JobError::new(
+                reason.code,
+                format!(
+                    "the newest render job (session {}, serial {}, generation {}) was {word}: {}; {command} names the job whose image to write, because the retained result is an older picture",
+                    id.session, id.serial, id.generation, reason.message
+                ),
+            )));
+        }
+    }
+    s.render_selected_result().ok_or_else(|| bad(command, "no completed result is selected"))
 }
 
 pub(super) fn status(s: &mut Session, params: &Value) -> Result<Value> {
@@ -1158,7 +1222,13 @@ pub(super) fn export(s: &mut Session, params: &Value) -> Result<Value> {
     // Atomic native writers are also used for the app's own files and do not
     // apply a request's path scope. Check the caller's destination explicitly.
     solidcraft_io::vfs::check(&input.path).map_err(|e| bad("render.export", e.to_string()))?;
-    let job = result_source(s, input.job, "render.export")?;
+    // A named job says which image the caller wants: one that ended without an image answers with
+    // its own failure, which `RenderJobs::frame` already reports (#23754's step 5). With no job
+    // named, the selected result can be a picture from before the newest render: refused there.
+    let job = match input.job {
+        Some(id) => result_source(s, Some(id), "render.export")?,
+        None => unnamed_result(s, "render.export")?,
+    };
     let frame = s.render_jobs.frame(job).map_err(job_error)?;
     let bytes = match input.format {
         ExportFormat::Png => frame.png(),

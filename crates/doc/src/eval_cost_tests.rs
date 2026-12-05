@@ -7,13 +7,16 @@
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
-use crate::eval::{PlacementReads, body_world, hash_placement, placement_digest};
+use crate::eval::{
+    DESIGN_LEN, ImportDigests, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names, placement_digest,
+};
 use crate::*;
 
 /// Work counted on this thread: bodies moved, STEP/mesh contents digested, joint faces and bodies
@@ -54,8 +57,12 @@ pub(crate) struct Counts {
     pub detached_checks: usize,
     pub reused_checks: usize,
     pub thread_cuts: usize,
+    pub thread_face_moves: usize,
     pub grouped_thread_fallbacks: usize,
     pub hole_tools: usize,
+    pub run_on_probes: usize,
+    /// Bodies a hole moved into its own frame to measure their box there ([`super::hole_run_on`]).
+    pub run_on_frames: usize,
     pub tight_boxes: usize,
     pub blends: usize,
     pub fit_searches: usize,
@@ -63,6 +70,14 @@ pub(crate) struct Counts {
     pub hole_points: usize,
     /// Contact tests a join made to find which bodies its tool meets.
     pub contact_tests: usize,
+    /// Kernel union calls (`union` or `union_all`) made by `join`.
+    pub join_unions: usize,
+    /// Per-step placement joint solves made while stepping a `CapturePosition` timeline.
+    pub step_joint_solves: usize,
+    /// Historical states whose bodies `Model::release_left` had to scan.
+    pub release_states_scanned: usize,
+    /// Prior feature states scanned to build `kept_before` during `Model::evaluate`.
+    pub kept_before_scanned: usize,
 }
 
 thread_local! {
@@ -91,14 +106,21 @@ thread_local! {
             detached_checks: 0,
             reused_checks: 0,
             thread_cuts: 0,
+            thread_face_moves: 0,
             grouped_thread_fallbacks: 0,
             hole_tools: 0,
+            run_on_probes: 0,
+            run_on_frames: 0,
             tight_boxes: 0,
             blends: 0,
             fit_searches: 0,
             classifications: 0,
             hole_points: 0,
             contact_tests: 0,
+            join_unions: 0,
+            step_joint_solves: 0,
+            release_states_scanned: 0,
+            kept_before_scanned: 0,
         })
     };
 }
@@ -150,6 +172,105 @@ pub(crate) fn counted(f: impl FnOnce()) -> Counts {
     COUNTS.with(Cell::get)
 }
 
+/// Run `f` while measuring its [`Counts`] without modifying this thread's outer counters.
+pub(crate) fn measure<R>(f: impl FnOnce() -> R) -> (R, Counts) {
+    let saved = COUNTS.with(|c| c.replace(Counts::default()));
+    struct Restore(Counts);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COUNTS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(saved);
+    let r = f();
+    let delta = COUNTS.with(Cell::get);
+    (r, delta)
+}
+
+/// Add `delta` to this thread's [`Counts`].
+pub(crate) fn add(delta: Counts) {
+    let Counts {
+        moved,
+        digested,
+        imports_read,
+        cam_meshes,
+        mesh_digested,
+        joint_faces,
+        faces_at,
+        measures,
+        body_searches,
+        feature_searches,
+        cut,
+        cylinder_search,
+        tapped_wall,
+        miss_intersects,
+        cut_tools,
+        apart_unions,
+        surfaces,
+        flats,
+        joined_apart,
+        kept_checks,
+        detached_checks,
+        reused_checks,
+        thread_cuts,
+        thread_face_moves,
+        grouped_thread_fallbacks,
+        hole_tools,
+        run_on_probes,
+        run_on_frames,
+        tight_boxes,
+        blends,
+        fit_searches,
+        classifications,
+        hole_points,
+        contact_tests,
+        join_unions,
+        step_joint_solves,
+        release_states_scanned,
+        kept_before_scanned,
+    } = delta;
+    count(|c| {
+        c.moved += moved;
+        c.digested += digested;
+        c.imports_read += imports_read;
+        c.cam_meshes += cam_meshes;
+        c.mesh_digested += mesh_digested;
+        c.joint_faces += joint_faces;
+        c.faces_at += faces_at;
+        c.measures += measures;
+        c.body_searches += body_searches;
+        c.feature_searches += feature_searches;
+        c.cut += cut;
+        c.cylinder_search += cylinder_search;
+        c.tapped_wall += tapped_wall;
+        c.miss_intersects += miss_intersects;
+        c.cut_tools += cut_tools;
+        c.apart_unions += apart_unions;
+        c.surfaces += surfaces;
+        c.flats += flats;
+        c.joined_apart += joined_apart;
+        c.kept_checks += kept_checks;
+        c.detached_checks += detached_checks;
+        c.reused_checks += reused_checks;
+        c.thread_cuts += thread_cuts;
+        c.thread_face_moves += thread_face_moves;
+        c.grouped_thread_fallbacks += grouped_thread_fallbacks;
+        c.hole_tools += hole_tools;
+        c.run_on_probes += run_on_probes;
+        c.run_on_frames += run_on_frames;
+        c.tight_boxes += tight_boxes;
+        c.blends += blends;
+        c.fit_searches += fit_searches;
+        c.classifications += classifications;
+        c.hole_points += hole_points;
+        c.contact_tests += contact_tests;
+        c.join_unions += join_unions;
+        c.step_joint_solves += step_joint_solves;
+        c.release_states_scanned += release_states_scanned;
+        c.kept_before_scanned += kept_before_scanned;
+    });
+}
+
 #[test]
 fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
     use crate::joints::{Joint, JointKind, JointOrigin, Snap, XRef};
@@ -172,6 +293,8 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         )
         .unwrap();
     doc.feature_mut(id).unwrap().component = part;
+    let unrelated = doc.add_component(Some("Unconnected"), 0).unwrap();
+    blocks_with_cuts(&mut doc, unrelated, 8, 0);
     let mut model = Model::new();
     model.evaluate(&doc);
     let state = model.state();
@@ -192,6 +315,8 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         exprs: Default::default(),
         offset_xy: [0.0; 2],
         captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
         constraint: None,
         dynamics: Vec::new(),
     });
@@ -213,6 +338,11 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         }
     });
     assert_eq!(work.joint_faces, 1, "pose-only samples must not remeasure unchanged faces: {work:?}");
+    let warm = counted(|| {
+        let solution = joints::solve(&doc, &state);
+        assert!(solution.errors.is_empty() && solution.conflicts.is_empty());
+    });
+    assert_eq!(warm.feature_searches, 0, "finding cached joint frames must not search the timeline for every body");
 
     // Editing geometry creates a fresh measurement without changing a retained snapshot.
     let FeatureKind::Cylinder { height, .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!("cylinder") };
@@ -350,11 +480,74 @@ fn placed_imports(parts: usize) -> Document {
         let comp = doc.add_component(Some(&format!("Part {i}")), 0).unwrap();
         let o = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap();
         o.transform = rigid(Vec3::new(0.0, 0.0, 5.0 * i as f64), Vec3::ZERO, Vec3::Z, 0.05 * i as f64);
-        let kind = FeatureKind::Import { file: format!("part{i}.step"), step, components: Vec::new(), skip: Vec::new(), records: None };
+        let kind =
+            FeatureKind::Import { file: format!("part{i}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         let id = doc.add_feature(kind, Some(&format!("Part {i}"))).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
     doc
+}
+
+#[test]
+fn deleting_an_imported_component_reuses_only_matching_pinned_slots() {
+    let mut doc = placed_imports(1);
+    let f = &mut doc.features[0];
+    let FeatureKind::Import { step, components, .. } = &mut f.kind else { panic!("expected the two-box STEP import") };
+    *components = kernel::step_import_shared(step).unwrap().tree.clone();
+    f.body_names = vec![String::new(), "small".into()];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state();
+    let large_name = before.bodies[0].name.clone();
+    doc.features[0].pin_body_names(&[large_name.clone(), "small".into()], &[], None);
+    let old_fingerprint = model.results[0].fingerprint;
+    model.refingerprint(&doc);
+    assert_ne!(model.results[0].fingerprint, old_fingerprint, "pinning the first slot must change the import fingerprint");
+    let original = doc.clone();
+    let FeatureKind::Import { skip, .. } = &mut doc.features[0].kind else { panic!("expected the two-box STEP import") };
+    skip.push(0);
+    let (_, work) = measure(|| model.evaluate(&doc));
+    assert_eq!(work.imports_read, 0, "dropping a slot must not ask the STEP reader for the assembly");
+    let state = model.state();
+    let remaining = state.body("small").unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(remaining.body.same(&before.body("small").unwrap().body));
+    let mut fresh = Model::new();
+    let (_, baseline) = measure(|| fresh.evaluate(&doc));
+    assert_eq!(baseline.imports_read, 1);
+    let reference = fresh.state();
+    let fresh_body = reference.body("small").unwrap();
+    assert_eq!(remaining.body.exact_bounds().unwrap(), fresh_body.body.exact_bounds().unwrap());
+    assert!((remaining.body.volume_at(1e-3).unwrap() - fresh_body.body.volume_at(1e-3).unwrap()).abs() < 1e-9);
+    assert_eq!(remaining.key, fresh_body.key);
+    assert_eq!(crate::naming::face_names(remaining), crate::naming::face_names(fresh_body));
+    assert_eq!(remaining.component, fresh_body.component);
+
+    // A longer skip list can also bring a body back. That body is absent from the previous result.
+    let mut swapped = doc.clone();
+    let FeatureKind::Import { skip, .. } = &mut swapped.features[0].kind else { panic!("expected the two-box STEP import") };
+    *skip = vec![1, 12];
+    let (_, work) = measure(|| model.evaluate(&swapped));
+    assert_eq!(work.imports_read, 1);
+    assert_eq!(model.state().bodies.len(), 1);
+    assert_eq!(model.state().bodies[0].name, large_name);
+
+    // A renamed pin, or a new STEP payload with the same slots, needs ordinary evaluation.
+    for change_source in [false, true] {
+        let mut model = Model::new();
+        model.evaluate(&original);
+        let mut changed = doc.clone();
+        if change_source {
+            let FeatureKind::Import { step, .. } = &mut changed.features[0].kind else { panic!("expected the two-box STEP import") };
+            *step = format!("{}\n", step).into();
+        } else {
+            changed.features[0].body_names[1] = "new".into();
+        }
+        let (_, work) = measure(|| model.evaluate(&changed));
+        assert_eq!(work.imports_read, 1);
+        let expected = if change_source { "small" } else { "new" };
+        assert_eq!(model.state().bodies[0].name, expected);
+    }
 }
 
 fn line_sketch(plane: PlaneRef, to: Vec2) -> FeatureKind {
@@ -468,6 +661,68 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert_eq!(model.last_recomputed, 2, "the square and the patch");
     assert!(model.result(patch).unwrap().error.is_none());
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
+}
+
+/// Construction geometry can follow another part in a sketch while the whole boundary extruded
+/// from it stays put. A shared point still moves the drawn curve, and a missing boundary fails.
+#[test]
+fn a_whole_profile_extrusion_reads_its_boundary_and_naming_curves() {
+    let mut doc = Document::new("Construction geometry");
+    block(&mut doc, "Other", Vec3::new(30.0, 30.0, 30.0), [2.0; 3]);
+    let other = doc.features[0].id;
+    let mut sketch = Sketch::new();
+    let center = sketch.add_point(Vec2::new(3.0, 2.0), None).unwrap();
+    sketch.add_circle(Vec2::ZERO, 4.0, Some(center), Some("rim")).unwrap();
+    let end = sketch.add_point(Vec2::new(20.0, 2.0), None).unwrap();
+    let guide = sketch.add_line_pts(center, end, None).unwrap();
+    sketch.curves[guide].construction = true;
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let extrude = doc
+        .add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: id.into(),
+                profiles: ProfileSel::WholeBoundaries { profiles: vec![WholeProfileBoundary { outer: vec!["rim".into()], holes: Vec::new() }] },
+                extent: serde_json::from_value(serde_json::json!({"distance": "2"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(extrude).unwrap().body_names = vec!["Disk".into()];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let first = model.state();
+    let disk = first.body("Disk").unwrap();
+    let names = crate::naming::face_names(disk);
+    let mut reopened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+    // With another body gone, only the relative cache entry can give back the disk.
+    doc.feature_mut(other).unwrap().suppressed = true;
+    doc.sketch_mut(id).unwrap().points[end].pos.x = 25.0;
+    for session in [&mut model, &mut reopened] {
+        let before = session.state();
+        session.evaluate(&doc);
+        assert_eq!(session.last_recomputed, 1, "only the sketch");
+        assert_eq!(session.last_restored, 1);
+        let next = session.state();
+        assert!(next.body("Other").is_none());
+        assert_eq!(next.sketch(id).unwrap().sketch.point(end).unwrap().x, 25.0);
+        let disk = next.body("Disk").unwrap();
+        assert!(disk.body.same(&before.body("Disk").unwrap().body));
+        assert_eq!(crate::naming::face_names(disk), names);
+    }
+
+    doc.sketch_mut(id).unwrap().points[center].pos.x = 8.0;
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the guide and rim share the moved point");
+    assert!((centroid_of(&model, extrude).x - 8.0).abs() < 1e-7);
+    assert_eq!(crate::naming::face_names(model.state().body("Disk").unwrap()), names);
+
+    doc.sketch_mut(id).unwrap().curves[0].id = "other".into();
+    model.evaluate(&doc);
+    assert!(model.result(extrude).unwrap().error.is_some(), "the old pick no longer resolves");
+    assert!(model.state().body("Disk").is_none());
 }
 
 #[test]
@@ -600,9 +855,11 @@ fn a_frame_without_turns_keeps_its_fingerprint() {
         let vals = super::evaluation_values(doc).0;
         let f = doc.feature(frame).unwrap();
         let steps = super::ImportDigests::default();
-        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, None);
+        let constructions = super::construction_indices(doc);
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, None, &constructions);
         // And the key its result is cached under, which leaves the chain out.
-        (fp, super::EvalKey::new(doc, &vals, f, fp, 0, 0, &ModelState::default(), &steps, 0).whole)
+        let comps = super::ComponentDigests::of(doc);
+        (fp, super::EvalKey::new(doc, &vals, f, fp, 0, 0, &ModelState::default(), &steps, &constructions, &comps).whole)
     };
     let before = key(&doc);
     let turn = doc
@@ -665,7 +922,11 @@ fn an_import_after_a_moved_sketch_is_not_read_again() {
     let (mut doc, mut model, comp, _, _, _) = sketch_on_a_turned_occurrence();
     let part = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&part], "test").unwrap().into();
-    doc.add_feature(FeatureKind::Import { file: "part.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None }, None).unwrap();
+    doc.add_feature(
+        FeatureKind::Import { file: "part.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None },
+        None,
+    )
+    .unwrap();
     let work = counted(|| model.evaluate(&doc));
     assert_eq!(work.imports_read, 1, "the file is read once: {work:?}");
 
@@ -676,6 +937,201 @@ fn an_import_after_a_moved_sketch_is_not_read_again() {
     assert_eq!(work.imports_read, 0, "the import after the sketch must not be read again: {work:?}");
     assert_eq!(model.last_recomputed, 1, "only the sketch is evaluated again: {work:?}");
     assert_eq!(model.state().bodies.len(), 2, "the plate and the imported part: {work:?}");
+}
+
+/// Adds a single-box imported component to `doc`, returning `(component_id, feature_id)`.
+fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origin_x: f64, size: f64) -> (u64, u64) {
+    let solid = kernel::box_solid(Vec3::new(origin_x, 0.0, 0.0), Vec3::new(origin_x + size, size, size)).unwrap();
+    let step: Arc<str> = kernel::step_export(&[&solid], part_name).unwrap().into();
+    let comp = doc.add_component(Some(part_name), 0).unwrap();
+    let kind =
+        FeatureKind::Import { file: format!("{part_name}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let id = doc.add_feature(kind, Some(part_name)).unwrap();
+    let f = doc.feature_mut(id).unwrap();
+    f.component = comp;
+    f.body_names = vec![body_name.into()];
+    (comp, id)
+}
+
+/// Snapshot of a model's bodies (name, cache key, owning component, quantized volume, face names)
+/// and threads for verifying cached replay matches fresh evaluation identically.
+fn import_snapshot(model: &Model) -> (Vec<(String, u64, u64, i64, Vec<String>)>, Vec<ThreadInfo>) {
+    let st = model.state();
+    let bodies = st
+        .bodies
+        .iter()
+        .map(|b| {
+            let vol = (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64;
+            (b.name.clone(), b.key, b.component, vol, (*crate::naming::face_names(b)).clone())
+        })
+        .collect();
+    (bodies, st.threads.clone())
+}
+
+/// Deleting an early independent Import component must not re-evaluate later independent Import
+/// components — both in-session and on the first edit after opening a saved design — while
+/// preserving carried face names and linked cosmetic threads. A saved import whose bodies carry a
+/// legacy key safely falls back to evaluating once.
+#[test]
+fn deleting_an_early_import_keeps_later_independent_imports() {
+    let mut doc = Document::new("assembly delete");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } }, Some("Datum")).unwrap();
+    let (_comp_a, _feat_a) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let (comp_b, _feat_b) = add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    let (_comp_c, feat_c) = add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let (_comp_d, feat_d) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
+    let (_comp_e, _feat_e) = add_imported_part(&mut doc, "PartE", "BlockE", 80.0, 10.0);
+
+    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+    doc.feature_mut(feat_d).unwrap().link_threads = vec![vec![ThreadInfo {
+        feature: 0,
+        body: String::new(),
+        designation: "M8".into(),
+        major_diameter: 8.0,
+        radius: 4.0,
+        pitch: 1.25,
+        internal: true,
+        axis_point: Vec3::new(65.0, 5.0, 0.0),
+        axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),
+        start: 0.0,
+        end: 10.0,
+        series: crate::thread_forms::default_series(),
+        class: None,
+        hand: crate::thread_forms::ThreadHand::default(),
+        starts: 1,
+    }]];
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 5, "{initial:?}");
+
+    let saved = model.saved(&doc).unwrap();
+    let reopened = Model::adopt(&doc, &saved).unwrap();
+
+    // Mutate PartD's saved body key to simulate a design saved by an older version with a
+    // different key: PartD must fall back to evaluating once while PartC and PartE stay cached.
+    let mut legacy_saved = model.saved(&doc).unwrap();
+    let block_d = legacy_saved.records["model_bodies"].as_array_mut().unwrap().iter_mut().find(|b| b["name"] == "BlockD").unwrap();
+    block_d["key"] = serde_json::json!("deadbeef");
+    let rekeyed = Model::adopt(&doc, &legacy_saved).unwrap();
+
+    doc.remove_component_tree(comp_b).unwrap();
+
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    let expected = import_snapshot(&fresh);
+    assert_eq!(expected.0.len(), 4);
+    assert_eq!(expected.1.len(), 1);
+    assert_eq!(expected.1[0].body, "BlockD");
+    assert_eq!(expected.1[0].feature, feat_d);
+
+    for (what, mut candidate, reads) in [("in-session", model, 0), ("opened", reopened, 0), ("opened legacy key", rekeyed, 1)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert!(candidate.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(work.imports_read, reads, "{what}: {work:?}");
+        assert_eq!(candidate.last_recomputed, reads, "{what}: {work:?}");
+        assert_eq!(import_snapshot(&candidate), expected, "{what}: cached replay must match fresh evaluation");
+    }
+}
+
+/// Updating an early independent Import feature (changing its STEP payload and body count) must
+/// re-evaluate only that import and reuse every later independent Import feature, both in-session
+/// and on the first edit after opening a saved design.
+#[test]
+fn updating_an_early_import_keeps_later_independent_imports() {
+    let mut doc = Document::new("assembly update");
+    let (_comp_a, _feat_a) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let (_comp_b, feat_b) = add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    let (_comp_c, _feat_c) = add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let (_comp_d, _feat_d) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert_eq!(initial.imports_read, 4, "{initial:?}");
+
+    let saved = model.saved(&doc).unwrap();
+    let reopened = Model::adopt(&doc, &saved).unwrap();
+
+    // Update PartB to carry two bodies instead of one, shifting body indices before PartC and PartD.
+    let b1 = kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(32.0, 12.0, 12.0)).unwrap();
+    let b2 = kernel::box_solid(Vec3::new(20.0, 20.0, 0.0), Vec3::new(26.0, 26.0, 6.0)).unwrap();
+    let new_step: Arc<str> = kernel::step_export(&[&b1, &b2], "PartB").unwrap().into();
+    let f = doc.feature_mut(feat_b).unwrap();
+    if let FeatureKind::Import { step, .. } = &mut f.kind {
+        *step = new_step;
+    }
+    f.body_names = vec!["BlockB1".into(), "BlockB2".into()];
+
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    let expected = import_snapshot(&fresh);
+    assert_eq!(expected.0.len(), 5);
+
+    for (what, mut candidate) in [("in-session", model), ("opened", reopened)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert!(candidate.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(work.imports_read, 1, "{what}: only the updated import should be read: {work:?}");
+        assert_eq!(candidate.last_recomputed, 1, "{what}: only the updated import should recompute: {work:?}");
+        assert_eq!(import_snapshot(&candidate), expected, "{what}: cached replay must match fresh evaluation");
+    }
+}
+
+/// Independent Import caching must stay exact when body-name collisions are unchanged, removed, or
+/// newly introduced by an earlier edit (both in-session and after opening a saved design).
+#[test]
+fn import_cache_recomputes_when_body_name_collisions_change() {
+    let mut doc = Document::new("assembly collisions");
+    let (comp_a, _feat_a) = add_imported_part(&mut doc, "PartA", "Block", 0.0, 10.0);
+    let (comp_b, _feat_b) = add_imported_part(&mut doc, "PartB", "Plate", 20.0, 10.0);
+    let (_comp_c, feat_c) = add_imported_part(&mut doc, "PartC", "Block", 40.0, 10.0);
+    let (_comp_d, _feat_d) = add_imported_part(&mut doc, "PartD", "Cap", 60.0, 10.0);
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert_eq!(initial.imports_read, 4, "{initial:?}");
+    let names = |m: &Model| m.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&model), ["Block", "Plate", "Block (2)", "Cap"]);
+
+    // 1. Deleting unrelated PartB leaves PartC's blocker ("Block") intact: zero imports re-read.
+    doc.remove_component_tree(comp_b).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(work.imports_read, 0, "unrelated delete must keep PartC and PartD cached: {work:?}");
+    assert_eq!(model.last_recomputed, 0, "{work:?}");
+    assert_eq!(names(&model), ["Block", "Block (2)", "Cap"]);
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+
+    // Save this colliding state and reopen it before removing the blocker.
+    let saved = model.saved(&doc).unwrap();
+    let mut reopened = Model::adopt(&doc, &saved).unwrap();
+
+    // 2. Deleting PartA frees "Block": PartC must re-evaluate and claim "Block", while PartD stays cached.
+    doc.remove_component_tree(comp_a).unwrap();
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    let expected = import_snapshot(&fresh);
+    assert_eq!(names(&fresh), ["Block", "Cap"]);
+
+    for (what, candidate) in [("in-session", &mut model), ("opened", &mut reopened)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert_eq!(work.imports_read, 1, "{what}: only PartC should re-evaluate when its blocker disappears: {work:?}");
+        assert_eq!(candidate.last_recomputed, 1, "{what}: {work:?}");
+        assert_eq!(import_snapshot(candidate), expected, "{what}");
+    }
+    assert_eq!(names(&model), ["Block", "Cap"]);
+
+    // 3. Introducing a new collision ("Cap" in PartC) before PartD must force PartD to re-evaluate
+    //    and disambiguate to "Cap (2)".
+    doc.feature_mut(feat_c).unwrap().body_names = vec!["Cap".into()];
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(work.imports_read, 2, "PartC and colliding PartD must both evaluate: {work:?}");
+    assert_eq!(model.last_recomputed, 2, "{work:?}");
+    assert_eq!(names(&model), ["Cap", "Cap (2)"]);
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
 }
 
 /// Pinning body names fingerprints the timeline again only from the first renamed feature on
@@ -816,6 +1272,7 @@ fn plate_with_holes(doc: &mut Document, comp: u64, tools: u64, holes: usize) -> 
         height: "4".into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     let plate = doc.add_feature(kind, None).unwrap();
     doc.feature_mut(plate).unwrap().component = comp;
@@ -824,7 +1281,15 @@ fn plate_with_holes(doc: &mut Document, comp: u64, tools: u64, holes: usize) -> 
     let body = model.state().bodies.iter().find(|b| b.feature == plate).unwrap().name.clone();
     for k in 0..holes {
         let corner = point_expr(Vec3::new(10.0 * k as f64 + 4.0, 4.0, -1.0));
-        let kind = FeatureKind::Box { corner, length: "2".into(), width: "2".into(), height: "6".into(), operation: Operation::Cut, centred: false };
+        let kind = FeatureKind::Box {
+            corner,
+            length: "2".into(),
+            width: "2".into(),
+            height: "6".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
         let id = doc.add_feature(kind, None).unwrap();
         let f = doc.feature_mut(id).unwrap();
         f.component = tools;
@@ -884,6 +1349,8 @@ fn a_cams_profile_is_meshed_once() {
         exprs: Default::default(),
         offset_xy: [0.0; 2],
         captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
         constraint: None,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
@@ -923,6 +1390,25 @@ fn turning_a_joint_between_parts_cuts_no_hole_again() {
     }
     model.evaluate(&doc);
     assert_eq!(model.last_recomputed, 0);
+}
+
+#[test]
+fn a_coil_cut_recipe_requires_a_numeric_axis() {
+    let mut doc = Document::new("coil cut");
+    let kind = serde_json::from_value(serde_json::json!({
+        "type": "coil", "base": ["0", "0", "0"], "diameter": "20", "pitch": "8",
+        "turns": "2", "section_size": "1", "operation": "cut"
+    }))
+    .unwrap();
+    let coil = doc.add_feature(kind, None).unwrap();
+    let feature = doc.feature(coil).unwrap();
+    let vals = BTreeMap::new();
+    assert!(super::tool_recipe(&doc, feature, &vals).is_some());
+
+    let mut referenced = feature.clone();
+    let FeatureKind::Coil { axis_ref, .. } = &mut referenced.kind else { panic!("expected a Coil") };
+    *axis_ref = Some(AxisRef::Construction { name: "Spine".into() });
+    assert!(super::tool_recipe(&doc, &referenced, &vals).is_none());
 }
 
 #[test]
@@ -969,6 +1455,7 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
         height: height.into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     let mut doc = Document::new("copy tool");
     let board = doc.add_feature(boxed(Vec3::ZERO, "100", "10"), None).unwrap();
@@ -981,7 +1468,17 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
     let st = model.state();
     let name_of = |id: u64| st.bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
     let (board, tool) = (name_of(board), crate::WorldNames::new(&doc, &st).name(&name_of(bit), drill, &[copy]));
-    let kind = FeatureKind::Combine { target: board.clone().into(), tools: vec![tool.into()], operation: Operation::Cut, keep_tools: true };
+    let kind = FeatureKind::Combine {
+        target: board.clone().into(),
+        tools: vec![tool.into()],
+        operation: Operation::Cut,
+        keep_tools: true,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
     let combine = doc.add_feature(kind, None).unwrap();
     model.evaluate(&doc);
     assert!(model.result(combine).is_some_and(|r| r.error.is_none()), "{:?}", model.result(combine));
@@ -1087,6 +1584,7 @@ fn a_revolve_to_its_own_part_keeps_its_result_when_another_part_moves() {
         angle2: None,
         symmetric: false,
         convention: Default::default(),
+        join_profile_arcs: false,
         to: Some(serde_json::from_value(serde_json::json!([5.0, 5.0, 4.0])).unwrap()),
     };
     let revolve = add_named(&mut doc, kind);
@@ -1185,6 +1683,7 @@ fn shared_evaluation_requires_its_actual_model_and_unmodified_geometry_inputs() 
                 height: "4".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -1344,7 +1843,10 @@ fn shared_evaluation_refreshes_live_sketches_and_keeps_unknown_features_conserva
     assert!(model.evaluate_shared(&doc));
     assert!(!model.is_stale());
     assert_eq!(model.state().sketch(feature).unwrap().sketch.points, solved.sketch.points);
-    Arc::make_mut(&mut doc).add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } }, None).unwrap();
+    // A construction point is not classified for placement-only reuse (its definition may name
+    // any part's geometry), even when, as here, it is given by numbers.
+    let at = crate::construct::GeoRef::Point { p: Vec3::new(1.0, 2.0, 3.0) };
+    Arc::make_mut(&mut doc).add_feature(FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: at } }, None).unwrap();
     assert!(model.evaluate_shared(&doc));
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert!(model.evaluate_shared(&doc), "an unclassified feature must keep the ordinary evaluation path");
@@ -1362,8 +1864,15 @@ fn saved_states_read_back_their_sketch_keys() {
         doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(f64::from(i) + 1.0, 1.0)), None).unwrap();
         for j in 0..3 {
             let corner = point_expr(Vec3::new(f64::from(i) * 20.0, f64::from(j) * 20.0, 0.0));
-            let kind =
-                FeatureKind::Box { corner, length: "5".into(), width: "5".into(), height: "5".into(), operation: Operation::NewBody, centred: false };
+            let kind = FeatureKind::Box {
+                corner,
+                length: "5".into(),
+                width: "5".into(),
+                height: "5".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
             doc.add_feature(kind, None).unwrap();
         }
     }
@@ -1508,6 +2017,25 @@ fn saved_named_face_points_refuse_missing_malformed_and_excessive_records() {
     });
 }
 
+#[test]
+fn saved_pattern_slots_count_toward_the_state_budget() {
+    use serde_json::json;
+    let mut doc = Document::new("Pattern layout");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } }, None).unwrap();
+    let feature = doc.features[0].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    let state = &mut saved.records["states"][0];
+    state["pattern_body_layouts"] = json!({(feature.to_string()): {"copies_per_source": 2, "made_slots": [0, 1]}});
+    assert_eq!(saved.final_state().unwrap().pattern_body_layout(feature).unwrap().sources().collect::<Vec<_>>(), [0, 0]);
+
+    // A compressed body run leaves room for two entries. The pattern map adds one entry
+    // and two slots, so preflight must refuse the state before expanding the body run.
+    saved.records["states"][0]["bodies"] = json!([[0, 49_999_998]]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
+}
+
 /// The dirty check and autosave compare the whole document after every edit; a scanned
 /// part's shared triangles must not be read for that. A coordinate that equals nothing (not a
 /// number) shows whether the shared arrays were read: only reading them makes a mesh differ
@@ -1544,14 +2072,29 @@ fn blocks_with_cuts(doc: &mut Document, comp: u64, blocks: usize, cuts: usize) {
     let y = 100.0 * comp as f64;
     for k in 0..blocks {
         let corner = point_expr(Vec3::new(20.0 * k as f64, y, 0.0));
-        let kind =
-            FeatureKind::Box { corner, length: "10".into(), width: "10".into(), height: "4".into(), operation: Operation::NewBody, centred: false };
+        let kind = FeatureKind::Box {
+            corner,
+            length: "10".into(),
+            width: "10".into(),
+            height: "4".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
         let id = doc.add_feature(kind, None).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
     for k in 0..cuts {
         let corner = point_expr(Vec3::new(20.0 * k as f64 + 4.0, y + 4.0, -1.0));
-        let kind = FeatureKind::Box { corner, length: "2".into(), width: "2".into(), height: "6".into(), operation: Operation::Cut, centred: false };
+        let kind = FeatureKind::Box {
+            corner,
+            length: "2".into(),
+            width: "2".into(),
+            height: "6".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
         let id = doc.add_feature(kind, None).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
@@ -1720,6 +2263,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
     block(&mut doc, "A", Vec3::new(-10.0, -5.0, 0.0), [20.0, 10.0, 10.0]);
     block(&mut doc, "B", Vec3::new(-10.0, 20.0, 0.0), [20.0, 10.0, 10.0]);
     let kind = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(10.0, 5.0, 5.0))],
         radius: "1".into(),
         body: None,
@@ -1752,6 +2296,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
     block(&mut doc, "A", Vec3::new(-10.0, -5.0, 0.0), [20.0, 10.0, 10.0]);
     block(&mut doc, "B", Vec3::new(-10.0, 20.0, 0.0), [20.0, 10.0, 10.0]);
     let kind = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(10.0, 25.0, 10.0))],
         radius: "2".into(),
         body: Some("B".into()),
@@ -1818,6 +2363,7 @@ fn a_join_into_the_only_body_makes_no_contact_test() {
         height: "4".into(),
         operation: Operation::Join,
         centred: false,
+        turn: None,
     };
     let mut doc = Document::new("one block");
     block(&mut doc, "A", Vec3::new(-10.0, -5.0, 0.0), [20.0, 10.0, 10.0]);
@@ -1935,7 +2481,8 @@ fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copie
                 axis: solidcraft_geom::UnitVec3::Z,
                 start: 0.0,
                 end: 4.0,
-                form: Default::default(),
+                series: crate::thread_forms::default_series(),
+                class: None,
                 hand: Default::default(),
                 starts: 1,
             });
@@ -2016,6 +2563,7 @@ fn block(doc: &mut Document, name: &str, corner: Vec3, size: [f64; 3]) {
                 height: size[2].to_string().into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -2080,6 +2628,7 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     assert_eq!(cut_work(&mut doc, along).cut, 1);
     // A dome: a sphere's cap rising 10 mm above the circle it stands on. A thin tool drilled into
@@ -2094,6 +2643,7 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
         height: "40".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     doc.add_feature(below, None).unwrap();
     let mut model = Model::new();
@@ -2140,19 +2690,24 @@ fn marking(p: Vec3) -> FeatureKind {
         face: FacePick(p),
         designation: Some("M6".into()),
         length: None,
+        offset: None,
         modeled: false,
         from: None,
         up_to: None,
-        form: Default::default(),
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: crate::thread_forms::ThreadHand::Right,
         starts: 1,
         ease_out: None,
+        to_bottom: false,
         tip: Default::default(),
         chamfer_angle: None,
         chamfer_depth: None,
         steep_flank: Default::default(),
         continuous_flanks: false,
         old_auto_size: false,
+        face_as_drawn: false,
+        series_from_designation: false,
         additional_faces: Vec::new(),
         target_bodies: Vec::new(),
         single_face_selection: false,
@@ -2215,6 +2770,8 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2223,6 +2780,10 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: solidcraft_sketch::PatternAlignment::Right,
                     alignment2: Default::default(),
                     reversed: false,
@@ -2233,11 +2794,14 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                     extent2: None,
                     copy_at_end1: false,
                     copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
                 },
                 bodies: Vec::new(),
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                join: false,
             },
             None,
         )
@@ -2271,6 +2835,8 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2279,6 +2845,10 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: solidcraft_sketch::PatternAlignment::Right,
                     alignment2: Default::default(),
                     reversed: false,
@@ -2289,11 +2859,14 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                     extent2: None,
                     copy_at_end1: false,
                     copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
                 },
                 bodies: Vec::new(),
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                join: false,
             },
             None,
         )
@@ -2308,6 +2881,190 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let body = &result.state.body("Part").unwrap().body;
     assert!(!super::checked_thread_output(body), "the pattern's receipt ends with its scope");
     kernel::check_kept(body).unwrap();
+}
+
+/// Different points on the same cylindrical interval create just one marking.
+fn tapped_plate() -> Document {
+    let mut doc = Document::new("tapped plate");
+    block(&mut doc, "Plate", Vec3::ZERO, [90.0, 30.0, 10.0]);
+    doc
+}
+
+/// Centres of the seed and its three +X copies on the top face.
+fn tapped_spots() -> [Vec3; 4] {
+    [10.0, 30.0, 50.0, 70.0].map(|x| Vec3::new(x, 10.0, 10.0))
+}
+
+/// An M8 hole at `at`, drilled 8 mm deep at d - P = 6.75 mm, the metric tap drill this test was
+/// written with (within M8's drills, 6.647 to 6.8 mm). `modelled` cuts the groove (thread depth
+/// 6 mm); otherwise the hole is the same drill with no thread.
+fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
+    let diameter = "6.75".to_string();
+    FeatureKind::Hole {
+        position: FacePick(at),
+        at: None,
+        direction: crate::dir_expr(-Vec3::Z),
+        diameter: diameter.into(),
+        depth: Some("8".into()),
+        hole: HoleKind::default(),
+        points: None,
+        auto_thread_diameter: false,
+        saved_drill_for: None,
+        thread: modelled.then(|| "M8".into()),
+        thread_depth: modelled.then(|| "6".into()),
+        hand: crate::thread_forms::ThreadHand::Right,
+        thread_class: None,
+        modeled: modelled,
+        ease_out: None,
+        face_as_drawn: false,
+        to: None,
+        references: Vec::new(),
+        old_surface_start: false,
+        mirror_outward: false,
+        measure_from: Default::default(),
+        hardware: None,
+        from_position: false,
+        position_in_component: false,
+        far: None,
+    }
+}
+
+/// Rectangular pattern of `feature` only: +X, four instances, 20 mm apart.
+fn pattern_along_x(feature: u64) -> FeatureKind {
+    FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: vec![FeatureId(feature)],
+        pattern: PatternKind::Rectangular {
+            reference1: None,
+            reference2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
+            dir1: Dir(Vec3::X),
+            count1: "4".into(),
+            spacing1: "20".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
+        join: false,
+    }
+}
+
+fn built(doc: &Document) -> Model {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results);
+    model
+}
+
+/// Every modelled copy of a tapped hole on one plate shares one thread boolean.
+#[test]
+fn a_pattern_of_modelled_tapped_holes_cuts_each_body_once() {
+    let mut doc = tapped_plate();
+    let hole = doc.add_feature(m8_hole(Vec3::new(10.0, 10.0, 10.0), true), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.result(hole).unwrap().error, None);
+    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(pattern).unwrap().error, None);
+    let grooved = volume(&model, "Plate");
+    let mut plain = tapped_plate();
+    for at in tapped_spots() {
+        plain.add_feature(m8_hole(at, false), None).unwrap();
+    }
+    let plain = volume(&built(&plain), "Plate");
+    assert!(plain - grooved >= 1.0, "grooves remove material the plain bores do not: plain {plain}, grooved {grooved}");
+    assert_eq!(work.thread_cuts, 1, "every copy on one body shares one cut, got {}", work.thread_cuts);
+}
+
+/// The patterned plate matches four separate modelled holes at the same spots.
+#[test]
+fn a_pattern_of_modelled_tapped_holes_matches_separate_holes() {
+    let mut patterned = tapped_plate();
+    let hole = patterned.add_feature(m8_hole(Vec3::new(10.0, 10.0, 10.0), true), None).unwrap();
+    patterned.add_feature(pattern_along_x(hole), None).unwrap();
+    let patterned = built(&patterned);
+    let mut separate = tapped_plate();
+    for at in tapped_spots() {
+        separate.add_feature(m8_hole(at, true), None).unwrap();
+    }
+    let separate = built(&separate);
+    let (patterned_volume, separate_volume) = (volume(&patterned, "Plate"), volume(&separate, "Plate"));
+    let scale = patterned_volume.abs().max(separate_volume.abs());
+    assert!((patterned_volume - separate_volume).abs() < 1e-6 * scale, "{patterned_volume} vs {separate_volume}");
+}
+
+/// The tapped plate with a plain 4 mm hole through it at each of [`tapped_spots`].
+fn holed_plate() -> Document {
+    let mut doc = tapped_plate();
+    for at in tapped_spots() {
+        doc.add_feature(cutter(Vec3::new(at.x, at.y, -1.0), 2.0, 12.0), None).unwrap();
+    }
+    doc
+}
+
+/// A modelled M4x0.7 Thread feature on the walls of the holes at `spots`, its grooves' flanks
+/// `continuous` (as a new one is made) or a face each turn.
+fn m4_thread_on(spots: &[Vec3], continuous: bool) -> FeatureKind {
+    let mut walls = spots.iter().map(|at| FacePick(Vec3::new(at.x + 2.0, at.y, 5.0)));
+    let mut kind = marking(walls.next().unwrap().0);
+    if let FeatureKind::Thread { designation, modeled, continuous_flanks, additional_faces, .. } = &mut kind {
+        *designation = Some("M4x0.7".into());
+        *modeled = true;
+        *continuous_flanks = continuous;
+        *additional_faces = walls.collect();
+    }
+    kind
+}
+
+/// A modelled Thread feature on holes lying apart sets every wall to size, then cuts their
+/// grooves once, as a pattern of tapped holes does: each wall set on a body that already had the
+/// earlier grooves made the feature's time grow with the square of its faces.
+#[test]
+fn a_modelled_thread_on_holes_apart_cuts_their_grooves_once() {
+    for continuous in [true, false] {
+        let mut doc = holed_plate();
+        let (work, _) = marking_work(&mut doc, m4_thread_on(&tapped_spots(), continuous));
+        assert_eq!(work.thread_cuts, 1, "continuous flanks {continuous}: every wall on one body shares one cut, got {}", work.thread_cuts);
+        assert_eq!(work.thread_face_moves, 1, "continuous flanks {continuous}: every wall is set in one face move, got {}", work.thread_face_moves);
+    }
+}
+
+/// The holes threaded by one feature match the same holes threaded one feature each, with either
+/// flank style.
+#[test]
+fn a_modelled_thread_on_holes_apart_matches_one_thread_per_hole() {
+    for continuous in [true, false] {
+        let mut together = holed_plate();
+        together.add_feature(m4_thread_on(&tapped_spots(), continuous), None).unwrap();
+        let together = built(&together);
+        let mut one_each = holed_plate();
+        for at in tapped_spots() {
+            one_each.add_feature(m4_thread_on(&[at], continuous), None).unwrap();
+        }
+        let one_each = built(&one_each);
+        let (together_volume, one_each_volume) = (volume(&together, "Plate"), volume(&one_each, "Plate"));
+        let scale = together_volume.abs().max(one_each_volume.abs());
+        assert!((together_volume - one_each_volume).abs() < 1e-6 * scale, "continuous flanks {continuous}: {together_volume} vs {one_each_volume}");
+    }
 }
 
 /// Different points on the same cylindrical interval create just one marking.
@@ -2427,7 +3184,10 @@ fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
             .record()
             .faces
             .iter()
-            .filter(|f| f.nurbs.is_none() && matches!(f.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }))
+            .filter(|f| {
+                matches!(f.surface, Surface::Sweep { .. })
+                    || (f.nurbs.is_none() && matches!(f.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }))
+            })
             .count();
         if continuous_flanks {
             assert_eq!(flanks, 8, "two whole flank faces on each of the four shafts");
@@ -2760,7 +3520,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
     let hole = FeatureKind::Hole {
         position: FacePick(Vec3::new(30.0, 30.0, 12.0)),
         at: None,
-        direction: Dir(-Vec3::Z),
+        direction: crate::dir_expr(-Vec3::Z),
         diameter: "5".into(),
         depth: Some("10".into()),
         hole: HoleKind::default(),
@@ -2771,9 +3531,18 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         thread_class: None,
         modeled: false,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
+        measure_from: Default::default(),
+        auto_thread_diameter: false,
+        saved_drill_for: None,
+        hardware: None,
+        from_position: false,
+        position_in_component: false,
+        far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
     assert_eq!(work.cylinder_search, 1, "only the plate is searched");
@@ -2904,7 +3673,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
     let hole = FeatureKind::Hole {
         position: FacePick(Vec3::new(30.0, 30.0, 12.0)),
         at: None,
-        direction: Dir(-Vec3::Z),
+        direction: crate::dir_expr(-Vec3::Z),
         diameter: "5".into(),
         depth: Some("10".into()),
         hole: HoleKind::default(),
@@ -2915,9 +3684,18 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         thread_class: None,
         modeled: false,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
+        measure_from: Default::default(),
+        auto_thread_diameter: false,
+        saved_drill_for: None,
+        hardware: None,
+        from_position: false,
+        position_in_component: false,
+        far: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
     assert_eq!(work.tapped_wall, 3, "Plate, Below and Grazing are read");
@@ -3001,6 +3779,13 @@ fn a_flange_lays_its_sheet_out_once() {
         corner_relief_shape: None,
         corner_relief: None,
         height_from: None,
+        bend_relief_shape: None,
+        corners: Vec::new(),
+        offset: None,
+        start_setback: None,
+        end_setback: None,
+        start_extension: None,
+        end_extension: None,
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -3102,6 +3887,46 @@ fn the_copies_that_remove_no_material_are_tested_in_one_boolean() {
 }
 
 #[test]
+fn skipped_pattern_copies_do_not_count_as_cuts_that_remove_no_material() {
+    for omitted in [vec![2, 4], vec![1, 2, 3, 4, 5], Vec::new()] {
+        let mut doc = Document::new("skipped repeated holes");
+        disc_with_hole_pattern(&mut doc, 20.0, 6);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let before = disc_volume(&model);
+        let hole = doc.features.iter().find(|f| f.name == "Hole").unwrap().id;
+        let again = hole_pattern(&mut doc, hole, 6);
+        let FeatureKind::Pattern { pattern: PatternKind::Circular { skip_members, .. }, .. } = &mut doc.feature_mut(again).unwrap().kind else {
+            panic!("a circular pattern");
+        };
+        *skip_members = omitted
+            .iter()
+            .map(|&copy| {
+                PatternMember(
+                    PatternAddress::Steps(vec![PatternStep(FeatureId::DANGLING, copy, 0)]),
+                    FeatureId(hole),
+                    PatternMemberKey::Stable(PatternMemberIdentity::Single),
+                )
+            })
+            .collect();
+
+        let work = counted(|| model.evaluate(&doc));
+        let result = model.result(again).unwrap();
+        assert!(result.error.is_none(), "{omitted:?}: {result:?}");
+        let retained = 5 - omitted.len();
+        if retained == 0 {
+            assert!(result.warning.is_none(), "{result:?}");
+        } else {
+            let want = format!("{retained} of {retained} cut copies remove no material");
+            assert!(result.warning.as_deref().is_some_and(|w| w.starts_with(&want)), "{omitted:?}: {result:?}");
+        }
+        // The spaced copies' cut history certifies the misses without a separate intersection.
+        assert_eq!(work.miss_intersects, 0, "{omitted:?}: {work:?}");
+        assert!((disc_volume(&model) - before).abs() < 1e-6, "repeated cuts leave the plate unchanged");
+    }
+}
+
+#[test]
 fn copies_of_a_hole_that_come_close_are_cut_one_by_one() {
     // At 8.5 mm radius, 16 copies of a 3.5 mm hole overlap their neighbours: they are not apart,
     // and each is cut on its own, as before.
@@ -3167,6 +3992,7 @@ fn plate_cut_by_squares(n: usize, shells: usize) -> (f64, usize, Option<String>)
         height: "3".into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     doc.add_feature(kind, Some("Plate")).unwrap();
     let mut sk = Sketch::new();
@@ -3211,9 +4037,9 @@ fn profiles_apart_past_one_tools_shells_cut_in_groups() {
 }
 
 #[test]
-fn more_profiles_apart_than_one_record_holds_join_into_several_tools() {
-    // 1100 boxes apart, each one shell: more than one body's record takes, so they come out as
-    // two tools, each of at most that many shells, together all the boxes' faces.
+fn more_profiles_apart_than_one_tool_holds_join_into_several_tools() {
+    // 1100 boxes apart, each one shell: more than one tool of profiles apart holds, so they come
+    // out as two tools, each of at most that many shells, together all the boxes' faces.
     let tools: Vec<crate::lineage::Traced> = (0..1100)
         .map(|i| {
             let (x, y) = (3.0 * (i % 40) as f64, 3.0 * (i / 40) as f64);
@@ -3221,8 +4047,10 @@ fn more_profiles_apart_than_one_record_holds_join_into_several_tools() {
         })
         .collect();
     let bodies: Vec<kernel::Body> = tools.iter().map(|t| t.body.clone()).collect();
-    let one = kernel::join_apart(&bodies).map(|_| ()).map_err(|e| e.to_string());
-    assert!(one.as_ref().is_err_and(|e| e.contains("shell count")), "{one:?}");
+    // The kernel builds a body of all 1,100 apart shells: the cap of 1,024 shells holds a record
+    // that comes from outside the kernel, not one the kernel builds itself (#23997).
+    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.record().shells.len()));
+    assert_eq!(one, Ok(Some(1100)));
     let joined = super::join_apart_tools(tools).unwrap();
     let shells: Vec<usize> = joined.iter().map(|t| t.body.record().shells.len()).collect();
     assert_eq!(shells, vec![550, 550]);
@@ -3482,6 +4310,51 @@ fn copies_of_a_plain_hole_move_its_tools_and_a_drill_point_drills_each() {
     assert_eq!(work.hole_tools, 90, "{work:?}");
 }
 
+/// A 200 x 100 x 1 plate with a 2 mm through hole at (4, 4) in a `count1` x `count2` grid on a
+/// 6 mm pitch: the plate's volume, the holes' and the work.
+fn plate_with_hole_pattern(count1: usize, count2: usize) -> (f64, f64, Counts) {
+    let mut doc = Document::new("vents");
+    let plate: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "box", "corner": [0, 0, 0], "length": "200", "width": "100", "height": "1",
+    }))
+    .unwrap();
+    doc.add_feature(plate, Some("Plate")).unwrap();
+    let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [4, 4, 1], "direction": [0, 0, -1], "diameter": "2",
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole, Some("Hole")).unwrap();
+    let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern", "features": [hole],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": count1.to_string(), "spacing1": "6",
+            "dir2": [0, 1, 0], "count2": count2.to_string(), "spacing2": "6"},
+    }))
+    .unwrap();
+    doc.add_feature(pattern, Some("Vents")).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    (disc_volume(&model), std::f64::consts::PI, work)
+}
+
+/// 512 identical through holes from a feature pattern of one hole (#261): each copy was cut into
+/// an ever more complex plate, so 128 took 30 s and 512 did not finish in 150 s. The copies are
+/// apart, so they are joined into tools of at most [`super::MAX_JOINED_TOOLS`] pieces and the
+/// plate is cut once for each tool: the 127 copies of a 16 x 8 grid in 4 cuts and the 511 of a
+/// 32 x 16 grid in 16, four times the cuts for four times the copies (a cut for each copy would
+/// be 127 and 511). Counted, not timed (#14587): each of those cuts still works on the whole
+/// plate, so their time grows with the holes cut before them, and a load on the machine moves
+/// the ratio of two times past any limit that still tells a cut a copy from a cut a tool.
+#[test]
+fn a_pattern_of_512_holes_cuts_the_plate_once_for_each_joined_tool() {
+    for (count1, count2, cuts) in [(16, 8, 4), (32, 16, 16)] {
+        let (v, hole, work) = plate_with_hole_pattern(count1, count2);
+        let n = (count1 * count2) as f64;
+        assert!((v - (20_000.0 - n * hole)).abs() < 1e-6 * n * hole, "{n} holes: {v}");
+        assert_eq!((work.cut_tools, work.miss_intersects), (cuts, 0), "{n} holes: {work:?}");
+    }
+}
+
 /// A copy of a hole with material just above its spot, which is cut out of its tools there, has
 /// its own tools built: the moved tools of a copy in the clear would cut that material (#7942).
 #[test]
@@ -3512,6 +4385,8 @@ fn a_hole_copy_under_material_builds_its_own_tools() {
     assert_eq!(volumes.len(), 2, "{volumes:?}");
     assert!((volumes[0] - 400.0).abs() < 1e-6, "{volumes:?}");
     assert!((volumes[1] - (20_000.0 - 90.0 * hole)).abs() < 1e-6 * hole, "{volumes:?}");
+    // Each block piece already lies in the full-width run-on of the first tool.
+    assert_eq!(work.run_on_probes, 0, "{work:?}");
     // The three copies under the block build theirs, and so does a copy in the clear after one.
     assert!(work.hole_tools > 4 && work.hole_tools < 90, "{work:?}");
 }
@@ -3791,6 +4666,7 @@ fn an_ambiguous_target_is_refused_before_a_sheet_is_machined() {
                 height: "2".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -3806,6 +4682,7 @@ fn an_ambiguous_target_is_refused_before_a_sheet_is_machined() {
                 height: "20".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -3839,6 +4716,81 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     assert!(near.is_empty());
 }
 
+#[test]
+fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
+    for placed in [false, true] {
+        let mut doc = Document::new("Form support naming");
+        let author = if placed {
+            let component = doc.add_component(Some("Author"), 0).unwrap();
+            place(&mut doc, component, rigid(Vec3::new(80.0, 20.0, 5.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+            component
+        } else {
+            0
+        };
+        let mut state = ModelState::default();
+        let support = kernel::box_solid(Vec3::new(78.0, 17.0, 0.0), Vec3::new(88.0, 27.0, 2.0)).unwrap();
+        state.bodies.push(ModelBody::new("Support".into(), support, 100));
+        let framed = crate::eval::state_in_frame(&doc, &state, author).unwrap();
+        let body = framed.body("Support").unwrap();
+        let top = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        let (profile, cage) = forms::Profile::seed(body, top, [2, 2], 0).unwrap();
+        let forms::SupportRef::Face { name, .. } = &profile.source else {
+            panic!("face support");
+        };
+        let expected = name.clone();
+        let distractor = ModelBody::new("Flush unrelated".into(), body.body.clone(), 200);
+        drop(framed);
+        doc.body_components.insert("Flush unrelated".into(), author);
+        state.bodies.insert(0, distractor);
+        let kind = FeatureKind::Form {
+            definition: Box::new(forms::Definition {
+                cage,
+                parameters: Default::default(),
+                profile: Some(Box::new(profile)),
+                imported: None,
+                pipe: None,
+                matching: None,
+                placement: Default::default(),
+                symmetry: None,
+                hierarchy: None,
+            }),
+            tolerance: "0.01 mm".into(),
+            operation: Operation::NewBody,
+            targets: vec![],
+        };
+        assert_eq!(face_point_names(&doc, &state, &kind, author).unwrap(), vec![expected]);
+        state.bodies.retain(|body| body.name != "Support");
+        assert_eq!(
+            face_point_names(&doc, &state, &kind, author).unwrap(),
+            vec![String::new()],
+            "a missing support must not fall through to the flush body"
+        );
+    }
+}
+
+/// A cover can shorten the run-on below a nearer piece. The hole still checks whether its
+/// shortened tool reaches the piece before subtracting it.
+#[test]
+fn a_shortened_run_on_checks_its_first_piece() {
+    let mut state = ModelState::default();
+    for (name, low, high) in [("Plate", -5.0, 0.0), ("Near", 0.15, 0.18), ("Cover", 0.25, 0.5)] {
+        let body = kernel::box_solid(Vec3::new(-50.0, -50.0, low), Vec3::new(50.0, 50.0, high)).unwrap();
+        state.bodies.push(ModelBody::new(name.into(), body, 0));
+    }
+    let vals = Default::default();
+    let depth = Some("2".into());
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false).unwrap();
+    assert!((reach.top - 0.125).abs() < 1e-6);
+    assert_eq!(reach.above.len(), 1);
+    let work = counted(|| {
+        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach).unwrap();
+        let volume = kernel::measure(&tools[0].0.body).unwrap().volume;
+        let expected = std::f64::consts::PI * 1.5_f64.powi(2) * (2.0 + reach.top);
+        assert!((volume - expected).abs() < 1e-6, "{volume}");
+    });
+    assert_eq!(work.run_on_probes, 1);
+}
+
 /// `n` boxes of 2 x 2 x 2 in a row, `pitch` from one to the next, joined into the first by one
 /// Combine: the model, and the Combine.
 fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
@@ -3852,6 +4804,7 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
             height: "2".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         made.push(doc.add_feature(kind, None).unwrap());
     }
@@ -3866,6 +4819,11 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
                 tools: tools.iter().map(|t| t.clone().into()).collect(),
                 operation: Operation::Join,
                 keep_tools: false,
+                offset: None,
+                offset_edges: OffsetEdges::Sharp,
+                offset_faces: Vec::new(),
+                offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -3880,7 +4838,11 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
 #[test]
 fn a_join_of_bodies_that_are_all_apart_runs_no_union() {
     let (model, combine, work) = boxes_joined(12, 5.0);
-    assert!(model.result(combine).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.result(combine));
+    assert!(
+        model.result(combine).is_some_and(|r| r.error.is_none() && r.warning.as_deref().is_some_and(|w| w.contains("keeps the 12 separate pieces"))),
+        "{:?}",
+        model.result(combine)
+    );
     assert_eq!(work.joined_apart, 1, "{work:?}");
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
@@ -3890,12 +4852,86 @@ fn a_join_of_bodies_that_are_all_apart_runs_no_union() {
 
     // Each box overlaps the next by half: the kernel's union makes them one piece.
     let (model, combine, work) = boxes_joined(4, 1.0);
-    assert!(model.result(combine).is_some_and(|r| r.error.is_none()), "{:?}", model.result(combine));
+    assert!(model.result(combine).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.result(combine));
     assert_eq!(work.joined_apart, 0, "{work:?}");
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
     assert_eq!(st.bodies[0].body.lumps().unwrap().len(), 1);
     assert!((kernel::measure(&st.bodies[0].body).unwrap().volume - 20.0).abs() < 1e-9);
+}
+
+/// Multi-target joins and `Touching::Separate` keep exact results when AABB prefiltering and mesh
+/// caching skip meshing disjoint pairs.
+#[test]
+fn multi_target_join_and_separate_touching_preserve_exact_results() {
+    let mut doc = Document::new("multi-target join");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(50.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "C", Vec3::new(100.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    // Boss on B joins B only; A and C stay untouched.
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(52.0, 2.0, 10.0)),
+            length: "4".into(),
+            width: "4".into(),
+            height: "5".into(),
+            operation: Operation::Join,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    // Boss bridging B and C merges B and C into one body while A stays separate.
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(58.0, 2.0, 2.0)),
+            length: "44".into(),
+            width: "4".into(),
+            height: "4".into(),
+            operation: Operation::Join,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().bodies.len(), 2);
+    assert!((volume(&model, "A") - 1000.0).abs() < 1e-6);
+    // B (1000) + boss (80) + C (1000) + bridge (44*4*4 = 704) - 2 overlaps (2*4*4 = 32 each)
+    let expected_bc = 1000.0 + 80.0 + 1000.0 + 704.0 - 64.0;
+    assert!((volume(&model, "B") - expected_bc).abs() < 1e-6, "{} vs {expected_bc}", volume(&model, "B"));
+}
+
+/// A single multi-tool join that warms a target's contact-mesh cache, bridges two targets while a
+/// third stays live, and then joins a later tool touching only the new bridge geometry must
+/// invalidate the remade target's cache so the later tool joins the remade target rather than
+/// missing it and falling back to the first live target.
+#[test]
+fn multi_target_join_invalidates_target_mesh_cache_after_bridge() {
+    let mut doc = Document::new("multi-tool bridge cache invalidation");
+    // Put C first in `live` so a stale cache on A would cause tool 3 to miss A and fall back to C.
+    block(&mut doc, "C", Vec3::new(100.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(20.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    // One multi-tool extrude (3 profiles in order):
+    // 1. (1..5, 1..5): touches A only -> warms `target_meshes["A"]`
+    // 2. (8..22, 1..5): bridges A and B while C stays live -> remakes A, invalidating its cache
+    // 3. (13..17, 5..9): lies strictly in the gap x=13..17 between original A (x<=10) and B
+    //    (x>=20), touching only the bridge from tool 2 along y=5.
+    join_rects(&mut doc, &[(1.0, 1.0, 4.0, 4.0), (8.0, 1.0, 14.0, 4.0), (13.0, 5.0, 4.0, 4.0)], 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().bodies.len(), 2);
+    assert!((volume(&model, "C") - 1000.0).abs() < 1e-6, "tool 3 must not fall back to C: {}", volume(&model, "C"));
+    // A (1000) + B (1000) + gap span of bridge (10*4*10 = 400) + tool 3 (4*4*10 = 160);
+    // tool 1 lies inside A and the bridge ends overlap A and B.
+    let expected_a = 1000.0 + 1000.0 + 400.0 + 160.0;
+    assert!((volume(&model, "A") - expected_a).abs() < 1e-6, "{} vs {expected_a}", volume(&model, "A"));
 }
 
 /// When an import's background checks end having healed a part, the model takes the healed
@@ -3977,9 +5013,57 @@ fn an_imports_healed_parts_replace_its_bodies_once_its_checks_end() {
     assert_eq!(fingerprints(&other), before);
 }
 
-/// #17708 review: the evaluation that brings an import's healed parts in reads the file again,
-/// and that read's checks heal it again. When they end with the heals the model already has,
-/// the import is not news: the window is told of the heal once, and nothing goes stale.
+/// The evaluation that brings a large import's healed parts in takes them from the read the
+/// import made, without reading the file again: the model holds the read until what its check
+/// found is settled. Read again, a 240 MB assembly was parsed, converted and checked a second
+/// time on the window thread while the first read's bodies were still shown, and the system
+/// killed the app for its memory. Once a check ends with nothing to bring in, the read is let go.
+#[test]
+fn an_imports_healed_parts_come_from_the_read_it_made() {
+    // the heal preference held on for the whole test, on its thread
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = placed_imports(1);
+    // Larger than the cache of recent reads keeps once nothing uses them (1 MB), as such a file is.
+    let FeatureKind::Import { step, .. } = &mut doc.features[0].kind else { panic!("import fixture") };
+    *step = step.replacen("DATA;", &format!("DATA;\n/* {} */", "x".repeat(2 << 20)), 1).into();
+    let import = doc.features[0].id;
+    let mut model = Model::new();
+    let read_run = {
+        // The check of the read still runs after the import shows, as a large file's does.
+        let _open = kernel::ImportChecks::hold_open_for_tests();
+        model.evaluate(&doc);
+        let run = model.result(import).and_then(|r| r.import_report.clone()).expect("the read's report").checks.clone();
+        assert!(run.is_running(), "the check runs on after the import");
+        assert!(model.holds_import_read(import), "the model holds the read while its check runs");
+        // The check ends having healed the first part.
+        let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+        let n = healed.face_count();
+        let checks = kernel::ImportChecks::ended_for_tests(
+            Vec::new(),
+            vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+        );
+        let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+        r.import_report =
+            Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+        assert!(model.settle_import_checks(), "the heal is owed");
+        assert!(model.holds_import_read(import), "held for the evaluation that brings the heal in");
+        model.evaluate(&doc);
+        let mut volumes: Vec<f64> = model.state().bodies.iter().map(|b| b.body.volume_at(1e-6).unwrap().round()).collect();
+        volumes.sort_by(f64::total_cmp);
+        assert_eq!(volumes, [27.0, 125.0], "the healed part replaces the file's");
+        let now = model.result(import).and_then(|r| r.import_report.clone()).expect("the report").checks.clone();
+        assert!(now == run, "the healed parts came from the read the import made: the file was not read again");
+        run
+    };
+    // The read's check ends (its boxes pass): nothing more to bring in, so the read is let go.
+    assert!(read_run.wait().is_some());
+    assert!(!model.settle_import_checks());
+    assert!(!model.holds_import_read(import), "let go once its check is settled");
+}
+
+/// #17708 review: when the checks of the import's read end with the heals the model already has
+/// (a file read again, whose checks heal it again), the import is not news: the window is told
+/// of the heal once, and nothing goes stale.
 #[test]
 fn a_heal_the_next_read_finds_again_is_told_once() {
     // the heal preference held on for the whole test, on its thread
@@ -4058,6 +5142,79 @@ fn a_save_while_an_import_is_checked_keeps_no_model_and_does_not_wait() {
     assert_eq!(feature["warning"], serde_json::json!(crate::eval::import_warning(&["fails SMLib's check"])));
     assert_eq!(feature["import_report"]["issues"][0]["detail"], "fails SMLib's check", "kept with what the check found");
     assert_eq!(saved.records, model.saved(&doc).unwrap().records, "as a save that waited keeps it");
+}
+
+/// The operations panel's Cancel of an import's check: its run ends stopped, nothing it found
+/// is kept (the import stays as read, and is checked again when it is evaluated), and it is not
+/// shown as a warning or a repair.
+#[test]
+fn a_cancelled_import_check_keeps_nothing_it_found() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let end = model.running_import_check_for_tests(import);
+    let (id, checks) = model.running_import_checks().next().expect("the check is an operation");
+    assert_eq!(id, import);
+    assert!(checks.progress().is_some(), "the operations panel has its progress");
+    assert!(model.cancel_import_check(import));
+    assert!(checks.cancelling(), "the row says it is stopping");
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::NeedsRepair,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "would need repair".into(),
+    };
+    end(vec![issue]);
+    assert!(!model.checking_imports());
+    model.settle_import_checks();
+    let r = model.result(import).expect("the import is still there");
+    assert!(r.import_report.as_ref().is_none_or(|i| i.issues.is_empty()), "nothing it found is kept: {:?}", r.import_report);
+    assert!(r.warning.as_deref().is_none_or(|w| !w.contains("would need repair")), "{:?}", r.warning);
+    assert!(r.stale, "the import is evaluated again, so a replacement check runs");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+}
+
+/// A feature-check batch that ends within a second never shows an operations row, so a short
+/// check after an edit does not flash over the view.
+#[test]
+fn a_short_feature_check_does_not_show_a_row() {
+    let mut doc = Document::new("short feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let end = model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    assert!(model.checking_features(), "the check runs");
+    assert!(model.running_feature_checks().is_none(), "under a second: no row");
+    assert!(model.cancel_feature_checks(), "the batch can still be cancelled");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    drop(end);
+}
+
+/// The operations panel's Cancel of the SMLib checks of the last features' bodies: the batch
+/// stops, its held results are dropped, and the features are marked stale to be checked again,
+/// so no model is kept until then.
+#[test]
+fn a_cancelled_feature_check_marks_the_features_stale_and_keeps_no_model() {
+    let mut doc = Document::new("cancelled feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(!model.checking_features(), "the evaluation waited for its check");
+    let end = model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
+    let progress = model.running_feature_checks().expect("the check is an operation");
+    assert_eq!((progress.done, progress.total, progress.cancelling), (0, 1, false));
+    assert!(model.cancel_feature_checks());
+    assert!(model.running_feature_checks().expect("still running").cancelling, "the row says it is stopping");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    assert!(model.is_stale(), "the feature is checked again");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+    drop(end);
 }
 
 /// #20633: a window is woken once when an import's check of its parts ends, and not at all while
@@ -4177,6 +5334,111 @@ fn a_heal_that_ends_after_the_preference_turned_off_leaves_no_healed_note() {
     assert!(model.results.iter().all(|r| r.stale), "the import and what follows it are stale");
 }
 
+/// An import whose background check healed a part keeps its model cache across save and open:
+/// the heal digest travels in the saved manifest, `Model::adopt` restores it so the cached healed
+/// bodies are accepted without re-importing, later edits after the import reuse it, saving again
+/// keeps the cache, and turning off the heal preference or re-evaluating the import itself drops
+/// the digest cleanly.
+#[test]
+fn a_healed_import_keeps_its_model_cache_across_save_and_open() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = placed_imports(1);
+    let sketch = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let unhealed_fp = model.result(import).unwrap().fingerprint;
+
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::Repaired,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "healed SMLib's check failures".into(),
+    };
+    let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let healed_vol = healed.volume_at(1e-6).unwrap();
+    let n = healed.face_count();
+    let checks = kernel::ImportChecks::ended_for_tests(
+        vec![issue],
+        vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+    );
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+
+    // Before settling the new heal, saving reports why it skips the cache.
+    assert!(model.cache_skip_reason(&doc).is_some_and(|r| r.contains("healed after evaluation")), "{:?}", model.cache_skip_reason(&doc));
+    assert!(model.saved_if_checked(&doc).is_none());
+
+    // Settle the heal and evaluate so the model carries the healed body.
+    assert!(model.settle_import_checks_under(true));
+    model.evaluate(&doc);
+    // That evaluation reads the import again with its heal, which starts a fresh SMLib check of
+    // its parts on a kernel thread; a save keeps no model while one runs (#20133). Wait for it
+    // to end, as a save once the check ends would.
+    for r in &model.results {
+        if let Some(report) = &r.import_report {
+            report.checks.wait();
+        }
+    }
+    assert!(!model.checking_imports());
+    assert!(model.has_import_heals());
+    assert!(model.cache_skip_reason(&doc).is_none(), "{:?}", model.cache_skip_reason(&doc));
+    let healed_fp = model.result(import).unwrap().fingerprint;
+    assert_ne!(healed_fp, unhealed_fp);
+    assert!((model.state().bodies[0].body.volume_at(1e-6).unwrap() - healed_vol).abs() < 1e-6);
+
+    // First save + adopt: the cache is written and adopted with the healed body.
+    let saved = model.saved_if_checked(&doc).expect("healed import keeps its model cache");
+    assert!(saved.records.get("import_heals").is_some());
+    // Thinning the cache preserves `import_heals` so adopting a thinned cache still succeeds.
+    let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1)]).collect();
+    let (thinned, _, _) = saved.thinned(&pieces, usize::MAX).expect("thinning succeeds");
+    assert_eq!(thinned.records.get("import_heals"), saved.records.get("import_heals"));
+    assert!(Model::adopt(&doc, &thinned).is_ok(), "adopt accepts thinned healed import cache");
+    let mut adopted = Model::adopt(&doc, &saved).expect("adopt accepts healed import cache");
+    assert!(adopted.is_current(&doc));
+    assert!(adopted.has_import_heals());
+    assert!((adopted.state().bodies[0].body.volume_at(1e-6).unwrap() - healed_vol).abs() < 1e-6);
+
+    // Editing a feature after the import reuses the adopted healed import without re-evaluating it.
+    let _ = sketch;
+    doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(20.0, 2.0)), None).unwrap();
+    adopted.evaluate(&doc);
+    assert_eq!(adopted.last_recomputed, 1, "only the new feature should evaluate");
+    assert_eq!(adopted.result(import).unwrap().fingerprint, healed_fp);
+    assert!((adopted.state().bodies[0].body.volume_at(1e-6).unwrap() - healed_vol).abs() < 1e-6);
+
+    // Saving a second time from the adopted model keeps the cache too.
+    let saved_again = adopted.saved_if_checked(&doc).expect("second save keeps the model cache");
+    let mut adopted_again = Model::adopt(&doc, &saved_again).expect("second adopt succeeds");
+    assert!(adopted_again.is_current(&doc));
+
+    // Inserting an unrelated feature before the import reuses the healed import from the change
+    // cache without re-importing it.
+    let mut before_doc = doc.clone();
+    let early = line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(5.0, 5.0));
+    before_doc.add_feature(early, None).unwrap();
+    let last = before_doc.features.pop().unwrap();
+    before_doc.features.insert(0, last);
+    adopted_again.evaluate(&before_doc);
+    assert!(adopted_again.has_import_heals(), "change-cache hit keeps the healed import");
+    assert!((adopted_again.state().bodies[0].body.volume_at(1e-6).unwrap() - healed_vol).abs() < 1e-6);
+
+    // If the import itself must actually be re-evaluated (cache miss), the digest-only heal
+    // entry is dropped so it evaluates cleanly with the unhealed fingerprint.
+    adopted_again.no_cache = true;
+    adopted_again.evaluate(&doc);
+    assert!(!adopted_again.has_import_heals(), "digest-only heal dropped on re-evaluation");
+    assert_eq!(adopted_again.result(import).unwrap().fingerprint, unhealed_fp);
+
+    // Turning off the tolerance heal preference invalidates the adopted healed model.
+    let _off = kernel::heal_preference_for_tests(false);
+    assert!(!adopted.is_current(&doc));
+}
+
 /// A cut measures the tight box of its tool, and the body's only when the box can show
 /// the tool apart of it (#18821): the kernel takes minutes to work out the tight box of
 /// a body with many faces (347 s for the cup of the report), against 30 s for the cut
@@ -4194,6 +5456,7 @@ fn a_cut_measures_the_tight_box_of_its_tool_only() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     let cut = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -4218,6 +5481,7 @@ fn a_cut_measures_the_tight_box_of_its_tool_only() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     let cut = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -4242,6 +5506,7 @@ fn a_cut_measures_the_tight_box_of_its_tool_only() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     let cut = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -4285,6 +5550,7 @@ fn every_edge(body: &kernel::Body) -> Vec<Vec3> {
 fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) -> u64 {
     let edges = every_edge(body);
     let kind = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: edges.into_iter().map(Position).collect(),
         radius: radius.into(),
         body: None,
@@ -4299,24 +5565,94 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
     doc.add_feature(kind, None).unwrap()
 }
 
+/// With "Certify geometry" off a refused feature is run again certified, and that run's refusal
+/// is the one reported. A live preview shows the fast run's refusal instead (T-4536: the second
+/// run doubled every refused preview, on every edge picked and every radius typed), and keeps it
+/// out of the cache its copies share, so the feature's OK on the design still runs it certified.
+/// The round is the one of [`a_refused_round_that_names_no_radius_to_try_does_not_search_for_one`].
+#[test]
+fn a_preview_shows_the_fast_refusal_and_leaves_the_certified_run_to_ok() {
+    kernel::rigor::following_designs(|| {
+        let mut doc = Document::new("ball-trimmed block");
+        block(&mut doc, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
+        let ball = FeatureKind::Sphere { center: point_expr(Vec3::new(0.0, 0.0, 12.5)), radius: "35.75".into(), operation: Operation::Intersect };
+        doc.add_feature(ball, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let top = [Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: top.into_iter().map(Position).collect(),
+            radius: "5".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        // The preview, on a copy sharing the model's cache: the fast run alone.
+        let mut preview = model.clone();
+        preview.set_preview(true);
+        let work = counted(|| preview.evaluate(&doc));
+        let error = preview.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        assert_eq!(work.blends, 1, "the preview runs the round once: {work:?}");
+        // OK: not taken from the preview's cache, the fast run and the certified run.
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        assert_eq!(work.blends, 2, "OK runs the refused round again certified: {work:?}");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with
 /// a hole through each axis, a 2 mm round of every edge) those ten blends of the forty-one edges
-/// took 77 s, fifteen times the blend that failed, and they found nothing: the round fails at
-/// any radius there.
+/// took 77 s, fifteen times the blend that failed, and they found nothing. That round now builds
+/// ([`the_round_of_every_edge_of_a_cube_holed_along_each_axis_builds`]); the refusal here is
+/// one the kernel still cannot size.
 #[test]
 fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
-    // The design of #4282 at a third of its size (the round and the holes keep their
-    // proportions): a cube with a hole through each axis, a round of every one of its edges.
-    // The kernel refuses the radius and cannot size the refusal.
-    let mut doc = Document::new("holed cube");
-    holed_cube(&mut doc, 10.0, 10.0 / 3.0);
+    // A 60 x 40 x 25 block cut down to a ball of radius 35.75 about (0, 0, 12.5), and a 5 mm
+    // round of its four top edges (solidcore-ops'
+    // `rounds_whose_rails_cross_past_their_edges_ends_on_a_sphere_are_mitred`).
+    // The top face is the rectangle less its corners outside the circle of radius
+    // rho = sqrt(35.75^2 - 12.5^2) = 33.49, so the four edges end on the ball and share no
+    // corner. Past their ends the rails of two neighbouring rounds run on as the lines
+    // x = 30 - r and y = 20 - r and cross on the top face while (30 - r)^2 + (20 - r)^2 < rho^2,
+    // above r = 25 - sqrt(625 - (1300 - rho^2) / 2) = 1.850. Since #22798 the mitre handles that
+    // crossing: such rounds are built in turns and meet in the conic where their cylinders
+    // cross, so 2 mm builds (59677.698 mm^3). At 5 mm the mitred body exists too (the same
+    // section integral gives 58861.194 mm^3), but the kernel cannot build it: its turns are
+    // refused, and the round is refused as having no room, without naming a radius that fits.
+    let mut doc = Document::new("ball-trimmed block");
+    block(&mut doc, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
+    let ball = FeatureKind::Sphere { center: point_expr(Vec3::new(0.0, 0.0, 12.5)), radius: "35.75".into(), operation: Operation::Intersect };
+    doc.add_feature(ball, None).unwrap();
     let mut model = Model::new();
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
-    let body = model.state().bodies[0].body.clone();
-    let fillet = round_of_every_edge(&mut doc, &body, &format!("{} mm", 2.0 / 3.0));
+    let top = [Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
+    let kind = FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: top.into_iter().map(Position).collect(),
+        radius: "5".into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: true,
+        edge_radii: Vec::new(),
+    };
+    let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
     let r = model.result(fillet);
     let error = r.and_then(|r| r.error.clone()).unwrap_or_default();
@@ -4326,13 +5662,46 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
     assert_eq!(work.fit_searches, 0, "{work:?}");
 }
 
-/// A round the kernel refuses naming the radius that fits still searches for it: the search is
-/// guided by that radius and settles in two or three blends, and the refusal names the largest
-/// radius that fits.
+/// The design of #4282 at a third of its size: a 10 mm cube with a hole of radius 5/3 through
+/// its centre along each axis, and a round R = 2/3 of every one of its edges. The round builds
+/// one valid body (the kernel refused it without a radius to try until #21715: rail ends whose
+/// feet straddle a hole's seam at the three-hole corners), and it removes the volume derived here:
+/// - 11.04862 for the 12 cube edges with their 8 corners, exact: the cube less the rounded box
+///   of b = a - 2R, a^3 - (b^3 + 6 b^2 R + 3 pi b R^2 + 4/3 pi R^3).
+/// - 6.52825 for the 6 hole rims, exact: each a quarter-torus spandrel by Pappus, the area
+///   R^2 (1 - pi/4) about the hole's axis at r + R (10 - 3 pi) / (12 - 3 pi).
+/// - 2.15652 for the 12 edges where two holes meet, approximate: R^2 (tan(t/2) - t/2) along each
+///   2.840 mm edge, the angle t between the walls going from 90 to 60 degrees, the walls taken as
+///   flat and the three-hole corners left out.
+///
+/// Together 19.73339. The tolerance, 0.02 mm3, is about 1% of the approximate 2.157: the kernel's
+/// 19.72604 is 0.0073 below the sum.
+#[test]
+fn the_round_of_every_edge_of_a_cube_holed_along_each_axis_builds() {
+    let mut doc = Document::new("holed cube");
+    holed_cube(&mut doc, 10.0, 10.0 / 3.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    let body = model.state().bodies[0].body.clone();
+    let before = kernel::measure(&body).unwrap().volume;
+    let fillet = round_of_every_edge(&mut doc, &body, &format!("{} mm", 2.0 / 3.0));
+    model.evaluate(&doc);
+    assert_eq!(model.result(fillet).and_then(|r| r.error.clone()), None);
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let rounded = &st.bodies[0].body;
+    kernel::check_kept(rounded).unwrap();
+    let removed = before - kernel::measure(rounded).unwrap().volume;
+    assert!((removed - 19.73339).abs() < 0.02, "{removed}");
+}
+
+/// A round the kernel refuses naming SMLib's largest fitting radius reports that size directly
+/// without searching by retrying builds (#10849), and applying that reported radius builds.
 #[test]
 fn a_refused_round_that_names_a_radius_to_try_searches_for_it() {
-    // A 10 mm box with a 6 mm round of all its edges: the radius is too large and the kernel
-    // names the largest that fits (4.99 mm).
+    // A 10 mm box with a 6 mm round of all its edges: the radius is too large and SMLib
+    // names the largest that fits (5 mm less its open margin, ~4.99 mm) without retrying builds.
     let mut doc = Document::new("a box");
     block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
     let mut model = Model::new();
@@ -4343,17 +5712,26 @@ fn a_refused_round_that_names_a_radius_to_try_searches_for_it() {
     let r = model.result(fillet);
     let error = r.and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
-    // The blend that was refused, and the search for the radius that fits.
+    let Some(kernel::BlendFit::Radius(fit)) = r.and_then(FeatureResult::largest_fit) else {
+        panic!("expected a fitting radius in refusal: {error}");
+    };
+    assert!(fit > 4.9 && fit <= 5.0, "unexpected fit size {fit}: {error}");
+    // One refused blend and zero iterative fit searches.
     assert_eq!(work.blends, 1, "{work:?}");
-    assert_eq!(work.fit_searches, 1, "{work:?}");
+    assert_eq!(work.fit_searches, 0, "{work:?}");
+    // Applying SMLib's reported fitting radius succeeds cleanly.
+    if let FeatureKind::Fillet { radius, .. } = &mut doc.feature_mut(fillet).unwrap().kind {
+        *radius = format!("{fit} mm").into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.result(fillet).and_then(|r| r.error.clone()), None);
 }
 
 /// A round refused because it would cut through a thin wall into the hollow behind it names
-/// the radius at which it opens, so the document still searches for the largest radius that
-/// fits and names it (the kernel rig's 1668 case). A 104 x 64 x 42 box hollowed 2 mm from the
-/// inside, open at the bottom: an R7 round of the outer top edge at (32, 42) has its centre at
-/// (32 - r, 42 - r), and its arc uncovers the hollow's corner (30, 40) where sqrt2 (r - 2) = r,
-/// r = 4 + 2 sqrt2 = 6.8284; the search builds 6.828.
+/// the radius at which it opens directly without searching (#10849; the kernel rig's 1668 case).
+/// A 104 x 64 x 42 box hollowed 2 mm from the inside, open at the bottom: an R7 round of the
+/// outer top edge at (32, 42) has its centre at (32 - r, 42 - r), and its arc uncovers the
+/// hollow's corner (30, 40) where sqrt2 (r - 2) = r, r = 4 + 2 sqrt2 = 6.828427.
 #[test]
 fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     let mut doc = Document::new("thin wall");
@@ -4365,12 +5743,14 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         height: "41".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     doc.add_feature(hollow, None).unwrap();
     let mut model = Model::new();
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
     let kind = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(0.0, 32.0, 42.0))],
         radius: "7".into(),
         body: None,
@@ -4386,9 +5766,9 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     let work = counted(|| model.evaluate(&doc));
     let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("into the hollow at (0.000, 30.000, 40.000) and open the part"), "{error}");
-    assert!(error.contains("the largest radius that fits is 6.828 mm"), "{error}");
+    assert!(error.contains("the largest radius that fits is 6.828"), "{error}");
     assert_eq!(work.blends, 1, "{work:?}");
-    assert_eq!(work.fit_searches, 1, "{work:?}");
+    assert_eq!(work.fit_searches, 0, "{work:?}");
 }
 
 /// Whether a pattern's copies take material is read from the cut's own history first (#18396):
@@ -4447,6 +5827,7 @@ fn a_copy_that_takes_a_whole_piece_of_a_body_is_not_a_miss() {
         height: size.to_string().into(),
         operation,
         centred: false,
+        turn: None,
     };
     let mut doc = Document::new("two pieces");
     doc.add_feature(block(Vec3::ZERO, 10.0, Operation::NewBody), Some("A")).unwrap();
@@ -4496,4 +5877,6344 @@ fn a_pattern_knows_its_copies_beside_the_body_took_no_material() {
     assert!(result.error.is_none(), "{result:?}");
     assert!(result.warning.as_deref().is_some_and(|w| w.starts_with("9 of 9 cut copies remove no material")), "{result:?}");
     assert_eq!((work.classifications, work.miss_intersects), (0, 0), "{work:?}");
+}
+
+/// #611: a parameter rename keeps the results only when they are the ones evaluating `previous`
+/// gives: a `previous` that builds something else (a literal that differs) is refused, and the
+/// model is left as it was.
+#[test]
+fn a_parameter_rename_keeps_no_results_evaluated_for_another_design() {
+    let mut doc = Document::default();
+    doc.set_param("w", "2", None, None).unwrap();
+    let feature = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "w".into(),
+                width: "3".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let shown = model.results.iter().map(|r| r.fingerprint).collect::<Vec<_>>();
+    let mut other = doc.clone();
+    let FeatureKind::Box { height, .. } = &mut other.feature_mut(feature).unwrap().kind else { panic!("box") };
+    *height = "5".into();
+    let mut renamed = other.clone();
+    renamed.rename_param("w", "v").unwrap();
+    assert_eq!(renamed.param_rename_from(&other), Some(("w".into(), "v".into())));
+    assert!(!model.rename_param(&other, &renamed, "w", "v"), "the results are not the 2 x 3 x 5 box's");
+    assert_eq!(model.results.iter().map(|r| r.fingerprint).collect::<Vec<_>>(), shown, "the model is left as it was");
+    // The design the results were evaluated for is renamed without evaluating.
+    let mut same = doc.clone();
+    same.rename_param("w", "v").unwrap();
+    assert!(model.rename_param(&doc, &same, "w", "v"));
+    model.evaluate(&same);
+    assert_eq!(model.last_recomputed, 0);
+}
+
+/// Add a sketch on XY with disjoint rectangles `(x, y, w, h)` and extrude all of them to `height`
+/// with `Operation::Join`.
+fn join_rects(doc: &mut Document, rects: &[(f64, f64, f64, f64)], height: f64) -> u64 {
+    let mut sk = Sketch::new();
+    for &(x, y, w, h) in rects {
+        let pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(px, py)| sk.add_point(Vec2::new(px, py), None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(pts[k], pts[(k + 1) % 4], None).unwrap();
+        }
+    }
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    let kind = FeatureKind::Extrude {
+        thin: None,
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: serde_json::from_value(serde_json::json!({"distance": height.to_string()})).unwrap(),
+        operation: Operation::Join,
+        targets: Vec::new(),
+    };
+    doc.add_feature(kind, None).unwrap()
+}
+
+/// Multi-target join batches all tools hitting each target into one kernel union per target,
+/// preserving body names, exact volumes, and exact traced face lineage.
+#[test]
+fn multi_target_join_batches_tools_per_target() {
+    let mut doc = Document::new("multi-target batch");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [40.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(0.0, 30.0, 0.0), [40.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+
+    // Three bosses on A and three bosses on B in one feature: 6 tools across 2 targets.
+    let rects =
+        [(2.0, 3.0, 4.0, 4.0), (14.0, 3.0, 4.0, 4.0), (26.0, 3.0, 4.0, 4.0), (2.0, 33.0, 4.0, 4.0), (14.0, 33.0, 4.0, 4.0), (26.0, 33.0, 4.0, 4.0)];
+    let extrude = join_rects(&mut doc, &rects, 14.0);
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(extrude).is_some_and(|r| r.error.is_none()), "{:?}", model.result(extrude));
+    assert_eq!(work.join_unions, 2, "one batched union per target: {work:?}");
+    assert!(work.contact_tests > 0, "{work:?}");
+
+    let st = model.state();
+    let names: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, vec!["A", "B"]);
+    assert!((volume(&model, "A") - 4192.0).abs() < 1e-6, "{}", volume(&model, "A"));
+    assert!((volume(&model, "B") - 4192.0).abs() < 1e-6, "{}", volume(&model, "B"));
+    for b in &st.bodies {
+        assert!((0..b.body.face_count()).all(|i| crate::naming::face_name_exact(b, i)), "exact lineage lost on {}", b.name);
+    }
+}
+
+/// A bridging tool meeting two or more targets merges them in one batched union call, preserving
+/// exact volume, thread re-attribution, and face lineage; a chain of overlapping tools in one
+/// feature also bridges targets cleanly.
+#[test]
+fn multi_target_join_batches_bridging_tool_with_threads_and_lineage() {
+    let mut doc = Document::new("bridge three targets");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [20.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(30.0, 0.0, 0.0), [20.0, 10.0, 10.0]);
+    block(&mut doc, "C", Vec3::new(60.0, 0.0, 0.0), [20.0, 10.0, 10.0]);
+    doc.add_feature(
+        FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(40.0, 5.0, 10.0)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "3".into(),
+            height: "6".into(),
+            operation: Operation::Join,
+            references: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    doc.add_feature(marking(Vec3::new(43.0, 5.0, 13.0)), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().threads.len(), 1);
+    assert_eq!(model.state().threads[0].body, "B");
+    let before_sum = volume(&model, "A") + volume(&model, "B") + volume(&model, "C");
+
+    // One bar spanning from A across B into C merges all three into A in one batched union.
+    let bridge = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(15.0, 2.0, 2.0)),
+                length: "50".into(),
+                width: "6".into(),
+                height: "6".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(bridge).is_some_and(|r| r.error.is_none()), "{:?}", model.result(bridge));
+    assert_eq!(work.join_unions, 1, "bridging A, B, and C must run one batched union: {work:?}");
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert_eq!(st.bodies[0].name, "A");
+    assert!((volume(&model, "A") - (before_sum + 720.0)).abs() < 1e-4, "{}", volume(&model, "A"));
+    assert_eq!(st.threads.len(), 1);
+    assert_eq!(st.threads[0].body, "A", "thread on absorbed B must move to A");
+    assert!((0..st.bodies[0].body.face_count()).all(|i| crate::naming::face_name_exact(&st.bodies[0], i)));
+
+    // A chain of two overlapping tools in one pattern feature: copy 1 extends A, copy 2 meets
+    // copy 1 and B (without touching A's base body), so both merge A and B into one body.
+    let mut doc = Document::new("chained bridge");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(26.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    let seed = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(8.0, 2.0, 2.0)),
+                length: "8".into(),
+                width: "6".into(),
+                height: "6".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern",
+        "features": [seed],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "3", "spacing1": "6"},
+    }))
+    .unwrap();
+    let pat = doc.add_feature(pattern, None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(pat).is_some_and(|r| r.error.is_none()), "{:?}", model.result(pat));
+    assert_eq!(work.join_unions, 1, "chained bridge merges A, queued copy, bridging copy, and B in one union: {work:?}");
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert_eq!(st.bodies[0].name, "A");
+    assert!((volume(&model, "A") - 2576.0).abs() < 1e-4, "{}", volume(&model, "A"));
+}
+
+/// Multi-target join fast-paths apart tools that miss every target via `union_all_apart`, and
+/// batches multiple tools hitting one target while keeping a sheet metal body's identity intact.
+#[test]
+fn multi_target_join_batches_same_target_apart_tools_and_keeps_sheet_identity() {
+    // Four apart bosses that miss both A and B fall back to A and join without any kernel union.
+    let mut doc = Document::new("apart fallback");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(0.0, 30.0, 0.0), [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+
+    let apart_rects = [(40.0, 0.0, 4.0, 4.0), (50.0, 0.0, 4.0, 4.0), (60.0, 0.0, 4.0, 4.0), (70.0, 0.0, 4.0, 4.0)];
+    let extrude = join_rects(&mut doc, &apart_rects, 4.0);
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(extrude).is_some_and(|r| r.error.is_none()), "{:?}", model.result(extrude));
+    assert_eq!(work.joined_apart, 1, "apart fallback tools must join without intersection work: {work:?}");
+    assert_eq!(work.join_unions, 0, "{work:?}");
+    let st = model.state();
+    assert_eq!(st.body("A").unwrap().body.lumps().unwrap().len(), 5);
+    assert!((volume(&model, "A") - 1256.0).abs() < 1e-6, "{}", volume(&model, "A"));
+    assert_eq!(st.body("B").unwrap().body.lumps().unwrap().len(), 1);
+    assert!((volume(&model, "B") - 1000.0).abs() < 1e-6, "{}", volume(&model, "B"));
+
+    // Sheet metal identity rule: multiple tools meeting A (including one reaching across a sheet
+    // metal body) batch into A without absorbing the sheet.
+    let mut doc = Document::new("sheet kept");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [20.0, 20.0, 10.0]);
+    flat_sheet(&mut doc, Vec2::new(25.0, 0.0), 20.0, 20.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let sheets = sheet_bodies(&model);
+    assert_eq!(sheets.len(), 1);
+    let sheet_name = sheets[0].clone();
+    let sheet_vol = volume(&model, &sheet_name);
+
+    let rects = [(2.0, 2.0, 4.0, 4.0), (10.0, 2.0, 4.0, 4.0), (18.0, 12.0, 10.0, 4.0)];
+    let extrude = join_rects(&mut doc, &rects, 14.0);
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(extrude).is_some_and(|r| r.error.is_none()), "{:?}", model.result(extrude));
+    assert_eq!(work.join_unions, 1, "all three tools joining A must batch into one union: {work:?}");
+    assert_eq!(sheet_bodies(&model), vec![sheet_name.clone()]);
+    assert_eq!(model.state().bodies.len(), 2);
+    assert!((volume(&model, "A") - 4608.0).abs() < 1e-4, "{}", volume(&model, "A"));
+    assert!((volume(&model, &sheet_name) - sheet_vol).abs() < 1e-6, "{}", volume(&model, &sheet_name));
+}
+
+/// Snapshot of a model's evaluated state for verifying cached incremental replay matches a cold
+/// `no_cache` evaluation identically (bodies, volume, exact bounds via `m.bbox`, face counts, face
+/// names, cosmetic threads, body counter, and resolved named face points).
+fn full_eval_snapshot(model: &Model) -> (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>) {
+    let st = model.state();
+    let bodies = st
+        .bodies
+        .iter()
+        .map(|b| {
+            let m = kernel::measure(&b.body).unwrap();
+            let vol = (m.volume * 1e6).round() as i64;
+            let bb = [
+                (m.bbox.min.x * 1e6).round() as i64,
+                (m.bbox.min.y * 1e6).round() as i64,
+                (m.bbox.min.z * 1e6).round() as i64,
+                (m.bbox.max.x * 1e6).round() as i64,
+                (m.bbox.max.y * 1e6).round() as i64,
+                (m.bbox.max.z * 1e6).round() as i64,
+            ];
+            (b.name.clone(), b.component, vol, bb, b.body.face_count(), (*crate::naming::face_names(b)).clone())
+        })
+        .collect();
+    let named_faces =
+        st.named_faces.iter().map(|(&id, pts)| (id, pts.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect())).collect();
+    (bodies, st.threads.clone(), st.body_counter, named_faces)
+}
+
+fn cold_model(doc: &Document) -> Model {
+    let mut fresh = Model::new();
+    fresh.no_cache = true;
+    fresh.evaluate(doc);
+    fresh
+}
+
+/// Editing, adding, or deleting an unrelated earlier component or body must skip recomputing
+/// downstream modeled threads — both grouped body-qualified threads with `face_names` and legacy
+/// threads without `target_bodies`, in-session and on the first edit after opening a saved design.
+/// Editing a threaded body or moving an unread body to overlap it must recompute cleanly and stay
+/// identical to a cold evaluation.
+#[test]
+fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
+    let mut doc = Document::new("modeled thread cache");
+    doc.set_param("A_h", "10 mm", None, None).unwrap();
+    doc.set_param("B_len", "4 mm", None, None).unwrap();
+
+    let comp_a = doc.add_component(Some("PartA"), 0).unwrap();
+    let box_a = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "A_h".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BlockA"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(box_a).unwrap();
+        f.component = comp_a;
+        f.body_names = vec!["BlockA".into()];
+    }
+
+    // Component B at x = 60..90: a plate with 4 M6 shafts and a grouped modeled Thread with
+    // explicit target_bodies and stored face_names.
+    let comp_b = doc.add_component(Some("PartB"), 0).unwrap();
+    let plate_b = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(60.0, -15.0, 0.0)),
+                length: "30".into(),
+                width: "30".into(),
+                height: "2".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("PlateB"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(plate_b).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["PlateB".into()];
+    }
+    let mut b_faces = Vec::new();
+    for (x, y) in [(67.0, -8.0), (83.0, -8.0), (67.0, 8.0), (83.0, 8.0)] {
+        let shaft = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::new(x, y, 2.0)),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "3".into(),
+                    height: "B_len".into(),
+                    operation: Operation::Join,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(shaft).unwrap().component = comp_b;
+        b_faces.push(FacePick(Vec3::new(x + 3.0, y, 5.0)));
+    }
+    let mut b_thread_kind = marking(b_faces.remove(0).0);
+    if let FeatureKind::Thread { additional_faces, modeled, designation, target_bodies, continuous_flanks, .. } = &mut b_thread_kind {
+        *additional_faces = b_faces;
+        *modeled = true;
+        *designation = Some("M6x0.75".into());
+        *target_bodies = vec!["PlateB".into(); 4];
+        *continuous_flanks = true;
+    }
+    // Capture face_names on PlateB before adding the thread, as the command does.
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    assert!(seed.results.iter().all(|r| r.error.is_none()), "{:?}", seed.results.iter().find(|r| r.error.is_some()));
+    let b_face_names = face_point_names(&doc, &seed.state(), &b_thread_kind, comp_b).unwrap();
+    assert!(b_face_names.iter().all(|n| !n.is_empty()), "{b_face_names:?}");
+    let thread_b = doc.add_feature(b_thread_kind, Some("ThreadB")).unwrap();
+    {
+        let f = doc.feature_mut(thread_b).unwrap();
+        f.component = comp_b;
+        f.face_names = b_face_names;
+    }
+
+    // Component C at x = 140..160: a single shaft with a legacy modeled Thread (empty target_bodies).
+    let comp_c = doc.add_component(Some("PartC"), 0).unwrap();
+    let shaft_c = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(150.0, 0.0, 0.0)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("ShaftC"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(shaft_c).unwrap();
+        f.component = comp_c;
+        f.body_names = vec!["ShaftC".into()];
+    }
+    let mut c_thread_kind = marking(Vec3::new(153.0, 0.0, 2.0));
+    if let FeatureKind::Thread { modeled, designation, continuous_flanks, .. } = &mut c_thread_kind {
+        *modeled = true;
+        *designation = Some("M6x0.75".into());
+        *continuous_flanks = true;
+    }
+    let thread_c = doc.add_feature(c_thread_kind, Some("ThreadC")).unwrap();
+    doc.feature_mut(thread_c).unwrap().component = comp_c;
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(initial.thread_cuts >= 2, "initial evaluation cuts both modeled threads: {initial:?}");
+
+    let saved = model.saved(&doc).unwrap();
+    let reopened = Model::adopt(&doc, &saved).unwrap();
+
+    // 1. Unrelated earlier edit (PartA height): only BlockA recomputes; zero thread cuts.
+    doc.set_param("A_h", "14 mm", None, None).unwrap();
+    let expected = full_eval_snapshot(&cold_model(&doc));
+    for (what, mut candidate) in [("in-session", model.clone()), ("opened", reopened)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert!(candidate.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(work.thread_cuts, 0, "{what}: unrelated edit must not recut threads: {work:?}");
+        assert_eq!(candidate.last_recomputed, 1, "{what}: only BlockA should recompute");
+        assert_eq!(full_eval_snapshot(&candidate), expected, "{what}: cached replay must match cold eval");
+    }
+    model.evaluate(&doc);
+
+    // 2. Deleting unrelated earlier PartA: zero features recomputed, zero thread cuts.
+    let mut without_a = doc.clone();
+    without_a.remove_component_tree(comp_a).unwrap();
+    let work = counted(|| model.evaluate(&without_a));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.thread_cuts, 0, "deleting PartA must not recut downstream threads: {work:?}");
+    assert_eq!(model.last_recomputed, 0, "deleting PartA must recompute zero features");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&without_a)));
+
+    // 3. Adding an unrelated earlier component before PartB & PartC: only the new box recomputes.
+    let mut with_d = without_a.clone();
+    let comp_d = with_d.add_component(Some("PartD"), 0).unwrap();
+    let box_d = with_d
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-80.0, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BlockD"),
+        )
+        .unwrap();
+    {
+        let f = with_d.feature_mut(box_d).unwrap();
+        f.component = comp_d;
+        f.body_names = vec!["BlockD".into()];
+    }
+    with_d.features.rotate_right(1);
+    let work = counted(|| model.evaluate(&with_d));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.thread_cuts, 0, "adding far PartD must not recut downstream threads: {work:?}");
+    assert_eq!(model.last_recomputed, 1, "only BlockD should recompute");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&with_d)));
+
+    // 4. Soundness: editing PartB's shaft height must recompute PartB's thread (while PartC stays cached).
+    let mut edited_b = doc.clone();
+    model.evaluate(&edited_b);
+    edited_b.set_param("B_len", "5 mm", None, None).unwrap();
+    let work = counted(|| model.evaluate(&edited_b));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.thread_cuts, 1, "only PartB's grouped thread should recut: {work:?}");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&edited_b)));
+
+    // 5. Soundness: adding an unread body overlapping PartB must invalidate PartB's geometric
+    //    face-naming clearance and match a cold evaluation identically.
+    let mut overlapping = doc.clone();
+    model.evaluate(&overlapping);
+    let comp_o = overlapping.add_component(Some("Overlap"), 0).unwrap();
+    let box_o = overlapping
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(62.0, -12.0, 0.0)),
+                length: "26".into(),
+                width: "24".into(),
+                height: "6".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("OverlapBlock"),
+        )
+        .unwrap();
+    {
+        let f = overlapping.feature_mut(box_o).unwrap();
+        f.component = comp_o;
+        f.body_names = vec!["OverlapBlock".into()];
+    }
+    overlapping.features.rotate_right(1);
+    let work = counted(|| model.evaluate(&overlapping));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.thread_cuts, 1, "overlapping unread body must invalidate PartB's thread clearance: {work:?}");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&overlapping)));
+}
+
+/// Cosmetic threads (both body-qualified with `face_names` and legacy) and patterns of cosmetic
+/// threads must stay cached across unrelated earlier edits and deletes — both in-session and after
+/// opening a saved design — while recomputing when an unrelated body moves into a legacy thread's
+/// cylinder reach.
+#[test]
+fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached() {
+    let mut doc = Document::new("cosmetic thread cache");
+    doc.set_param("A_x", "0 mm", None, None).unwrap();
+
+    let comp_a = doc.add_component(Some("PartA"), 0).unwrap();
+    let box_a = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: [Expr::from("A_x"), Expr::from("0"), Expr::from("0")],
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("PinA"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(box_a).unwrap();
+        f.component = comp_a;
+        f.body_names = vec!["PinA".into()];
+    }
+
+    // Component B at x = 60: plate with two bosses, a body-qualified cosmetic Thread on the first
+    // boss with stored face_names, and a rectangular Pattern copying that Thread onto the second.
+    let comp_b = doc.add_component(Some("PartB"), 0).unwrap();
+    let plate_b = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(50.0, -10.0, 0.0)),
+                length: "30".into(),
+                width: "20".into(),
+                height: "2".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("PlateB"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(plate_b).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["PlateB".into()];
+    }
+    for x in [58.0, 72.0] {
+        let boss = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::new(x, 0.0, 2.0)),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "3".into(),
+                    height: "6".into(),
+                    operation: Operation::Join,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(boss).unwrap().component = comp_b;
+    }
+    let mut b_thread_kind = marking(Vec3::new(61.0, 0.0, 5.0));
+    if let FeatureKind::Thread { target_bodies, .. } = &mut b_thread_kind {
+        *target_bodies = vec!["PlateB".into()];
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let b_face_names = face_point_names(&doc, &seed.state(), &b_thread_kind, comp_b).unwrap();
+    assert_eq!(b_face_names.len(), 1);
+    assert!(!b_face_names[0].is_empty());
+    let thread_b = doc.add_feature(b_thread_kind, Some("CosmeticB")).unwrap();
+    {
+        let f = doc.feature_mut(thread_b).unwrap();
+        f.component = comp_b;
+        f.face_names = b_face_names;
+    }
+    let pattern_b = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
+                features: vec![FeatureId(thread_b)],
+                pattern: PatternKind::Rectangular {
+                    reference1: None,
+                    reference2: None,
+                    dir1: Dir(Vec3::X),
+                    count1: "2".into(),
+                    spacing1: "14".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
+                    alignment: solidcraft_sketch::PatternAlignment::Right,
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    extent1: None,
+                    extent2: None,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: Vec::new(),
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+            },
+            Some("PatternB"),
+        )
+        .unwrap();
+    doc.feature_mut(pattern_b).unwrap().component = comp_b;
+
+    // Component C at x = 140: legacy cosmetic thread without target_bodies.
+    let comp_c = doc.add_component(Some("PartC"), 0).unwrap();
+    let pin_c = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(140.0, 0.0, 0.0)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("PinC"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(pin_c).unwrap();
+        f.component = comp_c;
+        f.body_names = vec!["PinC".into()];
+    }
+    let thread_c = doc.add_feature(marking(Vec3::new(143.0, 0.0, 4.0)), Some("CosmeticC")).unwrap();
+    doc.feature_mut(thread_c).unwrap().component = comp_c;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().threads.len(), 3);
+
+    let reopened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+
+    // 1. Editing PinA away from B & C: only PinA recomputes; zero cylinder searches.
+    doc.set_param("A_x", "5 mm", None, None).unwrap();
+    let expected = full_eval_snapshot(&cold_model(&doc));
+    for (what, mut candidate) in [("in-session", model.clone()), ("opened", reopened)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert!(candidate.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(work.cylinder_search, 0, "{what}: unrelated edit must skip cosmetic threads: {work:?}");
+        assert_eq!(candidate.last_recomputed, 1, "{what}: only PinA should recompute");
+        assert_eq!(full_eval_snapshot(&candidate), expected, "{what}");
+    }
+    model.evaluate(&doc);
+
+    // 2. Deleting PartA: zero features recomputed, all 3 cosmetic threads preserved identically.
+    let mut without_a = doc.clone();
+    without_a.remove_component_tree(comp_a).unwrap();
+    let work = counted(|| model.evaluate(&without_a));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.cylinder_search, 0, "{work:?}");
+    assert_eq!(model.last_recomputed, 0);
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&without_a)));
+
+    // 3. Soundness: moving PinA right onto Component C's legacy pick must invalidate CosmeticC.
+    doc.set_param("A_x", "140 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert!(model.last_recomputed >= 2, "PinA and legacy CosmeticC must recompute when PinA enters reach");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)));
+}
+
+/// Independent downstream Shell (with `face_names`), Scale, Mirror of bodies, OffsetFace (with
+/// `face_names`), Fillet, and Pattern of Extrude must stay cached across unrelated earlier edits
+/// and component deletes (in-session and after `Model::adopt`), and recompute when their own
+/// inputs change.
+#[test]
+fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_pattern_cached() {
+    let mut doc = Document::new("multi-feature independent cache");
+    doc.set_param("A_h", "10 mm", None, None).unwrap();
+    doc.set_param("B_w", "20 mm", None, None).unwrap();
+
+    let comp_a = doc.add_component(Some("PartA"), 0).unwrap();
+    let box_a = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "A_h".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BlockA"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(box_a).unwrap();
+        f.component = comp_a;
+        f.body_names = vec!["BlockA".into()];
+    }
+
+    // Component B at x = 40: box -> Shell (with face_names) -> Scale -> Mirror of body.
+    let comp_b = doc.add_component(Some("PartB"), 0).unwrap();
+    let box_b = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(40.0, 0.0, 0.0)),
+                length: "B_w".into(),
+                width: "20".into(),
+                height: "12".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BlockB"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(box_b).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["BlockB".into()];
+    }
+    let shell_kind = FeatureKind::Shell {
+        faces: vec![FacePick(Vec3::new(50.0, 10.0, 12.0))],
+        thickness: "2".into(),
+        body: Some("BlockB".into()),
+        direction: String::new(),
+        tangent_chain: false,
+    };
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let shell_names = face_point_names(&doc, &seed.state(), &shell_kind, comp_b).unwrap();
+    assert_eq!(shell_names.len(), 1);
+    assert!(!shell_names[0].is_empty());
+    let shell_b = doc.add_feature(shell_kind, Some("ShellB")).unwrap();
+    {
+        let f = doc.feature_mut(shell_b).unwrap();
+        f.component = comp_b;
+        f.face_names = shell_names;
+    }
+    let scale_b = doc
+        .add_feature(
+            FeatureKind::Scale {
+                bodies: vec!["BlockB".into()],
+                origin: Position(Vec3::ZERO),
+                about: Some(ScaleAbout::Centre),
+                factor: "1.1".into(),
+                factors: None,
+                keeps_thread_records: false,
+            },
+            Some("ScaleB"),
+        )
+        .unwrap();
+    doc.feature_mut(scale_b).unwrap().component = comp_b;
+    let mirror_b = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XZ".into() }), distance: "10 mm".into() },
+                bodies: vec!["BlockB".into()],
+                combine: false,
+                placements: Vec::new(),
+            },
+            Some("MirrorB"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(mirror_b).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["BlockB_Mirror".into()];
+    }
+
+    // Component C at x = 100: plate -> Sketch -> Extrude cut -> Pattern of Extrude -> OffsetFace
+    // (with face_names) -> Fillet.
+    let comp_c = doc.add_component(Some("PartC"), 0).unwrap();
+    let plate_c = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(100.0, 0.0, 0.0)),
+                length: "40".into(),
+                width: "20".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("PlateC"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(plate_c).unwrap();
+        f.component = comp_c;
+        f.body_names = vec!["PlateC".into()];
+    }
+    let mut sk = Sketch::new();
+    let p = [Vec2::new(106.0, 7.0), Vec2::new(112.0, 7.0), Vec2::new(112.0, 13.0), Vec2::new(106.0, 13.0)].map(|q| sk.add_point(q, None).unwrap());
+    for k in 0..4 {
+        sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+    }
+    let sketch_c = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("SketchC")).unwrap();
+    doc.feature_mut(sketch_c).unwrap().component = comp_c;
+    let cut_c = doc
+        .add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: SketchId(sketch_c),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+                operation: Operation::Cut,
+                targets: vec!["PlateC".into()],
+            },
+            Some("CutC"),
+        )
+        .unwrap();
+    doc.feature_mut(cut_c).unwrap().component = comp_c;
+    let pat_c = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
+                features: vec![FeatureId(cut_c)],
+                pattern: PatternKind::Rectangular {
+                    reference1: None,
+                    reference2: None,
+                    dir1: Dir(Vec3::X),
+                    count1: "2".into(),
+                    spacing1: "16".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
+                    alignment: solidcraft_sketch::PatternAlignment::Right,
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    extent1: None,
+                    extent2: None,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: Vec::new(),
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+            },
+            Some("PatternC"),
+        )
+        .unwrap();
+    doc.feature_mut(pat_c).unwrap().component = comp_c;
+    let offset_kind =
+        FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(140.0, 10.0, 4.0))], distance: "2".into(), body: Some("PlateC".into()) };
+    seed.evaluate(&doc);
+    let offset_names = face_point_names(&doc, &seed.state(), &offset_kind, comp_c).unwrap();
+    assert_eq!(offset_names.len(), 1);
+    assert!(!offset_names[0].is_empty());
+    let offset_c = doc.add_feature(offset_kind, Some("OffsetC")).unwrap();
+    {
+        let f = doc.feature_mut(offset_c).unwrap();
+        f.component = comp_c;
+        f.face_names = offset_names;
+    }
+    let fillet_c = doc
+        .add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![Position(Vec3::new(100.0, 10.0, 8.0))],
+                radius: "1".into(),
+                body: Some("PlateC".into()),
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            Some("FilletC"),
+        )
+        .unwrap();
+    doc.feature_mut(fillet_c).unwrap().component = comp_c;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+
+    let reopened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+
+    // 1. Unrelated edit to PartA: only BlockA recomputes; zero blends or downstream work.
+    doc.set_param("A_h", "16 mm", None, None).unwrap();
+    let expected = full_eval_snapshot(&cold_model(&doc));
+    for (what, mut candidate) in [("in-session", model.clone()), ("opened", reopened)] {
+        let work = counted(|| candidate.evaluate(&doc));
+        assert!(candidate.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(work.blends, 0, "{what}: unrelated edit must skip FilletC: {work:?}");
+        assert_eq!(candidate.last_recomputed, 1, "{what}: only BlockA should recompute");
+        assert_eq!(full_eval_snapshot(&candidate), expected, "{what}");
+    }
+    model.evaluate(&doc);
+
+    // 2. Deleting PartA: zero features recomputed across all of PartB and PartC.
+    let mut without_a = doc.clone();
+    without_a.remove_component_tree(comp_a).unwrap();
+    let work = counted(|| model.evaluate(&without_a));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.blends, 0, "{work:?}");
+    assert_eq!(model.last_recomputed, 0, "deleting PartA must recompute zero features");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&without_a)));
+
+    // 3. Soundness: editing PartB's width recomputes BlockB + ShellB + ScaleB + MirrorB (4
+    //    features) while leaving PartC's entire chain cached!
+    model.evaluate(&doc);
+    doc.set_param("B_w", "24 mm", None, None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.blends, 0, "editing PartB must keep PartC's Fillet cached: {work:?}");
+    assert_eq!(model.last_recomputed, 4, "BlockB, ShellB, ScaleB, MirrorB should recompute");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)));
+}
+
+/// Editing a sketch line referenced via `AxisRef::SketchLine` from another sketch (either in the
+/// same component or in another component) — or moving that other component — must invalidate both
+/// the dependent `Revolve` and a `Pattern` of that `Revolve`, while unrelated earlier edits still
+/// keep same-component `Revolve` and `Pattern` features cached.
+#[test]
+fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
+    let rect_sketch = |x0: f64, y0: f64, w: f64, h: f64| {
+        let mut sk = Sketch::new();
+        let p = [Vec2::new(x0, y0), Vec2::new(x0 + w, y0), Vec2::new(x0 + w, y0 + h), Vec2::new(x0, y0 + h)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        sk
+    };
+    let axis_sketch = |x: f64| {
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(x, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(x, 10.0), None).unwrap();
+        let line = sk.add_line_pts(a, b, None).unwrap();
+        let id = sk.curves[line].id.clone();
+        (sk, id)
+    };
+    let rect_pattern = |src: u64| FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: vec![FeatureId(src)],
+        pattern: PatternKind::Rectangular {
+            reference1: None,
+            reference2: None,
+            dir1: Dir(Vec3::Y),
+            count1: "2".into(),
+            spacing1: "12".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
+        join: false,
+    };
+
+    // 1. Same-component external axis sketch: unrelated edit stays cached; editing axis sketch
+    //    invalidates both Revolve and Pattern of Revolve.
+    let mut doc = Document::new("revolve same-component external axis");
+    doc.set_param("A_h", "10 mm", None, None).unwrap();
+    let comp_a = doc.add_component(Some("PartA"), 0).unwrap();
+    let box_a = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "A_h".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BlockA"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(box_a).unwrap();
+        f.component = comp_a;
+        f.body_names = vec!["BlockA".into()];
+    }
+
+    let comp_b = doc.add_component(Some("PartB"), 0).unwrap();
+    let (sk_axis_b, axis_b_curve) = axis_sketch(50.0);
+    let axis_b = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_axis_b }, Some("AxisB")).unwrap();
+    doc.feature_mut(axis_b).unwrap().component = comp_b;
+    let prof_b = doc
+        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: rect_sketch(60.0, 0.0, 4.0, 6.0) }, Some("ProfB"))
+        .unwrap();
+    doc.feature_mut(prof_b).unwrap().component = comp_b;
+    let rev_b = doc
+        .add_feature(
+            FeatureKind::Revolve {
+                sketch: SketchId(prof_b),
+                profiles: ProfileSel::All,
+                axis: AxisRef::SketchLine { curve: axis_b_curve, sketch: Some(axis_b) },
+                angle: "180 deg".into(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                angle2: None,
+                symmetric: false,
+                convention: Default::default(),
+                join_profile_arcs: false,
+                to: None,
+            },
+            Some("RevB"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(rev_b).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["RevB".into()];
+    }
+    let pat_b = doc.add_feature(rect_pattern(rev_b), Some("PatB")).unwrap();
+    {
+        let f = doc.feature_mut(pat_b).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["RevB_Copy".into()];
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)));
+
+    // Unrelated edit to PartA keeps RevolveB and PatB cached.
+    doc.set_param("A_h", "14 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(model.last_recomputed, 1, "only BlockA should recompute on unrelated edit");
+    let before_axis_edit = full_eval_snapshot(&model);
+    assert_eq!(before_axis_edit, full_eval_snapshot(&cold_model(&doc)));
+
+    // Moving the axis line in AxisB must invalidate both RevB and PatB.
+    if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(axis_b).unwrap().kind {
+        for pt in &mut sketch.points {
+            pt.pos.x -= 3.0;
+        }
+    }
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(model.last_recomputed >= 3, "AxisB, RevB, and PatB must recompute: {}", model.last_recomputed);
+    let after_axis_edit = full_eval_snapshot(&model);
+    assert_ne!(after_axis_edit, before_axis_edit, "moving external axis line must change revolved geometry");
+    assert_eq!(after_axis_edit, full_eval_snapshot(&cold_model(&doc)));
+
+    // 2. Cross-component external axis sketch: both editing the axis sketch and moving its owning
+    //    component must invalidate Revolve and Pattern of Revolve.
+    let mut doc = Document::new("revolve cross-component external axis");
+    let comp_axis = doc.add_component(Some("PartAxis"), 0).unwrap();
+    let (sk_axis_c, axis_c_curve) = axis_sketch(110.0);
+    let axis_c = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_axis_c }, Some("AxisC")).unwrap();
+    doc.feature_mut(axis_c).unwrap().component = comp_axis;
+
+    let comp_c = doc.add_component(Some("PartC"), 0).unwrap();
+    let prof_c = doc
+        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: rect_sketch(120.0, 0.0, 4.0, 6.0) }, Some("ProfC"))
+        .unwrap();
+    doc.feature_mut(prof_c).unwrap().component = comp_c;
+    let rev_c = doc
+        .add_feature(
+            FeatureKind::Revolve {
+                sketch: SketchId(prof_c),
+                profiles: ProfileSel::All,
+                axis: AxisRef::SketchLine { curve: axis_c_curve, sketch: Some(axis_c) },
+                angle: "180 deg".into(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                angle2: None,
+                symmetric: false,
+                convention: Default::default(),
+                join_profile_arcs: false,
+                to: None,
+            },
+            Some("RevC"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(rev_c).unwrap();
+        f.component = comp_c;
+        f.body_names = vec!["RevC".into()];
+    }
+    let pat_c = doc.add_feature(rect_pattern(rev_c), Some("PatC")).unwrap();
+    {
+        let f = doc.feature_mut(pat_c).unwrap();
+        f.component = comp_c;
+        f.body_names = vec!["RevC_Copy".into()];
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let initial_c = full_eval_snapshot(&model);
+    assert_eq!(initial_c, full_eval_snapshot(&cold_model(&doc)));
+
+    // Editing the axis line in another component invalidates both RevC and PatC.
+    if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(axis_c).unwrap().kind {
+        for pt in &mut sketch.points {
+            pt.pos.x -= 2.0;
+        }
+    }
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(model.last_recomputed >= 3, "AxisC, RevC, and PatC must recompute: {}", model.last_recomputed);
+    let edited_c = full_eval_snapshot(&model);
+    assert_ne!(edited_c, initial_c);
+    assert_eq!(edited_c, full_eval_snapshot(&cold_model(&doc)));
+
+    // Moving the component that owns AxisC also invalidates both RevC and PatC.
+    place(&mut doc, comp_axis, rigid(Vec3::new(-3.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(model.last_recomputed >= 2, "RevC and PatC must recompute when PartAxis moves: {}", model.last_recomputed);
+    let moved_c = full_eval_snapshot(&model);
+    assert_ne!(moved_c, edited_c);
+    assert_eq!(moved_c, full_eval_snapshot(&cold_model(&doc)));
+}
+
+/// A hollow rectangular tube (outer `w` x `h`, wall thickness `wall`, length `len`, centred on X
+/// and Y, standing on Z = 0..`h`), open at both X ends.
+fn hollow_tube(doc: &mut Document, len: f64, w: f64, h: f64, wall: f64) {
+    let outer = FeatureKind::Box {
+        corner: point_expr(Vec3::new(-len / 2.0, -w / 2.0, 0.0)),
+        length: len.to_string().into(),
+        width: w.to_string().into(),
+        height: h.to_string().into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(outer, Some("Tube")).unwrap();
+    let cavity = FeatureKind::Box {
+        corner: point_expr(Vec3::new(-len / 2.0 - 1.0, -w / 2.0 + wall, wall)),
+        length: (len + 2.0).to_string().into(),
+        width: (w - 2.0 * wall).to_string().into(),
+        height: (h - 2.0 * wall).to_string().into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(cavity, Some("Cavity")).unwrap();
+}
+
+/// A multi-point hole with 2..7 apart sketch points cuts all of them in one boolean without
+/// tessellating the body's display mesh, and leaves the same volume, faces and names as cutting
+/// them one by one.
+#[test]
+fn a_multi_point_hole_with_fewer_than_eight_points_cuts_at_once() {
+    let run = |limit: usize| {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
+        let mut doc = Document::new("six holes");
+        block(&mut doc, "Plate", Vec3::new(0.0, 0.0, 0.0), [100.0, 40.0, 4.0]);
+        let mut sk = Sketch::new();
+        let ids: Vec<String> = (0..6)
+            .map(|i| {
+                let idx = sk.add_point(Vec2::new(10.0 + 15.0 * i as f64, 20.0), None).unwrap();
+                sk.points[idx].id.clone()
+            })
+            .collect();
+        let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "4 mm".into() };
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+            "points": {"sketch": sketch, "ids": ids},
+        }))
+        .unwrap();
+        doc.add_feature(hole_kind, Some("Holes")).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let meshed = body.mesh.get().is_some();
+        let mut names = crate::naming::face_names(body).to_vec();
+        names.sort();
+        (disc_volume(&model), body.body.face_count(), names, work, meshed)
+    };
+    let (v_batch, f_batch, n_batch, w_batch, meshed) = run(super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq, _, _) = run(1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools), (1, 1), "{w_batch:?}");
+    assert!(!meshed, "multi-point hole on a planar face should not tessellate the display mesh");
+    let expected = 100.0 * 40.0 * 4.0 - 6.0 * std::f64::consts::PI * 2.5 * 2.5 * 4.0;
+    assert!((v_batch - expected).abs() < 1e-4 * expected, "{v_batch} vs {expected}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * expected, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// Mirroring many disjoint hole features onto the other half of a hollow tube batches all their
+/// mirrored cuts into one `apply_traced` call (one boolean for <= 32 tools) with zero display mesh
+/// tessellation and identical geometry and face names to cutting each hole one by one.
+#[test]
+fn mirroring_many_hole_features_batches_disjoint_cuts_and_keeps_names() {
+    let run = |limit: usize| {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
+        let mut doc = Document::new("mirrored tube holes");
+        hollow_tube(&mut doc, 300.0, 80.0, 100.0, 3.0);
+        let mut holes = Vec::new();
+        for i in 0..12 {
+            let x = 15.0 + 10.0 * i as f64;
+            let y = if i % 2 == 0 { -20.0 } else { 20.0 };
+            holes.push(doc.add_feature(hole(Vec3::new(x, y, 100.0), Vec3::new(0.0, 0.0, -1.0), 5.0), Some(&format!("H{i}"))).unwrap());
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        assert!(model.state().bodies[0].mesh.get().is_none(), "single holes on planar faces should not tessellate the display mesh");
+        let mirror = mirror_of(&mut doc, &holes, PlaneRef::Origin { name: "YZ".into() });
+        let work = counted(|| model.evaluate(&doc));
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let meshed = body.mesh.get().is_some();
+        let mut names = crate::naming::face_names(body).to_vec();
+        names.sort();
+        (mirror, disc_volume(&model), body.body.face_count(), names, work, meshed)
+    };
+    let (_, v_batch, f_batch, n_batch, w_batch, meshed) = run(super::MAX_JOINED_TOOLS);
+    let (_, v_seq, f_seq, n_seq, _, _) = run(1);
+    assert_eq!((w_batch.cut, w_batch.cut_tools, w_batch.miss_intersects), (1, 1, 0), "{w_batch:?}");
+    assert!(!meshed, "mirroring planar holes should not tessellate the display mesh");
+    let tube_v = 300.0 * (80.0 * 100.0 - 74.0 * 94.0);
+    let holes_v = 24.0 * std::f64::consts::PI * 2.5 * 2.5 * 6.0;
+    let expected = tube_v - holes_v;
+    assert!((v_batch - expected).abs() < 1e-4 * expected, "{v_batch} vs {expected}");
+    assert!((v_batch - v_seq).abs() < 1e-6 * expected, "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// Mirroring overlapping hole features flushes the pending cut batch before any overlapping hole
+/// so the geometry and face names stay identical to sequential execution.
+#[test]
+fn mirroring_overlapping_holes_flushes_and_matches_sequential_cut() {
+    let run = |limit: usize| {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
+        let mut doc = Document::new("overlapping mirror");
+        block(&mut doc, "Plate", Vec3::new(-60.0, -20.0, 0.0), [120.0, 40.0, 6.0]);
+        let h1 = doc.add_feature(hole(Vec3::new(20.0, 0.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 8.0), Some("H1")).unwrap();
+        // Overlaps H1 (centres 4 mm apart, radii 4 mm each).
+        let h2 = doc.add_feature(hole(Vec3::new(24.0, 0.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 8.0), Some("H2")).unwrap();
+        // Disjoint from both H1 and H2.
+        let h3 = doc.add_feature(hole(Vec3::new(45.0, 0.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 6.0), Some("H3")).unwrap();
+        mirror_of(&mut doc, &[h1, h2, h3], PlaneRef::Origin { name: "YZ".into() });
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        let body = &model.state().bodies[0];
+        let mut names = crate::naming::face_names(body).to_vec();
+        names.sort();
+        (disc_volume(&model), body.body.face_count(), names)
+    };
+    let (v_batch, f_batch, n_batch) = run(super::MAX_JOINED_TOOLS);
+    let (v_seq, f_seq, n_seq) = run(1);
+    assert!((v_batch - v_seq).abs() < 1e-6 * v_seq.max(1.0), "{v_batch} vs {v_seq}");
+    assert_eq!(f_batch, f_seq);
+    assert_eq!(n_batch, n_seq);
+}
+
+/// Mirroring disjoint cuts where one splits the target body falls back to sequential replay so
+/// split body names, piece order, volumes and face names match sequential execution identically.
+#[test]
+fn mirroring_cuts_that_split_a_body_matches_sequential_pieces_and_names() {
+    let run = |limit: usize| {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
+        let mut doc = Document::new("split mirror");
+        block(&mut doc, "Bar", Vec3::new(-60.0, 0.0, 0.0), [120.0, 10.0, 10.0]);
+        let slice = FeatureKind::Box {
+            corner: point_expr(Vec3::new(18.0, -1.0, -1.0)),
+            length: "4".into(),
+            width: "12".into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        let c1 = doc.add_feature(slice, Some("Slice")).unwrap();
+        let c2 = doc.add_feature(hole(Vec3::new(40.0, 5.0, 10.0), Vec3::new(0.0, 0.0, -1.0), 4.0), Some("Hole")).unwrap();
+        mirror_of(&mut doc, &[c1, c2], PlaneRef::Origin { name: "YZ".into() });
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let bodies: Vec<(String, f64, usize, Vec<String>)> = model
+            .state()
+            .bodies
+            .iter()
+            .map(|b| {
+                let mut names = crate::naming::face_names(b).to_vec();
+                names.sort();
+                (b.name.clone(), kernel::measure(&b.body).unwrap().volume, b.body.face_count(), names)
+            })
+            .collect();
+        bodies
+    };
+    let batch = run(super::MAX_JOINED_TOOLS);
+    let seq = run(1);
+    assert_eq!(batch.len(), 3, "{batch:?}");
+    assert_eq!(batch.len(), seq.len());
+    for (a, b) in batch.iter().zip(&seq) {
+        assert_eq!(a.0, b.0);
+        assert!((a.1 - b.1).abs() < 1e-6 * b.1.max(1.0), "{} vs {}", a.1, b.1);
+        assert_eq!(a.2, b.2);
+        assert_eq!(a.3, b.3);
+    }
+}
+
+/// Mirroring disjoint cuts where the first consumes the only target body falls back to sequential
+/// replay so the second cut reports the same "no body to cut or intersect" refusal as sequential.
+#[test]
+fn mirroring_cuts_that_consume_the_target_matches_sequential_refusal() {
+    let run = |limit: usize| {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
+        let mut doc = Document::new("consume mirror");
+        block(&mut doc, "Stub", Vec3::new(-25.0, 0.0, 0.0), [20.0, 10.0, 10.0]);
+        let cover = FeatureKind::Box {
+            corner: point_expr(Vec3::new(4.0, -1.0, -1.0)),
+            length: "22".into(),
+            width: "12".into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        let c1 = doc.add_feature(cover, Some("Cover")).unwrap();
+        let c2 = doc.add_feature(hole(Vec3::new(40.0, 5.0, 10.0), Vec3::new(0.0, 0.0, -1.0), 4.0), Some("Hole")).unwrap();
+        let mirror = mirror_of(&mut doc, &[c1, c2], PlaneRef::Origin { name: "YZ".into() });
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
+        model.result(mirror).and_then(|r| r.error.clone())
+    };
+    let err_batch = run(super::MAX_JOINED_TOOLS);
+    let err_seq = run(1);
+    assert!(err_batch.as_deref().is_some_and(|e| e.contains("no body to cut")), "{err_batch:?}");
+    assert_eq!(err_batch, err_seq);
+}
+
+/// Captured cross-component face anchors (`FaceAnchor::placement`), their `auto_face` border links,
+/// captured construction planes, and pinned sketch-to-sketch links (`Link::sketch_placements`) keep
+/// identical `placement_digest` values across rigid assembly motion, so driving a joint recomputes
+/// zero features on the stationary component while still invalidating broken occurrence paths and
+/// keeping legacy/root uncaptured anchors live.
+#[test]
+fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_motion() {
+    use solidcraft_sketch::{LinkKind, LinkSource, SketchPlacement};
+
+    let mut doc = Document::new("rigid assembly in-place references");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let mut extras = Vec::new();
+    for k in 0..4 {
+        let c = doc.add_component(Some(&format!("Hardware{k}")), 0).unwrap();
+        place(&mut doc, c, rigid(Vec3::new(100.0 + k as f64 * 20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.3));
+        let b = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "5".into(),
+                    width: "5".into(),
+                    height: "5".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("HardwareBox{k}")),
+            )
+            .unwrap();
+        doc.feature_mut(b).unwrap().component = c;
+        extras.push(c);
+    }
+    let housing_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-20.0, -20.0, 0.0)),
+                length: "40".into(),
+                width: "40".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("HousingBody"),
+        )
+        .unwrap();
+    doc.feature_mut(housing_box).unwrap().component = housing;
+    let cap_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-20.0, -20.0, 40.0)),
+                length: "40".into(),
+                width: "40".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("CapBody"),
+        )
+        .unwrap();
+    doc.feature_mut(cap_box).unwrap().component = cap;
+    let cap_sketch_id = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("CapSketch")).unwrap();
+    doc.feature_mut(cap_sketch_id).unwrap().component = cap;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let cap_body = state.bodies.iter().find(|b| b.feature == cap_box).unwrap();
+    let top_index =
+        cap_body.body.face_sources().unwrap().iter().position(|s| matches!(s, Some(kernel::FaceSource::Box { axis: 2, high: true, .. }))).unwrap();
+    let picked = cap_body.body.face_plane(top_index).unwrap();
+    let cap_path = doc.first_path(cap);
+    let housing_path = doc.first_path(housing);
+    let anchor = doc.capture_face_anchor(cap_body, top_index, &picked, &cap_path, housing, &housing_path).unwrap();
+    assert!(anchor.placement.is_some(), "cross-component anchor captures its placement");
+
+    // 1. In-place sketch on Cap's face with an auto_face border link.
+    let face_plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) };
+    let resolved = crate::project::resolve_anchored_face(&doc, &state, &picked, LinkKind::Project, &anchor).unwrap();
+    let mut face_sk = Sketch::new();
+    let p0 = face_sk.add_point(Vec2::new(-4.0, -4.0), None).unwrap();
+    let p1 = face_sk.add_point(Vec2::new(4.0, 4.0), None).unwrap();
+    face_sk.add_line_pts(p0, p1, None).unwrap();
+    let link_id = face_sk.add_link(LinkKind::Project, resolved.source, &resolved.geom).unwrap();
+    if let Some(link) = face_sk.links.iter_mut().find(|l| l.id == link_id) {
+        link.face_name = Some(anchor.target.name.clone());
+        link.auto_face = true;
+    }
+    let anchored_sketch = doc.add_feature(FeatureKind::Sketch { plane: face_plane.clone(), sketch: face_sk }, Some("AnchoredSketch")).unwrap();
+    doc.feature_mut(anchored_sketch).unwrap().component = housing;
+
+    // 2. In-place offset construction plane on Cap's face.
+    let offset_plane = PlaneRef::Offset { base: Box::new(face_plane), distance: "5 mm".into() };
+    let anchored_plane = doc.add_feature(FeatureKind::ConstructionPlane { plane: offset_plane }, Some("AnchoredPlane")).unwrap();
+    doc.feature_mut(anchored_plane).unwrap().component = housing;
+
+    // 3. In-place sketch projecting Cap's sketch with captured `sketch_placements`.
+    let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
+    let link_src = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
+    let resolved_curve = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &link_src).unwrap();
+    let mut linked_sk = Sketch::new();
+    let sk_link_id = linked_sk.add_link(LinkKind::Project, link_src, &resolved_curve.geom).unwrap();
+    if let Some(link) = linked_sk.links.iter_mut().find(|l| l.id == sk_link_id) {
+        link.sketch_placements.push(SketchPlacement { sketch: cap_sketch_id, placement: IDENTITY });
+    }
+    let pinned_link_sketch =
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: linked_sk }, Some("PinnedLinkSketch")).unwrap();
+    doc.feature_mut(pinned_link_sketch).unwrap().component = housing;
+
+    // 4. Downstream housing cut after the cross-component references.
+    let housing_cut = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-5.0, -5.0, 5.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("HousingCut"),
+        )
+        .unwrap();
+    doc.feature_mut(housing_cut).unwrap().component = housing;
+
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    // `state_for_face_anchor_only` avoids transforming the 4 unrelated rotated Hardware bodies
+    // when evaluating `AnchoredSketch` and `AnchoredPlane` (only `PinnedLinkSketch` frames live state).
+    assert!(initial.moved <= extras.len() + 2, "unexpected frame body transforms: {initial:?}");
+
+    let tracked = [anchored_sketch, anchored_plane, pinned_link_sketch, housing_cut];
+    let digests_before: Vec<u64> =
+        tracked.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)))).collect();
+    let state_before = model.state();
+
+    // Rigidly translate Cap along Z (simulating a slider `joint.drive` stroke).
+    for stroke in [-20.0_f64, -100.0, -250.0, 0.0] {
+        place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, stroke), Vec3::ZERO, Vec3::Z, 0.0));
+        let digests_after: Vec<u64> =
+            tracked.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)))).collect();
+        assert_eq!(digests_after, digests_before, "rigid stroke {stroke} must not change captured placement digests");
+        let work = counted(|| model.evaluate(&doc));
+        assert_eq!(model.last_recomputed, 0, "rigid stroke {stroke} must recompute zero features");
+        assert_eq!(work.moved, 0, "rigid stroke {stroke} must move zero frame bodies");
+        assert!(Arc::ptr_eq(&state_before, &model.state()), "rigid stroke {stroke} must retain the evaluated state");
+    }
+
+    // Breaking Cap's occurrence path must still invalidate the captured face anchor and fail cleanly.
+    let mut broken = doc.clone();
+    broken.occurrences.retain(|o| o.component != cap);
+    let broken_sketch_digest = placement_digest(&broken, broken.feature(anchored_sketch).unwrap(), Some(&model.state_before(anchored_sketch)));
+    let broken_plane_digest = placement_digest(&broken, broken.feature(anchored_plane).unwrap(), Some(&model.state_before(anchored_plane)));
+    assert_ne!(broken_sketch_digest, digests_before[0], "missing source occurrence must invalidate captured sketch anchor");
+    assert_ne!(broken_plane_digest, digests_before[1], "missing source occurrence must invalidate captured plane anchor");
+    let mut broken_model = model.clone();
+    broken_model.evaluate(&broken);
+    assert!(broken_model.result(anchored_sketch).and_then(|r| r.error.as_ref()).is_some());
+    assert!(broken_model.result(anchored_plane).and_then(|r| r.error.as_ref()).is_some());
+
+    // An uncaptured (legacy) FaceAnchor (`placement: None`) must remain live when Cap moves.
+    let mut legacy = doc.clone();
+    if let FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(a), .. }, .. } = &mut legacy.feature_mut(anchored_sketch).unwrap().kind {
+        a.placement = None;
+    }
+    let mut legacy_model = Model::new();
+    legacy_model.evaluate(&legacy);
+    let legacy_before = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
+    place(&mut legacy, cap, rigid(Vec3::new(0.0, 0.0, -50.0), Vec3::ZERO, Vec3::Z, 0.0));
+    let legacy_after = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
+    assert_ne!(legacy_after, legacy_before, "uncaptured legacy FaceAnchor must stay live across motion");
+}
+
+/// An offset curve in a face (`LinkSource::FaceOffset`) whose source is a foreign sketch pinned in
+/// `Link::sketch_placements` reads that sketch at its captured placement, as a direct or
+/// intersected sketch curve does: moving the sketch's component leaves the offset's placement
+/// digest alone, while the same offset with no pin still follows the moved sketch.
+#[test]
+fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
+    use solidcraft_sketch::{LinkKind, LinkSource, SketchPlacement};
+
+    let mut doc = Document::new("offset of a pinned foreign sketch");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let housing_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-20.0, -20.0, -20.0)),
+                length: "40".into(),
+                width: "40".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("HousingBody"),
+        )
+        .unwrap();
+    doc.feature_mut(housing_box).unwrap().component = housing;
+    let cap_sketch_id = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("CapSketch")).unwrap();
+    doc.feature_mut(cap_sketch_id).unwrap().component = cap;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let housing_body = state.bodies.iter().find(|b| b.feature == housing_box).unwrap().name.clone();
+    let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
+    let from = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &from).unwrap();
+    let offset = LinkSource::FaceOffset { body: housing_body, at: Vec3::new(1.0, 1.0, 0.0), from: Box::new(from), distance: 2.0, tolerance: None };
+
+    let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
+        let mut sk = Sketch::new();
+        let id = sk.add_link(LinkKind::Project, offset.clone(), &resolved.geom).unwrap();
+        if pinned && let Some(link) = sk.links.iter_mut().find(|l| l.id == id) {
+            link.sketch_placements.push(SketchPlacement { sketch: cap_sketch_id, placement: IDENTITY });
+        }
+        let f = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(name)).unwrap();
+        doc.feature_mut(f).unwrap().component = housing;
+        f
+    };
+    let pinned = offset_sketch(true, "PinnedOffset", &mut doc);
+    let unpinned = offset_sketch(false, "UnpinnedOffset", &mut doc);
+    model.evaluate(&doc);
+
+    let digest = |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)));
+    let (pinned_before, unpinned_before) = (digest(&doc, pinned), digest(&doc, unpinned));
+    place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, -30.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert_eq!(digest(&doc, pinned), pinned_before, "moving the pinned sketch's component must not rebuild the offset");
+    assert_ne!(digest(&doc, unpinned), unpinned_before, "an offset of an unpinned foreign sketch must follow its component");
+}
+
+/// Appending features to a growing multi-body timeline must not make `Model::release_left`
+/// rescan every historical state's bodies on each command; editing an earlier feature so a body
+/// actually leaves the model still scans and releases departed forms.
+#[test]
+fn release_left_skips_historical_state_scans_while_appending_and_releases_departed_solids() {
+    let mut doc = Document::new("release witness");
+    let first = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Base"),
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    model.release_left();
+    for k in 1..20 {
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(k as f64 * 25.0, 0.0, 0.0)),
+                length: "8".into(),
+                width: "8".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        model.evaluate(&doc);
+        let work = counted(|| model.release_left());
+        assert_eq!(work.release_states_scanned, 0, "step {k}: appending must prove every noted solid held via its witness");
+    }
+    assert_eq!(model.state().bodies.len(), 20);
+    // Editing the first feature replaces every historical state, so old solids actually depart.
+    let FeatureKind::Box { length, .. } = &mut doc.feature_mut(first).unwrap().kind else { panic!("box") };
+    *length = "14".into();
+    model.evaluate(&doc);
+    let passes_before = model.cache.lock().unwrap().release_passes;
+    let work = counted(|| model.release_left());
+    assert!(work.release_states_scanned > 0, "departed solids must be verified against held states");
+    assert_eq!(model.cache.lock().unwrap().release_passes, passes_before + 1);
+    assert!((kernel::measure(&model.state().bodies[0].body).unwrap().volume - 1400.0).abs() < 1e-6);
+}
+
+/// Incremental append evaluation in `expr::eval_params` must match full evaluation on growing
+/// literal feature-input lists as well as fallback cases (references, duplicates, and errors).
+#[test]
+fn incremental_eval_params_matches_full_evaluation_on_appended_literal_inputs() {
+    use crate::expr::{ParamDef, eval_params};
+    let mut defs: Vec<ParamDef> = vec![
+        ParamDef { name: "base".into(), expr: "10 mm".into(), unit: "mm".into() },
+        ParamDef { name: "double".into(), expr: "base * 2".into(), unit: "mm".into() },
+    ];
+    let (v0, e0) = eval_params(&defs, 1.0);
+    assert!(e0.is_empty());
+    assert!((v0["double"].v - 20.0).abs() < 1e-12);
+    for k in 1..=30 {
+        defs.push(ParamDef { name: format!("d{k}"), expr: format!("{}", k as f64 * 1.5), unit: "mm".into() });
+        let (vals, errs) = eval_params(&defs, 1.0);
+        assert!(errs.is_empty(), "step {k}: {errs:?}");
+        assert_eq!(vals.len(), defs.len());
+        assert!((vals[&format!("d{k}")].v - k as f64 * 1.5).abs() < 1e-12);
+    }
+    // Appending a parameter that references an existing one falls back cleanly and evaluates right.
+    defs.push(ParamDef { name: "sum".into(), expr: "d1 + d30".into(), unit: "mm".into() });
+    let (vals, errs) = eval_params(&defs, 1.0);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert!((vals["sum"].v - 46.5).abs() < 1e-12);
+    // Appending a bad literal expression records the error cleanly without corrupting prior values.
+    defs.push(ParamDef { name: "broken".into(), expr: "10 mm + 5 deg".into(), unit: "mm".into() });
+    let (vals, errs) = eval_params(&defs, 1.0);
+    assert!(errs.contains_key("broken"), "{errs:?}");
+    assert!((vals["sum"].v - 46.5).abs() < 1e-12);
+}
+
+/// `Document::name_feature_inputs` and `Document::param_defs` preserve exact slot ordering,
+/// existing names, user-parameter avoidance, and design-unit rules in a single pass.
+#[test]
+fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
+    let mut doc = Document::new("param defs");
+    doc.units = "in".into();
+    doc.set_param("d2", "2 in", Some("in"), None).unwrap();
+    let f1 = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "d2".into(),
+                height: "30".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(f1).unwrap().param_names = vec![String::new(), "custom_w".into()];
+    doc.name_feature_inputs(f1);
+    assert_eq!(doc.feature(f1).unwrap().param_names, vec!["d1", "custom_w", "d3"]);
+    let defs = doc.param_defs();
+    let by_name: BTreeMap<&str, (&str, &str)> = defs.iter().map(|p| (p.name.as_str(), (p.expr.as_str(), p.unit.as_str()))).collect();
+    assert_eq!(by_name.get("d1"), Some(&("10", "mm")));
+    assert_eq!(by_name.get("custom_w"), Some(&("d2", "in")));
+    assert_eq!(by_name.get("d3"), Some(&("30", "mm")));
+}
+
+/// `ShapeIndex` (used by `check_kept`, `Checks::detach`, `replaced`, and `added_bytes`) matches
+/// every body pair accepted by `Body::same_shape` — including two distinct lazily moved wrappers
+/// sharing a source and rigid motion (without materializing either), and a materialized lazy move
+/// paired with the ready record it produced — even though their `solid_id()` values differ.
+#[test]
+fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
+    let mut doc = Document::new("lazy shape index");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let base = model.state().bodies[0].body.clone();
+
+    let shift_pos = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [25.0, 0.0, 0.0, 1.0]];
+    let shift_neg_zero = [[1.0, -0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [25.0, -0.0, 0.0, 1.0]];
+    let other_shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]];
+
+    let moved_a = kernel::transform_matrix(&base, shift_pos).unwrap();
+    let moved_b = kernel::transform_matrix(&base, shift_neg_zero).unwrap();
+    let moved_other = kernel::transform_matrix(&base, other_shift).unwrap();
+
+    assert_ne!(moved_a.solid_id(), moved_b.solid_id(), "separate lazy moves have distinct wrapper addresses");
+    assert!(moved_a.same_shape(&moved_b));
+    assert!(!moved_a.same_shape(&moved_other));
+    assert!(!moved_a.lazy_move_made() && !moved_b.lazy_move_made());
+
+    let state_of = |body: kernel::Body| ModelState { bodies: vec![ModelBody::new("A".into(), body, 1)], ..ModelState::default() };
+    let before_lazy = state_of(moved_a.clone());
+    let after_lazy = state_of(moved_b.clone());
+    let after_other = state_of(moved_other.clone());
+
+    let checks = super::overlap::Checks::new(kernel::Validation::EachFeature);
+    assert!(super::ShapeIndex::new(&before_lazy.bodies).contains(&moved_b));
+    assert!(!super::ShapeIndex::new(&before_lazy.bodies).contains(&moved_other));
+    assert_eq!(counted(|| super::check_kept(&before_lazy, &after_lazy).unwrap()).kept_checks, 0);
+    assert!(checks.detach(&before_lazy, &after_lazy).is_none_or(|v| v.is_empty()));
+    assert!(super::replaced(&before_lazy, &after_lazy).is_empty());
+    assert_eq!(after_lazy.added_bytes(&before_lazy), 0);
+    assert!(!moved_a.lazy_move_made() && !moved_b.lazy_move_made(), "shape indexing must not materialize lazy moves");
+    assert_eq!(super::replaced(&before_lazy, &after_other).len(), 1);
+
+    // A materialized lazy move and a ready body sharing its Arc<Brep> also differ by solid_id(),
+    // yet satisfy same_shape() in both directions.
+    let ready = moved_a.into_ready_for_tests();
+    assert!(moved_a.lazy_move_made());
+    assert_ne!(moved_a.solid_id(), ready.solid_id());
+    assert!(moved_a.same_shape(&ready) && ready.same_shape(&moved_a));
+
+    let state_moved = state_of(moved_a);
+    let state_ready = state_of(ready);
+    for (before, after) in [(&state_moved, &state_ready), (&state_ready, &state_moved)] {
+        assert!(super::ShapeIndex::new(&before.bodies).contains(&after.bodies[0].body));
+        assert_eq!(counted(|| super::check_kept(before, after).unwrap()).kept_checks, 0);
+        assert!(checks.detach(before, after).is_none_or(|v| v.is_empty()));
+        assert!(super::replaced(before, after).is_empty());
+        assert_eq!(after.added_bytes(before), 0);
+    }
+}
+
+/// Fast-path model renames (`rename_body`, `rename_feature`, `rename_param`) update results
+/// in place without evaluating any feature, so they must clear `last_recomputed` and
+/// `last_restored` from the preceding evaluation just as `evaluate_shared` does on reuse.
+#[test]
+fn fast_path_model_renames_clear_last_recomputed() {
+    let mut doc = Document::new("rename clears last_recomputed");
+    doc.set_param("w", "10 mm", Some("mm"), None).unwrap();
+    let feature = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "w".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Plate"),
+        )
+        .unwrap();
+    doc.feature_mut(feature).unwrap().body_names = vec!["Body1".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1);
+
+    let mut renamed_param = doc.clone();
+    renamed_param.rename_param("w", "plate_w").unwrap();
+    assert!(model.rename_param(&doc, &renamed_param, "w", "plate_w"));
+    assert_eq!((model.last_recomputed, model.last_restored), (0, 0));
+
+    let mut grown = renamed_param.clone();
+    grown.set_param("plate_w", "20 mm", Some("mm"), None).unwrap();
+    model.evaluate(&grown);
+    assert_eq!(model.last_recomputed, 1);
+
+    let mut renamed_feature = grown.clone();
+    renamed_feature.feature_mut(feature).unwrap().name = "BasePlate".into();
+    assert!(model.rename_feature(&renamed_feature, feature));
+    assert_eq!((model.last_recomputed, model.last_restored), (0, 0));
+
+    let mut taller = renamed_feature.clone();
+    taller.set_param("plate_w", "30 mm", Some("mm"), None).unwrap();
+    model.evaluate(&taller);
+    assert_eq!(model.last_recomputed, 1);
+
+    let mut renamed_body = taller.clone();
+    renamed_body.feature_mut(feature).unwrap().body_names = vec!["PlateBody".into()];
+    assert!(model.rename_body(&renamed_body, "Body1", "PlateBody"));
+    assert_eq!((model.last_recomputed, model.last_restored), (0, 0));
+}
+
+/// Zero-allocation hashing in `EvalKey::new` (threads, component ancestry via `ComponentDigests`,
+/// and body-name collision checks via `HashSet`) distinguishes every relevant change while keeping
+/// unrelated sibling components and unrelated body threads out of the `relative` key.
+#[test]
+fn eval_key_distinguishes_threads_components_and_body_names() {
+    use crate::thread_forms::ThreadHand;
+
+    let mut doc = Document::new("eval key hashing");
+    let grand = doc.add_component(Some("Grand"), 0).unwrap();
+    let parent = doc.add_component(Some("Parent"), grand).unwrap();
+    let child = doc.add_component(Some("Child"), parent).unwrap();
+    let mut unrelated = 0u64;
+    for k in 0..10 {
+        unrelated = doc.add_component(Some(&format!("Sibling{k}")), 0).unwrap();
+    }
+
+    let make_box = |doc: &mut Document, comp: u64, name: &str, corner: Vec3| -> u64 {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(corner),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+        id
+    };
+    make_box(&mut doc, child, "Target", Vec3::ZERO);
+    make_box(&mut doc, unrelated, "Other", Vec3::new(100.0, 0.0, 0.0));
+
+    let cut_id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(5.0, 5.0, -1.0)),
+                length: "5".into(),
+                width: "5".into(),
+                height: "22".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(cut_id).unwrap();
+        f.component = child;
+        f.participants = vec!["Target".into()];
+        // More than 4 body names exercises the `HashSet<&str>` body-name collision path.
+        f.body_names = vec!["Out1".into(), "Out2".into(), "Out3".into(), "Out4".into(), "Out5".into()];
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // State immediately before `cut_id`.
+    let before = (*model.results[1].state).clone();
+    let steps = super::ImportDigests::default();
+
+    let eval_key = |doc: &Document, st: &ModelState| {
+        let vals = super::evaluation_values(doc).0;
+        let comps = super::ComponentDigests::of(doc);
+        let constructions = super::construction_indices(doc);
+        let f = doc.feature(cut_id).unwrap();
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions);
+        let k = super::EvalKey::new(doc, &vals, f, fp, 11, 22, st, &steps, &constructions, &comps);
+        (k.reads.map(|(h, _)| h).unwrap(), k.relative.unwrap())
+    };
+
+    let base = eval_key(&doc, &before);
+
+    // 1. Thread changes: thread on `Target` changes both `reads` and `relative`; thread on
+    //    unrelated `Other` changes `reads` only.
+    let sample_thread = |body: &str, designation: &str| ThreadInfo {
+        feature: 99,
+        body: body.into(),
+        designation: designation.into(),
+        major_diameter: 8.0,
+        radius: 4.0,
+        pitch: 1.25,
+        internal: true,
+        axis_point: Vec3::ZERO,
+        axis: solidcraft_geom::UnitVec3::Z,
+        start: 0.0,
+        end: 10.0,
+        series: crate::thread_forms::default_series(),
+        class: None,
+        hand: ThreadHand::Right,
+        starts: 1,
+    };
+    let mut with_other_thread = before.clone();
+    with_other_thread.threads.push(sample_thread("Other", "M8"));
+    let k_other_thread = eval_key(&doc, &with_other_thread);
+    assert_ne!(k_other_thread.0, base.0, "unrelated thread still changes `reads`");
+    assert_eq!(k_other_thread.1, base.1, "unrelated thread does not change `relative`");
+
+    let mut with_target_thread = before.clone();
+    with_target_thread.threads.push(sample_thread("Target", "M8"));
+    let k_target_m8 = eval_key(&doc, &with_target_thread);
+    assert_ne!(k_target_m8.0, base.0);
+    assert_ne!(k_target_m8.1, base.1);
+
+    with_target_thread.threads[0].pitch = 1.0;
+    let k_target_fine = eval_key(&doc, &with_target_thread);
+    assert_ne!(k_target_fine.0, k_target_m8.0);
+    assert_ne!(k_target_fine.1, k_target_m8.1);
+
+    // 2. Component ancestry changes: renaming `Grand` (depth 2 ancestor) or `Child` changes
+    //    `relative`; renaming an unrelated sibling does not.
+    let mut doc_sibling = doc.clone();
+    doc_sibling.components.iter_mut().find(|c| c.id == unrelated).unwrap().name = "RenamedSibling".into();
+    assert_eq!(eval_key(&doc_sibling, &before).1, base.1, "unrelated component does not change `relative`");
+
+    let mut doc_ancestor = doc.clone();
+    doc_ancestor.components.iter_mut().find(|c| c.id == grand).unwrap().name = "RenamedGrand".into();
+    assert_ne!(eval_key(&doc_ancestor, &before).1, base.1, "ancestor rename must invalidate `relative`");
+
+    let mut doc_child = doc.clone();
+    doc_child.components.iter_mut().find(|c| c.id == child).unwrap().name = "RenamedChild".into();
+    assert_ne!(eval_key(&doc_child, &before).1, base.1, "component rename must invalidate `relative`");
+
+    // 3. Body-name collision check (> 4 names): renaming an unrelated body to another non-colliding
+    //    name keeps `relative`, while renaming it to match `f.body_names` invalidates both keys.
+    let mut renamed_unrelated = before.clone();
+    renamed_unrelated.bodies[1].name = "StillUnrelated".into();
+    assert_eq!(eval_key(&doc, &renamed_unrelated).1, base.1, "non-colliding unrelated rename must keep `relative`");
+    let mut colliding = before.clone();
+    colliding.bodies[1].name = "Out5".into();
+    let k_colliding = eval_key(&doc, &colliding);
+    assert_ne!(k_colliding.0, base.0);
+    assert_ne!(k_colliding.1, base.1);
+}
+
+/// Multi-body `join` pre-filters targets by inflated exact bounds before calling `Body::meets`,
+/// so distant untouched bodies never run fine contact tests or get meshed.
+#[test]
+fn join_with_distant_bodies_skips_contact_tests_and_meshing_for_distant_targets() {
+    let mut doc = Document::new("distant join");
+    for i in 0..5 {
+        block(&mut doc, &format!("B{i}"), Vec3::new(50.0 * i as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!(model.state().bodies.iter().all(|b| b.cached_mesh().is_none()));
+
+    // A single boss standing on B2 must only contact-test B2, leaving B0/B1/B3/B4 unmeshed.
+    let boss = FeatureKind::Box {
+        corner: point_expr(Vec3::new(102.0, 2.0, 10.0)),
+        length: "4".into(),
+        width: "4".into(),
+        height: "4".into(),
+        operation: Operation::Join,
+        centred: false,
+        turn: None,
+    };
+    let f1 = doc.add_feature(boss, None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(f1).is_some_and(|r| r.error.is_none()), "{:?}", model.result(f1));
+    assert_eq!(work.contact_tests, 1, "only the touching target B2 should run Body::meets: {work:?}");
+    assert_eq!(work.join_unions, 1, "{work:?}");
+    for name in ["B0", "B1", "B3", "B4"] {
+        assert!(model.state().body(name).unwrap().cached_mesh().is_none(), "distant target {name} must not be meshed");
+    }
+    assert!((volume(&model, "B2") - 1064.0).abs() < 1e-6, "{}", volume(&model, "B2"));
+    for name in ["B0", "B1", "B3", "B4"] {
+        assert!((volume(&model, name) - 1000.0).abs() < 1e-6, "{name}: {}", volume(&model, name));
+    }
+
+    // Two bosses standing on B1 and B3: one contact test per tool, distant targets stay unmeshed.
+    let f2 = join_rects(&mut doc, &[(52.0, 2.0, 4.0, 4.0), (152.0, 2.0, 4.0, 4.0)], 14.0);
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(f2).is_some_and(|r| r.error.is_none()), "{:?}", model.result(f2));
+    assert_eq!(work.contact_tests, 2, "each tool should contact-test only its own target: {work:?}");
+    assert_eq!(work.join_unions, 2, "{work:?}");
+    for name in ["B0", "B2", "B4"] {
+        assert!(model.state().body(name).unwrap().cached_mesh().is_none(), "untouched target {name} must stay unmeshed");
+    }
+    assert!((volume(&model, "B1") - 1064.0).abs() < 1e-6, "{}", volume(&model, "B1"));
+    assert!((volume(&model, "B3") - 1064.0).abs() < 1e-6, "{}", volume(&model, "B3"));
+}
+
+/// `join_pattern_copies` uses batched union (`join_union_batch`) for overlapping copies and
+/// `union_all_apart` for disjoint copies, matching the exact union volume.
+#[test]
+fn join_pattern_copies_matches_exact_union_volume() {
+    // Five overlapping 10x10x10 cubes spaced 6 mm along X span 0..34 -> exact volume 3400 mm^3.
+    let mut doc = Document::new("pattern join overlap");
+    block(&mut doc, "Bar", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let pat_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern",
+        "features": [],
+        "bodies": ["Bar"],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "5", "spacing1": "6"},
+        "join": true,
+    }))
+    .unwrap();
+    let pat = doc.add_feature(pat_kind, None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(pat).is_some_and(|r| r.error.is_none()), "{:?}", model.result(pat));
+    assert_eq!(work.join_unions, 1, "overlapping pattern copies must batch into one union: {work:?}");
+    assert_eq!(model.state().bodies.len(), 1);
+    assert_eq!(model.state().bodies[0].name, "Bar");
+    assert!((volume(&model, "Bar") - 3400.0).abs() < 1e-4, "{}", volume(&model, "Bar"));
+
+    // Four disjoint 10x10x10 cubes spaced 25 mm along X fast-path via `union_all_apart` and stay
+    // four separate bodies totaling 4000 mm^3.
+    let mut doc = Document::new("pattern join apart");
+    block(&mut doc, "Peg", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let pat_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern",
+        "features": [],
+        "bodies": ["Peg"],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "4", "spacing1": "25"},
+        "join": true,
+    }))
+    .unwrap();
+    let pat = doc.add_feature(pat_kind, None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.result(pat).is_some_and(|r| r.error.is_none()), "{:?}", model.result(pat));
+    assert_eq!(work.joined_apart, 1, "disjoint pattern copies should fast-path via union_all_apart: {work:?}");
+    assert_eq!(work.join_unions, 0, "{work:?}");
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 4);
+    assert_eq!(st.bodies[0].name, "Peg");
+    let total: f64 = st.bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((total - 4000.0).abs() < 1e-4, "{total}");
+}
+
+/// Parallel multi-body `Pattern`, `Mirror`, `Fillet`, `Scale`, `Move` (with composed `copy_frames`),
+/// and `Cut` produce deterministic body names, ordering, and exact geometry across repeated runs.
+#[test]
+fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
+    let eval_snapshot = |doc: &Document| -> Vec<(String, usize, f64, solidcraft_geom::Aabb3)> {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        model
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), b.body.face_count(), kernel::measure(&b.body).unwrap().volume, b.body.exact_bounds().unwrap()))
+            .collect()
+    };
+
+    // 1. Multi-body Pattern (2 sources x 4 instances = 8 bodies).
+    let mut doc = Document::new("par pattern");
+    block(&mut doc, "A", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "B", Vec3::new(0.0, 20.0, 0.0), [10.0, 10.0, 10.0]);
+    let pat: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern",
+        "features": [],
+        "bodies": ["A", "B"],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "4", "spacing1": "20"},
+    }))
+    .unwrap();
+    doc.add_feature(pat, None).unwrap();
+    let run1 = eval_snapshot(&doc);
+    let run2 = eval_snapshot(&doc);
+    assert_eq!(run1.len(), 8);
+    assert_eq!(run1, run2, "parallel body pattern must be deterministic");
+    assert!(run1.iter().all(|(_, f, v, _)| *f == 6 && (*v - 1000.0).abs() < 1e-6));
+
+    // 2. Multi-body Mirror across YZ (3 bodies -> 6 bodies).
+    let mut doc = Document::new("par mirror");
+    for i in 0..3 {
+        block(&mut doc, &format!("M{i}"), Vec3::new(10.0 + 20.0 * i as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    doc.add_feature(
+        FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec![BodyName("M0".into()), BodyName("M1".into()), BodyName("M2".into())],
+            combine: false,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let run1 = eval_snapshot(&doc);
+    let run2 = eval_snapshot(&doc);
+    assert_eq!(run1.len(), 6);
+    assert_eq!(run1, run2, "parallel mirror must be deterministic");
+    assert!((run1[3].3.min.x - (-20.0)).abs() < 1e-6 && (run1[3].3.max.x - (-10.0)).abs() < 1e-6);
+    assert!((run1[4].3.min.x - (-40.0)).abs() < 1e-6 && (run1[4].3.max.x - (-30.0)).abs() < 1e-6);
+    assert!((run1[5].3.min.x - (-60.0)).abs() < 1e-6 && (run1[5].3.max.x - (-50.0)).abs() < 1e-6);
+
+    // 3. Multi-body Fillet across 3 bodies in one feature.
+    let mut doc = Document::new("par fillet");
+    for i in 0..3 {
+        block(&mut doc, &format!("F{i}"), Vec3::new(30.0 * i as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    doc.add_feature(
+        FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(5.0, 0.0, 10.0)), Position(Vec3::new(35.0, 0.0, 10.0)), Position(Vec3::new(65.0, 0.0, 10.0))],
+            radius: "1".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: false,
+            edge_radii: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let run1 = eval_snapshot(&doc);
+    let run2 = eval_snapshot(&doc);
+    assert_eq!(run1, run2, "parallel fillet must be deterministic");
+    let names: Vec<&str> = run1.iter().map(|(n, ..)| n.as_str()).collect();
+    assert_eq!(names, vec!["F0", "F1", "F2"]);
+    let expected_fillet_v = 1000.0 - 10.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    for (_, faces, vol, _) in &run1 {
+        assert_eq!(*faces, 7);
+        assert!((*vol - expected_fillet_v).abs() < 1e-3, "{vol} vs {expected_fillet_v}");
+    }
+
+    // 4. Multi-body Cut (3 surviving targets cut in parallel, 1 distant target pruned).
+    let mut doc = Document::new("par cut");
+    for i in 0..3 {
+        block(&mut doc, &format!("C{i}"), Vec3::new(20.0 * i as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    block(&mut doc, "Far", Vec3::new(200.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(-5.0, 3.0, 3.0)),
+            length: "60".into(),
+            width: "4".into(),
+            height: "4".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(work.cut, 3, "only the 3 intersecting bodies should be cut: {work:?}");
+    let run1 = eval_snapshot(&doc);
+    let run2 = eval_snapshot(&doc);
+    assert_eq!(run1, run2, "parallel cut must be deterministic");
+    for (i, item) in run1.iter().enumerate().take(3) {
+        assert!((item.2 - 840.0).abs() < 1e-4, "C{i}: {}", item.2);
+    }
+    assert!((run1[3].2 - 1000.0).abs() < 1e-6, "Far: {}", run1[3].2);
+
+    // 5. Multi-body Scale and Move (copy + non-identity copy_frames composed into one transform).
+    let mut doc = Document::new("par scale move");
+    block(&mut doc, "S0", Vec3::new(0.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    block(&mut doc, "S1", Vec3::new(30.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    doc.add_feature(
+        FeatureKind::Scale {
+            bodies: vec![BodyName("S0".into()), BodyName("S1".into())],
+            origin: Position(Vec3::ZERO),
+            about: None,
+            factor: "2".into(),
+            factors: None,
+            keeps_thread_records: false,
+        },
+        None,
+    )
+    .unwrap();
+    let frame = rigid(Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.add_feature(
+        FeatureKind::Move {
+            bodies: vec![BodyName("S0".into()), BodyName("S1".into())],
+            translate: ["0".into(), "50".into(), "0".into()],
+            rotate_axis: None,
+            rotate_about: None,
+            origin: None,
+            angle: None,
+            copy: true,
+            copy_frames: vec![frame, frame],
+            carry: Vec::new(),
+            leave: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let run1 = eval_snapshot(&doc);
+    let run2 = eval_snapshot(&doc);
+    assert_eq!(run1.len(), 4);
+    assert_eq!(run1, run2, "parallel scale + move copy must be deterministic");
+    for (_, _, vol, _) in &run1 {
+        assert!((*vol - 8000.0).abs() < 1e-4, "{vol}");
+    }
+    assert!(run1[2].3.min.dist(Vec3::new(0.0, 50.0, 20.0)) < 1e-6, "{:?}", run1[2].3);
+    assert!(run1[2].3.max.dist(Vec3::new(20.0, 70.0, 40.0)) < 1e-6, "{:?}", run1[2].3);
+    assert!(run1[3].3.min.dist(Vec3::new(60.0, 50.0, 20.0)) < 1e-6, "{:?}", run1[3].3);
+    assert!(run1[3].3.max.dist(Vec3::new(80.0, 70.0, 40.0)) < 1e-6, "{:?}", run1[3].3);
+}
+
+/// `world_state_moved_reusing` and `body_frames_with_source` with nested multi-occurrence
+/// subassemblies, sketches, constructions, and cosmetic threads produce exact placements and
+/// identical outputs across cache reuse and occurrence moves.
+#[test]
+fn world_state_moved_reusing_and_body_frames_match_nested_assembly() {
+    let mut doc = Document::new("nested world");
+    let sub = doc.add_component(Some("Sub"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), sub).unwrap();
+
+    // Place Sub at x = 10 and a second instance at x = 100.
+    let occ_sub1 = doc.occurrence_of(sub).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_sub1).unwrap().transform = rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let occ_sub2 = doc.add_occurrence(sub, 0, rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
+
+    // Place Part inside Sub at y = 10 and a second instance at y = 40.
+    let occ_part1 = doc.occurrence_of(part).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_part1).unwrap().transform = rigid(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let _occ_part2 = doc.add_occurrence(part, sub, rigid(Vec3::new(0.0, 40.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
+
+    // Root body, sketch, and construction plane.
+    block(&mut doc, "RootBox", Vec3::ZERO, [5.0, 5.0, 5.0]);
+    let root_sk = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(5.0, 0.0)), Some("RootSk")).unwrap();
+    let offset_xy = |d: &str| FeatureKind::ConstructionPlane {
+        plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: d.into() },
+    };
+    let root_cp = doc.add_feature(offset_xy("1"), Some("RootCP")).unwrap();
+
+    // Sub sketch and construction plane.
+    let sub_sk = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 0.0)), Some("SubSk")).unwrap();
+    doc.feature_mut(sub_sk).unwrap().component = sub;
+    let sub_cp = doc.add_feature(offset_xy("3"), Some("SubCP")).unwrap();
+    doc.feature_mut(sub_cp).unwrap().component = sub;
+
+    // Part sketch, construction plane, cylinder, and cosmetic thread.
+    let part_sk = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(7.0, 0.0)), Some("PartSk")).unwrap();
+    doc.feature_mut(part_sk).unwrap().component = part;
+    let part_cp = doc.add_feature(offset_xy("5"), Some("PartCP")).unwrap();
+    doc.feature_mut(part_cp).unwrap().component = part;
+    let cyl = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "12".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Pin"),
+        )
+        .unwrap();
+    doc.feature_mut(cyl).unwrap().component = part;
+    let tap = doc.add_feature(marking(Vec3::new(3.0, 0.0, 6.0)), Some("Tap")).unwrap();
+    doc.feature_mut(tap).unwrap().component = part;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 2);
+    assert_eq!(st.sketches.len(), 3);
+    assert_eq!(st.construct.len(), 3);
+    assert_eq!(st.threads.len(), 1);
+
+    let frames = doc.body_frames_with_source(&st);
+    let mut cache = PlacedBodies::default();
+    let empty_moves = BTreeMap::new();
+    let world = world_state_moved_reusing(&doc, &st, &empty_moves, &mut cache).unwrap();
+
+    // 1 root body + 2*2 nested Part placements = 5 world bodies.
+    assert_eq!(frames.len(), 5);
+    assert_eq!(world.bodies.len(), 5);
+    for ((wname, def, comp, _, mat), wb) in frames.iter().zip(&world.bodies) {
+        assert_eq!(wname, &wb.name);
+        assert_eq!(def, wb.definition_name());
+        assert_eq!(*comp, wb.component);
+        assert_eq!(*mat, wb.source_transform);
+    }
+
+    // Sketches and constructions belong only to each component's primary (first) placement.
+    assert_eq!(world.sketches.len(), 3);
+    assert_eq!(world.construct.len(), 3);
+    let find_sk = |feat: u64| world.sketches.iter().find(|s| s.feature == feat).unwrap();
+    assert!(find_sk(root_sk).plane.origin.dist(Vec3::ZERO) < 1e-9);
+    assert!(find_sk(sub_sk).plane.origin.dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-9);
+    assert!(find_sk(part_sk).plane.origin.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-9);
+
+    let cp_origin = |feat: u64| match &world.construct.iter().find(|c| c.feature == feat).unwrap().geom {
+        crate::construct::ConstructGeom::Plane(p) => p.origin,
+        other => panic!("expected plane, got {other:?}"),
+    };
+    assert!(cp_origin(root_cp).dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-9);
+    assert!(cp_origin(sub_cp).dist(Vec3::new(10.0, 0.0, 3.0)) < 1e-9);
+    assert!(cp_origin(part_cp).dist(Vec3::new(10.0, 10.0, 5.0)) < 1e-9);
+
+    // Cosmetic threads appear on all 4 placements of Part, with matching body names and world axes.
+    assert_eq!(world.threads.len(), 4);
+    let mut thread_xy: Vec<(f64, f64)> = world.threads.iter().map(|t| (t.axis_point.x, t.axis_point.y)).collect();
+    thread_xy.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let expected_xy = [(10.0, 10.0), (10.0, 40.0), (100.0, 10.0), (100.0, 40.0)];
+    for ((ax, ay), (ex, ey)) in thread_xy.iter().zip(expected_xy) {
+        assert!((ax - ex).abs() < 1e-9 && (ay - ey).abs() < 1e-9, "({ax}, {ay}) vs ({ex}, {ey})");
+    }
+    for t in &world.threads {
+        assert!(world.body(&t.body).is_some(), "thread body `{}` missing from world state", t.body);
+    }
+
+    // Reusing `PlacedBodies` with a moved second Sub occurrence shifts only its placements.
+    let mut moves = BTreeMap::new();
+    moves.insert(occ_sub2, rigid(Vec3::new(200.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    let moved_world = world_state_moved_reusing(&doc, &st, &moves, &mut cache).unwrap();
+    assert_eq!(moved_world.bodies.len(), 5);
+    assert_eq!(moved_world.threads.len(), 4);
+    let mut moved_xy: Vec<(f64, f64)> = moved_world.threads.iter().map(|t| (t.axis_point.x, t.axis_point.y)).collect();
+    moved_xy.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    for ((ax, ay), (ex, ey)) in moved_xy.iter().zip([(10.0, 10.0), (10.0, 40.0), (200.0, 10.0), (200.0, 40.0)]) {
+        assert!((ax - ex).abs() < 1e-9 && (ay - ey).abs() < 1e-9, "({ax}, {ay}) vs ({ex}, {ey})");
+    }
+}
+
+#[test]
+fn saved_model_states_share_origin_frames() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("shared origin frames");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+
+    let add_box = |doc: &mut Document, comp: u64, origin: Vec3| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(origin),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    };
+    add_box(&mut doc, comp_a, Vec3::ZERO);
+    add_box(&mut doc, comp_b, Vec3::new(20.0, 0.0, 0.0));
+    add_box(&mut doc, comp_b, Vec3::new(40.0, 0.0, 0.0));
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    let pick = Vec3::new(5.0, 5.0, 10.0);
+    let face = joints::face_name_at(&doc, &model.state(), comp_a, pick, false).unwrap();
+    let origin_a = JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face), x: None });
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "J1".into(),
+        kind: JointKind::Rigid,
+        a: origin_a.clone(),
+        b: JointOrigin::new(occ_b, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("saved model");
+    let adopted = Model::adopt(&doc, &saved).expect("adopt saved model");
+    assert_eq!(adopted.results.len(), 3);
+
+    let first = &adopted.results[0].state;
+    for r in &adopted.results[1..] {
+        assert!(r.state.origin_frames.shares(&first.origin_frames), "adopted states must share one OriginFrames cache");
+    }
+    assert_eq!(first.origin_resolutions(), 0);
+    let frame0 = joints::resolve_origin(&doc, first, &origin_a).unwrap();
+    assert_eq!(first.origin_resolutions(), 1);
+    let frame2 = joints::resolve_origin(&doc, &adopted.results[2].state, &origin_a).unwrap();
+    assert_eq!(frame0, frame2);
+    assert_eq!(
+        adopted.results[2].state.origin_resolutions(),
+        1,
+        "resolving the same origin on a later adopted state must reuse the shared OriginFrames cache"
+    );
+}
+
+/// Replays main's eager per-step joint solving over `model.results` (solving on the initial empty
+/// state and after every `CapturePosition` or body-changing feature `< marker`), so tests can
+/// compare `CaptureStepper`'s lazy solves directly against main's eager solve rather than only
+/// comparing lazy runs with each other.
+fn eager_capture_occurrences(doc: &Document, model: &Model) -> BTreeMap<u64, Mat> {
+    let vals = super::evaluation_values(doc).0;
+    let mut d = doc.clone();
+    for o in &mut d.occurrences {
+        if let Some(base) = o.base_transform {
+            o.transform = base;
+        }
+    }
+    for j in &mut d.assembly.joints {
+        if j.kind == crate::joints::JointKind::Rigid {
+            continue;
+        }
+        if let Some(base) = &j.base_values {
+            let dofs = j.kind.dofs().len();
+            let mut q = base.clone();
+            q.resize(dofs, 0.0);
+            for i in 0..dofs {
+                let expr = j.base_exprs.get(i).and_then(|e| e.clone());
+                if let Some(e) = &expr {
+                    let kind = if j.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+                    if let Ok(v) = super::val(&vals, e, kind)
+                        && v.is_finite()
+                        && v.abs() < 1e9
+                        && let Some(slot) = q.get_mut(i)
+                    {
+                        *slot = v;
+                    }
+                }
+                j.exprs.set_value(i, expr);
+            }
+            crate::joints::clamp(j, &mut q);
+            j.values = q;
+        }
+    }
+    let solve = |d: &mut Document, state: &ModelState| {
+        if !d.assembly.joints.iter().any(|j| !j.suppressed) {
+            return;
+        }
+        let has_base_joints = d.assembly.joints.iter().any(|j| !j.suppressed && j.base_values.is_some());
+        let mut sol = crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement);
+        if !has_base_joints {
+            let moved_occs: std::collections::BTreeSet<u64> = d
+                .features
+                .iter()
+                .filter_map(|f| match &f.kind {
+                    FeatureKind::CapturePosition { moves, .. } => Some(moves.iter().map(|m| m.occurrence)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            sol.world.retain(|occ, _| !moved_occs.contains(occ));
+        }
+        if !sol.world.is_empty() || !sol.values.is_empty() {
+            d.apply_joint_solution(&sol);
+        }
+    };
+    solve(&mut d, &ModelState::default());
+    let marker = doc.marker.unwrap_or(usize::MAX);
+    let mut prev_state = Arc::new(ModelState::default());
+    for (i, (f, r)) in doc.features.iter().zip(&model.results).enumerate() {
+        if i >= marker || f.suppressed || r.skipped || r.error.is_some() {
+            continue;
+        }
+        let is_capture = if let FeatureKind::CapturePosition { moves, joints } = &f.kind {
+            let _ = d.apply_capture_position_step(&vals, moves);
+            for cj in joints {
+                let resolved = crate::assembly::eval_captured_joint(&d, &vals, cj).unwrap_or_else(|_| cj.clone());
+                if let Some(j) = d.assembly.joints.iter_mut().find(|j| j.id == resolved.joint)
+                    && j.kind != crate::joints::JointKind::Rigid
+                {
+                    let dofs = j.kind.dofs().len();
+                    let mut q = resolved.values.clone();
+                    q.resize(dofs, 0.0);
+                    crate::joints::clamp(j, &mut q);
+                    j.values = q;
+                    for k in 0..dofs {
+                        j.exprs.set_value(k, resolved.exprs.get(k).and_then(|e| e.clone()));
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        if is_capture || super::bodies_changed(&prev_state, &r.state) {
+            solve(&mut d, &r.state);
+        }
+        prev_state = r.state.clone();
+    }
+    d.occurrences.into_iter().map(|o| (o.id, o.transform)).collect()
+}
+
+fn assert_occurrences_close(actual: &BTreeMap<u64, Mat>, expected: &BTreeMap<u64, Mat>, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: occurrence count mismatch");
+    for (occ, exp) in expected {
+        let act = actual.get(occ).unwrap_or_else(|| panic!("{label}: missing occurrence {occ}"));
+        for (c, (ac, ec)) in act.iter().zip(exp.iter()).enumerate() {
+            for (r, (av, ev)) in ac.iter().zip(ec.iter()).enumerate() {
+                assert!((av - ev).abs() < 1e-9, "{label}: occ {occ} mat[{c}][{r}] = {av} vs eager {ev}");
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("lazy capture step joints");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let comp_c = doc.add_component(Some("C"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
+
+    let add_box = |doc: &mut Document, comp: u64, origin: Vec3| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(origin),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+        id
+    };
+    add_box(&mut doc, comp_a, Vec3::ZERO);
+    add_box(&mut doc, comp_b, Vec3::ZERO);
+    for k in 0..10 {
+        add_box(&mut doc, comp_c, Vec3::new(f64::from(k) * 15.0, 40.0, 0.0));
+    }
+
+    let plane_a = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "5 mm".into() },
+            },
+            Some("PlaneA"),
+        )
+        .unwrap();
+    doc.feature_mut(plane_a).unwrap().component = comp_a;
+
+    // Resolve face names on A and B before adding the joint and CapturePosition.
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let pick = Vec3::new(5.0, 5.0, 10.0);
+    let face_a = joints::face_name_at(&doc, &seed.state(), comp_a, pick, false).unwrap();
+    let face_b = joints::face_name_at(&doc, &seed.state(), comp_b, pick, false).unwrap();
+
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "SlideAB".into(),
+        kind: JointKind::Slider,
+        a: JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face_a), x: None }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None }),
+        values: vec![15.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: Some(vec![15.0]),
+        base_values: Some(vec![0.0]),
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: occ_a,
+                space: MoveSpace::Local,
+                translate: ["dx".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: None,
+            }],
+            joints: vec![CapturedJoint { joint: 1, values: vec![15.0], exprs: Vec::new() }],
+        },
+        Some("CaptureAB"),
+    )
+    .unwrap();
+
+    for k in 10..20 {
+        add_box(&mut doc, comp_c, Vec3::new(f64::from(k) * 15.0, 40.0, 0.0));
+    }
+
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    sk.add_line_pts(p0, p1, None).unwrap();
+    sk.add_link(
+        solidcraft_sketch::LinkKind::Project,
+        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
+    )
+    .unwrap();
+    let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("SkB")).unwrap();
+    doc.feature_mut(sk_id).unwrap().component = comp_b;
+
+    let mut cold = Model::new();
+    cold.no_cache = true;
+    cold.evaluate(&doc);
+    assert!(cold.results.iter().all(|r| r.error.is_none()), "{:?}", cold.results);
+
+    let mut model = Model::new();
+    let eval_counts = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.resolved_occurrences(), cold.resolved_occurrences());
+    assert_eq!(model.resolved_joints(), cold.resolved_joints());
+    let eager = eager_capture_occurrences(&doc, &model);
+    assert_occurrences_close(model.resolved_occurrences(), &eager, "slider lazy vs eager");
+    let ta = model.resolved_occurrences().get(&occ_a).expect("occ_a transform");
+    let tb = model.resolved_occurrences().get(&occ_b).expect("occ_b transform");
+    assert!(apply_point(ta, Vec3::ZERO).dist(Vec3::new(25.0, 0.0, 0.0)) < 1e-6, "occ_a shifted by dx=25mm");
+    assert!(
+        apply_point(tb, pick).dist(Vec3::new(30.0, 5.0, 25.0)) < 1e-6,
+        "slider on built face must land pick at (30, 5, 25), got {:?}",
+        apply_point(tb, pick)
+    );
+    assert!(
+        eval_counts.step_joint_solves <= 4,
+        "lazy component-scoped joints should avoid solving on every unrelated feature, got {}",
+        eval_counts.step_joint_solves
+    );
+
+    let current_counts = counted(|| assert!(model.is_current(&doc)));
+    assert!(
+        current_counts.step_joint_solves <= 3,
+        "is_current should only flush joints before placement-reading features, got {}",
+        current_counts.step_joint_solves
+    );
+
+    let saved = model.saved(&doc).expect("saved model");
+    let mut adopted = None;
+    let adopt_counts = counted(|| {
+        adopted = Some(Model::adopt(&doc, &saved).expect("adopt saved model"));
+    });
+    let mut adopted = adopted.unwrap();
+    assert_eq!(adopted.resolved_occurrences(), model.resolved_occurrences());
+    assert_eq!(adopted.resolved_joints(), model.resolved_joints());
+    assert!(adopted.is_current(&doc));
+    assert!(
+        adopt_counts.step_joint_solves <= 4,
+        "single-pass adopt with lazy joints should not re-solve across a second pass, got {}",
+        adopt_counts.step_joint_solves
+    );
+
+    // An incremental edit in unrelated component C reuses the single-pass adopted cache and
+    // skips solving joints across the unchanged prefix.
+    add_box(&mut doc, comp_c, Vec3::new(400.0, 40.0, 0.0));
+    let edit_counts = counted(|| adopted.evaluate(&doc));
+    assert_eq!(adopted.last_recomputed, 1);
+    assert!(
+        edit_counts.step_joint_solves <= 3,
+        "incremental edit on unrelated component should not solve per prefix feature, got {}",
+        edit_counts.step_joint_solves
+    );
+}
+
+#[test]
+fn parallel_sketch_cache_load_matches_evaluated_sketches() {
+    let mut doc = Document::new("parallel sketch cache");
+    let planes = ["XY", "XZ", "YZ"];
+    let mut first_rect = None;
+    for i in 0..20usize {
+        let mut sk = Sketch::new();
+        let off = i as f64 * 5.0;
+        if i % 2 == 0 {
+            let p = [
+                sk.add_point(Vec2::new(off, 0.0), None).unwrap(),
+                sk.add_point(Vec2::new(off + 10.0, 0.0), None).unwrap(),
+                sk.add_point(Vec2::new(off + 10.0, 10.0), None).unwrap(),
+                sk.add_point(Vec2::new(off, 10.0), None).unwrap(),
+            ];
+            for k in 0..4 {
+                sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+            }
+        } else {
+            let a = sk.add_point(Vec2::new(off, 0.0), None).unwrap();
+            let b = sk.add_point(Vec2::new(off + 8.0, 4.0), None).unwrap();
+            sk.add_line_pts(a, b, None).unwrap();
+        }
+        let id = doc
+            .add_feature(
+                FeatureKind::Sketch { plane: PlaneRef::Origin { name: planes[i % planes.len()].into() }, sketch: sk },
+                Some(&format!("Sk{i}")),
+            )
+            .unwrap();
+        if first_rect.is_none() {
+            first_rect = Some(id);
+        }
+    }
+    doc.add_feature(
+        FeatureKind::Extrude {
+            sketch: crate::SketchId(first_rect.unwrap()),
+            profiles: ProfileSel::Indices { indices: vec![0] },
+            extent: serde_json::from_value(serde_json::json!({"distance": "5 mm"})).unwrap(),
+            operation: Operation::NewBody,
+            targets: Vec::new(),
+            thin: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    let saved = model.saved(&doc).expect("saved model");
+    assert_eq!(saved.records["sketches"].as_array().map(Vec::len), Some(20));
+
+    let mut adopted = Model::adopt(&doc, &saved).expect("adopt saved model");
+    assert_eq!(adopted.state().sketches.len(), model.state().sketches.len());
+    for (a, b) in adopted.state().sketches.iter().zip(&model.state().sketches) {
+        assert_eq!(a.feature, b.feature);
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.plane, b.plane);
+        assert_eq!(a.profiles.len(), b.profiles.len());
+        assert_eq!(a.profiles_3d.len(), b.profiles_3d.len());
+        assert_eq!(a.ends, b.ends);
+        assert_eq!(a.sketch.points.len(), b.sketch.points.len());
+        assert_eq!(a.sketch.curves.len(), b.sketch.curves.len());
+    }
+    assert!(adopted.is_current(&doc));
+    adopted.evaluate(&doc);
+    assert_eq!(adopted.last_recomputed, 0);
+}
+
+#[test]
+fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("batch remove preserves joint pose");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().grounded = true;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().base_transform = Some(IDENTITY);
+
+    let add_box = |doc: &mut Document, comp: u64, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+    };
+    add_box(&mut doc, comp_a, "ABox");
+    add_box(&mut doc, comp_b, "BBox");
+
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let pick = Vec3::new(5.0, 5.0, 10.0);
+    let face_b = joints::face_name_at(&doc, &seed.state(), comp_b, pick, false).unwrap();
+
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "RigidAB".into(),
+        kind: JointKind::Rigid,
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(50.0, 0.0, 0.0), z: None, x: None }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None }),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    // Remove the only box in jointed component B without any intervening placement-reading feature.
+    let rem = doc.add_feature(FeatureKind::Remove { bodies: vec!["BBox".into()] }, Some("RemoveB")).unwrap();
+    doc.feature_mut(rem).unwrap().component = comp_b;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let eager = eager_capture_occurrences(&doc, &model);
+    assert_occurrences_close(model.resolved_occurrences(), &eager, "remove preserves pose vs eager");
+    let t = model.resolved_occurrences().get(&occ_b).expect("occ_b transform");
+    let landed = apply_point(t, pick);
+    assert!(landed.dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6, "batched create + remove must preserve the last valid joint pose, landed at {landed:?}");
+
+    let saved = model.saved(&doc).expect("saved model");
+    let adopted = Model::adopt(&doc, &saved).expect("adopt saved model");
+    assert_eq!(adopted.resolved_occurrences(), model.resolved_occurrences());
+    assert!(adopted.is_current(&doc));
+}
+
+#[test]
+fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
+    use crate::joints::{Constraint, Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("last valid Center pose");
+    let slot = doc.add_component(Some("Slot"), 0).unwrap();
+    let slider = doc.add_component(Some("Slider"), 0).unwrap();
+    let wall_occ = doc.occurrences.iter_mut().find(|o| o.component == slot).unwrap();
+    wall_occ.grounded = true;
+    wall_occ.base_transform = Some(IDENTITY);
+    let wall_occ = wall_occ.id;
+    let slider_occ = doc.occurrences.iter().find(|o| o.component == slider).unwrap().id;
+    for (x, name) in [(0.0, "Left"), (30.0, "Right")] {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = slot;
+        f.body_names = vec![name.into()];
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let [a, b] = [10.0, 30.0].map(|x| joints::between_face_pick(&doc, &model.state(), slot, Vec3::new(x, 5.0, 5.0)).unwrap());
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "Center1".into(),
+        kind: JointKind::Planar,
+        a: JointOrigin::new(wall_occ, Snap::BetweenFaces { a, b, snap: None }),
+        b: JointOrigin::new(slider_occ, Snap::Frame { origin: Vec3::ZERO, z: Vec3::X, x: None }),
+        values: vec![0.0; 3],
+        limits: vec![None; 3],
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: Some(Constraint::Center),
+    });
+
+    // No intervening feature reads the pose. The solve must still see both walls once.
+    let rem = doc.add_feature(FeatureKind::Remove { bodies: vec!["Right".into()] }, Some("RemoveRight")).unwrap();
+    doc.feature_mut(rem).unwrap().component = slot;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let eager = eager_capture_occurrences(&doc, &model);
+    assert_occurrences_close(model.resolved_occurrences(), &eager, "Center after wall removal");
+    let landed = apply_point(&model.resolved_occurrences()[&slider_occ], Vec3::ZERO);
+    assert!((landed.x - 20.0).abs() < 1e-6, "last valid Center pose was at x = 20, got {landed:?}");
+}
+
+#[test]
+fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap, XRef};
+    let mut doc = Document::new("revolute built faces vs eager");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let comp_c = doc.add_component(Some("C"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().grounded = true;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().base_transform = Some(IDENTITY);
+
+    let add_box = |doc: &mut Document, comp: u64, origin: Vec3, name: Option<&str>| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(origin),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        if let Some(n) = name {
+            f.body_names = vec![n.into()];
+        }
+        id
+    };
+    add_box(&mut doc, comp_a, Vec3::ZERO, Some("ABox"));
+    add_box(&mut doc, comp_b, Vec3::ZERO, Some("BBox"));
+    add_box(&mut doc, comp_b, Vec3::new(20.0, 0.0, 0.0), Some("BExtra"));
+    for k in 0..10 {
+        add_box(&mut doc, comp_c, Vec3::new(f64::from(k) * 15.0, 40.0, 0.0), None);
+    }
+
+    let plane_a = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "5 mm".into() },
+            },
+            Some("PlaneA"),
+        )
+        .unwrap();
+    doc.feature_mut(plane_a).unwrap().component = comp_a;
+
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let pick = Vec3::new(5.0, 5.0, 10.0);
+    let face_a = joints::face_name_at(&doc, &seed.state(), comp_a, pick, false).unwrap();
+    let face_b = joints::face_name_at(&doc, &seed.state(), comp_b, pick, false).unwrap();
+
+    // Remove an extra body in jointed component B without any intervening placement read to
+    // exercise the `Modified` solve boundary before CapturePosition drives the revolute joint.
+    let rem = doc.add_feature(FeatureKind::Remove { bodies: vec!["BExtra".into()] }, Some("RemoveBExtra")).unwrap();
+    doc.feature_mut(rem).unwrap().component = comp_b;
+
+    let angle = std::f64::consts::FRAC_PI_2;
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "RevAB".into(),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face_a), x: Some(XRef::Dir(Vec3::X)) }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(XRef::Dir(Vec3::X)) }),
+        values: vec![angle],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        flip: true,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: Some(vec![angle]),
+        base_values: Some(vec![0.0]),
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    doc.add_feature(
+        FeatureKind::CapturePosition { moves: Vec::new(), joints: vec![CapturedJoint { joint: 1, values: vec![angle], exprs: Vec::new() }] },
+        Some("CaptureRev"),
+    )
+    .unwrap();
+
+    for k in 10..20 {
+        add_box(&mut doc, comp_c, Vec3::new(f64::from(k) * 15.0, 40.0, 0.0), None);
+    }
+
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    sk.add_line_pts(p0, p1, None).unwrap();
+    sk.add_link(
+        solidcraft_sketch::LinkKind::Project,
+        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        &[solidcraft_sketch::LinkGeom::Line(Vec2::new(0.0, 5.0), Vec2::new(10.0, 5.0))],
+    )
+    .unwrap();
+    let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("SkRevB")).unwrap();
+    doc.feature_mut(sk_id).unwrap().component = comp_b;
+
+    let mut model = Model::new();
+    let eval_counts = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    let eager = eager_capture_occurrences(&doc, &model);
+    assert_occurrences_close(model.resolved_occurrences(), &eager, "revolute lazy vs eager");
+
+    let tb = model.resolved_occurrences().get(&occ_b).expect("occ_b transform");
+    let pivot = apply_point(tb, pick);
+    assert!(pivot.dist(pick) < 1e-6, "revolute pivot must stay at {pick:?}, got {pivot:?}");
+    let tip = apply_point(tb, Vec3::new(10.0, 5.0, 10.0));
+    assert!(tip.dist(Vec3::new(5.0, 10.0, 10.0)) < 1e-6, "90 deg revolute must rotate (10, 5, 10) to (5, 10, 10), got {tip:?}");
+    assert!(
+        eval_counts.step_joint_solves <= 5,
+        "lazy revolute stepping should still skip unrelated component C boxes, got {}",
+        eval_counts.step_joint_solves
+    );
+
+    let saved = model.saved(&doc).expect("saved model");
+    let adopted = Model::adopt(&doc, &saved).expect("adopt saved model with revolute joint");
+    assert_occurrences_close(adopted.resolved_occurrences(), &eager, "revolute adopt vs eager");
+    assert!(adopted.is_current(&doc));
+}
+
+#[test]
+fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("sketch point joint");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let comp_c = doc.add_component(Some("C"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().grounded = true;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().base_transform = Some(IDENTITY);
+
+    let plane_a = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "5 mm".into() },
+            },
+            Some("PlaneA"),
+        )
+        .unwrap();
+    doc.feature_mut(plane_a).unwrap().component = comp_a;
+
+    // A placement-reading feature before SkB flushes joints while SkB does not yet exist.
+    let mut sk_flush = Sketch::new();
+    let fp0 = sk_flush.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let fp1 = sk_flush.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    sk_flush.add_line_pts(fp0, fp1, None).unwrap();
+    sk_flush
+        .add_link(
+            solidcraft_sketch::LinkKind::Project,
+            solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+            &[solidcraft_sketch::LinkGeom::Line(Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0))],
+        )
+        .unwrap();
+    let flush_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_flush }, Some("SkFlush")).unwrap();
+    doc.feature_mut(flush_id).unwrap().component = comp_c;
+
+    // Create the sketch referenced by Snap::SketchPoint with no bodies added anywhere.
+    let mut sk_b = Sketch::new();
+    let p0 = sk_b.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+    let p0_id = sk_b.points[p0].id.clone();
+    let sk_b_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_b }, Some("SkB")).unwrap();
+    doc.feature_mut(sk_b_id).unwrap().component = comp_b;
+
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "SketchPtAB".into(),
+        kind: JointKind::Rigid,
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(100.0, 0.0, 0.0), z: None, x: None }),
+        b: JointOrigin::new(occ_b, Snap::SketchPoint { sketch: sk_b_id, point: p0_id, x: None }),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let t = model.resolved_occurrences().get(&occ_b).expect("occ_b transform");
+    let landed = apply_point(t, Vec3::new(20.0, 0.0, 0.0));
+    assert!(landed.dist(Vec3::new(100.0, 0.0, 0.0)) < 1e-6, "Snap::SketchPoint joint must re-solve when its sketch appears, landed at {landed:?}");
+
+    let saved = model.saved(&doc).expect("saved model");
+    let adopted = Model::adopt(&doc, &saved).expect("adopt saved model");
+    assert_eq!(adopted.resolved_occurrences(), model.resolved_occurrences());
+    assert!(adopted.is_current(&doc));
+}
+
+#[test]
+fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("foreign revolve axis in adopt");
+    let comp_a = doc.add_component(Some("A"), 0).unwrap();
+    let comp_b = doc.add_component(Some("B"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == comp_a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().grounded = true;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().base_transform = Some(IDENTITY);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().base_transform = Some(IDENTITY);
+
+    let add_box = |doc: &mut Document, comp: u64| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    };
+    add_box(&mut doc, comp_a);
+    add_box(&mut doc, comp_b);
+
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let pick = Vec3::new(5.0, 5.0, 10.0);
+    let face_b = joints::face_name_at(&doc, &seed.state(), comp_b, pick, false).unwrap();
+
+    // Axis sketch owned by component B (at x = 0 locally; moved to x = 30 by the joint).
+    let mut sk_axis = Sketch::new();
+    let a0 = sk_axis.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let a1 = sk_axis.add_point(Vec2::new(0.0, 20.0), None).unwrap();
+    let axis_idx = sk_axis.add_line_pts(a0, a1, None).unwrap();
+    let axis_curve = sk_axis.curves[axis_idx].id.clone();
+    let sk_axis_id =
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_axis }, Some("SkAxisB")).unwrap();
+    doc.feature_mut(sk_axis_id).unwrap().component = comp_b;
+
+    // Profile sketch owned by root (component 0) at x in [40, 50].
+    let mut sk_prof = Sketch::new();
+    let p = [Vec2::new(40.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 10.0), Vec2::new(40.0, 10.0)].map(|q| sk_prof.add_point(q, None).unwrap());
+    for k in 0..4 {
+        sk_prof.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+    }
+    let sk_prof_id =
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_prof }, Some("SkProfRoot")).unwrap();
+
+    // Root-owned Revolve and SurfaceRevolve referencing the foreign sketch axis in component B.
+    let rev = doc
+        .add_feature(
+            FeatureKind::Revolve {
+                sketch: SketchId(sk_prof_id),
+                profiles: ProfileSel::All,
+                axis: AxisRef::SketchLine { curve: axis_curve.clone(), sketch: Some(sk_axis_id) },
+                angle: "180 deg".into(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                angle2: None,
+                symmetric: false,
+                convention: Default::default(),
+                join_profile_arcs: false,
+                to: None,
+            },
+            Some("RevRoot"),
+        )
+        .unwrap();
+    doc.feature_mut(rev).unwrap().body_names = vec!["RevSolid".into()];
+
+    let srev = doc
+        .add_feature(
+            FeatureKind::SurfaceRevolve {
+                sketch: SketchId(sk_prof_id),
+                profiles: Some(ProfileSel::All),
+                curves: Vec::new(),
+                axis: AxisRef::SketchLine { curve: axis_curve, sketch: Some(sk_axis_id) },
+                angle: "180 deg".into(),
+                angle2: None,
+                symmetric: false,
+                faced: true,
+                stays_surface: true,
+            },
+            Some("SurfRevRoot"),
+        )
+        .unwrap();
+    doc.feature_mut(srev).unwrap().body_names = vec!["RevSurf".into()];
+
+    let mut unjointed = Model::new();
+    unjointed.evaluate(&doc);
+    assert!(unjointed.results.iter().all(|r| r.error.is_none()), "{:?}", unjointed.results);
+
+    // Move component B to +30 mm along X via a joint; no placement-reading feature intervenes
+    // before RevRoot / SurfRevRoot, so both must flush pending joints before reading the axis.
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "ShiftB".into(),
+        kind: JointKind::Rigid,
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(35.0, 5.0, 10.0), z: Some(Vec3::Z), x: Some(Vec3::X) }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(crate::joints::XRef::Dir(Vec3::X)) }),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: true,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+    });
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_ne!(
+        model.state().body("RevSolid").unwrap().mesh().positions,
+        unjointed.state().body("RevSolid").unwrap().mesh().positions,
+        "root Revolve must flush pending joints before reading a foreign sketch axis"
+    );
+    assert_ne!(
+        model.state().body("RevSurf").unwrap().mesh().positions,
+        unjointed.state().body("RevSurf").unwrap().mesh().positions,
+        "root SurfaceRevolve must flush pending joints before reading a foreign sketch axis"
+    );
+
+    let saved = model.saved(&doc).expect("saved model");
+    let mut adopted = Model::adopt(&doc, &saved).expect("adopt saved model with foreign revolve axis");
+    assert_eq!(adopted.resolved_occurrences(), model.resolved_occurrences());
+    assert!(adopted.is_current(&doc));
+    adopted.evaluate(&doc);
+    assert_eq!(adopted.last_recomputed, 0);
+}
+
+/// Adding an unrelated component must not invalidate the evaluation cache (`EvalKey::whole`,
+/// `EvalKey::reads`, `EvalKey::relative`, or `primed`) for existing features — including features
+/// whose `Feature::reads` is `None` (#22662).
+#[test]
+fn adding_unrelated_component_keeps_eval_cache_warm() {
+    let mut doc = Document::new("unrelated component cache");
+    let comp_a = doc.add_component(Some("PartA"), 0).unwrap();
+    let plate = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "20".into(),
+                width: "20".into(),
+                height: "6".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Plate"),
+        )
+        .unwrap();
+    doc.feature_mut(plate).unwrap().component = comp_a;
+    let hole_f = doc.add_feature(hole(Vec3::new(10.0, 10.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 3.0), Some("Hole1")).unwrap();
+    doc.feature_mut(hole_f).unwrap().component = comp_a;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    // Confirm the Hole feature exercises the `EvalKey::whole` path (`reads == None`).
+    assert!(doc.feature(hole_f).unwrap().reads(&doc, &model.state_before(hole_f)).is_none());
+
+    // Add a new unrelated component (as `component.create` / `parts.insert` does).
+    let _fastener = doc.add_component(Some("M5x10 BHCS"), 0).unwrap();
+
+    // Force cache lookup (no `self.results` prefix reuse) using the shared EvalCache.
+    let mut cached = Model { cache: model.cache.clone(), ..Model::new() };
+    cached.evaluate(&doc);
+    assert!(cached.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(cached.last_recomputed, 0, "adding an unrelated component must hit the eval cache");
+    assert_eq!(cached.last_restored, doc.features.len());
+    assert_eq!(full_eval_snapshot(&cached), full_eval_snapshot(&cold_model(&doc)));
+
+    // Primed results evaluated before the unrelated component was added also remain valid.
+    let mut primed = Model::new();
+    primed.prime(&model);
+    primed.evaluate(&doc);
+    assert_eq!(primed.last_recomputed, 0, "adding an unrelated component must not invalidate primed results");
+    assert_eq!(primed.last_restored, doc.features.len());
+}
+
+/// Toggling UI-only component metadata (`history_hidden`, `identification_color`, properties,
+/// etc.) must not invalidate the evaluation cache or `evaluate_shared`'s placement proof (#22662).
+#[test]
+fn component_display_metadata_changes_keep_eval_cache_warm() {
+    let mut doc = Document::new("component display metadata");
+    let comp_a = doc.add_component(Some("PartA"), 0).unwrap();
+    let plate = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "20".into(),
+                width: "20".into(),
+                height: "6".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Plate"),
+        )
+        .unwrap();
+    doc.feature_mut(plate).unwrap().component = comp_a;
+    let hole_f = doc.add_feature(hole(Vec3::new(10.0, 10.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 3.0), Some("Hole1")).unwrap();
+    doc.feature_mut(hole_f).unwrap().component = comp_a;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+
+    // Mutate every display/metadata-only field on PartA.
+    let c = doc.components.iter_mut().find(|c| c.id == comp_a).unwrap();
+    c.history_hidden = true;
+    c.identification_color = Some([10, 20, 30]);
+    c.identification_color_index = Some(42);
+    c.properties.insert("finish".into(), "anodized".into());
+    c.name_split = Some(crate::ComponentNameSplit { separator: "-".into(), left_property: "part".into(), right_property: "rev".into() });
+
+    let mut cached = Model { cache: model.cache.clone(), ..Model::new() };
+    cached.evaluate(&doc);
+    assert!(cached.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(cached.last_recomputed, 0, "UI-only component changes must hit the eval cache");
+    assert_eq!(cached.last_restored, doc.features.len());
+    assert_eq!(full_eval_snapshot(&cached), full_eval_snapshot(&cold_model(&doc)));
+
+    // Local-geometry shared evaluation proof also stays valid across UI-only component changes.
+    let mut local_doc = Document::new("local display metadata");
+    let comp_l = local_doc.add_component(Some("LocalPart"), 0).unwrap();
+    let box_l = local_doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Cube"),
+        )
+        .unwrap();
+    local_doc.feature_mut(box_l).unwrap().component = comp_l;
+    let mut shared_doc = Arc::new(local_doc);
+    let mut shared_model = Model::new();
+    assert!(shared_model.evaluate_shared(&shared_doc));
+    {
+        let d = Arc::make_mut(&mut shared_doc);
+        let c = d.components.iter_mut().find(|c| c.id == comp_l).unwrap();
+        c.history_hidden = true;
+        c.identification_color = Some([1, 2, 3]);
+    }
+    assert!(!shared_model.evaluate_shared(&shared_doc), "UI-only component change must keep evaluate_shared proof");
+    assert_eq!(shared_model.last_recomputed, 0);
+}
+
+/// Renaming a component that a feature can reach must still invalidate that feature's cache key
+/// (e.g. so target error messages reflect the renamed component).
+#[test]
+fn renaming_reached_component_invalidates_its_cache_key() {
+    let mut doc = Document::new("rename reached component");
+    let comp_a = doc.add_component(Some("OldName"), 0).unwrap();
+    let comp_b = doc.add_component(Some("Cutter"), 0).unwrap();
+    let plate = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "20".into(),
+                width: "20".into(),
+                height: "6".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Plate"),
+        )
+        .unwrap();
+    doc.feature_mut(plate).unwrap().component = comp_a;
+    // Cut in comp_b with default targets: comp_b has no bodies, so `empty_boolean_targets` names
+    // the overlapping body's component (`OldName`).
+    let cut = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(2.0, 2.0, 0.0)),
+                length: "4".into(),
+                width: "4".into(),
+                height: "6".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("MissCut"),
+        )
+        .unwrap();
+    doc.feature_mut(cut).unwrap().component = comp_b;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let err_before = model.result(cut).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err_before.contains("OldName"), "expected error naming OldName, got: {err_before}");
+
+    doc.components.iter_mut().find(|c| c.id == comp_a).unwrap().name = "NewName".into();
+    let mut cached = Model { cache: model.cache.clone(), ..Model::new() };
+    cached.evaluate(&doc);
+    let err_after = cached.result(cut).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err_after.contains("NewName"), "expected refreshed error naming NewName, got: {err_after}");
+    assert!(cached.last_recomputed >= 1);
+
+    // Primed results must also reject reuse when a reached component was renamed.
+    let mut primed = Model::new();
+    primed.prime(&model);
+    primed.evaluate(&doc);
+    let err_primed = primed.result(cut).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err_primed.contains("NewName"), "expected primed miss naming NewName, got: {err_primed}");
+    assert!(primed.last_recomputed >= 1);
+
+    // Rolled-back results must also reject reuse when a reached component was renamed while rolled back.
+    doc.components.iter_mut().find(|c| c.id == comp_a).unwrap().name = "OldName".into();
+    let mut rolled = Model::new();
+    rolled.evaluate(&doc);
+    assert!(rolled.result(cut).and_then(|r| r.error.as_deref()).is_some_and(|e| e.contains("OldName")));
+    doc.marker = Some(1);
+    rolled.evaluate(&doc);
+    doc.components.iter_mut().find(|c| c.id == comp_a).unwrap().name = "RenamedWhileRolled".into();
+    doc.marker = None;
+    rolled.evaluate(&doc);
+    let err_rolled = rolled.result(cut).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err_rolled.contains("RenamedWhileRolled"), "expected rolled miss naming RenamedWhileRolled, got: {err_rolled}");
+    assert!(rolled.last_recomputed >= 1);
+}
+
+/// Adding a missing destination component for a `BodyTransfer` must invalidate its cached refusal
+/// so the transfer succeeds on the next evaluation (#22662).
+#[test]
+fn body_transfer_cache_invalidates_when_destination_component_is_added() {
+    let mut doc = Document::new("body transfer cache");
+    block(&mut doc, "Plate", Vec3::ZERO, [10.0, 10.0, 4.0]);
+    let dest = doc.add_component(Some("Dest"), 0).unwrap();
+    let transfer = doc
+        .add_feature(
+            FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Plate".into())], from: 0, to: dest, transform: crate::IDENTITY },
+            Some("MovePlate"),
+        )
+        .unwrap();
+    let saved_dest = doc.components.pop().unwrap();
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(transfer).and_then(|r| r.error.as_deref()).is_some(), "transfer to missing component must fail");
+
+    doc.components.push(saved_dest);
+    let mut cached = Model { cache: model.cache.clone(), ..Model::new() };
+    cached.evaluate(&doc);
+    assert_eq!(cached.result(transfer).and_then(|r| r.error.as_deref()), None, "transfer must succeed once destination component exists");
+    assert_eq!(cached.state().body("Plate").unwrap().component, dest);
+    assert!(cached.last_recomputed >= 1);
+}
+
+#[test]
+fn feature_error_codes_do_not_describe_recovered_kernel_failures() {
+    kernel::failure::clear();
+    let body = kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 2.0, 10.0)).unwrap();
+    let failure = kernel::fillet(&body, &[Vec3::new(15.0, 0.0, 10.0), Vec3::new(15.0, 2.0, 10.0)], 1.5).unwrap_err();
+    let code = kernel::failure::last().expect("the refused round records its kernel code");
+    assert_eq!(super::feature_failure_code(&DocError::Kernel(failure)), Some(code));
+    // The feature recovered from that call and later refused unrelated input.
+    let invalid = DocError::Kernel(kernel::KernelError::Invalid("non-finite profile".into()));
+    assert!(kernel::failure::last().is_some(), "the recovered call is still recorded");
+    assert_eq!(super::feature_failure_code(&invalid), None);
+    assert_eq!(super::feature_failure_code(&DocError::Invalid("no profile".into())), None);
+    kernel::failure::clear();
+}
+
+/// Compare `reused` against a cold `no_cache` evaluation of `doc` bit-for-bit on world bodies,
+/// placement transforms, mesh vertices, normals, and triangle topology.
+fn assert_world_bit_exact(doc: &Document, reused: &Model, label: &str) {
+    assert!(reused.results.iter().all(|r| r.error.is_none()), "{label}: reused errors: {:?}", reused.results.iter().find(|r| r.error.is_some()));
+    let mut cold = Model::new();
+    cold.no_cache = true;
+    cold.evaluate(doc);
+    assert!(cold.results.iter().all(|r| r.error.is_none()), "{label}: cold errors: {:?}", cold.results.iter().find(|r| r.error.is_some()));
+
+    let actual = world_state(doc, &reused.state()).unwrap();
+    let expected = world_state(doc, &cold.state()).unwrap();
+    assert_eq!(actual.bodies.len(), expected.bodies.len(), "{label}: world body count");
+    for (a, b) in actual.bodies.iter().zip(&expected.bodies) {
+        assert_eq!(a.name, b.name, "{label}: body name");
+        assert_eq!(a.component, b.component, "{label}: body component for {}", a.name);
+        assert_eq!(
+            a.source_transform.map(|col| col.map(f64::to_bits)),
+            b.source_transform.map(|col| col.map(f64::to_bits)),
+            "{label}: world transform for {}",
+            a.name
+        );
+        let (ma, mb) = (a.mesh(), b.mesh());
+        assert_eq!(ma.positions.len(), mb.positions.len(), "{label}: vertex count for {}", a.name);
+        assert!(
+            ma.positions
+                .iter()
+                .zip(&mb.positions)
+                .all(|(p, q)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits() && p.z.to_bits() == q.z.to_bits()),
+            "{label}: bit-exact mesh positions for {}",
+            a.name
+        );
+        assert!(
+            ma.normals
+                .iter()
+                .zip(&mb.normals)
+                .all(|(p, q)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits() && p.z.to_bits() == q.z.to_bits()),
+            "{label}: bit-exact mesh normals for {}",
+            a.name
+        );
+        assert_eq!(ma.triangles, mb.triangles, "{label}: triangle indices for {}", a.name);
+    }
+}
+
+fn rect_sketch(plane: PlaneRef, a: Vec2, c: Vec2) -> FeatureKind {
+    let mut sk = Sketch::new();
+    let p = [a, Vec2::new(c.x, a.y), c, Vec2::new(a.x, c.y)].map(|q| sk.add_point(q, None).unwrap());
+    for k in 0..4 {
+        sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+    }
+    FeatureKind::Sketch { plane, sketch: sk }
+}
+
+/// Real component-local parametric features (extrude, cut hole, rectangular pattern, fillet,
+/// chamfer, shell, move, scale, mirror) hit the `Model::evaluate_shared` placement-only reuse
+/// fast path across revolute joint drives and occurrence transforms with bit-exact world
+/// geometry, and invalidate cleanly when a parametric input changes.
+#[test]
+fn shared_evaluation_reuses_component_local_parametric_features_across_joint_drives() {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+
+    let mut doc = Document::new("parametric placement reuse");
+    let base = doc.add_component(Some("Base"), 0).unwrap();
+    let arm = doc.add_component(Some("Arm"), 0).unwrap();
+    let arm_occ = doc.occurrences.iter_mut().find(|o| o.component == arm).unwrap();
+    arm_occ.grounded = false;
+    let arm_occ_id = arm_occ.id;
+
+    // Base component: Sketch -> Extrude -> Cylinder Cut -> Rectangular Pattern -> Fillet -> Chamfer -> Box + Shell.
+    let base_sk =
+        doc.add_feature(rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, Vec2::new(40.0, 30.0)), Some("BaseSketch")).unwrap();
+    doc.feature_mut(base_sk).unwrap().component = base;
+
+    let base_ext = doc
+        .add_feature(
+            FeatureKind::Extrude {
+                sketch: SketchId(base_sk),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(serde_json::json!({"distance": "12"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                thin: None,
+            },
+            Some("BaseExtrude"),
+        )
+        .unwrap();
+    let f = doc.feature_mut(base_ext).unwrap();
+    f.component = base;
+    f.body_names = vec!["BasePlate".into()];
+
+    let base_cut = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(10.0, 15.0, -1.0)),
+                axis: dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "14".into(),
+                operation: Operation::Cut,
+                references: Vec::new(),
+            },
+            Some("BaseHole"),
+        )
+        .unwrap();
+    doc.feature_mut(base_cut).unwrap().component = base;
+
+    let base_pat = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                body_name_template: None,
+                body_name_start: None,
+                features: vec![FeatureId(base_cut)],
+                pattern: serde_json::from_value(serde_json::json!({
+                    "type": "rectangular",
+                    "dir1": [1.0, 0.0, 0.0],
+                    "count1": "2",
+                    "spacing1": "20"
+                }))
+                .unwrap(),
+                bodies: Vec::new(),
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+            },
+            Some("BaseHolePattern"),
+        )
+        .unwrap();
+    doc.feature_mut(base_pat).unwrap().component = base;
+
+    let base_fillet = doc
+        .add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![Position(Vec3::new(20.0, 0.0, 12.0))],
+                radius: "1.5".into(),
+                body: Some("BasePlate".into()),
+                style: FilletStyle::Constant,
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            Some("BaseFillet"),
+        )
+        .unwrap();
+    doc.feature_mut(base_fillet).unwrap().component = base;
+
+    let base_chamfer = doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: vec![Position(Vec3::new(20.0, 30.0, 12.0))],
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: Some("BasePlate".into()),
+                tangent_chain: false,
+            },
+            Some("BaseChamfer"),
+        )
+        .unwrap();
+    doc.feature_mut(base_chamfer).unwrap().component = base;
+
+    let cup_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(60.0, 0.0, 0.0)),
+                length: "20".into(),
+                width: "20".into(),
+                height: "12".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BaseCupBox"),
+        )
+        .unwrap();
+    let f = doc.feature_mut(cup_box).unwrap();
+    f.component = base;
+    f.body_names = vec!["BaseCup".into()];
+
+    let cup_shell = doc
+        .add_feature(
+            FeatureKind::Shell {
+                faces: vec![FacePick(Vec3::new(70.0, 10.0, 12.0))],
+                thickness: "2".into(),
+                body: Some("BaseCup".into()),
+                direction: String::new(),
+                tangent_chain: false,
+            },
+            Some("BaseCupShell"),
+        )
+        .unwrap();
+    doc.feature_mut(cup_shell).unwrap().component = base;
+
+    // Arm component: Box -> Hole -> Fillet -> Chamfer -> Move (copy) -> Scale -> Mirror.
+    let arm_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "30".into(),
+                width: "20".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("ArmBarBox"),
+        )
+        .unwrap();
+    let f = doc.feature_mut(arm_box).unwrap();
+    f.component = arm;
+    f.body_names = vec!["ArmBar".into()];
+
+    let arm_hole = doc
+        .add_feature(
+            FeatureKind::Hole {
+                position: FacePick(Vec3::new(15.0, 10.0, 10.0)),
+                at: None,
+                direction: dir_expr(Vec3::new(0.0, 0.0, -1.0)),
+                diameter: "6".into(),
+                depth: None,
+                hole: HoleKind::Simple,
+                points: None,
+                thread: None,
+                auto_thread_diameter: false,
+                saved_drill_for: None,
+                thread_depth: None,
+                hand: Default::default(),
+                thread_class: None,
+                modeled: false,
+                ease_out: None,
+                to: None,
+                references: Vec::new(),
+                old_surface_start: false,
+                mirror_outward: false,
+                measure_from: Default::default(),
+                hardware: None,
+                from_position: false,
+                position_in_component: false,
+                face_as_drawn: false,
+                far: None,
+            },
+            Some("ArmHole"),
+        )
+        .unwrap();
+    doc.feature_mut(arm_hole).unwrap().component = arm;
+
+    let arm_fillet = doc
+        .add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![Position(Vec3::new(15.0, 0.0, 10.0))],
+                radius: "1.5".into(),
+                body: Some("ArmBar".into()),
+                style: FilletStyle::Constant,
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            Some("ArmFillet"),
+        )
+        .unwrap();
+    doc.feature_mut(arm_fillet).unwrap().component = arm;
+
+    let arm_chamfer = doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: vec![Position(Vec3::new(15.0, 20.0, 10.0))],
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: Some("ArmBar".into()),
+                tangent_chain: false,
+            },
+            Some("ArmChamfer"),
+        )
+        .unwrap();
+    doc.feature_mut(arm_chamfer).unwrap().component = arm;
+
+    let arm_move = doc
+        .add_feature(
+            FeatureKind::Move {
+                bodies: vec!["ArmBar".into()],
+                translate: ["0".into(), "40".into(), "0".into()],
+                rotate_axis: None,
+                rotate_about: None,
+                origin: None,
+                angle: None,
+                copy: true,
+                copy_frames: Vec::new(),
+                carry: Vec::new(),
+                leave: Vec::new(),
+            },
+            Some("ArmCopy"),
+        )
+        .unwrap();
+    let f = doc.feature_mut(arm_move).unwrap();
+    f.component = arm;
+    f.body_names = vec!["ArmCopyBody".into()];
+
+    let arm_scale = doc
+        .add_feature(
+            FeatureKind::Scale {
+                bodies: vec!["ArmCopyBody".into()],
+                origin: Position(Vec3::ZERO),
+                about: Some(ScaleAbout::Centre),
+                factor: "0.8".into(),
+                factors: None,
+                keeps_thread_records: false,
+            },
+            Some("ArmScale"),
+        )
+        .unwrap();
+    doc.feature_mut(arm_scale).unwrap().component = arm;
+
+    let arm_mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["ArmCopyBody".into()],
+                combine: false,
+                placements: Vec::new(),
+            },
+            Some("ArmMirror"),
+        )
+        .unwrap();
+    doc.feature_mut(arm_mirror).unwrap().component = arm;
+
+    // Revolute joint driving the Arm occurrence relative to the root frame.
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "Elbow".into(),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(0, Snap::Frame { origin: Vec3::new(0.0, 0.0, 12.0), z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(arm_occ_id, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+        dynamics: Vec::new(),
+    });
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let proven_state = model.state();
+
+    for deg in [15.0_f64, 45.0, 90.0, 135.0, -30.0] {
+        let d = Arc::make_mut(&mut doc);
+        d.assembly.joints[0].values[0] = deg.to_radians();
+        let solution = joints::solve(d, &model.state());
+        assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "deg={deg}: {solution:?}");
+        d.apply_joint_solution(&solution);
+
+        assert!(!model.evaluate_shared(&doc), "joint drive to {deg} deg must hit placement-only reuse fast path");
+        assert_eq!(model.last_recomputed, 0);
+        assert!(Arc::ptr_eq(&proven_state, &model.state()), "reused ModelState Arc must stay identical");
+        assert!(model.is_current(&doc), "reused model must stay current at {deg} deg");
+        assert_world_bit_exact(&doc, &model, &format!("joint drive {deg} deg"));
+    }
+
+    // Direct occurrence transform on Base also hits placement-only reuse.
+    place(Arc::make_mut(&mut doc), base, rigid(Vec3::new(25.0, -10.0, 5.0), Vec3::ZERO, Vec3::Z, 0.4));
+    assert!(!model.evaluate_shared(&doc), "direct occurrence move must hit placement-only reuse");
+    assert!(Arc::ptr_eq(&proven_state, &model.state()));
+    assert_world_bit_exact(&doc, &model, "direct Base move");
+
+    // Editing a parametric dimension invalidates the retained proof and re-evaluates, then re-proves.
+    let FeatureKind::Fillet { radius, .. } = &mut Arc::make_mut(&mut doc).feature_mut(base_fillet).unwrap().kind else {
+        panic!("expected fillet");
+    };
+    *radius = "2.25".into();
+    assert!(model.evaluate_shared(&doc), "fillet radius edit must invalidate placement-only reuse");
+    assert!(!Arc::ptr_eq(&proven_state, &model.state()));
+    assert_world_bit_exact(&doc, &model, "after fillet edit");
+
+    let next_proven = model.state();
+    place(Arc::make_mut(&mut doc), base, rigid(Vec3::new(-5.0, 15.0, 2.0), Vec3::ZERO, Vec3::Z, -0.25));
+    assert!(!model.evaluate_shared(&doc), "placement move after geometry edit must reuse the new proof");
+    assert!(Arc::ptr_eq(&next_proven, &model.state()));
+    assert_world_bit_exact(&doc, &model, "move after fillet edit");
+}
+
+/// Every cross-component dependency (foreign cut target, foreign sketch, From Object on a foreign
+/// face, foreign combine tool, foreign fillet body, mirror referencing another placement,
+/// cross-component sketch projection, pattern replaying a foreign feature) must conservatively
+/// fall back to ordinary evaluation (`evaluate_shared` returns `true`) and match cold evaluation
+/// bit-for-bit.
+#[test]
+fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
+    // 1. Cross-component Box Cut (plate in Plate, cutter in Tools).
+    {
+        let mut doc = Document::new("cross-component cut");
+        let plate = doc.add_component(Some("Plate"), 0).unwrap();
+        let tools = doc.add_component(Some("Tools"), 0).unwrap();
+        let body = plate_with_holes(&mut doc, plate, tools, 1);
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert!((volume(&model, &body) - 384.0).abs() < 1e-6);
+
+        place(Arc::make_mut(&mut doc), plate, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "cross-component cut must fall back to ordinary evaluation");
+        assert!((volume(&model, &body) - 392.0).abs() < 1e-6);
+        assert_world_bit_exact(&doc, &model, "cross-component cut");
+    }
+
+    // 2. Cross-component Extrude referencing a sketch owned by another component.
+    {
+        let mut doc = Document::new("cross-component extrude sketch");
+        let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+        let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+        let sk = doc.add_feature(rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, Vec2::new(10.0, 10.0)), None).unwrap();
+        doc.feature_mut(sk).unwrap().component = comp_a;
+        let ext = doc
+            .add_feature(
+                FeatureKind::Extrude {
+                    sketch: SketchId(sk),
+                    profiles: ProfileSel::All,
+                    extent: serde_json::from_value(serde_json::json!({"distance": "5"})).unwrap(),
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    thin: None,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(ext).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(15.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "extrude of foreign sketch must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component extrude sketch");
+    }
+
+    // 3. Cross-component Extrude with From Object on another component's face.
+    {
+        let mut doc = Document::new("cross-component from object");
+        let (plate, _other, _extrude) = extrude_from_the_plate(&mut doc);
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), plate, rigid(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "extrude with From Object on foreign component must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component from object");
+    }
+
+    // 4. Cross-component Combine (target in CompA, tool in CompB).
+    {
+        let mut doc = Document::new("cross-component combine");
+        let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+        let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+        let target_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "4".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(target_id).unwrap();
+        f.component = comp_a;
+        f.body_names = vec!["PlateA".into()];
+
+        let tool_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(4.0, 4.0, -1.0)),
+                    length: "2".into(),
+                    width: "2".into(),
+                    height: "6".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(tool_id).unwrap();
+        f.component = comp_b;
+        f.body_names = vec!["ToolB".into()];
+
+        let combine_id = doc
+            .add_feature(
+                FeatureKind::Combine {
+                    target: "PlateA".into(),
+                    tools: vec!["ToolB".into()],
+                    operation: Operation::Cut,
+                    keep_tools: true,
+                    offset: None,
+                    offset_edges: OffsetEdges::Sharp,
+                    offset_faces: Vec::new(),
+                    offset_radius: None,
+                    placement: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(combine_id).unwrap().component = comp_a;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "cross-component combine must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component combine");
+    }
+
+    // 5. Cross-component Fillet (feature in CompB targeting CompA's body).
+    {
+        let mut doc = Document::new("cross-component fillet");
+        let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+        let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+        let box_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(box_id).unwrap();
+        f.component = comp_a;
+        f.body_names = vec!["BlockA".into()];
+
+        let fillet_id = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(Vec3::new(10.0, 0.0, 10.0))],
+                    radius: "1.5".into(),
+                    body: Some("BlockA".into()),
+                    style: FilletStyle::Constant,
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(fillet_id).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "fillet targeting a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component fillet");
+    }
+
+    // 6. Mirror referencing an occurrence placement (`placements` non-empty).
+    {
+        let mut doc = Document::new("mirror with placement");
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        let occ = doc.occurrence_of(part).unwrap().id;
+        place(&mut doc, part, rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        let box_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "5".into(),
+                    width: "5".into(),
+                    height: "5".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(box_id).unwrap();
+        f.component = part;
+        f.body_names = vec!["Cube".into()];
+
+        doc.add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Cube".into()],
+                combine: false,
+                placements: vec![vec![occ]],
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), part, rigid(Vec3::new(25.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "mirror with placement path must fall back");
+        assert_world_bit_exact(&doc, &model, "mirror with placement");
+    }
+
+    // 7. Cross-component Sketch projection on a turned occurrence.
+    {
+        let (doc, _, comp, _, _, _) = sketch_on_a_turned_occurrence();
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), comp, rigid(Vec3::ZERO, Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_3));
+        assert!(model.evaluate_shared(&doc), "sketch with cross-component face anchor and link must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component sketch projection");
+    }
+
+    // 8. Pattern replaying a feature owned by another component.
+    {
+        let mut doc = Document::new("cross-component feature pattern");
+        let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+        let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+        let _body = plate_with_holes(&mut doc, comp_a, comp_a, 1);
+        let cut_id = doc.features.last().unwrap().id;
+        let pat_id = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(cut_id)],
+                    pattern: serde_json::from_value(serde_json::json!({
+                        "type": "rectangular",
+                        "dir1": [1.0, 0.0, 0.0],
+                        "count1": "2",
+                        "spacing1": "3"
+                    }))
+                    .unwrap(),
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(pat_id).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "pattern replaying a foreign component's feature must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component feature pattern");
+    }
+
+    // 9. Thread whose target body belongs to another component.
+    {
+        let mut doc = Document::new("cross-component thread target");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        let mut kind = marking(Vec3::new(3.0, 0.0, 3.0));
+        if let FeatureKind::Thread { target_bodies, .. } = &mut kind {
+            *target_bodies = vec!["ShaftA".into()];
+        }
+        let thread = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert_eq!(model.state().threads.len(), 1, "the thread marks the shaft");
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "thread on a foreign target body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component thread target");
+    }
+
+    // 10. Thread without target bodies (an older design's) that finds its face only on another
+    // component's body.
+    {
+        let mut doc = Document::new("cross-component legacy thread");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        let thread = doc.add_feature(marking(Vec3::new(3.0, 0.0, 3.0)), None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert_eq!(model.state().threads.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["ShaftA"]);
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "thread found on a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component legacy thread");
+    }
+
+    // 11. Pattern of an own thread without target bodies whose copy finds its face only on another
+    // component's body: the own shaft is 20 mm away from where the copy lands, the foreign one is there.
+    {
+        let mut doc = Document::new("cross-component thread pattern");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        shaft(&mut doc, "ShaftB", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_b;
+        let thread = doc.add_feature(marking(Vec3::new(3.0, 0.0, 3.0)), None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+        let pattern = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(thread)],
+                    pattern: serde_json::from_value(serde_json::json!({
+                        "type": "rectangular",
+                        "dir1": [1.0, 0.0, 0.0],
+                        "count1": "2",
+                        "spacing1": "20"
+                    }))
+                    .unwrap(),
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(pattern).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        let state = model.state();
+        let copies: Vec<_> = state.threads.iter().filter(|t| t.feature == pattern).map(|t| t.body.as_str()).collect();
+        assert_eq!(copies, ["ShaftA"], "the copy marks the other component's shaft");
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "a thread copy found on a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component thread pattern");
+    }
+}
+
+/// A cosmetic thread on a shaft of its own component keeps the placement-only reuse when only an
+/// occurrence moves (#25323): one picked on its target body, as a new thread is, running up to a
+/// fixed plane, and one picked by position alone, as an older design's is. The other component
+/// has a shaft at the same point of its own coordinates, which the older thread does not read.
+#[test]
+fn shared_evaluation_reuses_component_local_threads() {
+    let mut doc = Document::new("component-local threads");
+    let screw = doc.add_component(Some("Screw"), 0).unwrap();
+    let pin = doc.add_component(Some("Pin"), 0).unwrap();
+    shaft(&mut doc, "Shank", Vec3::ZERO, 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = screw;
+    shaft(&mut doc, "Stud", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = screw;
+    shaft(&mut doc, "PinBody", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = pin;
+
+    let mut picked = marking(Vec3::new(3.0, 0.0, 3.0));
+    if let FeatureKind::Thread { target_bodies, up_to, .. } = &mut picked {
+        *target_bodies = vec!["Shank".into()];
+        *up_to = Some(ThreadLimit::Plane(PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "12".into() }));
+    }
+    let picked = doc.add_feature(picked, None).unwrap();
+    doc.feature_mut(picked).unwrap().component = screw;
+    let older = doc.add_feature(marking(Vec3::new(23.0, 0.0, 3.0)), None).unwrap();
+    doc.feature_mut(older).unwrap().component = screw;
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().threads.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["Shank", "Stud"]);
+    let proven = model.state();
+
+    for (comp, at) in [(screw, Vec3::new(10.0, -4.0, 2.0)), (pin, Vec3::new(-6.0, 8.0, 0.0))] {
+        place(Arc::make_mut(&mut doc), comp, rigid(at, Vec3::ZERO, Vec3::Z, 0.3));
+        assert!(!model.evaluate_shared(&doc), "moving an occurrence must reuse the model with its threads");
+        assert!(Arc::ptr_eq(&proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, "thread after occurrence move");
+    }
+}
+
+/// Timing benchmark comparing cold/full re-evaluation and warm ordinary `Model::evaluate`
+/// against `Model::evaluate_shared` placement-only reuse on a 12-component parametric assembly
+/// (each component: Box + Cut + Fillet + Chamfer) driven across 20 motion steps.
+#[test]
+#[ignore]
+fn bench_placement_reuse_parametric() {
+    let mut doc = Document::new("12-component parametric assembly");
+    let mut comps = Vec::with_capacity(12);
+    for i in 0..12 {
+        let comp = doc.add_component(Some(&format!("Part{i}")), 0).unwrap();
+        comps.push(comp);
+        place(&mut doc, comp, rigid(Vec3::new(50.0 * i as f64, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+
+        let body_name = format!("PartBody{i}");
+        let bx = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "30".into(),
+                    width: "20".into(),
+                    height: "12".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Box{i}")),
+            )
+            .unwrap();
+        let f = doc.feature_mut(bx).unwrap();
+        f.component = comp;
+        f.body_names = vec![body_name.clone()];
+
+        let cut = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::new(15.0, 10.0, -1.0)),
+                    axis: dir_expr(Vec3::Z),
+                    radius: "4".into(),
+                    height: "14".into(),
+                    operation: Operation::Cut,
+                    references: Vec::new(),
+                },
+                Some(&format!("Cut{i}")),
+            )
+            .unwrap();
+        doc.feature_mut(cut).unwrap().component = comp;
+
+        let fil = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(Vec3::new(15.0, 0.0, 12.0))],
+                    radius: "1.5".into(),
+                    body: Some(body_name.clone().into()),
+                    style: FilletStyle::Constant,
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                },
+                Some(&format!("Fillet{i}")),
+            )
+            .unwrap();
+        doc.feature_mut(fil).unwrap().component = comp;
+
+        let chf = doc
+            .add_feature(
+                FeatureKind::Chamfer {
+                    edges: vec![Position(Vec3::new(15.0, 20.0, 12.0))],
+                    distance: "1".into(),
+                    distance2: None,
+                    angle: None,
+                    flip: false,
+                    body: Some(body_name.into()),
+                    tangent_chain: false,
+                },
+                Some(&format!("Chamfer{i}")),
+            )
+            .unwrap();
+        doc.feature_mut(chf).unwrap().component = comp;
+    }
+
+    let base_doc = Arc::new(doc);
+    let steps: Vec<Arc<Document>> = (1..=20)
+        .map(|step| {
+            let mut d = (*base_doc).clone();
+            let angle = 0.08 * step as f64;
+            for (i, &comp) in comps.iter().enumerate() {
+                place(&mut d, comp, rigid(Vec3::new(50.0 * i as f64, 2.0 * step as f64, 0.5 * step as f64), Vec3::ZERO, Vec3::Z, angle));
+            }
+            Arc::new(d)
+        })
+        .collect();
+
+    // Cold/full re-evaluation (no_cache = true) across 20 steps.
+    let mut cold_model = Model::new();
+    cold_model.no_cache = true;
+    let t_cold = std::time::Instant::now();
+    for step_doc in &steps {
+        cold_model.evaluate(step_doc);
+    }
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    // Warm ordinary Model::evaluate across 20 steps.
+    let mut warm_model = Model::new();
+    warm_model.evaluate(&base_doc);
+    let t_warm = std::time::Instant::now();
+    for step_doc in &steps {
+        warm_model.evaluate(step_doc);
+    }
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    // Shared placement-only reuse across 20 steps.
+    let mut shared_model = Model::new();
+    assert!(shared_model.evaluate_shared(&base_doc));
+    let proven = shared_model.state();
+    let t_shared = std::time::Instant::now();
+    for (idx, step_doc) in steps.iter().enumerate() {
+        assert!(!shared_model.evaluate_shared(step_doc), "step {idx} must hit placement-only reuse");
+    }
+    let shared_ms = t_shared.elapsed().as_secs_f64() * 1000.0;
+
+    assert!(Arc::ptr_eq(&proven, &shared_model.state()));
+    assert_world_bit_exact(steps.last().unwrap(), &shared_model, "bench final step");
+    eprintln!(
+        "bench_placement_reuse_parametric (12 parametric components x 20 steps): cold={cold_ms:.2} ms, warm_eval={warm_ms:.2} ms, evaluate_shared={shared_ms:.3} ms (vs cold: {:.1}x, vs warm: {:.1}x)",
+        cold_ms / shared_ms.max(1e-6),
+        warm_ms / shared_ms.max(1e-6),
+    );
+}
+
+// ---- sketch helpers
+
+fn add_circle_sketch(doc: &mut Document, comp: u64, plane: PlaneRef, center: Vec2, radius: f64, id_name: &str) -> u64 {
+    let mut sk = Sketch::new();
+    sk.add_circle(center, radius, None, Some(id_name)).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    id
+}
+
+fn add_line_sketch(doc: &mut Document, comp: u64, plane: PlaneRef, a: Vec2, b: Vec2, id_name: &str) -> u64 {
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(a, None).unwrap();
+    let p1 = sk.add_point(b, None).unwrap();
+    sk.add_line_pts(p0, p1, Some(id_name)).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    id
+}
+
+fn add_arc_rail_sketch(doc: &mut Document, comp: u64, id_name: &str) -> u64 {
+    let mut sk = Sketch::new();
+    // Bulges from x = 10 at z = 0 and z = 40 out to x = 15 at z = 20 in XZ (y runs down world Z).
+    sk.add_arc(Vec2::new(-27.5, -20.0), Vec2::new(10.0, -40.0), Vec2::new(10.0, 0.0), [None, None, None], Some(id_name)).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    id
+}
+
+fn eval_fresh_no_cache(doc: &Document) -> Model {
+    let mut m = Model::new();
+    m.no_cache = true;
+    m.evaluate(doc);
+    assert!(
+        m.results.iter().all(|r| r.error.is_none()),
+        "fresh eval errors: {:?}",
+        m.results.iter().filter_map(|r| r.error.as_deref()).collect::<Vec<_>>()
+    );
+    m
+}
+
+fn assert_body_matches_fresh(cached: &Model, fresh: &Model, body_name: &str) {
+    let c = kernel::measure(&cached.state().body(body_name).unwrap().body).unwrap();
+    let f = kernel::measure(&fresh.state().body(body_name).unwrap().body).unwrap();
+    assert!((c.volume - f.volume).abs() < 1e-3, "{body_name} volume: cached {} vs fresh {}", c.volume, f.volume);
+    assert!((c.area - f.area).abs() < 1e-3, "{body_name} area: cached {} vs fresh {}", c.area, f.area);
+    assert!(c.bbox.min.dist(f.bbox.min) < 1e-3 && c.bbox.max.dist(f.bbox.max) < 1e-3, "{body_name} bbox: cached {:?} vs fresh {:?}", c.bbox, f.bbox);
+}
+
+#[test]
+fn planar_sweep_path_sketch_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("sweep path in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 4.0, "c");
+    let path = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -20.0), "p");
+    let sw = doc
+        .add_feature(
+            FeatureKind::Sweep {
+                sketch: SketchId(prof),
+                profiles: ProfileSel::All,
+                path_sketch: SketchId(path),
+                path: vec![PathEntry::OfPathSketch("p".into())],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sw).unwrap().component = c1;
+    doc.feature_mut(sw).unwrap().body_names = vec!["Swept".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::new(3.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "Swept");
+}
+
+#[test]
+fn planar_sweep_of_sketch_path_entry_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("sweep OfSketch in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 4.0, "c");
+    let dummy_path = add_line_sketch(&mut doc, c1, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -10.0), "d");
+    let c2_path = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -25.0), "seg");
+    let sw = doc
+        .add_feature(
+            FeatureKind::Sweep {
+                sketch: SketchId(prof),
+                profiles: ProfileSel::All,
+                path_sketch: SketchId(dummy_path),
+                path: vec![PathEntry::OfSketch { sketch: SketchId(c2_path), curve: "seg".into() }],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sw).unwrap().component = c1;
+    doc.feature_mut(sw).unwrap().body_names = vec!["SweptOfSketch".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::new(3.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "SweptOfSketch");
+}
+
+#[test]
+fn planar_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("sweep rail in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 10.0, "c");
+    let path = add_line_sketch(&mut doc, c1, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -40.0), "up");
+    let rail = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XZ".into() }, Vec2::new(10.0, 0.0), Vec2::new(5.0, -40.0), "in");
+    let sw = doc
+        .add_feature(
+            FeatureKind::Sweep {
+                sketch: SketchId(prof),
+                profiles: ProfileSel::All,
+                path_sketch: SketchId(path),
+                path: vec![PathEntry::OfPathSketch("up".into())],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["in".into()] }],
+                rail_fit: RailFit::Scale,
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sw).unwrap().component = c1;
+    doc.feature_mut(sw).unwrap().body_names = vec!["RailedSweep".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "RailedSweep");
+}
+
+#[test]
+fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("loft rail in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let s0 = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 10.0, "c0");
+    let s1 = add_circle_sketch(
+        &mut doc,
+        c1,
+        PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "40 mm".into() },
+        Vec2::ZERO,
+        10.0,
+        "c1",
+    );
+    let rail = add_arc_rail_sketch(&mut doc, c2, "arc");
+    let loft = doc
+        .add_feature(
+            FeatureKind::Loft {
+                sections: vec![
+                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default() },
+                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default() },
+                ],
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
+                rail_fit: RailFit::Stretch,
+                centerline: None,
+                connectors: Vec::new(),
+                leave: [None, None],
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(loft).unwrap().component = c1;
+    doc.feature_mut(loft).unwrap().body_names = vec!["RailedLoft".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "RailedLoft");
+}
+
+#[test]
+fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("surface sweep rail in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 10.0, "c");
+    let path = add_line_sketch(&mut doc, c1, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -40.0), "up");
+    let rail = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XZ".into() }, Vec2::new(10.0, 0.0), Vec2::new(5.0, -40.0), "in");
+    let ssw = doc
+        .add_feature(
+            FeatureKind::SurfaceSweep {
+                sketch: SketchId(prof),
+                profiles: None,
+                curves: vec!["c".into()],
+                path_sketch: SketchId(path),
+                path: vec!["up".into()],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["in".into()] }],
+                rail_fit: RailFit::Scale,
+                spline_as_samples: false,
+                stays_surface: true,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(ssw).unwrap().component = c1;
+    doc.feature_mut(ssw).unwrap().body_names = vec!["RailedSurfaceSweep".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "RailedSurfaceSweep");
+}
+
+#[test]
+fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("surface loft rail in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let s0 = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 10.0, "c0");
+    let s1 = add_circle_sketch(
+        &mut doc,
+        c1,
+        PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "40 mm".into() },
+        Vec2::ZERO,
+        10.0,
+        "c1",
+    );
+    let rail = add_arc_rail_sketch(&mut doc, c2, "arc");
+    let sloft = doc
+        .add_feature(
+            FeatureKind::SurfaceLoft {
+                sections: vec![
+                    SheetSection { sketch: SketchId(s0), profiles: None, curves: vec!["c0".into()], body: None, edges: Vec::new() },
+                    SheetSection { sketch: SketchId(s1), profiles: None, curves: vec!["c1".into()], body: None, edges: Vec::new() },
+                ],
+                continuity: [kernel::Continuity::G0, kernel::Continuity::G0],
+                crown: [0.0, 0.0],
+                rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
+                rail_fit: RailFit::Stretch,
+                faced: true,
+                stays_surface: true,
+                connectors: Vec::new(),
+                leave: [None, None],
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sloft).unwrap().component = c1;
+    doc.feature_mut(sloft).unwrap().body_names = vec!["RailedSurfaceLoft".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "RailedSurfaceLoft");
+}
+
+#[test]
+fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("surface network in C2");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let mut sk = Sketch::new();
+    let p00 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p10 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let p11 = sk.add_point(Vec2::new(10.0, 10.0), None).unwrap();
+    let p01 = sk.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+    sk.add_line_pts(p00, p10, Some("u0")).unwrap();
+    sk.add_line_pts(p01, p11, Some("u1")).unwrap();
+    sk.add_line_pts(p00, p01, Some("v0")).unwrap();
+    sk.add_line_pts(p10, p11, Some("v1")).unwrap();
+    let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.feature_mut(sk_id).unwrap().component = c2;
+    let nc = |curve: &str| NetworkCurve {
+        sketch: Some(SketchId(sk_id)),
+        curves: vec![curve.into()],
+        body: None,
+        edges: Vec::new(),
+        point: None,
+        continuity: kernel::Continuity::G0,
+        strength: None,
+    };
+    let net = doc
+        .add_feature(FeatureKind::SurfaceNetwork { u: vec![nc("u0"), nc("u1")], v: vec![nc("v0"), nc("v1")], operation: Operation::NewBody }, None)
+        .unwrap();
+    doc.feature_mut(net).unwrap().component = c1;
+    doc.feature_mut(net).unwrap().body_names = vec!["NetPatch".into()];
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    let fresh = eval_fresh_no_cache(&doc);
+    assert!(model.last_recomputed > 0, "expected recomputation after moving C2");
+    assert_body_matches_fresh(&model, &fresh, "NetPatch");
+}
+
+#[test]
+fn moving_unrelated_component_preserves_planar_sweep_cache() {
+    let mut doc = Document::new("unrelated C3");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let c3 = doc.add_component(Some("C3"), 0).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 4.0, "c");
+    let path = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -20.0), "p");
+    let sw = doc
+        .add_feature(
+            FeatureKind::Sweep {
+                sketch: SketchId(prof),
+                profiles: ProfileSel::All,
+                path_sketch: SketchId(path),
+                path: vec![PathEntry::OfPathSketch("p".into())],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sw).unwrap().component = c1;
+    block(&mut doc, "C3Box", Vec3::ZERO, [5.0, 5.0, 5.0]);
+    doc.features.last_mut().unwrap().component = c3;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c3, rigid(Vec3::new(15.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 0, "moving unrelated C3 must preserve cache");
+}
+
+#[test]
+fn moving_parent_assembly_containing_both_components_preserves_cache() {
+    let mut doc = Document::new("parent assembly");
+    let asm = doc.add_component(Some("Asm"), 0).unwrap();
+    let c1 = doc.add_component(Some("C1"), asm).unwrap();
+    let c2 = doc.add_component(Some("C2"), asm).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 4.0, "c");
+    let path = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -20.0), "p");
+    let sw = doc
+        .add_feature(
+            FeatureKind::Sweep {
+                sketch: SketchId(prof),
+                profiles: ProfileSel::All,
+                path_sketch: SketchId(path),
+                path: vec![PathEntry::OfPathSketch("p".into())],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sw).unwrap().component = c1;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, asm, rigid(Vec3::new(10.0, -5.0, 2.0), Vec3::ZERO, Vec3::Z, 0.5));
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 0, "moving parent assembly containing both C1 and C2 must preserve cache");
+}
+
+#[test]
+fn same_component_planar_path_sketch_has_zero_placement_digest_and_preserves_cache() {
+    let mut doc = Document::new("same component sweep");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let prof = add_circle_sketch(&mut doc, c1, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 4.0, "c");
+    let path = add_line_sketch(&mut doc, c1, PlaneRef::Origin { name: "XZ".into() }, Vec2::ZERO, Vec2::new(0.0, -20.0), "p");
+    let sw = doc
+        .add_feature(
+            FeatureKind::Sweep {
+                sketch: SketchId(prof),
+                profiles: ProfileSel::All,
+                path_sketch: SketchId(path),
+                path: vec![PathEntry::OfPathSketch("p".into())],
+                path_body: None,
+                path_edges: Vec::new(),
+                orientation: SweepOrientation::Perpendicular,
+                twist: None,
+                scale: None,
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sw).unwrap().component = c1;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    let st = model.state();
+    let f = doc.feature(sw).unwrap();
+    assert_eq!(placement_digest(&doc, f, Some(&st)), 0);
+
+    place(&mut doc, c1, rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.4));
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 0, "moving C1 when path_sketch is in C1 must preserve cache");
+}
+
+#[test]
+fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
+    let mut doc = Document::new("cross component thin extrude");
+    let c1 = doc.add_component(Some("C1"), 0).unwrap();
+    let c2 = doc.add_component(Some("C2"), 0).unwrap();
+    let sk = add_line_sketch(&mut doc, c2, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, Vec2::new(10.0, 0.0), "l");
+    let ext = doc
+        .add_feature(
+            FeatureKind::Extrude {
+                sketch: SketchId(sk),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(serde_json::json!({"distance": "5"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                thin: Some(ThinWall { curves: vec!["l".into()], thickness: "2".into(), side: ThinSide::Center, thickness2: None }),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(ext).unwrap().component = c1;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+    place(&mut doc, c2, rigid(Vec3::new(6.0, 3.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert!(model.last_recomputed > 0, "moving C2 owning thin extrude sketch must invalidate cache");
+
+    let fresh = eval_fresh_no_cache(&doc);
+    let body_name = model.state().bodies[0].name.clone();
+    assert_body_matches_fresh(&model, &fresh, &body_name);
+}
+
+/// Cosmetic tapped holes follow body copies; replaying the hole creates only one per instance.
+#[test]
+fn cosmetic_threads_follow_body_patterns_and_mirrors() {
+    for (mirror, join, spacing) in [(false, false, 40), (false, true, 30), (false, true, 40), (true, false, 40), (true, true, 40)] {
+        let mut doc = Document::new("cosmetic body copies");
+        block(&mut doc, "Plate", Vec3::new(10.0, 0.0, 0.0), [30.0, 30.0, 10.0]);
+        let mut hole = m8_hole(Vec3::new(20.0, 10.0, 10.0), false);
+        if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+            *thread = Some("M8".into());
+            *thread_depth = Some("6".into());
+        }
+        doc.add_feature(hole, None).unwrap();
+        let seed = built(&doc).state().threads[0].clone();
+        let kind = if mirror {
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: join,
+                placements: Vec::new(),
+            }
+        } else {
+            let mut kind = pattern_along_x(0);
+            if let FeatureKind::Pattern { features, bodies, pattern, join: joined, .. } = &mut kind {
+                features.clear();
+                *bodies = vec!["Plate".into()];
+                *joined = join;
+                if let PatternKind::Rectangular { count1, spacing1, .. } = pattern {
+                    *count1 = "3".into();
+                    *spacing1 = spacing.to_string().into();
+                }
+            }
+            kind
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        let state = model.state();
+        assert_eq!(state.threads.len(), if mirror { 2 } else { 3 });
+        for (k, t) in state.threads.iter().enumerate() {
+            assert!(state.body(&t.body).is_some());
+            assert_eq!(t.feature, if k == 0 { seed.feature } else { id });
+            let x = if mirror && k > 0 { -seed.axis_point.x } else { seed.axis_point.x + k as f64 * spacing as f64 };
+            assert!((t.axis_point.x - x).abs() < 1e-8);
+            assert!((t.axis_point.y - seed.axis_point.y).abs() < 1e-8);
+            assert!((t.axis_point.z - seed.axis_point.z).abs() < 1e-8);
+            assert_eq!(t.hand, if mirror && k > 0 { crate::thread_forms::ThreadHand::Left } else { seed.hand });
+            if join && !mirror && spacing == 30 {
+                assert_eq!(t.body, "Plate");
+            } else if k > 0 {
+                assert_ne!(t.body, seed.body);
+            }
+        }
+    }
+}
+
+#[test]
+fn cosmetic_tapped_hole_feature_pattern_has_no_duplicate_threads() {
+    let mut doc = tapped_plate();
+    let mut hole = m8_hole(tapped_spots()[0], false);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+        *thread = Some("M8".into());
+        *thread_depth = Some("6".into());
+    }
+    let id = doc.add_feature(hole, None).unwrap();
+    doc.add_feature(pattern_along_x(id), None).unwrap();
+    let model = built(&doc);
+    assert_eq!(model.state().threads.len(), 4);
+    for (t, point) in model.state().threads.iter().zip(tapped_spots()) {
+        assert_eq!(t.body, "Plate");
+        assert!((t.axis_point.x - point.x).abs() < 1e-8);
+    }
+}
+
+// Reproduce the previous hash without the body-copy thread marker.
+fn fingerprint_before_copied_threads(
+    doc: &Document,
+    prev: u64,
+    f: &Feature,
+    vals: &BTreeMap<String, Value>,
+    rolled_back: bool,
+    steps: &ImportDigests,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prev.hash(&mut h);
+    rolled_back.hash(&mut h);
+    vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+    let cached = hash_feature_json(f, steps, &mut h);
+    // An import read, and a Repair evaluated, with the tolerance heal off are other results.
+    if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
+        ("tolerance heal", "off").hash(&mut h);
+    }
+    // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
+    if let Some(digest) = steps.heal_digest(f.id) {
+        digest.hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::FrameMember { .. }) {
+        // Older cached member bodies do not have line provenance; rebuild them once.
+        "frame-member-line".hash(&mut h);
+    }
+    let owned;
+    let names: &[String] = match &cached {
+        Some(entry) => &entry.2,
+        None => {
+            owned = param_names(f);
+            &owned
+        }
+    };
+    for n in names {
+        n.hash(&mut h);
+        match (vals.get(n), doc.text_param(n)) {
+            (Some(v), _) => {
+                v.v.to_bits().hash(&mut h);
+                v.len.hash(&mut h);
+                v.ang.hash(&mut h);
+                // Only a value that has a mass power hashes it, so the fingerprints a design's
+                // saved model cache holds from before masses existed still match.
+                if v.mass != 0 {
+                    v.mass.hash(&mut h);
+                }
+            }
+            (None, Some(p)) => p.text.hash(&mut h),
+            (None, None) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+fn threaded_copy_plate() -> Document {
+    let mut doc = Document::new("cosmetic body copies");
+    block(&mut doc, "Plate", Vec3::new(10.0, 0.0, 0.0), [30.0, 30.0, 10.0]);
+    let mut hole = m8_hole(Vec3::new(20.0, 10.0, 10.0), false);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+        *thread = Some("M8".into());
+        *thread_depth = Some("6".into());
+    }
+    doc.add_feature(hole, None).unwrap();
+    doc
+}
+
+#[test]
+fn saved_body_copies_without_thread_marker_rebuild() {
+    for mirror in [false, true] {
+        let mut doc = threaded_copy_plate();
+        let kind = if mirror {
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: false,
+                placements: Vec::new(),
+            }
+        } else {
+            let mut kind = pattern_along_x(0);
+            if let FeatureKind::Pattern { features, bodies, .. } = &mut kind {
+                features.clear();
+                *bodies = vec!["Plate".into()];
+            }
+            kind
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        let expected = model.state().threads.clone();
+        let mut saved = model.saved(&doc).unwrap();
+        // Simulate a pre-change result: no copied markings and the old chain hash.
+        let vals = super::evaluation_values(&doc).0;
+        let f = doc.feature(id).unwrap();
+        let prev = model.results[model.results.len() - 2].fingerprint;
+        let steps = ImportDigests::default();
+        let current = fingerprint(&doc, prev, f, &vals, false, &steps);
+        let legacy = fingerprint_before_copied_threads(&doc, prev, f, &vals, false, &steps);
+        assert_ne!(current, legacy);
+        let old_chain = model.result(id).unwrap().fingerprint ^ current ^ legacy;
+        saved.records["states"].as_array_mut().unwrap().last_mut().unwrap()["threads"] = serde_json::json!([[0, 1]]);
+        assert!(Model::adopt(&doc, &saved).is_ok(), "the incomplete markings alone do not invalidate the saved hash");
+        let features = saved.records["features"].as_array_mut().unwrap();
+        features.last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
+        assert!(Model::adopt(&doc, &saved).is_err(), "old fingerprint must reject stale saved results");
+        let rebuilt = built(&doc);
+        assert_eq!(rebuilt.state().threads, expected);
+    }
+}
+
+#[test]
+fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
+    let mut doc = threaded_copy_plate();
+    let part = doc.add_component(Some("Source"), 0).unwrap();
+    for f in &mut doc.features {
+        f.component = part;
+    }
+    let occurrence = doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: false,
+                placements: vec![vec![occurrence]],
+            },
+            None,
+        )
+        .unwrap();
+    block(&mut doc, "Unrelated", Vec3::new(200.0, 0.0, 0.0), [5.0; 3]);
+    let mut model = built(&doc);
+    let before = model.state().threads.iter().find(|t| t.feature == mirror).unwrap().axis_point;
+    place(&mut doc, part, rigid(Vec3::new(7.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    let after = state.threads.iter().find(|t| t.feature == mirror).unwrap().axis_point;
+    // Reusing the moved result must not leave the thread behind: it moves, and it matches a fresh build.
+    let fresh = eval_fresh_no_cache(&doc).state().threads.iter().find(|t| t.feature == mirror).map(|t| t.axis_point);
+    assert!(after.dist(before) > 1e-6, "the mirrored thread didn't move: {before:?}");
+    assert!(fresh.is_some_and(|p| p.dist(after) < 1e-8), "after {after:?} fresh {fresh:?}");
+    assert_eq!(state.threads, eval_fresh_no_cache(&doc).state().threads);
+}
+
+#[test]
+fn repeated_combined_mirror_has_no_duplicate_threads() {
+    let mut doc = threaded_copy_plate();
+    doc.add_feature(
+        FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec!["Plate".into(), "Plate".into()],
+            combine: true,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let model = built(&doc);
+    let state = model.state();
+    // Listing the body twice mirrors it twice, and each union can leave its own mirrored lump: one thread per body and
+    // site, never two identical records on one body.
+    for (k, a) in state.threads.iter().enumerate() {
+        for b in &state.threads[k + 1..] {
+            assert!(!(a.body == b.body && a.axis_point.dist(b.axis_point) < 1e-8), "duplicate thread on {}: {:?}", a.body, state.threads);
+        }
+    }
+    let bodies: Vec<&String> = state.bodies.iter().map(|b| &b.name).collect();
+    let with_threads: std::collections::BTreeSet<&str> = state.threads.iter().map(|t| t.body.as_str()).collect();
+    assert_eq!(with_threads.len(), state.threads.len(), "{:?} on {bodies:?}", state.threads);
+    assert!(state.threads.iter().any(|t| (t.axis_point.x - 20.0).abs() < 1e-8));
+    assert!(state.threads.iter().any(|t| (t.axis_point.x + 20.0).abs() < 1e-8));
+}
+
+#[test]
+fn combined_mirror_thread_dedup_preserves_distinct_markings() {
+    let model = built(&threaded_copy_plate());
+    let mut state = (*model.state()).clone();
+    let seed = state.threads[0].clone();
+    let mut same = seed.clone();
+    same.feature += 1;
+    same.axis_point.x += 1e-10;
+    state.threads.push(same);
+    super::dedup_threads(&mut state);
+    assert_eq!(state.threads.len(), 1);
+    let mut variants = vec![seed.clone(); 7];
+    variants[0].body = "Other".into();
+    variants[1].axis_point.x += 0.01;
+    variants[2].axis = solidcraft_geom::UnitVec3::new(Vec3::X).unwrap();
+    variants[3].start += 0.01;
+    variants[4].end += 0.01;
+    variants[5].hand = crate::thread_forms::ThreadHand::Left;
+    variants[6].pitch += 0.01;
+    state.threads.extend(variants);
+    super::dedup_threads(&mut state);
+    assert_eq!(state.threads.len(), 8);
+}
+
+/// A hole along a world axis beside a wall of the part it drills reads how high the part rises
+/// from the part's exact box, without moving the part into the hole's frame: the moved copy was
+/// a new record, which the kernel read in again with every blend face proved again, so on a
+/// filleted part that was most of every hole drilled into it. A slanted hole still measures the
+/// part in its own frame, where the box is tight about its axis.
+#[test]
+fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
+    let plate = kernel::box_solid(Vec3::new(-50.0, -50.0, -5.0), Vec3::new(50.0, 50.0, 0.0)).unwrap();
+    let wall = kernel::box_solid(Vec3::new(10.0, -50.0, 0.0), Vec3::new(20.0, 50.0, 10.0)).unwrap();
+    let part = kernel::boolean(&plate, &wall, kernel::BoolOp::Union).unwrap().unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Part".into(), part, 0));
+    // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
+    let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
+    assert_eq!(work.run_on_frames, 0, "{work:?}");
+    // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
+    let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
+    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    assert_eq!(work.run_on_frames, 1, "{work:?}");
+}
+
+/// A hole's direction never skips a body silently. A body whose exact box the kernel can't
+/// measure is still asked for its faces at the hole's point, and a body that can't name its
+/// faces there, or the normal of one of them, fails the hole instead of being left out (a body
+/// left out keeps the saved direction, which may drill away from its face into the air).
+#[test]
+fn a_hole_direction_never_skips_a_body_the_kernel_cant_answer_for() {
+    let p = Vec3::new(1.0, 2.0, 3.0);
+    let tol = 1e-5;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let refused = || kernel::KernelError::Failed("refused".into());
+    // No exact box: the faces are still asked for, and the face found gives its normal.
+    let got = super::hole_body_normals(Err(refused()), || Ok(vec![(4, 0.0)]), |f| Ok((f == 4).then_some(up)), p, tol).unwrap();
+    assert_eq!(got, Some(vec![up]), "a body without an exact box is still asked for its faces");
+    // A box that rules the point out skips the body without asking.
+    let far = solidcraft_geom::Aabb3 { min: Vec3::new(10.0, 10.0, 10.0), max: Vec3::new(11.0, 11.0, 11.0) };
+    let got = super::hole_body_normals(Ok(far), || Err(refused()), |_| Err(refused()), p, tol).unwrap();
+    assert_eq!(got, None, "a box away from the point needs no face query");
+    // A box that holds the point, and the kernel refuses the faces: an error, not a skip.
+    let near = solidcraft_geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(5.0, 5.0, 5.0) };
+    assert!(super::hole_body_normals(Ok(near), || Err(refused()), |_| Ok(Some(up)), p, tol).is_err(), "refused faces fail the hole");
+    assert!(super::hole_body_normals(Err(refused()), || Err(refused()), |_| Ok(Some(up)), p, tol).is_err(), "no box and refused faces fail the hole");
+    // A face found whose normal the kernel refuses: an error too.
+    assert!(super::hole_body_normals(Ok(near), || Ok(vec![(0, 0.0)]), |_| Err(refused()), p, tol).is_err(), "a refused normal fails the hole");
+    // No face that close: the body has nothing to say, and that is not an error.
+    assert_eq!(super::hole_body_normals(Ok(near), || Ok(Vec::new()), |_| Err(refused()), p, tol).unwrap(), None);
+    // A face with no normal at the point (an apex) is on the face but adds no normal.
+    assert_eq!(super::hole_body_normals(Ok(near), || Ok(vec![(2, 0.0)]), |_| Ok(None), p, tol).unwrap(), Some(Vec::new()));
+    // A face that has no normal at the point (the kernel says so) adds none; a kernel that fails
+    // to answer still fails the hole.
+    let none_here = super::normal_if_the_face_has_one(Err(kernel::KernelError::Invalid("the face has no normal at that point".into())));
+    assert_eq!(none_here.unwrap(), None, "a pole or apex is no normal, not a failure");
+    assert!(super::normal_if_the_face_has_one(Err(refused())).is_err(), "a failed answer still fails the hole");
+    assert_eq!(super::normal_if_the_face_has_one(Ok(Some(up))).unwrap(), Some(up));
+}
+
+/// A hole whose point is a sphere's pole, where a sphere's face has no unique normal: the hole
+/// gets an answer, never an error.
+#[test]
+fn a_hole_at_a_sphere_pole_is_not_refused() {
+    let ball = kernel::sphere(Vec3::ZERO, 10.0).unwrap();
+    let pole = Vec3::new(0.0, 0.0, 10.0);
+    for face in 0..ball.face_count() {
+        assert!(super::hole_face_normal(&ball, face, pole, 1e-6).is_ok(), "face {face} at the pole");
+    }
+}
+
+/// A hole at a cone's apex, where the cone has no normal: alone it keeps its direction, and a
+/// block whose face passes through the apex is no reason to refuse it: the faces that have a
+/// normal decide, the block's top face here. Made-up
+/// shapes: a cone of radius 5 and height 10 turned about the y axis, apex at (0, 10, 0); a block
+/// "Under" from (-1, 9, -10), size 2 x 2 x 10, whose top face z = 0 holds the apex. The direction
+/// +Z leaves that top face (its normal is +Z), so it is mirrored to -Z, into the block.
+#[test]
+fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_normal() {
+    use kernel::api::{Loop2, Region2};
+    let pts = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)];
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    let cone = kernel::revolve(&Plane::XY, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().remove(0);
+    let apex = Vec3::new(0.0, 10.0, 0.0);
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Cone".into(), cone, 0));
+    let dir = Vec3::Z;
+    let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
+    assert!((got - dir).len2() < 1e-18, "a cone apex alone keeps the direction: {got:?}");
+    let block = kernel::box_solid(Vec3::new(-1.0, 9.0, -10.0), Vec3::new(1.0, 11.0, 0.0)).unwrap();
+    state.bodies.push(ModelBody::new("Under".into(), block, 1));
+    let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
+    assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
+}
+
+/// Two circles of radius 10 (curves `c0` at z = 0 and `c1` at z = 40) lofted into `Loft`, with
+/// `connectors` and `leave` (#16528): the document and the loft's feature id.
+fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2]) -> (Document, u64, u64) {
+    let mut doc = Document::new("loft shape");
+    let xy = || PlaneRef::Origin { name: "XY".into() };
+    let s0 = add_circle_sketch(&mut doc, 0, xy(), Vec2::ZERO, 10.0, "c0");
+    let s1 = add_circle_sketch(&mut doc, 0, PlaneRef::Offset { base: Box::new(xy()), distance: "40 mm".into() }, Vec2::ZERO, 10.0, "c1");
+    let section = |sketch: u64| LoftSection { sketch: SketchId(sketch), profiles: ProfileSel::All, point: None, tip: Default::default() };
+    let loft = doc
+        .add_feature(
+            FeatureKind::Loft {
+                sections: vec![section(s0), section(s1)],
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                rails: Vec::new(),
+                rail_fit: RailFit::Scale,
+                centerline: None,
+                connectors,
+                leave,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(loft).unwrap().body_names = vec!["Loft".into()];
+    (doc, loft, s1)
+}
+
+/// A connector point on a curve of the circle loft's sections.
+fn on_curve(curve: &str, at: f64) -> LoftConnectorPoint {
+    LoftConnectorPoint { curve: curve.into(), at }
+}
+
+/// A loft connector names its sections' curves: when the curve one point names is deleted (the
+/// section's circle drawn again, under another id), the loft fails with the typed error that
+/// names the connector and the section, instead of dropping the connector (#16528).
+#[test]
+fn a_loft_connector_on_a_deleted_curve_fails_the_loft_naming_it() {
+    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)] };
+    let (mut doc, loft, top) = circle_loft(vec![connector], [None, None]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let Some(FeatureKind::Sketch { sketch, .. }) = doc.feature_mut(top).map(|f| &mut f.kind) else { panic!("the top section is a sketch") };
+    sketch.remove_curves(&[0]);
+    sketch.add_circle(Vec2::ZERO, 10.0, None, Some("c2")).unwrap();
+    model.evaluate(&doc);
+    let error = model.result(loft).and_then(|r| r.error.clone()).unwrap_or_default();
+    let want = DocError::LoftConnectorLost { connector: 0, section: 1, what: "curve `c1`".into() }.to_string();
+    assert!(error.contains(&want), "{error}");
+}
+
+/// A loft without connectors or end angles saves exactly as lofts saved before them, keys and
+/// all, and reads back to the same text; one with them saves them and reads them back as they
+/// were (#16528).
+#[test]
+fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
+    let (plain, _, _) = circle_loft(Vec::new(), [None, None]);
+    let text = plain.to_json();
+    assert!(!text.contains("\"connectors\"") && !text.contains("\"leave\""), "{text}");
+    assert_eq!(Document::from_json(&text).unwrap().to_json(), text);
+    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)] }];
+    let leave = [Some(LoftEndLeave { angle: 20.0, strength: 1.5 }), None];
+    let (shaped, loft, _) = circle_loft(connectors.clone(), leave);
+    let reopened = Document::from_json(&shaped.to_json()).unwrap();
+    match &reopened.feature(loft).unwrap().kind {
+        FeatureKind::Loft { connectors: read, leave: read_leave, .. } => assert_eq!((read, read_leave), (&connectors, &leave)),
+        other => panic!("not a loft: {other:?}"),
+    }
+}
+
+/// #25459: bodies built in the root and moved into components with `BodyTransfer`
+/// (`component.move_bodies` / `component.from_bodies`), including chained transfers and
+/// component-local edits after the transfer, keep `Model::evaluate_shared` on its placement-only
+/// reuse fast path. Cross-component cuts or patterns replaying a feature across a transfer into
+/// another component still fall back conservatively to ordinary evaluation.
+#[test]
+fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
+    use crate::BodyName;
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    use crate::points::{Dir, FacePick, Position};
+
+    // 1. Positive reuse: boxes built in root, moved via BodyTransfer into Static (with non-identity
+    //    transfer frame) and Rotor, plus a chained transfer and a local Fillet in Rotor.
+    {
+        let mut doc = Document::new("body transfer reuse");
+        let static_comp = doc.add_component(Some("Static"), 0).unwrap();
+        let staging = doc.add_component(Some("Staging"), 0).unwrap();
+        let rotor = doc.add_component(Some("Rotor"), 0).unwrap();
+        let static_occ = doc.occurrences.iter().find(|o| o.component == static_comp).unwrap().id;
+        let rotor_occ = doc.occurrences.iter().find(|o| o.component == rotor).unwrap().id;
+        doc.occurrences.iter_mut().find(|o| o.id == static_occ).unwrap().grounded = true;
+
+        let make_box = |doc: &mut Document, corner: Vec3, size: Vec3, name: &str| {
+            let id = doc
+                .add_feature(
+                    FeatureKind::Box {
+                        corner: point_expr(corner),
+                        length: format!("{}", size.x).into(),
+                        width: format!("{}", size.y).into(),
+                        height: format!("{}", size.z).into(),
+                        operation: Operation::NewBody,
+                        centred: false,
+                        turn: None,
+                    },
+                    Some(name),
+                )
+                .unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+            id
+        };
+        let b0 = make_box(&mut doc, Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0), "B0");
+        let _arm = make_box(&mut doc, Vec3::new(0.0, -105.0, 45.0), Vec3::new(200.0, 10.0, 10.0), "Arm");
+
+        let shift = rigid(Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.2);
+        let t0 = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("B0".into())], from: 0, to: static_comp, transform: shift }, None)
+            .unwrap();
+        doc.feature_mut(t0).unwrap().component = static_comp;
+
+        // Chained transfer: root -> Staging -> Rotor.
+        let t1 = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Arm".into())], from: 0, to: staging, transform: crate::IDENTITY }, None)
+            .unwrap();
+        doc.feature_mut(t1).unwrap().component = staging;
+        let t2 = doc
+            .add_feature(
+                FeatureKind::BodyTransfer { bodies: vec![BodyName("Arm".into())], from: staging, to: rotor, transform: crate::IDENTITY },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(t2).unwrap().component = rotor;
+
+        // Component-local fillet in Rotor on the transferred body.
+        let fillet = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(Vec3::new(100.0, -105.0, 55.0))],
+                    radius: "1.5".into(),
+                    body: Some(BodyName("Arm".into())),
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                },
+                Some("ArmFillet"),
+            )
+            .unwrap();
+        doc.feature_mut(fillet).unwrap().component = rotor;
+
+        doc.assembly.joints.push(Joint {
+            id: 1,
+            name: "J".into(),
+            kind: JointKind::Revolute,
+            a: JointOrigin::new(static_occ, Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) }),
+            b: JointOrigin::new(rotor_occ, Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) }),
+            values: vec![0.0],
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            angle: 0.0,
+            suppressed: false,
+            exprs: Default::default(),
+            offset_xy: [0.0; 2],
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            constraint: None,
+            dynamics: Vec::new(),
+        });
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let proven = model.state();
+
+        for deg in [30.0_f64, 90.0, 180.0, -45.0] {
+            let d = Arc::make_mut(&mut doc);
+            d.assembly.joints[0].values[0] = deg.to_radians();
+            let solution = joints::solve(d, &model.state());
+            assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "deg={deg}: {solution:?}");
+            d.apply_joint_solution(&solution);
+
+            assert!(!model.evaluate_shared(&doc), "joint drive to {deg} deg must hit placement-only reuse");
+            assert_eq!(model.last_recomputed, 0);
+            assert!(Arc::ptr_eq(&proven, &model.state()));
+            assert!(model.is_current(&doc));
+            assert_world_bit_exact(&doc, &model, &format!("body transfer joint {deg} deg"));
+        }
+
+        // Editing a geometry input or transfer matrix invalidates and then re-proves.
+        let FeatureKind::Box { length, .. } = &mut Arc::make_mut(&mut doc).feature_mut(b0).unwrap().kind else { panic!("box") };
+        *length = "14".into();
+        assert!(model.evaluate_shared(&doc), "geometry edit before BodyTransfer must invalidate");
+        let next_proven = model.state();
+        place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.3));
+        assert!(!model.evaluate_shared(&doc), "move after re-evaluation must hit placement-only reuse");
+        assert!(Arc::ptr_eq(&next_proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, "body transfer after edit");
+    }
+
+    // 2. Negative fallback: a root Cut modifying a body after BodyTransfer moved it into Rotor.
+    {
+        let mut doc = Document::new("cross-component cut after transfer");
+        let rotor = doc.add_component(Some("Rotor"), 0).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let tr = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Plate".into())], from: 0, to: rotor, transform: crate::IDENTITY }, None)
+            .unwrap();
+        doc.feature_mut(tr).unwrap().component = rotor;
+        // Cut stays in root (0) while targeting Plate (now in Rotor).
+        let cut = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(5.0, 5.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::Cut,
+                    centred: false,
+                    turn: None,
+                },
+                Some("RootCut"),
+            )
+            .unwrap();
+        doc.feature_mut(cut).unwrap().participants = vec!["Plate".into()];
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "root cut into transferred body must fall back to ordinary evaluation");
+        assert_world_bit_exact(&doc, &model, "root cut after transfer");
+    }
+
+    // 3. Negative fallback: a root Pattern replaying a root Hole after BodyTransfer moved the
+    //    body into Rotor (even when the pattern copy misses the body at the initial pose).
+    {
+        let mut doc = Document::new("pattern across body transfer");
+        let rotor = doc.add_component(Some("Rotor"), 0).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let hole = doc
+            .add_feature(
+                FeatureKind::Hole {
+                    position: FacePick(Vec3::new(5.0, 10.0, 10.0)),
+                    at: None,
+                    direction: point_expr(-Vec3::Z),
+                    diameter: "4".into(),
+                    depth: Some("10".into()),
+                    hole: HoleKind::Simple,
+                    points: None,
+                    thread: None,
+                    auto_thread_diameter: false,
+                    saved_drill_for: None,
+                    thread_depth: None,
+                    hand: Default::default(),
+                    thread_class: None,
+                    modeled: false,
+                    ease_out: None,
+                    to: None,
+                    references: Vec::new(),
+                    old_surface_start: false,
+                    mirror_outward: false,
+                    measure_from: Default::default(),
+                    hardware: None,
+                    from_position: false,
+                    position_in_component: false,
+                    face_as_drawn: false,
+                    far: None,
+                },
+                Some("Hole1"),
+            )
+            .unwrap();
+        let tr = doc
+            .add_feature(FeatureKind::BodyTransfer { bodies: vec![BodyName("Plate".into())], from: 0, to: rotor, transform: crate::IDENTITY }, None)
+            .unwrap();
+        doc.feature_mut(tr).unwrap().component = rotor;
+        let pat = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(hole)],
+                    pattern: crate::PatternKind::Rectangular {
+                        dir1: Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "8".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
+                        alignment: Default::default(),
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: Default::default(),
+                        extent2: Default::default(),
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                Some("Pat"),
+            )
+            .unwrap();
+        doc.feature_mut(pat).unwrap().participants = vec!["Plate".into()];
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        place(Arc::make_mut(&mut doc), rotor, rigid(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.5));
+        assert!(model.evaluate_shared(&doc), "pattern across BodyTransfer into another component must fall back");
+        assert_world_bit_exact(&doc, &model, "pattern across transfer");
+    }
+}
+
+/// A grounded part and a part turned by a revolute joint about Z at (0, -100, 50), for the
+/// placement-only reuse tests: returns the document and the two components.
+fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new(name);
+    let fixed = doc.add_component(Some("Static"), 0).unwrap();
+    let turned = doc.add_component(Some("Rotor"), 0).unwrap();
+    let fixed_occ = doc.occurrences.iter().find(|o| o.component == fixed).unwrap().id;
+    let turned_occ = doc.occurrences.iter().find(|o| o.component == turned).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == fixed_occ).unwrap().grounded = true;
+    let arm = add_named(
+        &mut doc,
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, -105.0, 45.0)),
+            length: "200".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+    );
+    doc.feature_mut(arm).unwrap().component = turned;
+    let at = Snap::Frame { origin: Vec3::new(0.0, -100.0, 50.0), z: Vec3::Z, x: Some(Vec3::X) };
+    doc.assembly.joints.push(Joint {
+        id: 1,
+        name: "J".into(),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(fixed_occ, at.clone()),
+        b: JointOrigin::new(turned_occ, at),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        constraint: None,
+        dynamics: Vec::new(),
+    });
+    (doc, fixed, turned)
+}
+
+/// Turns the joint of [`grounded_and_turned_parts`] to `deg` and refreshes the model as a motion
+/// study step does; returns whether the timeline was evaluated.
+fn turn_joint(doc: &mut Arc<Document>, model: &mut Model, deg: f64) -> bool {
+    let d = Arc::make_mut(doc);
+    d.assembly.joints[0].values[0] = deg.to_radians();
+    let solution = joints::solve(d, &model.state());
+    assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "deg={deg}: {solution:?}");
+    d.apply_joint_solution(&solution);
+    model.evaluate_shared(doc)
+}
+
+/// A sketch on XY with one line `path` from the origin to `to`, in component `comp`.
+fn path_sketch_in(doc: &mut Document, comp: u64, to: Vec2) -> u64 {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sk.add_point(to, None).unwrap();
+    sk.add_line_pts(a, b, Some("path")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    id
+}
+
+fn pipe_along(sketch: u64) -> FeatureKind {
+    serde_json::from_value(serde_json::json!({"type": "pipe", "path_sketch": sketch, "path": ["path"], "diameter": "4"})).unwrap()
+}
+
+/// Pipes, coils and construction planes whose inputs are all in their own component keep a motion
+/// study on placement-only reuse: one of them in a design no longer makes every step evaluate the
+/// whole timeline. A pipe along another component's sketch, or a coil about a construction axis,
+/// still evaluates again.
+#[test]
+fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
+    // 1. All local: a pipe along its own sketch, a coil of its own section, a construction plane
+    //    offset from XY, all in the grounded part; turning the other part evaluates nothing.
+    {
+        let (mut doc, fixed, turned) = grounded_and_turned_parts("local pipe, coil and plane");
+        let path = path_sketch_in(&mut doc, fixed, Vec2::new(40.0, 0.0));
+        let pipe = add_named(&mut doc, pipe_along(path));
+        doc.feature_mut(pipe).unwrap().component = fixed;
+        // A pipe in the turned part along that part's own sketch: its path is read in the part's
+        // own frame exactly, so it is the same at every placement, bit for bit.
+        let turned_path = path_sketch_in(&mut doc, turned, Vec2::new(0.0, -60.0));
+        let turned_pipe = add_named(&mut doc, pipe_along(turned_path));
+        doc.feature_mut(turned_pipe).unwrap().component = turned;
+        let coil = add_named(
+            &mut doc,
+            serde_json::from_value(serde_json::json!({
+                "type": "coil", "base": ["0", "30", "0"], "diameter": "20", "pitch": "8", "turns": "2", "section_size": "1"
+            }))
+            .unwrap(),
+        );
+        doc.feature_mut(coil).unwrap().component = fixed;
+        let plane = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(plane).unwrap().component = fixed;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let proven = model.state();
+        for deg in [30.0_f64, 90.0, 180.0, -45.0] {
+            assert!(!turn_joint(&mut doc, &mut model, deg), "turning to {deg} deg must hit placement-only reuse");
+            assert_eq!(model.last_recomputed, 0);
+            assert!(Arc::ptr_eq(&proven, &model.state()));
+            assert_world_bit_exact(&doc, &model, &format!("local pipe, coil and plane at {deg} deg"));
+        }
+    }
+
+    // 2. A pipe in the turned part along a sketch of the grounded part reads the sketch through
+    //    the parts' placements: turning evaluates again.
+    {
+        let (mut doc, fixed, turned) = grounded_and_turned_parts("pipe along another part's sketch");
+        let path = path_sketch_in(&mut doc, fixed, Vec2::new(40.0, 0.0));
+        let pipe = add_named(&mut doc, pipe_along(path));
+        doc.feature_mut(pipe).unwrap().component = turned;
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        assert!(turn_joint(&mut doc, &mut model, 60.0), "a pipe along another part's sketch must evaluate again");
+        assert_world_bit_exact(&doc, &model, "pipe along another part's sketch");
+    }
+
+    // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
+    //    coil's frame through its part's placement) is not local.
+    for axis in [AxisRef::Construction { name: "Spine".into() }, AxisRef::World { axis: "Z".into() }] {
+        let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
+        let coil = add_named(
+            &mut doc,
+            serde_json::from_value(serde_json::json!({
+                "type": "coil", "base": ["0", "30", "0"], "diameter": "20", "pitch": "8", "turns": "2", "section_size": "1"
+            }))
+            .unwrap(),
+        );
+        let feature = doc.feature_mut(coil).unwrap();
+        feature.component = fixed;
+        let FeatureKind::Coil { axis_ref, .. } = &mut feature.kind else { panic!("expected a Coil") };
+        *axis_ref = Some(axis.clone());
+        let feature = doc.feature(coil).unwrap().clone();
+        let before = ModelState::default();
+        let components: std::collections::HashMap<u64, u64> = doc.features.iter().map(|g| (g.id, g.component)).collect();
+        assert!(!super::placement_reuse::placement_local_feature(&doc, &feature, &before, &before, &components), "{axis:?}");
+    }
+}
+
+/// #25703: an Extrude Through All that names its target bodies reads only those bodies'
+/// bounds, so changing an unrelated body restores the cut instead of rebuilding it (including
+/// two-sided `through_all2` and a pattern replaying the cut). An untargeted Through All reads
+/// every body and still rebuilds when any body changes.
+#[test]
+fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_changes() {
+    let make_doc = |targets: Vec<BodyName>, through_all: bool, through_all2: bool, with_pattern: bool| {
+        let mut doc = Document::new("through-all-cache");
+        doc.set_param("L", "50 mm", None, None).unwrap();
+        doc.set_param("W", "20 mm", None, None).unwrap();
+        let mover = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(-200.0, 0.0, 0.0)),
+                    length: "L".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Mover"),
+            )
+            .unwrap();
+        doc.feature_mut(mover).unwrap().body_names = vec!["Mover".into()];
+        let block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(0.0, -5.0, 0.0)),
+                    length: "30".into(),
+                    width: "W".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+        let mut sk = solidcraft_sketch::Sketch::new();
+        // Plane::XZ has x = +X, y = -Z, normal = +Y, so y in [-15, -5] maps to z in [5, 15].
+        let p0 = sk.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(11.0, -15.0), None).unwrap();
+        let p2 = sk.add_point(Vec2::new(11.0, -5.0), None).unwrap();
+        let p3 = sk.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+            sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
+        let extent: Extent = serde_json::from_value(serde_json::json!({
+            "distance": if through_all { "1" } else { "5" },
+            "distance2": through_all2.then_some("1"),
+            "direction": if through_all2 { "positive" } else { "symmetric" },
+            "through_all": through_all,
+            "through_all2": through_all2,
+        }))
+        .unwrap();
+        let cut = doc
+            .add_feature(
+                FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation: Operation::Cut, targets, thin: None },
+                Some("Cut"),
+            )
+            .unwrap();
+        if with_pattern {
+            doc.add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(cut)],
+                    pattern: crate::PatternKind::Rectangular {
+                        dir1: Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "12".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
+                        alignment: Default::default(),
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: Default::default(),
+                        extent2: Default::default(),
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                Some("Pat"),
+            )
+            .unwrap();
+        }
+        doc
+    };
+
+    // 1. Targeted symmetric Through All cut: changing Mover restores Block, Sk, and Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+
+    for l in ["60 mm", "70 mm"] {
+        doc.set_param("L", l, None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "L={l}");
+        assert!((volume(&model, "Block") - (30.0 * 20.0 * 20.0 - 6.0 * 10.0 * 20.0)).abs() < 1e-4);
+    }
+
+    // Changing the targeted body Block must rebuild Block and Cut (Mover stays in the unchanged prefix).
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1));
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+
+    // 2. Targeted two-sided Through All (`through_all2`): changing Mover restores Cut.
+    let mut doc = make_doc(vec![BodyName("Block".into())], false, true, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "through_all2 targeted");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 1), "through_all2 target changed");
+
+    // 3. Untargeted Through All: reads all bodies' bounds, so changing Mover still rebuilds Cut.
+    let mut doc = make_doc(vec![], true, false, false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (2, 2), "untargeted through_all must rebuild");
+
+    // 4. Pattern replaying a targeted Through All cut: changing Mover restores Cut and Pat.
+    let mut doc = make_doc(vec![BodyName("Block".into())], true, false, true);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    doc.set_param("L", "60 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (1, 4), "pattern of targeted through_all");
+    doc.set_param("W", "30 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!((model.last_recomputed, model.last_restored), (3, 1), "pattern rebuilds when target changes");
+    assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
+}
+
+/// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
+/// from it does not drill it again, while moving that body onto the axis does, and both give what
+/// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
+/// (The plate is the largest body: the hole's tolerances follow the largest body's size.)
+#[test]
+fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
+    for named in [false, true] {
+        let mut doc = Document::new("hole off axis");
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        doc.set_param("bh", "6 mm", None, None).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "40".into(),
+                    width: "40".into(),
+                    height: "6".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let other = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("bx"), crate::Expr::from("0"), crate::Expr::from("-20")],
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "bh".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Other"),
+            )
+            .unwrap();
+        doc.feature_mut(other).unwrap().body_names = vec!["Other".into()];
+        let kind = hole(Vec3::new(10.0, 10.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 3.0);
+        let names = if named {
+            let mut seed = Model::new();
+            seed.evaluate(&doc);
+            let names = face_point_names(&doc, &seed.state(), &kind, 0).unwrap();
+            assert!(names.iter().any(|n| !n.is_empty()), "{names:?}");
+            names
+        } else {
+            Vec::new()
+        };
+        let hole_f = doc.add_feature(kind, Some("Hole1")).unwrap();
+        doc.feature_mut(hole_f).unwrap().face_names = names;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        // Far from the axis: only the edited body is built again and the hole is taken from the
+        // cache (the plate, before the edit, is neither recomputed nor counted as restored).
+        doc.set_param("bh", "8 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 1), "named: {named}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+        // Under the hole, which drills through all: the hole cuts it too.
+        doc.set_param("bx", "0 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(model.last_recomputed, 2, "named: {named}");
+        let cold = cold_model(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold), "named: {named}");
+        let volume = |m: &Model| kernel::measure(&m.state().body("Other").unwrap().body).unwrap().volume;
+        assert!(volume(&model) < 20.0 * 20.0 * 8.0 - 1.0, "the moved body is drilled: {}", volume(&model));
+        // And back off the axis.
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+    }
+}
+
+/// An import's result stays cached while its feature is in the design, whatever the byte budget
+/// of the other changes drops (a design whose imported parts hold more than that budget parsed
+/// some of their STEP text again on every replay); an edited import's earlier result and a
+/// deleted import's result go back to the bounded changes.
+#[test]
+fn imports_stay_cached_while_their_feature_is_in_the_design() {
+    use super::{CachedEval, Change, EvalCache, ImportChange};
+    let import = |n: usize| CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Change::Import(ImportChange {
+            bodies: Arc::from(Vec::new()),
+            threads: Arc::from(Vec::new()),
+            blocked: Arc::from(vec![format!("b{n}")]),
+        }),
+    };
+    let mut c = EvalCache::default();
+    c.changes.budget = 1;
+    c.pin_import(7, 70, import(0), 1 << 30);
+    for k in 0..100u64 {
+        c.changes.put(1000 + k, import(k as usize), 1 << 20, 0.0);
+    }
+    assert!(c.change(70).is_some(), "the pinned import survives a full change budget");
+    assert_eq!(c.pinned_imports(), (1, 1 << 30));
+    c.pin_import(7, 71, import(1), 10);
+    assert_eq!(c.pinned_imports(), (1, 10), "one entry per import feature");
+    assert!(c.change(71).is_some());
+    c.unpin_imports_except(&std::collections::HashSet::from([7]));
+    assert_eq!(c.pinned_imports().0, 1, "a live feature keeps its import");
+    c.unpin_imports_except(&std::collections::HashSet::new());
+    assert_eq!(c.pinned_imports().0, 0, "a deleted feature's import is let go");
+}
+
+/// What an evaluation ahead keeps for the run after it is bounded by bytes as well as by count:
+/// the first result is always kept, then nothing past the byte budget.
+#[test]
+fn kept_results_are_bounded_by_bytes() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+    };
+    let kept = KeptResults::default();
+    kept.put(1, &e, super::kept_bytes() + 1);
+    assert_eq!(kept.len(), 1, "the first result is always kept");
+    kept.put(2, &e, 1);
+    assert_eq!(kept.len(), 1, "nothing past the byte budget");
+    kept.put(1, &e, 5);
+    assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
+    kept.put(2, &e, 1);
+    assert_eq!((kept.len(), kept.bytes()), (2, 6));
+}
+
+/// Imported parts that together hold more than the byte budget of cached changes are not parsed
+/// again when an earlier feature is edited: each import's result is held for its feature (the
+/// design this was found on held 451 MB of imported parts, and every edit before them replayed
+/// half of them from their STEP text). Without the hold, the same budget drops them.
+#[test]
+fn an_edit_before_large_imports_does_not_read_them_again() {
+    let mut doc = Document::new("imports past the change budget");
+    doc.set_param("h", "6 mm", None, None).unwrap();
+    let plate = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, -40.0, 0.0)),
+                length: "20".into(),
+                width: "20".into(),
+                height: "h".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Plate"),
+        )
+        .unwrap();
+    doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+    let mut parts = Vec::new();
+    for (i, part) in ["PartA", "PartB", "PartC"].into_iter().enumerate() {
+        parts.push(add_imported_part(&mut doc, part, &format!("Block{i}"), 20.0 * i as f64, 10.0).0);
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 3);
+    // As if the imports held more than the budgets: every other change and state gives way.
+    let shrink = |m: &Model| {
+        let mut c = m.cache.lock().unwrap();
+        c.changes.budget = 1;
+        c.set_budget(1);
+        c.forget_states();
+    };
+    shrink(&model);
+    for h in ["7 mm", "8 mm", "9 mm"] {
+        doc.set_param("h", h, None, None).unwrap();
+        shrink(&model);
+        let work = counted(|| model.evaluate(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "only the plate is built again ({h}): {work:?}");
+        assert_eq!(work.imports_read, 0, "{work:?}");
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        assert_eq!(import_snapshot(&model), import_snapshot(&fresh), "the held imports replay as a fresh evaluation builds them");
+    }
+    // Results the budget dropped are built again, and held again.
+    model.cache.lock().unwrap().unpin_imports_except(&std::collections::HashSet::new());
+    model.cache.lock().unwrap().changes = super::Store::new(1);
+    doc.set_param("h", "10 mm", None, None).unwrap();
+    shrink(&model);
+    model.evaluate(&doc);
+    assert!(model.last_recomputed >= 2, "the evaluation pins them again: {}", model.last_recomputed);
+    // A deleted import's result is let go at the next evaluation.
+    doc.remove_component_tree(*parts.last().unwrap()).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 2);
+}
+
+/// Appending a sketch on a face and projecting one edge of another body must not scan every
+/// historical state for `kept_before` or move every unrelated placed component into the sketch's
+/// frame (#24011).
+#[test]
+fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated_bodies() {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+
+    let mut doc = Document::new("sketch and project cost");
+    // Place Base in its own component at a non-identity transform so selective framing must
+    // actually move Base into the sketch's frame to project its edge at the right coordinates.
+    let base_comp = doc.add_component(Some("BaseComp"), 0).unwrap();
+    let base_occ = doc.occurrences.iter_mut().find(|o| o.component == base_comp).unwrap();
+    base_occ.transform = rigid(Vec3::new(10.0, 20.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let base = doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box", "corner": [0, 0, 0], "length": "40", "width": "20", "height": "10"
+            }))
+            .unwrap(),
+            Some("Base"),
+        )
+        .unwrap();
+    doc.feature_mut(base).unwrap().component = base_comp;
+    doc.feature_mut(base).unwrap().body_names = vec!["Base".into()];
+
+    let motor_comp = doc.add_component(Some("Motor"), 0).unwrap();
+    let motor_occ = doc.occurrences.iter_mut().find(|o| o.component == motor_comp).unwrap();
+    motor_occ.transform = rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let motor_path = vec![motor_occ.id];
+    let motor = doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box", "corner": [0, 0, 0], "length": "10", "width": "10", "height": "10"
+            }))
+            .unwrap(),
+            Some("Motor"),
+        )
+        .unwrap();
+    doc.feature_mut(motor).unwrap().component = motor_comp;
+    doc.feature_mut(motor).unwrap().body_names = vec!["Motor".into()];
+
+    // 10 unrelated placed components, each with a non-identity transform.
+    for i in 0..10 {
+        let comp = doc.add_component(Some(&format!("Extra {i}")), 0).unwrap();
+        let occ = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap();
+        occ.transform = rigid(Vec3::new(0.0, 40.0 * (i as f64 + 1.0), 0.0), Vec3::ZERO, Vec3::Z, 0.1 * (i as f64 + 1.0));
+        let b = doc
+            .add_feature(
+                serde_json::from_value(serde_json::json!({
+                    "type": "box", "corner": [0, 0, 0], "length": "8", "width": "8", "height": "8"
+                }))
+                .unwrap(),
+                Some(&format!("ExtraBox{i}")),
+            )
+            .unwrap();
+        doc.feature_mut(b).unwrap().component = comp;
+        doc.feature_mut(b).unwrap().body_names = vec![format!("ExtraBody{i}")];
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let raw = state.body("Motor").unwrap();
+    let index = raw.body.face_sources().unwrap().iter().position(|s| matches!(s, Some(kernel::FaceSource::Box { axis: 2, high: true, .. }))).unwrap();
+    let world = world_state(&doc, &state).unwrap();
+    let picked = world.body("Motor").unwrap().body.face_plane(index).unwrap();
+    let anchor = doc.capture_face_anchor(raw, index, &picked, &motor_path, 0, &[]).unwrap();
+
+    // 1. Append a sketch on Motor's top face with its auto-projected face link.
+    let face_src = LinkSource::Face { body: raw.name.clone(), at: Vec3::new(105.0, 5.0, 10.0) };
+    let face_res = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &face_src).unwrap();
+    let mut sketch = Sketch::new();
+    let link_id = sketch.add_link(LinkKind::Project, face_src, &face_res.geom).unwrap();
+    if let Some(l) = sketch.links.iter_mut().find(|l| l.id == link_id) {
+        l.face_name = Some(anchor.target.name.clone());
+        l.auto_face = true;
+    }
+    let plane = PlaneRef::Face { plane: picked, at: Vec3::new(105.0, 5.0, 10.0), name: None, anchor: Some(Box::new(anchor)) };
+    let sk_id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some("OnMotor")).unwrap();
+    doc.feature_mut(sk_id).unwrap().component = 0;
+
+    let first = counted(|| model.evaluate(&doc));
+    assert!(model.result(sk_id).unwrap().error.is_none(), "{:?}", model.result(sk_id).unwrap().error);
+    assert_eq!(first.kept_before_scanned, 0, "appending a sketch must not scan every historical state: {first:?}");
+    assert!(first.moved <= 1, "sketch on a face must move only its anchored body: {first:?}");
+
+    // 2. Project an edge of Base (at a non-identity placement in another component): must move
+    // Base into the sketch's frame without moving the 10 unrelated placed components.
+    // Perturb the seeded endpoints before evaluating so the assertion proves `eval_sketch`
+    // actively refreshed the edge from Base's placed frame rather than keeping stale geometry.
+    let edge_src = LinkSource::Edge { body: "Base".into(), at: Vec3::new(30.0, 20.0, 10.0) };
+    let edge_res = crate::project::resolve(&doc, &BTreeMap::new(), &world, &picked, LinkKind::Project, &edge_src).unwrap();
+    let edge_link = doc.sketch_mut(sk_id).unwrap().add_link(LinkKind::Project, edge_src, &edge_res.geom).unwrap();
+    let sk_mut = doc.sketch_mut(sk_id).unwrap();
+    for idx in sk_mut.link_points(&edge_link) {
+        if let Some(pt) = sk_mut.points.get_mut(idx) {
+            pt.pos = Vec2::new(-999.0, -999.0);
+        }
+    }
+
+    let second = counted(|| model.evaluate(&doc));
+    let res = model.result(sk_id).unwrap();
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(res.warning.is_none(), "projected edge must refresh without warning: {:?}", res.warning);
+    assert!(res.lost_projections.is_none(), "projected edge must not be lost: {:?}", res.lost_projections);
+    assert_eq!(second.kept_before_scanned, 0, "projecting an edge must not scan every historical state: {second:?}");
+    assert!(second.moved <= 2, "projecting an edge of Base must not move the 10 unrelated placed components: {second:?}");
+    // Verify the projected edge lands at Base's placed world coordinates (x in [10, 50], y = 20),
+    // not Base's unplaced local coordinates (x in [0, 40], y = 0) or the perturbed seed (-999, -999).
+    let solved = model.state();
+    let sk = solved.sketch(sk_id).unwrap();
+    assert!(sk.sketch.links.iter().all(|l| !l.lost), "projected links must not be marked lost: {:?}", sk.sketch.links);
+    let pts: Vec<Vec3> =
+        sk.sketch.link_points(&edge_link).into_iter().filter_map(|idx| sk.sketch.points.get(idx)).map(|pt| sk.plane.to_world(pt.pos)).collect();
+    assert_eq!(pts.len(), 2, "projected edge must produce 2 endpoints: {pts:?}");
+    for p in &pts {
+        assert!((p.y - 20.0).abs() < 1e-6, "projected edge must use Base's placed y=20, got {p:?}");
+        assert!((p.x - 10.0).abs() < 1e-6 || (p.x - 50.0).abs() < 1e-6, "projected edge must use Base's placed x in {{10, 50}}, got {p:?}");
+    }
 }

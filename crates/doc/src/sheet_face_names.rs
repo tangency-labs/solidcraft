@@ -4,11 +4,10 @@
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
 use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 
 use solidcore_record::Region2;
-use solidcraft_develop::{CornerRelief, Development, JointKind, Sheet, Surface};
+use solidcraft_feature_sheet_metal::{CornerRelief, Development, JointKind, Sheet, Surface};
 
 use crate::sheet_surface::Piece;
 use crate::sheet_surface_convert::{HoleRecord, PanelMade, RimEdge, SheetFace, SheetPart};
@@ -18,14 +17,19 @@ use crate::SurfaceSheet;
 /// What the builder of a folded sheet made from surfaces sews a face for (see
 /// `sheet_surface_fold::solid`): one of a piece's two caps, on the sheet's surface or the other
 /// face, `at` the middle of the piece, a wall along the run of its outline from `a` through
-/// `mid` to `b` (flat coordinates), or a face of the sheet's `bead`th bead (see
-/// [`crate::sheet_surface_bead::Form`]).
-#[derive(Clone, Copy, Debug)]
+/// `mid` to `b` (flat coordinates), a face of the sheet's `bead`th bead (see
+/// [`crate::sheet_surface_bead::Form`]), or the `wall`th wall of the `hole`th hole of the
+/// perforation `feature` cut into the solid (#732).
+#[derive(Clone, Debug)]
 pub(crate) enum FaceRole {
     Cap { surface: bool, at: Vec2 },
-    Wall { a: Vec2, b: Vec2, mid: Vec2 },
-    Bead { bead: usize, face: solidcraft_develop::BeadFace },
+    Wall { a: Vec2, b: Vec2, mid: Vec2, source: Option<Vec<crate::sheet_surface::ConvertedEdge>> },
+    Bead { bead: usize, face: solidcraft_feature_sheet_metal::BeadFace },
+    Perforation { feature: u64, hole: usize, wall: usize },
 }
+
+/// More walls than a perforation's hole has (a round hole's two), so each hole's walls rank apart.
+const PERFORATION_WALLS: f64 = 8.0;
 
 /// What each face of a folded sheet made from surfaces (#6748) was made for, as its builder makes
 /// it, read from the sheet itself (see [`SheetPart`]): never a name, which the model gives from it
@@ -128,12 +132,28 @@ impl<'a> FaceNamer<'a> {
             Some((part, Some(along)))
         };
         match (piece, role) {
+            // Ranked by its hole's place in the field's grid, then by the wall's round the hole.
+            (_, FaceRole::Perforation { feature, hole, wall }) => {
+                Some((SheetPart::Perforation { feature }, Some(hole as f64 * PERFORATION_WALLS + wall as f64)))
+            }
             (_, FaceRole::Bead { bead, face }) => {
                 let b = self.beads.get(bead)?;
                 Some((SheetPart::Bead { feature: b.feature, curve: b.curve.clone(), face: crate::sheet_surface_bead::face_role(face) }, None))
             }
-            (Piece::Panel(i), FaceRole::Cap { surface, .. }) => Some((SheetPart::Cap { panel: parted(i)?, surface }, None)),
-            (Piece::Panel(i), FaceRole::Wall { a, b, mid }) => {
+            // A cap's pieces (a fold parts the panel) in the order of their panels' keys, which
+            // say what made each (see `PanelMade`): exact, never a build order. It finds each
+            // piece in the body before, and the folds' roles that name it (see `fold_cap_roles`),
+            // for pieces nothing around them tells apart (a round panel's, #21300).
+            (Piece::Panel(i), FaceRole::Cap { surface, .. }) => {
+                let (r, mine) = (root(self.sheet, self.recipes, i), key(i)?);
+                let pieces = self.sheet.panels.iter().enumerate().filter(|(k, _)| root(self.sheet, self.recipes, *k) == r);
+                let before = pieces.filter(|(_, p)| p.name < mine).count();
+                Some((SheetPart::Cap { panel: key(r)?, surface }, Some(before as f64)))
+            }
+            (Piece::Panel(i), FaceRole::Wall { a, b, mid, source }) => {
+                if let Some([edge]) = source.as_deref() {
+                    return Some((SheetPart::Rim { panel: parted(i)?, edge: RimEdge::Converted { edge: edge.edge, faces: edge.faces } }, None));
+                }
                 let m = (a + b) * 0.5;
                 if let Some(relief) = cut([a, mid, b]).filter(|(p, _)| matches!(p, SheetPart::Relief { .. })) {
                     return Some(relief);
@@ -153,14 +173,14 @@ impl<'a> FaceNamer<'a> {
                     // Where the bend turns toward the material, the sheet's surface runs round its
                     // outside.
                     FaceRole::Cap { surface, .. } => Some((SheetPart::Bend { panel: made, outer: surface == bend.toward_material }, None)),
-                    FaceRole::Wall { a, b, mid } => {
+                    FaceRole::Wall { a, b, mid, .. } => {
                         let m = (a + b) * 0.5;
                         match (0..2).find(|&k| on(m, zone.near[k], zone.far[k])) {
                             Some(k) => Some((SheetPart::BendEnd { panel: made, at_origin: k == 0 }, None)),
                             None => cut([a, mid, b]),
                         }
                     }
-                    FaceRole::Bead { .. } => None,
+                    FaceRole::Bead { .. } | FaceRole::Perforation { .. } => None,
                 }
             }
             (Piece::Tab(z, _), FaceRole::Cap { surface, at }) => {
@@ -170,13 +190,13 @@ impl<'a> FaceNamer<'a> {
                 let along = (zone.near[1] - zone.near[0]).normalized().map(|d| (at - zone.near[0]).dot(d));
                 Some((SheetPart::Tab { panel: key(joint.b.panel)?, surface }, along))
             }
-            (Piece::Tab(..), FaceRole::Wall { a, b, mid }) => cut([a, mid, b]),
+            (Piece::Tab(..), FaceRole::Wall { a, b, mid, .. }) => cut([a, mid, b]),
         }
     }
 }
 
 /// Where the center lines of the zones of the bends `joints` cross in the flat of `dev`: the
-/// middle of their corner's relief (see `solidcraft_develop`'s corner cut). None where either
+/// middle of their corner's relief (see `solidcraft_feature_sheet_metal`'s corner cut). None where either
 /// bend has no zone, or the two run alike.
 fn corner_center(dev: &Development, joints: [usize; 2]) -> Option<Vec2> {
     let line = |j: usize| {
@@ -261,12 +281,15 @@ fn meets(g: &Seg2, p: Vec2, q: Vec2) -> Vec<f64> {
 
 /// Each face's part (see [`FaceNamer::part`]) with its place among the faces made for the same
 /// part: its rank, from 1, by where each starts along the part's definition, where it says. Never
-/// the measure itself, which moves when sizes change: only the order is kept.
+/// the measure itself, which moves when sizes change: only the order is kept. A perforation's wall
+/// keeps its own number, from 1 (its hole's place in the field's grid, then the wall's, see
+/// [`FaceNamer::part`]): a hole that leaves the solid (a bend made through the field) never passes
+/// its walls' names to another hole's.
 pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<SheetFace>> {
     let mut starts: std::collections::HashMap<SheetPart, Vec<f64>> = std::collections::HashMap::new();
     for (part, start) in made.iter().flatten() {
-        if let Some(start) = start {
-            starts.entry(part.clone()).or_default().push(*start);
+        if let Some(start) = start.filter(|_| !matches!(part, SheetPart::Perforation { .. })) {
+            starts.entry(part.clone()).or_default().push(start);
         }
     }
     for v in starts.values_mut() {
@@ -276,7 +299,10 @@ pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<
     made.into_iter()
         .map(|m| {
             m.map(|(part, start)| {
-                let place = start.and_then(|s| starts.get(&part)?.iter().position(|x| *x == s)).map(|k| k + 1);
+                let place = match part {
+                    SheetPart::Perforation { .. } => start.map(|s| s as usize + 1),
+                    _ => start.and_then(|s| starts.get(&part)?.iter().position(|x| *x == s)).map(|k| k + 1),
+                };
                 SheetFace { part, place }
             })
         })
@@ -426,6 +452,89 @@ fn rim_edges(
     out
 }
 
+/// The folds' roles of each face of `sheet`'s body that is a piece of a panel's cap folds parted
+/// (see `Lineage::cap_pieces`), `None` for any other face: for each fold that parted the panel the
+/// piece is on or a panel it came from, `F<fold>:fold:<n>` where the piece is on the `n`th part
+/// that fold folded (see `PanelMade::Fold`), else `F<fold>:fold:stay` (the piece was still on the
+/// panel it folded, and stayed). What made each panel, never
+/// where it lies. The cap's place (see [`FaceNamer::part`]) is its piece's rank among its panel's
+/// pieces by key: where it can't be read (a piece without its cap), no piece of that cap has roles.
+pub(crate) fn fold_cap_roles(sheet: &crate::SurfaceSheet) -> Vec<Option<Vec<String>>> {
+    let recipes = &sheet.recipes;
+    let panels = &sheet.sheet.panels;
+    let made = |key: &str| recipes.iter().find(|(k, _)| k == key).map(|(_, m)| m);
+    // The keys of each cap's pieces, in order: the pieces of the panel the cap is named after.
+    let pieces_of = |root_key: &str| -> Vec<&str> {
+        let Some(r) = panels.iter().position(|p| p.name == root_key) else { return Vec::new() };
+        let mut keys: Vec<&str> =
+            panels.iter().enumerate().filter(|(k, _)| root(&sheet.sheet, recipes, *k) == r).map(|(_, p)| p.name.as_str()).collect();
+        keys.sort_unstable();
+        keys
+    };
+    // The places each cap has, which must be one per piece.
+    let mut places: std::collections::HashMap<&SheetPart, std::collections::BTreeSet<usize>> = std::collections::HashMap::new();
+    for x in sheet.parts.iter().flatten() {
+        if let (SheetPart::Cap { .. }, Some(place)) = (&x.part, x.place) {
+            places.entry(&x.part).or_default().insert(place);
+        }
+    }
+    // The roles of the piece on panel `key`: the panel and every panel it came from, through folds.
+    let roles = |key: &str| -> Vec<String> {
+        let mut chain: Vec<&str> = vec![key];
+        for _ in 0..panels.len() {
+            let Some(PanelMade::Fold { from, .. }) = chain.last().and_then(|k| made(k)) else { break };
+            chain.push(from.as_str());
+        }
+        let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut folded: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        for (k, m) in recipes {
+            if let PanelMade::Fold { feature, place, .. } = m
+                && chain.contains(&k.as_str())
+            {
+                folded.insert(*feature);
+                out.insert(format!("F{feature}:{FOLD_ROLE}{place}"));
+            }
+        }
+        // A fold of a panel the piece is on, or came from, left it where it was, unless the piece
+        // had left that panel before (a fold made earlier parted it off): recipes are in the order
+        // they were made.
+        let made_at = |key: &str| recipes.iter().position(|(k, _)| k == key);
+        for (at, (_, m)) in recipes.iter().enumerate() {
+            let PanelMade::Fold { feature, from, .. } = m else { continue };
+            if folded.contains(feature) {
+                continue;
+            }
+            let Some(k) = chain.iter().position(|c| c == from) else { continue };
+            let left_after = match k.checked_sub(1).and_then(|c| chain.get(c)) {
+                None => true,
+                Some(child) => made_at(child).is_some_and(|c| c > at),
+            };
+            if left_after {
+                out.insert(format!("F{feature}:{FOLD_ROLE}stay"));
+            }
+        }
+        out.into_iter().collect()
+    };
+    sheet
+        .parts
+        .iter()
+        .map(|x| {
+            let x = x.as_ref()?;
+            let (SheetPart::Cap { panel, .. }, Some(place)) = (&x.part, x.place) else { return None };
+            let keys = pieces_of(panel);
+            if keys.len() < 2 || places.get(&x.part).map(std::collections::BTreeSet::len) != Some(keys.len()) {
+                return None;
+            }
+            let roles = roles(keys.get(place.checked_sub(1)?)?);
+            (!roles.is_empty()).then_some(roles)
+        })
+        .collect()
+}
+
+/// What starts a fold's role of a piece of a panel's cap (`F30:fold:1`, see [`fold_cap_roles`]):
+/// no face has it.
+pub(crate) const FOLD_ROLE: &str = "fold:";
+
 /// The panel whose faces panel `i`'s caps and rims are pieces of: the panel a fold parted it from
 /// (by its key, through every fold), whose chart a fold's piece keeps, else `i` itself.
 pub(crate) fn root(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> usize {
@@ -442,7 +551,7 @@ pub(crate) fn root(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> 
 
 /// The anchor on panel `i` of the bend that makes it, and the span along the anchor the bend's
 /// far side runs; none for a panel no bend makes.
-fn bend_making(sheet: &Sheet, i: usize) -> Option<(solidcraft_develop::Anchor, (f64, f64))> {
+fn bend_making(sheet: &Sheet, i: usize) -> Option<(solidcraft_feature_sheet_metal::Anchor, (f64, f64))> {
     sheet.joints.iter().find_map(|j| match &j.kind {
         JointKind::Bend(b) if j.b.panel == i => Some((j.b, b.ends.far)),
         _ => None,
@@ -454,7 +563,7 @@ fn bend_making(sheet: &Sheet, i: usize) -> Option<(solidcraft_develop::Anchor, (
 /// that bend leaves, as a later panel's are what the bend that makes it leaves (its far edge, its
 /// two ends), so none is left for the model to name from geometry. None for any other panel, a
 /// later flange's bend on the panel never counting (a rim keeps its name when one is added).
-fn contour_bend(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> Option<(solidcraft_develop::Anchor, (f64, f64))> {
+fn contour_bend(sheet: &Sheet, recipes: &[(String, PanelMade)], i: usize) -> Option<(solidcraft_feature_sheet_metal::Anchor, (f64, f64))> {
     let made = |k: usize| sheet.panels.get(k).and_then(|p| recipes.iter().find(|(key, _)| *key == p.name)).map(|(_, m)| m);
     let Some(PanelMade::Contour { feature, .. }) = made(i) else { return None };
     sheet.joints.iter().find_map(|j| match &j.kind {
@@ -487,7 +596,14 @@ fn sketch_line(sheet: &Sheet, curves: &[(String, String, Vec2, Vec2)], i: usize,
 /// [`RimEdge::End`] for one across it (at the anchors' origin where it lies nearer the origin
 /// than the middle of the bend), [`RimEdge::Past`] for a nearer one reaching past the bend's
 /// ends (which end the caller tells by the stretch). None for one within them.
-fn edge_of_bend(sheet: &Sheet, outline: &[(Vec2, Vec2)], an: solidcraft_develop::Anchor, (lo, hi): (f64, f64), a: Vec2, b: Vec2) -> Option<RimEdge> {
+fn edge_of_bend(
+    sheet: &Sheet,
+    outline: &[(Vec2, Vec2)],
+    an: solidcraft_feature_sheet_metal::Anchor,
+    (lo, hi): (f64, f64),
+    a: Vec2,
+    b: Vec2,
+) -> Option<RimEdge> {
     let small = sheet.thickness * 1e-3;
     let along = |p: Vec2| (p - an.origin).dot(an.dir);
     // How far into the panel from its bend an edge along the bend lies: the panel's material lies
@@ -557,11 +673,15 @@ impl SurfaceSheet {
     ) {
         let small = (self.thickness * 1e-3).max(1e-6);
         let curves = crate::config::ExactSketchCurves::new(ss);
-        // Each drawn segment, and where the chart has it, running the way it was drawn: a mirrored
-        // chart must not turn it round, or the wall's pieces would be ordered backward.
-        let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
-        let mapped: Vec<(&Seg2, Seg2)> =
-            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect();
+        // A sketch above the naming limit has no candidates. Keep the unnamed walls without
+        // mapping and comparing the entire sketch again for each hole.
+        let mapped: Vec<(&Seg2, Seg2)> = if curves.has_analytic_candidates() {
+            // Preserve the drawn segment's direction in a mirrored chart for ordering the walls.
+            let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
+            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect()
+        } else {
+            Vec::new()
+        };
         let segs = hole
             .segs
             .iter()
@@ -578,5 +698,23 @@ impl SurfaceSheet {
             })
             .collect();
         self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #732: a perforation's wall is numbered by its hole's place in the field's grid, never by its
+    /// rank among the walls in the solid: when a bend made through the field takes a hole out of the
+    /// solid, the holes after it keep their walls' numbers, so no name passes to another hole.
+    #[test]
+    fn a_perforation_wall_keeps_its_holes_number_when_another_hole_leaves_the_solid() {
+        let wall = |hole: usize, wall: usize| Some((SheetPart::Perforation { feature: 7 }, Some(hole as f64 * PERFORATION_WALLS + wall as f64)));
+        let places = |made: Vec<Option<(SheetPart, Option<f64>)>>| ranked(made).into_iter().map(|f| f.and_then(|f| f.place)).collect::<Vec<_>>();
+        let all = places(vec![wall(0, 0), wall(0, 1), wall(1, 0), wall(1, 1), wall(2, 0), wall(2, 1)]);
+        assert_eq!(all, [Some(1), Some(2), Some(9), Some(10), Some(17), Some(18)]);
+        let without_the_second = places(vec![wall(0, 0), wall(0, 1), wall(2, 0), wall(2, 1)]);
+        assert_eq!(without_the_second, [all[0], all[1], all[4], all[5]]);
     }
 }

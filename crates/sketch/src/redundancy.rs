@@ -35,7 +35,12 @@ pub const CONSISTENT: f64 = 1e-6;
 pub(super) fn block_constraint(b: &Block) -> Option<usize> {
     match b {
         Block::User(ci, _) | Block::TangentAt(ci, _, _) => Some(*ci),
-        Block::Closure { .. } | Block::Arc { .. } => None,
+        Block::Closure { .. }
+        | Block::Arc { .. }
+        | Block::Frame { .. }
+        | Block::FrameLength { .. }
+        | Block::FrameRadius { .. }
+        | Block::Carried(_) => None,
     }
 }
 
@@ -83,12 +88,26 @@ impl Direction {
 /// Per block of `blocks` (in order, over the variables `vars`): whether every one of its rows
 /// is a combination of the rows before it. With `support`, also for the block at that index
 /// (when redundant) the earlier blocks its rows combine.
+///
+/// The blocks are judged in ONE basis, at ONE pose: the lifted one (see
+/// [`super::lifted_pose`]) where the sketch has it, because there the geometry is well posed.
+/// The radius of an arc that lies on its chord is at a turning point there and nowhere else, so
+/// a dimension on it is judged against a row that says something.
+///
+/// One pose, one basis: each block is judged against the rows of the blocks before it, so two
+/// poses would answer two different questions. The own pose and the lifted one disagree about
+/// an arc that lies on its chord: at the own pose its radius row is empty, and the block after
+/// it takes the rank the radius leaves; at the lifted one the radius takes that rank itself.
+/// Intersecting the two answers marks neither block redundant, and the constraint the radius
+/// and the arc's own geometry already imply (the centre on the chord) is not reported any
+/// more.
 pub(super) fn dependent_blocks(
     sk: &Sketch,
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
     x: &mut [f64],
+    lifted: Option<&mut [f64]>,
     support: Option<usize>,
 ) -> (Vec<bool>, Vec<usize>) {
     #[cfg(feature = "solver-profiling")]
@@ -98,10 +117,20 @@ pub(super) fn dependent_blocks(
     };
     let mut col = vec![usize::MAX; lay.n];
     columns(&mut col, vars, vars);
+    // The lifted pose: the arcs that lie on their chord have their centres off them there, so
+    // their radius rows are rows, and the dimension on such an arc drives the sketch.
+    let Some(lifted) = lifted else {
+        let (_, j, owner) = {
+            #[cfg(feature = "solver-profiling")]
+            let _timer = profiling::timer(Phase::RedundancyJacobian);
+            local_system(sk, lay, blocks, x, &col, vars.len())
+        };
+        return classify_rows(&j, &owner, blocks.len(), support);
+    };
     let (_, j, owner) = {
         #[cfg(feature = "solver-profiling")]
         let _timer = profiling::timer(Phase::RedundancyJacobian);
-        local_system(sk, lay, blocks, x, &col, vars.len())
+        local_system(sk, lay, blocks, lifted, &col, vars.len())
     };
     classify_rows(&j, &owner, blocks.len(), support)
 }
@@ -189,12 +218,19 @@ fn classify_rows(j: &Mat, owner: &[usize], block_count: usize, support: Option<u
 /// dimension (it constrains nothing) or an unknown index.
 pub fn constraint_residual(sk: &Sketch, ci: usize) -> Option<f64> {
     let c = sk.constraints.get(ci).filter(|c| !c.driven)?;
+    Some(kind_residual(sk, &c.kind))
+}
+
+/// [`constraint_residual`] of a constraint of kind `k` on the sketch's entities, whether or not
+/// the sketch holds it.
+pub fn kind_residual(sk: &Sketch, k: &crate::ConstraintKind) -> f64 {
+    let ci = usize::MAX;
     let fixed =
         Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
     let on_curve = points_on_curves(sk);
-    let b = match super::touch_point(sk, &c.kind, &on_curve) {
-        Some(p) => Block::TangentAt(ci, &c.kind, p),
-        None => Block::User(ci, &c.kind),
+    let b = match super::touch_point(sk, k, &on_curve) {
+        Some(p) => Block::TangentAt(ci, k, p),
+        None => Block::User(ci, k),
     };
     let state = State { sk, lay: &fixed, x: &[] };
     let mut r = Vec::new();
@@ -203,9 +239,9 @@ pub fn constraint_residual(sk: &Sketch, ci: usize) -> Option<f64> {
     // is not on both: the touch-free form (distance from the centre equals the radius) shows a
     // violated tying constraint as well, so the larger of the two is the constraint's distance.
     if matches!(b, Block::TangentAt(..)) {
-        super::residuals(&state, &c.kind, &mut r);
+        super::residuals(&state, k, &mut r);
     }
-    Some(max_abs(&r))
+    max_abs(&r)
 }
 
 /// The constraints (indices) that already determine what the constraint at index `ci` asks
@@ -216,7 +252,9 @@ pub fn determined_by(sk: &Sketch, ci: usize) -> Vec<usize> {
     let lay = layout(sk, &Hold::default());
     let mut x = initial_x(sk, &lay);
     let on_curve = points_on_curves(sk);
-    let (blocks, _) = build_blocks(sk, &lay, &on_curve);
+    let (blocks, constant) = build_blocks(sk, &lay, &on_curve);
+    // The rows the solve reads: without the group members it leaves out, as it judged redundancy.
+    let (blocks, _, _) = super::carried::carry(sk, &lay, blocks, constant);
     let Some(t) = blocks.iter().position(|(b, _)| block_constraint(b) == Some(ci)) else { return Vec::new() };
     let mut parent: Vec<usize> = (0..lay.n).collect();
     for (_, vars) in &blocks {
@@ -237,7 +275,8 @@ pub fn determined_by(sk: &Sketch, ci: usize) -> Vec<usize> {
         .collect();
     order.push(t);
     let sub: Vec<(Block, Vec<usize>)> = order.iter().filter_map(|bi| blocks.get(*bi).map(|(b, v)| (super::copy_block(b), v.clone()))).collect();
-    let (_, by) = dependent_blocks(sk, &lay, &sub, &vars, &mut x, Some(sub.len().saturating_sub(1)));
+    let mut lifted = super::lifted_pose(sk, &lay, &x);
+    let (_, by) = dependent_blocks(sk, &lay, &sub, &vars, &mut x, lifted.as_deref_mut(), Some(sub.len().saturating_sub(1)));
     let mut out: Vec<usize> = by.iter().filter_map(|k| sub.get(*k).and_then(|(b, _)| block_constraint(b))).collect();
     out.sort_unstable();
     out.dedup();

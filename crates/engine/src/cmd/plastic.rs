@@ -11,7 +11,7 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr};
-use crate::params::{bad, bool_, expr, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::plastic::{
     AssignRuleParams, AssignRuleResult, BossParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RuleExpressions, RuleInfo,
@@ -219,7 +219,7 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
     let (position, direction) = placed(s, p, cmd)?;
     let along = match p.get("along") {
         Some(v) => Some(
-            vec3(v)
+            direction3(v)
                 .and_then(|a| a.normalized())
                 .filter(|a| a.cross(direction).len() > 1e-6)
                 .ok_or_else(|| bad(cmd, "`along` must be a direction across the face"))?,
@@ -260,7 +260,7 @@ fn required(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<so
 fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
     let at = p.get("position").and_then(vec3).ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
     let dir = match p.get("direction") {
-        Some(v) => vec3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
+        Some(v) => direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
         None => super::face::face_normal(s, at).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
     };
     Ok((at, dir))
@@ -315,7 +315,8 @@ fn lip(s: &mut Session, p: &Value) -> Result<Value> {
 fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.snap_fit";
     let (position, direction) = placed(s, p, cmd)?;
-    let hook = p.get("hook").and_then(vec3).and_then(|h| h.normalized()).ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
+    let hook =
+        p.get("hook").and_then(direction3).and_then(|h| h.normalized()).ok_or_else(|| bad(cmd, "`hook` must be the catch's direction [x, y, z]"))?;
     if hook.cross(direction).len() < 1e-6 {
         return Err(bad(cmd, "`hook` must point across the arm"));
     }
@@ -438,7 +439,7 @@ mod tests {
         let state = s.model.state();
         let shell = &state.body("Body1").unwrap().body;
         assert!(shell.validity().is_empty(), "shell: {:?}", shell.validity());
-        let (plane, band) = solidcraft_kernel::rim_band(shell, Vec3::new(0.0, -27.541660374585607, 0.0), 1.5, 0.0, false).unwrap();
+        let (plane, band) = solidcraft_feature_plastic::lip::rim_band(shell, Vec3::new(0.0, -27.541660374585607, 0.0), 1.5, 0.0, false).unwrap();
         let cutter = solidcraft_kernel::extrude(&plane, &[band], -2.0, 0.0).unwrap();
         for body in &cutter {
             assert!(body.validity().is_empty(), "cutter: {:?}", body.validity());
@@ -526,6 +527,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An outside lip on a shelled cylinder of radius 40 (#20625) left a body SMLib's check
+    /// refused ("Edge endpoints within face domain"), so the next join failed. The join under
+    /// the floor builds and adds its 20 × 10 × 1.
+    #[test]
+    fn a_join_after_an_outside_lip_on_a_shelled_cylinder_builds() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 20, "body_name": "Body1"}));
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 20]], "thickness": 4}));
+        run(&mut s, "plastic.lip", json!({"face": [38, 0, 20], "width": 2, "height": 4, "side": "outside"}));
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [10, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": 1, "direction": "negative", "operation": "join"}));
+        assert!(s.model.state().body("Body1").is_some_and(|b| b.body.validity().is_empty()));
+        let after = volume(&mut s);
+        assert!(rel(after, before + 200.0) < 1e-6, "{after} vs {}", before + 200.0);
     }
 
     #[test]
@@ -637,7 +660,8 @@ mod tests {
     #[test]
     fn enclosure_snap_fit_follows_resized_front_wall() {
         let mut s = Session::default();
-        let script: Value = serde_json::from_str(include_str!("../../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+        let script: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
         s.run_script(&script).unwrap();
         let feature = s.doc.find_feature("SnapFit1").unwrap().clone();
         run(&mut s, "parameters.change", json!({"name":"board_d","expression":"50 mm"}));

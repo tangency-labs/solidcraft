@@ -9,23 +9,37 @@
 //!
 //! The booleans keep free-form curves exact: every boundary of a result is a piece of an
 //! operand's boundary, cut where it crosses the other, never refitted.
+//!
+//! [`fill_channel`] is the kernel's channel fill (`solidcore::prism::fill`) in the record's
+//! types, its typed refusal with the size that builds returned as a value; [`bridge_walls`] the
+//! kernel's walls cut back to the line touching both (`solidcore::prism::bridge`), the same way.
 
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use solidcore::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
+use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
+use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
+use solidcore::error::Reason;
 use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
-use solidcore::primitive::api_trim_ops::create_planar_faces;
+use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{extrude, measure, profile as kp, read, sheet};
+use solidcore::prism::{
+    bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet,
+};
+use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcore_record::{
+    BoundaryLoop, InputBoundary, Loop2, Plane, Region2, RegionWithHistory, Seg2, Vec2, Vec3,
+};
 
+pub use solidcore::error::fill::{FillFailure, FillSide};
+pub use solidcore::prism::fill::{Contour, FillNote, FillOptions};
 pub use solidcore::prism::measure::Interval;
 pub use solidcore::prism::placement::LoopPlacement;
-pub use solidcore::prism::profile::{tapered_flange_ends, ProfileRefusal};
+pub use solidcore::prism::profile::ProfileRefusal;
 
 use crate::body::Contract;
 use crate::body::{finish, Body, Expect};
@@ -70,27 +84,58 @@ fn op2(op: BooleanOp) -> Boolean2d {
     }
 }
 
-/// `a` op `b` (the kernel's 2D boolean); `None` when nothing is left: no result assigned, or a
-/// result with no faces (two disjoint operands intersected).
-fn combine(k: &mut Kernel, a: Brep, b: Brep, op: BooleanOp) -> solidcore::Result<Option<Brep>> {
-    Ok(match boolean_2d(k, a, b, op2(op))? {
-        Boolean2dOutcome::Result(r) if !r.face_list().is_empty() => Some(r),
+/// A temporary sheet and, when requested, complete original-boundary tokens
+/// for its actual kernel edges.
+struct WorkingSheet {
+    body: Brep,
+    sources: Option<EdgeSources>,
+}
+
+impl WorkingSheet {
+    fn plain(body: Brep) -> Self {
+        Self {
+            body,
+            sources: None,
+        }
+    }
+}
+
+/// The one 2D-boolean recipe for both tracked and geometry-only sheets.
+fn combine_working(
+    k: &mut Kernel,
+    a: WorkingSheet,
+    b: WorkingSheet,
+    op: BooleanOp,
+    history: &mut BoundaryHistory,
+) -> solidcore::Result<Option<WorkingSheet>> {
+    let (outcome, sources) = match (a.sources, b.sources) {
+        (Some(first), Some(second)) => {
+            let (outcome, sources) =
+                boolean_2d_with_edge_history(k, a.body, b.body, op2(op), &first, &second, history)?;
+            (outcome, Some(sources))
+        }
+        _ => (boolean_2d(k, a.body, b.body, op2(op))?, None),
+    };
+    Ok(match outcome {
+        Boolean2dOutcome::Result(body) if !body.face_list().is_empty() => {
+            Some(WorkingSheet { body, sources })
+        }
         Boolean2dOutcome::Result(_) | Boolean2dOutcome::Unassigned { .. } => None,
     })
 }
 
-/// `sheets` united in balanced rounds (each union of two sheets of about the same size);
-/// `None` for none.
-fn united(
+/// Sheets united in the original balanced rounds, retaining the same refusal.
+fn united_working(
     k: &mut Kernel,
-    mut sheets: Vec<Brep>,
-) -> solidcore::Result<std::result::Result<Option<Brep>, Error>> {
+    mut sheets: Vec<WorkingSheet>,
+    history: &mut BoundaryHistory,
+) -> solidcore::Result<std::result::Result<Option<WorkingSheet>, Error>> {
     while sheets.len() > 1 {
         let mut next = Vec::new();
         let mut iter = sheets.into_iter();
         while let Some(a) = iter.next() {
             next.push(match iter.next() {
-                Some(b) => match combine(k, a, b, BooleanOp::Union)? {
+                Some(b) => match combine_working(k, a, b, BooleanOp::Union, history)? {
                     Some(u) => u,
                     None => return Ok(Err(Error::Unsupported("a union of planar faces is empty"))),
                 },
@@ -102,57 +147,242 @@ fn united(
     Ok(Ok(sheets.pop()))
 }
 
-/// Each of `loops` one planar face (the kernel's curves on the regions' frame, its planar
-/// faces).
-fn faces(k: &mut Kernel, loops: &[kp::Loop2]) -> solidcore::Result<Vec<Brep>> {
-    let f = regions_frame();
+/// Every curve is bound to its actual edge by p8's construction map, not edge order.
+fn faces_working(
+    k: &mut Kernel,
+    loops: &[sheet::LoopWithData<Option<usize>>],
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> solidcore::Result<Vec<WorkingSheet>> {
     loops
         .iter()
-        .map(|lp| {
-            let curves = lp
-                .segs
-                .iter()
-                .map(|s| kp::curve_on_frame(k, &f, 0.0, s))
-                .collect::<solidcore::Result<Vec<_>>>()?;
-            create_planar_faces(k, &curves)
-        })
+        .map(|lp| face_working(k, std::slice::from_ref(lp), tracked, history))
         .collect()
 }
 
-/// `regions` as one sheet of planar faces on the regions' frame: each region's material united
-/// less its holes united (the kernel's simple loops of it, [`sheet::region_loops`]), the regions
-/// united. A region may lie in another's hole (an island in a ring), which the other's hole must
-/// not take: so each region is made on its own first.
+/// The planar faces the face maker bounds by all of `loops` at once (nested loops are
+/// voids), with their curves' sources when `tracked`.
+fn face_working(
+    k: &mut Kernel,
+    loops: &[sheet::LoopWithData<Option<usize>>],
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> solidcore::Result<WorkingSheet> {
+    let f = regions_frame();
+    let curves = loops
+        .iter()
+        .flat_map(|lp| &lp.boundary.segs)
+        .map(|s| kp::curve_on_frame(k, &f, 0.0, s))
+        .collect::<solidcore::Result<Vec<_>>>()?;
+    if !tracked {
+        return create_planar_faces(k, &curves).map(WorkingSheet::plain);
+    }
+    let data: Vec<Option<usize>> = loops
+        .iter()
+        .flat_map(|lp| lp.data.iter().copied())
+        .collect();
+    let (body, edges) = create_planar_faces_with_edges(k, &curves)?;
+    let mut sources = EdgeSources::new();
+    for (edge, curve) in edges {
+        let value = data
+            .get(curve)
+            .copied()
+            .flatten()
+            .and_then(|id| history.original(id));
+        // The constructor maps production slots. A repeated edge from distinct
+        // slots has every source, while an unknown slot remains unknown.
+        match sources.get(&edge) {
+            Some(Some(old)) => {
+                let merged = history.united(Some(old.clone()), value);
+                sources.insert(edge, merged);
+            }
+            Some(None) => {}
+            None => {
+                sources.insert(edge, value);
+            }
+        }
+    }
+    for edge in solidcore::topology::brep::p1::edges(&body, None)? {
+        sources.entry(edge).or_insert(None);
+    }
+    Ok(WorkingSheet {
+        body,
+        sources: Some(sources),
+    })
+}
+
+/// How far apart (mm) the loops of one region must be proved for its face to be made
+/// from all of them at once: ten times the tolerance the face maker joins curves within.
+const LOOPS_APART: f64 = 0.1;
+
+/// The faces of `loops` made at once, when the face maker made `faces` of them; else
+/// `None`, the booleans to decide (a face the maker refuses they may still make).
+fn made_at_once(
+    k: &mut Kernel,
+    loops: &[sheet::LoopWithData<Option<usize>>],
+    faces: usize,
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> Option<WorkingSheet> {
+    let sheet = face_working(k, loops, tracked, history).ok()?;
+    (sheet.body.face_list().len() == faces).then_some(sheet)
+}
+
+/// The material loop less those of its holes proved apart, made as one face, and the
+/// other holes: each such hole's box clear of every other hole's and of each segment of
+/// the material loop by [`LOOPS_APART`], and a point of it held by the material loop.
+/// Nothing the booleans would do changes those loops (no two meet, each lies in the
+/// material), and the face maker nests them itself: one face, where uniting the holes and
+/// subtracting them took a boolean for every hole, each over all the holes so far. The
+/// material less the other holes is the face less them. `None` where fewer than two holes
+/// are proved apart, or the face maker made other than one face: the booleans decide.
+fn apart_face_working<'a>(
+    k: &mut Kernel,
+    loops: &'a sheet::RegionLoopsWithData<Option<usize>>,
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> Option<(WorkingSheet, Vec<&'a sheet::LoopWithData<Option<usize>>>)> {
+    let [material] = loops.material.as_slice() else {
+        return None;
+    };
+    let holes: Vec<&kp::Loop2> = loops.holes.iter().map(|h| &h.boundary).collect();
+    let clear = sheet::holes_apart(&material.boundary, &holes, LOOPS_APART)?;
+    let (mut apart, mut rest) = (Vec::new(), Vec::new());
+    for (hole, clear) in loops.holes.iter().zip(clear) {
+        if clear {
+            apart.push(hole);
+        } else {
+            rest.push(hole);
+        }
+    }
+    if apart.len() < 2 {
+        return None;
+    }
+    let all: Vec<sheet::LoopWithData<Option<usize>>> =
+        std::iter::once(material).chain(apart).cloned().collect();
+    Some((made_at_once(k, &all, 1, tracked, history)?, rest))
+}
+
+/// Those of `regions` of one loop each that are proved apart from all the others (see
+/// [`sheet::loops_apart`]) made at once, and the places of the others: the face maker makes
+/// each its own face, where uniting them took a boolean for every region, each over all
+/// the regions so far (a panel's holes, read as regions). `None` where fewer than two are
+/// proved apart: the booleans decide.
+fn apart_regions_working(
+    k: &mut Kernel,
+    regions: &[sheet::RegionLoopsWithData<Option<usize>>],
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> Option<(WorkingSheet, Vec<usize>)> {
+    fn single(
+        r: &sheet::RegionLoopsWithData<Option<usize>>,
+    ) -> Option<&sheet::LoopWithData<Option<usize>>> {
+        match (r.material.as_slice(), r.holes.is_empty()) {
+            ([one], true) => Some(one),
+            _ => None,
+        }
+    }
+    // Every region one loop, or the booleans decide.
+    let loops: Vec<&kp::Loop2> = regions
+        .iter()
+        .map(|r| single(r).map(|l| &l.boundary))
+        .collect::<Option<_>>()?;
+    let free = sheet::loops_apart(&loops, LOOPS_APART)?;
+    let mut apart = Vec::new();
+    let mut rest = Vec::new();
+    for (i, (region, free)) in regions.iter().zip(free).enumerate() {
+        match single(region) {
+            Some(lp) if free => apart.push(lp.clone()),
+            _ => rest.push(i),
+        }
+    }
+    if apart.len() < 2 {
+        return None;
+    }
+    let faces = apart.len();
+    Some((made_at_once(k, &apart, faces, tracked, history)?, rest))
+}
+
+/// Each region's material united less its holes, then the regions united. The
+/// normalization and boolean order are shared with the geometry-only recipe. Loops proved
+/// apart are made at once instead ([`apart_face_working`], [`apart_regions_working`]).
+fn sheet_of_working(
+    k: &mut Kernel,
+    regions: &[kp::Region2],
+    tol: f64,
+    origins: Option<&[sheet::RegionWithData<usize>]>,
+    history: &mut BoundaryHistory,
+) -> solidcore::Result<std::result::Result<WorkingSheet, Error>> {
+    let tracked = origins.is_some();
+    let mut all_loops = Vec::with_capacity(regions.len());
+    for (index, region) in regions.iter().enumerate() {
+        let source = origins.and_then(|all| all.get(index));
+        let outer: Vec<Option<usize>> = match source {
+            Some(source) => source.outer.iter().copied().map(Some).collect(),
+            None => region.outer.segs.iter().map(|_| None).collect(),
+        };
+        let holes: Vec<Vec<Option<usize>>> = match source {
+            Some(source) => source
+                .holes
+                .iter()
+                .map(|h| h.iter().copied().map(Some).collect())
+                .collect(),
+            None => region
+                .holes
+                .iter()
+                .map(|h| h.segs.iter().map(|_| None).collect())
+                .collect(),
+        };
+        all_loops.push(sheet::region_loops_with_data(region, &outer, &holes, tol)?);
+    }
+    let mut sheets = Vec::new();
+    let rest: Vec<usize> = match apart_regions_working(k, &all_loops, tracked, history) {
+        Some((sheet, rest)) => {
+            sheets.push(sheet);
+            rest
+        }
+        None => (0..all_loops.len()).collect(),
+    };
+    for loops in rest.iter().filter_map(|&i| all_loops.get(i)) {
+        let (material, holes) = if let Some((face, rest)) =
+            apart_face_working(k, loops, tracked, history)
+        {
+            let rest: Vec<sheet::LoopWithData<Option<usize>>> = rest.into_iter().cloned().collect();
+            (face, faces_working(k, &rest, tracked, history)?)
+        } else {
+            let material = faces_working(k, &loops.material, tracked, history)?;
+            let Some(material) = (match united_working(k, material, history)? {
+                Ok(m) => m,
+                Err(e) => return Ok(Err(e)),
+            }) else {
+                continue;
+            };
+            (material, faces_working(k, &loops.holes, tracked, history)?)
+        };
+        sheets.push(match united_working(k, holes, history)? {
+            Ok(Some(holes)) => {
+                match combine_working(k, material, holes, BooleanOp::Subtract, history)? {
+                    Some(s) => s,
+                    None => return Ok(Err(Error::Unsupported("the holes take all the material"))),
+                }
+            }
+            Ok(None) => material,
+            Err(e) => return Ok(Err(e)),
+        });
+    }
+    Ok(match united_working(k, sheets, history)? {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err(Error::Empty),
+        Err(e) => Err(e),
+    })
+}
+
 fn sheet_of(
     k: &mut Kernel,
     regions: &[kp::Region2],
     tol: f64,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
-    let mut sheets = Vec::new();
-    for r in regions {
-        let loops = sheet::region_loops(r, tol)?;
-        let material = faces(k, &loops.material)?;
-        let Some(material) = (match united(k, material)? {
-            Ok(m) => m,
-            Err(e) => return Ok(Err(e)),
-        }) else {
-            continue;
-        };
-        let holes = faces(k, &loops.holes)?;
-        sheets.push(match united(k, holes)? {
-            Ok(Some(holes)) => match combine(k, material, holes, BooleanOp::Subtract)? {
-                Some(s) => s,
-                None => return Ok(Err(Error::Unsupported("the holes take all the material"))),
-            },
-            Ok(None) => material,
-            Err(e) => return Ok(Err(e)),
-        });
-    }
-    Ok(match united(k, sheets)? {
-        Ok(Some(s)) => Ok(s),
-        Ok(None) => Err(Error::Empty),
-        Err(e) => Err(e),
-    })
+    Ok(sheet_of_working(k, regions, tol, None, &mut BoundaryHistory::untracked())?.map(|s| s.body))
 }
 
 /// The profile check's refusal as the call's, at the zone tolerance of the session's kernel,
@@ -181,6 +411,32 @@ pub fn planar_regions_boolean(
     op: BooleanOp,
     tolerance: f64,
 ) -> Result<Vec<Region2>> {
+    planar_regions_boolean_impl(a, b, op, tolerance, false)
+        .map(|regions| regions.into_iter().map(|r| r.region).collect())
+}
+
+/// The same planar boolean and complete source-boundary sets, aligned with every
+/// output segment after canonical ordering. Indices name the exact input arrays.
+/// None means unknown; no partial set is reported as complete.
+///
+/// # Errors
+/// The same profile, tolerance and kernel errors as the geometry-only operation.
+pub fn planar_regions_boolean_with_history(
+    a: &[Region2],
+    b: &[Region2],
+    op: BooleanOp,
+    tolerance: f64,
+) -> Result<Vec<RegionWithHistory>> {
+    planar_regions_boolean_impl(a, b, op, tolerance, true)
+}
+
+fn planar_regions_boolean_impl(
+    a: &[Region2],
+    b: &[Region2],
+    op: BooleanOp,
+    tolerance: f64,
+    track_history: bool,
+) -> Result<Vec<RegionWithHistory>> {
     if !(tolerance.is_finite() && (MIN_TOLERANCE..=MAX_TOLERANCE).contains(&tolerance)) {
         return Err(Error::Argument);
     }
@@ -189,28 +445,158 @@ pub fn planar_regions_boolean(
         b.iter().map(convert::region2).collect(),
     );
     checked(ka.iter().chain(&kb), tolerance)?;
+    // Count actual segments without allocating metadata. The profile check also
+    // bounds them by MAX_SEGMENTS. If tracing cannot fit its existing read-work
+    // allowance, the same geometry operation continues with unknown history.
+    let track_history = track_history
+        && ka
+            .iter()
+            .chain(&kb)
+            .flat_map(kp::Region2::loops)
+            .try_fold(sheet::READ_WORK, |remaining, lp| {
+                remaining.checked_sub(lp.segs.len())
+            })
+            .is_some();
+    let identity = |regions: &[Region2], operand| {
+        regions
+            .iter()
+            .enumerate()
+            .map(|(region, r)| {
+                let one = |loop_kind, count| {
+                    (0..count)
+                        .map(|segment| {
+                            track_history.then(|| {
+                                vec![InputBoundary {
+                                    operand,
+                                    region,
+                                    loop_kind,
+                                    segment,
+                                    whole: true,
+                                }]
+                            })
+                        })
+                        .collect()
+                };
+                RegionWithHistory {
+                    region: r.clone(),
+                    outer: one(BoundaryLoop::Outer, r.outer.segs.len()),
+                    holes: r
+                        .holes
+                        .iter()
+                        .enumerate()
+                        .map(|(h, lp)| one(BoundaryLoop::Hole(h), lp.segs.len()))
+                        .collect(),
+                }
+            })
+            .collect()
+    };
     match (a.is_empty(), b.is_empty(), op) {
-        (true, _, BooleanOp::Union) => return Ok(b.to_vec()),
+        (true, _, BooleanOp::Union) => return Ok(identity(b, 1)),
         (true, _, _) | (false, true, BooleanOp::Intersect) => return Ok(Vec::new()),
-        (false, true, _) => return Ok(a.to_vec()),
+        (false, true, _) => return Ok(identity(a, 0)),
         _ => {}
     }
+    let mut tokens: Vec<InputBoundary> = Vec::new();
+    let mut keyed = |regions: &[kp::Region2], operand| {
+        regions
+            .iter()
+            .enumerate()
+            .map(|(region, r)| {
+                let mut one = |loop_kind, count| {
+                    (0..count)
+                        .map(|segment| {
+                            let id = tokens.len();
+                            tokens.push(InputBoundary {
+                                operand,
+                                region,
+                                loop_kind,
+                                segment,
+                                whole: true,
+                            });
+                            id
+                        })
+                        .collect()
+                };
+                sheet::RegionWithData {
+                    region: r.clone(),
+                    outer: one(BoundaryLoop::Outer, r.outer.segs.len()),
+                    holes: r
+                        .holes
+                        .iter()
+                        .enumerate()
+                        .map(|(h, lp)| one(BoundaryLoop::Hole(h), lp.segs.len()))
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let oa = track_history.then(|| keyed(&ka, 0));
+    let ob = track_history.then(|| keyed(&kb, 1));
+    let mut history = if track_history {
+        BoundaryHistory::default()
+    } else {
+        BoundaryHistory::untracked()
+    };
     let out = run("planar_regions_boolean", |k| {
-        let sa = match sheet_of(k, &ka, tolerance)? {
+        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
-        let sb = match sheet_of(k, &kb, tolerance)? {
+        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
-        let Some(r) = combine(k, sa, sb, op)? else {
-            return Ok(Out(Ok(Vec::new())));
+        let Some(r) = combine_working(k, sa, sb, op, &mut history)? else {
+            return Ok(Out(Ok((Vec::new(), None))));
         };
-        let read = sheet::sheet_regions(k, &r, &regions_frame(), tolerance)?;
-        Ok(Out(Ok(read.regions)))
+        // Carry only actual edge IDs through loop splits and ordering. Expand
+        // source vectors once afterwards under the existing sheet read budget.
+        let read = sheet::sheet_regions_with_data(
+            k,
+            &r.body,
+            &regions_frame(),
+            tolerance,
+            |edge, whole| (edge, whole),
+        )?;
+        Ok(Out(Ok((read.regions, r.sources))))
     })?;
-    Ok(out.0?.iter().map(convert::record_region2).collect())
+    let (regions, sources) = out.0?;
+    let mut remaining = sheet::READ_WORK;
+    let mut origins = |(edge, whole): (EdgeId, bool)| -> Option<Vec<InputBoundary>> {
+        let certificate = sources.as_ref()?.get(&edge)?.as_ref()?;
+        let values = history.sources(certificate)?;
+        if !whole && values.len() != 1 {
+            return None;
+        }
+        remaining = remaining.checked_sub(values.len())?;
+        let mut values = values
+            .iter()
+            .map(|source| {
+                tokens.get(source.input).copied().map(|mut origin| {
+                    origin.whole &= source.whole && whole;
+                    origin
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_unstable();
+        values.dedup();
+        Some(values)
+    };
+    Ok(regions
+        .into_iter()
+        .map(|r| RegionWithHistory {
+            region: convert::record_region2(&r.region),
+            outer: r.outer.into_iter().map(&mut origins).collect(),
+            holes: r
+                .holes
+                .into_iter()
+                .map(|h| h.into_iter().map(&mut origins).collect())
+                .collect(),
+        })
+        .collect())
 }
 
 /// Normalized planar material extruded as one body, keeping every disjoint region and its
@@ -315,27 +701,7 @@ pub fn prism_equivalent(a: &Body, b: &Body) -> Result<Option<bool>> {
     })
 }
 
-/// A free-form curve of several spans in a plane, as the one B-spline it is.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlanarSpline {
-    /// Its degree.
-    pub degree: usize,
-    /// Its clamped knots.
-    pub knots: Vec<f64>,
-    /// Its control points in the plane's coordinates.
-    pub points: Vec<Vec2>,
-    /// Its weights (empty: all one).
-    pub weights: Vec<f64>,
-}
-
-/// One piece of an edge read exactly in a plane.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PlanarPiece {
-    /// A line, arc or single free-form segment.
-    Seg(Seg2),
-    /// A free-form curve of several spans.
-    Spline(PlanarSpline),
-}
+pub use solidcore_record::projection::{PlanarPiece, PlanarSpline};
 
 /// Edges read in a plane, with the tolerance they were read to.
 #[derive(Clone, Debug, PartialEq)]
@@ -391,10 +757,30 @@ pub fn planar_edges(
     })
 }
 
-/// The signed area of `region` (its loops' signed areas summed), with a proved bound on its
-/// rounding ([`kp::Region2::signed_area`]).
+/// The signed area of the closed loop `lp`, positive running counter-clockwise, with a proved
+/// bound on its rounding ([`kp::Loop2::signed_area`]). A loop left open at a join within its
+/// tolerance counts the straight chord across the gap.
 ///
 /// # Errors
+///
+/// The kernel's words for a malformed segment.
+pub fn loop_area(lp: &Loop2) -> std::result::Result<kp::Area, String> {
+    convert::loop2(lp).signed_area().map_err(|e| e.to_string())
+}
+
+/// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's own
+/// parameter), exactly as the kernel evaluates it ([`kp::Seg2::point_at`]): a point that is no
+/// number for a malformed segment.
+#[must_use]
+pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
+    convert::record_vec2(convert::seg2(seg).point_at(t))
+}
+
+/// The signed area of `region`, its loops' summed, with a proved bound on its rounding
+/// ([`kp::Region2::signed_area`]).
+///
+/// # Errors
+///
 /// [`Error::Profile`] for a malformed segment.
 pub fn region_area(region: &Region2) -> Result<kp::Area> {
     convert::region2(region)
@@ -433,6 +819,138 @@ pub fn fitted_loop(points: &[Vec2], tolerance: f64, epsilon: f64) -> Result<Loop
 #[must_use]
 pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
+}
+
+/// The certified lower bound of how far `region`'s outer loop reaches from `from` along the plane
+/// direction `d`, taken exactly ([`solidcore::prism::reach::region_reach_lower`]: line ends, arc
+/// supporting circles, free-form control hulls, outward rounding). `None` for a value that is not
+/// finite, a conic whose weight is not finite and positive, or an empty loop.
+#[must_use]
+pub fn region_reach_lower(region: &Region2, from: Vec2, d: Vec2) -> Option<f64> {
+    reach::region_reach_lower(
+        &convert::region2(region),
+        convert::vec2(from),
+        Ivl::from(d.x),
+        Ivl::from(d.y),
+    )
+}
+
+/// [`region_reach_lower`] along the 3D direction `onto` as seen in the region's plane, whose axes
+/// are `x` and `y` ([`solidcore::prism::reach::projected_direction`]: each dot product enclosed
+/// with outward rounding).
+#[must_use]
+pub fn region_reach_lower_projected(
+    region: &Region2,
+    from: Vec2,
+    x: [f64; 3],
+    y: [f64; 3],
+    onto: [f64; 3],
+) -> Option<f64> {
+    let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
+    let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
+    reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
+}
+
+/// How far `region` reaches along the unit `d`, as its least and greatest coordinates along
+/// it, each within `eps` ([`kp::Region2::extent_along`]). `None` for a `d` that is not finite
+/// and of unit length, an `eps` that is not finite and positive, an empty or malformed loop,
+/// or a span that will not tighten.
+#[must_use]
+pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    convert::region2(region).extent_along(convert::vec2(d), eps)
+}
+
+/// Where a point lies against a planar region ([`region_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionPlace {
+    /// In the material: inside the outer loop and outside every hole.
+    Inside,
+    /// Outside the outer loop, or inside a hole.
+    Outside,
+    /// On a loop of the region, or within rounding of it, where inside and outside cannot be
+    /// told apart.
+    Boundary,
+}
+
+/// Where `p` lies against `region`, decided exactly by each loop's even–odd test
+/// ([`kp::Loop2::holds`]): inside the outer loop and in no hole is [`RegionPlace::Inside`]; on or
+/// within rounding of any loop the test reaches is [`RegionPlace::Boundary`].
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite; [`Error::Profile`] for a malformed
+/// segment.
+pub fn region_place(region: &Region2, p: Vec2) -> Result<RegionPlace> {
+    if !(p.x.is_finite() && p.y.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let k = convert::region2(region);
+    // A malformed segment would read as undecided below: refuse it as the area does.
+    k.signed_area()
+        .map_err(|_| Error::Profile(ProfileRefusal::FreeForm))?;
+    let at = convert::vec2(p);
+    match k.outer.holds(at) {
+        None => return Ok(RegionPlace::Boundary),
+        Some(false) => return Ok(RegionPlace::Outside),
+        Some(true) => {}
+    }
+    for hole in &k.holes {
+        match hole.holds(at) {
+            None => return Ok(RegionPlace::Boundary),
+            Some(true) => return Ok(RegionPlace::Outside),
+            Some(false) => {}
+        }
+    }
+    Ok(RegionPlace::Inside)
+}
+
+/// How far `p` is from `seg`, exactly, for a line or a circular arc ([`kp::Seg2::distance_to`]):
+/// the foot clamped to a line's ends; on an arc the radial distance where `p` is within its angles,
+/// else the distance to the nearer end. `None` for a free-form segment or a point that is no number.
+#[must_use]
+pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
+    convert::seg2(seg).distance_to(convert::vec2(p))
+}
+
+/// The points where the lines or circles carrying `a` and `b` cross
+/// ([`solidcore::prism::placement::crossings`]): none for parallel lines or circles that miss,
+/// two for a line through a circle or two circles that meet in two places.
+#[must_use]
+pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
+    solidcore::prism::placement::crossings(&convert::seg2(a), &convert::seg2(b))
+        .into_iter()
+        .map(|c| Vec2::new(c.x, c.y))
+        .collect()
+}
+
+/// The least distance between the closed loops `a` and `b` (in one frame), zero where they cross
+/// or touch within `tol` ([`kp::Loop2::nearest`]). `None` where the kernel does not decide: a
+/// loop of other than lines and arcs, an empty or oversized loop, or a `tol` that is not
+/// positive and finite.
+#[must_use]
+pub fn loop_distance(a: &Loop2, b: &Loop2, tol: f64) -> Option<f64> {
+    convert::loop2(a).nearest(&convert::loop2(b), tol)
+}
+
+/// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their radii
+/// each less than `tol` apart ([`solidcore::prism::circles::same_circle`]).
+#[must_use]
+pub fn same_circle(a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
+    solidcore::prism::circles::same_circle(
+        (convert::vec2(a.0), a.1),
+        (convert::vec2(b.0), b.1),
+        tol,
+    )
+}
+
+/// Where a note `height` high stands to name the circle `at` (centre and radius), level with its
+/// centre and clear of its rim on the right: its lower left corner
+/// ([`solidcore::prism::circles::note_beside`]).
+#[must_use]
+pub fn note_beside(at: (Vec2, f64), height: f64) -> Vec2 {
+    convert::record_vec2(solidcore::prism::circles::note_beside(
+        (convert::vec2(at.0), at.1),
+        height,
+    ))
 }
 
 /// Counter-clockwise angle between two planar rays, in radians modulo one turn.
@@ -533,6 +1051,18 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
     convert::loop2(lp).placement(&convert::loop2(other), tol)
 }
 
+/// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
+/// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
+/// ([`kp::loop_crosses`]): what a loop moved past a neck does
+/// (`solidcraft_feature_sheet_metal::ops::offset_closed_contour`). `None` for a loop with a segment other than a
+/// line or an arc, or a `tol` that is not positive and finite.
+#[must_use]
+pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {
+    let lp = convert::loop2(lp);
+    (tol.is_finite() && tol > 0.0 && lp.segs.iter().all(kp::Seg2::is_line_or_arc))
+        .then(|| kp::loop_crosses(&lp.segs, &[], tol))
+}
+
 /// Positive and negative wing `(start, end)` intervals for a symmetric-offset extrude.
 #[must_use]
 pub fn symmetric_offset_intervals(gap: f64, half: f64) -> [(f64, f64); 2] {
@@ -556,4 +1086,341 @@ pub fn symmetric_offset_probe_points(
         near_limit,
     )
     .map(|[x, y, z]| Vec3::new(x, y, z))
+}
+
+/// Where the line along `sketch`'s normal through `point` meets `plane`, as a level along that
+/// normal from `sketch`'s origin ([`extrude::level_on_plane`]): an extrude's end on a flat face
+/// at a slant to it.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a plane along the normal or a level that is not finite.
+pub fn level_on_plane(sketch: &Plane, point: Vec3, plane: &Plane) -> Result<f64> {
+    extrude::level_on_plane(
+        &convert::plane(sketch),
+        convert::vec3(point),
+        &convert::plane(plane),
+    )
+    .map_err(crate::error::status)
+}
+
+/// The least and the most level of `plane` above `sketch` over the outer loops of `regions`
+/// ([`extrude::plane_rise`]): how far a flat face at a slant to an extrude rises across its
+/// profiles.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a plane along the normal, no outer segment or a malformed segment;
+/// [`Error::Status`] for a free-form piece whose search does not settle.
+pub fn plane_rise(sketch: &Plane, plane: &Plane, regions: &[Region2]) -> Result<(f64, f64)> {
+    let regions: Vec<_> = regions.iter().map(convert::region2).collect();
+    extrude::plane_rise(&convert::plane(sketch), &convert::plane(plane), &regions)
+        .map_err(crate::error::status)
+}
+
+/// The least and the most of `to`'s level above `sketch` less `from`'s over the outer loops of
+/// `regions` ([`extrude::plane_gap`]): the gap an extrude From one flat face To another runs
+/// across its profiles.
+///
+/// # Errors
+///
+/// As [`plane_rise`].
+pub fn plane_gap(
+    sketch: &Plane,
+    from: &Plane,
+    to: &Plane,
+    regions: &[Region2],
+) -> Result<(f64, f64)> {
+    let regions: Vec<_> = regions.iter().map(convert::region2).collect();
+    extrude::plane_gap(
+        &convert::plane(sketch),
+        &convert::plane(from),
+        &convert::plane(to),
+        &regions,
+    )
+    .map_err(crate::error::status)
+}
+
+/// `plane` moved by `by` along `sketch`'s normal, its axes kept ([`extrude::plane_raised`]): an
+/// extrude's end on a slanted face moved along the extrusion.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a distance or an origin that is not finite.
+pub fn plane_raised(sketch: &Plane, plane: &Plane, by: f64) -> Result<Plane> {
+    extrude::plane_raised(&convert::plane(sketch), &convert::plane(plane), by)
+        .map(|f| convert::record_plane(&f))
+        .map_err(crate::error::status)
+}
+
+/// Which side of `from` and of `to` holds what lies past `from` and short of `to` along
+/// `travel`, each `true` for the side the plane's normal points to
+/// ([`extrude::slab_sides`]): the two cuts that keep an extrude's tools between its ends.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a plane along `travel`, or a `travel` that is zero or not finite.
+pub fn slab_sides(travel: Vec3, from: &Plane, to: &Plane) -> Result<(bool, bool)> {
+    extrude::slab_sides(
+        convert::vec3(travel),
+        &convert::plane(from),
+        &convert::plane(to),
+    )
+    .map_err(crate::error::status)
+}
+
+/// A channel filled by [`fill_channel`] ([`fill::Filled`] in the record's types).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelFill {
+    /// The filled section: one counter-clockwise loop, no holes.
+    pub region: Region2,
+    /// How deep the channel reaches, measured as the depth is.
+    pub channel_depth: f64,
+    /// How deep it is filled.
+    pub filled_depth: f64,
+    /// Whether the channel is open on the far side.
+    pub through: bool,
+    /// What a caller may report.
+    pub notes: Vec<FillNote>,
+}
+
+/// Why [`fill_channel`] refuses a fill, and the size that builds where there is one (the
+/// kernel's [`FillFailure`] and its fit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillRefusal {
+    /// Why.
+    pub why: FillFailure,
+    /// The nearest size that builds (a face's height or depth), where there is one.
+    pub fit: Option<f64>,
+}
+
+/// [`fill_channel`]'s answer inside [`run`]: a fill or its refusal, neither an error.
+struct Filling(std::result::Result<ChannelFill, FillRefusal>);
+
+impl Answer for Filling {}
+
+/// The channel between the walls `left` and `right` filled with `options`
+/// ([`fill::fill`]): the depth measured along `depth_normal` from the deeper toe where it is
+/// given, else from the chord. A refusal the kernel types ([`FillFailure`]) comes back as
+/// `Ok(Err(..))` with its fit.
+///
+/// # Errors
+/// [`Error::Refused`] for walls, a normal, contours or a depth the kernel refuses as input;
+/// the kernel's other errors.
+pub fn fill_channel(
+    left: &[Seg2],
+    right: &[Seg2],
+    depth_normal: Option<Vec2>,
+    options: &FillOptions,
+) -> Result<std::result::Result<ChannelFill, FillRefusal>> {
+    let channel = fill::Channel {
+        left: left.iter().map(convert::seg2).collect(),
+        right: right.iter().map(convert::seg2).collect(),
+        depth_normal: depth_normal.map(convert::vec2),
+    };
+    let out = run("fill_channel", |k| match fill::fill(k, &channel, options) {
+        Ok(f) => Ok(Filling(Ok(ChannelFill {
+            region: convert::record_region2(&f.region),
+            channel_depth: f.channel_depth,
+            filled_depth: f.filled_depth,
+            through: f.through,
+            notes: f.notes,
+        }))),
+        Err(e) => match e.failure().map(|f| &f.reason) {
+            Some(&Reason::Fill(why)) => Ok(Filling(Err(FillRefusal {
+                why,
+                fit: e.fit().map(|f| f.size),
+            }))),
+            _ => Err(e),
+        },
+    })?;
+    Ok(out.0)
+}
+
+/// [`fill_margin`]'s answer inside [`run`].
+struct Margin(f64);
+
+impl Answer for Margin {}
+
+/// The depth margin the fill of the channel between the walls `left` and `right` keeps from what
+/// a face touches ([`fill::margin`], in the record's types): computed by the kernel only, for a
+/// caller that compares walls against it.
+///
+/// # Errors
+/// The kernel's errors (a session it cannot run).
+pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
+    let channel = fill::Channel {
+        left: left.iter().map(convert::seg2).collect(),
+        right: right.iter().map(convert::seg2).collect(),
+        depth_normal: None,
+    };
+    Ok(run("fill_margin", |k| Ok(Margin(fill::margin(k, &channel))))?.0)
+}
+
+/// Two walls cut back to the line touching both from one side ([`bridge_walls`], the kernel's
+/// [`bridge::Bridge`] in the record's types).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgedWalls {
+    /// The left wall from its toe down to the root.
+    pub left: Vec<Seg2>,
+    /// The right wall from its toe down to the root.
+    pub right: Vec<Seg2>,
+    /// The toes, left then right.
+    pub toes: [Vec2; 2],
+    /// The touching line's unit normal, on the asked side.
+    pub normal: Vec2,
+    /// How far below the touching line the root lies.
+    pub depth: f64,
+}
+
+/// [`bridge_walls`]'s answer inside [`run`]: the walls or the refusal, neither an error.
+struct Bridging(std::result::Result<BridgedWalls, FillRefusal>);
+
+impl Answer for Bridging {}
+
+/// `left` and `right` (each one line or one arc) cut back to the line touching both from `up`'s
+/// side, the face `below` that line ([`bridge::bridge`]): each wall from its toe down to where
+/// the walls meet or come nearest, ready for [`fill_channel`]. A refusal the kernel types
+/// ([`FillFailure::NoTouchingLine`], [`FillFailure::FaceBelowRoot`]) comes back as `Ok(Err(..))`
+/// with its fit.
+///
+/// # Errors
+/// [`Error::Refused`] for walls, a side or a depth the kernel refuses as input; the kernel's
+/// other errors.
+pub fn bridge_walls(
+    left: &Seg2,
+    right: &Seg2,
+    up: Vec2,
+    below: f64,
+) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
+    let (l, r, u) = (convert::seg2(left), convert::seg2(right), convert::vec2(up));
+    let out = run("bridge_walls", |k| {
+        match bridge::bridge(k, &l, &r, u, below) {
+            Ok(b) => Ok(Bridging(Ok(BridgedWalls {
+                left: b.left.iter().map(convert::record_seg2).collect(),
+                right: b.right.iter().map(convert::record_seg2).collect(),
+                toes: b.toes.map(convert::record_vec2),
+                normal: convert::record_vec2(b.normal),
+                depth: b.depth,
+            }))),
+            Err(e) => match e.failure().map(|f| &f.reason) {
+                Some(&Reason::Fill(why)) => Ok(Bridging(Err(FillRefusal {
+                    why,
+                    fit: e.fit().map(|f| f.size),
+                }))),
+                _ => Err(e),
+            },
+        }
+    })?;
+    Ok(out.0)
+}
+
+/// A planar face of a body lying in a plane, as [`planar_faces_on`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarFaceOn {
+    /// The face's index in the body's record.
+    pub face: usize,
+    /// The face's outward unit normal.
+    pub outward: Vec3,
+    /// The face as regions in the plane's coordinates, holes included.
+    pub regions: Vec<Region2>,
+}
+
+impl Answer for Vec<PlanarFaceOn> {}
+impl Answer for Vec<Region2> {}
+
+/// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
+/// outward unit normal and its regions in the plane's coordinates ([`sheet::planar_face_regions`]),
+/// in the record's face order. Nothing is changed.
+///
+/// # Errors
+/// [`Error::Argument`] for a `tolerance` that is not positive and finite; the kernel's refusal for
+/// a face on the plane whose outward side is not decided or whose edges are not read exactly in
+/// the plane; those of the session.
+pub fn planar_faces_on(
+    body: &Body,
+    order: &Order,
+    plane: &Plane,
+    tolerance: f64,
+) -> Result<Vec<PlanarFaceOn>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("planar_faces_on", body, |k, b| {
+        let found = std::cell::RefCell::new(Vec::new());
+        sheet::planar_face_regions(k, b, &frame, tolerance, |face, normal| {
+            let Some(normal) = normal else {
+                return Ok(false);
+            };
+            let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
+            for &e in &loops.edges {
+                let ends = [
+                    solidcore::topology::edge::start_vertex(b, e)?,
+                    solidcore::topology::edge::end_vertex(b, e)?,
+                ];
+                for v in ends.into_iter().flatten() {
+                    let level = kp::height(&frame, b.vertex(v)?.point);
+                    if level.is_nan() || level.abs() > tolerance {
+                        return Ok(false);
+                    }
+                }
+            }
+            let natural =
+                measure::outward_is_natural(b, face).ok_or(solidcore::SolidError::Unsupported {
+                    operation: "planar_faces_on",
+                    reason: "a face whose outward side is not decided",
+                })?;
+            found
+                .borrow_mut()
+                .push((face, if natural { normal } else { -normal }));
+            Ok(false)
+        })?;
+        let mut out = Vec::new();
+        for (face, outward) in found.into_inner() {
+            let Some(index) = order.faces.iter().position(|f| *f == face) else {
+                return Err(solidcore::SolidError::Unsupported {
+                    operation: "planar_faces_on",
+                    reason: "a face outside the body's record",
+                });
+            };
+            let read = sheet::planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face))?;
+            out.push(PlanarFaceOn {
+                face: index,
+                outward: convert::record_vec3(outward),
+                regions: read.regions.iter().map(convert::record_region2).collect(),
+            });
+        }
+        out.sort_by_key(|f| f.face);
+        Ok(out)
+    })
+}
+
+/// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined end to
+/// end within `tolerance` and holes placed ([`section::plane_section_regions`]). Nothing is
+/// changed.
+///
+/// # Errors
+/// [`Error::Argument`] for a `tolerance` that is not positive and finite; the kernel's refusal for
+/// a section that is not read exactly, does not close or whose loops' places are not decided;
+/// those of the session.
+pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("plane_section_regions", body, |k, b| {
+        let regions = section::plane_section_regions(k, b, &frame, tolerance)?;
+        Ok(regions
+            .iter()
+            .map(convert::record_region2)
+            .collect::<Vec<_>>())
+    })
+}
+
+/// Whether `a` and `b` share area, by `eps` ([`kp::regions_overlap`]); `None` where that is not
+/// decided.
+#[must_use]
+pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
+    kp::regions_overlap(&convert::region2(a), &convert::region2(b), eps)
 }

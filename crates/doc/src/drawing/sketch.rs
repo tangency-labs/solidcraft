@@ -238,6 +238,7 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
     )?;
     require(sk.equations.is_empty(), || "not supported yet: sheet sketch equations".into())?;
     require(!sk.view.three_d && !sk.view.slice, || "model-only sketch view is not a sheet sketch".into())?;
+    sk.validate_groups().map_err(|e| invalid(format!("groups: {e}")))?;
     let origin = sk.points.first().ok_or_else(|| invalid("missing sketch origin"))?;
     require(origin.id == "origin" && origin.pos == Vec2::ZERO && origin.fixed && origin.link.is_none() && origin.exprs.is_none(), || {
         "sheet sketch point zero must be its fixed local origin".into()
@@ -364,6 +365,8 @@ impl Drawing {
             file.check_sketch_budget(records())?;
         }
         let solved = solve_record(design, self, &original, candidate)?;
+        // The solve can move a tangent handle far enough that its curve no longer fits; check the result too.
+        solved.sketch.validate_spline_handles().map_err(|e| invalid(e.to_string()))?;
         if solved.sketch != original.sketch {
             let next = SheetSketch { sketch: solved.sketch.clone(), ..(*original).clone() };
             let records = || self.sketches.iter().map(|record| if record.id == sketch { &next } else { record.as_ref() });
