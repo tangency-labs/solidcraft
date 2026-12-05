@@ -140,6 +140,21 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
 /// does another run from the same seed. The file holds each field under the record's name for it,
 /// ids as their 13 characters, and no counter.
 #[test]
+fn a_drawing_keeps_its_saved_drafting_profile() {
+    use crate::drafting_profile::DraftingProfile;
+
+    let mut d = plate();
+    assert_eq!(d.drafting_profile().id, "iso_decimal_point");
+    assert!(file(&d).get("drafting_profile").is_none());
+
+    let profile = DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    d.drafting_profile = Some(profile.clone());
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap().drafting_profile(), &profile);
+    assert_eq!(Drawing::from_value(file(&d)).unwrap().drafting_profile(), &profile);
+    assert!(refused(&d, |v| v["drafting_profile"]["version"] = json!(0)).contains("version starts at 1"));
+}
+
+#[test]
 fn a_drawing_reads_back_as_saved_and_saves_the_same_bytes_again() {
     let d = plate();
     let saved = d.to_json().unwrap();

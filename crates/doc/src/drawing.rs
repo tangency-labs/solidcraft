@@ -65,6 +65,8 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
+use crate::display_units::{NumberFormat, unit_scale};
+use crate::drafting_profile::DraftingProfile;
 use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
 use crate::{DocError, Metadata, Result, expr};
@@ -172,6 +174,9 @@ pub struct Drawing {
     pub properties: Arc<Metadata>,
     #[serde(default)]
     pub units: Units,
+    /// The drawing's own copy of a drafting profile, if specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafting_profile: Option<DraftingProfile>,
     /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
@@ -516,6 +521,7 @@ impl Drawing {
             sources: Vec::new(),
             properties: Arc::default(),
             units: Units::default(),
+            drafting_profile: None,
             length_format: LengthFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
@@ -547,6 +553,32 @@ impl Drawing {
         };
         drawing.validate()?;
         Ok(drawing)
+    }
+
+    /// The saved profile, or the built-in for a drawing's standard when it has no profile.
+    pub fn drafting_profile(&self) -> &DraftingProfile {
+        self.drafting_profile.as_ref().unwrap_or_else(|| {
+            use solidcraft_geom::gdt::Standard;
+            let [point, iso, asme] = DraftingProfile::built_ins();
+            match self.gdt_standard_in_use() {
+                Standard::AsmeY14_5_2018 => asme,
+                // ISO 129-1:2018 4.1.1. A first-angle ISO sheet or an explicit ISO standard
+                // uses its decimal comma. The built-in third-angle templates use decimal points.
+                Standard::Iso1101_2017Iso5459_2024 if self.gdt_standard.is_some() || self.projection == Projection::First => iso,
+                Standard::Iso1101_2017Iso5459_2024 => point,
+            }
+        })
+    }
+
+    /// Number presentation for dimensions in their resolved length unit.
+    pub fn dimension_number_format(&self, units: &str) -> NumberFormat {
+        let profile = self.drafting_profile();
+        let mut number = profile.number;
+        if profile.id == "asme_y14_5" && unit_scale(units).1 != "mm" {
+            // Y14.5-2018 1.6.1 applies to millimetre dimensions.
+            number.trailing_zeros = true;
+        }
+        number
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -960,6 +992,9 @@ impl Drawing {
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
+        if let Some(profile) = &self.drafting_profile {
+            profile.validate()?;
+        }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
@@ -1260,6 +1295,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     units: Units,
     #[serde(default)]
+    drafting_profile: Option<DraftingProfile>,
+    #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
     projection: Projection,
@@ -1327,6 +1364,7 @@ impl DrawingWire<'_> {
             sources: self.sources,
             properties: self.properties,
             units: self.units,
+            drafting_profile: self.drafting_profile,
             length_format: self.length_format,
             projection: self.projection,
             updates: self.updates,

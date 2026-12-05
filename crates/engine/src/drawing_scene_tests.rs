@@ -239,7 +239,13 @@ fn bytes(scene: &Scene) -> String {
 fn labels(record: &Sheet) -> Set {
     block_text(
         record,
-        &Lettering { units: String::new(), length_format: Default::default(), language: String::new(), font: String::new() },
+        &Lettering {
+            units: String::new(),
+            length_format: Default::default(),
+            number: Default::default(),
+            language: String::new(),
+            font: String::new(),
+        },
         &[],
         true,
     )
