@@ -39,8 +39,9 @@
 //!
 //! **The search.** While a span of the fit has a curve past its budget there, the source knot
 //! nearest that span's middle is added (one per span a round); a span of the fit with no source
-//! knot inside raises the multiplicity of one of its inner ends by one instead, the end where the
-//! sources' highest derivative (of order at most 2) jumps most for their budgets: up to `p - 1` (a joint
+//! knot left inside (a run of such spans) raises the multiplicity of its least smooth knots by one
+//! instead, where the sources' highest derivative (of order at most 2) jumps most for their
+//! budgets (the roughest, and those at least half as rough): up to `p - 1` (a joint
 //! with one continuous derivative, what a cubic Hermite source has at its stations), and up to
 //! the source's own (at most `p`) only in a round where nothing else is left to add.
 //! Each round adds at least one knot, so the search ends within the source's knot count; with
@@ -304,7 +305,8 @@ pub fn fit_shared_knots(
         }
         let mut grew = false;
         // each run of spans past their budgets with no source knot left inside raises the
-        // multiplicity of one knot by one: the run's least smooth inner break (`rough`), first
+        // multiplicity of its least smooth knots by one (`rough`: the roughest, and those at
+        // least half as rough), first
         // only up to `p - 1` (a joint with one derivative: what a cubic Hermite source is at its
         // stations), and to the source's (at most `p`) only when nothing else is left to add
         let mut runs: Vec<(f64, f64)> = Vec::new();
@@ -324,21 +326,24 @@ pub fn fit_shared_knots(
         for top in [p.saturating_sub(1).max(1), p] {
             let mut raised = false;
             for &(a, b) in &runs {
-                let mut pick: Option<(usize, f64)> = None;
-                for (i, ((u, most), (m, r))) in
-                    inner.iter().zip(mult.iter().zip(&rough)).enumerate()
-                {
-                    if *u >= a
-                        && *u <= b
-                        && *m < (*most).min(top)
-                        && pick.is_none_or(|(_, q)| *r > q)
-                    {
-                        pick = Some((i, *r));
+                // the run's knots with room, and the roughest of them
+                let room: Vec<(usize, f64)> = inner
+                    .iter()
+                    .zip(mult.iter().zip(&rough))
+                    .enumerate()
+                    .filter(|(_, ((u, most), (m, _)))| *u >= a && *u <= b && **m < (*most).min(top))
+                    .map(|(i, (_, (_, r)))| (i, *r))
+                    .collect();
+                let worst = room.iter().fold(f64::NEG_INFINITY, |w, (_, r)| w.max(*r));
+                // the roughest, and with it every knot of the run at least half as rough: one
+                // round for the joints a run shares, not one each
+                for (i, r) in room {
+                    if r >= 0.5 * worst {
+                        if let Some(m) = mult.get_mut(i) {
+                            *m += 1;
+                            raised = true;
+                        }
                     }
-                }
-                if let Some(m) = pick.and_then(|(i, _)| mult.get_mut(i)) {
-                    *m += 1;
-                    raised = true;
                 }
             }
             if raised || grew {

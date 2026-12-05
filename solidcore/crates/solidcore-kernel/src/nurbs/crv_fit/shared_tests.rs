@@ -138,12 +138,11 @@ fn a_hermite_sine_is_fitted_on_fewer_knots_within_its_budget_and_its_closed_form
     let fit = fit_shared_knots(std::slice::from_ref(&src), &[budget], &[], true).unwrap();
     assert!(fit.within(&[budget]), "{:?}", fit.bounds);
     let c = &fit.curves[0];
-    // the space with every station held twice (C1 cubics on the stations, 2 n + 2 control points)
-    // holds the Hermite source itself, so the search, which holds a station a third time only
-    // when no span can take anything else, ends at or before it; the sine's own C2 jumps at the
-    // stations are O(h^2), so fewer still are needed
+    // a fit is handed back only with fewer control points than its source (else the source is,
+    // bound 0): this one is a fit
+    assert!(fit.bounds[0] > 0.0);
     assert!(
-        c.cpts().len() <= 2 * n + 2,
+        c.cpts().len() < src.cpts().len(),
         "{} of {}",
         c.cpts().len(),
         src.cpts().len()

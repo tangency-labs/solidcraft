@@ -391,7 +391,8 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
 /// largest of those per coordinate and its length by `2 √3` of it (`4` taken); `c` is any point,
 /// so its own rounding is none. Each distance of a point from `c` is formed from the quotients
 /// `x / w` (one rounding, then the subtraction: `γ_2 (|x / w| + |c_x|)` per coordinate, twice that
-/// taken for the length). The last sum, product and quotient round by `γ_4`.
+/// taken for the length). The last two sums, the product, the quotient and the product by the
+/// factor itself round by `γ_5`.
 ///
 /// # Errors
 ///
@@ -443,7 +444,7 @@ pub fn certified_rational_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<S
         return Err(SolidError::query(OP, QueryFailure::Defect { why: "the homogeneous points and the weights of each curve share its knots, so their common spans are the same" }));
     }
     let moved = 4.0 * gamma(2) * sa.max(sb);
-    let grow = 1.0 + gamma(4);
+    let grow = 1.0 + gamma(5);
     let mut spans = Vec::new();
     for (x, w) in gx.iter().zip(&gw) {
         if x.from != w.from || x.to != w.to {
