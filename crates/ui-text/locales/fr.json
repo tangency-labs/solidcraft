@@ -35,6 +35,7 @@
   "prefs.context_menu_ring": "Menu contextuel · maintenir pour le menu radial",
   "prefs.cpu": "CPU (logiciel)",
   "prefs.curved_surfaces": "Surfaces courbes",
+  "prefs.cut_preview_tint_help": "Un aperçu dessine en rouge les faces qu'une fonction coupe, et l'outil d'une coupe comme un fantôme rouge translucide. Désactivé, ces faces ne sont pas dessinées en rouge et le fantôme est entièrement transparent ; seul son contour est dessiné.",
   "prefs.dark_parts_shading_help": "Éclaire la vue en lumière linéaire avec un remplissage doux simulant le ciel, afin que les faces sombres conservent un dégradé au lieu de devenir noires.",
   "prefs.design_reopen_views": "Rouvrir les vues d'une conception à sa prochaine ouverture",
   "prefs.design_reopen_views_note": "Une conception s'ouvre avec les vues qu'elle avait lors de sa fermeture. Désactivé : elle s'ouvre uniquement avec sa vue Modèle.",

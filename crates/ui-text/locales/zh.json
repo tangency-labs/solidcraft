@@ -34,6 +34,7 @@
   "prefs.context_menu_ring": "上下文菜单 · 按住显示环形菜单",
   "prefs.cpu": "CPU（软件）",
   "prefs.curved_surfaces": "曲面",
+  "prefs.cut_preview_tint_help": "预览会将特征切除形成的面绘制为红色，并将切除工具绘制为红色半透明虚影。关闭时，这些面不再绘制为红色，虚影完全透明，只绘制其轮廓。",
   "prefs.dark_parts_shading_help": "以线性光照和柔和的天空补光着色视图，使深色面保留渐变而不变成一片黑色",
   "prefs.design_reopen_views": "下次打开设计时重新打开它的视图",
   "prefs.design_reopen_views_note": "设计会以关闭时的视图打开。关闭：仅以模型视图打开。",
