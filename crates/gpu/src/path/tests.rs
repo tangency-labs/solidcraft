@@ -6611,9 +6611,9 @@ fn actual_first_gpu_quantum_follows_the_device_warm_start_and_cancellation_retai
     let Some(executor) = executor() else { return };
     let token = CancelToken::default();
     // A device that was never measured starts small; a discrete GPU starts at its warm estimate.
-    let expected = executor.context.warm.budget(dispatch::Kind::Path, dispatch::MAX_PATHS).count(u32::MAX);
+    let expected = executor.context.warm.budget_for_depth(dispatch::Kind::Path, dispatch::MAX_PATHS, JobOptions::default().max_depth).count(u32::MAX);
     let discrete = executor.context.device.adapter_info().device_type == wgpu::DeviceType::DiscreteGpu;
-    assert_eq!(expected, if discrete { 65_536 } else { dispatch::MIN_PATHS });
+    assert_eq!(expected, if discrete { 8_192 * dispatch::REFERENCE_DEPTH / JobOptions::default().max_depth } else { dispatch::MIN_PATHS });
     let mut task = Task::new(executor.context.clone(), sphere(white()), request(64), JobOptions::default(), token.clone()).unwrap();
     task.dispatch().unwrap();
     // A quantum covering the whole 64x64 image completes the pass and wraps the offset.
@@ -8477,11 +8477,20 @@ fn batched_samples_render_the_same_film_bit_for_bit_as_one_submission_per_sample
         adaptive: Some(solidcraft_render::job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() }),
         ..options
     };
+    // The pilot is one stratum per sample, the samples after it are split into `transmission_samples`
+    // strata: a batch must stop at the pilot's end (a batch of 15..23 once encoded the rest with one).
+    let strata_after_pilot = JobOptions {
+        samples: 16,
+        transmission_samples: 4,
+        adaptive: Some(solidcraft_render::job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() }),
+        ..options
+    };
     let cases = [
         ("sphere", sphere(white()), image.clone(), options),
         ("punctual sphere", sphere(white()), image.clone(), lit),
         ("rough glass with optical resolve", rough_shadow_overlap_scene(true), image.clone(), lit),
-        ("adaptive pilot", sphere(white()), image, adaptive),
+        ("adaptive pilot", sphere(white()), image.clone(), adaptive),
+        ("adaptive pilot then strata", sphere(white()), image, strata_after_pilot),
     ];
     for (name, scene, image, options) in cases {
         let mut single = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
@@ -8497,7 +8506,9 @@ fn batched_samples_render_the_same_film_bit_for_bit_as_one_submission_per_sample
             batched.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
             widest = widest.max(batched.sample - before);
             steps += 1;
-            assert!(steps <= target, "{name}: a batch must advance by at least one sample");
+            // One dispatch per stratum and tile at the very most; a batch only makes it fewer.
+            let tiles = (batched.request.width * batched.request.height).div_ceil(dispatch::MIN_PATHS);
+            assert!(steps <= target * options.transmission_samples * tiles, "{name}: a dispatch must make progress");
         }
         assert_eq!(batched.sample, target, "{name}: a batch never overshoots the target");
         assert!(widest > 1, "{name}: a cheap sample must have been batched");

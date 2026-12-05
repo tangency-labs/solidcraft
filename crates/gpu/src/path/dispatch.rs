@@ -16,8 +16,14 @@ pub(super) const MAX_LIGHT_PIXELS: u32 = 4_194_304;
 pub(super) const MAX_OPTICAL_TILE_PATHS: u32 = 65_536;
 /// The original ceiling, still used by the caustic photon prepass.
 pub(super) const LEGACY_MAX_PATHS: u32 = 16_384;
-/// Start of the first quantum on a discrete GPU, before any dispatch was ever measured.
-const DISCRETE_START_PATHS: u32 = 65_536;
+/// Start of the first quantum on a discrete GPU, before any dispatch was ever measured, for a
+/// path of [`REFERENCE_DEPTH`] bounces. Small on purpose: a weak GPU running glass at a great
+/// depth must not meet a TDR on its first, unmeasured tile, and the controller doubles from here.
+const DISCRETE_START_PATHS: u32 = 8_192;
+/// The bounce count the stored path estimate is expressed in. A job of depth `d` costs about `d`
+/// times a one-bounce path, so estimates are exchanged between jobs scaled by `d / REFERENCE_DEPTH`:
+/// a light job (orbit preview, depth 3) no longer makes a heavy one (depth 64) start enormous.
+pub(super) const REFERENCE_DEPTH: u32 = 8;
 const DISCRETE_LIGHT_START: u32 = 1_048_576;
 pub(super) const TARGET: Duration = Duration::from_millis(20);
 
@@ -93,16 +99,28 @@ impl Warm {
     }
     /// A fresh controller for one pass of `kind`, never above `limit` (and the device cap).
     pub(super) fn budget(&self, kind: Kind, limit: u32) -> Budget {
+        self.budget_for_depth(kind, limit, REFERENCE_DEPTH)
+    }
+    /// [`Warm::budget`] for work of `depth` bounces per path: the estimate is scaled by the cost.
+    pub(super) fn budget_for_depth(&self, kind: Kind, limit: u32, depth: u32) -> Budget {
         let max = self.max[kind as usize].min(limit);
-        Budget::starting_at(self.paths[kind as usize].load(Ordering::Relaxed), max)
+        let scaled = u64::from(self.paths[kind as usize].load(Ordering::Relaxed)) * u64::from(REFERENCE_DEPTH) / u64::from(depth.max(1));
+        Budget::starting_at(u32::try_from(scaled).unwrap_or(u32::MAX), max)
     }
     /// Fold the quantum a controller reached into the device estimate (EWMA, weight 1/4).
     /// Racing jobs may overwrite each other; the estimate is only a starting point.
     pub(super) fn remember(&self, kind: Kind, budget: &Budget) {
+        self.remember_for_depth(kind, budget, REFERENCE_DEPTH);
+    }
+    /// [`Warm::remember`] for work of `depth` bounces per path, stored as its reference-depth equivalent.
+    pub(super) fn remember_for_depth(&self, kind: Kind, budget: &Budget, depth: u32) {
         let slot = &self.paths[kind as usize];
         let old = slot.load(Ordering::Relaxed);
-        let blended = (u64::from(old) * 3 + u64::from(budget.paths) + 2) / 4;
-        let blended = u32::try_from(blended).unwrap_or(MIN_PATHS).clamp(MIN_PATHS, self.max[kind as usize]);
+        let measured = u64::from(budget.paths) * u64::from(depth.max(1)) / u64::from(REFERENCE_DEPTH);
+        let blended = (u64::from(old) * 3 + measured + 2) / 4;
+        // Room for estimates of cheaper-than-reference work, which a deeper job scales back down.
+        let ceiling = u64::from(self.max[kind as usize]) * u64::from(REFERENCE_DEPTH);
+        let blended = u32::try_from(blended.min(ceiling)).unwrap_or(MIN_PATHS).max(MIN_PATHS);
         slot.store(blended, Ordering::Relaxed);
     }
     #[cfg(test)]
@@ -177,15 +195,16 @@ mod tests {
         let cold = Warm::new(false, &limits, 32, 64);
         assert_eq!(cold.budget(Kind::Path, MAX_PATHS).count(u32::MAX), MIN_PATHS);
         let warm = Warm::new(true, &limits, 32, 64);
-        assert_eq!(warm.budget(Kind::Path, MAX_PATHS).count(u32::MAX), 65_536);
-        assert_eq!(warm.budget(Kind::Guides, MAX_PATHS).count(u32::MAX), 65_536);
+        assert_eq!(warm.budget(Kind::Path, MAX_PATHS).count(u32::MAX), 8_192);
+        assert_eq!(warm.budget(Kind::Guides, MAX_PATHS).count(u32::MAX), 8_192);
         assert_eq!(warm.budget(Kind::Light, u32::MAX).count(u32::MAX), 1_048_576);
         // The optical ceiling applies to the controller, not only to the stored estimate.
-        assert_eq!(warm.budget(Kind::Path, MAX_OPTICAL_TILE_PATHS).count(u32::MAX), MAX_OPTICAL_TILE_PATHS);
+        assert_eq!(Budget::starting_at(u32::MAX, MAX_OPTICAL_TILE_PATHS).count(u32::MAX), MAX_OPTICAL_TILE_PATHS);
+        assert_eq!(warm.budget(Kind::Path, 1_000).count(u32::MAX), 1_000);
         // A slow device pulls the estimate down by a quarter of the gap each time.
         let slow = Budget::starting_at(MIN_PATHS, MAX_PATHS);
         warm.remember(Kind::Path, &slow);
-        assert_eq!(warm.estimate(Kind::Path), (65_536 * 3 + MIN_PATHS + 2) / 4);
+        assert_eq!(warm.estimate(Kind::Path), (8_192 * 3 + MIN_PATHS + 2) / 4);
         for _ in 0..200 {
             warm.remember(Kind::Path, &slow);
         }
@@ -194,13 +213,27 @@ mod tests {
         assert_eq!(warm.estimate(Kind::Light), 1_048_576);
     }
     #[test]
+    fn the_estimate_is_exchanged_between_jobs_scaled_by_their_depth() {
+        let limits = wgpu::Limits::downlevel_defaults();
+        let warm = Warm::new(true, &limits, 32, 64);
+        // A shallow job (depth 2) sustaining 32 768 paths per quantum.
+        warm.remember_for_depth(Kind::Path, &Budget::starting_at(32_768, MAX_PATHS), 2);
+        // A job of depth 64 is 32 times costlier per path: it starts well below the shallow job.
+        let heavy = warm.budget_for_depth(Kind::Path, MAX_PATHS, 64).count(u32::MAX);
+        let shallow = warm.budget_for_depth(Kind::Path, MAX_PATHS, 2).count(u32::MAX);
+        assert!(heavy * 16 <= shallow, "heavy {heavy} shallow {shallow}");
+        assert!(heavy >= MIN_PATHS);
+        // The reference depth is the identity.
+        assert_eq!(warm.budget(Kind::Path, MAX_PATHS).count(u32::MAX), warm.budget_for_depth(Kind::Path, MAX_PATHS, REFERENCE_DEPTH).count(u32::MAX));
+    }
+    #[test]
     fn dispatch_ceilings_follow_the_device_workgroup_limit() {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_compute_workgroups_per_dimension = 1000;
         let warm = Warm::new(true, &limits, 32, 64);
         assert_eq!(warm.max(Kind::Path), 32_000);
         assert_eq!(warm.max(Kind::Light), 64_000);
-        assert_eq!(warm.budget(Kind::Path, MAX_PATHS).count(u32::MAX), 32_000);
+        assert_eq!(warm.budget(Kind::Path, MAX_PATHS).count(u32::MAX), 8_192);
         limits.max_compute_workgroups_per_dimension = 65_535;
         let full = Warm::new(true, &limits, 32, 64);
         assert_eq!(full.max(Kind::Path), MAX_PATHS);

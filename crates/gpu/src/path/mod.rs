@@ -1354,8 +1354,11 @@ impl Task {
             };
             cancel.check()?;
         }
-        let dispatch_budget =
-            context.warm.budget(dispatch::Kind::Path, if optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS });
+        let dispatch_budget = context.warm.budget_for_depth(
+            dispatch::Kind::Path,
+            if optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS },
+            options.max_depth,
+        );
         let parameter_scratch = std::cell::RefCell::new(scene::reserved(PARAMETER_BYTES)?);
         Ok(Self {
             dispatch_budget,
@@ -1631,7 +1634,7 @@ impl Task {
         context.wait(submission, TIMEOUT)?;
         let elapsed = dispatch_started.elapsed();
         self.dispatch_budget.observe(count, elapsed);
-        context.warm.remember(dispatch::Kind::Path, &self.dispatch_budget);
+        context.warm.remember_for_depth(dispatch::Kind::Path, &self.dispatch_budget, self.options.max_depth);
         self.cancel.check()?;
         if self.offset == 0 && count == pixels {
             self.sample_cost = Some(elapsed);
@@ -1659,6 +1662,12 @@ impl Task {
     /// dispatch target, never more than doubles the last one, and never `MAX_BATCH_SAMPLES`.
     fn batch_len(&self, wanted: u32) -> u32 {
         let wanted = wanted.min(MAX_BATCH_SAMPLES).min(self.target_samples().saturating_sub(self.sample));
+        // `strata()` changes where the adaptive pilot ends: a batch encodes every sample with the
+        // eligibility of its first, so it stops at that boundary and the next one starts past it.
+        let wanted = match self.options.adaptive {
+            Some(adaptive) if self.sample < adaptive.pilot_samples => wanted.min(adaptive.pilot_samples - self.sample),
+            _ => wanted,
+        };
         let Some(cost) = self.sample_cost.filter(|_| wanted > 1) else { return 1 };
         let pixels = self.request.width * self.request.height;
         let tile_limit = if self.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
@@ -1732,7 +1741,7 @@ impl Task {
         context.wait(submission, TIMEOUT)?;
         let elapsed = started.elapsed();
         self.dispatch_budget.observe(pixels.saturating_mul(samples), elapsed);
-        context.warm.remember(dispatch::Kind::Path, &self.dispatch_budget);
+        context.warm.remember_for_depth(dispatch::Kind::Path, &self.dispatch_budget, self.options.max_depth);
         self.cancel.check()?;
         self.sample_cost = Some(elapsed / samples);
         self.last_batch = samples;
