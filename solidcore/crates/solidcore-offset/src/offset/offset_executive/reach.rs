@@ -2163,6 +2163,7 @@ fn quadric_net_piece(
     quadric: &Implicit,
     net: &net::Net,
     guess: &std::cell::Cell<Option<[f64; 2]>>,
+    boundary_sides: &std::cell::Cell<Option<[bool; 4]>>,
 ) -> Result<PieceBound> {
     // the point and tangent (the point's rate) and their rates, over the piece and at its
     // middle
@@ -2172,7 +2173,15 @@ fn quadric_net_piece(
         t: [t.x.v, t.y.v, t.z.v],
         t_rate: [t.x.d, t.y.d, t.z.d],
     };
-    let found = net::section_quadric_meets(net, quadric, &moving(over), &moving(mid), dt, guess)?;
+    let found = net::section_quadric_meets(
+        net,
+        quadric,
+        &moving(over),
+        &moving(mid),
+        dt,
+        guess,
+        boundary_sides,
+    )?;
     Ok(match found {
         Some((upper, lower)) => PieceBound::Value {
             upper,
@@ -3486,8 +3495,9 @@ pub fn local_extension_reach(
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
+                    let boundary_sides = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        quadric_net_piece(over, mid, dt, q, n, &guess)
+                        quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
                     // the same from either face: the second face takes the first's bound
