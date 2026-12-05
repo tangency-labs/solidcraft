@@ -498,11 +498,14 @@ impl ExactRound {
     /// `InvalidInput` naming what fails: supports of another class, a class with no
     /// surface from them, a net off it; those of reading the supports' quadrics and the
     /// net's NURBS form.
+    ///
+    /// It proves whatever the kernel's "Certify geometry" setting: a round keeps this definition
+    /// only where it is proved, and the proof is an identity on the net's control points, so it
+    /// costs little. Taken unproved with the setting off, a net off its surface was kept with a
+    /// bound of 0 and no mark, and the first reader that certifies refused the body (T-4533).
+    /// Reading a record with the setting off takes the stated bound without this
+    /// ([`super::convert::definition_surface`], §4.7).
     pub fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
-        // "Certify geometry" off takes an exact construction as it is (§4.7)
-        if k.uncertified() {
-            return Ok(0.0);
-        }
         if self.class == ExactClass::Circle {
             self.supports_distance(k, net)?;
             return Ok(0.0);

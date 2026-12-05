@@ -9,7 +9,7 @@ use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
-pub use solidcraft_engine::doc::display_units::{format_length, length_number, length_precision, unit_scale};
+pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_viewport::Camera;
@@ -2645,6 +2645,22 @@ pub fn graphics_backend_label(backend: &str) -> String {
     }
 }
 
+/// A mass given in grams, in the preferences' mass unit and decimals (at most 8, as a length's). A saved unit that
+/// isn't a mass unit reads as kilograms, the mass kind's default, and a mass that isn't a number as a dash.
+pub fn show_mass(app: &SolveApp, grams: f64) -> String {
+    use solidcraft_engine::doc::expr;
+    let p = &app.preferences;
+    format_mass(grams, &p.mass_unit, p.mass_decimals)
+        .or_else(|_| format_mass(grams, expr::Kind::Mass.default_unit(), p.mass_decimals))
+        .unwrap_or_else(|_| "—".into())
+}
+
+/// The units the Mass unit preference takes: the expressions' mass units (`g`, `kg`, `lb`).
+pub(crate) fn mass_units() -> Vec<&'static str> {
+    use solidcraft_engine::doc::expr;
+    expr::UNITS.iter().filter(|(_, kind, _)| *kind == expr::Kind::Mass).map(|(name, ..)| *name).collect()
+}
+
 /// The window system choices (`Prefs::window_system`, #3083).
 pub const WINDOW_SYSTEMS: &[&str] = &["auto", "wayland", "x11"];
 /// winit's issue for dropping files onto a window on native Wayland, which the note links to.
@@ -4516,6 +4532,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::origin_plane_scale(&p) {
         p.origin_plane_scale = Prefs::default().origin_plane_scale;
     }
+    if !accepted::mass_decimals(&p) {
+        p.mass_decimals = Prefs::default().mass_decimals;
+    }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
         p.orbit_cursor = false;
@@ -4833,6 +4852,13 @@ fn prepare_preferences(
     }
     if !accepted::origin_plane_scale(&new) {
         return Err("`origin_plane_scale` must be 0.5…4".into());
+    }
+    if !accepted::mass_decimals(&new) {
+        return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
+    if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
+        return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
@@ -7783,6 +7809,36 @@ mod tests {
         }
     }
 
+    /// A saved mass unit that isn't a mass (an older or hand-edited file) shows on the Design page as
+    /// kilograms, as `show_mass` reads it, and the page saves kilograms.
+    #[test]
+    fn design_mass_unit_that_isnt_a_mass_shows_as_kilograms() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.mass_unit = "mm".into();
+        h.call("ui.prefs", json!({"language":"en","open":"Design"}));
+        h.app.prefs_window.shell.filter = "Mass unit".into();
+        h.frames(5);
+        assert_eq!(h.app.preferences.mass_unit, "kg");
+    }
+
+    /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
+    /// Design page shows the most it accepts without changing it (#4866).
+    #[test]
+    fn ui_prefs_refuses_a_mass_unit_or_decimals_it_cant_show() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for bad in [json!({"mass_unit": "oz"}), json!({"mass_unit": "mm"}), json!({"mass_decimals": 9})] {
+            assert!(h.call("ui.prefs", bad.clone())["error"].is_string(), "{bad}");
+        }
+        assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("kg", 2), "nothing was saved");
+        let out = h.call("ui.prefs", json!({"language": "en", "open": "Design", "mass_unit": "lb", "mass_decimals": 8}));
+        assert!(out["error"].is_null(), "{out}");
+        h.app.prefs_window.shell.filter = "Mass decimals".into();
+        h.frames(5);
+        assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("lb", 8), "the page keeps 8 decimals");
+    }
+
     /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the
     /// dropdown and `ui.prefs` set it, a word that is none of the three is refused, and
     /// Restore Defaults on the page puts Balanced back.
@@ -8072,6 +8128,8 @@ mod tests {
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
             ("nav_bridge_port", json!(9876), PAGE_MOUSE3D),
             ("space_mouse_speed", json!(2.0), PAGE_MOUSE3D),
+            ("mass_unit", json!("lb"), PAGE_DESIGN),
+            ("mass_decimals", json!(3), PAGE_DESIGN),
             ("nav", json!("blender"), PAGE_NAVIGATION),
             ("look_at_anim", json!(false), PAGE_NAVIGATION),
             ("keep_hover_while_navigating", json!(false), PAGE_NAVIGATION),

@@ -139,6 +139,7 @@ mod sheet_surface_convert;
 mod sheet_surface_cuts;
 mod sheet_surface_features;
 mod sheet_surface_fold;
+mod sheet_surface_jog;
 mod sheet_surface_perforation;
 mod sheet_surface_shadow;
 mod sheet_surface_tab;
@@ -767,7 +768,7 @@ mod tolerance_tests;
 mod weld_motion_tests;
 
 mod anchor_frame;
-pub use anchor_frame::state_in_face_anchor_frame;
+pub use anchor_frame::{state_for_face_anchor_bodies, state_for_face_anchor_only, state_in_face_anchor_frame};
 
 /// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
 pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
