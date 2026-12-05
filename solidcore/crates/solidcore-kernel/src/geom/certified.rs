@@ -43,7 +43,7 @@ pub fn next_up(x: f64) -> f64 {
 /// [`next_up`]. Both signed zeros step to the negative minimum subnormal;
 /// negative infinity and NaN (including its sign and payload) are unchanged.
 #[must_use]
-pub(crate) fn next_down(x: f64) -> f64 {
+pub fn next_down(x: f64) -> f64 {
     if x.is_nan() {
         x
     } else {

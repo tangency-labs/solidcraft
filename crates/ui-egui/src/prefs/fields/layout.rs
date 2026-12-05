@@ -141,8 +141,10 @@ macro_rules! layout_preferences {
             /// Each design tab keeps its toolbar tab (MODEL, SURFACE, ...) while another design is shown,
             /// with or without `keep_work_on_tab_switch`. Off: a switch shows the MODEL tab, as before.
             remember_toolbar_tab: bool = false, PAGE_LAYOUT;
-            /// Legacy serialized choice, retained so old preference files still load.
-            /// Command menus now use the shared compact menu rows.
+            /// Ribbon tooltips show a tool's description where it has one. On by default, as before.
+            ribbon_help: bool = true, PAGE_LAYOUT;
+            /// Show the ribbon's panel drop-downs as a grid of large icons, their names in the tooltips,
+            /// instead of the shared menu's rows (#4739, #25167).
             ribbon_icon_grid: bool = false, PAGE_LAYOUT;
             /// Show command names beneath ribbon icons, independently of workspace layout.
             ribbon_labels: bool = true, PAGE_LAYOUT;
@@ -156,6 +158,9 @@ macro_rules! layout_preferences {
             /// blinks there, and a running command that sits in a drop-down marks its section label. Off
             /// by default: the ribbon stays as it was.
             ribbon_reveal: bool = false, PAGE_LAYOUT;
+            /// Ribbon panels add more commands as galleries of small icons beside their large buttons,
+            /// three rows high (#6165). Off by default: the standard ribbon.
+            ribbon_small_icons: bool = false, PAGE_LAYOUT;
             /// Fold the ribbon to its tab row, so the view has the room its panels took (#10112). A tab's
             /// click shows its panels over the view until a command starts or the pointer leaves them.
             /// Off by default: the whole ribbon shows. `view.ribbon_tabs_only` switches it.

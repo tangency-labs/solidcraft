@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use solidcraft_feature_fabrication::tab_slot_body::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::tab_slot::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 
 use super::{ModelState, append_warning, val};
 use crate::expr::{Kind, Value};
@@ -55,6 +55,10 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed,
         width_jitter,
         tip_chamfer,
+        relief,
+        bit_diameter,
+        relief_side,
+        relief_tab_roots,
         ..
     } = k
     else {
@@ -130,6 +134,7 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         Some(e) => length(e, "thickness clearance", 0.0)?,
         None => clearance,
     };
+    let relief = slot_relief(*relief, bit_diameter.as_deref(), *relief_side, *relief_tab_roots, |e| length(e, "bit diameter", f64::MIN_POSITIVE))?;
     Ok(TabSlotSpec {
         layout,
         width,
@@ -142,7 +147,32 @@ pub(crate) fn spec_of(vals: &BTreeMap<String, Value>, k: &FeatureKind, t_tab: f6
         seed: joint_seed(seed, joint_keys),
         width_jitter,
         tip_chamfer,
+        relief,
     })
+}
+
+/// The kernel's router relief for a record's `relief` (none: a laser joint, as before), its bit
+/// diameter read by `diameter`, its T-bone `side` and whether the tab roots are relieved (default
+/// on). Every corner relieved is square, so the largest angle is π/2. A bit diameter without a
+/// relief style changes nothing.
+fn slot_relief(
+    relief: Option<crate::TabSlotRelief>,
+    bit_diameter: Option<&str>,
+    side: Option<crate::dogbone::DogboneSide>,
+    tab_roots: Option<bool>,
+    diameter: impl Fn(&str) -> Result<f64>,
+) -> Result<Option<kernel_ts::SlotRelief>> {
+    use solidcraft_feature_fabrication::dogbone as db;
+    let Some(relief) = relief else { return Ok(None) };
+    let Some(d) = bit_diameter else {
+        return Err(DocError::Invalid("the router bit's diameter is needed for slot reliefs".into()));
+    };
+    let style = match relief {
+        crate::TabSlotRelief::Dogbone => db::Style::Normal,
+        crate::TabSlotRelief::TBone => db::Style::TBone { side: crate::dogbone::side_of(side.unwrap_or_default()) },
+    };
+    let options = db::Options { radius: diameter(d)? / 2.0, style, max_angle: std::f64::consts::FRAC_PI_2 };
+    Ok(Some(kernel_ts::SlotRelief { options, tab_roots: tab_roots.unwrap_or(true) }))
 }
 
 /// Why a plate with a body offset is refused (not supported yet): the joints are found and cut in
@@ -222,7 +252,7 @@ pub struct TabSlotJoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSlotLeftOut {
     /// The reason id of design 11.3 (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`,
-    /// `uneven_far_side`, `no_far_side`, `tab_too_short`).
+    /// `uneven_far_side`, `no_far_side`, `bit_too_wide`, `reliefs_meet`, `tab_too_short`, `roots_meet`).
     pub reason: String,
     /// Why, in the user's words ("the tab at 12.0 mm: its slot would open the slot plate's edge").
     pub text: String,
@@ -252,6 +282,8 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
         S::OverHole { web } => format!("its slot comes {web:.2} mm from a hole of the slot plate"),
         S::UnevenFarSide => "the slot plate steps under its slot".into(),
         S::NoFarSide => "no flat far face of the slot plate lies under its slot".into(),
+        S::BitTooWide => "the router bit is wider than its slot".into(),
+        S::ReliefsMeet => "its slot's corner reliefs would meet; try a smaller bit or the T-bones on the other sides".into(),
     }
 }
 
@@ -259,6 +291,9 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
 fn tab_skip_text(skip: &kernel_ts::TabSkip) -> String {
     match skip {
         kernel_ts::TabSkip::TooShort { length } => format!("it would be {length:.2} mm long, too short to make"),
+        kernel_ts::TabSkip::RootsMeet => {
+            "its two root reliefs would meet across the tab and cut it off; try a smaller bit, a wider tab or root reliefs off".into()
+        }
     }
 }
 
@@ -638,6 +673,31 @@ mod tests {
         }
     }
 
+    /// Relief design 3: no relief is the laser joint (a stray bit diameter changes nothing), a
+    /// relief without a bit diameter is refused, and the style, side and roots reach the spec.
+    #[test]
+    fn tab_slot_spec_of_takes_a_router_relief() {
+        use solidcraft_feature_fabrication::dogbone as db;
+        assert!(spec(serde_json::json!({"clearance": "0.1"})).unwrap().relief.is_none());
+        assert!(spec(serde_json::json!({"clearance": "0.1", "bit_diameter": "3"})).unwrap().relief.is_none());
+        let err = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone"})).unwrap_err().to_string();
+        assert!(err.contains("diameter"), "{err}");
+        assert!(spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone", "bit_diameter": "0"})).is_err());
+        let r = spec(serde_json::json!({"clearance": "0.1", "relief": "dogbone", "bit_diameter": "3"})).unwrap().relief.unwrap();
+        assert!(matches!(r.options.style, db::Style::Normal), "{:?}", r.options.style);
+        assert_eq!((r.options.radius, r.options.max_angle, r.tab_roots), (1.5, std::f64::consts::FRAC_PI_2, true));
+        let r = spec(serde_json::json!({"clearance": "0.1", "relief": "tbone", "bit_diameter": "3"})).unwrap().relief.unwrap();
+        assert!(matches!(r.options.style, db::Style::TBone { side: db::Side::Longer }), "{:?}", r.options.style);
+        let r = spec(serde_json::json!({
+            "clearance": "0.1", "relief": "tbone", "bit_diameter": "3", "relief_side": "shorter", "relief_tab_roots": false
+        }))
+        .unwrap()
+        .relief
+        .unwrap();
+        assert!(matches!(r.options.style, db::Style::TBone { side: db::Side::Shorter }), "{:?}", r.options.style);
+        assert!(!r.tab_roots);
+    }
+
     fn pick(key: Option<u32>, body: &str) -> PlatePick {
         PlatePick { key, body: crate::names::BodyName(body.into()), near: None }
     }
@@ -668,6 +728,25 @@ mod tests {
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
         assert!((volume("Wall") - 45_360.0).abs() < 1e-6, "{}", volume("Wall"));
         assert!((volume("Bottom") - 93_745.68).abs() < 1e-6, "{}", volume("Bottom"));
+    }
+
+    /// Fixture F with dogbone reliefs (relief design 8, bit 3 mm, r² = 2.25): each of the 3 slots
+    /// loses 4 corners of r²(π/2 − 1) through Bottom's 6 mm, each tab's 2 roots the same through
+    /// Wall's 6 mm: Bottom 93 745.68 − 162(π/2 − 1), Wall 45 360 − 81(π/2 − 1) mm³.
+    #[test]
+    fn tab_slot_apply_cuts_dogbone_reliefs_on_fixture_f() {
+        use solidcraft_kernel as kernel;
+        let mut st = fixture_f_with(&[]);
+        let k = kind(serde_json::json!({
+            "clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10", "relief": "dogbone", "bit_diameter": "3"
+        }));
+        let mut warning = None;
+        apply(&BTreeMap::new(), &k, &mut st, &mut warning).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
+        let corner = std::f64::consts::FRAC_PI_2 - 1.0;
+        assert!((volume("Wall") - (45_360.0 - 81.0 * corner)).abs() < 1e-4, "{}", volume("Wall"));
+        assert!((volume("Bottom") - (93_745.68 - 162.0 * corner)).abs() < 1e-4, "{}", volume("Bottom"));
     }
 
     /// Design v2 6.4: past the most tool faces the feature is refused naming the plate, past the
@@ -802,7 +881,12 @@ mod tests {
         let text = stretch_skip_text((20.0, 140.0), &short);
         assert!(text.contains("from 20.0 to 140.0 mm") && text.contains("too short") && text.contains("1 tab would fit"), "{text}");
         assert!(slot_skip_text(&kernel_ts::SlotSkip::OverHole { web: 0.25 }).contains("0.25 mm from a hole"));
+        assert!(slot_skip_text(&kernel_ts::SlotSkip::BitTooWide).contains("wider than its slot"));
+        assert!(slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("smaller bit"));
+        // Both sides can meet (a 4 mm bit on a 6.2 x 6.3 slot), so the text suggests, never promises.
+        assert!(!slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("leaves room"));
         assert!(tab_skip_text(&kernel_ts::TabSkip::TooShort { length: -1.0 }).contains("too short"));
+        assert!(tab_skip_text(&kernel_ts::TabSkip::RootsMeet).contains("root reliefs would meet"));
     }
 
     /// Design 11.6: a wall whose every tab is dropped is never silent. Thick (10 thick, 120 long)

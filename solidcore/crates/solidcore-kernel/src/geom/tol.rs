@@ -647,8 +647,15 @@ pub fn calc_vertex_zone_tol_3d(
     )
 }
 
-/// Shared body of `CalcEdgeZoneTol3d` / `CalcVertexZoneTol3d`.
-fn calc_gap_zone_tol(k: &Kernel, gap_1d: f64, gap_2d: f64, max_up: Option<f64>, def: f64) -> f64 {
+/// Shared body of `CalcEdgeZoneTol3d` / `CalcVertexZoneTol3d`, with the default `def` given
+/// (the healer asks it at a body tolerance it has not set yet).
+pub(crate) fn calc_gap_zone_tol(
+    k: &Kernel,
+    gap_1d: f64,
+    gap_2d: f64,
+    max_up: Option<f64>,
+    def: f64,
+) -> f64 {
     let gain = gap_gain(k);
     let r = match max_up {
         Some(up) => max4(def, up, gain * gap_1d / 2.0, gain * gap_2d - def),

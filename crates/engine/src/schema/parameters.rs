@@ -110,6 +110,22 @@ fn new_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     }
 }
 
+/// Give a driven dimension that has no name one, so it is listed as a parameter (#25214). Works
+/// outside sketch editing. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamNameDrivenParams {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The driven dimension's constraint id.
+    #[schemars(length(min = 1))]
+    pub constraint: String,
+    /// The name to give it, as for a new parameter. Spaces at either end are dropped.
+    #[serde(deserialize_with = "param_name")]
+    #[schemars(length(min = 1))]
+    pub name: String,
+}
+
 /// Delete a user parameter. It's refused while an expression, a feature input or a dimension
 /// uses it; the message lists them. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -264,6 +280,20 @@ pub struct ParamRenamed {
 pub struct ParamDeleted {
     /// The deleted parameter's name.
     pub deleted: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `parameters.name_driven` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamDrivenNamed {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The driven dimension's constraint id.
+    pub constraint: String,
+    /// The name it now has.
+    pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -785,6 +815,9 @@ pub enum ParameterUser {
     Canvas { canvas: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A part number built from an expression (its `part_number_expression`): a component's, or
+    /// the design's own (component 0).
+    PartNumber { component: u64, name: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -799,6 +832,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
+            ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
         }
     }
 }

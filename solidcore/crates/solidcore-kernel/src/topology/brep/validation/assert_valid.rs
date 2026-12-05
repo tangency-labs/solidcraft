@@ -236,7 +236,7 @@ impl BrepCheck {
     }
 
     /// Name the first check that gained a failure, including a failed check without a report.
-    pub(crate) fn first_new_failure_name(&self, before: &Self) -> Option<&'static str> {
+    pub fn first_new_failure_name(&self, before: &Self) -> Option<&'static str> {
         let (class, _) = self.failures_beyond(before).into_iter().next()?;
         Some(match class {
             FailureClass::Report { .. } => self

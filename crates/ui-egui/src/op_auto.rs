@@ -12,17 +12,21 @@
 //! - A feature being edited keeps its operation.
 //! - With Preferences › Design › "Choose the operation automatically" off (`auto_operation`), no
 //!   window chooses: each keeps the operation it opens with, Extrude its own Join or Cut.
-//! - Only shown bodies take part: when some bodies are hidden, the window names the shown ones as
-//!   the feature's `targets` ([`scope_targets`]). Pipe, Thicken and an Emboss with no Target
-//!   Face don't choose, but this holds for them too, and for a saved New Body feature that an
-//!   edit changes to Join, Cut or Intersect.
+//! - A Join the window does not choose (picked by hand, or with the preference off) is evaluated
+//!   ahead the same way, so OK takes it rather than running the boolean then (T-4536). An edit
+//!   is not.
+//! - A check for inputs since changed is asked to stop rather than run to its end, and the new
+//!   inputs start once they stand still for [`QUIET_MS`] (T-4536). Inputs that change while
+//!   nothing runs start at once.
+//! - A window with Target Bodies takes the bodies the box shows, hidden or not
+//!   ([`crate::dialogs::targets`]). An Emboss with no Target Face takes only shown bodies: when
+//!   some bodies are hidden, the window names the shown ones as its `targets` ([`scope_targets`]).
 
 use serde_json::Value;
 use solidcraft_engine::Addition;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, OPS};
-use crate::dialogs_surface::Surf;
+use crate::dialogs::{Dialog, Kind};
 
 /// Operation indices (see [`OPS`]).
 pub const NEW: usize = 0;
@@ -34,6 +38,8 @@ pub const CUT: usize = 2;
 pub struct OpAuto {
     /// The operation was picked by hand: the window no longer chooses.
     pub manual: bool,
+    /// A manual pick may explicitly reselect the current operation.
+    picked: bool,
     /// The operation this window last chose (one that differs now was picked by hand).
     set: Option<usize>,
     /// Extrude: the additive operation the last finished check chose, held while the next runs.
@@ -61,12 +67,6 @@ fn rule(kind: &Kind) -> Option<Rule> {
         Kind::Primitive { cmd, .. } => Some(Rule { extrude: false, cut: *cmd != "solid.coil" }),
         _ => None,
     }
-}
-
-/// Whether the window's Join, Cut or Intersect takes only the shown bodies: every window that
-/// chooses, and Pipe, Thicken and Emboss, which don't.
-fn scoped(kind: &Kind) -> bool {
-    rule(kind).is_some() || matches!(kind, Kind::Pipe { .. } | Kind::Surface(Surf::Thicken { .. }) | Kind::Emboss { .. })
 }
 
 fn operation(kind: &mut Kind) -> Option<&mut usize> {
@@ -98,6 +98,25 @@ pub fn start_new_body(app: &SolveApp, d: &mut Dialog) {
 /// What a check found, with the Join it evaluated when the material joins.
 type Found = (Option<Addition>, Option<solidcraft_engine::Evaluated>);
 
+/// How long a window's inputs stand still before their check starts, when they changed while the
+/// check of the inputs before them still ran (T-4536): a value typed digit by digit costs one
+/// Join, not one per digit. Inputs that change while nothing runs start at once.
+const QUIET_MS: f64 = 250.0;
+
+/// How many checks for inputs since changed may still run, asked to stop (T-4536). Beyond them,
+/// the next check waits for the running one, as before.
+const DETACHED: usize = 2;
+
+/// What a check runs.
+#[derive(Clone, Copy)]
+enum Check {
+    /// The window chooses: what the material does, and the Join when it joins
+    /// ([`solidcraft_engine::Ahead::addition`]). `inside`: tell material inside a body.
+    Choose { inside: bool },
+    /// A Join the window keeps: evaluated ahead for OK.
+    Join,
+}
+
 /// The finished checks and the one running, for the open window.
 #[derive(Default)]
 pub struct OpCheck {
@@ -109,12 +128,18 @@ pub struct OpCheck {
     /// The Join the last check evaluated, with its commands and the design revision: OK of the
     /// same commands takes it rather than computing it again.
     joined: Option<(Vec<(String, Value)>, u64, solidcraft_engine::Evaluated)>,
+    /// Checks for inputs since changed, asked to stop: dropped once they end ([`DETACHED`]).
+    detached: Vec<std::sync::mpsc::Receiver<Found>>,
+    /// Inputs waiting to stand still and when they changed to them (ms), for [`QUIET_MS`].
+    inputs: Option<(u64, f64)>,
+    /// Inputs are waiting to stand still before their check starts.
+    waiting: bool,
 }
 
 impl OpCheck {
-    /// A check is running.
+    /// A check is running, or waiting for its inputs to stand still.
     pub fn busy(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.waiting
     }
 
     /// The window it was for closed, or no longer chooses: stop its check (at the evaluation's
@@ -126,10 +151,29 @@ impl OpCheck {
         self.running = None;
         self.done = None;
         self.joined = None;
+        self.detached.clear();
+        self.inputs = None;
+        self.waiting = false;
+    }
+
+    /// Stop waiting for the running check, its inputs having changed: it is asked to stop at the
+    /// evaluation's next step, and its result is dropped. Not while [`DETACHED`] already run.
+    fn detach(&mut self) {
+        if self.detached.len() >= DETACHED {
+            return;
+        }
+        if let Some(progress) = self.progress.take() {
+            progress.cancel();
+        }
+        if let Some((_, _, _, rx)) = self.running.take() {
+            self.detached.push(rx);
+        }
     }
 
     /// Take in a finished check.
     pub(crate) fn poll(&mut self) {
+        // A detached check's result is never used: drop it once it is done.
+        self.detached.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         let Some((key, _, _, rx)) = &self.running else { return };
         let (result, evaluated) = match rx.try_recv() {
             Ok(found) => found,
@@ -143,41 +187,71 @@ impl OpCheck {
         }
     }
 
+    /// A check of exactly `cmds` at `revision` is running.
+    fn running_for(&self, cmds: &[(String, Value)], revision: u64) -> bool {
+        self.running.as_ref().is_some_and(|(_, c, r, _)| c == cmds && *r == revision)
+    }
+
     /// The Join a check evaluated for exactly `cmds` at `revision`, for OK.
     pub(crate) fn joined_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<solidcraft_engine::Evaluated> {
         self.joined.as_ref().filter(|(c, r, _)| c == cmds && *r == revision).map(|(_, _, e)| e.clone())
     }
 
-    /// The finished check of `cmds` (`key`), or None while it runs; one is started when none
-    /// runs. A check for older inputs runs to its end first: the latest inputs go next.
+    /// The finished check of `cmds` (`key`), or None while it runs or waits; one is started when
+    /// none runs. A check for older inputs is asked to stop and left behind, and the latest
+    /// inputs then wait to stand still for [`QUIET_MS`] (T-4536); with [`DETACHED`] of them
+    /// still running, the running one goes to its end first, and the latest inputs go next.
     fn result(
         &mut self,
         key: u64,
         ahead: impl FnOnce() -> solidcraft_engine::Ahead,
         cmds: Vec<(String, Value)>,
         revision: u64,
-        inside: bool,
+        check: Check,
     ) -> Option<Option<Addition>> {
+        let now = crate::now_ms();
+        self.waiting = false;
         if let Some((k, result)) = self.done
             && k == key
         {
             return Some(result);
         }
+        // Inputs that changed while their check still ran (a value being typed): that check is
+        // left behind, and the new inputs wait to stand still. Inputs that changed again while
+        // waiting wait again. Otherwise they start at once.
+        if self.running.as_ref().is_some_and(|(k, ..)| *k != key) {
+            self.detach();
+            if self.inputs.is_none_or(|(k, _)| k != key) {
+                self.inputs = Some((key, now));
+            }
+        }
+        let quiet = match self.inputs {
+            Some((k, since)) if k == key => now - since >= QUIET_MS,
+            Some((_, since)) if now - since < QUIET_MS => {
+                self.inputs = Some((key, now));
+                false
+            }
+            _ => true,
+        };
         if self.running.is_none() {
-            self.start(key, ahead(), cmds, revision, inside);
+            if quiet {
+                self.start(key, ahead(), cmds, revision, check);
+            } else {
+                self.waiting = true;
+            }
         }
         self.done.filter(|(k, _)| *k == key).map(|(_, r)| r)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn start(&mut self, key: u64, ahead: solidcraft_engine::Ahead, cmds: Vec<(String, Value)>, revision: u64, inside: bool) {
+    fn start(&mut self, key: u64, ahead: solidcraft_engine::Ahead, cmds: Vec<(String, Value)>, revision: u64, check: Check) {
         let (tx, rx) = std::sync::mpsc::channel();
         let job = cmds.clone();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let spawned = std::thread::Builder::new().name("operation check".into()).spawn(move || {
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                solidcraft_engine::doc::progress::watch(watching, || ahead.addition(&job, inside))
+                solidcraft_engine::doc::progress::watch(watching, || run(ahead, &job, check))
             }))
             .unwrap_or((None, None));
             let _ = tx.send(found);
@@ -193,22 +267,49 @@ impl OpCheck {
 
     /// No threads on the web: check right away.
     #[cfg(target_arch = "wasm32")]
-    fn start(&mut self, key: u64, ahead: solidcraft_engine::Ahead, cmds: Vec<(String, Value)>, revision: u64, inside: bool) {
-        let (result, evaluated) = ahead.addition(&cmds, inside);
+    fn start(&mut self, key: u64, ahead: solidcraft_engine::Ahead, cmds: Vec<(String, Value)>, revision: u64, check: Check) {
+        let (result, evaluated) = run(ahead, &cmds, check);
         self.done = Some((key, result));
         self.joined = evaluated.map(|e| (cmds, revision, e));
     }
 }
 
+/// What `check` finds of `cmds`.
+fn run(ahead: solidcraft_engine::Ahead, cmds: &[(String, Value)], check: Check) -> Found {
+    match check {
+        Check::Choose { inside } => ahead.addition(cmds, inside),
+        Check::Join => (None, ahead.evaluate(cmds).ok()),
+    }
+}
+
 /// The window's commands as the check runs them (New Body, Join or a Cut this window chose all
 /// run as a Join), with what tells them from other inputs.
-fn check_commands(cmds: &[(String, Value)], revision: u64) -> (Vec<(String, Value)>, u64) {
+fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<String>>) -> (Vec<(String, Value)>, u64) {
     let mut out = cmds.to_vec();
-    for (_, p) in &mut out {
+    for (command, p) in &mut out {
+        let mut was_new = false;
         if let Some(op) = p.get_mut("operation")
             && op.as_str().is_some_and(|o| matches!(o, "new" | "join" | "cut"))
         {
+            was_new = op.as_str() == Some("new");
             *op = Value::from("join");
+        }
+        let Some(map) = p.as_object_mut() else { continue };
+        // Extrude's New Body checks as the Join its window sends with Target Bodies at All, To
+        // body apart included: a change between the two keeps the check (and the Join OK takes).
+        if was_new && command == "solid.extrude" && !map.contains_key("targets") && !map.contains_key("participants") {
+            map.insert("participants".into(), Value::Array(Vec::new()));
+            map.insert("all_bodies_touched".into(), Value::Bool(true));
+            if map.contains_key("to") || map.contains_key("to2") {
+                map.insert("to_body_apart".into(), Value::Bool(true));
+            }
+        }
+        // The choice goes by what is shown, as it does for every window, though Target Bodies' All
+        // takes hidden bodies too once made.
+        if let Some(shown) = &shown
+            && map.remove("all_bodies_touched").is_some()
+        {
+            map.insert("targets".into(), Value::from(shown.clone()));
         }
     }
     use std::hash::{Hash, Hasher};
@@ -220,22 +321,28 @@ fn check_commands(cmds: &[(String, Value)], revision: u64) -> (Vec<(String, Valu
 
 /// Bring the window's operation in step with its material (once per frame, after Extrude's own
 /// choice and before the window is drawn).
-pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
+pub fn update(app: &mut SolveApp, d: &mut Dialog) {
     d.op_auto.pending = false;
     // A check still running is taken in whatever the window does now, so it never looks busy.
     app.op_check.poll();
-    let picked = ctx.data_mut(|m| m.remove_temp::<bool>(picked_id())).unwrap_or(false);
+    // Inputs wait to stand still only while the window still asks for their check.
+    app.op_check.waiting = false;
+    let picked = std::mem::take(&mut d.op_auto.picked);
     // A window that doesn't choose (or no longer does) has no check running for it.
     let Some(rule) = rule(&d.kind) else {
         app.op_check.abandon();
         return;
     };
-    // Turned off in Preferences › Design: the window keeps its operation, as before.
-    if d.editing.is_some() || !app.preferences.auto_operation {
+    if d.editing.is_some() {
         app.op_check.abandon();
         return;
     }
     let Some(op) = operation(&mut d.kind).map(|op| *op) else { return };
+    // Turned off in Preferences › Design: the window keeps its operation, as before.
+    if !app.preferences.auto_operation {
+        join_ahead(app, d, op);
+        return;
+    }
     let changed = if rule.extrude { !matches!(d.kind, Kind::Extrude { auto_op: true, .. }) } else { d.op_auto.set.is_some_and(|set| set != op) };
     if picked || changed {
         d.op_auto.manual = true;
@@ -245,6 +352,7 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
         }
     }
     if d.op_auto.manual {
+        join_ahead(app, d, op);
         return;
     }
     // Extrude cuts into a body by its own rule; this one doesn't undo that.
@@ -265,9 +373,9 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
         d.op_auto.set = Some(op);
         return;
     };
-    let (cmds, key) = check_commands(&cmds, app.session.revision);
+    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session));
     let session = &app.session;
-    let found = app.op_check.result(key, || session.ahead(), cmds, session.revision, rule.cut);
+    let found = app.op_check.result(key, || session.ahead(), cmds, session.revision, Check::Choose { inside: rule.cut });
     let chosen = match found {
         Some(Some(Addition::Apart)) => Some(NEW),
         Some(Some(Addition::Joins)) => Some(JOIN),
@@ -292,18 +400,44 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
     d.op_auto.set = Some(now);
 }
 
-/// Where a pick in an Operation row is noted for the next [`update`].
-pub(crate) fn picked_id() -> egui::Id {
-    egui::Id::unique("op_auto_picked")
+/// A Join the window keeps (picked by hand, or the window doesn't choose): evaluated ahead on a
+/// copy of the design, off the window thread, so OK takes it rather than running the boolean
+/// then (T-4536); OK waits for it as for a check. Another operation runs nothing ahead. Not on
+/// the web, where it would hold the window at every change of the inputs instead of once.
+fn join_ahead(app: &mut SolveApp, d: &mut Dialog, op: usize) {
+    if op != JOIN || cfg!(target_arch = "wasm32") {
+        app.op_check.abandon();
+        return;
+    }
+    let Ok(cmds) = crate::dialogs::apply_commands(app, d) else {
+        app.op_check.abandon();
+        return;
+    };
+    // The window's own check already evaluated this Join, or is evaluating it (a Join it chose
+    // and that was then picked by hand).
+    let revision = app.session.revision;
+    if app.op_check.joined_for(&cmds, revision).is_some() {
+        return;
+    }
+    if app.op_check.running_for(&cmds, revision) {
+        d.op_auto.pending = true;
+        return;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("join ahead", serde_json::to_string(&cmds).unwrap_or_default(), app.session.revision).hash(&mut h);
+    let session = &app.session;
+    let found = app.op_check.result(h.finish(), || session.ahead(), cmds, session.revision, Check::Join);
+    d.op_auto.pending = found.is_none();
 }
 
-/// The Operation row of a window that chooses by itself: any pick there, the shown option
-/// included, is the user's, and the window stops choosing. Returns whether there was one.
-pub fn op_row(ui: &mut egui::Ui, id: &str, operation: &mut usize) -> bool {
-    let picked = crate::dialogs::form_row(ui, "Operation", |ui| crate::ui_kit::dropdown_picked(ui, id, operation, &crate::dialogs::OP_LABELS));
-    if picked {
-        ui.ctx().data_mut(|d| d.insert_temp(picked_id(), true));
-    }
+/// Where a pick in an Operation row is noted for the next [`update`]. A Join, Cut or Intersect
+/// shows Target Bodies right under the row.
+pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+    let mut picked = false;
+    let reveals = [crate::dialogs::targets::TARGETS];
+    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked).reveals(&reveals)]);
+    auto.picked |= picked;
     picked
 }
 
@@ -328,39 +462,23 @@ pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool
     ok
 }
 
-/// The shown bodies as the `targets` of a new feature's Join, Cut or Intersect that names none,
-/// when some bodies are hidden: a hidden body is left alone. An Emboss or Deboss joins or cuts
-/// with no `operation`, so it is scoped the same way. With none shown, such a feature has
-/// nothing to change. An edit is scoped the same way only when the saved feature was a New Body,
-/// which has no bodies of its own to keep; any other edit keeps what it was saved with.
+/// The shown bodies as the `targets` of a new Emboss or Deboss that names none, when some bodies
+/// are hidden: a hidden body is left alone. With none shown, it has nothing to change. An edit
+/// keeps what it was saved with. Every other window with an operation names its bodies in
+/// Target Bodies ([`crate::dialogs::targets`]).
 pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -> Result<(), String> {
-    if !scoped(&d.kind) {
+    if !matches!(d.kind, Kind::Emboss { .. }) || d.editing.is_some() {
         return Ok(());
     }
-    if let Some((id, _)) = d.editing {
-        let saved = app.session.doc.feature(id).and_then(solidcraft_engine::doc::feature_operation);
-        if saved != Some(solidcraft_engine::doc::Operation::NewBody) {
-            return Ok(());
-        }
-    }
-    let shown = match d.kind {
-        Kind::Extrude { operation: CUT, .. } => solidcraft_engine::shown_scope_for(&app.session, solidcraft_engine::doc::Operation::Cut),
-        _ => solidcraft_engine::shown_scope(&app.session),
-    };
-    let Some(shown) = shown else { return Ok(()) };
+    let Some(shown) = solidcraft_engine::shown_scope(&app.session) else { return Ok(()) };
     for (_, p) in cmds {
-        // An Emboss or Deboss joins or cuts with no `operation`. With a Target Face it names
-        // that face's body as its target, so `named` leaves it as it is.
-        let emboss = matches!(d.kind, Kind::Emboss { .. });
-        let changes = emboss || p.get("operation").and_then(Value::as_str).is_some_and(|o| OPS.contains(&o) && o != "new");
+        // With a Target Face an Emboss names that face's body as its target, so it is left as it is.
         let named = ["targets", "participants"].iter().any(|k| p.get(*k).and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
-        if !changes || named {
+        if named {
             continue;
         }
         if shown.is_empty() {
-            // Emboss has no New Body to choose instead.
-            let refusal = if emboss { "dialog.no_shown_body_show_one" } else { "dialog.no_shown_body" };
-            return Err(solidcraft_ui_text::tr_by_id(refusal).to_string());
+            return Err(solidcraft_ui_text::tr_by_id("dialog.no_shown_body_show_one").to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(shown.clone()));

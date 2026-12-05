@@ -1076,7 +1076,7 @@ pub fn meridian_collapse(
 /// A generatrix proved in a plane through the axis ([`meridian_collapse`]): the plane's
 /// normal `m`, the radial direction `e = a x m` in it, `e . (center - foot)` and its error,
 /// and the error factor of `e`'s direction.
-struct Meridian {
+pub struct Meridian {
     m: Vec3,
     e: Vec3,
     s_e: f64,

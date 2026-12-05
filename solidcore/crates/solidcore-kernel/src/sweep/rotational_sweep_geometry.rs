@@ -241,7 +241,7 @@ fn start_and_other(b: &Brep, e: EdgeId, op: &'static str) -> Result<(VertexId, V
 /// that zone accepts only while `r` is under about `zone / sqrt(2)`, so the band
 /// is `zone * sqrt(2)`. A plain revolve does not use this.
 #[must_use]
-pub(crate) fn omitted_corner_band(feature_scale: f64) -> f64 {
+pub fn omitted_corner_band(feature_scale: f64) -> f64 {
     size_estimate_to_zone_tol_3d(feature_scale) * (2.0_f64).sqrt()
 }
 
@@ -265,7 +265,7 @@ pub(crate) fn chord_cover_tolerance(k: &Kernel, dist: f64, angle: f64) -> f64 {
 /// # Errors
 ///
 /// Those of the vertex queries.
-pub(crate) fn cover_axis_chords(
+pub fn cover_axis_chords(
     k: &Kernel,
     b: &mut Brep,
     centre: Point3,

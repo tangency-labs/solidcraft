@@ -1,5 +1,5 @@
 //! The router: which kernel runs each operation (`docs/design/kernel-layer.md`), one module per
-//! family of the interface ([`modelling`], [`cell_grid`], [`exchange`], [`frames`], [`projection`], [`affine`], [`curves`], [`develop`], [`points`], [`query`], [`holes`], [`planar`], [`hatch`], [`mesh`], [`tube_cope`], [`shaft_spline`], [`threads`], [`dxf`], [`sections`], [`tessellate`], [`runtime`], [`profiles`]).
+//! family of the interface ([`modelling`], [`exchange`], [`projection`], [`affine`], [`curves`], [`developables`], [`points`], [`probe`], [`query`], [`planar`], [`hatch`], [`threads`], [`dxf`], [`sections`], [`tessellate`], [`runtime`], [`profiles`]).
 //!
 //! These are the application's entry points for the operations of the kernel interface
 //! ([`OpKind`]). Each asks [`which`] kernel runs it and calls that kernel's adapter. Which kernels
@@ -10,34 +10,27 @@ use solidcraft_kernel_api::OpKind;
 
 pub mod affine;
 pub mod curves;
+pub mod developables;
 pub mod dxf;
 pub mod hatch;
 pub mod held_kernel;
-pub mod mesh;
 pub mod planar;
 pub mod points;
+pub mod probe;
 pub mod profiles;
 pub mod projection;
 pub mod query;
 pub mod runtime;
 pub mod sections;
-pub mod shaft_spline;
 pub mod tessellate;
 pub mod threads;
-pub mod tube_cope;
 
-mod cell_grid;
 mod exchange;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
-mod frames;
-mod holes;
 mod modelling;
 
-pub use cell_grid::*;
 pub use exchange::*;
-pub use frames::*;
-pub use holes::*;
 pub use modelling::*;
 
 /// A kernel compiled into this build.

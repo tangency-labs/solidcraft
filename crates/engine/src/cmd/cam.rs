@@ -4,12 +4,12 @@
 //! with a coaxial shaft bore.
 //!
 //! All cam kinematics, offset curve geometry, curvature, and undercutting checks live in the
-//! cam feature crate (`solidcraft_features_cam`). This command validates parameters, runs its planner,
+//! cam feature crate (`solidcraft_feature_cam`). This command validates parameters, runs its planner,
 //! builds the exact closed spline sketch atomically, optionally extrudes and bores the solid, and
 //! returns the kinematic and B-rep measurement report.
 
 use serde_json::{Value, json};
-use solidcraft_features_cam::{
+use solidcraft_feature_cam::{
     CamPlan, CamRefusal, CamSpec, CamStage, DEFAULT_SAMPLES_PER_STAGE, LiftLaw, MAX_RADIUS, MAX_SAMPLES_PER_STAGE, MAX_STAGES, MIN_SAMPLES_PER_STAGE,
 };
 use solidcraft_kernel::api::Vec2;
@@ -314,7 +314,7 @@ fn refusal_message(refusal: &CamRefusal) -> String {
 
 fn build_cam(s: &mut Session, p: &Value) -> Result<Value> {
     let parsed = parse_params(p)?;
-    let plan = solidcraft_features_cam::plan(&parsed.spec).map_err(|e| bad(CMD, refusal_message(&e)))?;
+    let plan = solidcraft_feature_cam::plan(&parsed.spec).map_err(|e| bad(CMD, refusal_message(&e)))?;
 
     if let Some(d) = parsed.bore_diameter {
         let min_cam_r = plan.base_radius + plan.min_lift;

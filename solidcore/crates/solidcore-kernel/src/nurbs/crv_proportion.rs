@@ -302,9 +302,9 @@ impl Curve {
 /// pieces only, not again in every piece halved from them.
 #[derive(Debug, Clone)]
 struct Piece {
-    h: Vec<[f64; 4]>,
-    err: f64,
-    depth: u32,
+    pub h: Vec<[f64; 4]>,
+    pub err: f64,
+    pub depth: u32,
     polynomial: bool,
     lo: f64,
     hi: f64,

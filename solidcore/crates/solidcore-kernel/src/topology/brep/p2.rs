@@ -1345,7 +1345,7 @@ fn give_attributes(
 /// # Errors
 /// [`SolidError::InvalidInput`] for a list whose key names no object, or for two lists
 /// `key_of` gives one key (see [`distinct_listed_keys`]); a store that cannot grow.
-pub(crate) fn seed_brep_attributes(
+pub fn seed_brep_attributes(
     store: &mut AttributeStore,
     source: AttributeStore,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
@@ -1402,7 +1402,7 @@ pub(crate) fn restore_decoded_attributes(
 /// # Errors
 /// [`SolidError::InvalidInput`] when `key_of` gives two live objects the key of a list
 /// in `store` ([`distinct_listed_keys`]); `b` is then left as it is.
-pub(crate) fn restore_keyed_attributes(
+pub fn restore_keyed_attributes(
     b: &mut Brep,
     store: &AttributeStore,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,

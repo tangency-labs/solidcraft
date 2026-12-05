@@ -540,14 +540,14 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let mut model_count = 0usize;
     let mut pad_count = 0usize;
     let mut text_count = 0usize;
-    let mut extra_text_seen = false;
+    let mut unmodelled = UnmodelledText::default();
     for item in children(&root) {
         match head(item) {
             Some("footprint" | "module") => {
                 if board.footprints.len() >= MAX_FOOTPRINTS {
                     return Err(IoError::Invalid(format!("KiCad PCB has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut extra_text_seen) {
+                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled) {
                     Ok(footprint) => {
                         // Footprint graphics on Edge.Cuts are board edges, in board coordinates.
                         let transform = footprint_world(&footprint);
@@ -586,7 +586,9 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     }
                 }
             }
-            Some("gr_text_box" | "dimension" | "table") => extra_text_seen = true,
+            Some("gr_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
+            Some("dimension") => unmodelled.dimensions = unmodelled.dimensions.saturating_add(1),
+            Some("table") => unmodelled.tables = unmodelled.tables.saturating_add(1),
             Some("segment") => {
                 if let Some(track) = parse_track(item, &mut board.warnings) {
                     if board.tracks.len() >= MAX_TRACKS {
@@ -640,8 +642,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     board.outlines = board.outline_profiles.iter().map(|l| l.polyline(CURVE_TOLERANCE).iter().map(|p| [p.x, p.y]).collect()).collect();
     // Drilled holes are cut from the substrate.
     board.drills = board_drills(&board);
-    if extra_text_seen {
-        board.warnings.push("text boxes, dimensions and tables are not modeled yet".into());
+    if let Some(warning) = unmodelled.warning() {
+        board.warnings.push(warning);
     }
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
@@ -960,7 +962,7 @@ fn pad_drill(transform: &Mat, pad: &KicadPad) -> Option<KicadDrill> {
     // The pad's own X axis, turned by its rotation in the footprint frame, on the board.
     let [ux, uy] = pad_axis(pad);
     let ahead = apply2(transform, pad.at[0] + ux, pad.at[1] + uy);
-    let angle = solidcraft_kernel::planar::direction_angle(center, ahead);
+    let angle = solidcraft_feature_holes::ops::board_drill::direction_angle(center, ahead);
     Some(KicadDrill { center, size: [drill[0].abs(), drill[1].abs()], angle, plated: pad.kind == "thru_hole" })
 }
 
@@ -1013,7 +1015,7 @@ fn keep_holes(board: &mut KicadBoard, holes: KicadHoles) {
 /// Does a drill reach an outline, the board's edge or a cutout's? Measured to the drill's own
 /// shape, so a slot counts when its end comes to an edge and not when it only lies beside one.
 fn reaches_an_outline(outlines: &[Vec<[f64; 2]>], drill: &KicadDrill) -> bool {
-    solidcraft_kernel::planar::hole_reaches_loops(drill.center, drill.size, drill.angle, outlines)
+    solidcraft_feature_holes::ops::board_drill::hole_reaches_loops(drill.center, drill.size, drill.angle, outlines)
 }
 
 /// The matrix that maps a board point (KiCad's Y down) to SolidCraft's Y up.
@@ -1208,8 +1210,8 @@ fn arc_segment(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Seg2 {
         return line();
     }
     // The arc runs anticlockwise when the middle point comes before the end, going anticlockwise from the start.
-    let from = planar::direction_angle(center, start);
-    let turn = |to: [f64; 2]| (planar::direction_angle(center, to) - from).rem_euclid(std::f64::consts::TAU);
+    let from = solidcraft_feature_holes::ops::board_drill::direction_angle(center, start);
+    let turn = |to: [f64; 2]| (solidcraft_feature_holes::ops::board_drill::direction_angle(center, to) - from).rem_euclid(std::f64::consts::TAU);
     let anticlockwise = turn(mid) <= turn(end);
     Seg2::Arc { center: Vec2::new(center[0], center[1]), radius, start: from, sweep: if anticlockwise { sweep.abs() } else { -sweep.abs() } }
 }
@@ -1446,6 +1448,20 @@ fn parse_zone(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Vec<KicadZone> {
 /// 0.01 mm apart (the default of `kicad-cli pcb export step --min-distance`).
 const OUTLINE_JOIN_DISTANCE: f64 = 0.01;
 
+/// The shortest piece of an outline the kernel extrudes, in millimetres. SMLib refuses a profile
+/// with a shorter edge ("the operation failed: SMLib extrude: SMLib's result is not a closed
+/// solid"): on current main it refuses 0.00001 mm and builds 0.00002 mm. A board KiCad itself
+/// opens can still hold one, because KiCad stores nanometres: its drawing tools leave sliver
+/// lines a nanometre long, and two arcs can end a nanometre apart. A micrometre is far above the
+/// kernel's limit and far below any feature a real board has.
+const OUTLINE_MIN_EDGE: f64 = 0.001;
+
+/// The weld's whole work budget, in segments looked at and shifted. Finding the next short
+/// piece walks the outline once, and each removal or put-back shifts the pieces behind it; a
+/// real board spends a handful of each, and a crafted pile must not cost its square. When the
+/// budget runs out the short pieces stay, and the kernel refuses the profile as before.
+const MAX_OUTLINE_WELD_WORK: usize = 50_000_000;
+
 /// How many segment ends the outline join may look at in all. A real board has a few ends near each
 /// corner, so it stays far below this; a file that piles its ends into one place would otherwise
 /// cost the square of its segment count.
@@ -1589,6 +1605,14 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
                     joined.push(Seg2::Line { a: end, b: start });
                 }
             }
+            // A piece this short the kernel refuses to extrude (an outline sliver walked in with
+            // the board, or a bridge over a nanometre gap) is welded away here, so the board keeps
+            // its solid. What cannot be welded keeps its short piece, and the board arrives as
+            // the mesh it used to.
+            let Some(joined) = weld_micro_edges(joined) else {
+                warnings.push("skipped a degenerate Edge.Cuts contour".into());
+                continue;
+            };
             let supported = profile.len() >= 3
                 || (profile.len() == 2 && profile.iter().any(|s| matches!(s, Seg2::Arc { .. })))
                 || matches!(profile.as_slice(), [Seg2::Arc { sweep, .. }] if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9);
@@ -1606,6 +1630,125 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
         }
     }
     contours
+}
+
+/// Take every piece too short for the kernel out of a closed outline ([`OUTLINE_MIN_EDGE`] says
+/// how short is too short): the piece is removed and its neighbours welded shut. A neighbouring
+/// line takes up the move, as the joining above already moves line ends to their neighbours; two
+/// arcs meet where their circles intersect, so both stay exactly on their own circle. Circles
+/// that share no point keep their short piece: the kernel then refuses the profile, and the
+/// board arrives as the mesh it used to. A piece that cannot be welded now is reconsidered once
+/// a weld has changed its neighbours; the whole weld gives up at [`MAX_OUTLINE_WELD_WORK`],
+/// leaving the short pieces in place. `None` when what is left cannot close a loop.
+fn weld_micro_edges(mut segs: Vec<Seg2>) -> Option<Vec<Seg2>> {
+    // Each piece's identity, kept beside it, so that a piece stays excluded across the shifts
+    // of the removals around it (and never excludes a piece that moved into its place).
+    let mut ids: Vec<_> = (0..segs.len()).collect();
+    let mut unweldable = HashSet::new();
+    let mut work = 0usize;
+    loop {
+        work = work.saturating_add(segs.len());
+        if work > MAX_OUTLINE_WELD_WORK {
+            break;
+        }
+        let Some(micro) = (0..segs.len()).find(|&i| !unweldable.contains(&ids[i]) && segs[i].length() <= OUTLINE_MIN_EDGE) else {
+            break;
+        };
+        work = work.saturating_add(segs.len());
+        let piece = segs.remove(micro);
+        let id = ids.remove(micro);
+        if segs.is_empty() {
+            // The sliver was the whole outline.
+            return None;
+        }
+        let following = if micro < segs.len() { micro } else { 0 };
+        let previous = if micro == 0 { segs.len() - 1 } else { micro - 1 };
+        if previous == following {
+            // One piece closed by the sliver: an arc that is the whole outline but for it takes
+            // the full turn; a line, or an arc as short as the sliver, closes nothing.
+            let whole = segs[0].length() > OUTLINE_MIN_EDGE;
+            return match (&mut segs[0], whole) {
+                (Seg2::Arc { sweep, .. }, true) => {
+                    *sweep = std::f64::consts::TAU.copysign(*sweep);
+                    Some(segs)
+                }
+                _ => None,
+            };
+        }
+        let start = piece.start();
+        let end = piece.end();
+        if let Seg2::Line { a, .. } = segs[previous] {
+            segs[previous] = Seg2::Line { a, b: end };
+        } else if let Seg2::Line { b, .. } = segs[following] {
+            segs[following] = Seg2::Line { a: start, b };
+        } else if let (Seg2::Arc { center: c1, radius: r1, start: s1, sweep: w1 }, Seg2::Arc { center: c2, radius: r2, start: s2, sweep: w2 }) =
+            (segs[previous], segs[following])
+        {
+            let Some(meet) = arc_weld_point((c1, r1), (c2, r2), start, end) else {
+                // Two concentric circles of different radii, for instance, share no point; two
+                // circles that cross only far from the gap are not welded at their far crossing.
+                work = work.saturating_add(segs.len());
+                segs.insert(micro, piece);
+                ids.insert(micro, id);
+                unweldable.insert(id);
+                continue;
+            };
+            // Each arc keeps its circle and its far end; the end that met the sliver moves to
+            // the meeting point, a fraction of the sliver's length around its own circle.
+            let towards = f64::atan2(meet.y - c1.y, meet.x - c1.x);
+            let turn = shortest_angle(towards - (s1 + w1));
+            segs[previous] = Seg2::Arc { center: c1, radius: r1, start: s1, sweep: w1 + turn };
+            let towards = f64::atan2(meet.y - c2.y, meet.x - c2.x);
+            let turn = shortest_angle(towards - s2);
+            segs[following] = Seg2::Arc { center: c2, radius: r2, start: s2 + turn, sweep: w2 - turn };
+        } else {
+            work = work.saturating_add(segs.len());
+            segs.insert(micro, piece);
+            ids.insert(micro, id);
+            unweldable.insert(id);
+            continue;
+        }
+        // The weld changed the neighbours of the pieces around it: what was unweldable before
+        // may weld now, so every exclusion is reconsidered.
+        unweldable.clear();
+    }
+    Some(segs)
+}
+
+/// The signed distance of `turn` to the nearest whole turn, in (-π, π].
+fn shortest_angle(turn: f64) -> f64 {
+    let mut d = turn.rem_euclid(std::f64::consts::TAU);
+    if d > std::f64::consts::PI {
+        d -= std::f64::consts::TAU;
+    }
+    d
+}
+
+/// Where the circles of two arcs meet, the crossing nearest `near`: the point at which the
+/// neighbours of a piece too short for the kernel are welded. Only a crossing local to both
+/// ends of the short piece is accepted: two arcs a hair apart can sit on circles that also
+/// cross far away, and welding there would drag the outline across the board. Circles that
+/// share no point (two concentric circles of different radii, or two circles apart altogether),
+/// or whose crossings are all remote, have none.
+fn arc_weld_point((c1, r1): (Vec2, f64), (c2, r2): (Vec2, f64), near: Vec2, far: Vec2) -> Option<Vec2> {
+    let apart = (c2 - c1).len();
+    if apart < 1e-9 {
+        // One circle: every point of it is shared. Two radii of one centre share none.
+        return if (r1 - r2).abs() < 1e-9 { Some(near) } else { None };
+    }
+    if apart > r1 + r2 + 1e-9 || apart < (r1 - r2).abs() - 1e-9 {
+        return None;
+    }
+    // The two crossings; tangent circles meet in one point, twice.
+    let along = (r1 * r1 - r2 * r2 + apart * apart) / (2.0 * apart);
+    let out = (r1 * r1 - along * along).max(0.0).sqrt();
+    let unit = (c2 - c1) / apart;
+    let base = c1 + unit * along;
+    let across = Vec2::new(-unit.y, unit.x);
+    [base + across * out, base - across * out]
+        .into_iter()
+        .filter(|meet| meet.dist(near) <= OUTLINE_MIN_EDGE && meet.dist(far) <= OUTLINE_MIN_EDGE)
+        .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
 }
 
 fn near2(a: [f64; 2], b: [f64; 2]) -> bool {
@@ -1705,7 +1848,7 @@ fn board_bodies(board: &KicadBoard, thickness: f64, plating: bool) -> Result<(Ve
 /// kernel's test allows for that.
 fn on_drill_wall(drill: &KicadDrill, segment: &Seg2) -> bool {
     let points = [segment.start(), segment.mid(), segment.end()].map(|p| [p.x, p.y]);
-    solidcraft_kernel::planar::side_on_hole_wall(drill.center, drill.size, drill.angle, &points, CURVE_TOLERANCE)
+    solidcraft_feature_holes::ops::board_drill::side_on_hole_wall(drill.center, drill.size, drill.angle, &points, CURVE_TOLERANCE)
 }
 
 /// The board substrate as exact solids, exported as a STEP file: the engine adds it as an Import
@@ -4261,13 +4404,32 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
     points
 }
 
+/// The board's items whose text is not drawn yet, counted so the warning says how many of each
+/// the board has.
+#[derive(Default)]
+struct UnmodelledText {
+    text_boxes: usize,
+    dimensions: usize,
+    tables: usize,
+}
+
+impl UnmodelledText {
+    /// One warning naming each kind the board has, with its count, or none.
+    fn warning(&self) -> Option<String> {
+        let kinds = [(self.text_boxes, "text box", "text boxes"), (self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
+        let found: Vec<String> =
+            kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many })).collect();
+        (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")))
+    }
+}
+
 fn parse_footprint(
     expr: &Expr<'_>,
     model_count: &mut usize,
     pad_count: &mut usize,
     text_count: &mut usize,
     warnings: &mut Vec<String>,
-    extra_text_seen: &mut bool,
+    unmodelled: &mut UnmodelledText,
 ) -> std::result::Result<KicadFootprint, String> {
     let at = field(expr, "at").ok_or_else(|| "no placement".to_string()).and_then(|e| numbers(e, 2))?;
     let mut position = [
@@ -4365,7 +4527,7 @@ fn parse_footprint(
                     texts.push(text);
                 }
             }
-            Some("fp_text_box") => *extra_text_seen = true,
+            Some("fp_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
             _ => {}
         }
     }
