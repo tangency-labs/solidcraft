@@ -43,12 +43,13 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             .iter()
             .filter(|ss| sketch.is_none_or(|k| ss.feature == k))
             .find_map(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
-        && let Some(&start) = w.pts.first()
+        && !w.pts.is_empty()
     {
-        let (lo, hi) = w.pts.iter().fold((start, start), |(lo, hi), p| {
-            (Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)), Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)))
-        });
-        return Some(((lo + hi) * 0.5, None));
+        let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+        for &p in &w.pts {
+            bounds.add(p);
+        }
+        return Some((bounds.center(), None));
     }
     let (at, normal) = match first {
         Sel::Profile { sketch, index } => {
