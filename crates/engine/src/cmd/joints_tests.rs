@@ -2930,9 +2930,9 @@ fn a_link_chain_stored_backwards_drives_a_loop() {
     }
 }
 
-/// A turret on a pedestal joined to nothing grounded (Rover v7's turret): the solver places
-/// neither, so driving the turret moves nothing. The drive, a motion study and joint.list say
-/// so, naming the pedestal, instead of answering as if it worked.
+/// A turret on a pedestal joined to nothing grounded (Rover v7's turret): the solver holds the
+/// pedestal afloat and places the turret on it, so driving the turret moves nothing. The drive, a
+/// motion study and joint.list say so, naming the pedestal, instead of answering as if it worked.
 #[test]
 fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     let mut s = Session::default();

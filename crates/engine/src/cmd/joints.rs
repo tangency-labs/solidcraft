@@ -211,7 +211,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
          that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
-         nothing grounded: the solver places none of them, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
+         nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
     ),
     CommandSpec::new("joint.inspect", "Inspect Joint", crate::checked!("joint.inspect", inspect::inspect))
@@ -636,8 +636,8 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
     Some((format!("{name} is not connected to anything grounded (ground it, or join it to a grounded part)"), Some(name)))
 }
 
-/// Joint chains joined to nothing grounded, which the solver places none of or holds afloat:
-/// each chain's occurrences and joints, by name.
+/// Joint chains joined to nothing grounded, which the solver holds afloat: each chain's
+/// occurrences and joints, by name.
 fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
     let placed = |o: u64| sol.reaches_ground(o);
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();

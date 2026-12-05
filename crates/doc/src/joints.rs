@@ -4261,6 +4261,11 @@ fn build<'a>(
             depths.insert(other, depth);
             tree.parent.insert(other, (occ, j_id, from_a));
             tree.order.push(other);
+            // Afloat flows along the joint that places a part: what a hold afloat places is
+            // afloat with it, and so is everything the joints place from that (#26373).
+            if afloat.contains(&occ) {
+                afloat.insert(other);
+            }
             let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
             if let Some(j) = tree.joints.get(&j_id) {
                 for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4318,6 +4323,7 @@ fn build<'a>(
                 if let Some(&seed_dof) = dof.get(&seed) {
                     dof.insert(copy, seed_dof);
                 }
+                // The seed carries its mark already: the traversal that placed it set it.
                 if afloat.contains(&seed) {
                     afloat.insert(copy);
                 }
@@ -4353,6 +4359,9 @@ fn build<'a>(
                 depths.insert(other, depth);
                 tree.parent.insert(other, (occ, j_id, from_a));
                 tree.order.push(other);
+                if afloat.contains(&occ) {
+                    afloat.insert(other);
+                }
                 let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
                 if let Some(j) = tree.joints.get(&j_id) {
                     for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4384,16 +4393,6 @@ fn build<'a>(
                     }
                 }
             }
-        }
-    }
-
-    // What a hold afloat places through the joints is afloat with it, and so is what the joints
-    // place from a component-pattern copy: the copy inherits its seed's afloat above, and what
-    // it places roots at it.
-    for occ in &tree.order {
-        let (root, _) = tree.path(*occ);
-        if afloat.contains(&root) {
-            afloat.insert(*occ);
         }
     }
 
