@@ -573,3 +573,33 @@ They pass for specific rays with a separately verified anchor, not for
 complete tiles, automatic correction or the final image. The three
 remaining failed witnesses concern interpenetration or uncertified
 shared ownership; they are not addressed by changing the origin alone.
+
+### A shared trim on the cloned curved assembly
+
+SMLib imprinted the curved carrier using the cut glass as a tool. The
+carrier remained one valid solid; both the imprinted topology check and
+native export passed. The measured carrier volume changed by less than
+1e-12 mm³ compared with the unmodified copy. The imprint exposed 12
+lineage-bearing internal patch faces and left 486 exposed faces. The
+native patch areas on opposite shells agreed within 8e-12 mm².
+
+The new `rim_lineage.py` reference matches the two ordered mesh rims by
+the cyclic sequence of originating CAD faces. The lineage must define a
+unique rotation; geometry alone cannot break a tie. A separate motion
+bound can refuse a proposed match but never authorize one. Here all 32
+rim vertices matched uniquely, and the maximum movement in the carrier
+copy was 7.37e-12 mm. The carrier reuses the glass patch with opposite
+winding, so both packed shells have the same 34 contact triangles and
+retain closed, oriented, nondegenerate topology in binary64 and
+binary32. The 798 exposed carrier triangles remain present; only the 38
+incident on corrected rim vertices change coordinates. The mesh proof
+operates on the isolated private cut and does not alter the scene.
+
+The rational reference accepted all 34 isolated contact facets in both
+primitive orders, continued each resulting reflected control without
+consuming an unrelated surface at zero, and refused all 34 without
+authority. Radeon and Vulkan llvmpipe kept both opposing candidates on
+all 68 interval-packet probes, without guessing a winner. This does not
+exercise native contact shading, general curved CAD extraction or any
+full Opus tile. Treat the proof as a way to prepare one real assembly,
+not an exemption from whole-scene admission.
