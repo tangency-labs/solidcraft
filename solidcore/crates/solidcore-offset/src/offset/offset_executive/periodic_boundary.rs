@@ -65,18 +65,31 @@ enum RunKind {
     Other,
 }
 
-/// Record one observation in a group already keyed by source face and seam
-/// edge. The two chart-side uses may observe the same event, but a different
-/// support or root is an additional constraint the planner must see.
-pub(super) fn record_boundary_end(events: &mut Vec<BoundaryEnd>, event: BoundaryEnd) {
-    if !events.iter().any(|e| {
-        e.edgeuse == event.edgeuse
+/// Record one observation. The uses of one seam edge (its two chart sides) may observe
+/// the same event, which is kept once; a different seam edge (`seam_edge` of each event's
+/// seam use), support or root is an additional constraint the planner must see.
+///
+/// # Errors
+///
+/// Those of `seam_edge`.
+pub(super) fn record_boundary_end(
+    events: &mut Vec<BoundaryEnd>,
+    event: BoundaryEnd,
+    seam_edge: impl Fn(EdgeuseId) -> Result<EdgeId>,
+) -> Result<()> {
+    let edge = seam_edge(event.seam)?;
+    for e in events.iter() {
+        if e.edgeuse == event.edgeuse
             && e.vertex == event.vertex
             && e.across == event.across
             && e.point == event.point
-    }) {
-        events.push(event);
+            && seam_edge(e.seam)? == edge
+        {
+            return Ok(());
+        }
     }
+    events.push(event);
+    Ok(())
 }
 
 // Keep the missing relation in the diagnostic without allocating or discarding
@@ -273,7 +286,7 @@ impl OffsetExecutive {
         let result = (|| {
             let mut ends: Vec<BoundaryEnd> = Vec::new();
             for event in &self.periodic_boundary_ends {
-                record_boundary_end(&mut ends, *event);
+                record_boundary_end(&mut ends, *event, |u| required!(eu::edge(original, u)?))?;
             }
             let mut seam_faces: Vec<FaceId> = Vec::new();
             for end in &ends {

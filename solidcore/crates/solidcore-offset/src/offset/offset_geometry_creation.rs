@@ -4640,9 +4640,14 @@ impl OffsetGeometryCreation {
 
     /// (#22792) Whether `point`, a root already on the mated offset of the far boundary
     /// `across` ([`Self::root_on_mated_boundary`]), is that offset's end at the far vertex
-    /// `far`: an offset edge use runs as its original does, so its start is the image of
-    /// the original use's start vertex. `None` where the offset use's orientation is not
-    /// known or a value is not finite: no corner is established.
+    /// `far`. A matched offset use may run either way along its original (`p1`'s face
+    /// matching compares midpoints only), so which way it runs is read from the two uses'
+    /// tangents at their curves' middles, each along its use: an offset runs parallel to
+    /// its original, so the two point the same way, or opposite ways, within 60 degrees;
+    /// the image of `far` is the offset use's start where the original use starts at `far`
+    /// and they run the same way, and so on. `None` where a use's orientation is not
+    /// known, the tangents are no nearer parallel than that, or a value is not finite: no
+    /// corner is established.
     ///
     /// # Errors
     ///
@@ -4660,25 +4665,51 @@ impl OffsetGeometryCreation {
         let offset = executive
             .offset_edgeuse(across)
             .ok_or(dangling("boundary without offset"))?;
-        let same = match brep.edgeuse_orientation(offset) {
-            Ok(OrientType::Same) => true,
-            Ok(OrientType::Opposite) => false,
-            _ => return Ok(None),
+        // each use's edge, its direction along the use at its curve's middle, and whether
+        // the use runs along its edge
+        let mut along = Vec::with_capacity(2);
+        for u in [across, offset] {
+            let same = match brep.edgeuse_orientation(u) {
+                Ok(OrientType::Same) => true,
+                Ok(OrientType::Opposite) => false,
+                _ => return Ok(None),
+            };
+            let e = brep
+                .edgeuse_edge(u)?
+                .ok_or(dangling("boundary use without edge"))?;
+            let handle = brep
+                .edge_curve(e)?
+                .ok_or(dangling("boundary without curve"))?;
+            let interval = brep.edge_interval(e)?;
+            let derivatives =
+                curve_of(brep, handle)?.evaluate(k, interval.evaluate(0.5), 1, true, true)?;
+            let Some(&tangent) = derivatives.get(1) else {
+                return Ok(None);
+            };
+            let tangent = if same { tangent } else { -tangent };
+            along.push((handle, interval, same, tangent));
+        }
+        let [(_, _, _, original_tangent), (handle, interval, same, offset_tangent)] =
+            along.as_slice()
+        else {
+            return Ok(None);
         };
-        let offset_edge = brep
-            .edgeuse_edge(offset)?
-            .ok_or(dangling("offset boundary without edge"))?;
-        let handle = brep
-            .edge_curve(offset_edge)?
-            .ok_or(dangling("boundary without curve"))?;
-        let interval = brep.edge_interval(offset_edge)?;
+        let dot = original_tangent.dot(*offset_tangent);
+        let scale = original_tangent.length() * offset_tangent.length();
+        // cos 60 degrees: parallel enough to tell the way
+        if !(dot.is_finite() && scale.is_finite()) || dot.abs() < 0.5 * scale {
+            return Ok(None);
+        }
+        let same_way = dot > 0.0;
         let starts_at_far = brep.edgeuse_vertex(across)? == Some(far);
-        let at = if starts_at_far == same {
+        // the offset use's start (its edge's start where it runs along the edge) is the
+        // image of `far` where the uses run the same way and the original starts there
+        let at = if (starts_at_far == same_way) == *same {
             interval.min()
         } else {
             interval.max()
         };
-        let gap = curve_of(brep, handle)?
+        let gap = curve_of(brep, *handle)?
             .evaluate_point(k, at)?
             .distance(point);
         if !gap.is_finite() {
@@ -5004,7 +5035,9 @@ impl OffsetGeometryCreation {
                         corner = and_corner(corner, at_corner);
                     }
                     Some(false) => return Ok(PeriodicEnd::Unresolved),
-                    None => {}
+                    // (#22792) a far boundary still unmated has not yet said whether the
+                    // root is its end at the corner: the corner is not established
+                    None => corner = and_corner(corner, None),
                 }
             }
             if !owned_branch {
@@ -7798,10 +7831,22 @@ impl OffsetGeometryCreation {
             0 => None,
             1 => periodic_claims.pop(),
             _ => {
+                // (#22792) a branch whose corner is not yet established (a far boundary
+                // still unmated) may still be the one: with at most one branch proved at
+                // the corner, the choice waits, as a pending seam end does
+                let undecided = periodic_claims.iter().any(|c| c.corner.is_none());
                 let mut at_corner: Vec<PeriodicClaim<O>> = periodic_claims
                     .into_iter()
                     .filter(|c| c.corner == Some(true))
                     .collect();
+                if undecided && at_corner.len() <= 1 {
+                    // not cut by any other curve meanwhile: mated again once every other
+                    // edge is (the pending flag a seam end may have raised is this edge's:
+                    // cleared)
+                    executive.take_periodic_pending();
+                    executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
+                    return Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed));
+                }
                 if at_corner.len() != 1 {
                     return Err(SolidError::offset(
                         OP_MATE,

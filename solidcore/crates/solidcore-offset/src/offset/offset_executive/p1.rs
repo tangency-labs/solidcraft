@@ -4998,20 +4998,35 @@ mod tests {
             seam: EdgeuseId::from_index(4),
             ..first
         };
+        // A second seam edge meeting the same branch vertex at the same root is another
+        // constraint (#22792 review).
+        let other_seam = BoundaryEnd {
+            seam: EdgeuseId::from_index(5),
+            ..first
+        };
+        // seam uses 1 and 4 are the two chart sides of edge 0; use 5 is edge 1's
+        let seam_edge = |u: EdgeuseId| -> Result<EdgeId> {
+            Ok(EdgeId::from_index(u32::from(u == EdgeuseId::from_index(5))))
+        };
         for observations in [
-            [first, other_support, other_root, duplicate],
-            [duplicate, other_root, other_support, first],
+            [first, other_support, other_root, duplicate, other_seam],
+            [other_seam, duplicate, other_root, other_support, first],
         ] {
             let mut events = Vec::new();
             for event in observations {
-                record_boundary_end(&mut events, event);
+                record_boundary_end(&mut events, event, seam_edge).unwrap();
             }
-            assert_eq!(events.len(), 3);
+            assert_eq!(events.len(), 4);
             for expected in [first, other_support, other_root] {
                 assert!(events.iter().any(|event| {
-                    event.across == expected.across && event.point == expected.point
+                    event.across == expected.across
+                        && event.point == expected.point
+                        && seam_edge(event.seam).unwrap() == EdgeId::from_index(0)
                 }));
             }
+            assert!(events
+                .iter()
+                .any(|event| seam_edge(event.seam).unwrap() == EdgeId::from_index(1)));
         }
     }
 
