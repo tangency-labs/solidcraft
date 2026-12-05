@@ -988,7 +988,14 @@ pub struct SketchPointVisibility<'a> {
 
 impl<'a> SketchPointVisibility<'a> {
     pub fn new(sk: &'a Sketch) -> Self {
-        let outputs: std::collections::HashSet<&str> = sk.freeform_offsets.iter().map(|o| o.output.as_str()).collect();
+        // A trimmed or chain offset's curves too (#4590 on the tracker): their control points
+        // are the offset's, not the user's, and showed as hundreds of dots along a fillet's rim.
+        let outputs: std::collections::HashSet<&str> = sk
+            .freeform_offsets
+            .iter()
+            .map(|o| o.output.as_str())
+            .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+            .collect();
         // A repeated link ID names its first link, as Sketch::link does.
         let mut seen = std::collections::HashSet::new();
         let text: std::collections::HashSet<&str> = sk

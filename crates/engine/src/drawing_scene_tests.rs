@@ -4480,6 +4480,69 @@ fn notes_are_drawn_on_the_sheet_and_on_their_views() {
     assert_eq!((&hit["hit"]["object"], &hit["hit"]["kind"]), (&json!(ids::encode(general)), &json!("note")), "{hit}");
 }
 
+/// A long note is drawn, on the sheet and on a view (B22): fifty lines of a hole table, 1,078
+/// characters (past a sketch text's 1,000), each line a run in the note's group, the note drawn with
+/// nothing said against it, in `build` and in `drawing.scene`'s reply alike. Before, its text was
+/// refused and the note listed as drawn with an empty group.
+#[test]
+fn a_long_note_is_drawn_every_line() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let lines: Vec<String> = (0..50).map(|i| format!("H{} X{} Y{} DIA 1 THRU", i + 1, 2 + 2 * (i % 20), 2 + 2 * (i / 20))).collect();
+    let text = lines.join("\n");
+    assert_eq!(text.chars().count(), 1078);
+    let on_sheet = sheet_note(&mut s, sheet, [20.0, 260.0], json!(text));
+    let on_view = view_note(&mut s, front, Some([50.0, 0.0, 0.0]), [60.0, -40.0], json!(text));
+    let built = built(&s, sheet);
+    for note in [on_sheet, on_view] {
+        assert_eq!(text_and_tips(group_of(&built.scene, note)).0, lines, "note {note}");
+        let state = built.notes.iter().find(|n| n.note == note).unwrap();
+        assert!(state.drawn && state.why.is_none(), "{state:?}");
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    let notes = reply["notes"].as_array().unwrap();
+    assert!(notes.len() == 2 && notes.iter().all(|n| n["drawn"] == json!(true) && n.get("why").is_none_or(Value::is_null)), "{notes:?}");
+}
+
+#[test]
+fn long_single_line_notes_are_drawn_in_full() {
+    for (byte_count, text) in [
+        (4001, format!("{}B", "A".repeat(4000))),
+        (4096, format!("{}B", "A".repeat(4095))),
+        (4001, format!("A{}", "Ø".repeat(2000))),
+        (4096, format!("A{}B", "Ø".repeat(2047))),
+    ] {
+        assert_eq!(text.len(), byte_count);
+        let (mut s, sheet, [front, _]) = front_and_top();
+        let on_sheet = sheet_note(&mut s, sheet, [20.0, 260.0], json!(text));
+        let on_view = view_note(&mut s, front, Some([50.0, 0.0, 0.0]), [60.0, -40.0], json!(text));
+        let built = built(&s, sheet);
+        let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+        let notes = reply["notes"].as_array().unwrap();
+        for (note, leader_count) in [(on_sheet, 0), (on_view, 1)] {
+            let label = (byte_count, text.is_ascii(), note);
+            let state = built.notes.iter().find(|n| n.note == note).unwrap();
+            assert!(state.drawn && state.why.is_none(), "{label:?}: {state:?}");
+            let reported = notes.iter().find(|n| n["note"] == json!(ids::encode(note))).unwrap();
+            assert!(reported["drawn"] == json!(true) && reported.get("why").is_none_or(Value::is_null), "{label:?}: {reported}");
+            let (runs, tips) = text_and_tips(group_of(&built.scene, note));
+            assert_eq!(runs.concat(), text, "{label:?}");
+            assert_eq!(tips.len(), leader_count, "{label:?}");
+        }
+    }
+}
+
+/// Only a group with nothing in it that says why is left blank: one that draws something, or draws
+/// nothing for no fault (a field with no value), is drawn as before.
+#[test]
+fn only_an_empty_group_that_says_why_is_left_blank() {
+    let empty = Group { object: 1, kind: ObjectKind::Note, items: Vec::new() };
+    let line = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.25, pattern: None };
+    let drawing = Group { items: vec![line], ..empty.clone() };
+    assert!(left_blank(&empty, Some("a text on paper is at most 4096 characters")));
+    assert!(!left_blank(&empty, None));
+    assert!(!left_blank(&drawing, Some("its leader ends too near its text to draw")));
+}
+
 /// Moving a view moves its notes, their same lines moved to its new centre, and projects nothing; the sheet's note stays.
 /// A second sheet changes the count both notes read, though neither note nor the view changed.
 #[test]
@@ -8579,6 +8642,73 @@ fn a_detail_view_draws_its_region_cut_to_its_window_and_its_mark_on_the_parent()
         assert!((*center - Vec2::new(175.0, 155.0)).len() < 1e-9 && (radius - 5.0).abs() < 1e-9, "{seg:?}");
     }
     assert!(mark.is_some_and(|g| g.items.iter().any(|i| matches!(i, Item::Text(_)))), "with the letter");
+}
+
+/// A section view's cutting line is drawn on its parent (#26386): the line through its points, an arrow
+/// at each end pointing the arrows' way, and its letter past each arrow, all on the parent's paper;
+/// the section's own label reads its letter twice about a dash.
+#[test]
+fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // A full cut up the front's middle at x 50, its arrows to the right (the side the section keeps).
+    let made = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}, "place": {"at": [300.0, 60.0]}}),
+    );
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    assert_eq!(made["letter"].as_str(), Some("A"), "{made}");
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(d.label_text(section).as_deref(), Some("A-A"), "its scale is its sheet's");
+    let scene = built(&s, sheet);
+    // The cut on the parent: the front view at 1:2 centred at (150, 150) maps its plane's x 50 to paper
+    // x 150, and y -10 and 70 to y 140 and 180.
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+    let line = cut.items.iter().find_map(|i| match i {
+        Item::Stroke { path, closed: false, width_mm, .. } => Some((path, *width_mm)),
+        _ => None,
+    });
+    let (path, width_mm) = line.expect("the cutting line itself");
+    assert_eq!(width_mm, thin);
+    assert_eq!(path.len(), 1, "one straight cut: {path:?}");
+    let Seg2::Line { a, b } = path[0] else { panic!("a straight cut: {path:?}") };
+    assert!((a - Vec2::new(150.0, 140.0)).len() < 1e-9 && (b - Vec2::new(150.0, 180.0)).len() < 1e-9, "{a:?} {b:?}");
+    // An arrow at each end: its base on the line's end, its tip 3 mm the arrows' way (+x on paper).
+    let side = 3.0 * (std::f64::consts::PI / 18.0).tan();
+    let fills: Vec<Vec<Vec2>> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fill { region } => Some(region.outer.segs.iter().flat_map(|seg| [seg.start(), seg.end()]).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "an arrow at each end: {fills:?}");
+    for (end, fill) in [(Vec2::new(150.0, 140.0), &fills[0]), (Vec2::new(150.0, 180.0), &fills[1])] {
+        let tip = end + Vec2::new(3.0, 0.0);
+        let near = |want: Vec2| fill.iter().any(|p| (*p - want).len() < 1e-9);
+        assert!(near(tip) && near(end + Vec2::new(0.0, side)) && near(end - Vec2::new(0.0, side)), "the arrow at {end:?}: {fill:?}");
+    }
+    // Its letter past each arrow's tip, on the arrows' way: one run apiece, and the pair stands
+    // exactly the cut's length apart, one letter at each end.
+    let letters: Vec<_> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(letters.len(), 2, "the letter at each arrow");
+    assert!(letters.iter().all(|text| text.text == "A"), "each run reads the letter");
+    let (a, b) = (letters[0].origin, letters[1].origin);
+    assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
