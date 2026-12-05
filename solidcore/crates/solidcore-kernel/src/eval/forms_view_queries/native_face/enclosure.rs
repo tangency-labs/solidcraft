@@ -133,7 +133,7 @@ impl<'a> ChartSpan<'a> {
     }
 }
 
-fn de_boor(
+pub(super) fn de_boor(
     mut row: Vec<Control>,
     knots: &[f64],
     span: usize,

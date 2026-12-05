@@ -7,11 +7,13 @@ use crate::nurbs::math::CPoint as HPoint;
 mod enclosure;
 mod prepare;
 mod screen;
+mod trim;
 pub use prepare::FaceBuilder;
 use screen::region_contains_box;
 pub use screen::{
     contains, project_hull, segment_touches_box, visibility_outside, Region, RegionBoundary,
 };
+pub use trim::{restrict_trim, TrimEndpoint, TrimPiece};
 
 fn enclosed_control(point: &HPoint) -> [Interval; 4] {
     point.to_array().map(Interval::point)
@@ -169,6 +171,7 @@ pub struct PreparedFace {
     tiles: Vec<Tile>,
     /// Stored UV restrictions and certified pole or native-join connectors.
     trims: Vec<Vec<HPoint>>,
+    trim_bounds: std::collections::BTreeMap<usize, Vec<crate::eval::ray_tensor::Control>>,
     // Native topology closes these independently rounded parameter endpoints.
     // The connector is never an exact boundary witness inside this band.
     joins: Vec<JoinBand>,
@@ -779,9 +782,47 @@ impl PreparedFace {
         }) {
             return Ok(None);
         }
+        let horizontal = self.trim_parity(point, 0, remaining)?;
+        if horizontal.is_some() || self.trim_bounds.is_empty() {
+            return Ok(horizontal);
+        }
+        // A ray through the uncertain y-coordinate of a shared spline knot can
+        // be undecidable even far from the boundary. The perpendicular ray
+        // measures the same closed-wire winding on the same work account.
+        self.trim_parity(point, 1, remaining)
+    }
+    fn trim_parity(
+        &self,
+        point: [f64; 2],
+        axis: usize,
+        remaining: &mut usize,
+    ) -> Result<Option<bool>> {
         let mut parity = false;
-        for curve in &self.trims {
-            match ray_crosses(curve, point, remaining, 0)? {
+        for (i, curve) in self.trims.iter().enumerate() {
+            let exact;
+            let controls = if let Some(bounds) = self.trim_bounds.get(&i) {
+                Some(bounds.as_slice())
+            } else if axis != 0 {
+                spend(remaining, curve.len())?;
+                exact = curve.iter().map(enclosed_control).collect::<Vec<_>>();
+                Some(exact.as_slice())
+            } else {
+                None
+            };
+            let crosses = if let Some(bounds) = controls {
+                crate::eval::ray_spline::trim_parity_through(
+                    bounds,
+                    point.map(Interval::point),
+                    point,
+                    axis,
+                    MAX_DEPTH,
+                    remaining,
+                )
+                .map_err(QueryError::TrimProof)?
+            } else {
+                ray_crosses(curve, point, remaining, 0)?
+            };
+            match crosses {
                 Some(crosses) => parity ^= crosses,
                 None => return Ok(None),
             }
@@ -798,8 +839,13 @@ impl PreparedFace {
             return Ok(false);
         }
         let rect = [uv[0][0], uv[1][0], uv[0][1], uv[1][1]];
-        for curve in &self.trims {
-            if !curve_clear(curve, rect, remaining, 0)? {
+        for (i, curve) in self.trims.iter().enumerate() {
+            let clear = if let Some(bounds) = self.trim_bounds.get(&i) {
+                enclosure::curve_clear(bounds, rect, remaining, 0)?
+            } else {
+                curve_clear(curve, rect, remaining, 0)?
+            };
+            if !clear {
                 return Ok(false);
             }
         }

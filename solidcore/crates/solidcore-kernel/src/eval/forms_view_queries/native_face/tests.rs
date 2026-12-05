@@ -297,6 +297,7 @@ fn face_visibility_finds_folded_interior_without_a_visible_trim_in_the_region() 
         })
         .collect();
     let face = PreparedFace {
+        trim_bounds: Default::default(),
         native_face: 0,
         tiles: vec![Tile {
             enclosed: None,
@@ -428,6 +429,7 @@ fn square_with_hole() -> PreparedFace {
     let mut trims = wire(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
     trims.extend(wire(&[[8.0, 8.0], [8.0, 12.0], [12.0, 12.0], [12.0, 8.0]]));
     PreparedFace {
+        trim_bounds: Default::default(),
         native_face: 7,
         tiles: vec![Tile {
             enclosed: None,
@@ -500,6 +502,7 @@ fn face_regions_account_for_silhouettes_inside_the_surface_parameter_domain() {
         })
         .collect();
     let face = PreparedFace {
+        trim_bounds: Default::default(),
         native_face: 0,
         tiles: vec![Tile {
             enclosed: None,
@@ -634,7 +637,9 @@ fn joining_the_last_two_available_trim_coefficients_is_atomic() {
     .unwrap();
     let mut builder = FaceBuilder::new(surface, [[0., 1.]; 2], 0, &mut 1000).unwrap();
     let piece = vec![[0., 0., 0., 1.], [1., 0., 0., 1.]];
-    builder.append(vec![piece; MAX_CONTROLS / 2 - 1]).unwrap();
+    builder
+        .append(vec![TrimPiece::stored(piece); MAX_CONTROLS / 2 - 1])
+        .unwrap();
     let join = |builder: &mut FaceBuilder| {
         builder.join([0., 0.], [1e-10, 0.], Vec3::ZERO, 1e-9, [0.; 2], &mut 1000)
     };
@@ -762,6 +767,7 @@ fn rounded_nonplanar_native_joins_keep_full_preimage_and_recorded_world_uncertai
     assert!(joins[0].uv[1][1] > 0.0 && joins[0].uv[1][1] < 0.01);
     assert!(joins[0].world[0][0] <= -1e-7 && joins[0].world[0][1] >= 1e-7);
     let face = PreparedFace {
+        trim_bounds: Default::default(),
         native_face: 0,
         tiles: tiles.clone(),
         trims: trims.clone(),
@@ -1392,7 +1398,9 @@ fn single_trimmed_patch_excludes_the_discarded_near_plane_crossing() {
     let mut builder = FaceBuilder::new(ev, uv, 0, &mut 1_000_000).unwrap();
     for piece in wire(&[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]]) {
         builder
-            .append(vec![piece.iter().map(|p| p.to_array()).collect()])
+            .append(vec![TrimPiece::stored(
+                piece.iter().map(|p| p.to_array()).collect(),
+            )])
             .unwrap();
     }
     let face = builder.finish().unwrap();
@@ -1438,5 +1446,173 @@ fn native_join_encloses_the_subnormal_blend_before_weight_division() {
     for part in enclosure::children([[0., 1.]; 2], 0).unwrap() {
         let bounds = chart.bounds(part, &mut 1_000_000).unwrap();
         assert!(bounds[0].lo <= exact && bounds[0].hi >= exact);
+    }
+}
+
+#[test]
+fn source_trim_enclosures_keep_the_refined_wall_at_its_native_x() {
+    // All x ordinates equal s. The y ordinates are the Greville abscissae,
+    // so this degree-two curve is precisely (s,t), including its inner knot.
+    let s = f64::from_bits(1);
+    let uv = [[0., 1.]; 2];
+    let plane = SurfaceEval::new(&Surface::Plane {
+        origin: [0.; 3],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    })
+    .unwrap();
+    let mut work = 1_000_000;
+    let mut builder = FaceBuilder::new(plane, uv, 0, &mut work).unwrap();
+    let controls = [0., 0.25, 0.75, 1.].map(|y| [s, y, 0., 1.]);
+    let knots = [0., 0., 0., 0.5, 1., 1., 1.];
+    let wall = restrict_trim(&knots, controls.to_vec(), [0., 1.], &mut work).unwrap();
+    assert_eq!(wall.len(), 2);
+    assert_eq!(wall[0].nominal.last().unwrap()[0], s);
+    assert_eq!(wall[1].nominal.first().unwrap()[0], s);
+    builder.append(wall).unwrap();
+    for [a, b] in [
+        [[s, 1.], [1., 1.]],
+        [[1., 1.], [1., 0.]],
+        [[1., 0.], [s, 0.]],
+    ] {
+        builder
+            .append(vec![TrimPiece::stored(vec![
+                [a[0], a[1], 0., 1.],
+                [b[0], b[1], 0., 1.],
+            ])])
+            .unwrap();
+    }
+    let face = builder.finish().unwrap();
+    assert!(!face
+        .trim_clear([[s, 2. * s], [0.375, 0.625]], &mut work)
+        .unwrap());
+    assert_eq!(face.inside([s, 0.5], &mut work).unwrap(), None);
+    assert_eq!(face.inside([0.25, 0.625], &mut work).unwrap(), Some(true));
+    assert_eq!(face.inside([0.0, 0.625], &mut work).unwrap(), Some(false));
+
+    // A native partial span remains valid even when it requires two non-knot cuts.
+    assert_eq!(face.inside([0.0, 0.5], &mut work).unwrap(), Some(false));
+    let partial = restrict_trim(&knots, controls.to_vec(), [0.2, 0.8], &mut work).unwrap();
+    let a = partial.first().unwrap().end(true).unwrap();
+    let b = partial.last().unwrap().end(false).unwrap();
+    for (end, y) in [(a, 0.2), (b, 0.8)] {
+        assert_eq!(end.uv[0].pair(), [s, s]);
+        assert!(end.uv[1].lo <= y && y <= end.uv[1].hi);
+    }
+}
+
+#[test]
+fn rounded_equal_trim_endpoints_require_a_certified_native_join() {
+    // Distinct exact rational x coordinates both round to binary64's 1/3.
+    let plane = SurfaceEval::new(&Surface::Plane {
+        origin: [0.; 3],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    })
+    .unwrap();
+    let mut builder = FaceBuilder::new(plane, [[0., 1.]; 2], 0, &mut 10_000).unwrap();
+    let mut work = 100_000;
+    // Use the public source restriction, append and join entry points.
+    let mut append = |h| {
+        builder
+            .append(restrict_trim(&[0., 0., 1., 1.], vec![h; 2], [0., 1.], &mut work).unwrap())
+            .unwrap()[0]
+    };
+    let a = append([1., 0., 0., 3.]);
+    let b = append([1_f64.next_down(), 0., 0., 3.]);
+    let same = append([2., 0., 0., 6.]);
+    assert_eq!(a.nominal, b.nominal);
+    assert!(!a.same(b));
+    assert!(builder
+        .join(a, b, Vec3::new(2., 0., 0.), 1e-14, [0.; 2], &mut 10_000)
+        .is_err());
+    assert_eq!(builder.face.trims.len(), 3);
+    builder
+        .join(
+            a,
+            b,
+            Vec3::new(1. / 3., 0., 0.),
+            1e-14,
+            [0.; 2],
+            &mut 10_000,
+        )
+        .unwrap();
+    assert_eq!(builder.face.joins.len(), 1);
+    assert!(builder.face.trim_bounds.contains_key(&3));
+    // Projectively identical original endpoints still skip the connector.
+    assert!(a.same(same));
+    builder
+        .join(a, same, Vec3::ZERO, 0., [0.; 2], &mut 0)
+        .unwrap();
+    assert_eq!(builder.face.trims.len(), 4);
+}
+
+#[test]
+fn partial_native_trim_bounds_enclose_the_exact_blossom_in_both_orientations() {
+    // At u=1, knot insertion gives K=(2P1+P2)/3. Half of the first
+    // span [P0,P1,K] and half of the second [K,P2,P3] give these exact
+    // rational Bernstein coordinates. Compare products, never rounded quotients.
+    let knots = [0., 0., 0., 1., 3., 3., 3.];
+    let input = [[0., 0.], [3., 3.], [4., -2.], [9., 3.]].map(|[u, v]| [u, v, 0., 1.]);
+    let mut spans = restrict_trim(&knots, input.to_vec(), [0.5, 2.], &mut 100_000).unwrap();
+    let expected = [
+        [
+            [(7., 3.), (11., 6.)],
+            [(19., 6.), (13., 6.)],
+            [(10., 3.), (4., 3.)],
+        ],
+        [
+            [(10., 3.), (4., 3.)],
+            [(11., 3.), (-1., 3.)],
+            [(61., 12.), (1., 12.)],
+        ],
+    ];
+    for reverse in [false, true] {
+        if reverse {
+            spans.reverse();
+            for span in &mut spans {
+                span.reverse();
+            }
+        }
+        for (i, piece) in spans.iter().enumerate() {
+            let bounds = piece.bounds.as_ref().unwrap();
+            for (j, h) in bounds.iter().enumerate() {
+                let [x, y] =
+                    expected[if reverse { 1 - i } else { i }][if reverse { 2 - j } else { j }];
+                for (value, (numerator, denominator)) in h[..2].iter().zip([x, y]) {
+                    let compare = |v| {
+                        crate::geom::expansion::diff_products_sign(v, denominator, numerator, 1.)
+                            .unwrap()
+                    };
+                    assert!(compare(value.lo) <= 0 && compare(value.hi) >= 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_internal_trim_value_keeps_both_neighboring_numbers() {
+    let s = f64::from_bits(1);
+    let controls = [[0., 0.], [s, 0.25], [0., 0.75], [0., 1.]].map(|[u, v]| [u, v, 0., 1.]);
+    let spans = restrict_trim(
+        &[0., 0., 0., 0.5, 1., 1., 1.],
+        controls.to_vec(),
+        [0., 1.],
+        &mut 100_000,
+    )
+    .unwrap();
+    // At t=1/2, x=s/2 is positive but smaller than any representable positive f64.
+    for (piece, first) in [(&spans[0], false), (&spans[1], true)] {
+        let end = piece.end(first).unwrap();
+        assert!(end.uv[0].lo <= 0. && end.uv[0].hi >= s);
+        assert!(!end.same([0., 0.5].into()));
+        assert!(!enclosure::curve_clear(
+            piece.bounds.as_ref().unwrap(),
+            [0., 0.49, s, 0.51],
+            &mut 1_000_000,
+            0
+        )
+        .unwrap());
     }
 }

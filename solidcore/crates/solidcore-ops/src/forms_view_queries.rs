@@ -11,13 +11,15 @@ pub use kernel::{Projection, MAX_CURVES};
 
 pub use kernel::{pixel_component, pixel_distance, pixel_segment_distance};
 
-/// Homogeneous Bernstein coefficients of the UV trim over an edge's parameter
-/// interval. The conversion and knot insertions share the caller's selection budget.
+/// Native UV Bernstein restrictions retaining the source coefficient enclosures.
+pub use kernel::native_face::TrimPiece;
+
+/// Restrict the original UV trim over its stored edge interval for native selection.
 pub fn pcurve_pieces(
     curve: &solidcore_record::brep::Curve2,
     range: [f64; 2],
     remaining: &mut usize,
-) -> Result<Vec<Vec<[f64; 4]>>, native_face::QueryError> {
+) -> Result<Vec<TrimPiece>, native_face::QueryError> {
     use solidcore::eval::{form_guide_curves, ray_spline::clamp_trim_range};
     use solidcore_record::brep::Curve2;
     let (knots, count) = match curve {
@@ -49,12 +51,7 @@ pub fn pcurve_pieces(
             .map(|&[u, v, w]| [u, v, 0.0, w])
             .collect(),
     };
-    Ok(
-        form_guide_curves::restrict_bezier_spans(knots.clone(), controls, range, remaining)?
-            .into_iter()
-            .map(|piece| piece.controls)
-            .collect(),
-    )
+    kernel::native_face::restrict_trim(knots, controls, range, remaining)
 }
 
 /// Angle around an oriented manipulation ring.

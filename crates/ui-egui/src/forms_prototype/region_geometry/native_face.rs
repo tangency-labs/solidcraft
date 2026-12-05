@@ -64,7 +64,7 @@ mod tests {
         geom::bspline::{HPoint, NurbsSurface},
     };
     use solidcraft_kernel::api::record::brep::Curve2;
-    use solidcraft_kernel::services::forms_view_queries::pcurve_pieces;
+    use solidcraft_kernel::services::forms_view_queries::{TrimPiece, pcurve_pieces};
     use solidcraft_viewport::{Camera, Mat4};
     fn viewport() -> Proj {
         Proj {
@@ -102,8 +102,8 @@ mod tests {
         assert!(prepare(&body, 100, &mut 1_000_000).is_err());
     }
 
-    fn uv_endpoint(pieces: &[Vec<[f64; 4]>], first: bool) -> Option<[f64; 2]> {
-        let [x, y, _, w] = if first { pieces.first()?.first()? } else { pieces.last()?.last()? };
+    fn uv_endpoint(pieces: &[TrimPiece], first: bool) -> Option<[f64; 2]> {
+        let [x, y, _, w] = if first { pieces.first()?.nominal_controls().first()? } else { pieces.last()?.nominal_controls().last()? };
         Some([x / w, y / w])
     }
     #[test]

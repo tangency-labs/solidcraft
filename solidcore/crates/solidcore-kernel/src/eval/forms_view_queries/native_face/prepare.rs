@@ -54,28 +54,22 @@ impl FaceBuilder {
                 native_face,
                 tiles,
                 trims: Vec::new(),
+                trim_bounds: Default::default(),
                 joins: Vec::new(),
             },
             trim_controls: 0,
         })
     }
-    /// Append the oriented edge restrictions and report the two raw UV endpoints.
-    pub fn append(&mut self, pieces: Vec<Vec<[f64; 4]>>) -> Result<[[f64; 2]; 2]> {
-        let start = pieces
-            .first()
-            .and_then(|p| p.first())
-            .and_then(spline::project)
-            .ok_or("invalid Form trim start")?;
-        let end = pieces
-            .last()
-            .and_then(|p| p.last())
-            .and_then(spline::project)
-            .ok_or("invalid Form trim end")?;
+    /// Append native source restrictions and preserve their projective endpoints.
+    pub fn append(&mut self, pieces: Vec<TrimPiece>) -> Result<[TrimEndpoint; 2]> {
+        let start = pieces.first().ok_or("missing Form trim start")?.end(true)?;
+        let end = pieces.last().ok_or("missing Form trim end")?.end(false)?;
         let mut count = self.trim_controls;
         if pieces.len() > MAX_CONTROLS.saturating_sub(self.face.trims.len()) {
             return Err("Form face trim extraction exceeds its coefficient budget".into());
         }
-        for piece in &pieces {
+        for span in &pieces {
+            let piece = &span.nominal;
             count = trim_count(count, piece.len())?;
             if !(2..=MAX_DEGREE + 1).contains(&piece.len()) {
                 return Err("Form face trim extraction exceeds its coefficient budget".into());
@@ -88,24 +82,43 @@ impl FaceBuilder {
             }
         }
         self.trim_controls = count;
-        self.face.trims.extend(
-            pieces
-                .into_iter()
-                .map(|piece| piece.into_iter().map(control).collect()),
-        );
-        Ok([[start.x, start.y], [end.x, end.y]])
+        for span in pieces {
+            // The interval path accepts the full positive normal weight range,
+            // including the smallest normal at which the scalar HLR projector stops.
+            let bounds = span.bounds.or_else(|| {
+                span.nominal
+                    .iter()
+                    .any(|h| h[3] == f64::MIN_POSITIVE)
+                    .then(|| {
+                        span.nominal
+                            .iter()
+                            .map(|h| h.map(Interval::point))
+                            .collect()
+                    })
+            });
+            if let Some(bounds) = bounds {
+                self.face.trim_bounds.insert(self.face.trims.len(), bounds);
+            }
+            self.face
+                .trims
+                .push(span.nominal.into_iter().map(control).collect());
+        }
+        Ok([start, end])
     }
     /// Certify a connector whose oriented edges share this stored native vertex.
     pub fn join(
         &mut self,
-        a: [f64; 2],
-        b: [f64; 2],
+        a: impl Into<TrimEndpoint>,
+        b: impl Into<TrimEndpoint>,
         point: Vec3,
         vertex_tolerance: f64,
         edge_tolerances: [f64; 2],
         remaining: &mut usize,
     ) -> Result<()> {
-        let next = if a == b {
+        let a = a.into();
+        let b = b.into();
+        let index = self.face.trims.len();
+        let next = if a.same(b) {
             self.trim_controls
         } else {
             trim_count(self.trim_controls, 2)?
@@ -127,6 +140,12 @@ impl FaceBuilder {
             },
             remaining,
         )?;
+        if self.face.trims.len() != index {
+            let ends = [a.connector_control(), b.connector_control()];
+            if ends.iter().flatten().any(|r| r.lo != r.hi) {
+                self.face.trim_bounds.insert(index, Vec::from(ends));
+            }
+        }
         self.trim_controls = next;
         Ok(())
     }
@@ -343,8 +362,8 @@ struct NativeJoin<'a> {
     tiles: &'a [Tile],
 }
 fn close_native_uv(
-    a: [f64; 2],
-    b: [f64; 2],
+    a: impl Into<TrimEndpoint>,
+    b: impl Into<TrimEndpoint>,
     surface: &SurfaceEval,
     spline: Option<&Domain>,
     native: NativeJoin<'_>,
@@ -355,13 +374,24 @@ fn close_native_uv(
         curves: trims,
         joins,
     } = output;
-    if a.iter().chain(b.iter()).any(|value| !value.is_finite()) {
+    let [first_end, last_end] = [a.into(), b.into()];
+    let [a, b] = [first_end.nominal, last_end.nominal];
+    let rectangle = zip(first_end.uv, last_end.uv, Interval::hull);
+    if rectangle.iter().any(|r| !r.is_finite())
+        || a.iter().chain(b.iter()).any(|value| !value.is_finite())
+    {
         return Err("native Form join endpoints must be finite".into());
     }
-    if a == b {
+    if first_end.same(last_end) {
         return Ok(());
     }
-    if closes_at_pole(a, b, surface, spline, remaining)? {
+    if closes_at_pole(
+        rectangle.map(|r| r.lo),
+        rectangle.map(|r| r.hi),
+        surface,
+        spline,
+        remaining,
+    )? {
         trims.push(vec![
             HPoint::weighted(Vec3::new(a[0], a[1], 0.), 1.),
             HPoint::weighted(Vec3::new(b[0], b[1], 0.), 1.),
@@ -391,7 +421,7 @@ fn close_native_uv(
             return Err("unsupported native Form join surface".into());
         };
         return close_nurbs_native_uv(
-            [a, b],
+            [first_end, last_end],
             net,
             spline,
             &native,
@@ -407,15 +437,13 @@ fn close_native_uv(
     let du = vector_bounds(*du);
     let dv = vector_bounds(*dv);
     let point = vector_bounds(native.point);
-    let lifted = |uv: [f64; 2]| {
-        zip(
-            zip(origin, du, |o, u| o.add(u.mul(Interval::point(uv[0])))),
-            dv,
-            |o, v| o.add(v.mul(Interval::point(uv[1]))),
-        )
+    let lifted = |uv: [Interval; 2]| {
+        zip(zip(origin, du, |o, u| o.add(u.mul(uv[0]))), dv, |o, v| {
+            o.add(v.mul(uv[1]))
+        })
     };
-    let first: [Interval; 3] = lifted(a);
-    let last: [Interval; 3] = lifted(b);
+    let first: [Interval; 3] = lifted(first_end.uv);
+    let last: [Interval; 3] = lifted(last_end.uv);
     for end in [first, last] {
         let delta: [Interval; 3] = zip(end, point, Interval::sub);
         let squared = delta
@@ -459,8 +487,8 @@ fn close_native_uv(
     }
     let uv = zip(
         zip(centers, widths, |c, w| (c, Interval::point(w.hi))),
-        zip(a, b, |a, b| (a, b)),
-        |(c, w), (a, b)| [c.sub(w).lo.min(a).min(b), c.add(w).hi.max(a).max(b)],
+        rectangle,
+        |(c, w), r| [c.sub(w).lo.min(r.lo), c.add(w).hi.max(r.hi)],
     );
     let world = zip(point, zip(first, last, |f, l| f.hull(l)), |p, ends| {
         [p.sub(radius).lo.min(ends.lo), p.add(radius).hi.max(ends.hi)]
@@ -484,7 +512,7 @@ fn close_native_uv(
 /// world image must lie in the native tolerance ball; ALL possible chart
 /// preimages of that ball are withheld from exact material/boundary decisions.
 fn close_nurbs_native_uv(
-    [a, b]: [[f64; 2]; 2],
+    [first, last]: [TrimEndpoint; 2],
     net: &crate::eval::spline::Nurbs,
     surface: &Domain,
     native: &NativeJoin<'_>,
@@ -495,8 +523,10 @@ fn close_nurbs_native_uv(
     if native.tiles.is_empty() {
         return Err("native Form join has no retained tensor tiles".into());
     }
+    let [a, b] = [first.nominal, last.nominal];
+    let original_rectangle = zip(first.uv, last.uv, Interval::hull).map(Interval::pair);
     let natural = *surface;
-    let mut rectangle = zip(a, b, |a, b| [a.min(b), a.max(b)]);
+    let mut rectangle = original_rectangle;
     for (rect, natural) in rectangle.iter_mut().zip(natural) {
         let slack = 8.0 * f64::EPSILON * natural[0].abs().max(natural[1].abs()).max(1.0);
         if rect[0] < natural[0] - slack || rect[1] > natural[1] + slack {
@@ -566,7 +596,7 @@ fn close_nurbs_native_uv(
     if restrictions == 0 {
         return Err("native Form join has no exact covered connector restriction".into());
     }
-    let mut uv: [[f64; 2]; 2] = zip(a, b, |a, b| [a.min(b), a.max(b)]);
+    let mut uv = original_rectangle;
     let mut retained = 0usize;
     for root in native.tiles {
         let chart = enclosure::ChartSpan::new(net, root.uv)?;
