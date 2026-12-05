@@ -639,7 +639,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
     // Laid out for its notes only: nothing is placed on a sheet here.
     // `Drawing::validate` checks the layout, so an error here is a drawing that skipped it.
     let block = match d.sheets.get(at) {
-        Some(sheet) => sheet.title_block.as_ref().zip(sheet.title_block_layout()?),
+        Some(sheet) => sheet.title_block.as_ref().zip(d.sheet_title_block_layout(sheet)?),
         None => None,
     };
     let notes = block

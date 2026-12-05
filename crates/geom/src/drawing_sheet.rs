@@ -25,6 +25,9 @@
 //! two overlapping 10 x 5 mm rectangles. The built-in profile leaves the trimming marks out, as
 //! they take a lot of ink.
 //!
+//! The ASME border uses 6 mm zone labels with a wider strip to fit them. The drawing border moves
+//! in by the added strip width, so the outer border and the space for the sheet-size label stay put.
+//!
 //! Sizes: ISO 216 A0 to A5, Letter and Legal, ANSI A to F (ASME Y14.1), the architectural A to E
 //! and E1, and custom sizes, finite, above 0 and at most [`MAX_SIDE_MM`] a side. Title blocks sit on
 //! the drawing border ([`crate::title_block`]). The elongated ISO sizes and the extra centring marks a
@@ -81,6 +84,11 @@ impl PaperSize {
         use PaperSize::*;
         [A0, A1, A2, A3, A4, A5, Letter, Legal, AnsiA, AnsiB, AnsiC, AnsiD, AnsiE, AnsiF, ArchA, ArchB, ArchC, ArchD, ArchE, ArchE1]
     };
+
+    /// Whether this is one of ASME Y14.1's ANSI A–F sizes.
+    pub fn is_asme(self) -> bool {
+        matches!(self, Self::AnsiA | Self::AnsiB | Self::AnsiC | Self::AnsiD | Self::AnsiE | Self::AnsiF)
+    }
 
     /// The short and the long side, in millimetres (the US sizes from their inches).
     pub fn sides_mm(self) -> (f64, f64) {
@@ -282,6 +290,7 @@ pub struct SheetLayout {
     /// The sheet's size as its label writes it: `A3`, `Letter`, `210 x 297 mm`.
     pub size_label: String,
     pub grid_border: Aabb2,
+    pub(crate) zone_cap: ZoneCap,
     /// Bottom, top, left and right: each from the grid reference border to the drawing border, or
     /// as far inside it as the profile asks.
     pub centring_marks: Vec<[Vec2; 2]>,
@@ -439,6 +448,36 @@ impl DrawingBorderProfile {
 
     /// The drawing border and the marks around it on `sheet`.
     pub fn layout(&self, sheet: &Sheet) -> Result<SheetLayout> {
+        self.layout_with_zone_cap(sheet, ZoneCap::Iso)
+    }
+
+    /// The ASME layout of the built-in border. Keep the clearance between the grid and the edge
+    /// of the paper by moving the inner border in by the extra width of the zone strip. If this
+    /// would take space the sheet or title block needs, extend the grid into the existing margin.
+    pub fn layout_asme(&self, sheet: &Sheet, required_space: Vec2) -> Result<SheetLayout> {
+        if *self != Self::iso() {
+            return self.layout(sheet);
+        }
+        let grid_border_mm = 10.0;
+        let extra = grid_border_mm - self.grid_border_mm;
+        let margins = Margins {
+            left_mm: self.margins.left_mm + extra,
+            right_mm: self.margins.right_mm + extra,
+            top_mm: self.margins.top_mm + extra,
+            bottom_mm: self.margins.bottom_mm + extra,
+        };
+        let size = sheet.size_mm()?;
+        let width = size.x - margins.left_mm - margins.right_mm;
+        let height = size.y - margins.top_mm - margins.bottom_mm;
+        let profile = if width >= required_space.x.max(MIN_DRAWING_SPACE_MM) && height >= required_space.y.max(MIN_DRAWING_SPACE_MM) {
+            Self { margins, grid_border_mm, ..*self }
+        } else {
+            Self { grid_border_mm: 8.5, ..*self }
+        };
+        profile.layout_with_zone_cap(sheet, ZoneCap::Asme)
+    }
+
+    fn layout_with_zone_cap(&self, sheet: &Sheet, zone_cap: ZoneCap) -> Result<SheetLayout> {
         self.validate()?;
         let size = sheet.size_mm()?;
         let m = self.laid_out_margins();
@@ -485,6 +524,7 @@ impl DrawingBorderProfile {
             label_sides: self.label_sides.on(sheet),
             zone_labels: self.zone_labels,
             size_label: sheet.size_label(),
+            zone_cap,
             grid_border,
             centring_marks,
             trimming_marks,
@@ -518,7 +558,15 @@ pub struct FrameLabel {
 
 /// The cap height of a zone label (ISO 5457: at least 3.5 mm), or as high as the strip between the
 /// drawing border and the grid reference border leaves, with a clearance each side.
-const ZONE_CAP_MM: f64 = 3.5;
+const ISO_ZONE_CAP_MM: f64 = 3.5;
+/// ASME Y14.2-2014 Table 1 gives a 6 mm minimum for zone letters and numbers.
+const ASME_ZONE_CAP_MM: f64 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ZoneCap {
+    Iso,
+    Asme,
+}
 /// The least cap height a zone label has (ISO 3098's smallest lettering is 2.5; the strip a thin
 /// border leaves is no less than this plus its clearances).
 const MIN_ZONE_CAP_MM: f64 = 2.0;
@@ -548,7 +596,12 @@ impl SheetLayout {
         // on the inside, the grid reference border's on the outside. The text lies in what remains.
         let (inner, outer) = (self.drawing_border_line_mm / 2.0, GRID_LINE_MM / 2.0);
         let strip = (d.min.x - g.min.x).min(d.min.y - g.min.y).min(g.max.x - d.max.x).min(g.max.y - d.max.y) - inner - outer;
-        let cap_mm = ZONE_CAP_MM.min(strip - 2.0 * CLEAR_MM);
+        let room = strip - 2.0 * CLEAR_MM;
+        let cap_mm = match self.zone_cap {
+            ZoneCap::Iso => ISO_ZONE_CAP_MM.min(room),
+            ZoneCap::Asme if room >= ASME_ZONE_CAP_MM => ASME_ZONE_CAP_MM,
+            ZoneCap::Asme => 0.0,
+        };
         let side = self.label_sides;
         // The labels there would be on the sides labelled, before any is left out for its zone's length.
         let count = self.columns.len() * (usize::from(side.top) + usize::from(side.bottom))
