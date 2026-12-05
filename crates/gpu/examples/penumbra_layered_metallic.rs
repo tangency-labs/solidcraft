@@ -1,6 +1,7 @@
 //! Small public fixture for the opt-in authored isotropic metallic/coat lane.
 //! Native masters use a fixed directional emitter and one surface bounce,
 //! so the corresponding pure closures provide a linear direct-light oracle.
+//! The separate `--sky` mode witnesses continuation into a uniform sky.
 use solidcraft_geom::{Mesh, MeshGeom};
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
@@ -149,9 +150,15 @@ fn capture(
 }
 
 fn main() -> R<()> {
-    let out = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: penumbra_layered_metallic NEW_DIR")?;
+    let mut args = std::env::args_os().skip(1);
+    let out = args
+        .next()
+        .ok_or("usage: penumbra_layered_metallic NEW_DIR [--sky]")?;
+    let sky = match args.next() {
+        None => false,
+        Some(flag) if flag == "--sky" && args.next().is_none() => true,
+        Some(_) => return Err("unrecognized witness mode".into()),
+    };
     let out = Path::new(&out);
     fs::create_dir(out)?;
     let req = ImageRequest {
@@ -248,6 +255,59 @@ fn main() -> R<()> {
             .is_err(),
         "mixed optical material was silently accepted"
     );
+
+    assert!(
+        prepared(
+            &layered,
+            scene(mesh.clone(), surface(0.5, Some(active_coat))?, false),
+            JobOptions {
+                metal_energy_compensation: true,
+                ..opts
+            },
+        )
+        .is_err(),
+        "layered qualification silently admitted metal compensation"
+    );
+
+    if sky {
+        let sky_options: JobOptions = serde_json::from_value(serde_json::json!({
+            "samples":128, "max_depth":2, "seed":2627, "linear_exr":true,
+            "lighting":{"environment":[1,1,1]}
+        }))?;
+        for (i, (family, coat)) in [("uncoated", None), ("coated", Some(active_coat))]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, weight) in [0, 50, 100].into_iter().enumerate() {
+                capture(
+                    &layered,
+                    &format!("sky-{family}-{weight:03}"),
+                    scene(
+                        mesh.clone(),
+                        surface(f64::from(weight) / 100., coat)?,
+                        false,
+                    ),
+                    &req,
+                    sky_options,
+                    (3 * i + j) as u64 + 1,
+                    out,
+                )?;
+            }
+        }
+        capture(
+            &layered,
+            "sky-depth-one",
+            scene(mesh, surface(0.5, Some(active_coat))?, false),
+            &req,
+            JobOptions {
+                max_depth: 1,
+                ..sky_options
+            },
+            7,
+            out,
+        )?;
+        return Ok(());
+    }
 
     let mut serial = 0;
     for (family, coat) in [("uncoated", None), ("coated", Some(active_coat))] {

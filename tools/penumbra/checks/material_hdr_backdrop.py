@@ -5,14 +5,14 @@ import hashlib
 import io
 import json
 import math
-import struct
+import os
+import stat
 from pathlib import Path
 import tempfile
 import unittest
 
 import numpy as np
 from PIL import Image
-from check_aging import pixels
 from check_hires import Master
 from material_hdr_acceptance import synthetic_hdr
 
@@ -21,9 +21,20 @@ MAX_HDR_BYTES = MAX_PIXELS * 5 + 4096
 
 
 def read_hdr(path):
-    if path.stat().st_size > MAX_HDR_BYTES:
-        raise ValueError("HDR byte budget exceeded")
-    f = io.BytesIO(path.read_bytes())
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("HDR must be a regular file")
+        if before.st_size > MAX_HDR_BYTES:
+            raise ValueError("HDR byte budget exceeded")
+        data = source.read(MAX_HDR_BYTES + 1)
+        after = os.fstat(source.fileno())
+        if len(data) > MAX_HDR_BYTES:
+            raise ValueError("HDR byte budget exceeded")
+        if (len(data), after.st_mtime_ns, after.st_ctime_ns) != (
+                before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            raise ValueError("HDR source changed during inspection")
+    f = io.BytesIO(data)
     # Deliberately strict subset: validated linear sRGB and modern RGBE scans.
     required = (b"#?RADIANCE\n", b"FORMAT=32-bit_rle_rgbe\n",
                 b"PRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n", b"\n")
@@ -107,41 +118,17 @@ def srgb(rgb):
 
 
 def bounded_film(path):
-    if path.stat().st_size > 32*MAX_PIXELS+16_384:
-        raise ValueError("film byte budget exceeded")
-    with path.open("rb") as f:
-        buf=io.BytesIO(f.read(16_384))
-    if buf.read(8) != bytes.fromhex("762f310102000000"):
-        raise ValueError("only native scanline EXR is supported")
-    def bounded_string():
-        out=bytearray()
-        for _ in range(129):
-            b=buf.read(1)
-            if b==b"\0":
-                return bytes(out)
-            if not b:
-                break
-            out.extend(b)
-        raise ValueError("invalid bounded EXR header")
-    while name:=bounded_string():
-        kind=bounded_string()
-        data=buf.read(4)
-        if len(data)!=4:
-            raise ValueError("truncated EXR header")
-        n=struct.unpack("<I",data)[0]
-        if n>2048:
-            raise ValueError("EXR attribute too large")
-        data=buf.read(n)
-        if len(data)!=n:
-            raise ValueError("truncated EXR attribute")
-        if name==b"dataWindow":
-            if kind!=b"box2i" or n!=16:
-                raise ValueError("invalid EXR dataWindow")
-            x,y,w,h=struct.unpack("<iiii",data)
-            if (x,y)!=(0,0) or not 1<=w+1<=8192 or not 1<=h+1<=8192 or (w+1)*(h+1)>MAX_PIXELS:
-                raise ValueError("film pixel budget exceeded")
-            return
-    raise ValueError("missing EXR dataWindow")
+    # Read dimensions, scanlines and hash on one descriptor. The common
+    # native EXR decoder checks window, tags, offsets, pixels and byte length.
+    with Master(path, max_pixels=MAX_PIXELS, max_side=8192) as source:
+        source.require_linear_srgb()
+        image = np.stack(list(source.rows()))
+        if np.any(image[image[...,3] == 0, :3] != 0):
+            raise ValueError("RGB leaks into uncovered EXR pixels")
+        source.f.seek(0)
+        digest = hashlib.file_digest(source.f, "sha256").hexdigest()
+        source.assert_unchanged()
+    return image, digest
 
 
 def sha(path):
@@ -175,11 +162,41 @@ class Test(unittest.TestCase):
     def test_rejects_oversized_exr_dimensions_before_native_reader(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"p.exr"
-            p.write_bytes(bytes.fromhex("762f310102000000") +
-                          b"dataWindow\0box2i\0" +
-                          struct.pack("<Iiiii",16,0,0,2**30,100))
+            # Reuse the canonical fixture writer. Oversized windows must
+            # fail before trying the intentionally short offset table.
+            from test_hires import fixture
+            fixture(p, w=8192, h=8192)
             with self.assertRaisesRegex(ValueError,"film pixel budget"):
                 bounded_film(p)
+
+    def test_reads_film_and_digest_with_one_decoder(self):
+        from test_hires import fixture
+        with tempfile.TemporaryDirectory() as d:
+            p = fixture(Path(d)/"p.exr", color=True)
+            film, digest = bounded_film(p)
+            self.assertEqual(film.shape, (2,2,4))
+            self.assertEqual(digest, sha(p))
+            with p.open("ab") as f:
+                f.write(b"x")
+            with self.assertRaisesRegex(ValueError, "incorrect EXR file length"):
+                bounded_film(p)
+
+    def test_backdrop_requires_declared_linear_srgb_without_alpha_leak(self):
+        from test_hires import fixture
+        with tempfile.TemporaryDirectory() as d:
+            p = fixture(Path(d)/"p.exr")
+            with self.assertRaisesRegex(ValueError, "declared linear sRGB"):
+                bounded_film(p)
+            fixture(p, color=True, blue=[.1,.1])
+            with self.assertRaisesRegex(ValueError, "uncovered"):
+                bounded_film(p)
+
+    def test_rgbe_input_must_be_regular(self):
+        with tempfile.TemporaryDirectory() as d:
+            fifo = Path(d)/"blocked.hdr"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                read_hdr(fifo)
 
     def test_rejects_bad_exposure_or_coverage(self):
         with self.assertRaisesRegex(ValueError,"independent backplate gain"):
@@ -201,25 +218,16 @@ def main():
         return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Test)).wasSuccessful() else 1
     if a.film is None or a.hdr is None or a.output is None or a.output.suffix.lower()!=".png":
         p.error("provide film EXR, source HDR and a new preview PNG")
-    bounded_film(a.film)
-    before=sha(a.film)
-    probe=Master(a.film)
-    try:
-        # The native scanline reader already validates exact file length/layout.
-        if probe.w*probe.h>MAX_PIXELS:
-            raise ValueError("film pixel budget exceeded")
-    finally:
-        probe.close()
-    f=pixels(a.film)
+    f, before = bounded_film(a.film)
     p=backdrop(read_hdr(a.hdr),f.shape[:2],a.azimuth,a.elevation,a.fov,a.rotation,a.gain)
     linear=composite(f,p)
     opaque=f[:,:,3]==1
     if not np.array_equal(linear[opaque],f[opaque,:3]):
         raise ValueError("opaque foreground changed")
+    if before != sha(a.film):
+        raise ValueError("input EXR changed")
     with a.output.open("xb") as file:
         Image.fromarray(srgb(linear)).save(file,format="PNG")
-    if before!=sha(a.film):
-        raise ValueError("input EXR changed")
     print(json.dumps({"input_exr_sha256":before,"output_png_sha256":sha(a.output),
                       "opaque_pixels_unchanged":int(opaque.sum()),"raw_exr_untouched":True}))
     return 0

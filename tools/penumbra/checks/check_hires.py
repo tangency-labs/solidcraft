@@ -24,7 +24,12 @@ def require(condition, message):
 
 class Master:
     """Bounded reader for Penumbra's simple uncompressed Float32 RGBA EXR."""
-    def __init__(self, path):
+    def __init__(self, path, *, max_pixels=None, max_side=None):
+        require(max_pixels is None or type(max_pixels) is int and max_pixels > 0,
+                "invalid EXR pixel limit")
+        require(max_side is None or type(max_side) is int and max_side > 0,
+                "invalid EXR side limit")
+        self.max_pixels, self.max_side = max_pixels, max_side
         self.path = path
         self.f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
         try:
@@ -71,6 +76,9 @@ class Master:
         require((x, y) == (0, 0) and 0 <= w < 15360 and 0 <= h < 8640,
                 "EXR window outside supported retained raster")
         self.w, self.h = w + 1, h + 1
+        require((self.max_pixels is None or self.w * self.h <= self.max_pixels)
+                and (self.max_side is None or max(self.w, self.h) <= self.max_side),
+                "film pixel budget exceeded")
         self.offsets = struct.unpack(f"<{self.h}Q", self._read_exact(8 * self.h))
         first = self.f.tell()
         stride = 8 + self.w * 16
@@ -87,6 +95,16 @@ class Master:
             require(np.isfinite(row).all() and (row >= 0).all() and (row[:, 3] <= 1).all(),
                     "nonfinite RGB or invalid alpha in EXR scanline")
             yield row
+
+    def require_linear_srgb(self):
+        declarations = {
+            b"lineOrder": (b"lineOrder", b"\0"),
+            b"pixelAspectRatio": (b"float", struct.pack("<f", 1.)),
+            b"chromaticities": (b"chromaticities", struct.pack(
+                "<8f", .64, .33, .30, .60, .15, .06, .3127, .3290)),
+        }
+        require(all(self.attributes.get(k) == v for k, v in declarations.items()),
+                "EXR requires increasing scanlines and declared linear sRGB with square pixels")
 
     def assert_unchanged(self):
         new = os.fstat(self.f.fileno())
@@ -149,20 +167,13 @@ def large(path, size):
 
 def audit_master(path, size, trusted_sha256=None):
     """Stream a native linear master without assuming a particular sample count."""
-    declarations = {
-        b"lineOrder": (b"lineOrder", b"\0"),
-        b"pixelAspectRatio": (b"float", struct.pack("<f", 1.)),
-        b"chromaticities": (b"chromaticities", struct.pack(
-            "<8f", .64, .33, .30, .60, .15, .06, .3127, .3290)),
-    }
     if trusted_sha256 is not None:
         require(len(trusted_sha256) == 64 and
                 all(x in "0123456789abcdef" for x in trusted_sha256),
                 "invalid trusted EXR SHA-256")
     with Master(path) as master:
         require((master.w, master.h) == size, "EXR is not the requested size")
-        require(all(master.attributes.get(k) == v for k, v in declarations.items()),
-                "EXR requires increasing scanlines and declared linear sRGB with square pixels")
+        master.require_linear_srgb()
         clear = full = partial = 0
         maximum = 0.
         for row in master.rows():
