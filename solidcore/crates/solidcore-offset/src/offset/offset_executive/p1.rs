@@ -1973,6 +1973,35 @@ impl OffsetExecutive {
         Err(Failure::new(OP, reason).into_error())
     }
 
+    /// Not upstream (solidcraft#26414): whether the offset of `faceuse`'s face is proved to
+    /// meet the round on `edge` only where the edge and the face are one point of the body.
+    ///
+    /// The offset's points are `a + s |d| n(a)` over the face, and the round's are at
+    /// distance `|d|` from a point `b` of the edge. Where `s (b - a) . n(a) <= eta` all over
+    /// both (`query::tangent_side::edge_behind_tangent_planes`: the edge behind every
+    /// tangent plane of the face), a common point has `|a - b|^2 <= 2 |d| eta`. With that
+    /// within the body's tolerance squared, the two surfaces have no curve in common,
+    /// wherever else the edge's face runs: their pair needs no intersection. Otherwise
+    /// nothing is proved (a face that comes back in front of the first, a concave one) and
+    /// the pair is intersected.
+    fn offset_clears_edge_round(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        faceuse: FaceuseId,
+        edge: EdgeId,
+    ) -> Result<bool> {
+        use crate::query::tangent_side::{edge_behind_tangent_planes, Behind};
+        let outward = (self.offset_distance >= 0.0) != self.inset();
+        let tol = original.tolerance();
+        // `2 |d| eta <= tol^2`
+        let want = tol * tol / (2.0 * self.offset_distance.abs());
+        Ok(matches!(
+            edge_behind_tangent_planes(kernel, original, faceuse, edge, outward, want)?,
+            Behind::Proved { .. }
+        ))
+    }
+
     /// The geometry creator this executive's scalars stand for
     /// (`m_rGeometryCreation`), with its angular tolerance.
     fn geometry_creator(&self) -> OffsetGeometryCreation {
@@ -2606,14 +2635,23 @@ impl OffsetExecutive {
                                     // (not upstream, solidcraft#26414) at an end of a smooth
                                     // seam where no vertex face is built, this offset meets
                                     // the edge faces of the face across the seam only at
-                                    // that end: no curve to find
+                                    // that end, where that is proved
+                                    // (`offset_clears_edge_round`): no curve to find
                                     let across = input_faceuse_face(original, radial_faceuse)?;
                                     for v in [start, end].into_iter().flatten() {
                                         if self.vertex_to_faces.second(v).is_some() {
                                             continue;
                                         }
                                         for other in vertex::edges(original, v, Some(across))? {
-                                            for edge_face in self.edge_to_faces.seconds(other) {
+                                            let edge_faces = self.edge_to_faces.seconds(other);
+                                            if edge_faces.is_empty()
+                                                || !self.offset_clears_edge_round(
+                                                    kernel, original, faceuse, other,
+                                                )?
+                                            {
+                                                continue;
+                                            }
+                                            for edge_face in edge_faces {
                                                 relate_surface_pair(
                                                     result,
                                                     &mut no_ssi,

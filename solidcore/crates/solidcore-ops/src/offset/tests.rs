@@ -3574,23 +3574,28 @@ fn ellipse_perimeter(a: f64, b: f64) -> f64 {
 }
 
 /// The cylinder of height 10 on the ellipse of half-axes `a` and `b` in four exact rational
-/// quarters, so its wall is four faces meeting along four smooth seams.
-fn elliptic_cylinder(a: f64, b: f64) -> Body {
+/// quarters, so its wall is four faces meeting along four smooth seams; turned by `turn`
+/// about the z axis and moved by `shift`.
+fn elliptic_cylinder(a: f64, b: f64, turn: f64, shift: [f64; 2]) -> Body {
     let ends = [[a, 0.0], [0.0, b], [-a, 0.0], [0.0, -b]];
+    #[allow(clippy::disallowed_methods)] // a test fixture's placement, not ops geometry
+    let placed = |x: f64, y: f64, w: f64| {
+        [
+            x * turn.cos() - y * turn.sin() + shift[0],
+            x * turn.sin() + y * turn.cos() + shift[1],
+            0.0,
+            w,
+        ]
+    };
     let profile: Vec<_> = (0..4)
         .map(|i| {
             let (p, q) = (ends[i], ends[(i + 1) % 4]);
             crate::sweep::Curve::Nurbs {
                 degree: 2,
                 points: vec![
-                    [p[0], p[1], 0.0, 1.0],
-                    [
-                        p[0] + q[0],
-                        p[1] + q[1],
-                        0.0,
-                        std::f64::consts::FRAC_1_SQRT_2,
-                    ],
-                    [q[0], q[1], 0.0, 1.0],
+                    placed(p[0], p[1], 1.0),
+                    placed(p[0] + q[0], p[1] + q[1], std::f64::consts::FRAC_1_SQRT_2),
+                    placed(q[0], q[1], 1.0),
                 ],
                 knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             }
@@ -3609,22 +3614,30 @@ fn elliptic_cylinder(a: f64, b: f64) -> Body {
 
 /// solidcraft#26414: a quarter wall's offset and the round of the next quarter's rim meet
 /// only at the end of the smooth seam between the quarters, where no corner face is built,
-/// so the merge does not intersect them: 16 pairs fewer for the ellipse and for the circle
-/// (they found no curve, at about 66 ms each on the ellipse). The grown body is the
-/// cylinder's parallel body, by Steiner's formula with area `A`, perimeter `P`, height `h`:
+/// and that is proved (the rim lies behind every tangent plane of the wall,
+/// `query::tangent_side`), so the merge does not intersect them: 16 pairs fewer (4 seams, 2
+/// ends, 2 sides; they found no curve, at about 66 ms each on the ellipse), 34 to 18 for the
+/// ellipse and 38 to 22 for the circle, and 24 to 8 for the ellipse turned and moved off the
+/// axes, where the quarters are tangent only to rounding. The grown body is the cylinder's
+/// parallel body, by Steiner's formula with area `A`, perimeter `P`, height `h`:
 /// `h (A + P d + pi d^2) + 2 (A d + P pi d^2 / 4 + 2 pi d^3 / 3)`, met to the body's
 /// tolerance over its area (the ellipse's offset walls are fitted to it).
 #[test]
 fn a_rounded_offset_of_an_elliptic_cylinder_skips_the_faces_meeting_at_its_seam_ends() {
     all_fixes();
     let (h, d) = (10.0, 1.0);
-    for (a, b, pairs) in [(10.0, 2.0, 18), (2.0, 2.0, 22)] {
-        let body = elliptic_cylinder(a, b);
+    for (a, b, turn, shift, pairs) in [
+        (10.0, 2.0, 0.0, [0.0, 0.0], 18),
+        (2.0, 2.0, 0.0, [0.0, 0.0], 22),
+        (10.0, 2.0, 0.3, [30.0, -11.0], 8),
+        (1000.0, 200.0, 0.7, [70.0, -25.9], 8),
+    ] {
+        let body = elliptic_cylinder(a, b, turn, shift);
         let (r, n) = session::counted(solidcore::kernel::WorkCounters::face_intersections, || {
             offset_solid(&body, d, true)
         });
         r.unwrap();
-        assert_eq!(n, pairs, "{a} {b}");
+        assert_eq!(n, pairs, "{a} {b} {turn}");
         assert!(body.is_manifold_solid().unwrap());
         assert_eq!(body.check(crate::CheckLevel::All).unwrap().failures, 0);
         let (area, p) = (PI * a * b, ellipse_perimeter(a, b));
@@ -3633,7 +3646,7 @@ fn a_rounded_offset_of_an_elliptic_cylinder_skips_the_faces_meeting_at_its_seam_
         let bound = body.tolerance().unwrap() * body.area(1e-8).unwrap();
         assert!(
             (volume(&body) - want).abs() < bound,
-            "{a} {b}: {} {want} {bound}",
+            "{a} {b} {turn}: {} {want} {bound}",
             volume(&body)
         );
     }
@@ -3686,19 +3699,26 @@ fn keyhole_block(w: f64) -> Body {
     .unwrap()
 }
 
-/// solidcraft#26414: the faces related at a smooth seam's end are not intersected anywhere,
-/// so a face across the seam that returns near the first wall must not give a wrong body.
-/// With the neck wider than twice the offset the offsets stay apart and the grown block is
-/// a sound solid; with the neck narrower (1.5 against 2) they overlap, and the result is a
-/// sound solid or a refusal that leaves the block as it was, as before this relation.
+/// solidcraft#26414: faces related at a smooth seam's end are not intersected anywhere, so a
+/// face across the seam that returns near the first wall must not be related to it. It is
+/// not: the spline wall's rim comes back in front of the neck wall's plane, and the neck
+/// wall's rim is in front of the bulb's tangent planes, so nothing is proved and every pair
+/// is intersected, 59 as on main. With the neck wider than twice the offset the offsets
+/// stay apart and the grown block is a sound solid; with the neck narrower (1.5 against 2)
+/// they overlap, and the result is a sound solid or a refusal that leaves the block as it
+/// was.
 #[test]
 fn a_rounded_offset_with_a_wall_returning_near_its_smooth_seam_is_sound_or_refused() {
     all_fixes();
     for (w, d, apart) in [(1.5, 1.0, true), (0.75, 0.3, true), (0.75, 1.0, false)] {
         let body = keyhole_block(w);
         let before = volume(&body);
-        match offset_solid(&body, d, true) {
+        let (r, n) = session::counted(solidcore::kernel::WorkCounters::face_intersections, || {
+            offset_solid(&body, d, true)
+        });
+        match r {
             Ok(()) => {
+                assert_eq!(n, 59, "{w} {d}");
                 assert!(volume(&body) > before, "{w} {d}");
             }
             Err(e) => {
