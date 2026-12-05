@@ -1801,7 +1801,7 @@ pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch>
 /// # Errors
 ///
 /// Those of [`stitch_into_solid`].
-pub(crate) fn stitch_into_solid_with(
+pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
@@ -1890,7 +1890,7 @@ pub fn stitch_into_shell(
 /// # Errors
 ///
 /// Those of [`stitch_into_shell`].
-pub(crate) fn stitch_into_shell_with(
+pub fn stitch_into_shell_with(
     k: &mut Kernel,
     b: &mut Brep,
     shell_is_well_formed: bool,
@@ -1993,7 +1993,7 @@ pub(super) fn delete_face(
 /// `SmBrep::FindAndSetInfiniteRegion(pOptShellToTest, eVoidSettingFlag, pOptBrepBBox)`
 /// (upstream defaults `NULL`, `SM_VS_INFINITEREGION_SWAP`, `NULL`), on a fresh
 /// [`crate::query::brep::BrepQuery`] of the B-rep.
-pub(crate) fn find_and_set_infinite_region(
+pub fn find_and_set_infinite_region(
     k: &mut Kernel,
     b: &mut Brep,
     shell_to_test: Option<ShellId>,

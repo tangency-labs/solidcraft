@@ -158,7 +158,7 @@ pub fn plane_of(k: &Kernel, surface: &Surface) -> Result<Option<(Point3, Vec3)>>
 }
 
 /// The plane of a cliff, with the normal facing the body's exterior.
-pub(crate) fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
+pub fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
     let missing = |input| SolidError::blend(OP, BlendFailure::CliffInputMissing { face: f, input });
     let surface = face::p2::surface(body, f)?.ok_or_else(|| missing(CliffInput::Surface))?;
     let (origin, normal) = plane_of(k, surface)?.ok_or_else(|| missing(CliffInput::Plane))?;
@@ -441,7 +441,7 @@ pub struct LoopCurve {
 /// `sm_Extension`: a support face continued to the rails that run past its foot into the
 /// material: the loop on its plane and the face's edges along that loop.
 #[derive(Debug, Clone)]
-pub(crate) struct Extension {
+pub struct Extension {
     /// A point of the face's plane.
     pub at: Point3,
     /// The plane's unit normal.
@@ -758,7 +758,7 @@ fn plane_axes(normal: Vec3) -> Result<(Vec3, Vec3)> {
 /// A kept rail of the sheet that lies on the face [`extend`] continues: its curve over its
 /// interval ([`edge_curve`]) and its start and end vertices in the sheet.
 #[derive(Debug, Clone)]
-pub(crate) struct Rail {
+pub struct Rail {
     /// The rail's curve over its edge's interval.
     pub curve: Curve,
     /// Its start vertex in the sheet.
@@ -773,7 +773,7 @@ pub(crate) struct Rail {
 
 /// What [`extend`] makes of one face.
 #[derive(Debug)]
-pub(crate) enum ExtendOutcome {
+pub enum ExtendOutcome {
     /// The extensions (none when no rail runs off the face into the material).
     Extended(Vec<Extension>),
     /// Not an extension this builds: the fork's `rcWhy`.
@@ -808,7 +808,7 @@ struct Way {
 /// rails that lie on the face (`edge_on_surface`), so no caller hands it the rail off the
 /// plane its tangent Defect names.
 #[allow(clippy::too_many_lines)] // one fork routine
-pub(crate) fn extend(
+pub fn extend(
     k: &Kernel,
     target: &mut Brep,
     f: FaceId,
@@ -1356,7 +1356,7 @@ fn takes_off(
 /// # Errors
 /// A [`BlendFailure::Defect`] for an empty loop or a zero axis; those of
 /// `MakeFaceWithCurves`.
-pub(crate) fn make_extension_face(
+pub fn make_extension_face(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,

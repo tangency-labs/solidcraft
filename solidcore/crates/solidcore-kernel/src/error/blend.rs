@@ -51,8 +51,7 @@ use super::{
     SM_ERR_INVALID_INPUT, SM_ERR_NOT_CONVERGING, SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_NULL_POINTER,
     SM_ERR_OUTSIDE_OF_DOMAIN,
 };
-use crate::blend::fillet_executive::NoRoomReason;
-use crate::blend::fillet_geom::p1::FilStatus;
+use crate::blend::ids::FilStatus;
 
 mod band;
 mod cliff;
@@ -66,6 +65,7 @@ mod law_corner;
 mod no_room;
 mod overflow;
 mod rational;
+mod refusal;
 mod removal;
 mod rib;
 mod section;
@@ -89,12 +89,13 @@ pub use ease::EaseStop;
 pub use input::BlendInput;
 pub use keep::KeepStop;
 pub use law_corner::LawCornerSearch;
-pub use no_room::no_room_class;
+pub use no_room::{no_room_class, FitKind, FitSize, NoRoomReason};
 pub use overflow::OverflowDrop;
 pub use overflow::OverflowInput;
 pub use rational::NodalArc;
 pub use rational::SectionShape;
 pub use rational::WeightStep;
+pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 pub use removal::removal_class;
 pub use removal::RemovalInput;
 pub use removal::RemovalRefusal;
@@ -227,11 +228,11 @@ pub enum BlendFailure {
     ChamferFaceNotOfEdge,
     /// The chamfer size given for an edge is not one it can take: a distance, chord or angle
     /// that is not finite and positive, setbacks at the edge's wedge that are not finite and
-    /// positive (an angle so small the second underflows to 0), distances that fold at the
-    /// wedge (each must be more than the other's cosine of it), any size where the edge's
+    /// positive (an angle so small the second underflows to 0), offsets that overflow,
+    /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
     /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
-    /// is [`crate::blend::blend_refusal::BlendRefusal::ChamferAngleTooLarge`] instead. A
+    /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
     ChamferSizeInvalid,
@@ -280,6 +281,12 @@ pub enum BlendFailure {
         /// The crossings found.
         crossings: usize,
     },
+    /// The step of the fillet executive that computes a corner's edges failed ("Fillet Corner
+    /// Error: Corner Edge Computation Failure" in its error info): [`Self::ExecutiveStepFailed`]
+    /// of that step, named apart so a caller can tell it by its kind
+    /// ([`ErrorKind::CornerEdgesNotComputed`]), neither a defect nor a refusal on its own, so
+    /// the kept cause decides; status `SM_ERR`.
+    CornerEdgesNotComputed,
     /// A fillet corner step is given a corner, or a pseudo-B-rep, that is not as the corner
     /// topology makes it: `input` names what it lacks or holds otherwise, `entity` the
     /// entity it is about (of the pseudo-B-rep, of the target body, or the corner's vertex)
@@ -580,9 +587,9 @@ pub enum BlendFailure {
     /// Neither end vertex of a fillet-by-fillet edge was placed: their calculations returned
     /// leaving the statuses `start` and `end`. The class is theirs
     /// ([`unplaced_ends_class`]): a rail that meets no side edge use
-    /// ([`crate::blend::fillet_geom::p1::FilStatus::NoIntRailEu`]) is an empty search, a
+    /// ([`crate::blend::ids::FilStatus::NoIntRailEu`]) is an empty search, a
     /// solver that did not converge
-    /// ([`crate::blend::fillet_geom::p1::FilStatus::SolverNotConverge`]) is not converged,
+    /// ([`crate::blend::ids::FilStatus::SolverNotConverge`]) is not converged,
     /// and any other status is a defect. Status `SM_ERR`.
     FilletXFilletEndsUnplaced {
         /// The start vertex's status.
@@ -946,7 +953,7 @@ pub enum BlendFailure {
         /// The edge's index in the edges given.
         index: usize,
         /// The radius type given.
-        kind: crate::blend::fillet_solver::p1::FilletSolverType,
+        kind: crate::blend::ids::FilletSolverType,
     },
     /// The local solve of the crossing of two solvers' rails on the face `face` stopped
     /// without finding it. The solve reports neither its residual nor its iterations, so the
@@ -970,6 +977,17 @@ pub enum BlendFailure {
     /// or a refusal (a drop that found no point is a [`BlendFailure::Defect`]). A failed
     /// stage ([`ErrorKind::Failed`]); status `SM_ERR`.
     RailEndNotDropped,
+    /// Not upstream (solidcraft#25137): where the blend's corners at its two ends cut its rail
+    /// back, the rail's ends pass each other along it by `overlap` (a length): the corners take
+    /// the whole of the rail, so the blend is larger than its edge allows. The executive refuses
+    /// it as no room (`NoRoomReason::CornersTakeWholeEdge`), with the largest size that fits
+    /// where that follows from the corners. ([`ErrorKind::CornersTakeWholeEdge`]); status
+    /// `SM_ERR_INVALID_INPUT`, the status of the negative interval upstream's trim makes there
+    /// (`SetMinMax`), so the goldens read the status upstream returns.
+    RailEndsCross {
+        /// How far the ends pass each other, along the rail.
+        overlap: f64,
+    },
     /// The rail's curve does not cross the end face's surface (its extension, or an end
     /// cap's plane) within `tolerance`, the solver's approximation tolerance: the rail end
     /// at a mixed-convexity end has no crossing. An empty search ([`ErrorKind::NotFound`]);
@@ -1226,10 +1244,11 @@ pub enum BlendFailure {
         tolerance: f64,
     },
     /// The support face `face` at an end of a four-face bevel whose two side-edge rail
-    /// crossings both split is not planar: the split end is cut by the plane through the
-    /// corner, its side edge and the remaining rail's end, which stays on the support only
-    /// where the support is that plane. No other construction is built for the split end. A
-    /// refusal no size decides ([`ErrorKind::SplitEndNotPlanar`]); status `SM_ERR`.
+    /// crossings both split is curved, and an end of the side edge lies off it. A split end
+    /// on a planar support is cut by the plane through the corner, and one on a curved
+    /// support by that face's own surface, which holds the side curve only where both of
+    /// the edge's ends lie on the face. A refusal no size decides
+    /// ([`ErrorKind::SplitEndNotPlanar`]); status `SM_ERR`.
     SplitEndSupportNotPlanar {
         /// The body's support face at the split end.
         face: crate::topology::FaceId,
@@ -1244,7 +1263,7 @@ pub enum BlendFailure {
     /// ([`ErrorKind::Unsupported`]); status `SM_ERR`.
     SqueezeEndNotRailEdgeuse {
         /// The type of the vertex the squeeze would delete.
-        vertex_type: crate::blend::fillet_geom::p1::FilletVertexType,
+        vertex_type: crate::blend::ids::FilletVertexType,
     },
     /// A surface/surface intersection asked for the curve that leaves its start along the
     /// heading it was given (`SrfSrfOptions::closed_by_start_direction`) found curves
@@ -1387,7 +1406,7 @@ pub enum BlendFailure {
     /// caller's arguments ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`
     /// (upstream dereferences the list).
     VariableRadiusLawsNotGiven,
-    /// A weld bead the kernel does not build yet (#15129, `solidcraft_features_weld::weld_bead`), for
+    /// A weld bead the kernel does not build yet (#15129, `solidcore_blend::blend::weld_bead`), for
     /// the gap named: not a fact of the geometry and not a defect, so no size is named. Its
     /// class is [`ErrorKind::Unsupported`]. Not upstream.
     /// Status `SM_ERR`.
@@ -1450,6 +1469,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => SM_ERR,
             Self::CornerCurvesDoNotMeet => SM_ERR,
             Self::CornerCurvesMeetMoreThanOnce { .. } => SM_ERR,
+            Self::CornerEdgesNotComputed => SM_ERR,
             Self::CornerInputInvalid { input, .. } => input.upstream_status(),
             Self::CornerPatchFaceNotFound { .. } => SM_ERR_NULL_POINTER,
             Self::CornerPatchNotMade(miss) => miss.upstream_status(),
@@ -1544,6 +1564,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => SM_ERR,
             Self::RailEndMissesSideEdge { .. } => SM_ERR,
             Self::RailEndNotDropped => SM_ERR,
+            Self::RailEndsCross { .. } => SM_ERR_INVALID_INPUT,
             Self::RailMissesEndSurface { .. } => SM_ERR,
             Self::RailNotBlending { .. } => SM_ERR,
             Self::RationalRoundOutOfTolerance { .. } => SM_ERR,
@@ -1628,6 +1649,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
             Self::CornerCurvesDoNotMeet => ErrorKind::NotFound,
             Self::CornerCurvesMeetMoreThanOnce { .. } => ErrorKind::Unsupported,
+            Self::CornerEdgesNotComputed => ErrorKind::CornerEdgesNotComputed,
             Self::CornerInputInvalid { .. } => ErrorKind::InvalidInput,
             Self::CornerPatchFaceNotFound { .. } => ErrorKind::NotFound,
             Self::CornerPatchNotMade(miss) => miss.class(),
@@ -1723,6 +1745,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => ErrorKind::NotConverged,
             Self::RailEndMissesSideEdge { .. } => ErrorKind::NotFound,
             Self::RailEndNotDropped => ErrorKind::Failed,
+            Self::RailEndsCross { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::RailMissesEndSurface { .. } => ErrorKind::NotFound,
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
@@ -1819,6 +1842,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => true,
             Self::CornerCurvesDoNotMeet => true,
             Self::CornerCurvesMeetMoreThanOnce { .. } => true,
+            Self::CornerEdgesNotComputed => true,
             Self::CornerInputInvalid { .. } => true,
             Self::CornerPatchFaceNotFound { .. } => true,
             Self::CornerPatchNotMade(_) => true,
@@ -1913,6 +1937,7 @@ impl BlendFailure {
             Self::RailCrossingNotConverged { .. } => true,
             Self::RailEndMissesSideEdge { .. } => true,
             Self::RailEndNotDropped => true,
+            Self::RailEndsCross { .. } => true,
             Self::RailMissesEndSurface { .. } => true,
             Self::RailNotBlending { .. } => true,
             Self::RationalRoundOutOfTolerance { .. } => true,
@@ -2033,7 +2058,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, distances that do not fold, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2062,6 +2087,12 @@ impl core::fmt::Display for BlendFailure {
             Self::CornerCurvesMeetMoreThanOnce { crossings } => write!(
                 f,
                 "{}: the corner's two intersection curves cross {crossings} times, not once",
+                self.class()
+            ),
+            Self::CornerEdgesNotComputed => write!(
+                f,
+                "{}: the fillet executive could not compute the edges of a corner (the error info \
+                 says which)",
                 self.class()
             ),
             Self::CornerInputInvalid { input, .. } => {
@@ -2478,6 +2509,11 @@ impl core::fmt::Display for BlendFailure {
                 "{}: the drop of a processed end vertex onto its rail failed",
                 self.class()
             ),
+            Self::RailEndsCross { overlap } => write!(
+                f,
+                "{}: where the corners cut the rail back, its ends pass each other by {overlap}",
+                self.class()
+            ),
             Self::RailMissesEndSurface { tolerance } => write!(
                 f,
                 "{}: the rail does not cross the end face's surface within {tolerance}",
@@ -2650,7 +2686,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::SplitEndSupportNotPlanar { face } => write!(
                 f,
-                "{}: the support face {face:?} at the bevel's split end is not planar: the split end is cut by a plane, which stays on a planar support only",
+                "{}: the support face {face:?} at the bevel's split end is curved and an end of the side edge lies off it, so neither a plane nor that face's surface holds the split end's side curve",
                 self.class()
             ),
             Self::SplitFaceNotGiven => write!(
@@ -2813,21 +2849,17 @@ impl crate::SolidError {
     /// `entity` (where the bare status it replaces named one).
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_at(
-        operation: &'static str,
-        failure: BlendFailure,
-        entity: EntityRef,
-    ) -> Self {
+    pub fn blend_at(operation: &'static str, failure: BlendFailure, entity: EntityRef) -> Self {
         Failure::new(operation, failure).at(entity).into_error()
     }
 
     /// [`crate::SolidError::Failed`] for a blend routine that could not continue, as the
     /// phrase says, with status [`SM_ERR`] (upstream `return SE(SM_ERR)`): a phrase
     /// cause. Only tests build it now: no site in the kernel keeps the phrase.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_failed(operation: &'static str, what: &'static str) -> Self {
+    pub fn blend_failed(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::Failed(what))
     }
 
@@ -2835,10 +2867,10 @@ impl crate::SolidError {
     /// as the phrase says, with status [`SM_ERR_NULL_POINTER`] (upstream `NER(ptr)` on a
     /// `NULL` pointer): a phrase cause. Only tests build it now: no site in the kernel
     /// keeps the phrase (#19829).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_missing(operation: &'static str, what: &'static str) -> Self {
+    pub fn blend_missing(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::Missing(what))
     }
 
@@ -2846,7 +2878,7 @@ impl crate::SolidError {
     /// not there ([`BlendFailure::BandInputMissing`]), with status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_band_input_missing(operation: &'static str, input: BandInput) -> Self {
+    pub fn blend_band_input_missing(operation: &'static str, input: BandInput) -> Self {
         Self::blend(operation, BlendFailure::BandInputMissing(input))
     }
 
@@ -2854,10 +2886,7 @@ impl crate::SolidError {
     /// there ([`BlendFailure::CrossingInputMissing`]), with status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_crossing_input_missing(
-        operation: &'static str,
-        input: CrossingInput,
-    ) -> Self {
+    pub fn blend_crossing_input_missing(operation: &'static str, input: CrossingInput) -> Self {
         Self::blend(operation, BlendFailure::CrossingInputMissing(input))
     }
 
@@ -2875,7 +2904,7 @@ impl crate::SolidError {
     /// with the cause's status.
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_solver(operation: &'static str, failure: SolverFailure) -> Self {
+    pub fn blend_solver(operation: &'static str, failure: SolverFailure) -> Self {
         Self::blend(operation, BlendFailure::Solver(failure))
     }
 
@@ -2884,7 +2913,7 @@ impl crate::SolidError {
     /// with `why`, keeping the status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_null_defect(operation: &'static str, why: &'static str) -> Self {
+    pub fn blend_null_defect(operation: &'static str, why: &'static str) -> Self {
         Failure::new(operation, BlendFailure::Defect { why })
             .with_status(SM_ERR_NULL_POINTER)
             .into_error()
@@ -2907,7 +2936,7 @@ impl crate::SolidError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::fillet_exact::BlendSpine;
+    use crate::blend::fillet_exact::class::BlendSpine;
     use crate::SolidError;
 
     /// The phrase causes that took their class from their status have it whatever status
@@ -3021,44 +3050,9 @@ mod tests {
         assert_eq!(SolidError::sm_err("blend::op").blend_failure(), None);
     }
 
-    fn target_edge(i: u32) -> crate::error::TargetEdge {
-        use crate::blend::fillet_classification::FilletBody;
-        use crate::blend::fillet_executive::session::FilletObject;
-        let object = FilletObject::Topology(
-            FilletBody::Target,
-            EntityRef::Edge(crate::topology::EdgeId::from_index(i)),
-        );
-        crate::error::TargetEdge::of_fillet_object(&object).unwrap()
-    }
-
-    #[test]
-    fn only_topology_of_the_target_body_is_a_site() {
-        use crate::blend::fillet_classification::FilletBody;
-        use crate::blend::fillet_executive::session::FilletObject;
-        use crate::error::{TargetEdge, TargetFace, TargetVertex};
-        let e = EntityRef::Edge(crate::topology::EdgeId::from_index(3));
-        let f = EntityRef::Face(crate::topology::FaceId::from_index(5));
-        let v = EntityRef::Vertex(crate::topology::VertexId::from_index(7));
-        let t = |entity| FilletObject::Topology(FilletBody::Target, entity);
-        assert_eq!(target_edge(3).id().index(), 3);
-        assert_eq!(TargetFace::of_fillet_object(&t(f)).unwrap().id().index(), 5);
-        assert_eq!(
-            TargetVertex::of_fillet_object(&t(v)).unwrap().id().index(),
-            7
-        );
-        assert_eq!(TargetEdge::of_fillet_object(&t(f)), None);
-        for body in [FilletBody::Pseudo, FilletBody::SecondBase] {
-            assert_eq!(
-                TargetEdge::of_fillet_object(&FilletObject::Topology(body, e)),
-                None
-            );
-        }
-        assert_eq!(TargetEdge::of_fillet_object(&FilletObject::Executive), None);
-    }
-
     #[test]
     fn the_class_is_derived_from_the_cause() {
-        use crate::blend::fillet_executive::NoRoomReason as R;
+        use crate::error::blend::NoRoomReason as R;
         let cases = [
             (
                 BlendFailure::NoRoom(R::BallDoesNotFit),
@@ -3457,6 +3451,12 @@ mod tests {
             (R::NotOneTangentChain, ErrorKind::NotARemovableFillet),
             (R::OppositeEdgeNotTangent, ErrorKind::NotARemovableFillet),
             (R::NoTangentEdge, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesAmbiguous, ErrorKind::NotARemovableFillet),
+            (R::ChamferSidesUndecided, ErrorKind::NotARemovableFillet),
+            (
+                R::ChamferNeighboursNotCoaxial,
+                ErrorKind::NotARemovableFillet,
+            ),
             (R::EdgeWithoutTwoVertices, ErrorKind::NotARemovableFillet),
             (R::EdgeNotBetweenTwoFaces, ErrorKind::NotARemovableFillet),
             (R::TangentFaceNotBSpline, ErrorKind::NotARemovableFillet),
@@ -3497,8 +3497,8 @@ mod tests {
         let shapes = [
             (S::MoreThanFourEdges, SM_ERR),
             (S::BlendedEdgeOffRing, SM_ERR),
-            (S::AdjacentBlendedEdges, SM_ERR),
             (S::RingEdgesShareNoFace, SM_ERR_NULL_POINTER),
+            (S::RingFaceRepeated, SM_ERR),
             (S::BevelNotOfThreeEdges, SM_ERR),
             (S::NoConvexSideEdge, SM_ERR_NULL_POINTER),
             (S::RingEdgeOffClosedBlendFaces, SM_ERR),
@@ -3649,7 +3649,7 @@ mod tests {
     /// defect, with the status of the site it replaces and the entity it names.
     #[test]
     fn a_corner_input_invalid_is_invalid_input_with_its_sites_status() {
-        use crate::blend::fillet_corner::p3::FilletCornerKind;
+        use crate::blend::ids::FilletCornerKind;
         use CornerInput as I;
         let inputs = [
             (
@@ -3785,68 +3785,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn typed_causes_are_worded_from_their_numbers() {
-        use crate::blend::fillet_executive::NoRoomReason as R;
-        let station = SolidError::blend(
-            "blend::op",
-            BlendFailure::StationDidNotConverge {
-                s: 0.42,
-                residual: Some(3e-6),
-                tolerance: 1e-9,
-                step: Some(0.0001),
-                iterations: Some(50),
-            },
-        );
-        assert_eq!(
-            station.to_string(),
-            "blend::op: station_did_not_converge: the station at s = 0.42 did not converge: residual 0.000003 > 0.000000001 after 50 iterations (last step 0.0001)"
-        );
-        // a solve that reports only whether it converged (#15256's skin check)
-        let unreported = SolidError::blend(
-            "blend::op",
-            BlendFailure::StationDidNotConverge {
-                s: 0.5,
-                residual: None,
-                tolerance: 1e-9,
-                step: None,
-                iterations: None,
-            },
-        );
-        assert_eq!(
-            unreported.to_string(),
-            "blend::op: station_did_not_converge: the station at s = 0.5 did not converge: residual unreported > 0.000000001 after unreported iterations (last step unreported)"
-        );
-        assert_eq!(
-            SolidError::blend("blend::op", BlendFailure::NoRoom(R::OverflowWithRollover))
-                .to_string(),
-            "blend::op: cliff_overflow_refused: OverflowWithRollover"
-        );
-        assert_eq!(
-            SolidError::blend("blend::op", BlendFailure::TrimLoopOpen).to_string(),
-            "blend::op: trim_leaks: the trim loop is open"
-        );
-        assert_eq!(
-            SolidError::blend("blend::op", BlendFailure::StageFailed).to_string(),
-            "blend::op: stage_failed"
-        );
-        // the site and the fit, when known, follow the cause
-        let sited = Failure::new("blend::op", BlendFailure::NoRoom(R::BallDoesNotFit))
-            .or_at(crate::error::Site::edge(target_edge(4)))
-            .with_fit(crate::error::Fit::new(
-                2.5,
-                crate::error::FitMeasure::Radius,
-                Some(target_edge(4)),
-            ))
-            .into_error();
-        assert_eq!(
-            sited.to_string(),
-            "blend::op: ball_does_not_fit: BallDoesNotFit at edge 4; the radius that builds is 2.5"
-        );
-        assert_eq!(sited.fit().map(|f| f.size), Some(2.5));
-        assert!(sited.sized());
-    }
-
     /// One of each cause the fillet geometry's `p2.rs` names (TE-B-02, #19810).
     fn fillet_geom_p2_causes() -> [BlendFailure; 16] {
         let face = crate::topology::FaceId::from_index(3);
@@ -3884,7 +3822,7 @@ mod tests {
     /// a defect or a refusal.
     #[test]
     fn the_fillet_geometry_p2_solver_causes_are_the_callers_input() {
-        let fillet_geom = crate::blend::fillet_geom::p1::FilletGeomId(2);
+        let fillet_geom = crate::blend::ids::FilletGeomId(2);
         let cases = [
             (
                 SolverFailure::EdgeUseWithoutFace,
@@ -4441,7 +4379,7 @@ mod tests {
         );
         assert_named_cause(
             BlendFailure::SqueezeEndNotRailEdgeuse {
-                vertex_type: crate::blend::fillet_geom::p1::FilletVertexType::Mate,
+                vertex_type: crate::blend::ids::FilletVertexType::Mate,
             },
             ErrorKind::Unsupported,
             SM_ERR,
@@ -4604,6 +4542,35 @@ mod tests {
                 CornerStep::CommonFaceNotPlanar,
                 ErrorKind::NotWithinTolerance,
             ),
+            (
+                CornerStep::EndFaceMitreCreaseEndNotFound,
+                ErrorKind::NotFound,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseEndOffEndFace,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreCreaseLeavesRound,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreEdgesTurnBack,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailMissesSideEdge,
+                ErrorKind::Unsupported,
+            ),
+            (
+                CornerStep::EndFaceMitreRailsDoNotCrossAhead,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceMitreRailsRunOn, ErrorKind::Unsupported),
+            (
+                CornerStep::EndFaceMitreSideEdgeOtherConvexity,
+                ErrorKind::Unsupported,
+            ),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -4720,7 +4687,7 @@ mod tests {
 
     #[test]
     fn the_stage_error_is_the_source_and_the_classes_follow_the_cause_chain() {
-        use crate::blend::fillet_executive::NoRoomReason as R;
+        use crate::error::blend::NoRoomReason as R;
         use std::error::Error as _;
         let refusal = SolidError::blend("blend::stage", BlendFailure::NoRoom(R::BandsOverlap));
         let collapsed = Failure::new("blend::op", BlendFailure::Failed("the stage failed"))
@@ -4751,55 +4718,6 @@ mod tests {
             collapsed.to_string(),
             "blend::op: the stage failed; caused by blend::stage: bands_overlap: BandsOverlap"
         );
-    }
-
-    #[test]
-    fn or_at_fills_empty_slots_and_never_changes_an_outcome() {
-        use crate::error::Site;
-        let edge = EntityRef::Edge(crate::topology::EdgeId::from_index(9));
-        let point = crate::math::Point3::new(1.0, 2.0, 3.0);
-        let at_edge = Site::edge(target_edge(1));
-        let e = SolidError::blend("blend::op", BlendFailure::StageFailed)
-            .or_at(at_edge)
-            .or_at(Site::edge(target_edge(2)).or(Site::point(point)));
-        let site = e.site().copied().unwrap();
-        assert_eq!(site.edge, Some(target_edge(1)), "a set slot is kept");
-        assert_eq!(site.at, Some(point), "an empty slot is filled");
-        assert_eq!(
-            e.to_string(),
-            "blend::op: stage_failed at edge 1, (1, 2, 3)"
-        );
-        // errors without a record are returned as they are
-        assert_eq!(
-            SolidError::sm_err("blend::op").or_at(at_edge),
-            SolidError::sm_err("blend::op")
-        );
-        // the decisions that read a failure's entity read the untyped entity, which `or_at`
-        // never writes
-        let open_base = |entity| {
-            let failure = BlendFailure::KeptFeatureLeavesBaseOpen;
-            match entity {
-                Some(at) => SolidError::blend_at("blend::feature_executive", failure, at),
-                None => SolidError::blend("blend::feature_executive", failure),
-            }
-        };
-        for entity in [None, Some(edge)] {
-            let e = open_base(entity);
-            let filled = e.clone().or_at(at_edge.or(Site::point(point)));
-            assert_eq!(filled.entity(), e.entity());
-            assert_eq!(filled.upstream_status(), e.upstream_status());
-            assert_eq!(filled.kind(), e.kind());
-            assert_eq!(
-                crate::blend::feature_executive::is_open_base_refusal(&filled),
-                crate::blend::feature_executive::is_open_base_refusal(&e)
-            );
-        }
-        assert!(crate::blend::feature_executive::is_open_base_refusal(
-            &open_base(Some(edge))
-        ));
-        assert!(!crate::blend::feature_executive::is_open_base_refusal(
-            &open_base(None)
-        ));
     }
 
     /// The blend routines describe their failures: their library code builds no bare
@@ -4915,7 +4833,7 @@ mod tests {
             (
                 BlendFailure::RadiusTypeNotForEdges {
                     index: 0,
-                    kind: crate::blend::fillet_solver::p1::FilletSolverType::SurfSurf,
+                    kind: crate::blend::ids::FilletSolverType::SurfSurf,
                 },
                 ErrorKind::InvalidInput,
                 SM_ERR_INVALID_INPUT,
@@ -4976,6 +4894,11 @@ mod tests {
             ),
             (BlendFailure::CornerRefused, ErrorKind::Failed, SM_ERR),
             (BlendFailure::ExecutiveStepFailed, ErrorKind::Failed, SM_ERR),
+            (
+                BlendFailure::CornerEdgesNotComputed,
+                ErrorKind::CornerEdgesNotComputed,
+                SM_ERR,
+            ),
         ];
         for (cause, class, status) in rows {
             assert!(!cause.is_phrase(), "{cause:?}");
@@ -5287,6 +5210,16 @@ mod tests {
                 ErrorKind::NotConverged,
                 SM_ERR,
             ),
+            (
+                RemovalStop::SharpEdgeDropStopped,
+                ErrorKind::NotConverged,
+                SM_ERR,
+            ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
+                SM_ERR,
+            ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::SideEdgeDropStopped,
@@ -5411,6 +5344,7 @@ mod tests {
     fn the_kept_feature_and_crease_trim_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
         for (stop, class) in [
+            (KeepStop::BossOnCurvedFace, ErrorKind::Unsupported),
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),
@@ -5597,6 +5531,7 @@ mod tests {
             ("blend/no_room.rs", include_str!("blend/no_room.rs")),
             ("blend/overflow.rs", include_str!("blend/overflow.rs")),
             ("blend/rational.rs", include_str!("blend/rational.rs")),
+            ("blend/refusal.rs", include_str!("blend/refusal.rs")),
             ("blend/removal.rs", include_str!("blend/removal.rs")),
             ("blend/rib.rs", include_str!("blend/rib.rs")),
             ("blend/section.rs", include_str!("blend/section.rs")),

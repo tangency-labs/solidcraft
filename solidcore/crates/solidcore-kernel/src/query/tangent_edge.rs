@@ -274,17 +274,17 @@ const MAX_SPLITS: u32 = 12;
 /// The definition's enclosure over a box can fail on a box and hold on its halves (on
 /// `circle_root`'s round, parts that mended did so within two halvings); four leaves room and
 /// caps a part at 16 such pieces.
-const MAX_UNENCLOSED_SPLITS: u32 = 4;
+pub const MAX_UNENCLOSED_SPLITS: u32 = 4;
 /// Halvings of a piece that meets a knot line, to find the cells it lies in: a crossing's
 /// piece is then 2^-48 of a pcurve span, decided by its enclosure.
-const MAX_CELL_DEPTH: u32 = 48;
+pub const MAX_CELL_DEPTH: u32 = 48;
 /// Subdivisions of one Bernstein polynomial while isolating its roots: its pieces are then
 /// 2^-48 of a pcurve span, where a root left unisolated (a pcurve touching a knot line) ends a
 /// piece there.
-pub(crate) const MAX_DEPTH: u32 = 48;
+pub const MAX_DEPTH: u32 = 48;
 /// Subdivisions one root isolation may make: a root that touches its knot line (a double
 /// root, the only kind that keeps two sign changes as the pieces shrink) costs one a level.
-pub(crate) const MAX_SUBDIVISIONS: usize = 4096;
+pub const MAX_SUBDIVISIONS: usize = 4096;
 /// Halvings of one piece [`tube_regularity`] makes before leaving it undecided: a piece is
 /// then 2^-16 of one between the pcurves' knots. A work budget (#13685).
 pub(crate) const MAX_TUBE_HALVINGS: u32 = 16;
@@ -390,10 +390,10 @@ fn basis(knots: &[f64], k: usize, p: usize, x: Ivl) -> Option<(Vec<Ivl>, Vec<Ivl
 
 /// One use of the edge: its face's net, its pcurve, the degrees of its normal along a piece,
 /// the knot lines of its net and its sense.
-struct Use {
+pub struct Use {
     eu: EdgeuseId,
     /// The face's net.
-    net: Nurbs,
+    pub net: Nurbs,
     /// Whether the net's weights are not all one value.
     rational: bool,
     /// The pcurve's NURBS form (its Bezier spans give the pieces' ends).
@@ -422,7 +422,7 @@ struct Use {
     /// Whether the face's evaluator clamps a point past its net's domain to it (`Use::uv_box`).
     clamps: bool,
     /// A procedural blend's surface, whose definition the net is measured against.
-    definition: Option<Surface>,
+    pub definition: Option<Surface>,
 }
 
 /// The distinct knots of a knot vector of degree `p` strictly inside its domain
@@ -438,7 +438,7 @@ fn knot_lines(u: &[f64], p: usize) -> Vec<f64> {
 }
 
 /// The domain `[u[p], u[len - p - 1]]` of a knot vector of degree `p`.
-fn domain(u: &[f64], p: usize) -> Option<(f64, f64)> {
+pub fn domain(u: &[f64], p: usize) -> Option<(f64, f64)> {
     let end = u.len().checked_sub(p + 1)?;
     Some((*u.get(p)?, *u.get(end)?))
 }
@@ -665,7 +665,7 @@ impl Use {
     ///
     /// At a point, where the face's point at the clamped parameters is not proved within the
     /// edge's tolerance of the net's at the pcurve's (a pcurve leaving its face's net).
-    fn uv_box(&self, t: Ivl) -> Result<Option<UvBox>> {
+    pub fn uv_box(&self, t: Ivl) -> Result<Option<UvBox>> {
         let [x, y, w] = self.pcurve(t)?;
         // over a piece, the evaluation's enclosure loses the basis' partition of unity (a
         // pcurve along a line u = c encloses u over [0, 2c] on a wide piece); the hull of the
@@ -848,7 +848,7 @@ impl Use {
     /// `T_u,u = A_uu w - A w_uu`, `T_u,v = A_uv w + A_u w_v - A_v w_u - A w_uv`,
     /// `T_v,u = A_uv w + A_v w_u - A_u w_v - A w_uv` and `T_v,v = A_vv w - A w_vv`; for
     /// constant weights `N_w = A_u x A_v`, `N_w,u = A_uu x A_v + A_u x A_uv` and `N_w,v` alike.
-    fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
+    pub fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
         let direct = self.n_w_direct(u, v)?;
         let n = &self.net;
         let (us, vs) = (
@@ -1175,11 +1175,14 @@ fn split(pts: &[[Ivl; 3]], l: Ivl, left: bool) -> Vec<[Ivl; 3]> {
 
 /// The pcurve's box over a piece or at a point, as [`Use::uv_box`] gives it.
 #[derive(Clone, Copy)]
-struct UvBox {
-    u: Ivl,
-    v: Ivl,
+pub struct UvBox {
+    /// The range of u.
+    pub u: Ivl,
+    /// The range of v.
+    pub v: Ivl,
     w: Ivl,
-    straddles: bool,
+    /// The box straddles an end of the domain.
+    pub straddles: bool,
 }
 
 /// The enclosure `x` clamped to the domain `d` as the face's evaluator clamps a parameter,
@@ -1244,7 +1247,7 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
 /// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
 /// Crate-visible for `sweep::stations`' rail crossings.
-pub(crate) fn bernstein_roots(
+pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
     hi: f64,
@@ -1309,15 +1312,17 @@ struct Node {
 }
 
 /// An edge between two face uses, ready to decide.
-struct Pair {
-    a: Use,
-    c: Use,
+pub struct Pair {
+    /// The use on one face.
+    pub a: Use,
+    /// The use on the other face.
+    pub c: Use,
     /// `D + 1`.
     nodes: usize,
     /// The Lebesgue constant of `D + 1` Chebyshev points, rounded up.
     lebesgue: f64,
     /// The pieces' ends.
-    breaks: Vec<f64>,
+    pub breaks: Vec<f64>,
     /// Points evaluated so far.
     points: usize,
 }
@@ -1383,7 +1388,7 @@ fn box_bound(p: I3, q: Ivl) -> Option<f64> {
 }
 
 /// The pieces between consecutive `breaks` of some length.
-fn pieces(breaks: &[f64]) -> Vec<(f64, f64)> {
+pub fn pieces(breaks: &[f64]) -> Vec<(f64, f64)> {
     breaks
         .windows(2)
         .filter_map(|w| match *w {
@@ -1572,7 +1577,7 @@ fn chebyshev(s0: f64, s1: f64, n: usize) -> impl Iterator<Item = f64> {
 
 impl Pair {
     /// The pair of edge `e`, its signs read; `None` for an edge not between two face uses.
-    fn of(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<Self>> {
+    pub fn of(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<Self>> {
         if !edge::is_manifold(b, e)? || eu1::edge_is_lamina(b, e)? {
             return Ok(None);
         }
@@ -1644,7 +1649,7 @@ impl Pair {
     }
 
     /// The margin over the piece `[s0, s1]`: both uses'.
-    fn margin(&self, k: &Kernel, s0: f64, s1: f64) -> Result<Margin> {
+    pub fn margin(&self, k: &Kernel, s0: f64, s1: f64) -> Result<Margin> {
         let (a, c) = (self.a.margin(k, s0, s1)?, self.c.margin(k, s0, s1)?);
         let (Margin::Bounded(a), Margin::Bounded(c)) = (a, c) else {
             // not enclosed on either side decides it; else too loose on either
@@ -1664,9 +1669,12 @@ impl Pair {
 /// piece may prove it), or not enclosed (the definition's enclosure fails there; no smaller
 /// piece helps, and the piece is undecided at once).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Margin {
+pub enum Margin {
+    /// Bounded by this value.
     Bounded(f64),
+    /// Too loose to prove over the piece; a smaller piece may prove it.
     Loose,
+    /// The definition's enclosure fails there; no smaller piece helps.
     NotEnclosed,
 }
 
@@ -1747,10 +1755,10 @@ pub fn tangent_all_along(
 
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
 #[derive(Debug, Default)]
-struct Counts {
+pub struct Counts {
     /// Parts left undecided because a blend's definition is not enclosed over them, past
     /// `MAX_UNENCLOSED_SPLITS` halvings.
-    not_enclosed: usize,
+    pub not_enclosed: usize,
     /// Points evaluated on the pieces between the pcurves' knots that hold no witness.
     points: usize,
 }
@@ -1767,7 +1775,7 @@ fn poll(k: &Kernel, since: &mut usize) -> Result<()> {
 }
 
 /// [`tangent_all_along`], counting into `counts`.
-fn decide(
+pub fn decide(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
@@ -2750,7 +2758,7 @@ pub enum TubeRegularity {
         largest: Option<f64>,
     },
     /// It is neither proved regular nor proved to fold: a piece is undecided past the budget,
-    /// or the edge has no two face uses, or its curve no NURBS form, to decide it on.
+    /// or its curve has no NURBS form to decide it on.
     NotCertified,
 }
 
@@ -2761,7 +2769,7 @@ pub enum TubeRegularity {
 /// non-zero, or a blend's arc too wide for its margin). Module docs.
 fn tube_bounds(
     cn: &NurbsCurve,
-    pair: &Pair,
+    pair: Option<&Pair>,
     sigma: Ivl,
     s: Ivl,
     margin: Option<f64>,
@@ -2783,7 +2791,7 @@ fn tube_bounds(
     // upper bound needs neither the normals nor the margin, so a piece without them keeps it,
     // with no lower bound (module docs)
     let unbounded_below = Some((f64::NEG_INFINITY, kmag.hi));
-    let Some(margin) = margin else {
+    let (Some(pair), Some(margin)) = (pair, margin) else {
         return unbounded_below;
     };
     let (Ok(fa), Ok(fc)) = (pair.a.f(s), pair.c.f(s)) else {
@@ -2859,26 +2867,33 @@ enum TubeRun {
 fn tube_run(
     k: &Kernel,
     cn: &NurbsCurve,
-    pair: &Pair,
+    pair: Option<&Pair>,
     sigma: Ivl,
     d: f64,
     regular_only: bool,
+    breaks: &[f64],
 ) -> Result<TubeRun> {
     let di = Ivl::from(d);
     let (mut folds, mut undecided, mut count) = (false, false, 0usize);
     let mut least = f64::NEG_INFINITY;
-    let mut stack: Vec<(f64, f64, u32)> = pieces(&pair.breaks)
-        .into_iter()
-        .map(|(a, z)| (a, z, 0))
-        .collect();
+    let mut stack: Vec<(f64, f64, u32)> =
+        pieces(breaks).into_iter().map(|(a, z)| (a, z, 0)).collect();
     while let Some((a, z, depth)) = stack.pop() {
+        // Initial knot spans spend the same budget as pieces introduced by halving.
+        // Any unvisited span prevents a certificate of regularity for the whole edge.
+        if count == MAX_TUBE_PIECES {
+            undecided = true;
+            break;
+        }
         if count % POLL_POINTS == 0 {
             k.check_cancelled(OP)?;
         }
         count += 1;
         // a blend's margin over the piece (module docs): none for other faces; where it is not
         // bounded only |k| bounds the piece, and where it is not enclosed no halving helps
-        let (margin, enclosed) = if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        let (margin, enclosed) = if let Some(pair) =
+            pair.filter(|p| p.a.definition.is_some() || p.c.definition.is_some())
+        {
             match pair.margin(k, a, z)? {
                 Margin::Bounded(m) => (Some(m), true),
                 Margin::Loose => (None, true),
@@ -2936,9 +2951,9 @@ fn tube_run(
 ///
 /// # Errors
 ///
-/// A cancellation; those of reading the edge and its uses. An edge not between two face uses,
-/// one whose curve has no NURBS form, or whose uses' normals cannot be read, is
-/// [`TubeRegularity::NotCertified`], not an error.
+/// A cancellation; those of reading the edge and its uses. An edge whose curve has no NURBS
+/// form is [`TubeRegularity::NotCertified`]. Without two readable face normals, only the
+/// all-directions bound `d |k| < 1` can prove regularity; otherwise it is not certified.
 pub fn tube_regularity(
     k: &Kernel,
     b: &mut Brep,
@@ -2950,25 +2965,43 @@ pub fn tube_regularity(
         return Ok(TubeRegularity::NotCertified);
     };
     let pair = match Pair::of(k, b, e) {
-        Ok(Some(p)) => p,
+        Ok(p) => p,
         Err(err) if err.is_unported_or_cancelled() => return Err(err),
-        Ok(None) | Err(_) => return Ok(TubeRegularity::NotCertified),
+        Err(_) => None,
     };
     // the pair's uses are the edge's first use and its radial, on one side of the faces: the
     // normals are turned round where `eu` is on the other side (its mate is one of them)
-    let side = if eu == pair.a.eu || eu == pair.c.eu {
-        1.0
-    } else {
-        match eu1::mate(b, eu)? {
-            Some(m) if m == pair.a.eu || m == pair.c.eu => -1.0,
-            _ => return Ok(TubeRegularity::NotCertified),
+    let side = if let Some(pair) = &pair {
+        if eu == pair.a.eu || eu == pair.c.eu {
+            1.0
+        } else {
+            match eu1::mate(b, eu)? {
+                Some(m) if m == pair.a.eu || m == pair.c.eu => -1.0,
+                _ => return Ok(TubeRegularity::NotCertified),
+            }
         }
+    } else {
+        // No arc can be read. The all-directions curvature bound is independent of sense.
+        1.0
     };
     let Some(cn) = edge_nurbs(b, e)? else {
         return Ok(TubeRegularity::NotCertified);
     };
+    let ivl = edge::interval(b, e)?;
+    let mut breaks = pair
+        .as_ref()
+        .map_or_else(|| vec![ivl.min(), ivl.max()], |p| p.breaks.clone());
+    // Curvature is piecewise rational on the edge curve's knots, independently of the
+    // pcurves' knots. Include both so the work budget is spent tightening each piece.
+    breaks.extend(
+        cn.u.iter()
+            .copied()
+            .filter(|&t| t > ivl.min() && t < ivl.max()),
+    );
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
-    let least = match tube_run(k, &cn, &pair, sigma, d, false)? {
+    let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
         TubeRun::Folds { least } => least,
@@ -2981,7 +3014,12 @@ pub fn tube_regularity(
     if upper.is_finite() && upper > 0.0 {
         for j in (1..=8).rev() {
             let r = upper * (1.0 - det::exp2(-f64::from(j)));
-            if r < d && matches!(tube_run(k, &cn, &pair, sigma, r, true)?, TubeRun::Regular) {
+            if r < d
+                && matches!(
+                    tube_run(k, &cn, pair.as_ref(), sigma, r, true, &breaks)?,
+                    TubeRun::Regular
+                )
+            {
                 largest = Some(r);
                 break;
             }
@@ -2996,7 +3034,7 @@ pub fn tube_regularity(
 /// # Errors
 ///
 /// A cancellation or an unported routine while reading it; those of reading the edge.
-fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
+pub(crate) fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
     use crate::curve::curve::CurveKind;
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
@@ -3297,6 +3335,33 @@ pub fn side_along(
 mod tests {
     use super::*;
 
+    /// A straight line has zero curvature, so every visited span certifies at radius 1.
+    /// Exactly the budget can certify the whole line; an extra initial span must remain
+    /// undecided, including in the sizing runs that ask only for regularity.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn tube_initial_spans_spend_the_piece_budget() {
+        let k = Kernel::default();
+        let cn = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        };
+        for spans in [MAX_TUBE_PIECES, MAX_TUBE_PIECES + 1] {
+            let breaks: Vec<f64> = (0..=spans).map(|i| i as f64 / spans as f64).collect();
+            for regular_only in [false, true] {
+                let result =
+                    tube_run(&k, &cn, None, Ivl::from(1.0), 1.0, regular_only, &breaks).unwrap();
+                if spans == MAX_TUBE_PIECES {
+                    assert!(matches!(result, TubeRun::Regular));
+                } else {
+                    assert!(matches!(result, TubeRun::Undecided));
+                }
+            }
+        }
+    }
+
     /// A box's edge, as a test's plain body.
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn box_edge(k: &mut Kernel) -> (Brep, EdgeId) {
@@ -3327,26 +3392,6 @@ mod tests {
         assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
     }
 
-    /// The procedural round's root edges, at kernel level, with the token already cancelled:
-    /// `Cancelled` on each.
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn a_cancelled_procedural_round_decision_returns_cancelled() {
-        let mut k = Kernel::default();
-        let (mut b, edges) = circle_root_round(&mut k);
-        let token = crate::kernel::CancelToken::new();
-        token.cancel();
-        k.set_cancel_token(token);
-        assert!(!edges.is_empty());
-        for e in edges {
-            let r = tangent_all_along(&k, &mut b, e, 0.5_f64.to_radians());
-            assert!(
-                matches!(r, Err(SolidError::Cancelled { .. })),
-                "{e:?}: {r:?}"
-            );
-        }
-    }
-
     /// A face in power-basis form (its net holds coefficients, not control points) is
     /// refused by name, not read as a control net.
     #[test]
@@ -3368,180 +3413,6 @@ mod tests {
         b.face_mut(f).unwrap().surface = Some(Surface::from(bs));
         let err = tangent_all_along(&k, &mut b, e, 0.01).unwrap_err();
         assert!(format!("{err:?}").contains("power-basis"), "{err:?}");
-    }
-
-    /// `wr698`'s `circle_root`: a plate with a pipe lying along it 4 degrees off x, sunk into it,
-    /// the root rounded r 2 by the ball's exact circle (an enclosed definition); the round's
-    /// edges along the root (not its ends, cross-sections at the plate's sides).
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn circle_root_round(k: &mut Kernel) -> (Brep, Vec<EdgeId>) {
-        use crate::blend::fillet_executive::api::fillet_edges;
-        use crate::boolean::api_brep::boolean_union;
-        use crate::geom::axis2_placement::Axis2Placement;
-        use crate::math::Point3;
-        use crate::primitive::api_primitives::{create_box, create_cylinder};
-        use crate::query::api_queries::{edge_closest_point, get_edges};
-        use crate::topology::face;
-        let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
-        let mut pipe = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
-        let phi = 4.0_f64.to_radians();
-        let place = Axis2Placement::new(
-            Point3::new(0.0, 20.0, 16.0),
-            Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
-        crate::topology::brep::p5::transform(k, &mut pipe, &place, None, false).unwrap();
-        let mut b = boolean_union(k, plate, pipe).unwrap();
-        let q = Point3::new(30.0, 29.2, 10.0);
-        let root = get_edges(&b)
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| {
-                edge_closest_point(k, &b, e, q)
-                    .ok()
-                    .map(|c| (e, c.closest.distance))
-            })
-            .filter(|&(_, d)| d <= 1.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .expect("the root edge")
-            .0;
-        fillet_edges(k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-        let rounds: Vec<_> = b
-            .faces()
-            .ids()
-            .filter(|&f| {
-                face::p2::surface(&b, f)
-                    .unwrap()
-                    .is_some_and(|s| s.procedural_blend().is_some())
-            })
-            .collect();
-        assert!(!rounds.is_empty(), "the round is a definition");
-        // the round's edges along the root, which runs along x (not its ends, cross-sections
-        // at the plate's sides, which meet those square)
-        let mut edges = Vec::new();
-        for &f in &rounds {
-            for e in face::p4::edges(&b, f, None, false, None).unwrap() {
-                let t = edge::interval(&b, e).unwrap();
-                let curve = edge::curve(&b, e).unwrap().expect("an edge curve");
-                let x = |t: f64| curve.evaluate_point(k, t).unwrap().x;
-                if (x(t.max()) - x(t.min())).abs() > 1.0 && !edges.contains(&e) {
-                    edges.push(e);
-                }
-            }
-        }
-        (b, edges)
-    }
-
-    /// `wr698`'s `circle_root` (a pipe's root on a plate rounded r 2 by the ball's exact
-    /// circle, a procedural blend whose definition is enclosed): on its edges along the root,
-    /// each piece's margin is bounded, halved where it is too loose, and both edges are
-    /// Tangent. Where the pipe's foot crosses its net's C1 quarter knot (u = 15.708,
-    /// multiplicity 2, near `s` = 87.22) the definition's feet box is taken cell by cell (the
-    /// C1-knot follow-up to tangency-labs/solidcraft#14284, a use of order 1), also where the
-    /// foot sits on the knot just outside the guesses' box and the one solve's contraction
-    /// reaches the line (tangency-labs/solidcraft#15183, edge 46 at `s` = 87.2234). Before
-    /// them, both edges were Undecided (pi, pi) at 87.04 with 3 parts not enclosed (#15005).
-    #[test]
-    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    fn a_procedural_round_s_edges_carry_its_margin() {
-        let mut k = Kernel::default();
-        let (mut b, edges) = circle_root_round(&mut k);
-        let half = 0.5_f64.to_radians();
-        // every edge measured before anything is asserted, so a failure names them all
-        let mut seen = Vec::new();
-        for e in edges {
-            let Some(pair) = Pair::of(&k, &mut b, e).unwrap() else {
-                continue;
-            };
-            if pair.a.definition.is_none() && pair.c.definition.is_none() {
-                continue;
-            }
-            let mut left = Vec::new();
-            // a piece's margin, halved where it is too loose; the definition is enclosed on
-            // every piece, the pipe's quarter knot included
-            let mut stack: Vec<(f64, f64, u32)> = pieces(&pair.breaks)
-                .into_iter()
-                .map(|(a, b)| (a, b, 0))
-                .collect();
-            while let Some((s0, s1, depth)) = stack.pop() {
-                let kind = pair.margin(&k, s0, s1).unwrap();
-                // the diagnosis, built only where a piece fails (it costs as much as a margin)
-                let why = || [&pair.a, &pair.c].map(|u| margin_why(&k, u, s0, s1));
-                match kind {
-                    Margin::Bounded(m) if m < half => assert!(m > 0.0, "{e:?} [{s0}, {s1}]: {m}"),
-                    Margin::NotEnclosed if depth >= MAX_UNENCLOSED_SPLITS => {
-                        left.push((s0, s1, why()));
-                    }
-                    // halved as the decision halves a piece (to MAX_CELL_DEPTH on the box path;
-                    // the margin falls with the part's width)
-                    _ if depth < MAX_CELL_DEPTH => {
-                        let mid = 0.5 * (s0 + s1);
-                        stack.push((s0, mid, depth + 1));
-                        stack.push((mid, s1, depth + 1));
-                    }
-                    other => panic!("{e:?} [{s0}, {s1}]: {other:?}: {:?}", why()),
-                }
-            }
-            let mut counts = Counts::default();
-            let verdict = decide(&k, &mut b, e, half, &mut counts).unwrap();
-            seen.push((e, verdict, counts.not_enclosed, left));
-        }
-        eprintln!("circle_root edges: {seen:?}");
-        let all = seen.iter().all(|(_, verdict, not_enclosed, left)| {
-            *verdict == Some(Tangency::Tangent) && *not_enclosed == 0 && left.is_empty()
-        });
-        assert!(seen.len() == 2 && all, "{seen:?}");
-    }
-
-    /// Which step of [`Use::margin`] leaves a piece's margin unbounded (a test's diagnosis).
-    fn margin_why(k: &Kernel, u: &Use, s0: f64, s1: f64) -> String {
-        let Some(def) = &u.definition else {
-            return "no definition".to_owned();
-        };
-        let bx = match u.uv_box(Ivl::new(s0, s1)) {
-            Ok(Some(bx)) => bx,
-            other => return format!("uv_box {:?}", other.map(|o| o.is_some())),
-        };
-        let n = &u.net;
-        let at = format!(
-            "box u [{}, {}] v [{}, {}] straddles {} dom {:?} {:?}",
-            bx.u.lo,
-            bx.u.hi,
-            bx.v.lo,
-            bx.v.hi,
-            bx.straddles,
-            domain(&n.u, n.p),
-            domain(&n.v, n.q)
-        );
-        let ku = span(&n.u, n.p, n.nu, bx.u.mid());
-        let kv = span(&n.v, n.q, n.nv, bx.v.mid());
-        let mut d = match gn_def_face_of(k, def) {
-            Ok(d) => d,
-            Err(e) => return format!("{at}: gn_def_face_of {e:?}"),
-        };
-        let parts = match definition_partials_over_box(
-            k, &mut d, n, ku, kv, bx.u.lo, bx.u.hi, bx.v.lo, bx.v.hi, 1,
-        ) {
-            Ok(p) => p,
-            Err(e) => return format!("{at}: partials {e:?}"),
-        };
-        let (su, sv) = (parts.at(1, 0), parts.at(0, 1));
-        let def_n = cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]);
-        match u.n_w(bx.u, bx.v) {
-            Ok(net_n) => {
-                let cos = dot(def_n, net_n) / (norm(def_n) * norm(net_n));
-                format!(
-                    "{at}: cos [{}, {}], |def_n| [{}, {}], |net_n| [{}, {}]",
-                    cos.lo,
-                    cos.hi,
-                    norm(def_n).lo,
-                    norm(def_n).hi,
-                    norm(net_n).lo,
-                    norm(net_n).hi
-                )
-            }
-            Err(e) => format!("{at}: n_w {e:?}"),
-        }
     }
 
     /// A pcurve along `u = s` (linear, and the same line as a cubic): its box over
@@ -4028,7 +3899,9 @@ mod tests {
                 acute += 1;
             }
         }
-        eprintln!("{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter");
+        eprintln!(
+            "{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter"
+        );
         // not vacuous
         assert!(
             obtuse > 1000 && between > 500 && acute > 1000 && tighter > 1000,

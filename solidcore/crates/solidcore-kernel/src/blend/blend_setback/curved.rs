@@ -83,7 +83,7 @@ use super::{
     round_jets, row_middle, second, smax, smax_usize, smin, Bern, Face, FaceKind, Fill, FillStats,
     Hom, Net, Refusal, Round, RoundJets, Tensor, GW, GX, HOM_ZERO,
 };
-use crate::blend::fillet_exact::{
+use crate::blend::fillet_exact::class::{
     classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
 use crate::error::blend::CornerStep;

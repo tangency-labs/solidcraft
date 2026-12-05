@@ -1973,7 +1973,7 @@ impl core::fmt::Display for TopologyFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a topology routine that fails with `failure`.
     #[must_use]
-    pub(crate) fn topology(operation: &'static str, failure: TopologyFailure) -> Self {
+    pub fn topology(operation: &'static str, failure: TopologyFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 
@@ -3177,5 +3177,43 @@ mod tests {
             &crate_sites(&PHRASES),
             PINNED,
         );
+    }
+
+    /// The topology and healing routines that skip a failed call decide on the error's
+    /// variant, never on whether it carries a status: their library code asks none of
+    /// `upstream_status().is_some()`, `upstream_status().is_none()`, `sm_status().is_some()`
+    /// and `sm_status().is_none()` (RFC 0024 step 2d). The one left, `find_sector`'s sector
+    /// search in `topology/brep/p6.rs`, is matched on its cause by the typed-errors
+    /// clean-up; a file at 0 loses its line.
+    #[test]
+    fn the_topology_and_heal_skips_read_no_status() {
+        use super::super::bare_scan::{library_code, library_files};
+        const ASKS: [&str; 4] = [
+            ".upstream_status().is_some()",
+            ".upstream_status().is_none()",
+            ".sm_status().is_some()",
+            ".sm_status().is_none()",
+        ];
+        #[rustfmt::skip] // one file per line, so conversions in parallel merge cleanly
+        const PINNED: &[(&str, usize)] = &[
+            ("topology/brep/p6.rs", 1),
+        ];
+        let mut found = Vec::new();
+        for (rel, text) in library_files("topology", 80)
+            .into_iter()
+            .chain(library_files("heal", 10))
+        {
+            // rustfmt may break a chain over lines
+            let code: String = library_code(&text)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let n: usize = ASKS.iter().map(|ask| code.matches(ask).count()).sum();
+            if n > 0 {
+                found.push((rel, n));
+            }
+        }
+        let pinned: Vec<(String, usize)> = PINNED.iter().map(|&(f, n)| (f.to_owned(), n)).collect();
+        assert_eq!(found, pinned, "status asks in topology and heal");
     }
 }

@@ -62,7 +62,10 @@ mod weld_tests {
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
-        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size, Some(solidcraft_geom::weld::Size::Throat(6.35)));
+        assert_eq!(
+            s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
+            Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
+        );
         assert!(s.doc.features.is_empty());
         assert!(s.model.state().bodies.is_empty());
         assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
@@ -497,6 +500,38 @@ fn extrude_a_face_where_another_body_lies_flush_on_it() {
     assert!((v - 20.0 * 20.0 * 2.0).abs() < 1e-6, "{v} {r}");
     let e = s.execute("solid.extrude", &json!({"face": [15, 5, 4], "face_body": "Nope", "distance": "2 mm"})).unwrap_err().to_string();
     assert!(e.contains("Nope"), "{e}");
+}
+
+/// A face is an extrude's whole profile, so a sketch or profiles given beside it are refused
+/// rather than dropped without a word, as Sweep refuses them; the face alone, or the sketch
+/// alone, still extrudes (a 20 × 20 top face by 2: 800; the 10 × 10 square by 3: 300).
+#[test]
+fn extrude_refuses_a_face_with_a_sketch_or_profiles() {
+    let mut s = Session::default();
+    let help = run(&mut s, "engine.describe", json!({"command": "solid.extrude"}));
+    for field in ["sketch", "profiles"] {
+        let description = help["input"]["properties"][field]["description"].as_str().unwrap();
+        assert!(description.contains("Must be omitted when `face` is given"), "{field}: {description}");
+    }
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for extra in [json!({"sketch": "S", "profiles": [0]}), json!({"sketch": "S"}), json!({"profiles": [0]})] {
+        let mut p = json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(e.contains("an extrude's profile is either a face or a sketch, not both"), "{extra}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{extra}: nothing is added");
+    }
+    let volume = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.extrude", json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new", "body_name": "F"}));
+    assert!((volume(&mut s, "F") - 800.0).abs() < 1e-6);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": "3 mm", "operation": "new", "body_name": "P"}));
+    assert!((volume(&mut s, "P") - 300.0).abs() < 1e-6);
 }
 
 #[test]
@@ -1391,6 +1426,10 @@ fn script_runs_commands() {
     assert!(s.run_script(&json!([{"command": "Nope"}])).is_err());
 }
 
+/// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
+/// with a contract alongside its own keys.
+const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];
+
 pub(crate) fn hostile_values() -> Vec<Value> {
     vec![
         Value::Null,
@@ -1456,8 +1495,11 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
     assert!(std::sync::Arc::ptr_eq(&original.doc, &before) && original.active_sketch.is_some(), "the copied session is untouched");
 }
 
-/// Every command, every parameter name it documents, every hostile value: no panic escapes and
-/// no command panics internally.
+/// Every command, every parameter name it takes, every hostile value: no panic escapes and no
+/// command panics internally. A command with a contract gets the keys its contract allows and a
+/// few it doesn't ([`UNKNOWN_KEYS`]); one without gets every key in the list below. A key a
+/// contract doesn't allow reaches the handler as any unknown key does, so trying each of the
+/// others' keys on it (about 170, nearly all unknown to it) checked the same thing 170 times.
 #[test]
 fn hostile_params_never_panic() {
     // `file.slicers` gets every hostile value like every command, but lists made-up slicers (none)
@@ -1467,6 +1509,7 @@ fn hostile_params_never_panic() {
     let _turn = mesh_convert::CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = mesh_convert::MadeUp;
     *crate::slicers::TEST_DETECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    // The keys of a command without a contract: its parameter text doesn't say exactly which it reads.
     let keys = [
         "a",
         "add",
@@ -1533,6 +1576,7 @@ fn hostile_params_never_panic() {
         "friction",
         "from",
         "gap",
+        "group",
         "head",
         "head_gap",
         "height",
@@ -1594,6 +1638,7 @@ fn hostile_params_never_panic() {
         "reference_style",
         "references",
         "refs",
+        "remove",
         "reverse",
         "rho",
         "scale",
@@ -1644,14 +1689,23 @@ fn hostile_params_never_panic() {
         "with",
     ];
     // Commands are independent; worker threads take them one at a time (their costs vary a lot).
-    let ids: Vec<&str> = command_specs()
+    let commands: Vec<(&str, Vec<String>)> = command_specs()
         .iter()
-        .map(|spec| spec.id)
-        .filter(|id| {
-            !matches!(*id, "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg")
+        .filter(|spec| {
+            !matches!(
+                spec.id,
+                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+            )
         }) // file system side effects are covered by their own tests
+        .map(|spec| {
+            let keys: Vec<String> = match spec.contract {
+                Some(contract) => contract.allowed_keys().iter().cloned().chain(UNKNOWN_KEYS.iter().map(|k| k.to_string())).collect(),
+                None => keys.iter().map(|k| k.to_string()).collect(),
+            };
+            (spec.id, keys)
+        })
         .collect();
-    assert!(ids.contains(&"inspect.classify_points"), "exact point inspection must receive every hostile value");
+    assert!(commands.iter().any(|(id, _)| *id == "inspect.classify_points"), "exact point inspection must receive every hostile value");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let internal: Vec<String> = std::thread::scope(|scope| {
@@ -1659,7 +1713,8 @@ fn hostile_params_never_panic() {
             .map(|_| {
                 scope.spawn(|| {
                     let mut internal = Vec::new();
-                    while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let id = *id;
                         // A model with a sketch, a body and an active sketch, so most commands get far.
                         // Built once per command and copied for each call: SMLib serialises every
                         // call behind one lock, so building the box for each of the ~3000 calls
@@ -1675,13 +1730,15 @@ fn hostile_params_never_panic() {
                         let _ = start.execute("sketch.create", &json!({"plane": "XY"}));
                         let _ = start.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [5, 5]}));
                         for v in hostile_values() {
-                            for k in keys {
+                            for k in own_keys {
+                                let k = k.as_str();
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
                                         || matches!(
                                             id,
                                             "file.export_3mf"
+                                                | "file.package"
                                                 | "file.export_mjcf"
                                                 | "file.export_obj"
                                                 | "file.export_sdf"
@@ -1691,17 +1748,18 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf_options"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
                                 if let Err(EngineError::Internal(id, msg)) = s.execute(id, &p) {
                                     internal.push(format!("{id} {p}: {msg}"));
                                 }
-                                // Whole-value hostility too.
-                                if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
-                                    internal.push(format!("{id} {v}: {msg}"));
-                                }
+                            }
+                            // Whole-value hostility too, once per value: it names no key.
+                            let mut s = copy_with_history(&start);
+                            if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
+                                internal.push(format!("{id} {v}: {msg}"));
                             }
                         }
                     }
@@ -3407,6 +3465,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         origin: solidcore_record::Vec3::ZERO,
         normal,
         hidden: false,
+        slice: None,
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),
@@ -4936,6 +4995,30 @@ fn split_body_pieces_are_shown_where_the_body_was() {
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
 }
 
+#[test]
+fn split_body_twice_and_join_keep_a_legacy_body_offset() {
+    let mut s = Session::default();
+    let (component, _) = block_in_component(&mut s);
+    let mut offset = crate::doc::IDENTITY;
+    offset[3][0] = 30.0;
+    s.doc_mut().body_offsets.insert("Block".into(), offset);
+    s.refresh();
+
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.split_body", json!({"body": "Block (1)", "plane": {"origin": [32, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.combine", json!({"target": "Block (1)", "tools": ["Block (1) (1)"], "operation": "join"}));
+
+    assert_eq!(body_components(&s), [("Block".to_string(), component), ("Block (1)".to_string(), component)]);
+    let world = s.world_state().unwrap();
+    for (name, xmin, xmax, volume) in [("Block", 34.0, 40.0, 600.0), ("Block (1)", 30.0, 34.0, 400.0)] {
+        let body = world.body(name).unwrap();
+        let bounds = body.mesh().bounds();
+        assert!((bounds.min.x - xmin).abs() < 1e-6 && (bounds.max.x - xmax).abs() < 1e-6, "{name}: {bounds:?}");
+        let measured = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "{name}: {measured}");
+    }
+}
+
 /// Split Body of a body of two separate pieces joined into one (#6738): a plane through both
 /// pieces splits it, and each half keeps the half of both pieces. The reporter's flow: one
 /// sketch with two squares 20 mm across and 30 mm apart, both extruded 10 mm as New Body, then
@@ -5046,6 +5129,25 @@ fn chord_and_variable_fillets() {
         )
         .is_err()
     );
+}
+
+/// Both distance expressions and the side swap survive a design round trip.
+#[test]
+fn two_distance_fillet_reopens_and_rebuilds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":21,"width":13,"height":9,"body_name":"Block"}));
+    run(&mut s, "parameters.add", json!({"name":"side","expression":"2 mm"}));
+    let params = json!({"type":"two_distance","edges":[[21,6.5,9]],"distance":"5 mm","distance2":"side","flip":true,"name":"Round"});
+    run(&mut s, "solid.fillet", params);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let round = reopened.doc.find_feature("Round").unwrap();
+    assert!(matches!(&round.kind, solidcraft_doc::FeatureKind::Fillet {
+        style: solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: true }, ..
+    } if distance2.as_str() == "side"));
+    let expected = |d: f64| 21.0 * 13.0 * 9.0 - 13.0 * 5.0 * d * (1.0 - PI / 4.0);
+    assert!((volume(&mut reopened) - expected(2.0)).abs() < 1e-3);
+    run(&mut reopened, "parameters.change", json!({"name":"side","expression":"3 mm"}));
+    assert!((volume(&mut reopened) - expected(3.0)).abs() < 1e-3);
 }
 
 /// Components export as a STEP assembly: products, occurrences, placements.
@@ -5267,9 +5369,13 @@ fn cached_evaluation_matches_from_scratch() {
         run(&mut s, id, p.clone());
         same(&s, &format!("step {step}: {id} {p}"));
         // Setting the width back solves the sketch again from its current state; the
-        // features after it see the same geometry and reuse their results. So does undo.
-        if step == 1 || step == 3 {
+        // features after it see the same geometry and reuse their results. So does undo, which
+        // takes them from the step it goes back to.
+        if step == 1 {
             assert!(hits(&s) > before, "step {step} reuses the earlier results");
+        }
+        if step == 3 {
+            assert!(s.model.last_restored > 0, "step {step} reuses the earlier results");
         }
     }
 }
@@ -6430,6 +6536,24 @@ fn extrude_from_a_sphere_warns_and_keeps_the_picked_level() {
     let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
     assert!(lo > 6.0 && (lo - 7.0).abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "{lo} {hi}");
     assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+}
+
+/// A sketch touching a sphere can start an extrusion at either crossing of the centre line.
+/// The picked pole sets the start, including when that pole is on the sketch plane (#25881).
+#[test]
+fn extrude_from_a_sphere_touching_the_sketch_starts_on_the_picked_side() {
+    for sketch_z in [20.0, -20.0] {
+        for pick_z in [sketch_z, -sketch_z] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0,0,0], "body_name": "Ball"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": sketch_z, "name": "Disc"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0,0], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Disc", "from": [0,0,pick_z], "distance": 5, "operation": "new", "body_name": "Post"}));
+            let (lo, hi, _) = z_span_and_volume(&mut s, "Post");
+            assert!((lo - pick_z).abs() < 1e-6 && (hi - (pick_z + 5.0)).abs() < 1e-6, "sketch {sketch_z}, pick {pick_z}: {lo} to {hi}");
+        }
+    }
 }
 
 /// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
@@ -8239,6 +8363,11 @@ fn a_body_the_cache_keeps_after_its_state_is_gone_lets_go_of_its_forms() {
     // decides: the state goes here, before the edit, and the cache keeps the body in `Change`.
     s.model.cache.lock().unwrap().forget_states();
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "50 mm"}));
+    // The edit's undo step keeps the model's evaluation (`Session::trim_step_evaluations`):
+    // without it, nothing but the cache holds the state.
+    for step in &mut s.undo {
+        step.evaluated = None;
+    }
     assert!(state.upgrade().is_none(), "the state is gone");
     assert!(!block.holds_kernel_form());
     assert!(rel(volume(&mut s), 14_875.0) < 1e-9);
@@ -8364,6 +8493,52 @@ fn commands_evaluated_ahead_are_not_evaluated_again() {
     s.unprime();
     assert_eq!(r["recomputed"], 3, "{r}");
     assert!((s.model.state().body("Block").unwrap().mesh().bounds().max.x - 60.0).abs() < 1e-9);
+}
+
+/// A run of edits that leave the design to the last of them (`Session::set_defer_edit_refreshes`,
+/// as a window's batch runs them) evaluates it once, and takes what evaluating the same run ahead
+/// made; the last edit fails when an earlier one left its feature failing, and names it.
+#[test]
+fn a_run_of_deferred_edits_evaluates_the_design_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}));
+    let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+    let edit = |id: u64, h: &str| ("timeline.edit".to_string(), json!({"feature": id, "set": {"height": h}}));
+    let commands = vec![edit(a, "20"), edit(b, "30")];
+    let evaluated = s.ahead().evaluate(&commands).unwrap();
+    let mut unprimed = s.scratch();
+    s.model.cache = Default::default();
+    s.prime(&evaluated);
+    s.set_defer_edit_refreshes(true);
+    let r = run(&mut s, "timeline.edit", commands[0].1.clone());
+    assert_eq!(r["recomputed"], 0, "left for the last edit: {r}");
+    s.set_defer_edit_refreshes(false);
+    let r = run(&mut s, "timeline.edit", commands[1].1.clone());
+    s.unprime();
+    assert_eq!((&r["recomputed"], &r["restored"]), (&json!(0), &json!(2)), "both boxes from the evaluation ahead: {r}");
+    // One by one, as before: the same bodies.
+    run(&mut unprimed, "timeline.edit", commands[0].1.clone());
+    run(&mut unprimed, "timeline.edit", commands[1].1.clone());
+    for (x, y) in s.model.state().bodies.iter().zip(&unprimed.model.state().bodies) {
+        assert_eq!((&x.name, x.mesh().bounds()), (&y.name, y.mesh().bounds()));
+    }
+    assert!((s.model.state().body("B").unwrap().mesh().bounds().max.z - 30.0).abs() < 1e-9);
+    // A box of no height fails: the edit after it, evaluating the run, fails for it.
+    s.set_defer_edit_refreshes(true);
+    let r = s.execute("timeline.edit", &json!({"feature": a, "set": {"height": "0"}}));
+    assert!(r.is_ok(), "an edit left for later is not evaluated: {r:?}");
+    s.set_defer_edit_refreshes(false);
+    let r = s.execute("timeline.edit", &json!({"feature": b, "set": {"height": "35"}}));
+    let name = s.doc.feature(a).map(|f| f.name.clone()).unwrap_or_default();
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains(&name)), "{r:?}");
+    // Any other command evaluates what an edit left first.
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": a, "set": {"height": "15"}}));
+    s.set_defer_edit_refreshes(false);
+    run(&mut s, "select.clear", json!({}));
+    assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
 }
 
 #[test]
@@ -8537,6 +8712,53 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     let expected = 300.0 - (4.0 * 30.0 - 4.0 * 3.0);
     let actual = volume(&mut s);
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+}
+
+/// BUG-32: one extrude with two separate profiles joined to a body gives both caps one name;
+/// painting the cap of one profile must leave the other cap alone.
+#[test]
+fn painting_one_cap_of_a_multi_profile_extrude_leaves_the_other_cap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    let top = {
+        let world = s.world_state().unwrap();
+        let face = world.body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+        json!({"body": "Base", "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
+    };
+    run(&mut s, "sketch.create", json!({"plane": top}));
+    for (p0, p1) in [([10, 10], [30, 30]), ([60, 10], [80, 30])] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 15]], "color": "#ffff00"}));
+    let st = s.world_state().unwrap();
+    let body = &st.bodies[0];
+    // Both caps share one face name; only the picked one is painted.
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(painted.len(), 1, "the other cap was painted too: {painted:?}");
+}
+
+/// A painted face that a later cut parts into pieces that share no edge keeps its colour on
+/// every piece: paint the top of a box, then cut a slot right across it.
+#[test]
+fn a_slot_cut_across_a_painted_top_leaves_both_halves_painted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 20, 10]], "color": "#ffff00"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -1, 5], "length": 10, "width": 42, "height": 10, "operation": "cut", "body_name": "Slot", "targets": ["Base"]}),
+    );
+    let st = s.world_state().unwrap();
+    let body = st.body("Base").unwrap();
+    let tops: Vec<usize> = body.body.faces(0.01).unwrap().into_iter().filter(|f| (f.centroid.z - 10.0).abs() < 1e-6).map(|f| f.index).collect();
+    assert_eq!(tops.len(), 2, "the slot parts the top in two");
+    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(i, _)| i).collect();
+    for top in tops {
+        assert!(painted.contains(&top), "half {top} of the top lost its colour: painted {painted:?}");
+    }
 }
 
 /// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, overlap their neighbours and together cover

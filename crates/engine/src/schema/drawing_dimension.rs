@@ -334,7 +334,7 @@ pub enum KindParam {
         #[schemars(with = "String")]
         reading: Option<Reading>,
     },
-    /// The angle between two straight edges' lines.
+    /// The angle between two edges' lines (straight edges, or round edges the view sees edge-on).
     Angle {
         a: EdgeParam,
         b: EdgeParam,

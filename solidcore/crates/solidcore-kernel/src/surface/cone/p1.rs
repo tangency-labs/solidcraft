@@ -246,16 +246,16 @@ pub struct Coincidence {
 #[derive(Debug, Clone)]
 pub struct Cone {
     /// The `SmSurfOfRevolution` base object.
-    pub(crate) rev: SurfOfRevolution,
+    pub rev: SurfOfRevolution,
     /// `m_dBaseRadius`: the radius at the origin.
     pub(crate) base_radius: f64,
     /// `m_dSemiAngleDeg`: the angle from the axis to the surface, in degrees
     /// (negative when the radius shrinks along the axis).
-    pub(crate) semi_angle_deg: f64,
+    pub semi_angle_deg: f64,
     /// `m_bInsideOut`: the NURB's linear direction runs from the top to the bottom.
     pub(crate) inside_out: bool,
     /// The object is an `SmCylinder`.
-    pub(crate) cylinder: bool,
+    pub cylinder: bool,
 }
 
 /// Whether an unbounded cone's height maps onto its NURB's linear interval as a bounded
@@ -1188,7 +1188,7 @@ impl Cone {
     /// Not upstream: the tangent of the semi-angle, the radius's slope along the axis as
     /// [`Self::radius`] takes it (the stored angle's, not a difference of two radii).
     #[must_use]
-    pub(crate) fn tan_semi_angle(&self) -> f64 {
+    pub fn tan_semi_angle(&self) -> f64 {
         det::tan(deg2rad(self.semi_angle_deg))
     }
 
@@ -1222,6 +1222,52 @@ impl Cone {
     #[must_use]
     pub fn is_cylinder(&self) -> bool {
         self.cylinder || self.semi_angle_deg.abs() < EFF_ZERO
+    }
+
+    /// Not upstream: a lower bound on the distance from `point` to every point of the cone
+    /// carried on past its domain both ways along the axis and through the apex (the whole
+    /// double cone its STEP evaluation `O + R(v) (cos u X + sin u Y) + v Z` traces for every
+    /// `u` and `v`, with `R(v)` the radius [`Self::radius`]), so to every point of any face on
+    /// it; `None` where it is not known in closed form (a generator that is not planar, or a
+    /// frame that is not orthonormal to `1e-12`).
+    ///
+    /// For `point` at height `h` along the axis and distance `ρ` from it, and a point of the
+    /// cone at height `v` on the meridian at angle `θ` from `point`'s, the squared distance is
+    /// `(h - v)² + ρ² + R(v)² - 2 ρ |R(v)| cos θ ≥ (h - v)² + (ρ - |R(v)|)²`: at least the
+    /// distance in the meridian half-plane from `(h, ρ)` to the pair of lines `±R(v)`, which
+    /// is `|ρ - |R(h)|| cos α` (`α` the semi-angle, `tan α` the radius's slope). Rounding
+    /// moves it by a few units in the last place of the coordinates; [`Self::misses_by`]
+    /// allows for it.
+    #[must_use]
+    pub fn distance_lower_bound(&self, point: Point3) -> Option<f64> {
+        if !self.rev.planar_generator {
+            return None;
+        }
+        let frame = &self.rev.position;
+        let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
+        let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1.0e-12;
+        let square =
+            x.dot(y).abs() <= 1.0e-12 && x.dot(z).abs() <= 1.0e-12 && y.dot(z).abs() <= 1.0e-12;
+        if !(unit(x) && unit(y) && unit(z) && square) {
+            return None;
+        }
+        let d = point - frame.origin();
+        let h = d.dot(z);
+        let rho = det::hypot(d.dot(x), d.dot(y));
+        let slope = self.tan_semi_angle();
+        let bound = (rho - self.radius(h).abs()).abs() / det::sqrt(1.0 + slope * slope);
+        bound.is_finite().then_some(bound)
+    }
+
+    /// Not upstream: whether `point` lies farther than `tolerance` from every point of the
+    /// cone carried on past its domain ([`Self::distance_lower_bound`]), past a margin of
+    /// `1e-9` of the coordinates' size for the bound's rounding (far above it, far below any
+    /// modelling tolerance). `false` where the bound is not known.
+    #[must_use]
+    pub fn misses_by(&self, point: Point3, tolerance: f64) -> bool {
+        let size = 1.0 + (point - self.rev.position.origin()).length() + self.base_radius.abs();
+        self.distance_lower_bound(point)
+            .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
     }
 
     /// The canonical data (`GetCanonical`).
@@ -2378,6 +2424,60 @@ mod tests {
         let apex = c.apex(&k()).unwrap();
         assert!(!apex.is_cylinder);
         assert!((apex.param + 3.0).abs() < 1e-12);
+    }
+
+    /// The distance lower bound is at most the distance to every point of the cone carried on
+    /// past its domain (sampled densely, both nappes), zero up to rounding on the cone, and the
+    /// closed form on the axis: for cones, a cylinder and a tilted, moved frame.
+    #[test]
+    fn the_distance_lower_bound_is_below_every_point_of_the_unbounded_cone() {
+        let tilted = Axis2Placement::new(
+            Vec3::new(10.0, -4.0, 7.5),
+            Vec3::new(0.6, 0.8, 0.0),
+            Vec3::new(-0.8, 0.6, 0.0),
+        );
+        let cones = [
+            cone123(),
+            Cone::create_canonical(&k(), &tilted, 2.0, 0.5, 4.0, false, true).unwrap(),
+            Cone::create_canonical_cylinder(&k(), &tilted, 3.0).unwrap(),
+        ];
+        for mut c in cones {
+            c.set_out_of_bounds_enabled(true);
+            let on = |u: f64, v: f64| c.evaluate_step_point(Point2::new(u, v)).unwrap();
+            for (i, p) in [
+                Vec3::new(0.3, 0.2, 0.1),
+                Vec3::new(5.0, -3.0, 2.0),
+                Vec3::new(-1.0, 4.0, -6.0),
+                Vec3::new(12.0, -2.0, 9.0),
+                Vec3::new(10.0, -4.0, 7.5),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bound = c.distance_lower_bound(p).unwrap();
+                let mut least = f64::INFINITY;
+                for a in 0..720 {
+                    for b in 0..=800 {
+                        let q = on(f64::from(a) * 0.5, -20.0 + f64::from(b) * 0.05);
+                        least = least.min(p.distance(q));
+                    }
+                }
+                assert!(bound <= least + 1e-12, "{i}: bound {bound} past {least}");
+                assert!(bound >= 0.0);
+            }
+            for (u, v) in [(0.0, 0.0), (33.0, 1.7), (271.0, -8.0)] {
+                let q = on(u, v);
+                assert!(c.distance_lower_bound(q).unwrap() < 1e-12);
+                assert!(!c.misses_by(q, 1e-7));
+            }
+        }
+        // on the axis at the frame's origin: |R(0)| cos α from the cone through (1, 0, 0)
+        // and (2, 0, 3)
+        let c = cone123();
+        let cos = 3.0 / 10.0_f64.sqrt();
+        assert!((c.distance_lower_bound(Point3::ZERO).unwrap() - cos).abs() < 1e-12);
+        assert!(c.misses_by(Point3::ZERO, 0.9 * cos));
+        assert!(!c.misses_by(Point3::ZERO, cos));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::appearance::face_index_at;
+use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{
     Candidate, Dimension, DimensionKind, LabelKind, MAX_CANDIDATES, ModelEdge, ModelFace, ModelPoint, Resolved, Silhouette, Status, TextPlace,
 };
@@ -133,7 +134,7 @@ impl Fixture {
     /// The box's corner at `p`, by the names of the edges that meet there.
     fn corner(&self, p: [f64; 3]) -> ModelPoint {
         let edges = self.edges_at(p).into_iter().map(|(name, ..)| name).collect();
-        ModelPoint { body: "Box".into(), origin_feature: self.feature, edges, centre: false, path: Vec::new() }
+        ModelPoint { body: "Box".into(), origin_feature: self.feature, edges, centre: false, end_of_first: None, path: Vec::new() }
     }
 
     /// Adds a dimension on `view` (2 decimals, its text centred) and gives its id.
@@ -353,6 +354,79 @@ fn a_circle_and_an_arc_read_their_radius_and_diameter() {
     assert!(!r.exact, "{r:?}");
 }
 
+/// A variable fillet on the top front edge, 5 at the left end, 5 halfway and 3 at the right end
+/// (#26625, from #25975): its blend is no cylinder, so its end arcs are held as splines. The left
+/// end, where the radius holds, is the R5 ball's circle. The right end, where the radius shrinks 2
+/// in 40, is no circle: a variable round is the envelope of its balls, and between square faces its
+/// end stands ((sqrt 2 - 1)^2 / 2) * 3 * 0.05^2 = 0.00064 off the R3 ball's circle at its middle,
+/// inside the tolerance an edge's centre is found round with (1e-5 of the box's sqrt 8900
+/// diagonal, 0.00094). It ends on that ball, square to the top and the front face, so the right
+/// view reads R3 and R5 about the balls' centres, to half the last of the 6 decimals a dimension
+/// shows (the circle through its start, middle and end, R2.9985, is wrong at the third), and a
+/// centre mark on the R3 end sits on its ball's centre. A curvature fillet's end meets both faces
+/// tangent too, but its curvature is 0 there where a circle's is not: no circle, refused. So is a
+/// law from 10 to 2 along the edge, whose ends stand 0.0858 r 0.1^2 off their balls' circles
+/// (0.0086 at R10, 0.0017 at R2), past the tolerance.
+#[test]
+fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
+    let shown = 5e-7; // half a unit in the 6th decimal a dimension shows (MAX_DECIMALS)
+    let mut f = boxed();
+    let fillet = |f: &mut Fixture, p: Value| run(&mut f.s, "solid.fillet", p);
+    fillet(
+        &mut f,
+        json!({"edges": [[40, 0, 30]], "type": "variable", "radius": 5, "mid": [[0.5, 5]], "radius2": 3, "start": [0, 0, 30], "body": "Box"}),
+    );
+    let right = f.right;
+    let radial = |edge: &ModelEdge| DimensionKind::Radial { edge: edge.clone(), diameter: false };
+    let near = |p: Vec3, q: [f64; 3]| p.dist(Vec3::new(q[0], q[1], q[2])) <= shown;
+    for (a, b, centre, radius, text) in [
+        ([80.0, 0.0, 27.0], [80.0, 3.0, 30.0], [80.0, 3.0, 27.0], 3.0, "R3.00"),
+        ([0.0, 0.0, 25.0], [0.0, 5.0, 30.0], [0.0, 5.0, 25.0], 5.0, "R5.00"),
+    ] {
+        let id = f.add(right, radial(&f.edge(a, b)), None);
+        let r = f.resolve(id);
+        assert_eq!(r.status, Status::Ok, "{r:?}");
+        assert!((r.measured.unwrap().value - radius).abs() <= shown, "{r:?}");
+        assert_eq!(r.text.as_deref(), Some(text));
+        assert!(near(r.points[0], centre), "centred on the ball: {r:?}");
+        assert!((near(r.points[1], a) && near(r.points[3], b)) || (near(r.points[1], b) && near(r.points[3], a)), "from the front to the top: {r:?}");
+        let d = radius * FRAC_1_SQRT_2;
+        assert!(near(r.points[2], [centre[0], centre[1] - d, centre[2] + d]), "its middle, on the ball's circle: {r:?}");
+    }
+    // A centre mark on the R3 end, through the same reading.
+    let mark = f.d.allocate_id(&mut f.ids).unwrap();
+    let edge = f.edge([80.0, 0.0, 27.0], [80.0, 3.0, 30.0]);
+    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0 })]);
+    f.d.validate().unwrap();
+    let m = f.s.doc.resolve_centre_marks(&f.s.model, &f.d, &[mark]).unwrap().remove(0);
+    assert_eq!(m.status, Status::Ok, "{m:?}");
+    assert!(m.centre.is_some_and(|c| near(c, [80.0, 3.0, 27.0])), "{m:?}");
+    assert!(m.radius_mm.is_some_and(|x| (x - 3.0).abs() <= shown), "{m:?}");
+    // No circle: a curvature fillet's ends, and a law changing 0.1 per millimetre.
+    let refused = |f: &mut Fixture, x: f64| {
+        let b = f.body();
+        let lines = b.mesh().edges.clone();
+        let (_, name) = lines
+            .iter()
+            .zip(edge_names(&b))
+            .find(|(line, name)| name.contains("blend") && line.len() > 2 && line.iter().all(|p| (p.x - x).abs() < 1e-6))
+            .unwrap();
+        let edge = ModelEdge { body: "Box".into(), origin_feature: f.feature, name, path: Vec::new() };
+        let id = f.add(right, radial(&edge), None);
+        let r = f.resolve(id);
+        assert!(matches!(&r.status, Status::Unmeasurable(why) if why.ends_with("isn't a circle or an arc")), "x = {x}: {r:?}");
+    };
+    for p in [
+        json!({"edges": [[40, 0, 30]], "type": "curvature", "radius": 5, "body": "Box"}),
+        json!({"edges": [[40, 0, 30]], "type": "variable", "radius": 10, "radius2": 2, "start": [0, 0, 30], "body": "Box"}),
+    ] {
+        run(&mut f.s, "edit.undo", json!({}));
+        fillet(&mut f, p);
+        refused(&mut f, 0.0);
+        refused(&mut f, 80.0);
+    }
+}
+
 /// A name saved from a face that was split finds the one edge on a body with the one face: it is
 /// that edge, not exactly, for a length, a radius and a centre alike.
 #[test]
@@ -365,7 +439,8 @@ fn one_piece_of_a_name_is_that_edge() {
     let rim = piece(f.round([40.0, 0.0, 15.0], 6.0));
     let length = f.add(f.front, DimensionKind::Length { edge: top, direction: LinearDirection::Aligned, reading: Reading::True }, None);
     let across = f.add(f.front, radial(&rim, true), None);
-    let centre = ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, path: Vec::new() };
+    let centre =
+        ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, end_of_first: None, path: Vec::new() };
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
     let up = f.add(f.front, up, None);
     for (id, value) in [(length, 80.0), (across, 12.0), (up, 15.0)] {
@@ -496,7 +571,8 @@ fn a_holes_centre_is_found_through_its_rim() {
     run(&mut f.s, "solid.cylinder", json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
-    let centre = ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, path: Vec::new() };
+    let centre =
+        ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, end_of_first: None, path: Vec::new() };
     let to_centre = |f: &mut Fixture, direction| {
         let kind = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre.clone(), direction, reading: Reading::Projected };
         f.add(f.front, kind, None)
@@ -525,8 +601,14 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
     let across = f.add(f.front, radial(&rim, true), None);
-    let centre =
-        ModelPoint { body: rim.body.clone(), origin_feature: rim.origin_feature, edges: vec![rim.name.clone()], centre: true, path: Vec::new() };
+    let centre = ModelPoint {
+        body: rim.body.clone(),
+        origin_feature: rim.origin_feature,
+        edges: vec![rim.name.clone()],
+        centre: true,
+        end_of_first: None,
+        path: Vec::new(),
+    };
     let to_centre =
         DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
     let up = f.add(f.front, to_centre, None);

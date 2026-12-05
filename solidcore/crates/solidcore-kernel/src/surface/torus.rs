@@ -200,7 +200,7 @@ struct Conventions {
 #[derive(Debug)]
 pub struct Torus {
     /// The `SmSurfOfRevolution` base object.
-    pub(crate) base: SurfOfRevolution,
+    pub base: SurfOfRevolution,
     /// `m_dMajorRadius`.
     pub(crate) major_radius: f64,
     /// `m_dMinorRadius`.

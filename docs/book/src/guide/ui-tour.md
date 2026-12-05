@@ -57,12 +57,13 @@ view.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
-  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step), a component's radio button makes it the active component,
+  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. A component's radio button makes it the active component,
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
-  **Organize → Expand All** opens everything; on a component, **Expand Below** and **Collapse
-  Below** open or close only the rows under it. Components start closed, so a large assembly opens as a
+  **Organize → Expand All** opens everything; on a component, folder or group, **Expand Below** and **Collapse
+  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`) and **Collapse All** (`Alt+Shift+C`) for the whole
+  tree are also in the Browser panel's **⋯** menu and can be rebound in **Preferences › Keyboard Shortcuts**. Browser search (`Ctrl+F`) matches group names too. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
   start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
@@ -98,11 +99,11 @@ view.
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
   (see [Troubleshooting](troubleshooting.md)).
-  In the web app, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
-  Apple Pencil and your fingers. A pen tap adds an item to the selection or removes it. A pen
-  double-tap selects the item's whole body, or its whole sketch. A pen tap on empty space clears
-  the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
-  starts a sketch on it. Buttons and panels take finger taps as usual.
+  In the web app, a pen tap adds an item to the selection or removes it. A pen double-tap
+  selects the item's whole body, or its whole sketch. A pen tap on empty space clears the
+  selection. These pen gestures work with **Pencil mode** on or off. Turn on **Pencil mode**
+  in **Preferences › Pen & Touch** to use fingers to move the view. A finger double-tap on a
+  flat face starts a sketch on it. Buttons and panels take finger taps as usual.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
   With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
   while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns

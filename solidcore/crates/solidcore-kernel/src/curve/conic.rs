@@ -140,7 +140,7 @@ pub struct ConicIntersection {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Conic {
     /// `m_eConicType`.
-    kind: ConicType,
+    pub kind: ConicType,
     /// `m_dA`.
     a: f64,
     /// `m_dB`.

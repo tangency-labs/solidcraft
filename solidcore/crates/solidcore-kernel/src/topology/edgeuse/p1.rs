@@ -835,7 +835,7 @@ pub fn set_uv_trim_curve(
 /// would differ from upstream for every B-rep made by `Brep::new`
 /// (finding `topology.edgeuse_p1--uv-trim-owner-under-unknown-naming`); the
 /// arena scheme names edge uses alike (`Brep::use_arena_naming` rebinds their trims).
-pub(crate) fn owner_ref_in(b: &Brep, eu: EdgeuseId) -> ObjectRef {
+pub fn owner_ref_in(b: &Brep, eu: EdgeuseId) -> ObjectRef {
     b.owner_identity(EntityRef::Edgeuse(eu))
 }
 
@@ -885,12 +885,13 @@ pub fn set_member_uv_trim_curve(
 
 // ---- gaps -------------------------------------------------------------------------------
 
-/// The status of a gap calculation the `Get*Gap` callers ignore: an upstream status is
-/// dropped; [`SolidError::Unported`], [`SolidError::InvalidInput`] (a null pointer
-/// upstream dereferences) and [`SolidError::NotFound`] propagate.
+/// The status of a gap calculation the `Get*Gap` callers ignore: a failed routine
+/// ([`SolidError::is_failed_routine`]) or an NLib failure is dropped; every other error
+/// propagates, among them [`SolidError::Unported`], [`SolidError::InvalidInput`] (a null
+/// pointer upstream dereferences) and [`SolidError::NotFound`].
 fn ignore_status<T>(r: Result<T>) -> Result<()> {
     match r {
-        Err(e) if e.upstream_status().is_some() || e.is_nurbs_failure() => Ok(()),
+        Err(e) if e.is_failed_routine() || e.is_nurbs_failure() => Ok(()),
         Err(e) => Err(e),
         Ok(_) => Ok(()),
     }

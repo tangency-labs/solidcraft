@@ -570,7 +570,6 @@ pub use usd::{USD_EXTS, is_usd_path};
 
 mod cadir_out;
 mod cadir_physics;
-mod cadir_textures;
 mod export;
 
 /// What the design's view hides, for an export that writes it: bodies by their world name
@@ -600,79 +599,7 @@ pub struct CadmpegOptions {
     pub meshes_only: bool,
 }
 
-/// The optics a render setup gives one placement of a body: a dielectric (glass) of index `ior`
-/// absorbing `absorption_per_mm` (red, green, blue, per mm) inside, its surface a thin sheet or
-/// the boundary of a closed volume.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OpticsPlan {
-    /// The render setup's name.
-    pub setup: String,
-    /// The body as the design holds it: its definition name and the component holding it (0:
-    /// the design itself). An export with the design's components matches these and `path`.
-    pub definition: String,
-    pub component: u64,
-    /// The placement bound: its occurrence path from the design (empty for a body of the design
-    /// itself).
-    pub path: Vec<u64>,
-    /// The body's world name, which an export of bodies where the design shows them (no
-    /// components) matches.
-    pub world: String,
-    /// The index of refraction.
-    pub ior: f64,
-    /// How much of red, green and blue the inside absorbs, per mm.
-    pub absorption_per_mm: [f64; 3],
-    /// The surface is a thin sheet, not the boundary of a closed volume.
-    pub thin_sheet: bool,
-}
-
-/// A picture shown on the model: its image on a quad.
-#[derive(Clone, Debug)]
-pub struct DecalPlan {
-    pub name: String,
-    /// The component it belongs to (0: the design itself).
-    pub component: u64,
-    /// Its corners (bottom-left, bottom-right, top-right, top-left) in its component's frame and
-    /// in the world, mm.
-    pub local: [[f64; 3]; 4],
-    pub world: [[f64; 3]; 4],
-    /// Its PNG or JPEG image, and the image's SHA-256 (hex), naming the file it is written as.
-    pub image: SurfaceMap,
-}
-
-/// One image map of a [`SurfacePlan`]: its SHA-256 (hex), naming the file it is written as, and its
-/// PNG or JPEG bytes.
-#[derive(Clone, Debug)]
-pub struct SurfaceMap {
-    pub sha256: String,
-    pub bytes: std::sync::Arc<[u8]>,
-}
-
-/// The image maps a render setup gives one placement of a body: the textures of the body's look
-/// for an OpenUSD export.
-#[derive(Clone, Debug)]
-pub struct SurfacePlan {
-    /// The render setup's name.
-    pub setup: String,
-    /// The body as the design holds it: its definition name and component.
-    pub definition: String,
-    pub component: u64,
-    /// The placement bound (empty for a body of the design itself) and the body's world name.
-    pub path: Vec<u64>,
-    pub world: String,
-    /// The projection, in the body's definition frame (mm): a point `p` is at
-    /// `((p − origin)·u / |u|², (p − origin)·v / |v|²)` in the images, repeating.
-    pub origin: [f64; 3],
-    pub u: [f64; 3],
-    pub v: [f64; 3],
-    /// The image's v runs the other way (the built-in surfaces' images are stored so).
-    pub flip_v: bool,
-    /// How strongly the normal map tilts the surface, 0 to 1.
-    pub normal_strength: f64,
-    pub base_color: Option<SurfaceMap>,
-    pub normal: Option<SurfaceMap>,
-    pub roughness: Option<SurfaceMap>,
-    pub metallic: Option<SurfaceMap>,
-}
+pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
@@ -755,89 +682,25 @@ pub(crate) use convert::step_route::hidden_items;
 pub use convert::step_route::native_cad_to_step;
 
 mod convert {
-    use cadmpeg_core::decode::WorkBudget;
-    use cadmpeg_ir::document::CadIr;
-    use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
-    use cadmpeg_ir::index::ModelIndex;
-
-    /// The codecs a FreeCAD or Rhino file is read with (cadmpeg codec ids).
-    const ACCEPTED: [&str; 2] = ["fcstd", "rhino"];
-
     pub(super) mod step_route;
+
+    /// The design history of a FreeCAD file (`name`), as `crates/cadmpeg` reads it, whether or not
+    /// the file's bodies read.
+    fn history(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::DesignHistory, String> {
+        let format = solidcraft_cadmpeg::detect(bytes).unwrap_or(solidcraft_cadmpeg::Format::FreeCad);
+        let options = solidcraft_cadmpeg::ImportOptions { bodies: false, history: true, ..super::cadmpeg_options(name) };
+        let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(|e| e.to_string())?;
+        imported.history.unwrap_or_else(|| Err(format!("{} files carry no feature history to rebuild", imported.format.info().name.to_lowercase())))
+    }
 
     /// The design history of a FreeCAD file (`name`), rebuilt.
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        let (ir, arenas) = read_design(name, bytes)?;
-        let index = std::cell::OnceCell::new();
-        let work = WorkBudget::new(EDGE_WORK);
-        let edge_point = |id: &str| edge_point(&ir, index.get_or_init(|| ModelIndex::build(&ir)), &work, id);
-        super::design::rebuild(&arenas, &edge_point)
+        super::design::rebuild(&history(name, bytes)?)
     }
 
     /// The sketches of a FreeCAD file (`name`) alone.
     pub(super) fn sketches(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        let (_, arenas) = read_design(name, bytes)?;
-        super::design::sketches(&arenas)
-    }
-
-    /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.
-    fn read_design(name: &str, bytes: &[u8]) -> Result<(CadIr, super::design::Arenas), String> {
-        let ext = super::extension(name);
-        let (format, decoded) = solidcraft_cadmpeg::staged::decode(name, &ext, bytes, &ACCEPTED, super::cadmpeg_limit())?;
-        if format != "fcstd" {
-            return Err(format!("{format} files carry no feature history to rebuild"));
-        }
-        let (ir, _, _) = decoded.into_parts();
-        let mut arenas = super::design::Arenas::of(&ir.model)?;
-        // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
-        for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
-            let object = r.field("object").and_then(|o| o.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string()));
-            let placement = r.field("placement").and_then(|m| serde_json::from_value::<super::design::Mat4>(m).ok());
-            if let (Some(object), Some(m)) = (object, placement)
-                && m.iter().flatten().all(|v| v.is_finite())
-            {
-                arenas.placements.insert(object, m);
-            }
-        }
-        // The origin axes patterns name: an `App::Line` runs along its placement's first column.
-        let native = ir.native.namespace("fcstd").map(|n| n.arenas());
-        let object_name = |v: &serde_json::Value| v.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string());
-        let lines: std::collections::HashSet<String> = native
-            .and_then(|a| a.get("objects"))
-            .into_iter()
-            .flatten()
-            .filter(|r| r.field("type_name").is_some_and(|t| t == "App::Line"))
-            .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
-            .collect();
-        for r in native.and_then(|a| a.get("properties")).into_iter().flatten() {
-            if !r.field("name").is_some_and(|n| n == "Direction" || n == "Axis") {
-                continue;
-            }
-            let (Some(owner), Some(links)) = (r.field("owner").as_ref().and_then(object_name), r.field("links")) else { continue };
-            let Some([link]) = links.as_array().map(Vec::as_slice) else { continue };
-            let whole = link.get("subelements").and_then(|s| s.as_array()).is_none_or(|s| s.iter().all(|e| e.as_str().is_none_or(str::is_empty)));
-            let Some(line) = link.get("object").and_then(object_name).filter(|l| whole && lines.contains(l)) else { continue };
-            if let Some(m) = arenas.placements.get(&line) {
-                let at = solidcraft_kernel::api::record::Vec3::new(m[0][3], m[1][3], m[2][3]);
-                let along = solidcraft_kernel::api::record::Vec3::new(m[0][0], m[1][0], m[2][0]);
-                arenas.pattern_axes.insert(owner, (at, along));
-            }
-        }
-        Ok((ir, arenas))
-    }
-
-    /// Curve evaluation steps spent placing fillet and chamfer edges, at most.
-    const EDGE_WORK: usize = 1 << 22;
-
-    /// A point on model edge `id`: its carrier at the middle of its range.
-    fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -> Option<solidcraft_kernel::api::record::Vec3> {
-        let edge = ir.model.edges.iter().find(|e| e.id.as_str() == id)?;
-        let curve = edge.carrier.curve()?;
-        let [a, b] = edge.param_range()?.get();
-        let t = 0.5 * (a + b);
-        let p =
-            finite_or_refusal(EvaluationAdmission::Standard.within_work_slice(work, |adm| model_curve_point_by_id(adm, index, curve, t))).ok()??;
-        Some(solidcraft_kernel::api::record::Vec3::new(p.x, p.y, p.z))
+        super::design::sketches(&history(name, bytes)?)
     }
 }
 

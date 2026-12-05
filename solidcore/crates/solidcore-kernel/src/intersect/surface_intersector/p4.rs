@@ -108,7 +108,7 @@
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps), the
 //!   `SM_ASSERT`s and the point-count warnings (`MSG`).
 
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p5::make_curve_cache;
 use crate::curve::curve::p6::DropPointCaches;
 use crate::curve::curve::{Curve, CurveKind};
@@ -2711,7 +2711,7 @@ mod tests {
         };
         let p = si.alloc_point(TsectPnt::new());
         let q = si.alloc_point(TsectPnt::new());
-        let mut law = FilletLaw::new(crate::blend::fillet_standard_solver::p1::FilletLawKind::Base);
+        let mut law = FilletLaw::new(crate::blend::fillet_law::FilletLawKind::Base);
         let one = si
             .do_law_intersection(k, &[p], &opts, &mut law)
             .unwrap_err();
