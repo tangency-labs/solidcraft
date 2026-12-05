@@ -6980,7 +6980,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-intent"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "schemars",
  "serde",
