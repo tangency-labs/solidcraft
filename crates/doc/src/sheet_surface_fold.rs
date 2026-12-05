@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3, Surface};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -391,19 +391,17 @@ fn cells(f: &Folded<'_>, pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins
     // Match each surviving zone edge to the tangent line on the panel it joins. A panel may
     // run past the zone end, with its edge rounded away from the tangent line by less than
     // the model's resolution. Split that panel at the bend's endpoints to expose the seam.
-    let mut bend_seams = std::collections::HashMap::<usize, Vec<(Piece, [Vec2; 2])>>::new();
-    for cell in &raw {
-        let Piece::Zone(z) = cell.piece else { continue };
-        let Some(zone) = f.dev.zones.get(z) else { continue };
-        for (panel, [a, b]) in zone.panels.into_iter().zip([zone.near, zone.far]) {
-            if !matches!(f.fold.and_then(|fold| fold.surface(panel)), Some(Surface::Plane)) {
-                continue;
-            }
-            let tangent = Seg2::Line { a, b };
-            for edge in cell.loops().flatten() {
-                let Seg2::Line { a, b } = *edge else { continue };
-                if [a, b].into_iter().all(|p| p.dist(tangent.point_at(tangent.closest_param(p).clamp(0.0, 1.0))) < LINEAR_TOL) {
-                    bend_seams.entry(panel).or_default().push((cell.piece, [a, b]));
+    let mut bend_seams = std::collections::HashMap::<usize, Vec<(usize, [Vec2; 2])>>::new();
+    if let Some(fold) = f.fold {
+        for cell in &raw {
+            let Piece::Zone(z) = cell.piece else { continue };
+            let Some(zone) = f.dev.zones.get(z) else { continue };
+            for (panel, tangent) in zone.panels.into_iter().zip([zone.near, zone.far]) {
+                for edge in cell.loops().flatten() {
+                    let Seg2::Line { a, b } = *edge else { continue };
+                    if fold.panel_bend_tangent_contains(panel, tangent, [a, b], LINEAR_TOL) {
+                        bend_seams.entry(panel).or_default().push((zone.joint, [a, b]));
+                    }
                 }
             }
         }
@@ -430,32 +428,12 @@ fn cells(f: &Folded<'_>, pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins
                 })
                 .collect();
             if let Piece::Panel(panel) = piece
+                && let Some(fold) = f.fold
                 && let Some(seams) = bend_seams.get(&panel)
             {
-                for &(zone, [p, q]) in seams {
-                    if (q - p).dot(d) >= 0.0 {
-                        continue;
-                    }
-                    let params = [p, q].map(|x| (x - a).dot(d) / l2);
-                    let needs_split = |t: f64| inside(t) && ts.iter().all(|old| (old - t).abs() * l >= LINEAR_TOL);
-                    if !params.into_iter().any(needs_split) {
-                        continue;
-                    }
-                    // The entire bend edge must have a mate on this panel edge, on both skins.
-                    let mates = [p, q].into_iter().zip(params).all(|(corner, t)| {
-                        let at = a + d * t.clamp(0.0, 1.0);
-                        at.dist(corner) < LINEAR_TOL
-                            && [0.0, f.t].into_iter().all(|depth| match (f.at(piece, at, depth), f.at(zone, corner, depth)) {
-                                (Ok(panel), Ok(bend)) => panel.dist(bend) < LINEAR_TOL,
-                                _ => false,
-                            })
-                    });
-                    if mates {
-                        for t in params.into_iter().filter(|&t| inside(t)) {
-                            if ts.iter().all(|old| (old - t).abs() * l >= LINEAR_TOL) {
-                                ts.push(t);
-                            }
-                        }
+                for &(joint, bend_edge) in seams {
+                    if let Some(params) = fold.panel_bend_seam_splits((panel, [a, b]), (joint, bend_edge), &ts, f.t, LINEAR_TOL) {
+                        ts.extend(params.into_iter().flatten());
                     }
                 }
             }

@@ -210,57 +210,48 @@ fn pi_case_sides_stay_whole_at_both_heights() {
 #[test]
 fn exact_relief_between_adjacent_leaning_folds() {
     let run = |s: &mut Session, id: &str, params: Value| s.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
-    let (a, wall, shoulder, flare, thickness, radius, k) = (32.0, 27.0, 0.7, 4.0, 2.0, 2.0, 0.4);
-    let angle = 78.0_f64.to_radians();
-    let width = (radius + k * thickness) * angle;
-    let (b, d) = (a + width, a + width + wall);
+    let relief = 35.811_799_086_355_61;
+    let tip = 62.811_799_086_355_61;
     let outline = json!([
-        [-a, -a],
-        [-a, -b],
-        [-a - shoulder, -b],
-        [-a - flare, -d],
-        [a + flare, -d],
-        [a + shoulder, -b],
-        [a, -b],
-        [a, -a],
-        [b, -a],
-        [b, -a - shoulder],
-        [d, -a - flare],
-        [d, a + flare],
-        [b, a + shoulder],
-        [b, a],
-        [a, a],
-        [a, b],
-        [a + shoulder, b],
-        [a + flare, d],
-        [-a - flare, d],
-        [-a - shoulder, b],
-        [-a, b],
-        [-a, a],
-        [-b, a],
-        [-b, a + shoulder],
-        [-d, a + flare],
-        [-d, -a - flare],
-        [-b, -a - shoulder],
-        [-b, -a]
+        [-32.0, -32.0],
+        [-32.0, -relief],
+        [-32.7, -relief],
+        [-36.0, -tip],
+        [36.0, -tip],
+        [32.7, -relief],
+        [32.0, -relief],
+        [32.0, -32.0],
+        [relief, -32.0],
+        [relief, -32.7],
+        [tip, -36.0],
+        [tip, 36.0],
+        [relief, 32.7],
+        [relief, 32.0],
+        [32.0, 32.0],
+        [32.0, relief],
+        [32.7, relief],
+        [36.0, tip],
+        [-36.0, tip],
+        [-32.7, relief],
+        [-32.0, relief],
+        [-32.0, 32.0],
+        [-relief, 32.0],
+        [-relief, 32.7],
+        [-tip, 36.0],
+        [-tip, -36.0],
+        [-relief, -32.7],
+        [-relief, -32.0]
     ]);
-    let flat_area = 4.0 * a * a + 4.0 * (2.0 * a * width + (2.0 * a + shoulder + flare) * wall);
-    // Each formed bend replaces a flat strip with an annular sector. The other walls stay flat.
-    let delta_per_bend = 2.0 * a * thickness * ((radius + thickness / 2.0) * angle - width);
-    let expected = thickness * flat_area + 2.0 * delta_per_bend;
-    for offset in [0.0, 0.14e-6] {
-        let m = a + width / 2.0 + offset;
+    // Floor, two flat walls, two folded wall trapezoids, and two annular bend sectors.
+    let expected = 25_052.542_601_221_72;
+    for bend_line in [33.905_899_543_177_81, 33.905_899_683_177_81] {
         let folds = [
-            json!({"points": [[-a, -m, 0], [a, -m, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
-            json!({"points": [[m, -a, 0], [m, a, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
+            json!({"points": [[-32.0, -bend_line, 0], [32.0, -bend_line, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
+            json!({"points": [[bend_line, -32.0, 0], [bend_line, 32.0, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
         ];
         for order in [[0, 1], [1, 0]] {
             let mut s = Session::default();
-            run(
-                &mut s,
-                "sheet.manage_rules",
-                json!({"name": "Steel 2", "thickness": thickness, "bend_radius": radius, "k_factor": k, "active": true}),
-            );
+            run(&mut s, "sheet.manage_rules", json!({"name": "Steel 2", "thickness": 2.0, "bend_radius": 2.0, "k_factor": 0.4, "active": true}));
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
             run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
             run(&mut s, "sketch.finish", json!({}));
