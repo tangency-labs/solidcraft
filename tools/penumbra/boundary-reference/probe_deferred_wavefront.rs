@@ -271,12 +271,14 @@ fn main() -> Result<()> {
     if glass {
         let capacity = word(&flags, 0);
         assert!(capacity == 1 || capacity == 2);
+        let inventory_limit = word(&flags, 4).to_le_bytes();
         dispatch(&even, &[&primary]);
         for bounce in 0..3 {
             let epoch = (9000u32 + bounce).to_le_bytes();
             ctl.fill(0);
             ctl[..4].copy_from_slice(&epoch);
             ctl[4..8].copy_from_slice(&capacity.to_le_bytes());
+            ctl[12..16].copy_from_slice(&inventory_limit);
             queue.write_buffer(&deferred, 0, &ctl[..336]);
             let (bind, outgoing) = if bounce % 2 == 0 {
                 (&even, &q1)

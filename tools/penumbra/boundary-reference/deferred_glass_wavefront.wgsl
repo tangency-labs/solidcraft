@@ -8,7 +8,7 @@ struct ParkedGlass {
     source: u32,
     owner_bits: u32,
     nominal: u32,
-    reason: u32, // 1 uncertain interval, 2 interior miss/non-mesh
+    reason: u32, // 1 nominal uncertainty, 2 miss/non-mesh, 3 rival, 4 unproved source
 };
 struct GlassAnswer {
     epoch: u32,
@@ -30,7 +30,7 @@ struct GlassHandoff {
     epoch: u32,
     count_limit: u32,
     overflow: atomic<u32>,
-    reserved: u32,
+    inventory_limit: u32, // 0 selects the old nominal-only control
     pending: array<ParkedGlass,2>,
     answers: array<GlassAnswer,2>,
     carry_radius: array<vec4<f32>,2>, // survives clearing the bounce reply
@@ -44,17 +44,72 @@ fn inside_candidate_proof(t: Triangle, ray: Ray, radius: vec3<f32>) -> vec4<f32>
         vec4(bitcast<vec3<u32>>(t.b.xyz),0u),vec4(bitcast<vec3<u32>>(t.c.xyz),0u)));
 }
 
+fn inventory_separates_on_axis(hi: f32, lo: f32, radius: f32, d: f32,
+                               a: f32, b: f32, c: f32, upper: f32) -> bool {
+    // All coordinates are checked before using this interval. A projection
+    // can exclude a facet only on strict separation; touching survives.
+    let origin = iadd(iadd(vec2(hi), vec2(lo)), vec2(-radius, radius));
+    let swept = iadd(origin, imul(vec2(d), vec2(0.0, upper)));
+    return swept.y < min(a,min(b,c)) || swept.x > max(a,max(b,c));
+}
+
+fn inventory_bounds_miss(t: Triangle, ray: Ray, radius: vec3<f32>, upper: f32) -> bool {
+    let hi = ray.o.xyz;
+    let lo = ray.transport_low.xyz;
+    let d = ray.d.xyz;
+    if !(valid(hi) && valid(lo) && valid(radius) && all(radius >= vec3(0.0)) &&
+         valid(d) && valid(t.a.xyz) && valid(t.b.xyz) && valid(t.c.xyz)) { return false; }
+    // A flusher can compare subnormal words as zero before valid(); do not
+    // let that establish authority to exclude any part of the geometry.
+    if subnormal(bitcast<vec3<u32>>(hi)) || subnormal(bitcast<vec3<u32>>(lo)) ||
+       subnormal(bitcast<vec3<u32>>(radius)) || subnormal(bitcast<vec3<u32>>(d)) ||
+       subnormal(bitcast<vec3<u32>>(t.a.xyz)) || subnormal(bitcast<vec3<u32>>(t.b.xyz)) ||
+       subnormal(bitcast<vec3<u32>>(t.c.xyz)) { return false; }
+    for (var axis = 0u; axis < 3u; axis++) {
+        if inventory_separates_on_axis(hi[axis],lo[axis],radius[axis],d[axis],
+                                       t.a[axis],t.b[axis],t.c[axis],upper) { return true; }
+    }
+    return false;
+}
+
+// Walk every triangle in this small immutable fixture, not a caller mask
+// or the nominal BVH leaf alone. Source identity is only diagnostic here:
+// it never grants permission to skip an uncertain or positive source hit.
+fn glass_inventory_reason(ray: Ray, nominal: u32, upper: f32, radius: vec3<f32>) -> u32 {
+    var source_unproved = false;
+    for (var k = 0u; k < arrayLength(&triangles); k++) {
+        if k == nominal { continue; }
+        let facet = triangles[k];
+        if inventory_bounds_miss(facet,ray,radius,upper) { continue; }
+        let proof = inside_candidate_proof(facet,ray,radius);
+        // Only a proved miss or strictly later lower bound can be discarded.
+        if proof.x == 0.0 || (proof.x == 1.0 && proof.z > upper) { continue; }
+        if k != ray.state.y { return 3u; }
+        source_unproved = true;
+    }
+    return select(0u, 4u, source_unproved);
+}
+
 fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
     if ray.medium.w <= 0.0 { return false; }
     var reason = 2u;
     if i >= 2u { atomicOr(&glass_handoff.overflow,1u); return true; }
+    let bound = glass_handoff.inventory_limit;
+    if bound != 0u && (bound > 16u || arrayLength(&triangles) > bound) {
+        atomicOr(&glass_handoff.overflow,2u);
+        return true;
+    }
     if hit.error == 0u && hit.index < arrayLength(&triangles) {
         let t = triangles[hit.index];
         if t.a.w == ray.medium.w && t.glass.w > 0.0 && t.brush.x > 0.0 {
             let proof = inside_candidate_proof(t,ray,glass_handoff.carry_radius[i].xyz);
-            if proof.x == 1.0 && proof.y == 0.0 &&
-               proof.z <= hit.distance && hit.distance <= proof.w { return false; }
             reason = 1u;
+            if proof.x == 1.0 && proof.y == 0.0 &&
+               proof.z <= hit.distance && hit.distance <= proof.w {
+                if bound == 0u { return false; }
+                reason = glass_inventory_reason(ray, hit.index, proof.w, glass_handoff.carry_radius[i].xyz);
+                if reason == 0u { return false; }
+            }
         }
     }
     // This fixture is deliberately bounded to two slots. Let submission fail

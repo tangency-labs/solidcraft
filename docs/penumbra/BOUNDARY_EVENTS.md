@@ -1315,3 +1315,34 @@ choices, or that its compact GPU upload traverses Opus interference.
 Further work must bind an immutable source history and full conservative
 candidate enumeration to the production GPU dispatch and preserve the
 enclosure for all subsequent scattering and contact cases.
+
+### Complete small-inventory guard before smooth exit
+
+`run_glass_inventory.py` drives the native wavefront fixture through the
+actual primary and intersection stages with an optional 16-triangle ceiling.
+Unlike the nominal-exit control, the guard considers every packed triangle
+before accepting an apparently ordinary inside-glass hit. Outward padded
+swept bounds and an interval triangle test may exclude a strictly later
+facet; equality or numerical uncertainty cannot exclude it. The recorded
+source index alone grants no permission to consume a zero-length event.
+Capacity overflow stops the batch without partial shade or film.
+
+An opaque triangle 2^-22 mm after the entry plane is the first event along
+both tested rays. In both packed orders the old nominal control selects the
+back face of the glass, a quarter millimeter away, while the inventory
+guard pauses both paths. Exact CPU replay over the independently certified
+fixture BVH refuses to authorize that exit. Rejection also holds for a
+coincident opaque/back-face pair; a later blocker is excluded from that
+exit's candidate range. With no competing surface, the certified source
+fallback reaches actual smooth shade and matches the nominal control's
+linear RGBA bitwise. Reducing the ceiling to twelve for a thirteen-triangle
+upload leaves film untouched. The controls ran on RX 9070 XT and forced
+llvmpipe Vulkan; the existing thin-glass and invalid-reply controls passed
+again on both.
+
+This is a full inventory only for the bounded synthetic scene. It is not
+a production traversal, does not shade opaque-in-glass blockers, and does
+not certify Opus or enable a runtime mode. Replace the linear guard with
+a conservative BVH traversal for an actual submission lease before testing
+large scenes. Keep source uncertainty and the first boundary decision
+separate; falling back on a later glass exit is not safe.

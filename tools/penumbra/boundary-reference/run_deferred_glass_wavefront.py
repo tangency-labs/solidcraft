@@ -15,7 +15,7 @@ PATH_BYTES = 176
 SIGMA_D = (0.25, 0.5, 1.0)
 
 
-def scene(depth, *, reverse=False, oblique=False):
+def scene(depth, *, reverse=False, oblique=False, blocker=None):
     camera, _, _, _ = fixture(-1.0, False, True)
     camera = bytearray(camera)
     struct.pack_into("<4f", camera, 0, 0, .5, 0, 0)
@@ -34,6 +34,9 @@ def scene(depth, *, reverse=False, oblique=False):
         faces.append([front[i], back[i], back[j], front[j]])
     source = [(k, (quad[0],quad[i],quad[i+1]))
               for k,quad in enumerate(faces,1) for i in (1,2)]
+    if blocker is not None:
+        z = blocker
+        source.append((0, ((-3.,-3.,z), (5.,-3.,z), (-3.,5.,z))))
     if reverse:
         source.reverse()
     triangles, nodes = [], [None]
@@ -56,9 +59,9 @@ def scene(depth, *, reverse=False, oblique=False):
     build(source, 0)
     geometry = bytearray()
     for plane,(a,b,c) in triangles:
-        geometry.extend(struct.pack("<36f", *a,1,*b,0,*c,0,
+        geometry.extend(struct.pack("<36f", *a,1 if plane else 2,*b,0,*c,0,
                                     1,1,1,0, plane,0,0,0, *([0]*12),
-                                    *(v/depth for v in SIGMA_D),1.52))
+                                    *(v/depth if plane else 0 for v in SIGMA_D),1.52 if plane else 0))
     return bytes(camera), bytes(geometry), b"".join(nodes)
 
 
@@ -90,13 +93,13 @@ def encode_owned_exit(positive, *, epoch, sample, pixel, source_slot, hit_slot):
                         positive.owner,hit_slot,float(travel.hi[0]),1)
             + struct.pack("<24f",*(v for row in vectors for v in row)))
 
-def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacity=2, oblique=False):
+def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacity=2, oblique=False, inventory_limit=0, expected_reason=1):
     camera, geometry, tree = scene(depth,reverse=reverse,oblique=oblique)
     snapshot = CertifiedBvh(geometry, tree)
     incident_rays, entries, receipts = [], [], []
     count = 0
     payload = (camera + struct.pack("<2I",len(geometry)//144,len(tree)//32)
-               + geometry + tree + struct.pack("<2I",capacity,0))
+               + geometry + tree + struct.pack("<2I",capacity,inventory_limit))
     with subprocess.Popen([executable,"--glass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         p.stdin.write(payload)
         p.stdin.flush()
@@ -145,7 +148,7 @@ def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacit
                         assert struct.unpack_from("<I",path,148)[0] == exit_proof.primitive
                         continue
                     state,epoch,sample,pixel,source,owner_bits,_,reason = entries_words[i]
-                    assert (state, epoch, sample, pixel, reason) == (1,9001,9,26+i,1)
+                    assert (state, epoch, sample, pixel, reason) == (1,9001,9,26+i,expected_reason)
                     assert source == exit_proof.source
                     assert owner_bits == struct.unpack("<I",struct.pack("<f",owner))[0]
                     at = i*128
