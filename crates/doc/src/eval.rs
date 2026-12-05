@@ -105,6 +105,11 @@ pub struct ModelBody {
     /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
     /// is worked out from, guard direct replacement.
     running_on: Arc<OnceLock<(Body, Arc<kernel::RunningOn>)>>,
+    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
+    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
+    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
+    /// snapshots of this geometry; the body's shape guards direct replacement.
+    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -358,6 +363,7 @@ impl ModelBody {
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
+            blend_edge_lines: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -591,6 +597,18 @@ impl ModelBody {
         let work = || Arc::new(kernel::RunningOn::of(&self.body));
         let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
+    }
+
+    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
+    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
+    /// them. Worked out once and shared by the snapshots of this geometry.
+    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
+        let work = || {
+            let size = self.body.size();
+            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
+        };
+        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
+        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -1455,6 +1473,9 @@ pub struct ModelState {
     pub(crate) origin_frames: OriginFrames,
     /// Cosmetic threads (from Thread features and threaded holes).
     pub threads: Vec<ThreadInfo>,
+    /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
+    /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
+    pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
@@ -1668,6 +1689,7 @@ impl ModelState {
             frame_bodies,
             origin_frames,
             threads,
+            modelled_threads,
             bodies: _,
             sketches,
             sketch_copies,
@@ -1698,6 +1720,7 @@ impl ModelState {
             frame_bodies: frame_bodies.clone(),
             origin_frames: origin_frames.clone(),
             threads: threads.clone(),
+            modelled_threads: modelled_threads.clone(),
             bodies,
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
@@ -1799,6 +1822,9 @@ impl ModelState {
             }
         }
         serde_json::to_string(&self.threads).unwrap_or_default().hash(&mut h);
+        if !self.modelled_threads.is_empty() {
+            serde_json::to_string(&self.modelled_threads).unwrap_or_default().hash(&mut h);
+        }
         serde_json::to_string(&self.surface_sheets).unwrap_or_default().hash(&mut h);
         // Construction axes, planes and points so far: features find them here by name, and a
         // result taken from the cache brings back the ones it was made with, so one moved past
@@ -2031,6 +2057,12 @@ pub struct EvalCache {
     /// What a feature changed, by what it read ([`EvalKey::reads`]): made again on the model as
     /// it is now.
     changes: Store<CachedEval<Change>>,
+    /// What each import feature appended, by feature id, with the key it was stored under and
+    /// what it holds: kept outside `changes` and its byte budget while the feature is in the
+    /// design. A design's imported parts can hold more than the whole of `changes`, which then
+    /// dropped some of them on every replay and parsed their STEP text again ([`Model::evaluate`]
+    /// lets an entry go back to `changes` once its feature is no longer in the design).
+    imports: std::collections::HashMap<u64, PinnedImport>,
     /// The bodies of the states the models sharing this cache evaluated, to let go of their
     /// kernel forms ([`Model::release_left`]).
     noted: release::Noted,
@@ -2046,13 +2078,22 @@ impl Default for EvalCache {
     fn default() -> Self {
         EvalCache {
             states: Store::new(CACHE_BYTES),
-            changes: Store::new(CHANGE_BYTES),
+            changes: Store::new(change_bytes()),
+            imports: std::collections::HashMap::new(),
             noted: release::Noted::default(),
             hits: 0,
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
         }
     }
+}
+
+/// An import's change held for its feature ([`EvalCache::imports`]).
+#[derive(Debug)]
+struct PinnedImport {
+    key: u64,
+    change: CachedEval<Change>,
+    bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -2087,6 +2128,39 @@ impl EvalCache {
     #[doc(hidden)]
     pub fn forget_states(&mut self) {
         self.states = Store::new(self.states.budget);
+    }
+
+    /// Imports held for their features ([`EvalCache::imports`]), and the bytes they hold.
+    pub fn pinned_imports(&self) -> (usize, usize) {
+        (self.imports.len(), self.imports.values().map(|p| p.bytes).sum())
+    }
+
+    /// Keep import feature `feature`'s change under `key`. An earlier change of the same feature
+    /// (its file or settings since edited) goes back to the byte-bounded changes, where an undo
+    /// can still find it while it is worth keeping.
+    fn pin_import(&mut self, feature: u64, key: u64, change: CachedEval<Change>, bytes: usize) {
+        if let Some(old) = self.imports.insert(feature, PinnedImport { key, change, bytes })
+            && old.key != key
+        {
+            let ms = old.change.ms;
+            self.changes.put(old.key, old.change, old.bytes, ms);
+        }
+        // The same key may also sit in `changes` from before it was pinned: one copy is enough.
+        if let Some(stale) = self.changes.map.remove(&key) {
+            self.changes.by_worth.remove(&(stale.worth.to_bits(), key));
+            self.changes.bytes = self.changes.bytes.saturating_sub(stale.bytes);
+        }
+    }
+
+    /// Let the imports of features `live` does not hold go back to the byte-bounded changes.
+    fn unpin_imports_except(&mut self, live: &std::collections::HashSet<u64>) {
+        let gone: Vec<u64> = self.imports.keys().filter(|f| !live.contains(f)).copied().collect();
+        for f in gone {
+            if let Some(old) = self.imports.remove(&f) {
+                let ms = old.change.ms;
+                self.changes.put(old.key, old.change, old.bytes, ms);
+            }
+        }
     }
 
     /// The byte budget of whole-model results.
@@ -2178,6 +2252,17 @@ const CACHE_BYTES: usize = 64 << 20;
 /// kept than whole models: in a large design one model fills [`CACHE_BYTES`].
 const CHANGE_BYTES: usize = 256 << 20;
 
+/// A byte budget given in MiB by environment variable `var` (a positive whole number), else
+/// `default`: for trying a larger or smaller cache on a large design without a new build.
+fn budget_from_env(var: &str, default: usize) -> usize {
+    std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|mb| *mb > 0).map_or(default, |mb| mb.saturating_mul(1 << 20))
+}
+
+/// [`CHANGE_BYTES`], or `SOLIDCRAFT_CHANGE_CACHE_MB`.
+fn change_bytes() -> usize {
+    budget_from_env("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES)
+}
+
 /// Values by key, kept by what losing them would cost (GreedyDual-Size): past
 /// [`CACHE_ENTRIES`] values or `budget` bytes, the one worth least goes first. A value is worth
 /// the milliseconds it took to compute per byte it holds, on top of the worth of the last value
@@ -2267,6 +2352,8 @@ impl<S> CachedEval<S> {
 #[derive(Debug)]
 struct CacheEntry {
     key: u64,
+    /// The feature evaluated.
+    feature: u64,
     whole: CachedEval<Arc<ModelState>>,
     bytes: usize,
     change: Option<(u64, CachedEval<Change>)>,
@@ -2373,7 +2460,11 @@ impl CacheEntry {
             let pinned_bytes = m.ancestry.pinned(&whole.state);
             if let Some((k, change)) = self.change {
                 let bytes = change.state.retained_bytes();
-                m.changes.put(k, change, bytes, ms);
+                if matches!(change.state, Change::Import(_)) && change.error.is_none() {
+                    m.pin_import(self.feature, k, change, bytes);
+                } else {
+                    m.changes.put(k, change, bytes, ms);
+                }
             }
             let total_bytes = self.bytes.saturating_add(pinned_bytes);
             // Never pin an un-detached multi-state ancestor chain past the cache budget:
@@ -2393,7 +2484,7 @@ impl EvalCache {
         r
     }
     fn change(&mut self, key: u64) -> Option<CachedEval<Change>> {
-        let r = self.changes.get(key);
+        let r = self.changes.get(key).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| p.change.clone()));
         self.hits += usize::from(r.is_some());
         r
     }
@@ -2458,7 +2549,12 @@ impl ModelState {
     pub fn retained_bytes(&self) -> usize {
         let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
-        bodies + sketches + self.surface_sheets.len() * 4096 + self.threads.len() * 192 + self.construct.len() * 192
+        bodies
+            + sketches
+            + self.surface_sheets.len() * 4096
+            + self.threads.len() * 192
+            + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
+            + self.construct.len() * 192
     }
 
     /// [`ModelState::retained_bytes`] of what this state holds that `before` does not: bodies
@@ -2477,7 +2573,12 @@ impl ModelState {
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // A state holds its sheets made from surfaces as it holds its threads, a copy of its own:
         // each is charged.
-        bodies + sketches + self.surface_sheets.len() * 4096 + self.threads.len() * 192 + self.construct.len() * 192
+        bodies
+            + sketches
+            + self.surface_sheets.len() * 4096
+            + self.threads.len() * 192
+            + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
+            + self.construct.len() * 192
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
@@ -2731,6 +2832,9 @@ pub struct Model {
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
+    /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
+    /// geometry" off is not run again certified, and that refusal is not cached.
+    preview: bool,
     /// The checks the last `evaluate` left running ([`Model::settle_feature_checks`]).
     feature_checks: Option<Arc<overlap::Pending>>,
     /// A check refusal settled after its evaluation returned, for the next `evaluate` to fail the
@@ -5140,6 +5244,8 @@ struct ModelChange {
     named_faces: Option<Vec<Vec3>>,
     /// Cosmetic threads appended by this feature (`t.feature == feature`), in order.
     added_threads: Arc<[ThreadInfo]>,
+    /// Modelled threads this feature made (`t.feature == feature`), in order.
+    modelled_threads: Option<Vec<ThreadInfo>>,
     /// Inflated exact bounds of bodies this feature made or changed whose face names may fall
     /// back to geometry: replaying is sound only while no unread non-mesh body overlaps them.
     clear_of: Arc<[solidcraft_geom::Aabb3]>,
@@ -5202,7 +5308,10 @@ impl Change {
                         Changed::Kept(_) => 0,
                     })
                     .sum();
-                made + c.bodies.len() * 64 + c.sketch.as_ref().map_or(0, |s| s.retained_bytes()) + c.added_threads.len() * 128
+                made + c.bodies.len() * 64
+                    + c.sketch.as_ref().map_or(0, |s| s.retained_bytes())
+                    + c.added_threads.len() * 128
+                    + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
             }
             Change::Import(c) => {
                 let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
@@ -5476,6 +5585,7 @@ impl ModelState {
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
             && self.named_faces == before.named_faces
+            && self.modelled_threads == before.modelled_threads
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
             return None;
@@ -5529,7 +5639,8 @@ impl ModelState {
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
-            && others_same(&self.named_faces, &before.named_faces, feature);
+            && others_same(&self.named_faces, &before.named_faces, feature)
+            && others_same(&self.modelled_threads, &before.modelled_threads, feature);
         if !same_rest {
             return None;
         }
@@ -5599,6 +5710,7 @@ impl ModelState {
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
             added_threads: Arc::from(added_threads.to_vec()),
+            modelled_threads: self.modelled_threads.get(&feature).cloned(),
             clear_of: Arc::from(clear_boxes),
             clear_read_indices,
             relative: Relative::of(before, self, f, read, clear_checked).map(Arc::new),
@@ -5699,6 +5811,10 @@ impl ModelState {
         let mut next = ModelState { bodies, sketches, body_counter, ..self.clone() };
         if !change.added_threads.is_empty() {
             next.threads.extend(change.added_threads.iter().cloned());
+        }
+        next.modelled_threads.remove(&feature);
+        if let Some(t) = &change.modelled_threads {
+            next.modelled_threads.insert(feature, t.clone());
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
@@ -7163,6 +7279,15 @@ impl Model {
         self.background_checks = on;
     }
 
+    /// Evaluate for a live preview (T-4536): a feature that fails with "Certify geometry" off
+    /// shows the fast run's refusal, worded in full, instead of being run again certified, which
+    /// took as long again on every pick and radius a dialog tried. The refusal is held out of the
+    /// cache the model shares with its copies, so the feature's OK still runs it again certified
+    /// and reports that run. A result that builds is the same either way, and is cached as before.
+    pub fn set_preview(&mut self, on: bool) {
+        self.preview = on;
+    }
+
     /// The SMLib checks the last evaluation left running have not been settled yet
     /// ([`Model::settle_feature_checks`]).
     pub fn checking_features(&self) -> bool {
@@ -8431,6 +8556,8 @@ impl Model {
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
+                // A fast run's refusal a preview did not run again certified: not cached.
+                let mut unretried = false;
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
@@ -8451,7 +8578,9 @@ impl Model {
                         let first = feature_rigor(doc, f);
                         // The notes it starts with: the state it starts from is made again only
                         // for a retry, not copied ahead of every feature.
-                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| warning.clone());
+                        // A preview shows the fast run's refusal ([`Model::set_preview`]).
+                        let retry = (first == kernel::rigor::Rigor::Fast && !self.preview).then(|| warning.clone());
+                        unretried = first == kernel::rigor::Rigor::Fast && self.preview;
                         let mut at = first;
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
@@ -8704,7 +8833,7 @@ impl Model {
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
-                if !self.no_cache && !watched.cancelled() && !internal {
+                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
@@ -8716,7 +8845,7 @@ impl Model {
                         state: state.clone(),
                     };
                     let change = reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), whole.with(change)));
-                    let entry = CacheEntry { key: key.whole, bytes: state.added_bytes(&before), whole, change };
+                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
@@ -8823,6 +8952,13 @@ impl Model {
         self.held_reads.keep_current(&self.results);
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
+        // Imports held for features no longer in the design go back to the bounded changes.
+        if let Ok(mut m) = self.cache.lock()
+            && !m.imports.is_empty()
+        {
+            let live: std::collections::HashSet<u64> = doc.features.iter().map(|f| f.id).collect();
+            m.unpin_imports_except(&live);
+        }
         self.last_recomputed = recomputed;
         self.recomputed += recomputed;
         self.last_restored = restored;
@@ -12251,13 +12387,12 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Vec<kernel::EdgeInfo>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
+    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
     let mut out = Vec::with_capacity(pts.len());
     for (p, ti) in pts.iter().zip(on) {
         let found = seen.entry(ti).or_insert_with(|| {
             let mb = st.bodies.get(ti)?;
-            let size = mb.body.size();
-            Some((mb.body.edges((size * 1e-3).max(1e-3)).ok()?, mb.mesh().bounds()))
+            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
         });
         let Some((edges, bb)) = found else { return Vec::new() };
         let e = edges.iter().min_by(|x, y| {
