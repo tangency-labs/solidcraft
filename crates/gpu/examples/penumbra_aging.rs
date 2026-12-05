@@ -5,17 +5,21 @@ use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{
-        ErrorCode, ImageRequest, JobId, JobOptions, Phase,
+        ErrorCode, ImageHost, ImageRequest, JobId, JobOptions, Phase,
         aging::{AgingKind, AgingLayer, AgingStack, BodyName, BodyTarget},
     },
+    transmission::Transmission,
 };
-use solidcraft_viewport::Camera;
+use solidcraft_viewport::{Camera, surface::OpaqueSurface};
 use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let output = std::env::args_os()
         .nth(1)
-        .ok_or("usage: penumbra_aging NEW_DIR")?;
+        .ok_or("usage: penumbra_aging NEW_DIR [indirect] | --mixed-admission")?;
+    if output == "--mixed-admission" {
+        return mixed_admission();
+    }
     let out = Path::new(&output);
     fs::create_dir(out)?;
     let mut scene = ProductScene {
@@ -200,5 +204,157 @@ fn main() -> Result<(), Box<dyn Error>> {
         .expect_err("stale target selected");
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     assert!(err.message.contains("target identity changed"));
+    Ok(())
+}
+
+/// Reproduce the false refusal at the actual native host's admission boundary.
+/// No jobs, images or files are created; the default example is unchanged.
+fn mixed_admission() -> Result<(), Box<dyn Error>> {
+    let coupon = Mesh {
+        positions: [[10., -2., 0.], [14., -2., 0.], [14., 2., 0.], [10., 2., 0.]]
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .to_vec(),
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        tri_face: vec![0, 0],
+        ..Default::default()
+    };
+    let glass = Mesh {
+        positions: [
+            [-105., -2., -1.],
+            [-5., -2., -1.],
+            [-5., 2., -1.],
+            [-105., 2., -1.],
+            [-105., -2., 1.],
+            [-5., -2., 1.],
+            [-5., 2., 1.],
+            [-105., 2., 1.],
+        ]
+        .map(|[x, y, z]| Vec3::new(x, y, z))
+        .to_vec(),
+        // Outward closed box, twelve triangles.
+        triangles: vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+        tri_face: vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+        ..Default::default()
+    };
+    let scene = ProductScene {
+        bounds: coupon.bounds().union(&glass.bounds()),
+        meshes: vec![
+            ProductMesh {
+                name: "Small opaque aging coupon".into(),
+                mesh: Arc::new(coupon),
+                color: [139, 154, 172],
+                opacity: 1.,
+                surface: None,
+                transmission: None,
+                faces: vec![],
+            },
+            ProductMesh {
+                name: "Wide closed glass".into(),
+                mesh: Arc::new(glass),
+                color: [180; 3],
+                opacity: 1.,
+                surface: Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.52)?),
+                transmission: Some(Transmission::new(Vec3::ZERO, None)?),
+                faces: vec![],
+            },
+        ],
+    };
+    let req = ImageRequest {
+        width: 93,
+        height: 73,
+        transparent_background: true,
+        background: [0; 3],
+        studio_weights: None,
+        environment: None,
+        textures: None,
+        integrator: Default::default(),
+        raytrace: None,
+        camera: Camera {
+            target: Vec3::new(-46., 0., 0.),
+            yaw: 0.,
+            pitch: 1.42,
+            distance: 230.,
+            fov: 0.7,
+            ..Default::default()
+        },
+    };
+    let global = AgingLayer {
+        scale_mm: 0.02,
+        ..AgingLayer::preset(AgingKind::Dust)
+    };
+    let mut aging = AgingStack::default();
+    aging.push(global)?;
+    let opts = JobOptions {
+        samples: 8,
+        max_depth: 4,
+        aging,
+        ..Default::default()
+    };
+    assert!(scene.meshes[0].mesh.bounds().diagonal() / global.scale_mm < 4096.);
+    assert!(scene.meshes[1].mesh.bounds().diagonal() / global.scale_mm > 4096.);
+    assert!(
+        aging
+            .validate_scene(&scene)
+            .expect_err("legacy policy changed")
+            .message
+            .contains("4096 repeats")
+    );
+    let exercise = |label, host: ImageHost| -> Result<(), Box<dyn Error>> {
+        host.admit(
+            &scene,
+            &req,
+            JobOptions {
+                aging: Default::default(),
+                ..opts
+            },
+        )?;
+        host.admit(&scene, &req, opts)?;
+        let mut opaque = scene.clone();
+        opaque.meshes[1].transmission = None;
+        let err = host
+            .admit(&opaque, &req, opts)
+            .expect_err("oversized opaque body admitted");
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("4096 repeats"));
+        let mut targeted = AgingStack::default();
+        targeted.push(AgingLayer {
+            target: Some(BodyTarget {
+                body_index: 1,
+                body_name: BodyName::new("Wide closed glass")?,
+            }),
+            ..global
+        })?;
+        let err = host
+            .admit(
+                &scene,
+                &req,
+                JobOptions {
+                    aging: targeted,
+                    ..opts
+                },
+            )
+            .expect_err("explicit glass aging admitted");
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("explicit glass"));
+        println!(
+            "mixed-admission {label}: global opaque aging accepted; large opaque and explicitly aged glass refused"
+        );
+        Ok(())
+    };
+    exercise("regular", wavefront::host()?)?;
+    exercise("tiled-final", wavefront::tiled_final_host()?)?;
     Ok(())
 }

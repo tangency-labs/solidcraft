@@ -50,6 +50,9 @@ render, and desktop acceptance are different levels of evidence.
   coverage and passive surfaces, and 299 changed pixels when reversing
   the two applied layers. A separate five-test Rust suite checks the
   new pure-glass admission case and preserves legacy refusal.
+  The actual regular and tiled Penumbra hosts also admit the mixed
+  closed-glass/opaque test on both backends and keep the oversized opaque
+  and explicit glass-aging refusals. That control submits no image.
 - Focused review suites: 49 Node, 197 boundary Python, 40 Opus Python
   and 34 EXR/material/quality Python passed; one boundary and one Opus
   case intentionally skipped. These are not whole-repository CI.
