@@ -2,7 +2,8 @@
 //! point, from either end; the kernel's refusals as [`Error`]s; a radius law wider than its
 //! band's room built over the face's far edge, and one whose balls fold refused, alike by each
 //! variable-round call; rounds on a slot's walls in a revolved body refused where they would run
-//! off the wall (#18506).
+//! off the wall (#18506); a chain round that would roll onto a round its end face misses refused,
+//! naming the size that builds (T-4583).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -393,4 +394,87 @@ fn rounds_on_a_slots_walls_in_a_revolved_body_stop_at_its_ceiling() {
         named.push(size);
     }
     builds(&picks, named[0]);
+}
+
+/// The part of T-4583 (tickets.solidcraft.io/t/4583): the prism of (0, 0), (200, 0), (100, 100),
+/// (0, 100), 100 tall, its top front edge (y = 0, z = 100) rounded 90. That round leaves a strip
+/// of top 10 wide (90 <= y <= 100), and the slanted face x + y = 200 meets, in one smooth chain,
+/// the front face below the round (a vertical edge, z 0 to 10), the round (an arc of plane and
+/// cylinder) and the strip (the top edge from (110, 90, 100) to (100, 100, 100)).
+fn slanted_block_after_a_big_round() -> Body {
+    let b = prism(
+        &[(0.0, 0.0), (200.0, 0.0), (100.0, 100.0), (0.0, 100.0)],
+        100.0,
+    );
+    let e = edge_at(&b, [100.0, 0.0, 100.0]);
+    blend(&b, Blend::Round, &[e], &[90.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// T-4583: the chain of the slanted face's three edges rounded `r`.
+fn round_the_slanted_chain(b: &Body, r: f64) -> Result<Blended> {
+    let h = 45.0 * std::f64::consts::SQRT_2;
+    let picked = [
+        [110.0 + h, 90.0 - h, 10.0 + h],
+        [200.0, 0.0, 5.0],
+        [105.0, 95.0, 100.0],
+    ];
+    let edges = pick::edges(b, &picked, 1e-3).unwrap().unwrap();
+    assert_eq!(edges.len(), 3, "r {r}");
+    blend(b, Blend::Round, &edges, &[r; 3], &[], Corners::Filled)
+}
+
+/// T-4583: the ball of radius r on the top edge, at its point with y = y_e, touches the strip's
+/// plane at y_e - r / sqrt 2 (its section square to the edge, which runs along (-1, 1, 0), is
+/// the right-angle corner of the slanted face and the strip). It touches the strip itself
+/// (y >= 90) somewhere along the edge only while 100 - r / sqrt 2 >= 90: r <= 10 sqrt 2. Past
+/// that the round's rail lies past the strip's smooth edge with the 90 round all along, over the
+/// 90 round; but the round's end at (100, 100, 100) is cut off by the back face y = 100, which
+/// does not meet the 90 round (the strip lies between them), so the round has no face to end on
+/// there. It is refused as too large, naming that limit less the kernel's fit margin (a thousand
+/// of the edge's tolerance, 1e-5: 0.01), with the body untouched, and a round of that size
+/// builds. The limit is found by bisection on the ball's radius, a contact counting as off the
+/// strip once it lies past the strip's edge by more than the body's tolerance (at most 1e-4), so
+/// it is 10 sqrt 2 or up to sqrt 2 times that tolerance more. Before, 14.2 to 30 failed in the
+/// corner at that end with status 1001 ("Corner Edge Computation Failure"), and 35 and up were
+/// refused as cutting the part in pieces, naming 34.4 to 35.4, which failed too.
+#[test]
+fn a_chain_round_that_rolls_onto_a_round_its_end_face_misses_names_the_size_that_builds() {
+    all_fixes();
+    let limit = 10.0 * std::f64::consts::SQRT_2;
+    let builds = |r: f64| {
+        let b = slanted_block_after_a_big_round();
+        let before = b.volume(1e-12).unwrap();
+        round_the_slanted_chain(&b, r).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        assert!(b.volume(1e-12).unwrap() < before, "r {r}");
+    };
+    builds(14.0);
+    let mut named = Vec::new();
+    for r in [15.0, 30.0, 60.0] {
+        let b = slanted_block_after_a_big_round();
+        let before = b.volume(1e-12).unwrap();
+        let size = match round_the_slanted_chain(&b, r) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            }) => size,
+            other => panic!("r {r}: not the sized refusal: {other:?}"),
+        };
+        let least = limit - 0.01;
+        assert!(
+            least - 1e-9 <= size && size <= least + std::f64::consts::SQRT_2 * 1e-4,
+            "r {r}: {size}"
+        );
+        assert_eq!(
+            b.volume(1e-12).unwrap().to_bits(),
+            before.to_bits(),
+            "r {r}"
+        );
+        named.push(size);
+    }
+    builds(named[0]);
 }

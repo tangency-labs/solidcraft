@@ -2322,6 +2322,17 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// today's rolling-ball `NoRoom` refusal (`refuse_irregular_balls`).
     fn creation_clear_tight_corner_bridges(&mut self) {}
 
+    /// Not the fork's (T-4583): for a round of several whose rail rolled over a smooth far edge
+    /// of its face onto a face that no face at an open end of its edge meets, the largest
+    /// radius at which that rail does not roll over; `None` otherwise, and from the adapter over
+    /// [`ExecutiveAccess`], which holds no solvers.
+    ///
+    /// # Errors
+    /// An object that is not a live solver.
+    fn creation_rolled_end_unbuilt(&self, _solver: O) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
     /// Not the fork's (#14846): for a constant ball (of `radius`, `None`: the solver's own),
     /// the end of its edge that every ball on the edge's faces lies past, so that the round
     /// has no section between the edge's ends, and the largest radius that has one
@@ -4926,6 +4937,48 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(())
     }
 
+    /// Not the fork's (T-4583): a round of several whose rail rolled over a smooth far edge of
+    /// its face onto a face that no face at an open end of its edge meets
+    /// ([`BrepCreationAccess::creation_rolled_end_unbuilt`]) has no face to end on there: the
+    /// faces that cut its end off do not reach its rolled rail, which would have to roll back
+    /// onto the face it rolled off past the end (not built yet; before, the corner there failed
+    /// to find its end curve, status 1001). The least of their limits is refused with
+    /// [`FilletErrorType::NoRoom`] ([`NoRoomReason::RailLeavesFace`]), naming that radius less
+    /// the fit margin (open: at it the rail reaches the smooth edge).
+    ///
+    /// # Errors
+    /// The refusal; those of reading the solvers and their fits.
+    fn refuse_rolled_ends_unbuilt(
+        &mut self,
+        access: &mut impl BrepCreationAccess<O>,
+    ) -> Result<()> {
+        let mut least: Option<(f64, O)> = None;
+        let mut index = 0;
+        while let Some(solver) = self.solvers.get(index).copied() {
+            index += 1;
+            if let Some(limit) = access.creation_rolled_end_unbuilt(solver)? {
+                if least.is_none_or(|(l, _)| limit < l) {
+                    least = Some((limit, solver));
+                }
+            }
+        }
+        let Some((limit, solver)) = least else {
+            return Ok(());
+        };
+        let g = |x: f64| c_general(x, 0, 7);
+        self.note_open_fit(access, true, limit, FitKind::Radius, solver)?;
+        let edge = access.geometry_edge(solver)?;
+        let refused = self.record_no_room(
+            NoRoomReason::RailLeavesFace,
+            &format!(
+                "Fillet Error: a rail of the round rolls over a smooth edge of its face onto a face that no face at an end of the round meets, so the round has no face to end on there: a radius below {} keeps the rail on its face",
+                g(limit)
+            ),
+        );
+        self.error.edge = Some(edge);
+        refused
+    }
+
     /// The fork's `CreateFilletBrep` block after the ball's regularity (862971f, e568e45,
     /// aac4288): a convex blend that would take all of the part between its rails
     /// somewhere along its edge would cut the part into pieces; the one whose size that
@@ -5009,6 +5062,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
         }
 
+        // Not upstream (T-4583): a round of several whose rail rolls over onto a face that no
+        // face at an open end of its edge meets, which has no face to end on there, refused
+        // naming the largest radius that rolls no rail.
+        self.refuse_rolled_ends_unbuilt(access)?;
         // Not upstream (WR-696; the fork's tangency-labs/smlib#79, 410dfe1 to a34b5e8 and
         // a3d6d81, which replaced its `BallFitsItsFaces`): the rolling ball's local regularity
         // along each blend's edge, refused naming the radius that works.

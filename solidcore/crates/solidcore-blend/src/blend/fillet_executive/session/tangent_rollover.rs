@@ -34,7 +34,7 @@
 //! most `RAIL_PIECES` of them for each face, each halved at most `RAIL_DEPTH` times; the fold
 //! bound's boxes likewise, at most `FOLD_BOXES`, each halved at most `FOLD_DEPTH` times).
 
-use super::ball_regular::ball_section_at;
+use super::ball_regular::{ball_section_at, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
@@ -210,6 +210,7 @@ impl FilletSession<'_> {
             })
             .collect();
         let ends = self.rounds_ends(&ids)?;
+        self.objects.rolled_ends_unbuilt.clear();
         // each round's closed-form decision, made once on the faces as they are before any
         // round rolls (rolling changes a solver's offset surfaces, not the body): the round's
         // own where it is lone or apart, and for the others' apart test, where a decision
@@ -336,6 +337,16 @@ impl FilletSession<'_> {
                     None => &mut *self.objects.target,
                 };
                 // where the closed form decided, it rolls onto an edge only
+                // (T-4583) a round of several whose rail lies past its face all along, over a
+                // smooth edge onto a face that no face at an open end of its edge meets: noted
+                // with the largest radius whose rail does not
+                if !lone && !onto_edge_only {
+                    if let Some(limit) =
+                        rolled_end_unbuilt(k, on, solver, inputs, i, ends.as_deref())?
+                    {
+                        self.objects.rolled_ends_unbuilt.push((id, limit));
+                    }
+                }
                 rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
@@ -836,6 +847,160 @@ fn probe<T>(result: Result<T>) -> Result<Option<T>> {
         Err(_) => Ok(None),
     }
 }
+
+/// Not upstream (T-4583): whether a rail of a round of several lies past its face all along
+/// the round's edge ([`sides_wholly_off`]), beyond a smooth far edge of that face, while it would
+/// end at an open end of the round's edge (a vertex no other round's edge has, `ends` being each
+/// round's edge's vertices and `i` this round's) where no face but the round's own two meets any
+/// face beyond such an edge (shares an edge with it, or has the vertex on it). Rolled onto the
+/// face beyond, or not, the round then has no face to end on there: the faces that cut its end
+/// off do not reach the face its rail lies over (it would have to roll on that face and back onto
+/// the face it rolled off past the vertex, which is not built yet). Then the largest radius of the
+/// ball at which that rail does not lie past its face all along the edge (by bisection on the
+/// ball's radius, [`LIMIT_BISECTIONS`] steps of [`sides_wholly_off`]); `None` otherwise. The
+/// solver is as before after.
+///
+/// # Errors
+/// Those of the topology queries; [`SolidError::Unported`] and a cancellation from the probes;
+/// those of setting the ball's radius.
+fn rolled_end_unbuilt(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    i: usize,
+    ends: Option<&[Vec<VertexId>]>,
+) -> Result<Option<f64>> {
+    let Some(ends) = ends else {
+        return Ok(None);
+    };
+    if inputs.chamfer {
+        return Ok(None);
+    }
+    let own = inputs.offsets.iter().fold(0.0_f64, |m, d| m.max(d.abs()));
+    if own.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return Ok(None);
+    }
+    let mut open_ends: Vec<(VertexId, Vec<FaceId>, Vec<FaceId>)> = Vec::new();
+    for v in edge::vertices(target, inputs.edge, None)?
+        .into_iter()
+        .flatten()
+    {
+        let shared = ends
+            .iter()
+            .enumerate()
+            .any(|(j, others)| j != i && others.contains(&v));
+        if shared {
+            continue;
+        }
+        let at_v = crate::topology::vertex::faces(target, v)?;
+        let end_faces: Vec<FaceId> = at_v
+            .iter()
+            .copied()
+            .filter(|f| !inputs.faces.contains(f))
+            .collect();
+        if !end_faces.is_empty() {
+            open_ends.push((v, at_v, end_faces));
+        }
+    }
+    if open_ends.is_empty() {
+        return Ok(None);
+    }
+    // the sides whose face has a smooth far edge onto a face that no end face meets, found from
+    // the topology before any section is solved
+    let mut sides_unbuilt = [false; 2];
+    for (rail, &face) in inputs.faces.iter().enumerate() {
+        let mut beyond: Vec<FaceId> = Vec::new();
+        for e in face_p4::edges(target, face, None, false, None)? {
+            if e == inputs.edge {
+                continue;
+            }
+            let Some((true, _)) = probe(test_manifold_tangent_rollover(
+                k,
+                target,
+                e,
+                inputs.tangency,
+            ))?
+            else {
+                continue;
+            };
+            beyond.extend(
+                edge::faces(target, e, None)?
+                    .into_iter()
+                    .filter(|&f| f != face),
+            );
+        }
+        if beyond.is_empty() {
+            continue;
+        }
+        for (_, at_v, end_faces) in &open_ends {
+            if beyond.iter().any(|f| at_v.contains(f)) {
+                continue;
+            }
+            let mut meets = false;
+            for &f in end_faces {
+                for e in face_p4::edges(target, f, None, false, None)? {
+                    if edge::faces(target, e, None)?
+                        .iter()
+                        .any(|g| beyond.contains(g))
+                    {
+                        meets = true;
+                    }
+                }
+            }
+            if !meets {
+                if let Some(side) = sides_unbuilt.get_mut(rail) {
+                    *side = true;
+                }
+            }
+        }
+    }
+    if !sides_unbuilt.contains(&true) {
+        return Ok(None);
+    }
+    // a side so placed whose rail lies past its face all along the edge
+    let saved = solver.base().clone();
+    let off = probe(sides_wholly_off(k, target, solver, inputs, false));
+    *solver.base_mut() = saved.clone();
+    let Some(Some(sides)) = off? else {
+        return Ok(None);
+    };
+    let unbuilt = (0..2).find(|&rail| {
+        sides_unbuilt.get(rail) == Some(&true) && sides.wholly_off.get(rail) == Some(&true)
+    });
+    let Some(rail) = unbuilt else {
+        return Ok(None);
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = own;
+    for _ in 0..LIMIT_BISECTIONS {
+        let mid = 0.5 * (lo + hi);
+        if !set_ball_radius(solver, mid)? {
+            break;
+        }
+        let trial = Inputs {
+            edge: inputs.edge,
+            faces: inputs.faces,
+            offsets: inputs.offsets.map(|d| d * (mid / own)),
+            tangency: inputs.tangency,
+            chamfer: inputs.chamfer,
+        };
+        let off = probe(sides_wholly_off(k, target, solver, &trial, false));
+        *solver.base_mut() = saved.clone();
+        let rolls = matches!(off?, Some(Some(ref s)) if s.wholly_off.get(rail) == Some(&true));
+        if rolls {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    set_ball_radius(solver, own)?;
+    *solver.base_mut() = saved;
+    Ok(Some(lo))
+}
+
+/// The bisection steps of [`rolled_end_unbuilt`] on the ball's radius.
+const LIMIT_BISECTIONS: usize = 40;
 
 /// The faces `solver`'s ball rolls onto across a smooth far edge of the face on each side, the
 /// whole length of its edge, or `None` on a side where it touches its own face.
