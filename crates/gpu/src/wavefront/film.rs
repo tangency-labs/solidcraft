@@ -601,7 +601,7 @@ pub fn tiled_final_host_with_rectangular_glass() -> Result<ImageHost> {
 }
 
 /// Native point/spot witness for one nominated matte receiver through a
-/// polished mesh. It measures the first verified branch found by a
+/// polished mesh. It measures the first verified contributing branch found by a
 /// bounded search, not all caustic paths or the default renderer.
 #[doc(hidden)]
 pub fn tiled_delta_mesh_witness_host(receiver: String, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {

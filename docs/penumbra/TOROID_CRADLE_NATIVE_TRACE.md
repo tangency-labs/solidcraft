@@ -596,3 +596,40 @@ produced the exact reference image in both packing orders. The native
 synthetic slab, curved glass, occluder and off-cone controls pass. No
 driver timeout was logged during this pass. A full-size solution still
 needs spatial candidate reduction and unbiased multi-branch weighting.
+
+### Spotlight branch acceptance
+
+The experimental witness now accepts a branch only if the verified
+path contributes positive irradiance after the authored spot cone,
+the receiver cosine and medium attenuation. A geometrically valid
+out-of-cone branch does not end the search. Black and zero-power
+sources need no scout work. This is still a first-contributing-root
+witness, not a sum over all roots or a production caustic estimator.
+
+Run `penumbra_tiled_delta_mesh OUT_DIR --two-roots` for the native
+regression. Its two wedge prongs are connected outside the optical
+paths so the registered job sees one watertight shell. Each spotlight
+deliberately seeds the valid but outside-cone prong first. Before the
+fix both Radeon renders were black (0/576 pixels); after the fix both
+light 576/576 pixels and each linear EXR is byte-identical across the
+two body orders. The ordinary slab, curved glass, blocker, and inside/
+outside-spot controls also pass on Radeon. No generic mixed-light
+admission or default renderer settings changed.
+
+The two-root positive and packing-order checks also pass on software
+Vulkan. The boundary suite passed 311 tests with one skip.
+
+### Faithful Opus V resolution check
+
+Reopened the 701-body winding-verified Opus V derivative with the
+registered Tiled Final admission checker, then repeated on a private
+160×90 copy of its 1280×720 shot. The only document changes in that
+copy were width and height; the saved camera, 4 area lights, 7 points
+or spots, 30 transmissive-shadow intents and appearance settings were
+unchanged. All 702 other ZIP members were byte-identical by SHA-256
+and the original file was unchanged. Both sizes reject the same
+touching/overlapping surface pair (render.scene indices 233 and 238)
+before tracing. Lowering resolution or changing the framing cannot by
+itself make this full-scene preparation succeed. No authored crop or
+master was produced. The isolated spot regression uses a separate
+native witness, not a bypass for that scene-admission gate.

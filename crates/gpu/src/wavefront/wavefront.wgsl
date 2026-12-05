@@ -1632,6 +1632,7 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
         || receiver>=arrayLength(&triangles) || triangles[receiver].a.w!=f32(camera.optical_upper.w) {return;}
     let glass=camera.optical[0];
     let lamp=studio.lights[0]; // the staged host admits exactly one punctual light
+    if !(lamp.v.x>0.0) || !any(lamp.rgb.xyz>vec3(0.0)) {return;}
     let p=ray.hit.xyz;
     let source=lamp.position.xyz;
     let center=(glass.lo.xyz+glass.hi.xyz)*0.5;
@@ -1671,8 +1672,14 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
         let path=delta_mesh_verify_pair(p,source,glass.attenuation_ior.w,glass.lo.w,receiver,pair);
         if !path.valid {continue;}
         let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
-        let rgb=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*max(0.0,path.u.z)*path.transmission);
-        ray.shadow=vec4(rgb*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord),1.0);
+        let receiver_cosine=max(0.0,path.u.z);
+        // Geometric validity alone is insufficient: a narrower spotlight
+        // can illuminate another stationary path but not this one.
+        if !(cone>0.0 && receiver_cosine>0.0) {continue;}
+        let rgb=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*receiver_cosine*path.transmission);
+        let irradiance=rgb*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord);
+        if !any(irradiance>vec3(0.0)) {continue;}
+        ray.shadow=vec4(irradiance,1.0);
         break;
     }
     ray.shadow_origin.w=f32(end);

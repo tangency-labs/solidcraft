@@ -157,20 +157,23 @@ fn submit(
     Ok(exr.to_vec())
 }
 fn inspect(exr: &[u8]) -> ([f64; 3], usize) {
+    inspect_size(exr, W, H)
+}
+fn inspect_size(exr: &[u8], width: usize, height: usize) -> ([f64; 3], usize) {
     // All files in the witness are uncompressed A/B/G/R scanlines.
-    let stride = 8 + W * 16;
+    let stride = 8 + width * 16;
     let mut sum = [0.; 3];
     let mut positives = 0;
-    for (y, row) in exr[exr.len() - H * stride..]
+    for (y, row) in exr[exr.len() - height * stride..]
         .chunks_exact(stride)
         .enumerate()
     {
         let word = |i| u32::from_le_bytes(row[i..i + 4].try_into().unwrap());
-        assert_eq!((word(0) as usize, word(4) as usize), (y, W * 16));
-        for x in 0..W {
+        assert_eq!((word(0) as usize, word(4) as usize), (y, width * 16));
+        for x in 0..width {
             assert_eq!(f32::from_bits(word(8 + x * 4)), 1.);
             for (c, total) in sum.iter_mut().enumerate() {
-                let v = f32::from_bits(word(8 + ((3 - c) * W + x) * 4));
+                let v = f32::from_bits(word(8 + ((3 - c) * width + x) * 4));
                 assert!(v.is_finite() && v >= 0.);
                 *total += f64::from(v);
                 if c == 0 && v > 0. {
@@ -179,7 +182,7 @@ fn inspect(exr: &[u8]) -> ([f64; 3], usize) {
             }
         }
     }
-    (sum.map(|n| n / (W * H) as f64), positives)
+    (sum.map(|n| n / (width * height) as f64), positives)
 }
 
 fn retained_faces(path: &Path) -> R<Vec<[Vec3; 3]>> {
@@ -294,16 +297,157 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
     Ok(())
 }
 
+// A U-shaped closed shell with two tilted prongs. The bridge is
+// outside the receiver/light paths but keeps one connected manifold.
+fn spotlight_wedges(receiver: Vec3, emitter: Vec3, ior: f64, reverse: bool) -> R<ProductScene> {
+    let xs = [-1.39f64, -0.61, 0.61, 1.39];
+    let ys = [-0.43, 0.51, 1.5];
+    let z = |x: f64, top: bool| {
+        let center_x = x.signum();
+        let first = Vec3::new(center_x, receiver.y, -2.);
+        let last = Vec3::new(center_x, receiver.y, 2.);
+        let incoming = (first - receiver).normalized().unwrap();
+        let outgoing = (emitter - last).normalized().unwrap();
+        let (center, normal) = if top {
+            (last, Vec3::Z * ior - outgoing)
+        } else {
+            (first, incoming - Vec3::Z * ior)
+        };
+        center.z - normal.x / normal.z * (x - center_x)
+    };
+    let vertex = |(x, y): (usize, usize), top| Vec3::new(xs[x], ys[y], z(xs[x], top));
+    let used = [[true, false, true], [true; 3]];
+    let mut faces = Vec::new();
+    let mut quad = |[a, b, c, d]: [Vec3; 4]| faces.extend([[a, b, c], [a, c, d]]);
+    for y in 0..2 {
+        for x in 0..3 {
+            if !used[y][x] {
+                continue;
+            }
+            let corners = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)];
+            let [a, b, c, d] = corners.map(|p| vertex(p, false));
+            quad([a, d, c, b]);
+            quad(corners.map(|p| vertex(p, true)));
+            let neighbors = [
+                y > 0 && used[y - 1][x],
+                x < 2 && used[y][x + 1],
+                y < 1 && used[y + 1][x],
+                x > 0 && used[y][x - 1],
+            ];
+            for (i, attached) in neighbors.into_iter().enumerate() {
+                if !attached {
+                    let p = corners[i];
+                    let q = corners[(i + 1) % 4];
+                    quad([
+                        vertex(p, false),
+                        vertex(q, false),
+                        vertex(q, true),
+                        vertex(p, true),
+                    ]);
+                }
+            }
+        }
+    }
+    let mut glass = body("Bridged optical wedges", faces, [0; 3]);
+    glass.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, ior)?);
+    glass.transmission = Some(
+        Transmission::new(Vec3::new(0.012, 0.012, 0.012), None)?.with_shadow_transmission(true),
+    );
+    let matte = body(
+        "Measured receiver",
+        plane(0., 0.25).map(|row| row.map(|p| p + receiver)),
+        [210; 3],
+    );
+    let mut meshes = vec![glass, matte];
+    if reverse {
+        meshes.reverse();
+    }
+    let bounds = meshes
+        .iter()
+        .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
+    Ok(ProductScene { bounds, meshes })
+}
+
+fn run_spotlight_roots(out: &Path) -> R<()> {
+    let receiver = Vec3::new(0., 0.17, -7.);
+    let emitter = Vec3::new(0., 0.17, 8.);
+    let ior = 1.54;
+    let (width, height) = (48, 12);
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":width,"height":height,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[receiver.x,receiver.y,receiver.z],"yaw":0.0,
+                  "pitch":std::f64::consts::FRAC_PI_2,"distance":2.5,"fov":0.002}
+    }))?;
+    let mut results = Vec::new();
+    for (index, side) in [-1., 1.].into_iter().enumerate() {
+        let into_spot = (Vec3::new(side, 0.17, 2.) - emitter).normalized().unwrap();
+        let options: JobOptions = serde_json::from_value(json!({
+            "seed":473,"samples":1,"max_depth":3,"linear_exr":true,
+            "lighting":{"environment":[0,0,0],"punctual_lights":[{
+                "position_mm":[emitter.x,emitter.y,emitter.z],"color":[1.0,1.0,1.0],
+                "intensity":48.0,"reference_distance_mm":4.0,"minimum_distance_mm":0.1,
+                "cone":{"emitted_axis":[into_spot.x,into_spot.y,into_spot.z],
+                        "inner_half_angle_radians":0.06,"outer_half_angle_radians":0.2}
+            }]}
+        }))?;
+        // Seed the *other* wedge, a valid geometric path with zero spot
+        // weight. The unseeded broad search must find the lit wedge.
+        let host = wavefront::tiled_delta_mesh_witness_host(
+            "Measured receiver".into(),
+            None,
+            Some(Vec3::new(-side, 0.17, 2.)),
+        )?;
+        let label = if side < 0. { "spot-left" } else { "spot-right" };
+        let exr = submit(
+            &host,
+            out,
+            label,
+            2 * index as u64 + 1,
+            spotlight_wedges(receiver, emitter, ior, false)?,
+            &req,
+            options,
+        )?;
+        let reversed = submit(
+            &host,
+            out,
+            &format!("{label}-reversed"),
+            2 * index as u64 + 2,
+            spotlight_wedges(receiver, emitter, ior, true)?,
+            &req,
+            options,
+        )?;
+        assert_eq!(exr, reversed, "spot result depends on body packing order");
+        let (mean, positives) = inspect_size(&exr, width, height);
+        println!(
+            "SPOT_TWO_ROOTS {label} lit_pixels={positives}/{} mean={mean:?}",
+            width * height
+        );
+        results.push((positives, mean));
+    }
+    for (positive, mean) in results {
+        assert_eq!(
+            positive,
+            width * height,
+            "an out-of-cone geometric branch suppressed an illuminated branch"
+        );
+        assert!(mean[0] > 0.01, "illuminated branch has insufficient energy");
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !matches!(args.len(), 1 | 4) {
+    if !matches!(args.len(), 1 | 2 | 4) || (args.len() == 2 && args[1] != "--two-roots") {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON]"
                 .into(),
         );
     }
     let out = Path::new(&args[0]);
     fs::create_dir(out)?;
+    if args.len() == 2 {
+        return run_spotlight_roots(out);
+    }
     if args.len() == 4 {
         return run_retained(out, &args);
     }
