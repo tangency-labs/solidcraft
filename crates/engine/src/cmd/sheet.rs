@@ -1985,9 +1985,14 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
 /// command reports and a flat pattern view draws, one reader for both.
 pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<Value> {
+    surface_flat_json(&flat_sheet(s, body, cmd)?)
+}
+
+/// The validated exact sheet behind the flat reply, before its display-only outline sampling.
+pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
-    surface_flat_json(&sk)
+    Ok(sk)
 }
 
 /// How the flat DXF writes the curves that are neither lines nor circular arcs.

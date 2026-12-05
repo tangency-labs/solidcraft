@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod drawing_centre_mark;
+pub mod flat_alignment;
 pub mod gdt_leader;
 pub mod leader;
 pub mod ops;
