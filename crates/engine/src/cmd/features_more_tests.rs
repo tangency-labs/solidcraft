@@ -5957,7 +5957,11 @@ fn a_spline_plates_side_drafts_under_two_bosses_that_nearly_touch() {
     let l = (before.area - 2.0 * a0) / h;
     let (r, hb) = (0.24_f64, 0.48_f64);
     for y in [-0.240005, 0.240005] {
-        run(&mut s, "solid.cylinder", json!({"radius": r, "height": hb, "base": [300.0, y, 1.0], "axis": "Z", "operation": "join", "targets": ["Part"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": hb, "base": [300.0, y, 1.0], "axis": "Z", "operation": "join", "targets": ["Part"]}),
+        );
     }
     let t = 3.0_f64.to_radians().tan();
     let expected = a0 * h - l * t * h * h / 2.0 + std::f64::consts::PI * t * t * h * h * h / 3.0 + 2.0 * std::f64::consts::PI * r * r * hb;
