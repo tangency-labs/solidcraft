@@ -1065,7 +1065,7 @@ impl FootBlend {
             Ok(s) => Ok(s),
             Err(miss) => {
                 let whole = [[self.interval.min(), self.interval.max()]];
-                let miss = self.decided(k, miss, &whole, legs)?;
+                let miss = self.decided(k, miss, &whole, LegLaw::whole(legs))?;
                 Err(self.miss_error(miss, None).into_error())
             }
         }
@@ -2141,7 +2141,7 @@ impl FootBlend {
                 // two bodies: a station with no toe is refused here, not left to the build, its
                 // leg proved over the segments the build proves (the whole joint's for no spans)
                 Err(miss) if prove => {
-                    let refused = self.refusal(k, miss, &self.segments_of(within), legs)?;
+                    let refused = self.law_refusal(k, miss, &self.segments_of(within), law)?;
                     // a leg that fits on the supports' surfaces: searched on the faces too,
                     // from it down, as for a toe off its face
                     match (miss, refused.fit()) {
@@ -3719,7 +3719,7 @@ impl FootBlend {
                         roots.push(s.root);
                         solved.push(s);
                     }
-                    Err(miss) => return Err(self.refusal(k, miss, &[[a, b]], legs)?),
+                    Err(miss) => return Err(self.law_refusal(k, miss, &[[a, b]], law)?),
                 }
             }
             weigh_tips(&mut rows)?;
@@ -3760,7 +3760,7 @@ impl FootBlend {
                 let (row, s) = match made {
                     Ok(made) => made,
                     Err(miss) => {
-                        return Err(self.refusal(k, miss, &[[a, b]], legs)?);
+                        return Err(self.law_refusal(k, miss, &[[a, b]], law)?);
                     }
                 };
                 if ramp.is_some() {
@@ -3915,16 +3915,15 @@ impl FootBlend {
     /// one from the root, so it does not prove those (a face cut by a hole, a rod's far side)
     /// and they stay as the solve gave them. Any other miss is as it is.
     ///
+    /// Each station's leg is the leg law's there (`law`): in a tapered or rounded end's
+    /// zone the leg falls to the tip, so a face that does not reach the weld's leg may still
+    /// reach the leg at the station, and only the station's own leg decides. A station with
+    /// no positive leg there (the tip) decides nothing.
+    ///
     /// # Errors
     ///
     /// Those of the evaluations and the enclosures.
-    fn decided(
-        &self,
-        k: &Kernel,
-        miss: Miss,
-        segments: &[[f64; 2]],
-        legs: [f64; 2],
-    ) -> Result<Miss> {
+    fn decided(&self, k: &Kernel, miss: Miss, segments: &[[f64; 2]], law: LegLaw) -> Result<Miss> {
         let Miss::Foot {
             t,
             side,
@@ -3933,15 +3932,15 @@ impl FootBlend {
         else {
             return Ok(miss);
         };
-        let Some(&z) = legs.get(side) else {
-            return Ok(miss);
-        };
         let mut stations = vec![t];
         for &[a, b] in segments {
             stations.extend(self.proof_stations(a, b)?);
         }
         for at in stations {
-            if self.reach_below(k, side, at, z)? {
+            let Some(z) = law.leg(side, at) else {
+                return Ok(miss);
+            };
+            if z > 0.0 && self.reach_below(k, side, at, z)? {
                 return Ok(Miss::Foot {
                     t: at,
                     side,
@@ -3987,6 +3986,7 @@ impl FootBlend {
         let mut cells = vec![[Ivl::checked(lo.x, hi.x), Ivl::checked(lo.y, hi.y)]];
         let mut budget = REACH_CELLS;
         while let Some(cell) = cells.pop() {
+            k.check_cancelled(OP)?;
             let Some(left) = budget.checked_sub(1) else {
                 return Ok(false);
             };
@@ -4045,13 +4045,30 @@ impl FootBlend {
         segments: &[[f64; 2]],
         legs: [f64; 2],
     ) -> Result<SolidError> {
-        let miss = self.decided(k, miss, segments, legs)?;
+        self.law_refusal(k, miss, segments, LegLaw::whole(legs))
+    }
+
+    /// [`FootBlend::refusal`] of a miss met under the leg law `law`: "no toe" is decided
+    /// against the law's leg at each station ([`FootBlend::decided`]); the leg that fits is
+    /// the weld's (the law's legs), the size the weld names, searched as for any miss.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::refusal`].
+    fn law_refusal(
+        &self,
+        k: &Kernel,
+        miss: Miss,
+        segments: &[[f64; 2]],
+        law: LegLaw,
+    ) -> Result<SolidError> {
+        let miss = self.decided(k, miss, segments, law)?;
         let fit = match miss {
             Miss::Foot {
                 t,
                 side,
                 kind: MissKind::NoToe,
-            } => self.leg_fit(k, side, segments, Some(t), legs)?,
+            } => self.leg_fit(k, side, segments, Some(t), law.legs)?,
             // (an arc past its bound is refused with its size where the bound is proved,
             // `add_span`)
             Miss::Cuts { .. } | Miss::Foot { .. } => None,
@@ -6257,6 +6274,65 @@ mod tests {
             _ => panic!("{off:?}"),
         }
     }
+
+    /// "No toe at the leg" is decided against the leg at the station (#23874): in a tapered
+    /// end's zone the leg law's, not the weld's. The square corner's first face ends 40 from
+    /// the root (its box). A solve at the middle of the joint that did not converge, with a
+    /// leg of 45, is "no toe" for the whole leg; in a taper whose tip is the joint's end the
+    /// leg there is 22.5, which the face reaches, so the miss stays a solve that did not
+    /// converge. Near the zone's whole section the leg, 42.75, is past the face again: "no
+    /// toe". The reach's work list polls the kernel's token before each cell.
+    #[test]
+    fn no_toe_in_a_tapered_end_is_decided_at_the_station_s_leg() {
+        use super::{BeadEnd, FootRamp, LegLaw, Miss, MissKind};
+        use crate::geom::extent3d::Extent3d;
+        use crate::geom::vector3d::Point3;
+        use crate::kernel::{Kernel, KernelOptions};
+        let k = Kernel::new(&KernelOptions::default());
+        let (mut blend, [lo, hi]) = square_corner(&k);
+        blend.boxes = [
+            Some(Extent3d::from_points(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(40.0, 0.0, 10.0),
+            )),
+            None,
+        ];
+        let at = |share: f64| lo + share * (hi - lo);
+        let missed = |t: f64| Miss::Foot {
+            t,
+            side: 0,
+            kind: MissKind::NotConverged {
+                residual: 1.0,
+                step: 1.0,
+                tolerance: 1e-9,
+            },
+        };
+        let no_toe = |law: LegLaw, t: f64| {
+            let decided = blend.decided(&k, missed(t), &[], law).unwrap();
+            matches!(
+                decided,
+                Miss::Foot {
+                    kind: MissKind::NoToe,
+                    ..
+                }
+            )
+        };
+        let whole = LegLaw::whole([45.0; 2]);
+        assert!(no_toe(whole, at(0.5)), "the whole leg is past the face");
+        let taper = LegLaw {
+            legs: [45.0; 2],
+            ramp: Some(FootRamp {
+                full: lo,
+                tip: hi,
+                shape: BeadEnd::Taper,
+            }),
+        };
+        assert!(!no_toe(taper, at(0.5)), "the face reaches the leg there");
+        assert!(no_toe(taper, at(0.05)), "the leg near the whole section");
+        // the reach stops at its next cell when cancelled
+        let polls = own_polls(|k| blend.reach_below(k, 0, at(0.5), 45.0));
+        assert!(polls > 0, "the reach's work list does not poll");
+    }
 }
 
 /// The most times [`FootBlend::prove_work`] halves a piece to prove a foot over it.
@@ -7211,7 +7287,7 @@ impl FootBlend {
         for i in 0..self.sides.len() {
             match self.side_pieces(k, i, law, within)? {
                 Ok(work) => works.push(work),
-                Err(miss) => return Err(self.side_refusal(k, i, miss, segment, legs)?),
+                Err(miss) => return Err(self.side_refusal(k, i, miss, segment, law)?),
             }
         }
         let mut proof = SegmentProof::default();
@@ -7229,7 +7305,7 @@ impl FootBlend {
                         *pieces = side.pieces;
                     }
                 }
-                Err(miss) => return Err(self.side_refusal(k, i, miss, segment, legs)?),
+                Err(miss) => return Err(self.side_refusal(k, i, miss, segment, law)?),
             }
         }
         self.prove_rise(k, segment)?;
@@ -7243,16 +7319,16 @@ impl FootBlend {
         i: usize,
         miss: SideMiss,
         segment: [f64; 2],
-        legs: [f64; 2],
+        law: LegLaw,
     ) -> Result<SolidError> {
         let within = core::slice::from_ref(&segment);
         match miss {
             SideMiss::Foot { t, kind } => {
-                self.refusal(k, Miss::Foot { t, side: i, kind }, within, legs)
+                self.law_refusal(k, Miss::Foot { t, side: i, kind }, within, law)
             }
             SideMiss::Unproved { graze: Some(t), .. } => {
                 let kind = MissKind::NoToe;
-                self.refusal(k, Miss::Foot { t, side: i, kind }, within, legs)
+                self.law_refusal(k, Miss::Foot { t, side: i, kind }, within, law)
             }
             SideMiss::Unproved {
                 halvings,
