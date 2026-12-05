@@ -187,3 +187,11 @@ agreement with the CAD pose grid, a held step cut, easing, continuous
 multi-turn yaw and malformed-input refusal. It also reruns the original
 joint, contact and named exploded-view probes. This is not a light track,
 editor timeline, preview connection or production Opus export.
+
+The headless Workspace clock adapter reconciles half-open clip export
+with the native inclusive pose/camera API: for N display frames it
+requests an N+1 evaluator grid and never displays the duplicate seam.
+Camera, light and pose receipts cannot join unless the clip, capture
+generation, requested frame/range, grid, frame rate and targets match.
+The adapter does not evaluate native light motion or connect a desktop
+timeline; those remain separate steps.
