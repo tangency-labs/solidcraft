@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CENTER_CONTRACT)
         .output(output_schema_for::<CentersOfMass>)
-        .params("bodies?: [names] (default all): the centre of mass (uniform density) of each and of all together, from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
+        .params("bodies?: [names] (default all): the centre of mass of each body and of all together (weighted by each body's material density), from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
 ];
 
 /// Curvature (signed, 1/mm) and unit normal of a segment at `t`.
@@ -467,7 +467,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
     let mut out = Vec::new();
-    let (mut vol, mut moment) = (0.0, Vec3::ZERO);
+    let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
@@ -495,8 +495,10 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
+        let body_mass = volume * s.doc.density(b.definition_name());
         vol += volume;
-        moment += centroid * volume;
+        mass += body_mass;
+        moment += centroid * body_mass;
         out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
@@ -509,7 +511,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             },
         ));
     }
-    let c = if vol.abs() > 1e-300 { moment / vol } else { Vec3::ZERO };
+    let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
 }
 
@@ -924,5 +926,49 @@ mod tests {
             .clone();
         let r = s.execute("inspect.center_of_mass", &json!({"bodies": [copy]})).unwrap();
         assert!((at(&r, 1) - 305.0).abs() < 1e-6, "{r}");
+    }
+
+    /// Multi-body `inspect.center_of_mass` weights each body by its assigned material density
+    /// (matching `component.properties`), including placed occurrence copies.
+    #[test]
+    fn center_of_mass_weights_bodies_by_material_density() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("material.create", json!({"name": "Light", "density_g_cm3": 2.0})),
+            ("material.create", json!({"name": "Heavy", "density_g_cm3": 8.0})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "LightBox"})),
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "HeavyBox"})),
+            ("material.assign", json!({"bodies": ["LightBox"], "material": "Light"})),
+            ("material.assign", json!({"bodies": ["HeavyBox"], "material": "Heavy"})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let at = |r: &Value, k: usize| r["center"][k].as_f64().unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        // Equal volumes at x=5 (rho=2) and x=105 (rho=8) => mass-weighted x = (5*2 + 105*8) / 10 = 85.
+        assert!((at(&r, 0) - 85.0).abs() < 1e-6, "expected mass-weighted x=85, got {r}");
+        assert!((at(&r, 1) - 5.0).abs() < 1e-6 && (at(&r, 2) - 5.0).abs() < 1e-6, "{r}");
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "{k}: {r} vs {props}");
+        }
+
+        // A placed copy inherits its definition body's material density too.
+        for (c, p) in [
+            ("component.create", json!({"name": "Weight"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Slug"})),
+            ("material.assign", json!({"bodies": ["Slug"], "material": "Heavy"})),
+            ("component.activate", json!({"component": "root"})),
+            ("occurrence.copy", json!({"component": "Weight", "translate": [0, 100, 0]})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "with copy dim {k}: {r} vs {props}");
+        }
     }
 }

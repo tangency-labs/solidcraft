@@ -1,5 +1,6 @@
 //! Edge welds: the display body of one weld laid over the flush ends of plates standing side by
-//! side ([`edge_weld`]), and where it sits on the plates the user picked ([`edge_weld_on`]).
+//! side ([`edge_weld`]), and where it sits on the plates the user picked ([`edge_weld_on`]) or along
+//! a flush joint found between two plates ([`edge_weld_found`]).
 //! Flanged butt and flanged corner joints are edge welds too (Q170; AWS A2.4 gives them the edge
 //! weld symbol): the cap sits on the flange tips, the same build.
 //!
@@ -39,6 +40,7 @@ use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine};
 
 use crate::weld::WeldSettings;
+use crate::weld_joints::{FoundJoint, JointKind};
 use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, add, corners, lay, scale};
 use crate::weld_spot::positive;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
@@ -471,6 +473,26 @@ pub fn edge_weld_on(
     }
     edge.notices.extend(notices);
     Ok(edge)
+}
+
+/// The edge weld along a flush joint [`find_joints`](crate::weld_joints::find_joints) found between
+/// `parts` (given in the same order): the plates' ends are the joint's two flush faces, the path its
+/// straight run; as [`edge_weld_on`] otherwise.
+///
+/// # Errors
+/// [`EdgeRefusal::Invalid`] for an inside corner (a fillet's joint, not an edge weld's) or a joint
+/// naming a part other than the two given; those of [`edge_weld_on`] otherwise.
+pub fn edge_weld_found(parts: [&Body; 2], joint: &FoundJoint, face: Option<EdgeFace>, settings: &WeldSettings, level: Level) -> Result<Edge> {
+    if joint.kind != JointKind::Flush {
+        return Err(EdgeRefusal::Invalid("an edge weld needs a flush joint: the plates' ends side by side"));
+    }
+    let [a, b] = joint.faces;
+    let (Some(&pa), Some(&pb)) = (parts.get(a.part), parts.get(b.part)) else {
+        return Err(EdgeRefusal::Invalid("a found joint names a part other than the two given"));
+    };
+    let plates = [EdgePlate { body: pa, end: a.face }, EdgePlate { body: pb, end: b.face }];
+    let [start, end] = joint.path;
+    edge_weld_on(&plates, start, &[SeamPiece::Line { to: end }], face, settings, level)
 }
 
 /// Where each of `plates` lies across the path at `at` (offsets along `s`, the path's left there):
