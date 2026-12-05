@@ -51,11 +51,13 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
 
 /// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
 /// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
-/// (10.742 degrees), shelled 1.6 inward with the flat open. The sphere's offset loses its seam,
-/// which meets the face's boundary at one end only (the notch's wall cuts the rim beside it),
-/// and the boundary is rebuilt only where a seam meets one closed rim at two ends: refused,
-/// naming the face, the seam and how it meets the boundary (it read "periodic rim needs exactly
-/// two boundary ends", which named none of them).
+/// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
+/// seam (the line on its side away from the ball's axis), which meets the face's boundary at
+/// one end only, and the boundary is rebuilt only where a seam meets one closed rim at two
+/// ends: refused, naming the face, the seam and how it meets the boundary (it read "periodic
+/// rim needs exactly two boundary ends", which named none of them). The retry with the seams
+/// turned clear gets further, to a gap in the loops of another face's offset, and the kernel's
+/// words for the refusal now end with the retry's (they were dropped).
 #[test]
 #[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
 fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() {
@@ -86,6 +88,24 @@ fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() 
         assert!(
             e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
             "{deg}: {e}"
+        );
+        // the kernel's own words for the refusal (ops types it): the first attempt's, then
+        // the retry's
+        let words = session::with_body("SmApiShellBrepFull", &b, |k, brep| {
+            let open = super::faces_of(brep, &o, &[flat]).unwrap();
+            Ok(super::shell_brep_full(k, brep, -1.6, &open)
+                .err()
+                .map(|e| e.to_string()))
+        })
+        .unwrap()
+        .unwrap_or_else(|| panic!("{deg}: the kernel's shell built"));
+        let (first, retry) = words
+            .split_once("; with the seams turned clear: ")
+            .unwrap_or_else(|| panic!("{deg}: no retry in {words}"));
+        assert!(first.contains("at 1 end on 1 rim:"), "{deg}: {words}");
+        assert!(
+            retry.contains("leaves a gap in its loops") && retry.contains("the gap stays open"),
+            "{deg}: {words}"
         );
         assert!(rel(volume(&b), before) < 1e-12, "{deg}");
     }
