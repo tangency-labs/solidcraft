@@ -302,16 +302,15 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     // on until each corner of its section box has left the far side of the room the earlier member takes
     // ([`open_reach`]), then cut to that member's shape as any fit is. An open section is built on into any earlier
     // member; a closed one (a tube, a bar) only into an open one, to reach the web or leg across its open side, and only
-    // where its end as drawn leaves the earlier tubes ([`covered`]). A closed member's side is whole, so a tube meeting
-    // tubes, or square on a web, is only cut: its end and its faces' names as they were.
+    // where that changes its fit ([`fit_to_earlier`]). A closed member's side is whole, so a tube meeting tubes is only
+    // cut: its end and its faces' names as they were.
     let own_open = frame_multi_trim::is_open(&regions);
     let section_box = frame_multi_trim::box_corners(&regions);
     let reaching: Vec<Reach> = earlier_reach.iter().zip(&earlier_open).filter(|(_, open)| own_open || **open).map(|(r, _)| *r).collect();
     let extend = |m: usize, at_start: bool, member: &Traced| -> Result<Traced> {
         let Some((id, a, b)) = segments.get(m).filter(|_| !reaching.is_empty()) else { return Ok(member.clone()) };
-        let own = placed(m, if at_start { *a } else { *b });
-        let reach = open_reach((*a, *b), at_start, &own, &section_box, &reaching)?;
-        if reach <= 0.0 || (!own_open && covered(&own, &section_box, fitting)) {
+        let reach = open_reach((*a, *b), at_start, &placed(m, if at_start { *a } else { *b }), &section_box, &reaching)?;
+        if reach <= 0.0 {
             return Ok(member.clone());
         }
         let plane = placed(m, *a);
@@ -329,7 +328,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         &unjointed,
         fitting,
         &mut Own { laid, near: &near, tool: &tool, tools },
-        (&middle, &extend),
+        (&middle, &extend, !own_open),
         &crossed,
         gap,
     )?;
@@ -1682,16 +1681,11 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
     if reach.is_finite() { reach.clamp(0.0, length) } else { 0.0 }
 }
 
-/// Whether the box round a section's end (`corners`, four to a box, placed on `own`) lies wholly in the tubes `tools`,
-/// tested at its corners and its sides' middles: an end that leaves none of them is cut flat on them as it is, with no
-/// need to build it on ([`open_reach`]). A point the kernel can't classify counts as in.
-fn covered(own: &Plane, corners: &[Vec2], tools: &[(String, Traced)]) -> bool {
-    corners.as_chunks::<4>().0.iter().all(|r| {
-        r.iter().zip(r.iter().cycle().skip(1)).flat_map(|(p, q)| [*p, (*p + *q) * 0.5]).all(|q| {
-            let p = own.to_world(q);
-            tools.iter().any(|(_, t)| !matches!(t.body.classify_point(p), Ok(kernel::PointClass::Outside)))
-        })
-    })
+/// Whether two fits of one end came out the same solid: the same box and volume. The fit of the end built on holds the
+/// fit of the end as drawn ([`fit_to_earlier`]), so with the same box and volume it is that solid.
+fn same_solid(a: &kernel::Body, b: &kernel::Body) -> bool {
+    let (Ok(p), Ok(q), Some(u), Some(v)) = (a.exact_bounds(), b.exact_bounds(), a.volume_at(0.0), b.volume_at(0.0)) else { return false };
+    p.min.dist(q.min) < 1e-6 && p.max.dist(q.max) < 1e-6 && (u - v).abs() <= 1e-7 * u.abs().max(v.abs())
 }
 
 /// How far past its line's end (`at_start`: its start) a member on `line` is built to fit the earlier members (`earlier`,
@@ -2066,14 +2060,16 @@ struct Own<'a> {
 /// once. A fitted face is named for the end it finishes and the body or line it fits, `corner_start:<body>:face:<k>`
 /// (`corner_end:…`). `middle(m)`: a point in member m's material half way along. A piece cut where tubes cross
 /// (`crossed`, [`cut_pieces`]) is fitted as [`frame_multi_trim::fit_piece_end`] fits it, and has no body (`None` in `made`)
-/// when nothing of it is left. The ends it cut (each (member, at_start)).
+/// when nothing of it is left. A free end is first built on by `extend` (an open section at an angle, or a `closed` one
+/// into an open member); a closed one is kept as drawn unless its end as drawn meets what it is fitted to and the end
+/// built on fits differently. The ends it cut (each (member, at_start)).
 fn fit_to_earlier(
     made: &mut [Option<Traced>],
     segments: &[(String, Vec3, Vec3)],
     ends: &[(usize, bool, bool)],
     earlier: &[(String, Traced)],
     own: &mut Own,
-    (middle, extend): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync)),
+    (middle, extend, closed): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), bool),
     crossed: &[bool],
     gap: f64,
 ) -> Result<Vec<(usize, bool)>> {
@@ -2126,23 +2122,39 @@ fn fit_to_earlier(
                 continue;
             }
             let against: Vec<&Traced> = against.iter().collect();
-            // A free end fitted to an earlier member reaches its far side first (at an angle, an open section, or a
-            // closed one into an open member).
-            let reached;
-            let unextended = member;
-            let member = if free && !earlier.is_empty() {
-                reached = extend(m, at_start, member)?;
-                &reached
-            } else {
-                member
+            let fit = |member: &Traced| -> Result<Option<Traced>> {
+                if crossed.get(m) == Some(&true) {
+                    frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, gap, id)
+                } else {
+                    frame_multi_trim::fit_end(member, end, toward, middle(m), &against, gap, id).map(Some)
+                }
             };
-            let fitted = if crossed.get(m) == Some(&true) {
-                frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, gap, id)?
+            // A free end fitted to an earlier member reaches its far side first (an open section at an angle, or a
+            // closed one into an open member).
+            let reached = if free && !earlier.is_empty() { extend(m, at_start, member)? } else { member.clone() };
+            let fitted = if reached.body.same_shape(&member.body) {
+                fit(member)?
+            } else if closed {
+                // A closed one only where its end as drawn meets what it is fitted to (one clear of it is left as drawn,
+                // however near), and only where that changes the fit: one that comes out the same (a post on a flange,
+                // a tube square on a web) keeps its faces' names, which building on and cutting back would mark.
+                let plain = fit(member)?;
+                if plain.as_ref().is_some_and(|t| t.body.same_shape(&member.body)) {
+                    plain
+                } else {
+                    let built_on = fit(&reached)?;
+                    let same = match (&built_on, &plain) {
+                        (Some(a), Some(b)) => same_solid(&a.body, &b.body),
+                        (a, b) => a.is_none() && b.is_none(),
+                    };
+                    // What nothing cut is no joint: that end too is left as drawn.
+                    if same || built_on.as_ref().is_some_and(|t| t.body.same_shape(&reached.body)) { plain } else { built_on }
+                }
             } else {
-                Some(frame_multi_trim::fit_end(member, end, toward, middle(m), &against, gap, id)?)
+                fit(&reached)?
             };
             // A tube clear of every tool it is fitted to keeps its very shape: that end stays as it was.
-            if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&unextended.body)) {
+            if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&member.body)) {
                 refit.push(at_start);
             }
             body = fitted;

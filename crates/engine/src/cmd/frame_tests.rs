@@ -10961,17 +10961,35 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
 /// An earlier Frame Member `Beam` of `beam` along X, (0, 0)…(1000, 0), and a later one `B` of the 40 tube ([`tube`]),
 /// Butt and Fit Ends, its line from (500, 0) on the beam's, `degrees` off it, 400 long.
 fn tube_onto(beam: Value, degrees: f64) -> Session {
+    let end = [500.0 + 400.0 * degrees.to_radians().cos(), 400.0 * degrees.to_radians().sin()];
+    tubes_onto(beam, "XY", &[[[500.0, 0.0], end]])
+}
+
+/// An earlier Frame Member `Beam` of `beam` along X, (0, 0)…(1000, 0), and a later one `B` (bodies `B`, `B (2)`…) of
+/// the 40 tube ([`tube`]), Butt and Fit Ends, along `lines` in a sketch on `plane`.
+fn tubes_onto(beam: Value, plane: &str, lines: &[[[f64; 2]; 2]]) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "frame.member", json!({"sketch": "S", "profile": beam, "corner": "butt", "body_name": "Beam"}));
-    let end = [500.0 + 400.0 * degrees.to_radians().cos(), 400.0 * degrees.to_radians().sin()];
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
-    run(&mut s, "sketch.line", json!({"points": [[500, 0], end]}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "T"}));
+    for l in lines {
+        run(&mut s, "sketch.line", json!({"points": l}));
+    }
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "frame.member", json!({"sketch": "T", "profile": tube(), "corner": "butt", "fit_ends": true, "body_name": "B"}));
     s
+}
+
+/// The face names of the 40 tube `B` on line `l1` of the fourth feature ([`tubes_onto`]) fitted at its start to
+/// `Beam`'s face `k` and left as it was drawn otherwise: its 16 sides' and far end's own names, and the fitted end's.
+/// Building an end on and cutting it back gives each side a `#[…]` mark.
+fn plain_fitted_names(k: usize) -> Vec<String> {
+    let mut want: Vec<String> = (0..=17).filter(|&k| k != 16).map(|k| format!("F4:l1:face:{k}")).collect();
+    want.push(format!("F4:l1:corner_start:Beam:face:{k}"));
+    want.sort();
+    want
 }
 
 /// A 100 x 50 I-beam (web 4.5: its faces at y ±2.25, flanges 7 thick at z ±43…±50).
@@ -11010,11 +11028,61 @@ fn a_tube_square_to_an_earlier_i_beam_is_fitted_flat_on_its_web_as_before() {
     let b = measured(&mut s, "B");
     assert!(near3(b.2, [480.0, 2.25, -20.0]) && near3(b.3, [520.0, 400.0, 20.0]), "{b:?}");
     assert!(rel(b.1, tube_area() * (400.0 - 2.25)) < 1e-6, "{b:?}");
-    let faces = built(&mut s).1;
-    let mut want: Vec<String> = (0..=17).filter(|&k| k != 16).map(|k| format!("F4:l1:face:{k}")).collect();
-    want.push("F4:l1:corner_start:Beam:face:8".into());
-    want.sort();
-    assert_eq!(faces["B"], want);
+    assert_eq!(built(&mut s).1["B"], plain_fitted_names(8));
+}
+
+#[test]
+fn a_post_square_on_an_earlier_i_beams_flange_keeps_its_faces_names() {
+    // A 40 post up Z from the I-beam's line at x 500 (on XZ a sketch's y is −Z), through its top flange: it is cut
+    // flat on the flange's top (z 50). Its end as drawn, at the beam's middle, lies partly in the open sides beside the
+    // web; built on through the beam it is cut back to that same shape, so it is left as drawn and keeps its names.
+    let mut s = tubes_onto(i_beam_100(), "XZ", &[[[500.0, 0.0], [500.0, -400.0]]]);
+    let b = measured(&mut s, "B");
+    assert!(near3(b.2, [480.0, -20.0, 50.0]) && near3(b.3, [520.0, 20.0, 400.0]), "{b:?}");
+    assert!(rel(b.1, tube_area() * 350.0) < 1e-6, "{b:?}");
+    // Its faces' names as main gave them (measured there): the fit cuts the part below the flange into pieces of their
+    // own, which marks the sides it splits.
+    assert_eq!(
+        built(&mut s).1["B"],
+        main_names(
+            "F4:l1:corner_start:Beam:face:12",
+            &[
+                "corner_start:Beam:face:12",
+                "face:0#[{to},F4:l1:face:17]",
+                "face:1#[{to},F4:l1:face:17]",
+                "face:10#[{to},F4:l1:face:17]",
+                "face:11#[{to},F4:l1:face:17]",
+                "face:12#[{to},F4:l1:face:11,F4:l1:face:13,F4:l1:face:17]",
+                "face:13#[{to},F4:l1:face:17]",
+                "face:14#[{to},F4:l1:face:17]",
+                "face:15#[{to},F4:l1:face:17]",
+                "face:17",
+                "face:2#[{to},F4:l1:face:17]",
+                "face:3#[{to},F4:l1:face:17,F4:l1:face:2,F4:l1:face:4]",
+                "face:4#[{to},F4:l1:face:17]",
+                "face:5#[{to},F4:l1:face:17]",
+                "face:6#[{to},F4:l1:face:17]",
+                "face:7#[{to},F4:l1:face:0,F4:l1:face:17,F4:l1:face:6]",
+                "face:8#[{to},F4:l1:face:15,F4:l1:face:17,F4:l1:face:9]",
+                "face:9#[{to},F4:l1:face:17]",
+            ]
+        )
+    );
+}
+
+#[test]
+fn a_tube_clear_of_an_earlier_open_member_is_left_as_drawn() {
+    // Tubes whose ends meet nothing, though they lie within the I-beam's reach (its section's farthest point, 55.9 from
+    // its line): one along Y from (1030, 0), past the beam's end (x 1000), and two square to it stopping 5 clear of
+    // its flange tips (y ±25). None is fitted or built on: each runs its whole drawn length.
+    let lines = [[[1030.0, 0.0], [1030.0, 400.0]], [[300.0, 30.0], [300.0, 400.0]], [[700.0, -30.0], [700.0, -400.0]]];
+    let mut s = tubes_onto(i_beam_100(), "XY", &lines);
+    let bs: Vec<Measured> = bodies(&mut s).into_iter().filter(|b| b.0 == "B" || b.0.starts_with("B (")).collect();
+    assert_eq!(bs.len(), 3, "{bs:?}");
+    for (lo, hi) in [(0.0, 400.0), (30.0, 400.0), (-400.0, -30.0)] {
+        let b = bs.iter().find(|b| (b.2[1] - lo).abs() < 1e-6 && (b.3[1] - hi).abs() < 1e-6);
+        assert!(b.is_some_and(|b| rel(b.1, tube_area() * (hi - lo)) < 1e-6), "no tube left y {lo}…{hi}: {bs:?}");
+    }
 }
 
 #[test]
@@ -11026,10 +11094,43 @@ fn a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on() {
     let b = measured(&mut s, "B");
     let x = 500.0 - 20.0 * 40f64.to_radians().sin();
     assert!((b.2[1] - 12.5).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end corner moved off (x {x}): {b:?}");
-    // Its volume as it was built before.
+    // Its volume and its faces' names as main built them (measured there, not worked out).
     assert!(rel(b.1, 159_874.407_687_141_36) < 1e-9, "{b:?}");
-    let faces = built(&mut s).1;
-    assert!(faces["B"].iter().any(|n| n.contains("corner_start:Beam:face:")), "B is not fitted to the tube: {:?}", faces["B"]);
+    assert_eq!(
+        built(&mut s).1["B"],
+        main_names(
+            "F4:l1:corner_start:Beam:face:4",
+            &[
+                "corner_start:Beam:face:4",
+                "face:0#[{to},F4:l1:face:1,F4:l1:face:17]",
+                "face:1",
+                "face:10",
+                "face:11",
+                "face:12",
+                "face:13",
+                "face:14",
+                "face:15#[{to},F4:l1:face:14,F4:l1:face:17]",
+                "face:16#[{to},F4:l1:face:11,F4:l1:face:12,F4:l1:face:13,F4:l1:face:2,F4:l1:face:3,F4:l1:face:4]",
+                "face:17",
+                "face:2",
+                "face:3",
+                "face:4",
+                "face:5",
+                "face:6#[{to},F4:l1:face:17,F4:l1:face:5]",
+                "face:7#[{to},F4:l1:face:17]",
+                "face:8#[{to},F4:l1:face:17]",
+                "face:9#[{to},F4:l1:face:10,F4:l1:face:17]",
+            ]
+        )
+    );
+}
+
+/// Tube `B`'s face names as main gave them, sorted: `names` without their `F4:l1:` prefix, `{to}` standing for the fitted
+/// end's full name `to`.
+fn main_names(to: &str, names: &[&str]) -> Vec<String> {
+    let mut want: Vec<String> = names.iter().map(|n| format!("F4:l1:{}", n.replace("{to}", to))).collect();
+    want.sort();
+    want
 }
 
 /// A V of I-beams (Fit Ends) whose point lies on the bottom channel's line of a 600 x 400 channel
@@ -11083,6 +11184,10 @@ fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
     // The piece past the diagonal runs on into the post between its flanges, to 5 mm short of its web (x = 547.75).
     let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
     assert!((reach - 542.75).abs() < 1e-6, "{reach}: {bs:?}");
+    // Its start, on the left channel's line in its open side, reaches 5 mm short of the inside of the channel's web
+    // (x = -19), as main built it (measured there).
+    let start = tubes.iter().map(|b| b.2[0]).fold(f64::INFINITY, f64::min);
+    assert!((start + 14.0).abs() < 1e-6, "{start}: {bs:?}");
 }
 
 /// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
