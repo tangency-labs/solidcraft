@@ -1851,6 +1851,7 @@ pub(super) fn unseeded_wall_fit(
     margin: f64,
 ) -> Result<Option<FaceFit<FaceId>>> {
     use crate::curve::curve::CurveKind;
+    use crate::geom::certified::{next_down, next_up};
     use crate::nurbs::math::gamma;
 
     let base = solver.base();
@@ -1993,7 +1994,7 @@ pub(super) fn unseeded_wall_fit(
     // The cap rail moves at most the wall height from the chosen arc. A
     // straight incident boundary is also safe if it supports the whole circle.
     let mut rail_bound = edge_bounding_box(k, target, edge, false)?;
-    rail_bound.expand_absolute((height + clearance).next_up());
+    rail_bound.expand_absolute(next_up(height + clearance));
     for other in crate::topology::face::p4::edges(target, cap, None, false, None)? {
         if other == edge
             || rail_bound.are_disjoint(&edge_bounding_box(k, target, other, false)?, 0.0)
@@ -2021,7 +2022,7 @@ pub(super) fn unseeded_wall_fit(
         }
     }
     Ok(Some(FaceFit {
-        size: (height - clearance).next_down(),
+        size: next_down(height - clearance),
         kind: FitKind::Radius,
         face: Some(wall),
         at: Some(rim_midpoint),
