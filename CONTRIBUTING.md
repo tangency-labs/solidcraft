@@ -327,6 +327,22 @@ Check that validation after merging. They are listed in
 - `solidcraft-kernel`: `tests::boolean_identity_on_tangent_primitives`, `tspline::tests::hostile_tsplines_never_panic`, and the `boolean_props` property tests
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
+- the tests that take over a minute on a CI runner (#25666):
+  - `solidcraft-engine`: `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
+    `thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
+    `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
+    `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
+    `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
+    `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
+  - `solidcraft-ui-egui`: `icon_audit::requested_menu_icons_have_artwork_and_match_manifest`,
+    `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
+    `prefs::tests::smed_is_a_driver_choice_where_it_runs`
+  - `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
+  - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
+    `tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole`
+  - `solidcraft-smlib`: `core::blend_tests::a_curvature_round_takes_each_wedges_equal_area_in_one_call`,
+    `ssi_corpus::solidcore_global_intersect_at_1e_6`
+  - `solidcraft-feature-shaft-spline`: `tests::hostile::hostile_numbers_through_every_public_function_never_panic_or_hang`
 
 **The action matrix** tries every ordinary action on every face, edge, vertex and body of a
 corpus of designs against a checked-in ratchet ([docs/action-matrix.md](docs/action-matrix.md)).
