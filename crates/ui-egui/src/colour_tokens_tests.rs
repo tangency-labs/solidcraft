@@ -162,6 +162,7 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("tool_form/catalog.rs", 1, "a library appearance swatch: RGB is authored catalog data"),
     ("render_ui/scene.rs", 2, "Browser appearance swatches: the colours are document data"),
     ("browser.rs", 1, "a component identification swatch in the Browser: the colour is document data (#16677)"),
+    ("sketch_state.rs", 1, "a sketch icon in the sketch's own colour: the colour is document data (#18115)"),
     ("render_workspace_library.rs", 1, "a catalog appearance preview: the colour is authored data"),
     ("render_workspace_materials.rs", 1, "an authored material swatch: the displayed colour is the material data"),
     ("render_workspace_quality.rs", 1, "the denoise guide legend reproduces categorical mask pixels; colour is exported image data"),

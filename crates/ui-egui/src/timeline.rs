@@ -738,10 +738,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-        let redefine =
-            crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
-        // The sketch's own menu already has the rule on it.
-        v.extend(redefine);
+        // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
+        // which already has the rule on it.
+        let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
+            .into_iter()
+            .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
+        v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
@@ -1752,7 +1754,7 @@ impl history_bar::Contents for BarSteps<'_> {
                 },
                 error: res.is_some_and(|r| r.error.is_some()),
                 warning: res.is_some_and(has_warning),
-                ink: sketch_state.and_then(|state| state.ink(&t)),
+                ink: matches!(kind, TimelineKind::Sketch).then(|| crate::sketch_state::icon_ink(app, *id, sketch_state, &t)).flatten(),
                 tip: &tip,
                 handle: self.rows.handles.get(at),
             });

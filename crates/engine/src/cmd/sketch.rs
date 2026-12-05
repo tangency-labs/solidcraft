@@ -23,7 +23,7 @@ use crate::schema::sketch_session::{
     Activated, Attachment, BrokenLink, ChainParams, ChainResult, ConstructionParams, ConstructionResult, CreateParams, CreateResult, CurveGroupKind,
     DeleteParams, DeleteResult, DetachPointParams, DetachPointResult, DimensionTextParams, DimensionTextResult, DragEndParams, DragEndResult,
     DragParams, DragResult, Frame, MovePointParams, MovePointResult, MovePointsParams, MovePointsResult, MovedPoint, OptionsParams, OptionsReply,
-    OptionsResult, SketchOptions, SolveParams, SolveResult, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
+    OptionsResult, SetColorParams, SetColorResult, SketchOptions, SolveParams, SolveResult, UnlinkCurveGroupParams, UnlinkCurveGroupResult,
 };
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
@@ -69,6 +69,7 @@ const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const DRAG_END_CONTRACT: TypedContract<DragEndParams> = TypedContract::new();
 const DIMENSION_TEXT_CONTRACT: TypedContract<DimensionTextParams> = TypedContract::new();
 const OPTIONS_CONTRACT: TypedContract<OptionsParams> = TypedContract::new();
+const SET_COLOR_CONTRACT: TypedContract<SetColorParams> = TypedContract::new();
 const CHAIN_CONTRACT: TypedContract<ChainParams> = TypedContract::new();
 const SOLVE_CONTRACT: TypedContract<SolveParams> = TypedContract::new();
 const DRAW_DIMENSIONED_CONTRACT: TypedContract<DrawDimensionedParams> = TypedContract::new();
@@ -464,6 +465,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OptionsResult>)
         .params(
         "sketch?: id|name (default active); any of show_profile, show_points, show_dimensions, show_constraints, show_projected, show_construction, show_control_polygons, grid, snap, slice, sketch_3d: bool. Returns them all",
+    ),
+    CommandSpec::new("sketch.set_color", "Sketch Color", crate::checked!("sketch.set_color", set_color))
+        .icon("sketch")
+        .doc_only()
+        .contract(&SET_COLOR_CONTRACT)
+        .output(output_schema_for::<SetColorResult>)
+        .params(
+        "sketch?: id|name (default active); color?: \"#rrggbb\" or [r, g, b] (0-255), left out or null to take the colour away. \
+         Outside editing the sketch's finished curves take the colour and its icon is drawn in it; projected, lost, construction, \
+         centreline and locked curves keep the theme's colours. Nothing is evaluated again",
     ),
     CommandSpec::new("sketch.chain", "Chain", crate::checked!("sketch.chain", chain_cmd)).in_sketch_part().icon("chain")
         .enabled(in_sketch)
@@ -6602,6 +6613,29 @@ fn sketch_options(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(options_of(v))
     })?;
     reply(cmd, OptionsResult { options: OptionsReply::Changed { options: v, sketch: info }, param_warnings: Vec::new() })
+}
+
+/// Give a sketch a colour of its own, or take it away (#18115). Only display reads it, so the
+/// model is not evaluated again (evaluation leaves it out of the sketch's fingerprint).
+fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.set_color";
+    if s.sheet_sketching() {
+        return Err(bad(cmd, "sketch colours are for the model's sketches"));
+    }
+    let color = match p.get("color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            Some(crate::cmd::inspect::color_param(v).ok_or_else(|| bad(cmd, "color must be \"#rrggbb\" or [r, g, b] with values from 0 to 255"))?)
+        }
+    };
+    let id = sketch_store::target(s, p, cmd)?;
+    if sketch_store::read(&s.doc, id)?.view.color != color {
+        sketch_store::update(s, id, |_, _, sk| {
+            sk.view.color = color;
+            Ok(())
+        })?;
+    }
+    reply(cmd, SetColorResult { sketch: id, color, param_warnings: Vec::new() })
 }
 
 fn chain_cmd(s: &mut Session, p: &Value) -> Result<Value> {
