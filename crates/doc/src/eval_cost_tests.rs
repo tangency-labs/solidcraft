@@ -11893,6 +11893,185 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }
 
+/// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
+/// from it does not drill it again, while moving that body onto the axis does, and both give what
+/// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
+/// (The plate is the largest body: the hole's tolerances follow the largest body's size.)
+#[test]
+fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
+    for named in [false, true] {
+        let mut doc = Document::new("hole off axis");
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        doc.set_param("bh", "6 mm", None, None).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "40".into(),
+                    width: "40".into(),
+                    height: "6".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let other = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("bx"), crate::Expr::from("0"), crate::Expr::from("-20")],
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "bh".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Other"),
+            )
+            .unwrap();
+        doc.feature_mut(other).unwrap().body_names = vec!["Other".into()];
+        let kind = hole(Vec3::new(10.0, 10.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 3.0);
+        let names = if named {
+            let mut seed = Model::new();
+            seed.evaluate(&doc);
+            let names = face_point_names(&doc, &seed.state(), &kind, 0).unwrap();
+            assert!(names.iter().any(|n| !n.is_empty()), "{names:?}");
+            names
+        } else {
+            Vec::new()
+        };
+        let hole_f = doc.add_feature(kind, Some("Hole1")).unwrap();
+        doc.feature_mut(hole_f).unwrap().face_names = names;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        // Far from the axis: only the edited body is built again and the hole is taken from the
+        // cache (the plate, before the edit, is neither recomputed nor counted as restored).
+        doc.set_param("bh", "8 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 1), "named: {named}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+        // Under the hole, which drills through all: the hole cuts it too.
+        doc.set_param("bx", "0 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(model.last_recomputed, 2, "named: {named}");
+        let cold = cold_model(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold), "named: {named}");
+        let volume = |m: &Model| kernel::measure(&m.state().body("Other").unwrap().body).unwrap().volume;
+        assert!(volume(&model) < 20.0 * 20.0 * 8.0 - 1.0, "the moved body is drilled: {}", volume(&model));
+        // And back off the axis.
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+    }
+}
+
+/// An import's result stays cached while its feature is in the design, whatever the byte budget
+/// of the other changes drops (a design whose imported parts hold more than that budget parsed
+/// some of their STEP text again on every replay); an edited import's earlier result and a
+/// deleted import's result go back to the bounded changes.
+#[test]
+fn imports_stay_cached_while_their_feature_is_in_the_design() {
+    use super::{CachedEval, Change, EvalCache, ImportChange};
+    let import = |n: usize| CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Change::Import(ImportChange {
+            bodies: Arc::from(Vec::new()),
+            threads: Arc::from(Vec::new()),
+            blocked: Arc::from(vec![format!("b{n}")]),
+        }),
+    };
+    let mut c = EvalCache::default();
+    c.changes.budget = 1;
+    c.pin_import(7, 70, import(0), 1 << 30);
+    for k in 0..100u64 {
+        c.changes.put(1000 + k, import(k as usize), 1 << 20, 0.0);
+    }
+    assert!(c.change(70).is_some(), "the pinned import survives a full change budget");
+    assert_eq!(c.pinned_imports(), (1, 1 << 30));
+    c.pin_import(7, 71, import(1), 10);
+    assert_eq!(c.pinned_imports(), (1, 10), "one entry per import feature");
+    assert!(c.change(71).is_some());
+    c.unpin_imports_except(&std::collections::HashSet::from([7]));
+    assert_eq!(c.pinned_imports().0, 1, "a live feature keeps its import");
+    c.unpin_imports_except(&std::collections::HashSet::new());
+    assert_eq!(c.pinned_imports().0, 0, "a deleted feature's import is let go");
+}
+
+/// Imported parts that together hold more than the byte budget of cached changes are not parsed
+/// again when an earlier feature is edited: each import's result is held for its feature (the
+/// design this was found on held 451 MB of imported parts, and every edit before them replayed
+/// half of them from their STEP text). Without the hold, the same budget drops them.
+#[test]
+fn an_edit_before_large_imports_does_not_read_them_again() {
+    let mut doc = Document::new("imports past the change budget");
+    doc.set_param("h", "6 mm", None, None).unwrap();
+    let plate = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, -40.0, 0.0)),
+                length: "20".into(),
+                width: "20".into(),
+                height: "h".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Plate"),
+        )
+        .unwrap();
+    doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+    let mut parts = Vec::new();
+    for (i, part) in ["PartA", "PartB", "PartC"].into_iter().enumerate() {
+        parts.push(add_imported_part(&mut doc, part, &format!("Block{i}"), 20.0 * i as f64, 10.0).0);
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 3);
+    // As if the imports held more than the budgets: every other change and state gives way.
+    let shrink = |m: &Model| {
+        let mut c = m.cache.lock().unwrap();
+        c.changes.budget = 1;
+        c.set_budget(1);
+        c.forget_states();
+    };
+    shrink(&model);
+    for h in ["7 mm", "8 mm", "9 mm"] {
+        doc.set_param("h", h, None, None).unwrap();
+        shrink(&model);
+        let work = counted(|| model.evaluate(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 3), "only the plate is built again ({h}): {work:?}");
+        assert_eq!(work.imports_read, 0, "{work:?}");
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        assert_eq!(import_snapshot(&model), import_snapshot(&fresh), "the held imports replay as a fresh evaluation builds them");
+    }
+    // Results the budget dropped are built again, and held again.
+    model.cache.lock().unwrap().unpin_imports_except(&std::collections::HashSet::new());
+    model.cache.lock().unwrap().changes = super::Store::new(1);
+    doc.set_param("h", "10 mm", None, None).unwrap();
+    shrink(&model);
+    model.evaluate(&doc);
+    assert!(model.last_recomputed >= 2, "the evaluation pins them again: {}", model.last_recomputed);
+    // A deleted import's result is let go at the next evaluation.
+    doc.remove_component_tree(*parts.last().unwrap()).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 2);
+}
+
 /// Appending a sketch on a face and projecting one edge of another body must not scan every
 /// historical state for `kept_before` or move every unrelated placed component into the sketch's
 /// frame (#24011).

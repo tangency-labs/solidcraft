@@ -680,6 +680,67 @@ fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
     check(&Session::new(solidcraft_doc::format::read(&old.doc.to_json()).unwrap()));
 }
 
+/// Press Pull with `body` or `face_body` on a curved face touching a planar face of another body
+/// must inspect planarity on the named body and route to `solid.offset_face` with that body.
+#[test]
+fn press_pull_respects_body_for_curved_face_touching_planar_face() {
+    for key in ["body", "face_body"] {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":20,"body_name":"Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base":[20,-10,0],"radius":10,"height":20,"body_name":"Pin"}));
+        let before_plate = s.model.state().body("Plate").unwrap().body.clone();
+
+        // Point [20, 0, 10] lies on both Plate's planar y=0 face and Pin's tangent cylinder wall.
+        let mut params = json!({"face":[20,0,10],"distance":2});
+        params[key] = json!("Pin");
+        run(&mut s, "solid.press_pull", params);
+
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let state = s.model.state();
+        let pin_vol = solidcraft_kernel::measure(&state.body("Pin").unwrap().body).unwrap().volume;
+        let expected_pin = std::f64::consts::PI * 12.0 * 12.0 * 20.0;
+        assert!((pin_vol - expected_pin).abs() < 1e-3, "{key}: expected {expected_pin}, got {pin_vol}");
+        assert!(state.body("Plate").unwrap().body.same(&before_plate), "{key}: Plate must stay untouched");
+    }
+}
+
+/// Press Pull with `body` at a point shared by one body's chamfer face and another body's flat
+/// face must edit the chamfer only when the chamfered body is named, and pull the flat face when
+/// the other body is named.
+#[test]
+fn press_pull_respects_body_for_blend_face_touching_flat_body() {
+    let make = || {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Chamfered"}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[10,20,20]],"distance":4,"body":"Chamfered"}));
+        // A second block whose z=18 bottom face touches the chamfer face at [10, 18, 18].
+        run(&mut s, "solid.box", json!({"corner":[0,18,18],"length":20,"width":10,"height":10,"body_name":"Mate"}));
+        s
+    };
+
+    // Naming Mate pulls Mate's flat bottom face instead of editing Chamfered's chamfer.
+    let mut s = make();
+    let before_chamfered = s.model.state().body("Chamfered").unwrap().body.clone();
+    run(&mut s, "solid.press_pull", json!({"face":[10,18,18],"body":"Mate","distance":2}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert!(state.body("Chamfered").unwrap().body.same(&before_chamfered), "Chamfered must stay untouched");
+    let mate_vol = solidcraft_kernel::measure(&state.body("Mate").unwrap().body).unwrap().volume;
+    assert!((mate_vol - 2400.0).abs() < 1e-3, "Mate should grow from 2000 to 2400 mm³, got {mate_vol}");
+
+    // Naming Chamfered edits Chamfered's chamfer from 4 mm to 6 mm and leaves Mate untouched.
+    let mut s = make();
+    let before_mate = s.model.state().body("Mate").unwrap().body.clone();
+    let reply = run(&mut s, "solid.press_pull", json!({"face":[10,18,18],"body":"Chamfered","distance":2}));
+    assert!(reply.get("edited").is_some(), "expected chamfer feature edit: {reply}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert!(state.body("Mate").unwrap().body.same(&before_mate), "Mate must stay untouched");
+    let expected_chamfered = 8000.0 - 0.5 * 6.0 * 6.0 * 20.0;
+    let ch_vol = solidcraft_kernel::measure(&state.body("Chamfered").unwrap().body).unwrap().volume;
+    assert!((ch_vol - expected_chamfered).abs() < 1e-3, "Chamfered expected {expected_chamfered}, got {ch_vol}");
+}
+
 /// Face-picked `solid.fillet` in a multi-body model infers and saves the owning body (matching
 /// `solid.shell`, `solid.draft`, `face.delete`, and `solid.offset_face`) and stays scoped to it
 /// when another body is edited later.
