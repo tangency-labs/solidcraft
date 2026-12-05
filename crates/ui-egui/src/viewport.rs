@@ -4414,8 +4414,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         let conflict = if active { Conflict::of(app, &ss.sketch, &ss.report) } else { Conflict::default() };
         let mut owners = Vec::new();
         // The sketch's own colour (#18115) is read from the design: the solved copy may hold an
-        // older one, as a colour rebuilds nothing.
-        let own = app.session.doc.sketch_color(sid);
+        // older one, as a colour rebuilds nothing. None while the sketch is edited, in any view.
+        let own = app.session.doc.sketch_color(sid).filter(|_| app.session.active_sketch != Some(sid));
         let lines = sketch_lines_in_own_color(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, |_, index, plane| {
             let parts = if here {
                 typed_curves.remove(&index).unwrap_or_default()
