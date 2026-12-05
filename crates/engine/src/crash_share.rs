@@ -23,15 +23,17 @@ pub struct Shared {
 /// Redact `report` for a draft. `report` itself is not changed.
 pub fn for_draft(report: &Value) -> Shared {
     let mut share = Share::new();
-    let command = report.get("command").map(|command| share.command(command)).unwrap_or(Value::Null);
+    let recorded = report.get("command");
+    let command = recorded.map(|command| share.command(command)).unwrap_or(Value::Null);
+    let unclean_exit = report.get("kind").and_then(Value::as_str) == Some("unclean_exit");
+    let unknown_command = recorded.and_then(|c| c.get("command")).and_then(Value::as_str).is_some() && command.is_null();
     // Only the unclean-exit recorder builds its own summary. A panic payload can contain
     // arbitrary user text, including names absent from every command in the report.
-    let message = if report.get("kind").and_then(Value::as_str) == Some("unclean_exit") {
-        share.prose(report.get("message").and_then(Value::as_str).unwrap_or(""))
-    } else {
-        String::new()
-    };
-    let location = share.prose(report.get("location").and_then(Value::as_str).unwrap_or("?"));
+    // The recorder embeds the saved command in both its message and its location.
+    let message =
+        if unclean_exit && !unknown_command { share.prose(report.get("message").and_then(Value::as_str).unwrap_or("")) } else { String::new() };
+    let location =
+        if unclean_exit && unknown_command { "?".to_string() } else { share.prose(report.get("location").and_then(Value::as_str).unwrap_or("?")) };
     let thread = share.prose(report.get("thread").and_then(Value::as_str).unwrap_or("?"));
     let environment = share.prose(report.pointer("/system/environment").and_then(Value::as_str).unwrap_or("?"));
     let backtrace = report
@@ -125,6 +127,7 @@ impl Share {
         let folded = self.fold_home(text);
         let mut out = String::with_capacity(folded.len());
         let mut rest = folded.as_str();
+        let mut prose_start = 0;
         while !rest.is_empty() {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let (first, mut after) = rest.split_at(end);
@@ -145,51 +148,56 @@ impl Share {
             };
             let (bare, punct) = trim_punct(token);
             let bare = bare.trim_start_matches(['\'', '"', '`', '(', '[', '{']);
-            if bare.is_empty() {
-                out.push_str(token);
+            let replacement = if bare.is_empty() {
+                None
             } else if let Some(short) = shorten_cargo(bare) {
-                out.push_str(&short);
-                out.push_str(punct);
+                Some(self.redact_known_names(&short))
             } else if let Some(module) = native_module(bare) {
-                out.push_str(&module);
-                out.push_str(punct);
+                Some(self.redact_known_names(&module))
             } else if user_path(bare) || absolute_path(bare) || !path_ext(bare).is_empty() {
-                let ext = path_ext(bare);
-                out.push_str(&self.placeholder(Kind::Path, bare, ext));
-                out.push_str(punct);
+                Some(self.placeholder(Kind::Path, bare, path_ext(bare)))
             } else {
-                out.push_str(token);
+                None
+            };
+            if let Some(replacement) = replacement {
+                let start = folded.len() - rest.len();
+                out.push_str(&self.redact_known_names(&folded[prose_start..start]));
+                out.push_str(&replacement);
+                out.push_str(punct);
+                prose_start = folded.len() - after.len();
             }
-            if after.is_empty() {
-                break;
-            }
-            let space = after.find(|c: char| !c.is_whitespace()).unwrap_or(after.len());
-            out.push_str(after.get(..space).unwrap_or_default());
-            rest = after.get(space..).unwrap_or_default();
+            rest = after.trim_start();
         }
-        self.redact_known_names(out)
+        out.push_str(&self.redact_known_names(&folded[prose_start..]));
+        out
     }
 
     /// A parameter name or text can also be quoted verbatim by the crashing operation.
-    fn redact_known_names(&self, mut text: String) -> String {
-        let mut names: Vec<_> = self.seen.iter().filter(|(name, _)| !name.is_empty() && name.len() <= 256).collect();
-        names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-        for (name, replacement) in names {
-            let word = |c: char| c.is_alphanumeric() || c == '_';
-            let offsets: Vec<_> = text
-                .match_indices(name.as_str())
-                .filter_map(|(start, found)| {
-                    let end = start + found.len();
-                    let before = text.get(..start)?.chars().next_back();
-                    let after = text.get(end..)?.chars().next();
-                    (!before.is_some_and(word) && !after.is_some_and(word)).then_some(start..end)
-                })
-                .collect();
-            for range in offsets.into_iter().rev() {
-                text.replace_range(range, replacement);
+    fn redact_known_names(&self, text: &str) -> String {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut matches = Vec::new();
+        for (name, replacement) in self.seen.iter().filter(|(name, _)| !name.is_empty() && name.len() <= 256) {
+            for (start, found) in text.match_indices(name.as_str()) {
+                let end = start + found.len();
+                let before = text[..start].chars().next_back();
+                let after = text[end..].chars().next();
+                if !before.is_some_and(word) && !after.is_some_and(word) {
+                    matches.push((start, end, replacement));
+                }
             }
         }
-        text
+        matches.sort_unstable_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for (start, end, replacement) in matches {
+            if start >= cursor {
+                out.push_str(&text[cursor..start]);
+                out.push_str(replacement);
+            }
+            cursor = cursor.max(end);
+        }
+        out.push_str(&text[cursor..]);
+        out
     }
 
     fn fold_home(&self, text: &str) -> String {
@@ -340,17 +348,13 @@ fn quoted_path(text: &str) -> Option<(&str, &str)> {
 
 /// The next word still belongs to the path (`Files\SolidCraft\solidcraft.exe+0x10`).
 fn extend_path<'a>(token: &str, after: &'a str) -> Option<(String, &'a str)> {
-    let trimmed = after.trim_start();
-    if trimmed.is_empty() || path_finished(token) {
+    if path_finished(token) {
         return None;
     }
     let line = after.split(['\n', '\r']).next()?;
     let mut rest = line;
-    for _ in 0..6 {
+    while !rest.trim_start().is_empty() {
         rest = rest.trim_start();
-        if rest.is_empty() {
-            return None;
-        }
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let (word, next) = rest.split_at(end);
         rest = next;
@@ -525,7 +529,8 @@ mod tests {
                 "at C:\\Windows\\System32\\ntdll.dll+0x1234",
                 "at C:\\Users\\ada\\AppData\\Local\\solidcraft\\driver.dll+0x20",
                 "at C:\\Program Files\\SolidCraft\\solidcraft.exe+0x10",
-                "driver.dll+0x1234"
+                "driver.dll+0x1234",
+                "at C:\\Users\\ada\\Private Alpha Beta Gamma Delta Epsilon Zeta Eta\\driver.dll+0x20 (address 0x120)"
             ]
         });
         let shared = for_draft(&report);
@@ -533,7 +538,33 @@ mod tests {
         assert_eq!(shared.backtrace[1], "at driver.dll (user folder)+0x20");
         assert_eq!(shared.backtrace[2], "at solidcraft.exe (app folder)+0x10");
         assert_eq!(shared.backtrace[3], "driver.dll+0x1234");
+        assert_eq!(shared.backtrace[4], "at driver.dll (user folder)+0x20 (address 0x120)");
         assert!(!shared.backtrace.join(" ").contains("ada"));
+    }
+
+    #[test]
+    fn a_saved_unknown_command_is_absent_from_the_public_summary() {
+        let report = json!({
+            "kind": "unclean_exit",
+            "message": format!("SolidCraft ended without a clean exit while running `{CANARY}`"),
+            "location": format!("unclean exit in {CANARY}"),
+            "command": {"command": CANARY}
+        });
+        let shared = for_draft(&report);
+        assert!(shared.message.is_empty());
+        assert_eq!(shared.location, "?");
+        assert!(shared.command.is_null());
+    }
+
+    #[test]
+    fn original_names_are_replaced_without_rewriting_placeholders() {
+        let report = json!({
+            "kind": "unclean_exit",
+            "message": "unavailable /home/ada/draft.sc for body path",
+            "command": {"command": "solid.box", "params": {"body_name": "path"}}
+        });
+        let shared = for_draft(&report);
+        assert_eq!(shared.message, "unavailable <path #1 .sc> for body <name #1>");
     }
 
     #[test]
