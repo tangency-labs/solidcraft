@@ -3368,6 +3368,8 @@ impl SolveApp {
                 | "view.previous_tab"
                 | "tab.view.open"
                 | "tab.view.reopen"
+                | "browser.expand_all"
+                | "browser.collapse_all"
         ) {
             let _ = self.run(id, json!({}));
             return;
@@ -5547,11 +5549,12 @@ impl SolveApp {
 
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let _ = self.pointers.begin_frame(input, &raw.events);
+        pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook(raw);
     }
 
@@ -5559,6 +5562,7 @@ impl SolveApp {
     /// down): Pencil mode first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
         pencil::filter(self, ctx, raw, &taps);
+        pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
     }
 
@@ -5873,6 +5877,9 @@ impl SolveApp {
                 return;
             }
         }
+        // Populate expression completions before dialogs/editors draw only when a focused box is
+        // actively receiving identifier-editing input (#24011).
+        params_dialog::publish_if_typing(self, ui.ctx());
         self.universal_workspace_ui(ui);
         semantic_content::finalize(self, ui.ctx());
         browser::editors(self, ui);

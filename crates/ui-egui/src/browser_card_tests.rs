@@ -2799,6 +2799,85 @@ fn activating_a_component_folds_the_others_when_the_preference_is_on() {
     assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
 }
 
+/// A pointer of `source` pressed at `at`, held still for `frames` frames, then lifted.
+fn hold(h: &mut Harness, source: crate::input_sources::Source, at: Pos2, frames: usize) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame};
+    let platform = |phase, buttons| {
+        let mut event = PointerEvent::new(source, 7, phase, at, 0.0);
+        (event.buttons, event.button) = (buttons, Some(0));
+        let mut frame = PointerFrame::default();
+        frame.push(event);
+        frame
+    };
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(at)], PointerFrame::default());
+    h.frame_with_input(vec![press(true)], platform(Phase::Down, 1));
+    for _ in 0..frames {
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+    }
+    h.frame_with_input(vec![press(false)], platform(Phase::Up, 0));
+    h.frames(2);
+}
+
+/// A pen held still on a row opens the row's menu, as a finger's hold and a right-click do. A
+/// mouse held there does not, and a pen held in the view opens no menu (a hold there is Select Other).
+#[test]
+fn a_pen_held_on_a_row_opens_its_menu() {
+    use crate::input_sources::Source;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
+    h.settle();
+    let row = handle_at("row:One").unwrap();
+    hold(&mut h, Source::Mouse, row, 72);
+    assert_eq!(h.app.menu.target, Target::Viewport, "a mouse's hold is a press");
+    hold(&mut h, Source::Pen, row, 72);
+    assert_eq!(h.app.menu.target, Target::Body { name: "One".into() });
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    let view = h.app.viewport.rect.unwrap();
+    hold(&mut h, Source::Pen, view.right_center() - egui::vec2(80.0, 0.0), 72);
+    assert!(h.app.viewport.context_menu.is_none(), "no menu from a hold in the view");
+}
+
+/// The pen's hold ends its press with a right-click, not a click or a drag: the row stays where it
+/// was, the menu stays open when the tip lifts, and the next pen tap on a row is a plain click.
+#[test]
+fn a_pen_hold_menu_outlives_the_lift_and_the_next_tap_clicks() {
+    use crate::input_sources::Source;
+    let mut h = Harness::new();
+    for (name, x) in [("One", 0), ("Two", 20)] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    h.settle();
+    let (one, two) = (handle_at("row:One").unwrap(), handle_at("row:Two").unwrap());
+    hold(&mut h, Source::Pen, two, 72);
+    assert!(h.app.viewport.context_menu.is_some(), "the lift leaves the menu open");
+    assert_eq!(h.app.menu.target, Target::Body { name: "Two".into() });
+    assert_eq!((handle_at("row:One"), handle_at("row:Two")), (Some(one), Some(two)), "nothing was dragged");
+    crate::context_menu::close(&mut h.app);
+    h.frames(2);
+    hold(&mut h, Source::Pen, one, 3);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "One".into() }], "a short tap selects");
+    assert!(h.app.viewport.context_menu.is_none());
+}
+
+/// A fresh click after a held pen's menu must keep its own release, including a coalesced click.
+#[test]
+fn a_pen_hold_menu_keeps_a_new_press_and_its_release_together() {
+    let mut h = Harness::new();
+    h.app.pointers.hold_menu = true;
+    let button = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(20.0, 20.0),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let mut raw = egui::RawInput { events: vec![button(true), button(false)], ..Default::default() };
+    crate::pencil::pen_hold_menu(&mut h.app, &h.ctx, &mut raw);
+    assert!(matches!(raw.events.as_slice(), [egui::Event::PointerButton { pressed: true, .. }, egui::Event::PointerButton { pressed: false, .. }]));
+    assert!(!h.app.pointers.hold_menu);
+}
+
 /// Collapse All and Expand All are rows of the Browser panel's ⋯ menu too (#26235).
 #[test]
 fn the_browser_menu_folds_and_opens_the_whole_tree() {
@@ -2809,4 +2888,92 @@ fn the_browser_menu_folds_and_opens_the_whole_tree() {
     assert!(!crate::browser::is_open(&h.app, "c0/bodies", true), "folded");
     crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
     assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "opened");
+}
+
+/// #26235: right-clicking a folder or group offers Expand Below / Collapse Below scoped to that
+/// branch, and Expand All / Collapse All run from default or rebound keyboard shortcuts without
+/// cancelling active tools.
+#[test]
+fn folder_and_group_menus_fold_their_branch_and_shortcuts_fold_the_tree() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Wall"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Floor"})).unwrap();
+    let outer = h.app.run("browser.group", json!({"folder": "bodies", "name": "Outer", "items": ["Wall"]})).unwrap()["group"].as_u64().unwrap();
+    let inner = h.app.run("browser.group", json!({"folder": "bodies", "name": "Inner", "parent": outer, "items": ["Floor"]})).unwrap()["group"]
+        .as_u64()
+        .unwrap();
+    let sk_group = h.app.run("browser.group", json!({"folder": "sketches", "name": "SketchesGroup"})).unwrap()["group"].as_u64().unwrap();
+    h.frames(3);
+
+    let (outer_key, inner_key, sk_key) = (format!("c0/g{outer}"), format!("c0/g{inner}"), format!("c0/g{sk_group}"));
+
+    // Folder right-click menu: Collapse Below folds groups in Bodies only, keeping Bodies and SketchesGroup open.
+    let folder_menu = crate::browser::folder_items(&h.app, 0, "bodies", "c0");
+    let collapse_folder = folder_menu.iter().find(|i| i.id == "browser.collapse_all").expect("folder Collapse Below");
+    let expand_folder = folder_menu.iter().find(|i| i.id == "browser.expand_all").expect("folder Expand Below");
+    crate::context_menu::run_item(&mut h.app, collapse_folder, egui::Pos2::ZERO);
+    assert!(crate::browser::is_open(&h.app, "c0/bodies", true), "folder itself stays open");
+    assert!(!crate::browser::is_open(&h.app, &outer_key, true) && !crate::browser::is_open(&h.app, &inner_key, true));
+    assert!(crate::browser::is_open(&h.app, &sk_key, true), "other folder's group is untouched");
+    crate::context_menu::run_item(&mut h.app, expand_folder, egui::Pos2::ZERO);
+    assert!(crate::browser::is_open(&h.app, &outer_key, false) && crate::browser::is_open(&h.app, &inner_key, false));
+
+    // Group right-click menu: Collapse Below folds nested subgroups while keeping the clicked group open.
+    let group_menu = crate::browser::group_items(&h.app, outer, "c0");
+    let collapse_group = group_menu.iter().find(|i| i.id == "browser.collapse_all").expect("group Collapse Below");
+    let expand_group = group_menu.iter().find(|i| i.id == "browser.expand_all").expect("group Expand Below");
+    crate::context_menu::run_item(&mut h.app, collapse_group, egui::Pos2::ZERO);
+    assert!(crate::browser::is_open(&h.app, &outer_key, true), "clicked group stays open");
+    assert!(!crate::browser::is_open(&h.app, &inner_key, true), "nested subgroup collapses");
+    crate::context_menu::run_item(&mut h.app, expand_group, egui::Pos2::ZERO);
+    assert!(crate::browser::is_open(&h.app, &inner_key, false), "nested subgroup expands");
+
+    // Default shortcuts fold and open the whole tree, and can be rebound in Keymap.
+    assert_eq!(crate::keymap::effective(&h.app, "browser.expand_all").as_deref(), Some("Alt+Shift+E"));
+    assert_eq!(crate::keymap::effective(&h.app, "browser.collapse_all").as_deref(), Some("Alt+Shift+C"));
+    crate::keymap::press(&mut h.app, "Alt+Shift+C", false);
+    assert!(!crate::browser::is_open(&h.app, "c0/bodies", true), "Alt+Shift+C collapses tree");
+    crate::keymap::press(&mut h.app, "Alt+Shift+E", false);
+    assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "Alt+Shift+E expands tree");
+
+    // Rebinding works via Preferences › Keyboard Shortcuts.
+    crate::keymap::bind(&mut h.app, "browser.collapse_all", "Alt+Shift+F9", false).unwrap();
+    crate::keymap::press(&mut h.app, "Alt+Shift+F9", false);
+    assert!(!crate::browser::is_open(&h.app, "c0/bodies", true), "rebound shortcut collapses tree");
+
+    // Collapse Below / Expand Below also fold and open matching groups during an active Browser search.
+    crate::keymap::press(&mut h.app, "Alt+Shift+E", false);
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Inner".into();
+    h.frames(2);
+    assert!(crate::browser::is_open(&h.app, &inner_key, true), "matching subgroup starts open in search");
+    crate::context_menu::run_item(&mut h.app, collapse_group, egui::Pos2::ZERO);
+    assert!(!crate::browser::is_open(&h.app, &inner_key, true), "Collapse Below folds subgroup during search");
+    crate::context_menu::run_item(&mut h.app, expand_group, egui::Pos2::ZERO);
+    assert!(crate::browser::is_open(&h.app, &inner_key, false), "Expand Below reopens subgroup during search");
+    h.app.tree.search.clear();
+}
+
+/// #26501: a body renamed to a number. Its eye hides and shows the body, not the sketch whose id
+/// the number is, and the sketch's own eye still hides the sketch.
+#[test]
+fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[10,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+    let name = sketch.to_string();
+    h.app.run("body.rename", json!({"body":"Plate","name":name})).unwrap();
+    h.settle();
+    let body_eye = format!("eye:{name}");
+    h.step(&json!({"click":{"handle":body_eye}})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_bodies, [name.as_str()]);
+    assert!(h.app.session.visibility.hidden_sketches.is_empty(), "the sketch is not what the eye hid");
+    h.step(&json!({"click":{"handle":body_eye}})).unwrap();
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "shown again");
+    let sketch_name = h.app.session.doc.feature(sketch).unwrap().name.clone();
+    h.step(&json!({"click":{"handle":format!("eye:{sketch_name}")}})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
 }
