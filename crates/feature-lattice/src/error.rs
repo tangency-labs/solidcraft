@@ -23,14 +23,18 @@ pub enum LatticeError {
         max: usize,
     },
     /// The region is too large, or too far from the origin, for a grid this fine.
-    #[error("lattice: the region is too large or too far from the origin for a grid of {edge} mm: use a coarser tolerance or move the region nearer the origin")]
+    #[error(
+        "lattice: the region is too large or too far from the origin for a grid of {edge} mm: use a coarser tolerance or move the region nearer the origin"
+    )]
     GridRange {
         /// The grid edge, in millimetres.
         edge: f64,
     },
     /// A grid point lies so near the surface that neither rounded intervals nor exact arithmetic
     /// decide its side. Only a gyroid can do this, whose surface is not algebraic.
-    #[error("lattice: the grid point ({x}, {y}, {z}) lies too near the gyroid surface to decide its side: change the tolerance or move the region slightly")]
+    #[error(
+        "lattice: the grid point ({x}, {y}, {z}) lies too near the gyroid surface to decide its side: change the tolerance or move the region slightly"
+    )]
     Undecided {
         /// The point's X, in millimetres.
         x: f64,

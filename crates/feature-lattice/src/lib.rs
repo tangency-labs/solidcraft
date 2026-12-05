@@ -194,7 +194,8 @@ pub fn build_cached(spec: &LatticeSpec, limits: &Limits) -> Result<std::sync::Ar
     use std::sync::{Arc, LazyLock, Mutex};
     type Kept = Vec<(LatticeSpec, Limits, Arc<LatticeMesh>)>;
     static KEPT_BUILDS: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
-    let found = KEPT_BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(s, l, _)| s == spec && l == limits).map(|k| k.2.clone());
+    let found =
+        KEPT_BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(s, l, _)| s == spec && l == limits).map(|k| k.2.clone());
     if let Some(mesh) = found {
         return Ok(mesh);
     }

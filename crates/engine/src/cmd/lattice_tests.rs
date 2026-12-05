@@ -83,7 +83,10 @@ fn a_saved_lattice_opens_as_the_same_body() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("lattice.sc").to_string_lossy().to_string();
     let mut s = Session::default();
-    let r = run(&mut s, json!({"fill": "octet", "size": 4, "radius": 0.4, "grade": {"from": [0, 0, 0], "to": [0, 0, 4], "end": 0.6}, "min": [0, 0, 0], "max": [4, 4, 4], "tolerance": 0.5, "name": "Core"}));
+    let r = run(
+        &mut s,
+        json!({"fill": "octet", "size": 4, "radius": 0.4, "grade": {"from": [0, 0, 0], "to": [0, 0, 4], "end": 0.6}, "min": [0, 0, 0], "max": [4, 4, 4], "tolerance": 0.5, "name": "Core"}),
+    );
     s.execute("file.save_as", &json!({"path": path})).unwrap();
     s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
     s.execute("file.revert_saved", &json!({})).unwrap();

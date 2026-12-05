@@ -17,7 +17,12 @@ fn v(x: f64, y: f64, z: f64) -> Vec3 {
 }
 
 fn struts(cell: CellKind, size: f64, radius: f64, side: f64, tolerance: f64) -> LatticeSpec {
-    LatticeSpec { fill: Fill::Struts { cell, size, radius: Grade::Constant { value: radius } }, min: v(0.0, 0.0, 0.0), max: v(side, side, side), tolerance }
+    LatticeSpec {
+        fill: Fill::Struts { cell, size, radius: Grade::Constant { value: radius } },
+        min: v(0.0, 0.0, 0.0),
+        max: v(side, side, side),
+        tolerance,
+    }
 }
 
 /// The volume of one cubic cell of edge `a` cut from the lattice, struts of radius `r < a / 2`:
@@ -81,8 +86,11 @@ fn reduced_templates_make_the_full_lattices() {
             }
         }
     }
-    let cubic: Vec<_> =
-        (0..8).flat_map(|bits| (0..3).map(move |axis| (bits, axis))).filter(|(bits, axis)| (bits >> axis) & 1 == 0).map(|(bits, axis)| key(corner(bits), corner(bits | (1 << axis)))).collect();
+    let cubic: Vec<_> = (0..8)
+        .flat_map(|bits| (0..3).map(move |axis| (bits, axis)))
+        .filter(|(bits, axis)| (bits >> axis) & 1 == 0)
+        .map(|(bits, axis)| key(corner(bits), corner(bits | (1 << axis))))
+        .collect();
     let bcc: Vec<_> = (0..8).map(|bits| key([1, 1, 1], corner(bits))).collect();
     for (cell, full) in [(CellKind::Cubic, cubic), (CellKind::BodyCentred, bcc), (CellKind::FaceCentred, fcc), (CellKind::Octet, octet)] {
         let reduced = cell.struts();
@@ -110,7 +118,9 @@ type HalfStrutEnd = [i32; 3];
 fn quarter_turn_sines_and_cosines_enclose_their_closed_forms() {
     let series = Series::new();
     let half = SQRT_2 / 2.0;
-    for (t, sin, cos) in [(0.0, 0.0, 1.0), (1.0, 1.0, 0.0), (2.0, 0.0, -1.0), (3.0, -1.0, 0.0), (0.5, half, half), (-0.5, -half, half), (4.5, half, half)] {
+    for (t, sin, cos) in
+        [(0.0, 0.0, 1.0), (1.0, 1.0, 0.0), (2.0, 0.0, -1.0), (3.0, -1.0, 0.0), (0.5, half, half), (-0.5, -half, half), (4.5, half, half)]
+    {
         let (s, c) = series.sin_cos(Ivl::from(t)).unwrap();
         // the closed forms as doubles are within half an ulp; allow one more
         let near = |e: Ivl, x: f64| e.lo <= x + 1e-16 && x - 1e-16 <= e.hi && e.hi - e.lo < 1e-14;
@@ -169,7 +179,12 @@ fn every_cell_kind_meshes_closed() {
 /// sine and keeps its cosine), so it swaps `g <= 0` and `g >= 0`, and `g = 0` has no volume.
 #[test]
 fn a_gyroid_period_at_level_zero_encloses_half_the_cube() {
-    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 0.0 } }, min: v(0.0, 0.0, 0.0), max: v(4.0, 4.0, 4.0), tolerance: 0.25 };
+    let spec = LatticeSpec {
+        fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 0.0 } },
+        min: v(0.0, 0.0, 0.0),
+        max: v(4.0, 4.0, 4.0),
+        tolerance: 0.25,
+    };
     let mesh = build(&spec, &Limits::default()).unwrap();
     check_proofs(&spec, &mesh);
     assert!(mesh.volume[0] <= 32.0 && 32.0 <= mesh.volume[1], "{:?}", mesh.volume);
@@ -179,7 +194,12 @@ fn a_gyroid_period_at_level_zero_encloses_half_the_cube() {
 /// is 0, so `g = 0`, on the surface at level 0, and inside the closed solid.
 #[test]
 fn gyroid_points_at_quarter_turns_are_decided_exactly() {
-    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 0.0 } }, min: v(0.0, 0.0, 0.0), max: v(4.0, 4.0, 4.0), tolerance: 0.25 };
+    let spec = LatticeSpec {
+        fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 0.0 } },
+        min: v(0.0, 0.0, 0.0),
+        max: v(4.0, 4.0, 4.0),
+        tolerance: 0.25,
+    };
     let solid = spec.solid();
     assert!(solid.inside([0.0, 0.0, 0.0]).unwrap());
     // x one quarter turn on: sin X = 1, cos Y = 1, so g = 1 > 0
@@ -194,7 +214,12 @@ fn gyroid_points_at_quarter_turns_are_decided_exactly() {
 fn a_graded_radius_lies_between_its_ends() {
     let (r0, r1) = (0.3, 0.6);
     let radius = Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 4.0), start: r0, end: r1 };
-    let spec = LatticeSpec { fill: Fill::Struts { cell: CellKind::Cubic, size: 4.0, radius }, min: v(0.0, 0.0, 0.0), max: v(4.0, 4.0, 4.0), tolerance: 0.25 };
+    let spec = LatticeSpec {
+        fill: Fill::Struts { cell: CellKind::Cubic, size: 4.0, radius },
+        min: v(0.0, 0.0, 0.0),
+        max: v(4.0, 4.0, 4.0),
+        tolerance: 0.25,
+    };
     let mesh = build(&spec, &Limits::default()).unwrap();
     check_proofs(&spec, &mesh);
     assert!(mesh.volume[0] <= cubic_cell_volume(4.0, r1));
@@ -215,7 +240,11 @@ fn hostile_parameters_are_refused_with_their_cause() {
     assert!(refused(s).contains("positive"));
     s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: 5.0 } };
     assert!(refused(s).contains("less than half the cell size"));
-    s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 0.0), start: 0.2, end: 0.4 } };
+    s.fill = Fill::Struts {
+        cell: CellKind::Octet,
+        size: 4.0,
+        radius: Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 0.0), start: 0.2, end: 0.4 },
+    };
     assert!(refused(s).contains("apart"));
     let mut s = good;
     s.max = v(8.0, -1.0, 8.0);
@@ -250,14 +279,23 @@ fn a_build_past_its_limits_is_refused_not_returned() {
 /// and `g` changes there by less than 0.7 across it, so it never comes down to -1.49.
 #[test]
 fn a_box_with_no_material_is_refused_as_empty() {
-    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: -1.49 } }, min: v(1.0, 1.0, 1.0), max: v(1.2, 1.2, 1.2), tolerance: 0.05 };
+    let spec = LatticeSpec {
+        fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: -1.49 } },
+        min: v(1.0, 1.0, 1.0),
+        max: v(1.2, 1.2, 1.2),
+        tolerance: 0.05,
+    };
     assert_eq!(build(&spec, &Limits::default()), Err(LatticeError::Empty));
 }
 
 #[test]
 fn a_spec_goes_to_json_and_back() {
     let spec = LatticeSpec {
-        fill: Fill::Struts { cell: CellKind::BodyCentred, size: 5.0, radius: Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 20.0), start: 0.4, end: 0.8 } },
+        fill: Fill::Struts {
+            cell: CellKind::BodyCentred,
+            size: 5.0,
+            radius: Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 20.0), start: 0.4, end: 0.8 },
+        },
         min: v(0.0, 0.0, 0.0),
         max: v(20.0, 20.0, 20.0),
         tolerance: 0.2,

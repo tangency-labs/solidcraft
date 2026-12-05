@@ -68,6 +68,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-sheet-metal", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),
+    // strut lattices and network gyroids in a box, meshed with a proved bound (plain values, the shared maths)
+    ("feature-lattice", Class::Layer(1)),
     ("feature-drawing", Class::Layer(1)),
     ("feature-fabrication", Class::Layer(1)),
     ("feature-frames", Class::Layer(1)),

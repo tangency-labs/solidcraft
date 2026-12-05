@@ -108,7 +108,8 @@ impl Pass<'_> {
         }
         #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
         let position: [f32; 3] = doubled.map(|d| (0.5 * self.grid.edge * d as f64) as f32);
-        let id = u32::try_from(self.positions.len()).map_err(|_| LatticeError::VertexBudget { tolerance: self.tolerance, max: self.limits.max_vertices })?;
+        let id = u32::try_from(self.positions.len())
+            .map_err(|_| LatticeError::VertexBudget { tolerance: self.tolerance, max: self.limits.max_vertices })?;
         self.positions.push(position);
         self.doubled.push(doubled);
         self.vertices.insert(key, id);
@@ -379,8 +380,7 @@ pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits) -> Result<Lat
                 (-1i64..=1).any(|y| {
                     (-1i64..=1).any(|z| {
                         let c = [i64::from(cell[0]) + x, i64::from(cell[1]) + y, i64::from(cell[2]) + z];
-                        c.iter().all(|&v| (0..i64::from(count)).contains(&v))
-                            && mixed.contains(&c.map(|v| u32::try_from(v).unwrap_or(u32::MAX)))
+                        c.iter().all(|&v| (0..i64::from(count)).contains(&v)) && mixed.contains(&c.map(|v| u32::try_from(v).unwrap_or(u32::MAX)))
                     })
                 })
             })
