@@ -1059,6 +1059,12 @@ pub fn save(app: &mut SolveApp) {
     if app.disk_prompt {
         return;
     }
+    if let Some(path) = crate::documents::requested_save_path(app)
+        && (app.session.path.as_deref() != Some(path.as_str()) || app.session.read_only)
+    {
+        crate::save_job::start(app, "file.save_as", json!({"path": path}));
+        return;
+    }
     if app.session.path.is_none() {
         save_as(app);
     } else if app.session.read_only {
@@ -1103,6 +1109,9 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     // captured yet (#9736).
     if crate::browser::needs_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::save_as_question(name, extension));
+        return;
+    }
+    if crate::documents::close_save_as(app, name, extension) {
         return;
     }
     let name = format!("{name}.{extension}");
@@ -7487,15 +7496,11 @@ mod app_bar_tests {
         }
     }
 
-    /// Save writes on a worker thread: frames until it has finished.
+    /// Let the picker answer, then join the save worker before checking its outcome.
+    /// Saving includes the model preview and can outlast a wall-clock frame budget.
     fn wait_for_save(h: &mut crate::scenario::Harness) {
-        for _ in 0..500 {
-            if h.app.saving.is_none() {
-                break;
-            }
-            h.frames(1);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        h.frames(1);
+        crate::save_job::tick(&mut h.app, true);
         h.frames(1);
     }
 
