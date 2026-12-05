@@ -164,6 +164,39 @@ fn dragging_out_along_the_arrow_grows_fillet_and_chamfer_on_both_kinds_of_edge()
     }
 }
 
+/// Only the primary button drags a fillet's or a chamfer's arrow (owner, 12-04: a right click on
+/// a handle must never move it). A right drag and a middle drag along the arrow leave the value
+/// as it was; the middle one pans the view instead. A left drag after them still sets it.
+#[test]
+fn only_the_primary_button_drags_a_blend_arrow() {
+    for id in ["solid.fillet", "solid.chamfer"] {
+        let mut h = l_step();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        h.app.session.selection = vec![edge(&h, INSIDE), edge(&h, OUTSIDE)];
+        h.app.start(id);
+        h.frames(3);
+        let before = value(&h);
+        for button in ["right", "middle"] {
+            let cam = h.app.cam;
+            let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let to = at + dir.unwrap() * 6.0;
+            h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "button": button})).unwrap();
+            h.frames(2);
+            h.app.viewport.context_menu = None;
+            assert_eq!(value(&h), before, "{id}: a {button} drag moved the arrow");
+            if button == "middle" {
+                assert_ne!(h.app.cam, cam, "{id}: the middle drag pans the view");
+            }
+        }
+        let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let to = at + dir.unwrap() * 6.0;
+        h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+        let after = value(&h);
+        assert!((after - 6.0).abs() < 0.3, "{id}: a left drag still sets it: {before} -> {after}");
+    }
+}
+
 /// Whether `p` is outside the 40 x 30 x 20 box at the origin.
 fn outside_box(p: Vec3) -> bool {
     p.x < 0.0 || p.x > 40.0 || p.y < 0.0 || p.y > 30.0 || p.z < 0.0 || p.z > 20.0
