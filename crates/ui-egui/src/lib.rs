@@ -86,6 +86,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_intent;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
@@ -184,6 +185,7 @@ pub mod log_file;
 mod look_at_tests;
 #[cfg(test)]
 mod manage_dialogs_tests;
+pub mod manufacturing_settings;
 mod material_card_review;
 mod material_editor;
 
@@ -253,6 +255,7 @@ mod app_bar_custom;
 mod app_plugins;
 #[cfg(test)]
 mod apply_off_thread_tests;
+mod export_intent;
 mod export_name;
 mod expression_complete;
 #[cfg(test)]
@@ -964,6 +967,8 @@ pub struct SolveApp {
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
+    /// The Manufacturing window of Document Settings (the fabrication mode and its settings).
+    pub manufacturing_settings: Option<manufacturing_settings::ManufacturingSettings>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1015,6 +1020,10 @@ pub struct SolveApp {
     pub preview: preview::PreviewState,
     /// OK pressed on a feature that takes a while: its evaluation runs off the window thread.
     pub applying: Option<dialogs::Applying>,
+    /// Whether the view shows the manufacturing intent (View menu, Show manufacturing intent):
+    /// every visible item that applies in the design's mode, drawn over the model. The tool shows
+    /// it while it is open. View state only: nothing is saved.
+    pub intent_shown: std::cell::Cell<bool>,
     pub(crate) editing_state: Option<dialogs::EditingState>,
     /// A linked component's design edited in place, with its assembly around it.
     pub edit_in_place: edit_in_place::EditInPlace,
@@ -1449,6 +1458,7 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             params: None,
             design_properties: None,
+            manufacturing_settings: None,
             sketch_report: None,
             design_report: None,
             bom: None,
@@ -1476,6 +1486,7 @@ impl SolveApp {
             slicer_menu: dialogs_save_mesh::SlicerMenu::default(),
             preview: preview::PreviewState::default(),
             applying: None,
+            intent_shown: std::cell::Cell::new(false),
             editing_state: None,
             edit_in_place: Default::default(),
             pending_feature_edit: None,
@@ -2499,6 +2510,11 @@ impl SolveApp {
                 }
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
+                // The view's Show manufacturing intent: one setting for the ribbon, the View menu and
+                // the Browser's eye (`intent_shown`).
+                "intent.show" => self.intent_shown.set(v.get("visible").and_then(Value::as_bool).unwrap_or(!self.intent_shown.get())),
+                // Moving a hole's bridge to intent shows the intent, so the person sees what moved.
+                "intent.move_from_hole" if v.get("shows_intent").and_then(Value::as_bool) == Some(true) => self.intent_shown.set(true),
                 "view.grid" => self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid),
                 "view.ground_shadow" if v.get("mode").is_none() => {
                     self.ui.ground_shadow = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.ground_shadow);
@@ -3363,6 +3379,7 @@ impl SolveApp {
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
+                | "intent.show"
                 | "view.timeline"
                 | "view.parts_library"
                 | "view.next_tab"
@@ -3642,6 +3659,12 @@ impl SolveApp {
         }
         if id == "document.inspect" {
             design_report::open(self);
+            return;
+        }
+        // Setups...: the Manufacturing tab of Document Settings. Only the app's button opens it;
+        // the command over the control channel answers with the setups and opens nothing.
+        if id == "intent.setups" {
+            manufacturing_settings::open(self);
             return;
         }
         if id == "assembly.bom" {
@@ -5902,6 +5925,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        manufacturing_settings::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
