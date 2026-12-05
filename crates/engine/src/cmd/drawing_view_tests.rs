@@ -4761,7 +4761,7 @@ fn flat_alignment_longest_edge_uses_the_hypotenuse_instead_of_the_blank_axes() {
         .iter()
         .filter(|(_, pattern)| pattern.is_none())
         .flat_map(|(path, _)| path)
-        .filter_map(|seg| if let solidcore_record::Seg2::Line { a, b } = seg { Some((a.dist(*b), a, b)) } else { None })
+        .filter_map(|seg| if let solidcraft_kernel::api::record::Seg2::Line { a, b } = seg { Some((a.dist(*b), a, b)) } else { None })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .unwrap();
     // Saved angles have 0.01-degree precision: at most half a step of endpoint displacement.
@@ -4787,7 +4787,7 @@ fn flat_alignment_numbered_bend_draws_horizontal_and_vertical() {
         assert!(!bends.is_empty());
         let mut length = 0.0;
         for seg in bends {
-            let solidcore_record::Seg2::Line { a, b } = seg else { panic!("a bend is a line") };
+            let solidcraft_kernel::api::record::Seg2::Line { a, b } = seg else { panic!("a bend is a line") };
             assert!(if to == "horizontal" { (a.y - b.y).abs() < 1e-6 } else { (a.x - b.x).abs() < 1e-6 });
             length += a.dist(*b);
         }
@@ -4827,6 +4827,10 @@ fn flat_alignment_refuses_bad_picks_and_conflicting_turns_atomically() {
     let mut s = alignment_strip(30.0, false);
     let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "turn": 90}));
     let (_, base) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top"}));
+    let params = json!({"sheet": "Missing sheet", "body": "Missing body"});
+    let ordinary_error = s.execute(FLAT, &params).unwrap_err().to_string();
+    let aligned_error = s.execute(FLAT, &json!({"sheet": "Missing sheet", "body": "Missing body", "align": "longest_edge"})).unwrap_err().to_string();
+    assert_eq!(aligned_error, ordinary_error, "resolve the drawing and sheet before reading the body's flat");
     let asks = [
         (FLAT, json!({"sheet": "Sheet 1", "align": {"bend": 1, "to": "horizontal"}})),
         (FLAT, json!({"sheet": "Sheet 1", "align": "longest_edge", "turn": 90})),

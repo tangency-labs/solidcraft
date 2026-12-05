@@ -852,7 +852,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let ViewKind::Flat { body, turn, .. } = &view.kind else {
             return Err(bad(EDIT, "alignment belongs to a flat pattern view"));
         };
-        request.set.rotation = Some(flat_alignment(s, Some(body), align, *turn, view.rotation, EDIT)?);
+        let shown = super::sheet::flat_sheet(s, Some(body), EDIT)?.shown();
+        request.set.rotation = Some(flat_alignment(&shown, align, *turn, view.rotation, EDIT)?);
     }
     if let Some(Some(shows)) = request.set.shows
         && shows.0 == Shows::Design
@@ -2303,17 +2304,15 @@ fn packed(grid: &Grid, room: Room, between: f64) -> Option<[Vec2; 4]> {
 /// Resolve only current exact flat geometry. The selection is never stored, so later model edits
 /// retain the resulting ordinary rotation rather than silently attaching to a different bend row.
 fn flat_alignment(
-    s: &Session,
-    body: Option<&str>,
+    sheet: &solidcraft_doc::SurfaceSheet,
     align: FlatAlignment,
     turn: solidcraft_doc::drawing::view::QuarterTurn,
     rotation: f64,
     cmd: &str,
 ) -> Result<f64> {
-    use solidcore_record::Seg2;
     use solidcraft_feature_drawing::flat_alignment;
+    use solidcraft_kernel::api::record::Seg2;
 
-    let sheet = super::sheet::flat_sheet(s, body, cmd)?.shown();
     let (edge, vertical) = match align {
         FlatAlignment::Bend(pick) => {
             let bends = sheet.bend_infos();
@@ -2339,14 +2338,14 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
     if request.align.is_some() && request.turn.is_some() {
         return Err(bad(FLAT, "give `align` or `turn`, not both"));
     }
-    let rotation =
-        request.align.map(|align| flat_alignment(s, request.body.as_deref(), align, Default::default(), 0.0, FLAT)).transpose()?.unwrap_or(0.0);
     let record = s.drawing(FLAT)?.clone();
     let (sheet, middle) = sheet_named(&record, &request.sheet, FLAT)?;
     let source = record.sources.first().map(|source| source.id).ok_or_else(|| bad(FLAT, "the drawing draws no design"))?;
     // The body as sheet.flat_pattern finds it: the view saves its name, so it draws that body after
     // others are made.
-    let reply = crate::cmd::flat_reply(s, request.body.as_deref(), FLAT)?;
+    let shown = super::sheet::flat_sheet(s, request.body.as_deref(), FLAT)?.shown();
+    let rotation = request.align.map(|align| flat_alignment(&shown, align, Default::default(), 0.0, FLAT)).transpose()?.unwrap_or(0.0);
+    let reply = super::sheet::shown_flat_json(&shown, false)?;
     let body = reply.get("body").and_then(Value::as_str).ok_or_else(|| bad(FLAT, "the flat pattern names no body"))?.to_string();
     let turn = request.turn.map(|turn| turn.0).unwrap_or_default();
     let position = request.position_mm.map_or(middle, |p| p.0);

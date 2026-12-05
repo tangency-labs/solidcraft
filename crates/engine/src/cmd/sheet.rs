@@ -1794,7 +1794,12 @@ fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
 }
 
 fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
-    let sk = &sk.shown();
+    shown_flat_json(&sk.shown(), summary)
+}
+
+/// The flat reply from a validated sheet already mirrored by `SurfaceSheet::shown`. A drawing
+/// creation shares that exact surface between its alignment and reply, transforming it only once.
+pub(crate) fn shown_flat_json(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
