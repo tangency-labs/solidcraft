@@ -69,7 +69,7 @@ fn navigation_bindings_fixture_lays_out_the_real_bindings_table() {
     let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_bindings").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
     assert!(crate::scenario::rect_of("nav_binding:bindings:orbit").is_some());
-    assert!(crate::scenario::rect_of("dialog:column:nav_bindings:Bindings").is_some(), "headed like the Keyboard Shortcuts table");
+    assert!(crate::scenario::rect_of("dialog:column:nav_bindings:Shortcuts").is_some(), "headed like the Keyboard Shortcuts table");
     assert!(crate::scenario::rect_of("nav_binding:remove:pan").is_some());
     assert!(crate::scenario::rect_of("nav_binding:icon:orbit").is_some());
 }

@@ -336,8 +336,8 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
         .map(|width| width + t.space_16 + t.space_8)
         .fold(t.form_label_width, f32::max);
     let columns = [
-        ui_kit::Column::new(tr!(app, "nav.bindings.column.action"), 1.0).flex().min_content_width(name_width).frozen(),
-        ui_kit::Column::new(tr!(app, "nav.bindings.column.bindings"), 1.5).flex().min_content_width(bindings_width),
+        ui_kit::Column::new("Command", 1.0).flex().min_content_width(name_width).frozen(),
+        ui_kit::Column::new(tr!(app, "prefs.shortcuts"), 1.5).flex().min_content_width(bindings_width),
         ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height),
     ];
     let mut found = Vec::new();
@@ -624,6 +624,17 @@ fn edit_panel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Editor
                         _ => draft.keys.alt = on,
                     }
                 }
+            }
+            // Space, as the mappings' Space+left drag pans; the wheel takes no ordinary key.
+            if matches!(draft.trigger, Trigger::Buttons(..)) {
+                let mut on = draft.keys.key == Some(egui::Key::Space);
+                let response = ui_kit::checkbox(ui, app.tr_label("Space"), &mut on);
+                crate::scenario::publish_target(&name("space"), response.rect);
+                if response.changed() {
+                    draft.keys.key = on.then_some(egui::Key::Space);
+                }
+            } else {
+                draft.keys.key = None;
             }
         });
         // A drag from empty space only; a plain left one must be.

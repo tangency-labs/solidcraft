@@ -12670,9 +12670,12 @@ mod tests {
         assert!(h.app.preferences.nav_custom && h.app.preferences.nav_custom_base == "solidworks", "the first change makes Custom");
         add(&mut h, "pan", 2, Some("ctrl"));
         add(&mut h, "zoom", 2, Some("shift"));
+        // Space is a key a drag can need, as the mappings' Space+left drag does.
+        add(&mut h, "roll", 0, Some("space"));
         let expected: std::collections::BTreeMap<String, Vec<String>> = [
             ("orbit".to_string(), vec!["right:drag".to_string()]),
             ("pan".to_string(), vec!["ctrl+right:drag".to_string()]),
+            ("roll".to_string(), vec!["space+right:drag".to_string()]),
             ("zoom".to_string(), vec!["shift+right:drag".to_string()]),
         ]
         .into();
