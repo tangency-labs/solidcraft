@@ -95,8 +95,9 @@ test("native Final encoding requires independent file evidence and unique jobs f
   const source=snapshot(), clip=makeClip(source,{...settings,frames:3});
   const p=exportPlan(clip,source,{mode:"final",qualification:authorization(clip)});
   const expected=Array.from({length:p.frames},(_,index)=>({index,clip:p.clip,clipGeneration:p.generation,
-    // These are different from the clip generation and from JobID.generation.
-    sceneGeneration:200+index,job:{session:4,serial:index+1,generation:0},path:`frame-${index}.exr`}));
+    // The native exploded-pose probe observed one revision across differing geometry.
+    // Per-frame scratch job owners and capture handles, not the revision, distinguish it.
+    sceneGeneration:200,captureHandle:`pose-capture-${index}`,job:{session:4+index,serial:1,generation:0},path:`frame-${index}.exr`}));
   const writes=expected.map(e=>({job:{...e.job},path:e.path,format:"exr",bytes:100,
     encoding:"scene_linear_srgb_d65",alpha:"coverage_premultiplied",
     frame:{job:{...e.job},scene_generation:e.sceneGeneration,width:p.width,height:p.height,executor:"penumbra"},
@@ -118,6 +119,9 @@ test("native Final encoding requires independent file evidence and unique jobs f
     (e,w,f)=>{f[1].path="other.exr";},
     (e)=>{e[1].clipGeneration++;},
     (e,w)=>{ e[1].job=e[0].job; w[1].job=e[0].job; w[1].frame.job=e[0].job; },
+    (e,w)=>{ e[1].job={...e[0].job,serial:2}; w[1].job=e[1].job; w[1].frame.job=e[1].job; },
+    (e)=>{ e[1].captureHandle=e[0].captureHandle; },
+    (e)=>{ delete e[1].captureHandle; },
     (e,w,f)=>{ e[1].path=e[0].path; w[1].path=e[0].path; f[1].path=e[0].path; },
   ]) {
     const args=structuredClone([expected,writes,files]);

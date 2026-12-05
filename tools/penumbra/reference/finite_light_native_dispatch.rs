@@ -15,9 +15,27 @@ fn main() -> R<()> {
     };
     let (a_len, b_len, output_len, groups) = match args.get(3).and_then(|mode| mode.to_str()) {
         None => (4096, 16000, 48000, 8),
-        Some("transverse") => (26 * 64, 26 * 48, 26 * 16, 1),
+        Some("transverse") => {
+            let bytes = fs::metadata(path.join("studios.bin"))?.len();
+            if !bytes.is_multiple_of(64) || !(64..=64 * 1024).contains(&bytes) {
+                return Err("unbounded transverse fixture".into());
+            }
+            let n = bytes / 64;
+            (
+                bytes as usize,
+                (48 * n) as usize,
+                16 * n,
+                n.div_ceil(64) as u32,
+            )
+        }
         Some(_) => return Err("unrecognized fixture mode".into()),
     };
+    if fs::metadata(path.join("studios.bin"))?.len() != a_len as u64
+        || fs::metadata(path.join("queries.bin"))?.len() != b_len as u64
+        || fs::metadata(path.join("replay.wgsl"))?.len() > 65536
+    {
+        return Err("fixture shape changed".into());
+    }
     let studios = fs::read(path.join("studios.bin"))?;
     let queries = fs::read(path.join("queries.bin"))?;
     let shader = fs::read_to_string(path.join("replay.wgsl"))?;

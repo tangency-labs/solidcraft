@@ -42,7 +42,7 @@ DOT_TRIALS = {
 }
 
 
-def shader(dot_trial="intrinsic", receipt_field="proxy"):
+def shader(dot_trial="intrinsic", receipt_field="proxy", ratio_trial="native"):
     src = (ROOT / "crates/gpu/src/wavefront/wavefront.wgsl").read_text()
     light = "struct Light {" + extract(src, "struct Light {", "struct Studio")
     rng = "fn random(" + extract(src, "fn random(", "}") + "}"
@@ -53,6 +53,15 @@ def shader(dot_trial="intrinsic", receipt_field="proxy"):
     if weights.count(intrinsic) != 1:
         raise ValueError("production proxy dot expression changed")
     weights = weights.replace(intrinsic, DOT_TRIALS[dot_trial])
+    ratio = ""
+    if ratio_trial == "strict":
+        original = "select(peak*e.v.x/max(e.u.w,geometry),peak*area/geometry,area>0.0)"
+        if weights.count(original) != 1:
+            raise ValueError("production proxy division changed")
+        weights = weights.replace(original, "finite_light_strict_ratio("
+                                            "select(peak*e.v.x,peak*area,area>0.0),"
+                                            "select(max(e.u.w,geometry),geometry,area>0.0))")
+        ratio = Path(__file__).with_name("finite_light_strict_ratio.wgsl").read_text()
     field = {
         "proxy": "w",
         "denominator": "select(max(e.u.w,geometry),geometry,area>0.0)",
@@ -109,7 +118,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 """
     tickets = Path(__file__).with_name("finite_light_tickets.wgsl").read_text()
-    return light + rng + "\n" + hashing + "\n" + tickets + kernel.replace("/* WEIGHTS */", weights)
+    return light + rng + "\n" + hashing + "\n" + tickets + ratio + kernel.replace("/* WEIGHTS */", weights)
 
 
 def vectors(path):
@@ -246,6 +255,7 @@ def main():
     parser.add_argument("target", type=Path)
     parser.add_argument("--require-stress-parity", action="store_true",
                         help="fail also on any GPU/CPU stress proxy or pick drift")
+    parser.add_argument("--ratio", choices=["native", "strict"], default="native")
     parser.add_argument("--proxy-dot", choices=DOT_TRIALS, default="intrinsic")
     parser.add_argument("--receipt-field", choices=["proxy", "denominator", "numerator"], default="proxy",
                         help="replace tail proxy bits with stage diagnostic bits; use the same setting to check")
@@ -256,7 +266,7 @@ def main():
             return 0 if diagnose(rigs, queries, args.target, args.receipt_field, args.proxy_dot) else 1
         return 0 if check(queries, args.target, require_stress_parity=args.require_stress_parity) else 1
     args.target.mkdir(parents=True, exist_ok=True)
-    (args.target / "replay.wgsl").write_text(shader(args.proxy_dot, args.receipt_field))
+    (args.target / "replay.wgsl").write_text(shader(args.proxy_dot, args.receipt_field, args.ratio))
     (args.target / "studios.bin").write_bytes(b"".join(raw for _, _, raw in rigs))
     (args.target / "queries.bin").write_bytes(b"".join(struct.pack("<8I", *q) for _, q, _, _ in queries))
     groups = (len(queries) + 63) // 64

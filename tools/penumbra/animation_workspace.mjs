@@ -119,13 +119,14 @@ export function verifyNativeAnimationFinal(plan, expectedJobs, writes, observedF
       ![plan.width,plan.height].every(n=>Number.isSafeInteger(n) && n>0) ||
       ![expectedJobs,writes,observedFiles].every(rows=>Array.isArray(rows) && rows.length===plan.frames))
     fail("Native Final requires a complete EXR sequence and pre-bound frame jobs");
-  const jobs=new Set(), paths=new Set();
+  const owners=new Set(), captures=new Set(), paths=new Set();
   for (let index=0; index<plan.frames; ++index) {
     const expected=expectedJobs[index], write=writes[index], actual=observedFiles[index];
     const frame=write?.frame, master=write?.linear_master;
     if (!expected || expected.index!==index || expected.clip!==plan.clip ||
         expected.clipGeneration!==plan.generation || !nativeId(expected.job) ||
         !Number.isSafeInteger(expected.sceneGeneration) || expected.sceneGeneration<0 ||
+        typeof expected.captureHandle!=="string" || !expected.captureHandle ||
         typeof expected.path!=="string" || !expected.path.toLowerCase().endsWith(".exr") ||
         !sameJob(write?.job,expected.job) || !sameJob(frame?.job,expected.job) ||
         frame.scene_generation!==expected.sceneGeneration || frame.executor!=="penumbra" ||
@@ -137,10 +138,13 @@ export function verifyNativeAnimationFinal(plan, expectedJobs, writes, observedF
         typeof master.sha256!=="string" || !SHA256.test(master.sha256) ||
         actual?.path!==expected.path || actual.bytes!==write.bytes || actual.sha256!==master.sha256)
       fail(`Native Final frame ${index} did not match its bound job, export or file readback`);
-    const job=JSON.stringify([expected.job.session,expected.job.serial,expected.job.generation]);
-    if (jobs.has(job) || paths.has(expected.path))
-      fail(`Native Final frame ${index} reused a job or destination`);
-    jobs.add(job);
+    // Distinct exploded poses can share the same native scene_generation.
+    // The full job ID and an independent scratch owner/capture bind the image
+    // to the staged frame. Changing serial within one owner proves nothing.
+    if (owners.has(expected.job.session) || captures.has(expected.captureHandle) || paths.has(expected.path))
+      fail(`Native Final frame ${index} reused its scratch owner, capture or destination`);
+    owners.add(expected.job.session);
+    captures.add(expected.captureHandle);
     paths.add(expected.path);
   }
   return plan.frames;

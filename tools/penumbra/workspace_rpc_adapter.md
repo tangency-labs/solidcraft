@@ -58,3 +58,11 @@ each request against its returned staged scene handle and verify the actual
 scene generation; using the live editor's session would not provide that
 guarantee. This is a staged-request contract, not execution or a rendering
 benchmark.
+
+Native scene generation alone does not distinguish animation poses. Two
+native exploded poses rendered by a CPU fixture had the same document
+revision, different geometry and distinct worker job-session owners. The Final
+sequence gate accepts repeated scene generations, but requires a separate
+native job-session owner and a unique scratch capture handle for each frame,
+including a per-frame scratch of static CAD geometry. A higher job serial in
+the same owner cannot establish frame isolation.

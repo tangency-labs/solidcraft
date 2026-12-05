@@ -1,13 +1,14 @@
 //! Generic disposable coupon for future projected layered-aging qualification.
 //! The default mode validates real production inputs without a GPU. An
-//! explicit native-admission mode checks preflight gates without rendering.
+//! explicit native-admission mode only checks gates; an independent render
+//! mode exercises the currently admitted stock uncoated projection path.
 use solidcraft_geom::{Mesh, MeshGeom};
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{
-        CancelToken, ImageHost, ImageRequest, JobOptions,
+        CancelToken, ImageHost, ImageRequest, JobId, JobOptions, Phase,
         aging::{AgingKind, AgingLayer, AgingStack, BodyName, BodyTarget, SurfaceClass},
         textures::{
             BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap, sample_map,
@@ -16,7 +17,7 @@ use solidcraft_render::{
     texture_input::MapRole,
 };
 use solidcraft_viewport::{Camera, clear_coat::ClearCoat, surface::OpaqueSurface};
-use std::{error::Error, sync::Arc};
+use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // 4×1 sRGB-file RGB PNG, no profile: channel bytes [0,128,255,255].
@@ -26,6 +27,23 @@ const PNG: &[u8] = &[
     0, 0, 118, 94, 152, 154, 0, 0, 0, 21, 73, 68, 65, 84, 120, 218, 99, 96, 96, 96, 104, 104, 104,
     248, 255, 255, 255, 255, 255, 255, 1, 32, 248, 7, 123, 220, 146, 209, 65, 0, 0, 0, 0, 73, 69,
     78, 68, 174, 66, 96, 130,
+];
+
+const SPLIT: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 118, 94, 152, 154, 0, 0, 0, 21, 73, 68, 65, 84, 120, 218, 99, 100, 96, 96, 96, 96, 96,
+    248, 255, 255, 63, 3, 3, 3, 0, 15, 11, 2, 255, 69, 117, 100, 52, 0, 0, 0, 0, 73, 69, 78, 68,
+    174, 66, 96, 130,
+];
+const ZERO: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 118, 94, 152, 154, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 96, 64, 2, 0, 0, 13, 0, 1,
+    163, 226, 248, 25, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const ONE: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 118, 94, 152, 154, 0, 0, 0, 15, 73, 68, 65, 84, 120, 218, 99, 252, 255, 255, 63, 3, 12,
+    0, 0, 32, 249, 2, 255, 53, 2, 132, 38, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
 fn scene(weight: f64, coated: bool) -> Result<ProductScene> {
@@ -61,7 +79,7 @@ fn scene(weight: f64, coated: bool) -> Result<ProductScene> {
     })
 }
 
-fn fixture(reverse: bool) -> Result<(Arc<RuntimeTextures>, AgingStack)> {
+fn fixture(reverse: bool, encoded: &[u8]) -> Result<(Arc<RuntimeTextures>, AgingStack)> {
     let binding = TextureBinding {
         body_index: 0,
         body_name: "Projected aging coupon".into(),
@@ -74,7 +92,7 @@ fn fixture(reverse: bool) -> Result<(Arc<RuntimeTextures>, AgingStack)> {
         base_color: None,
         normal: None,
         roughness: None,
-        metallic: Some(TextureMap::new(PNG.to_vec(), MapRole::Metallic)?),
+        metallic: Some(TextureMap::new(encoded.to_vec(), MapRole::Metallic)?),
         base_color_mode: BaseColorMode::Modulate,
         flip_v: false,
     };
@@ -110,8 +128,8 @@ fn fixture(reverse: bool) -> Result<(Arc<RuntimeTextures>, AgingStack)> {
 }
 
 fn checked_input() -> Result<(Arc<RuntimeTextures>, AgingStack)> {
-    let (maps, aging) = fixture(false)?;
-    let (_, reversed) = fixture(true)?;
+    let (maps, aging) = fixture(false, PNG)?;
+    let (_, reversed) = fixture(true, PNG)?;
     let target = scene(0.5, true)?;
     maps.validate_scene(&target)?;
     aging.validate_penumbra_scene(&target)?;
@@ -138,21 +156,8 @@ fn checked_input() -> Result<(Arc<RuntimeTextures>, AgingStack)> {
     Ok((maps, aging))
 }
 
-fn main() -> Result<()> {
-    let (maps, aging) = checked_input()?;
-    match std::env::args().nth(1).as_deref() {
-        None => {
-            println!(
-                "CPU: production texture decode 0/128/255, metric repeat and reversed aging packet passed"
-            );
-            return Ok(());
-        }
-        Some("--native-admission") => (),
-        Some(_) => {
-            return Err("usage: penumbra_projected_aging_admission [--native-admission]".into());
-        }
-    }
-    let plain = ImageRequest {
+fn image_request() -> ImageRequest {
+    ImageRequest {
         width: 96,
         height: 64,
         transparent_background: true,
@@ -170,7 +175,84 @@ fn main() -> Result<()> {
             fov: 1.,
             ..Default::default()
         },
-    };
+    }
+}
+
+fn render_stock(out: &Path) -> Result<()> {
+    fs::create_dir(out)?;
+    let host = wavefront::tiled_final_host()?;
+    let (split, forward) = fixture(false, SPLIT)?;
+    let (_, reverse) = fixture(true, SPLIT)?;
+    let (zero, _) = fixture(false, ZERO)?;
+    let (one, _) = fixture(false, ONE)?;
+    let off = AgingStack::default();
+    let options: JobOptions = serde_json::from_value(serde_json::json!({
+        "samples":16, "max_depth":1, "seed":2627, "linear_exr":true,
+        "lighting":{"environment":[0,0,0],"directional_lights":[
+            {"direction":[0.27,0.24,0.93],"color":[1.,1.,1.],"intensity":1.0}
+        ]}
+    }))?;
+    for (serial, (name, textures, aging)) in [
+        ("zero", zero, off),
+        ("one", one, off),
+        ("split", split.clone(), off),
+        ("forward", split.clone(), forward),
+        ("reverse", split.clone(), reverse),
+        ("repeat", split, forward),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = ImageRequest {
+            textures: Some(textures),
+            ..image_request()
+        };
+        let job = host.submit_with_options(
+            JobId {
+                session: 2748,
+                serial: serial as u64 + 1,
+                generation: 1,
+            },
+            1,
+            scene(1., false)?,
+            request,
+            JobOptions { aging, ..options },
+        )?;
+        let done = job.wait_timeout(Duration::from_secs(30))?;
+        if done.progress.phase != Phase::Completed {
+            return Err(format!("{name}: {:?}", done.error).into());
+        }
+        let frame = job.frame()?.ok_or("missing native frame")?;
+        fs::write(
+            out.join(format!("{name}.exr")),
+            frame.linear_exr().ok_or("missing master")?,
+        )?;
+        fs::write(out.join(format!("{name}.png")), frame.png())?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let (maps, aging) = checked_input()?;
+    let mut args = std::env::args_os().skip(1);
+    let flag = args.next();
+    match flag.as_deref().and_then(std::ffi::OsStr::to_str) {
+        None => {
+            println!(
+                "CPU: production texture decode 0/128/255, metric repeat and reversed aging packet passed"
+            );
+            return Ok(());
+        }
+        Some("--native-admission") if args.next().is_none() => (),
+        Some("--native-render") => {
+            let out = args.next().ok_or("provide NEW_DIR for the native render")?;
+            if args.next().is_some() { return Err("unexpected native render arguments".into()); }
+            return render_stock(Path::new(&out));
+        }
+        _ => return Err("usage: penumbra_projected_aging_admission [--native-admission | --native-render NEW_DIR]".into()),
+
+    }
+    let plain = image_request();
     let mapped = ImageRequest {
         textures: Some(maps),
         ..plain.clone()

@@ -6,6 +6,28 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 17:44 UTC review: curved-ray evidence and desktop build
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. Authored optical order | **Real geometry, isolated hardware decision:** exact CPU replay generated 322 refracted paths from the unchanged Opus V pair with an explicit monochromatic test setting. Of these, 134 had both forward events and were sent to the WGSL gate: 33 reached the support first, 101 reached the glass exit first, identically on Radeon and llvmpipe. The remaining 188 were not submitted because they had no forward opaque candidate. | Ordinary native intersection must carry authentic candidate, owner and medium state into the decision; the fixture validates supplied brackets, not complete curved-scene shading. |
+| 2. Tiled host work retirement | **Integrated:** remove cancelled work into bounded stack slots and destroy it after releasing the queue mutex, preserving survivor FIFO. Extracted tests exercise actual helper, reentrant destructor lock and a defensive capacity refusal. The combined desktop/engine/GPU crate check passed. | Representative dense cancel latency and process/device memory peaks; runtime queue/host acceptance, especially when repeatedly replacing frames. |
+| 3. Exact sampling | **Actual isolated Vulkan:** strict nearest-even binary32 ratio removes all ordinary CPU/Radeon proxy, ticket-mass and RNG differences; software also matches all 250 ordinary cases. CPU mirror covers 260,100 operand cases. Extreme stress still changes 127 selections per adapter, so strict parity remains red. | Bound/precondition intermediate products before the quotient, then benchmark and qualify the production estimator, not this replay. No default. |
+| 4. Projected material and ordered wear | **Real native renders:** six stock/uncoated projected metallic cases per adapter. Aging changes 126 metallic pixels when layer order reverses, leaves 121 dielectric pixels unchanged, preserves alpha, and repeats PNG/EXR exactly. | Mapped metallic plus authored layered closure, clearcoat and unsupported combinations remain gated. |
+| 5. Medium attenuation | **Isolated GPU bridge:** signed forward physical-distance certification and immutable face/medium checks; RGB Beer result is within 1.22e-7 of the independent reference, with stale/malformed output cleared. This was a homogeneous six-case fixture, separate from the 134 authored rays. | Reuse exact distance and extinction once in ordinary curved-glass shade and continue with the correct medium. |
+| 6. Denoising and color | **Fixed color declaration parity:** detect colorInteropID, adopted neutral, white luminance and look/render-transform changes across frames before grading; real archived 4K still pair still passes preservation. | No transform conversion implied; need a genuine short moving Opus clip with matched native provenance, then temporal grading. |
+| 7. Native animation captures | **Native CPU proof + exact contract:** two staged CAD poses shared the same scene generation yet changed actual geometry and produced different raster PNGs. Final verification now permits that shared generation only with independent scratch capture and job session, and refuses reuse. | Use the same staged owner for genuine Penumbra Final EXRs with camera and lights, then temporal acceptance. See [native capture plan](ANIMATION_NATIVE_CAPTURE.md). |
+| 8. Desktop UX | **Integrated build fix:** six English/Spanish/Catalan UI label entries unblock the crate. Typed manual quality override and the normal portable/runtime bridge are on the opt-in path. An isolated combined offline check of actual `solidcraft-ui-egui` completed successfully, including current capsule and queue sources. | Launch/raster/GPU UX, cold reopen, fallback, and migration. Build check is not interactive acceptance. |
+| 9. Opus V and delivery | **Still blocked:** separate authored pair, gate, and GPU body-of-evidence now distinguish crossings from safely exited rays downstream. No production optical scene bypass or modifier. | Integrate the normal transport, qualify nine full-resolution regions, then complete stills and the one-minute 4K clip. |
+| 10. Review graph and release | **Draft only:** pending catalog, opt-in bridge and queue changes are on umbrella, with verified histories preserved. | Rebase and qualify actual future merge candidates; no queue, default or release changes. |
+
+Automated focused run: **443 tests passed; two skipped**
+(73 Node, 242 boundary Python, 45 Opus Python, 75 quality Python,
+four material comparator controls, two Rust ratio tests and two Rust
+queue tests). The full offline desktop crate check, Apple/other platform
+coverage not attempted, native rays, medium, and material renders are
+separate. No full repository CI claim.
+
 ## 17:35 UTC review: authored crossing and tiled work ownership
 
 | Priority | Checked and improved in this round | Still open |

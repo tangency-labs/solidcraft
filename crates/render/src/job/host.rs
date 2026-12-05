@@ -1721,6 +1721,88 @@ impl Running {
     }
 }
 
+fn extract_cancelled<T, const N: usize>(
+    queue: &mut VecDeque<T>,
+    mut is_cancelled: impl FnMut(&T) -> bool,
+) -> [Option<T>; N] {
+    // All callers enforce QUEUE_LIMIT before publishing. Do not remove
+    // anything when that invariant is violated; no item may drop under lock.
+    let mut retired = std::array::from_fn(|_| None);
+    let len = queue.len();
+    if len > N {
+        return retired;
+    }
+    let mut next = 0;
+    for _ in 0..len {
+        let Some(work) = queue.pop_front() else { break };
+        if is_cancelled(&work) {
+            retired[next] = Some(work);
+            next += 1;
+        } else {
+            queue.push_back(work);
+        }
+    }
+    retired
+}
+
+#[cfg(test)]
+mod queue_retirement_tests {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Work {
+        id: u32,
+        cancel: bool,
+        probe: Option<(Weak<Mutex<VecDeque<Work>>>, Arc<AtomicUsize>)>,
+    }
+    impl Drop for Work {
+        fn drop(&mut self) {
+            if let Some((weak, observed)) = &self.probe {
+                assert!(
+                    weak.upgrade().unwrap().try_lock().is_ok(),
+                    "retirement under queue mutex"
+                );
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    #[test]
+    fn retired_work_drops_only_after_unlock_and_survivors_are_fifo() {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let mut guard = queue.lock().unwrap();
+        for (id, cancel) in [(1, false), (2, true), (3, false), (4, true)] {
+            guard.push_back(Work {
+                id,
+                cancel,
+                probe: cancel.then(|| (Arc::downgrade(&queue), observed.clone())),
+            });
+        }
+        let retired = extract_cancelled::<_, 4>(&mut guard, |w| w.cancel);
+        assert_eq!(guard.iter().map(|w| w.id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(
+            retired.iter().flatten().map(|w| w.id).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+        drop(guard);
+        drop(retired);
+        assert_eq!(observed.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn wrong_capacity_leaves_queue_unmodified() {
+        let mut queue = VecDeque::from([1, 2, 3]);
+        assert!(
+            extract_cancelled::<_, 2>(&mut queue, |_| true)
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(queue, [1, 2, 3]);
+    }
+}
+
 struct Shared {
     queue: Mutex<VecDeque<Work>>,
     active: Mutex<Option<Weak<Record>>>,
@@ -1731,6 +1813,20 @@ struct Shared {
 }
 
 impl Shared {
+    /// One bounded pass. Reacquire after retirement so admission sees any
+    /// concurrent enqueues and rechecks stop and queue capacity. A cancellation
+    /// published during the unlocked window can be retried by the next caller.
+    fn lock_queue_reaping_cancelled(&self) -> Result<std::sync::MutexGuard<'_, VecDeque<Work>>> {
+        let mut queue = self.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
+        let retired = extract_cancelled::<_, QUEUE_LIMIT>(&mut queue, |work| work.handle.0.cancel.is_cancelled());
+        if retired[0].is_none() {
+            return Ok(queue);
+        }
+        drop(queue);
+        drop(retired);
+        self.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))
+    }
+
     /// Tell the native worker to stop and wake it. The worker checks `stop` and starts waiting
     /// while it holds the queue lock, so both happen under that lock: a wake sent between the
     /// check and the wait would be lost, and the worker would wait for good (#14500).
@@ -2401,10 +2497,7 @@ impl ImageHost {
         // Reap cancelled queued captures on the preparation caller, before a
         // replacement competes for their still-held credit. Never hold this
         // lock while geometry is certified.
-        {
-            let mut queue = self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
-            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
-        }
+        drop(self.0.shared.lock_queue_reaping_cancelled()?);
         let combined_bytes = estimated_total_bytes
             .checked_add(request_bytes)
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "prepared work/request byte overflow"))?;
@@ -2520,16 +2613,15 @@ impl ImageHost {
         }
         prepared.cancel.check()?;
         let options = prepared.options()?;
-        let mut queue = self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
+        // Cooperative hosts have no background worker to reap replacements.
+        // Keep native retirement on the preparation caller/worker, not here.
+        let mut queue = if self.0.kind == HostKind::Cooperative {
+            self.0.shared.lock_queue_reaping_cancelled()?
+        } else {
+            self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?
+        };
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
-        }
-        // Cooperative hosts have no background worker to reap cancelled work.
-        // Replacement may cancel queued jobs after preparing the new submission.
-        // Keep native retirement on the preparation caller/worker: completion
-        // must not destroy large request/source backing on the UI.
-        if self.0.kind == HostKind::Cooperative {
-            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
         }
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
@@ -2686,11 +2778,10 @@ impl ImageHost {
             integrator: Integrator::Raster,
             raytrace: None,
         };
-        let mut queue = self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
+        let mut queue = self.0.shared.lock_queue_reaping_cancelled()?;
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
         }
-        queue.retain(|work| !work.handle.0.cancel.is_cancelled());
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
         }

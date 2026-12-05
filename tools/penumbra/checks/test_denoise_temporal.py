@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from check_denoise_quality import digest
+from check_denoise_quality import digest, read
 from check_denoise_temporal import gate, read_pinned_frame, ROLES, MAX_MANIFEST_BYTES
 from test_denoise_quality import exr
 
@@ -127,6 +127,34 @@ class TemporalTests(unittest.TestCase):
                 m.write_text(json.dumps(envelope))
                 with self.assertRaisesRegex(ValueError, error):
                     gate(m, provenance_sha256=digest(m))
+
+    def test_matching_members_cannot_change_encoded_color_between_frames(self):
+        for key, first, last in (
+            ("colorInteropID", "lin_rec709", "lin_p3d65"),
+            ("whiteLuminance", 100., 200.),
+            ("renderingTransform", "masterLook", "newLook"),
+        ):
+            with self.subTest(key=key):
+                m = self.sequence("preserved")
+                envelope = json.loads(m.read_text())
+                for frame in envelope["frames"]:
+                    for role in ROLES:
+                        claim = frame[role]
+                        path = self.root / claim["path"]
+                        rgb, alpha, *_ = read(path)
+                        value = last if frame["index"] >= 3 else first
+                        exr(path, rgb, alpha, role, **{key: value})
+                        claim["sha256"] = digest(path)
+                m.write_text(json.dumps(envelope))
+                with self.assertRaisesRegex(ValueError, f"{key} mismatch"):
+                    gate(m)
+
+    def test_non_color_exr_cannot_be_a_color_comparison(self):
+        path = self.root / "non-color.exr"
+        rgb = np.zeros(self.alpha.shape + (3,), np.float32)
+        exr(path, rgb, self.alpha, colorInteropID="data")
+        with self.assertRaisesRegex(ValueError, "declares non-color data"):
+            read(path)
 
     def test_motion_preserved_while_flicker_falls(self):
         r = gate(self.sequence("preserved"))

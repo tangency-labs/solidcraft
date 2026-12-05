@@ -11,6 +11,14 @@ import numpy as np
 import OpenEXR
 
 MAX_PIXELS = 16_777_216
+COLOR_NUMERIC_SHAPES = {
+    "chromaticities": (8,),
+    "adoptedNeutral": (2,),
+    "whiteLuminance": (),
+    "pixelAspectRatio": (),
+}
+COLOR_STRING_KEYS = ("colorInteropID", "renderingTransform", "lookModTransform")
+COLOR_METADATA_KEYS = (*COLOR_NUMERIC_SHAPES, *COLOR_STRING_KEYS, "acesImageContainerFlag")
 
 
 def digest(path):
@@ -32,12 +40,26 @@ def compare_metadata(expected, actual):
     if expected.keys() != actual.keys():
         raise ValueError("color or pixel aspect metadata presence differs")
     for key in expected:
-        a, b = (np.asarray(m[key], dtype=np.float64) for m in (expected, actual))
-        shape = (8,) if key == "chromaticities" else ()
-        if (a.shape != shape or b.shape != shape or not np.isfinite(a).all() or
-                not np.isfinite(b).all() or (key == "pixelAspectRatio" and min(a, b) <= 0)):
-            raise ValueError(f"invalid {key} metadata")
-        if not np.allclose(a, b, rtol=0, atol=1e-6):
+        first, second = expected[key], actual[key]
+        if key in COLOR_STRING_KEYS:
+            if any(not isinstance(value, str) or not value.strip() for value in (first, second)):
+                raise ValueError(f"invalid {key} metadata")
+            if key == "colorInteropID" and "data" in (first, second):
+                raise ValueError("colorInteropID declares non-color data, not linear RGB")
+            same = first == second
+        elif key == "acesImageContainerFlag":
+            if any(type(value) is not int or value not in (0, 1) for value in (first, second)):
+                raise ValueError(f"invalid {key} metadata")
+            same = first == second
+        else:
+            a, b = (np.asarray(value, dtype=np.float64) for value in (first, second))
+            shape = COLOR_NUMERIC_SHAPES[key]
+            if (a.shape != shape or b.shape != shape or not np.isfinite(a).all() or
+                    not np.isfinite(b).all() or (key == "pixelAspectRatio" and min(a, b) <= 0) or
+                    (key == "whiteLuminance" and min(a, b) < 0)):
+                raise ValueError(f"invalid {key} metadata")
+            same = np.allclose(a, b, rtol=0, atol=1e-6)
+        if not same:
             raise ValueError(f"{key} mismatch")
 
 
@@ -80,10 +102,9 @@ def read(path, *, verified_exr=None):
     alpha = xy.pop()
     if (((alpha < 0) | (alpha > 1)).any()):
         raise ValueError(f"{path.name}: alpha outside [0,1]")
-    keys = ("chromaticities", "pixelAspectRatio")
-    metadata = {k: head[k] for k in keys if k in head}
+    metadata = {k: head[k] for k in COLOR_METADATA_KEYS if k in head}
     loaded = img.header()
-    compare_metadata(metadata, {k: loaded[k] for k in keys if k in loaded})
+    compare_metadata(metadata, {k: loaded[k] for k in COLOR_METADATA_KEYS if k in loaded})
     return np.stack(xy, axis=-1), alpha, bbox, display, metadata
 
 
