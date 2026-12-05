@@ -3753,7 +3753,7 @@
   "nav.free_orbit_key.label": "키를 누르는 동안 자유 회전",
   "nav.free_orbit_upright.help": "마우스를 좌우로 드래그하면 모델이 월드의 수직 축을 중심으로 회전하고, 위아래로 드래그하면 제한 없이 극점을 넘어 기울어집니다.",
   "nav.free_orbit_upright.label": "수직 축을 중심으로 회전",
-  "nav.fusion.help": "가운데 드래그는 이동, Shift+가운데 드래그는 회전, 오른쪽 드래그는 회전입니다",
+  "nav.fusion.help": "가운데 드래그는 이동, Shift+가운데 드래그는 회전, Ctrl+Shift+가운데 드래그는 확대/축소, 오른쪽 드래그는 회전입니다",
   "nav.hfss.help": "Alt+왼쪽 드래그는 이동, Shift+Alt+왼쪽 드래그는 확대/축소, 빈 공간에서 Ctrl+왼쪽 드래그는 회전입니다",
   "nav.inventor.help": "가운데 드래그는 이동, Shift+가운데 드래그는 회전, Ctrl+가운데 드래그는 확대/축소, 오른쪽 드래그는 회전입니다",
   "nav.mark_orbit_point.help": "원점 또는 커서 아래의 점을 중심으로 회전하는 동안, 화면이 회전하는 중심점을 작은 점으로 표시합니다. 끄면 아무것도 그리지 않습니다.",

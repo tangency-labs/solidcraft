@@ -3779,7 +3779,7 @@
   "nav.free_orbit_key.label": "Xoay tự do khi giữ phím",
   "nav.free_orbit_upright.help": "Kéo chuột sang ngang sẽ xoay mô hình quanh trục thẳng đứng của không gian; kéo lên và xuống sẽ nghiêng qua đỉnh mà không bị giới hạn.",
   "nav.free_orbit_upright.label": "Xoay quanh trục thẳng đứng",
-  "nav.fusion.help": "Kéo chuột giữa để trượt, Shift + chuột giữa để xoay, kéo chuột phải để xoay",
+  "nav.fusion.help": "Kéo chuột giữa để trượt, Shift + chuột giữa để xoay, Ctrl + Shift + chuột giữa để thu phóng, kéo chuột phải để xoay",
   "nav.hfss.help": "Alt+kéo chuột trái để trượt, Shift+Alt+chuột trái để thu phóng, Ctrl+kéo chuột trái từ vùng trống để xoay",
   "nav.inventor.help": "Kéo chuột giữa để trượt, Shift + chuột giữa để xoay, Ctrl + chuột giữa để thu phóng, kéo chuột phải để xoay",
   "nav.mark_orbit_point.help": "Khi xoay quanh gốc tọa độ hoặc điểm dưới con trỏ, một chấm nhỏ đánh dấu điểm mà khung nhìn xoay quanh. Tắt: không vẽ gì.",

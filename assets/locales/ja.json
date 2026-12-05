@@ -3779,7 +3779,7 @@
   "nav.free_orbit_key.label": "キーを押している間は自由回転",
   "nav.free_orbit_upright.help": "マウスを左右にドラッグするとワールドの垂直軸を中心にモデルが回転し、上下にドラッグすると制限なく真上を越えて傾きます。",
   "nav.free_orbit_upright.label": "垂直軸を中心に回転",
-  "nav.fusion.help": "中ドラッグでパン、Shift+中ドラッグで回転、右ドラッグで回転。",
+  "nav.fusion.help": "中ドラッグでパン、Shift+中ドラッグで回転、Ctrl+Shift+中ドラッグでズーム、右ドラッグで回転。",
   "nav.hfss.help": "Alt+左ドラッグでパン、Shift+Alt+左ドラッグでズーム、何もない所からの Ctrl+左ドラッグで回転。",
   "nav.inventor.help": "中ドラッグでパン、Shift+中ドラッグで回転、Ctrl+中ドラッグでズーム、右ドラッグで回転。",
   "nav.mark_orbit_point.help": "原点またはカーソル下の点を中心に回転している間、ビューが回る点を小さな点で示します。オフにすると何も描かれません。",

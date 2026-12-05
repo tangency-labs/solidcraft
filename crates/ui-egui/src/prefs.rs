@@ -14005,7 +14005,7 @@ mod tests {
 
     #[test]
     fn fusion_preset_zooms_with_ctrl_shift_middle_drag_and_keeps_its_other_bindings() {
-        // #26242: Fusion zooms with Ctrl/Cmd+Shift+middle drag; Shift+middle alone still orbits.
+        // #26242
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         set(&mut app, &json!({"nav": "fusion"})).unwrap();
         let none = Modifiers::default();

@@ -3745,6 +3745,8 @@ mod tests {
         // Shift+middle is Fusion's orbit: Shift is needed, and Alt on top of it is spare.
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT), Some(false));
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::ALT), Some(true));
+        // Ctrl+Shift+middle is Fusion's zoom (#26242), not an orbit with Ctrl to spare.
+        assert_eq!(flip("fusion", "ctrl", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::CTRL), Some(false));
         // Ctrl+middle pans in Solidworks: no orbit, so nothing to switch.
         assert_eq!(flip("solidworks", "ctrl", Some(NavButton::Middle), Modifiers::CTRL), Some(false));
         assert_eq!(flip("solidworks", "alt", Some(NavButton::Middle), Modifiers::ALT), Some(true));
