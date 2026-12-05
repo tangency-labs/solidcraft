@@ -1888,6 +1888,170 @@ fn a_rounds_tangent_edges_are_left_out_when_the_view_hides_them() {
     }
 }
 
+/// Where the plate of #26614 has its four 10 mm holes.
+const HOLES: [[f64; 2]; 4] = [[25.0, 15.0], [75.0, 15.0], [25.0, 45.0], [75.0, 45.0]];
+
+/// The plate of #26614: 100 x 60 x 25 mm from the origin, with four 10 mm holes through it at
+/// [`HOLES`], their top rims rounded 1.5 mm. The round meets the bore 1.5 mm below the top, and
+/// the top face on a circle 13 mm across.
+fn filleted_holes() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 25, "body_name": "Plate"}));
+    for [x, y] in HOLES {
+        run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 27, "base": [x, y, -1], "operation": "cut", "targets": ["Plate"]}));
+    }
+    // A point on each top rim, 45 degrees round from +X.
+    let side = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let rims: Vec<[f64; 3]> = HOLES.iter().map(|[x, y]| [x + side, y + side, 25.0]).collect();
+    run(&mut s, "solid.fillet", json!({"body": "Plate", "radius": 1.5, "edges": rims}));
+    s
+}
+
+/// The path on the sheet of each piece of `v`'s lines at `visibility` whose source `of` takes.
+fn paths(v: &Value, visibility: &str, of: impl Fn(&Value) -> bool) -> Vec<Vec<solidcraft_kernel::api::record::Seg2>> {
+    let lines = v["lines"].as_array().into_iter().flatten().filter(|l| of(&l["source"]));
+    let pieces = lines.flat_map(|l| l["pieces"].as_array().into_iter().flatten()).filter(|p| p["visibility"] == visibility);
+    pieces.map(|p| p["path"].as_array().into_iter().flatten().map(|seg| serde_json::from_value(seg.clone()).unwrap()).collect()).collect()
+}
+
+/// The closed loops `paths` make end to end, either way round, each end within `slack` of the
+/// next path's, as the indices of their paths; `None` when one doesn't close.
+fn loops(paths: &[Vec<solidcraft_kernel::api::record::Seg2>], slack: f64) -> Option<Vec<Vec<usize>>> {
+    let ends: Vec<(Vec2, Vec2)> = paths.iter().map(|p| Some((p.first()?.start(), p.last()?.end()))).collect::<Option<_>>()?;
+    let mut used = vec![false; paths.len()];
+    let mut out = Vec::new();
+    while let Some(first) = used.iter().position(|u| !u) {
+        used[first] = true;
+        let (start, mut at) = ends[first];
+        let mut round = vec![first];
+        while at.dist(start) > slack {
+            let next = (0..paths.len()).find(|k| !used[*k] && (ends[*k].0.dist(at) <= slack || ends[*k].1.dist(at) <= slack))?;
+            used[next] = true;
+            at = if ends[next].0.dist(at) <= slack { ends[next].1 } else { ends[next].0 };
+            round.push(next);
+        }
+        out.push(round);
+    }
+    Some(out)
+}
+
+/// Half the outline of an ellipse of half-axes `a` and `b`, summed over a fine split.
+fn half_ellipse(a: f64, b: f64) -> f64 {
+    let (n, pi) = (100_000, std::f64::consts::PI);
+    let step = |k: i32| {
+        let t = pi * (f64::from(k) + 0.5) / f64::from(n);
+        (a * a * t.sin().powi(2) + b * b * t.cos().powi(2)).sqrt() * pi / f64::from(n)
+    };
+    (0..n).map(step).sum()
+}
+
+/// #26614: with tangent edges hidden (the default), each filleted hole of the plate in iso is one
+/// closed outline. The round's silhouette, the near half arc, ends at either side of the hole on
+/// the edge where the round meets the bore, and goes on along that edge's seen far half: an
+/// ellipse 10 mm across and 10/sqrt 3 high, half of it. So the round's silhouettes and the tangent
+/// edges drawn make four loops, end to end within twice the view's chord, all visible; the tangent
+/// edges drawn are those far halves, and nothing of the round's edge on the top face. Drawn with
+/// hidden lines too, the tangent edges still draw only where they are seen.
+#[test]
+fn a_filleted_hole_in_iso_is_one_closed_outline_with_tangent_edges_hidden() {
+    let mut s = filleted_holes();
+    let v = snap(&mut s, json!({"view": "iso", "scale": "1:1"}));
+    let outline = |source: &Value| source["kind"] == "silhouette" || source["tangent"] == true;
+    // A sliver left where a hidden silhouette (the bore's, at either side) turns seen closes nothing.
+    let long = |p: &Vec<solidcraft_kernel::api::record::Seg2>| p.iter().map(|seg| seg.length()).sum::<f64>() > 0.05;
+    let paths_of: Vec<Vec<solidcraft_kernel::api::record::Seg2>> = paths(&v, "visible", outline).into_iter().filter(long).collect();
+    let tangent = paths(&v, "visible", |source| source["tangent"] == true);
+    assert!(!tangent.is_empty(), "{v}");
+    let rounds = loops(&paths_of, 0.02).unwrap_or_else(|| panic!("an outline doesn't close: {v}"));
+    assert_eq!(rounds.len(), 4, "{rounds:?}: {v}");
+    let far = half_ellipse(5.0, 5.0 / 3f64.sqrt());
+    for round in &rounds {
+        let edges: Vec<&Vec<solidcraft_kernel::api::record::Seg2>> = round.iter().map(|k| &paths_of[*k]).filter(|p| tangent.contains(*p)).collect();
+        assert!(!edges.is_empty() && edges.len() < round.len(), "a silhouette and a tangent edge: {round:?}: {v}");
+        let length: f64 = edges.iter().flat_map(|p| p.iter()).map(|seg| seg.length()).sum();
+        assert!((length - far).abs() < 0.05, "{length}, not {far}: {v}");
+        // From one side of the hole to the other: the bore's 10 mm.
+        let points: Vec<Vec2> = edges.iter().flat_map(|p| p.iter()).flat_map(|seg| [seg.start(), seg.end()]).collect();
+        let across = points.iter().flat_map(|a| points.iter().map(move |b| a.dist(*b))).fold(0.0, f64::max);
+        assert!((across - 10.0).abs() < 0.02, "{across}: {v}");
+    }
+    let all: f64 = tangent.iter().flatten().map(|seg| seg.length()).sum();
+    assert!((all - 4.0 * far).abs() < 0.2, "only the far halves: {all}: {v}");
+    let with_hidden = snap(&mut s, json!({"view": "iso", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert!(paths(&with_hidden, "hidden", |source| source["tangent"] == true).is_empty(), "{with_hidden}");
+    assert!(!paths(&with_hidden, "visible", |source| source["tangent"] == true).is_empty(), "{with_hidden}");
+}
+
+/// #26614: from above, the plate's filleted holes draw as before with tangent edges hidden: each
+/// hole is its whole circle, radius 5, and the round's edge on the top face (radius 6.5) is left
+/// out, no tangent edge drawn; shown, that edge is drawn round each hole too.
+#[test]
+fn a_filleted_hole_from_above_is_unchanged_with_tangent_edges_hidden() {
+    let mut s = filleted_holes();
+    // The plate is centred on the sheet's centre (210, 148.5) at 1:1.
+    let centres: Vec<Vec2> = HOLES.iter().map(|[x, y]| Vec2::new(160.0 + x, 118.5 + y)).collect();
+    let tangent = |v: &Value| v["lines"].as_array().unwrap().iter().filter(|l| l["source"]["tangent"] == true).count();
+    let v = snap(&mut s, json!({"view": "top", "scale": "1:1"}));
+    assert_eq!(tangent(&v), 0, "{v}");
+    let rims = arcs(&v, "visible");
+    for centre in &centres {
+        let round: f64 = rims
+            .iter()
+            .filter(|(c, ..)| c.dist(*centre) < 1e-6)
+            .map(|(_, radius, sweep, _)| {
+                assert!((radius - 5.0).abs() < 1e-6, "{radius} round {centre:?}: {v}");
+                sweep.abs()
+            })
+            .sum();
+        assert!((round - std::f64::consts::TAU).abs() < 1e-6, "{round} round {centre:?}: {v}");
+    }
+    let shown = snap(&mut s, json!({"view": "top", "scale": "1:1", "tangent_edges": "show"}));
+    assert!(tangent(&shown) > 0, "{shown}");
+    for centre in &centres {
+        let outer = arcs(&shown, "visible").into_iter().filter(|(c, radius, ..)| c.dist(*centre) < 1e-6 && (radius - 6.5).abs() < 1e-6);
+        let round: f64 = outer.map(|(_, _, sweep, _)| sweep.abs()).sum();
+        assert!((round - std::f64::consts::TAU).abs() < 1e-6, "{round} round {centre:?}: {shown}");
+    }
+}
+
+/// #26614: with tangent edges shown, the plate's filleted holes in iso draw as before: both of each
+/// round's edges, the one on the top face (an ellipse 13 mm across) too. And what the closed
+/// outline draws of a tangent edge with them hidden is drawn seen where they are shown.
+#[test]
+fn tangent_edges_shown_are_unchanged_by_the_closed_outline() {
+    let mut s = filleted_holes();
+    let shown = snap(&mut s, json!({"view": "iso", "scale": "1:1", "tangent_edges": "show"}));
+    let hidden = snap(&mut s, json!({"view": "iso", "scale": "1:1"}));
+    let tangent = |v: &Value| paths(v, "visible", |source| source["tangent"] == true);
+    let (seen, carried) = (tangent(&shown), tangent(&hidden));
+    let length = |paths: &[Vec<solidcraft_kernel::api::record::Seg2>]| paths.iter().flatten().map(|seg| seg.length()).sum::<f64>();
+    // Each outer edge, a whole ellipse 13 mm across, is more than twice that long.
+    assert!(length(&seen) > length(&carried) + 4.0 * 2.0 * 13.0, "{} and {}: {shown}", length(&seen), length(&carried));
+    for seg in carried.iter().flatten() {
+        let middle = seg.point_at(0.5);
+        assert!(seen.iter().flatten().any(|s| s.distance_to(middle) < 0.03), "{middle:?} isn't drawn shown: {shown}");
+    }
+}
+
+/// #26614: a tangent edge no silhouette goes on along stays out with tangent edges hidden. The
+/// block's upright edge at its back right corner (100, 60) rounded 5: from the iso corner the
+/// round is the outline's right side, its silhouette 25 mm tall (25 x 2/sqrt 6 on the sheet),
+/// ending on the round's sharp top and bottom edges. Its two tangent edges, either side, are not
+/// drawn; shown, they are.
+#[test]
+fn a_rounded_box_edge_keeps_its_tangent_edges_out_in_iso() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 25, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"body": "Box", "radius": 5, "edges": [[100, 60, 12.5]]}));
+    let tangent = |v: &Value| v["lines"].as_array().unwrap().iter().filter(|l| l["source"]["tangent"] == true).count();
+    let v = snap(&mut s, json!({"view": "iso", "scale": "1:1"}));
+    assert_eq!(tangent(&v), 0, "{v}");
+    let tall: f64 = paths(&v, "visible", |source| source["kind"] == "silhouette").iter().flatten().map(|seg| seg.length()).sum();
+    assert!((tall - 50.0 / 6f64.sqrt()).abs() < 1e-6, "{tall}: {v}");
+    let shown = snap(&mut s, json!({"view": "iso", "scale": "1:1", "tangent_edges": "show"}));
+    assert!(tangent(&shown) > 0, "{shown}");
+}
+
 /// Seen from above, the hole's rim is drawn as its exact circle: radius 5 round the sheet's
 /// centre, analytic, all the way round. Its two rims lie one over the other, so one is covered;
 /// the plate's outline is still its four straight sides.
