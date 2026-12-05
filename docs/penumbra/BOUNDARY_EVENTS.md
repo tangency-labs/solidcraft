@@ -305,3 +305,30 @@ properly deferred zero-travel source faces. A farther genuine exit can still
 be certified; traversal must choose the earlier entry rather than suppress
 the farther exit by identity. This is a local retained-geometry replay, not
 an integrated continuation, camera render, or fix for overlapping materials.
+
+### Hybrid next-event fixture
+
+`hybrid_trace.py` joins the immutable exact anchor, conservative CPU BVH,
+GPU interval triangle probe, strict depth arbitration, and exact unresolved
+replay. A new accepted hit becomes the next anchor with the correct medium.
+The source facet enters the exact queue for zero-event ownership; it is not
+discarded from the scene by ID. Vertices or directions that cannot be
+losslessly packed as binary32 bypass the GPU predicate. Stale revision,
+lost source identity, a foreign coincidence, and queue overflow fail closed.
+
+Run `PEN_NATIVE=1 python3 run_hybrid.py` with the native harness, or omit
+the variable for llvmpipe. In both tests a finite gap of 2^-36 scene units
+after an opaque bounce survives: first glass entry, then glass exit. The
+result and receipts agree under reversed primitive order. The independent
+non-dyadic near-blocker control remains a distinct closer surface after
+exact replay. There are four negative controls.
+
+For two actual private retained bounces, a conservative full-inventory
+mesh search fed the hybrid arbiter and reproduced exact next events in
+both retained candidate sets. One ray correctly reached another opaque
+object after avoiding a spurious same-shell boundary. The other hit the
+previously skipped dielectric entry. Both reduced to two exact primitive
+evaluations (including the incident facet) after conservative traversal.
+These two isolated scene rays are not a throughput estimate or proof of
+production GPU traversal, light visibility, contact meshes, or full-image
+quality. Neither the installed renderer nor the design was changed.
