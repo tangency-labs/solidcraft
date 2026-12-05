@@ -840,3 +840,27 @@ misrepresent that as a finished tile. This confirms that native
 traversal can reach the staged repaired interfaces. It does not show
 that they can yet scatter correctly, that later diagnostics are absent,
 or that any tile has passed the full region receipt gate.
+
+### Native per-pixel sample counts on a diagnostic tile
+
+A private experimental build reserves a third film plane for sample
+observations, independent of RGBA and presentation guides. The
+`tile_sample_audit` shader records the actual accumulation invocation
+count, sticky path flags, and nonfinite/coverage/ordinal validation.
+The Rust decoder refuses incomplete, malformed or undocumented data.
+No counters are copied from requested settings.
+
+The previously clean Radeon diagnostic region produced 32,768
+pixel records, each with 64 completed native observations (2,097,152
+total), zero path/optical flags, and zero invalid radiance, alpha or
+ordinal values. The native raw film independently passed readback.
+This is meaningful per-region evidence, but remains an unexported
+compatibility probe, not part of a qualified whole-frame build. It
+does not by itself prove every internal shader address was checked,
+provide the official nine-region manifest, or permit the denoiser.
+
+A second region served as a real native negative control. The same
+per-pixel lane still observed all 64 passes on all 32,768 pixels but
+reported one optical-failure pixel. The ordinary film readback refused
+the tile independently. A passing count therefore cannot conceal a
+failed optical event.

@@ -51,3 +51,16 @@ fixture caustics is explicitly refused. The new camera-backplate control
 should expose the same panorama for presentation only, below the existing
 Solid/Transparent choices; add deliberate preview and validation of the
 drawable seam, saved environment and rotation transaction.
+
+## Camera-visible panorama reference
+
+The bounded `tools/penumbra/checks/material_hdr_backdrop.py` reference
+reads a linear-sRGB RGBE panorama and composites a display-only PNG
+over the scene-linear coverage-premultiplied master. Camera orientation,
+panorama rotation and backplate gain are separate from transport.
+The reference reads (and never rewrites) the EXR. On a synthetic
+panorama over an actual Vulkan-software EXR, 0° and 90° produced
+different display PNGs while all 1,293 opaque foreground pixels were
+unchanged in the linear composite and the source EXR remained
+byte-identical. This is not a desktop feature, a native tone-mapper
+or a qualification of arbitrary HDR formats.
