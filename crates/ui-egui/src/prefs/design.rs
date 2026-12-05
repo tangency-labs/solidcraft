@@ -399,7 +399,7 @@ fn file_kinds(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     ui_kit::settings_section(ui, "file_kinds", tr!(app, "prefs.file_kinds"), |ui| {
         ui_kit::settings_form(ui, label_width, |ui| {
             ui_kit::settings_row_help(ui, tr!(app, "prefs.file_kinds.new_designs"), tr!(app, "prefs.file_kinds.new_designs_help"), |ui| {
-                ui_kit::settings_control_width(ui, t.space_24 * 8.0 + t.space_8, |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 11.0, |ui| {
                     let mut selected = FileKinds::ALL.iter().position(|k| *k == app.preferences.file_kinds).unwrap_or(0);
                     let options: Vec<&str> = FileKinds::ALL.iter().map(|k| app.tr_by_id(k.label_id())).collect();
                     let response = ui_kit::dropdown(ui, "pref_file_kinds", &mut selected, &options);
