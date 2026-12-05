@@ -12,6 +12,8 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Format | Read | Write |
 |---|---|---|
 | `.sc` (versioned container or JSON design; `.solidcraft` files from earlier releases still open) | yes | yes |
+| `.scprt` part and `.scasm` assembly (the same design file as `.sc`, under another name) | yes | yes |
+| `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
@@ -417,6 +419,29 @@ points up (+Z), a positive angle lowers the leading edge: the usual washout at t
 ]}
 ```
 
+## Unified design and Linked design
+
+There are two ways of working, and they mix freely:
+
+- **Unified design:** one `.sc` file holds everything, its parts, assemblies and drawings. This is
+  the default, and how SolidCraft has always saved.
+- **Linked design:** parts, assemblies and drawings are files of their own that link each other. A
+  part is saved as `.scprt`, an assembly as `.scasm`, and a drawing as `.scdwg`.
+
+The extension is only a label and a starting point. A `.scprt` and a `.scasm` are the same design
+file as a `.sc`, byte for byte: any of them may hold bodies, components, links to other `.sc`,
+`.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
+offers all three; it starts on the type of the file open.
+
+A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
+relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
+bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
+is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
+`.scdwg`, not into the design's own file. In Drawing, **Save As** writes the drawing to a new
+`.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
+file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
+its design.
+
 ## Opening a file while SolidCraft runs
 
 Opening a design from your file manager, or with `solidcraft part.sc`, while SolidCraft is already
@@ -634,6 +659,8 @@ them.
 
 ```text
 *.sc diff=solidcraft
+*.scprt diff=solidcraft
+*.scasm diff=solidcraft
 *.solidcraft diff=solidcraft
 *.scdwg diff=solidcraft
 ```

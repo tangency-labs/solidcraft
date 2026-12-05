@@ -1022,6 +1022,10 @@ pub struct Session {
     /// The drawing open (by id): drawing commands change it. The model's commands work with it
     /// open too ([`cmd::Part`]); the views they leave out of date wait for the drawing's Update.
     pub open_drawing: Option<u64>,
+    /// The design's drawings kept in a drawing file (`.scdwg`) of their own, by id, each with its
+    /// file, whole: saving the design writes each there and leaves it out of the design's own file
+    /// (`drawing.open_file`, `drawing.save_file`). Not part of the design: opening another forgets them.
+    pub drawing_files: std::collections::BTreeMap<u64, String>,
     /// The host shows the model (the app's Design and Render): undo, redo and the shared sketch
     /// tools take the model's part even with a drawing open or a sheet sketch entered in it, so
     /// each workspace works on its own part and none holds another. Off (the default), they take
@@ -1841,6 +1845,7 @@ impl Session {
             prepared_edit_intent: None,
             active_sheet_sketch: None,
             open_drawing: None,
+            drawing_files: std::collections::BTreeMap::new(),
             model_focus: false,
             sketch_entry: None,
             feature_edit_sketch: None,
@@ -2201,6 +2206,19 @@ impl Session {
         self.forget_dirty_answer();
         self.saved = self.doc.clone();
         self.saved_visibility = self.visibility.clone();
+    }
+
+    /// Put `drawing`, read from a drawing file of its own, in the design without making it a
+    /// change to save: the file holds it already (`drawing.open_file`).
+    pub(crate) fn join_saved_drawing(&mut self, drawing: Arc<solidcraft_doc::drawing::Drawing>) {
+        let unchanged = !self.document_differs();
+        self.doc_mut().put_drawing(drawing.clone());
+        self.forget_dirty_answer();
+        if unchanged {
+            self.saved = self.doc.clone();
+        } else {
+            Arc::make_mut(&mut self.saved).put_drawing(drawing);
+        }
     }
 
     /// The name Save As offers for the design's file, without its extension: the name of the
@@ -4841,6 +4859,7 @@ impl Session {
             prepared_edit_intent: self.prepared_edit_intent.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
+            drawing_files: self.drawing_files.clone(),
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
             feature_edit_sketch: self.feature_edit_sketch,

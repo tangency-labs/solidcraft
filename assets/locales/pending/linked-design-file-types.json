@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.drawing_open_file": "Open Drawing File",
+    "cmd.drawing_save_file": "Save Drawing to File",
+    "drawing.file_saved": "Drawing saved to {name}",
+    "home.kind_assembly": "Assembly",
+    "home.kind_drawing": "Drawing",
+    "home.kind_part": "Part"
+  },
+  "ar": {
+    "cmd.drawing_open_file": "فتح ملف لوحة",
+    "cmd.drawing_save_file": "حفظ اللوحة في ملف",
+    "drawing.file_saved": "حُفظت اللوحة في {name}",
+    "home.kind_assembly": "تجميعة",
+    "home.kind_drawing": "لوحة",
+    "home.kind_part": "قطعة"
+  },
+  "de": {
+    "cmd.drawing_open_file": "Zeichnungsdatei öffnen",
+    "cmd.drawing_save_file": "Zeichnung in Datei speichern",
+    "drawing.file_saved": "Zeichnung in {name} gespeichert",
+    "home.kind_assembly": "Baugruppe",
+    "home.kind_drawing": "Zeichnung",
+    "home.kind_part": "Bauteil"
+  },
+  "he": {
+    "cmd.drawing_open_file": "פתיחת קובץ שרטוט",
+    "cmd.drawing_save_file": "שמירת שרטוט לקובץ",
+    "drawing.file_saved": "השרטוט נשמר ב-{name}",
+    "home.kind_assembly": "מכלול",
+    "home.kind_drawing": "שרטוט",
+    "home.kind_part": "חלק"
+  },
+  "ja": {
+    "cmd.drawing_open_file": "図面ファイルを開く",
+    "cmd.drawing_save_file": "図面をファイルに保存",
+    "drawing.file_saved": "図面を {name} に保存しました",
+    "home.kind_assembly": "アセンブリ",
+    "home.kind_drawing": "図面",
+    "home.kind_part": "部品"
+  },
+  "ko": {
+    "cmd.drawing_open_file": "도면 파일 열기",
+    "cmd.drawing_save_file": "도면을 파일로 저장",
+    "drawing.file_saved": "도면을 {name}에 저장했습니다",
+    "home.kind_assembly": "어셈블리",
+    "home.kind_drawing": "도면",
+    "home.kind_part": "부품"
+  },
+  "vi": {
+    "cmd.drawing_open_file": "Mở tệp bản vẽ",
+    "cmd.drawing_save_file": "Lưu bản vẽ vào tệp",
+    "drawing.file_saved": "Đã lưu bản vẽ vào {name}",
+    "home.kind_assembly": "Lắp ráp",
+    "home.kind_drawing": "Bản vẽ",
+    "home.kind_part": "Chi tiết"
+  },
+  "zh": {
+    "cmd.drawing_open_file": "打开绘图文件",
+    "cmd.drawing_save_file": "将绘图保存到文件",
+    "drawing.file_saved": "绘图已保存到 {name}",
+    "home.kind_assembly": "装配",
+    "home.kind_drawing": "绘图",
+    "home.kind_part": "零件"
+  }
+}

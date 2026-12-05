@@ -234,7 +234,9 @@ pub fn save_type(name: &str) -> (&'static str, &'static str, String) {
     let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("json") => ("Plain JSON design", "application/json", ".json".into()),
-        Some(e) if solidcraft_engine::io::is_design_ext(e) => ("SolidCraft design", "application/octet-stream", format!(".{e}")),
+        Some(e) if solidcraft_engine::io::is_design_ext(e) || solidcraft_engine::io::is_drawing_path(name) => {
+            (solidcraft_engine::io::formats::design_type_label(e), "application/octet-stream", format!(".{e}"))
+        }
         _ => ("SolidCraft design", "application/octet-stream", format!(".{}", solidcraft_engine::io::DESIGN_EXT)),
     }
 }
@@ -828,6 +830,10 @@ mod tests {
         assert_eq!(save_type("Plate").2, ".sc");
         // A design opened under an older extension keeps it.
         assert_eq!(save_type("Plate.solidcraft").2, ".solidcraft");
+        // A part, an assembly and a drawing file keep theirs, each by its name.
+        assert_eq!(save_type("Plate.scprt"), ("SolidCraft part", "application/octet-stream", ".scprt".to_string()));
+        assert_eq!(save_type("Frame.scasm"), ("SolidCraft assembly", "application/octet-stream", ".scasm".to_string()));
+        assert_eq!(save_type("Plate.scdwg"), ("SolidCraft drawing", "application/octet-stream", ".scdwg".to_string()));
     }
 
     #[test]

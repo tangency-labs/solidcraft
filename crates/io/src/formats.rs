@@ -30,6 +30,9 @@ pub enum ImportTarget {
     PointCloud,
     /// A 2D drawing read into the active sketch (`sketch.insert_dxf` / `sketch.insert_svg`).
     Sketch,
+    /// A SolidCraft drawing file (`.scdwg`): `doc.open` opens the design it draws with the drawing
+    /// open; it is never inserted.
+    Drawing,
 }
 
 /// What an export is of.
@@ -274,9 +277,17 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         id: "design",
         label: "SolidCraft design",
-        extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], "json"],
+        extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], crate::DESIGN_EXTS[2], crate::DESIGN_EXTS[3], "json"],
         role: Role::Design,
         import: Some(ImportSpec { target: ImportTarget::Design, options: &[], native_only: false }),
+        export: None,
+    },
+    FormatSpec {
+        id: "drawing",
+        label: "SolidCraft drawing",
+        extensions: &[crate::DRAWING_EXT],
+        role: Role::Design,
+        import: Some(ImportSpec { target: ImportTarget::Drawing, options: &[], native_only: false }),
         export: None,
     },
     FormatSpec {
@@ -573,6 +584,7 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         let Some(import) = f.import.as_ref() else { continue };
         match import.target {
             ImportTarget::Design => add("SolidCraft design (container or JSON)", f.extensions),
+            ImportTarget::Drawing => add(f.label, f.extensions),
             ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
@@ -584,6 +596,36 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         }
     }
     groups
+}
+
+/// What Save As offers for a design, the default first: the design extensions a design is saved
+/// as ([`crate::SAVED_DESIGN_EXTS`]), then plain JSON. A host's save dialog takes a picker for
+/// exactly these as a design's ([`design_save_filters`]).
+pub const DESIGN_SAVE_EXTS: [&str; 4] = [crate::SAVED_DESIGN_EXTS[0], crate::SAVED_DESIGN_EXTS[1], crate::SAVED_DESIGN_EXTS[2], "json"];
+
+/// The English name of a design file type, by its extension (without the dot, any case): what a
+/// save dialog's filter and a browser's file picker call it. The extension is only a label: each
+/// holds the same design.
+pub fn design_type_label(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => "Plain JSON design",
+        e if e == crate::PART_EXT => "SolidCraft part",
+        e if e == crate::ASSEMBLY_EXT => "SolidCraft assembly",
+        e if e == crate::DRAWING_EXT => "SolidCraft drawing",
+        _ => "SolidCraft design",
+    }
+}
+
+/// A design's Save As filters as (English label, extension), one per type in
+/// [`DESIGN_SAVE_EXTS`], the one `name` ends with first so the dialog keeps it.
+pub fn design_save_filters(name: &str) -> Vec<(&'static str, &'static str)> {
+    let own = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let mut filters: Vec<(&'static str, &'static str)> = DESIGN_SAVE_EXTS.iter().map(|e| (design_type_label(e), *e)).collect();
+    if let Some(at) = filters.iter().position(|(_, e)| e.eq_ignore_ascii_case(own)) {
+        let first = filters.remove(at);
+        filters.insert(0, first);
+    }
+    filters
 }
 
 /// The Open dialog's groups for installed importer plugins: (plugin name, lower-case extensions).

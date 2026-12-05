@@ -154,6 +154,18 @@ pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// A drawing file just opened (`doc.open` of a `.scdwg`): Drawing shows it, fitted on its first
+/// sheet. The engine opened it already.
+pub(crate) fn show_drawing_file(app: &mut SolveApp, id: u64) {
+    if app.session.open_drawing != Some(id) {
+        open_drawing(app, id);
+    }
+    match enter(app, true) {
+        Ok(()) => crate::drawing_sheet_page::fit(app),
+        Err(error) => app.set_status(error, true),
+    }
+}
+
 /// New drawing…: closes the open drawing, which stays in the design, so the setup page shows to
 /// make another; its Back opens the drawing left again.
 pub(crate) fn new_drawing(app: &mut SolveApp) {

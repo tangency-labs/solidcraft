@@ -956,7 +956,16 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
         if !request.options.is_empty() && !only_auto_verify {
             return Ok(false);
         }
-        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &request.path))
+        // A drawing file whose design is open already opens on that design's tab.
+        let design = if solidcraft_engine::io::is_drawing_path(&request.path) {
+            match solidcraft_engine::cmd::drawing_file::design_of(&request.path) {
+                Some(design) => design,
+                None => return Ok(false),
+            }
+        } else {
+            request.path.clone()
+        };
+        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))
     });
     match reused {
         Ok(false) => false,
@@ -966,9 +975,31 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
             if request.auto_verify {
                 crate::verify_job::start_after_reuse(app);
             }
+            let drawing_file = if solidcraft_engine::io::is_drawing_path(&request.path) {
+                match app.run("drawing.open_file", json!({"path": request.path})) {
+                    Ok(joined) => {
+                        if let Some(id) = joined["drawing"].as_str().and_then(solidcraft_engine::doc::ids::decode) {
+                            crate::drawing_workspace::show_drawing_file(app, id);
+                        }
+                        app.home.add_recent(&request.path);
+                        Some(joined)
+                    }
+                    Err(e) => {
+                        app.set_status(e.clone(), true);
+                        request.answer(Err(e));
+                        return true;
+                    }
+                }
+            } else {
+                None
+            };
             let s = &app.session;
-            request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name})));
+            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
+                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+            if let Some(joined) = drawing_file {
+                reply["drawing_file"] = joined;
+            }
+            request.answer(Ok(reply));
             true
         }
         Err(e) => {
@@ -2476,6 +2507,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                    // A drawing file opens the design it draws on the drawing.
+                    if let Some(id) = made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                        crate::drawing_workspace::show_drawing_file(app, id);
+                    }
                 }
                 if !request.insert() {
                     app.say_link_open_warning(&made.result);

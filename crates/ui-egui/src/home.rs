@@ -1090,6 +1090,16 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // The Linked design file types say which they are; each is a design all the same.
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
+        return tr!(app, "home.kind_part").to_string();
+    }
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::ASSEMBLY_EXT) {
+        return tr!(app, "home.kind_assembly").to_string();
+    }
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::DRAWING_EXT) {
+        return tr!(app, "home.kind_drawing").to_string();
+    }
     if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
         return tr!(app, "home.design_workspace").to_string();
     }
