@@ -1473,7 +1473,7 @@ impl TopologyFailure {
             Self::Defect { .. } => ErrorKind::StageFailed,
             // the one kind still read from a status: the drop's own, which it records with
             // statuses of several kinds (#21871)
-            Self::DropFailed { status } => ErrorKind::of_status(*status),
+            Self::DropFailed { status } => super::kind_of_status(*status),
             Self::EdgeEndOffVertex { .. } | Self::TrimCurveOffEnd { .. } => {
                 ErrorKind::NotWithinTolerance
             }

@@ -3983,7 +3983,7 @@ mod tests {
         assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
         assert_eq!(
             e.kind(),
-            crate::error::ErrorKind::of_status(SM_ERR),
+            crate::error::kind_of_status(SM_ERR),
             "{e:?}"
         );
         assert_eq!(e.cause(), Some(cause), "{e:?}");
