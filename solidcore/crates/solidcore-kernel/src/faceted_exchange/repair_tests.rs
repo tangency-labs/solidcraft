@@ -2085,9 +2085,61 @@ fn shells_that_hold_only_a_corner_of_another_are_passed_over() {
 }
 
 #[test]
+fn a_nudged_probe_that_leaves_its_shell_is_not_used() {
+    // Two shells on one surface: an L-shaped prism 1,000 mm tall, a 10 mm block with a flange
+    // 0.1 µm thick and 1,000 mm long, given once looking in and once, over corners of its own,
+    // looking out. Every facet centre of the first lies on a facet of the second, so a centre
+    // is nudged into its own material, by a millionth of the facet's size: 1 µm on the
+    // flange's face, through the flange and out of it. That probe is not used (the shell's own
+    // winding number there is 0); the next, in the block, is, and the first shell is found
+    // inside the second and keeps the way it was given.
+    let outline = [
+        [0.0, 0.0],
+        [1000.0, 0.0],
+        [1000.0, 1e-4],
+        [10.0, 1e-4],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let prism = |points: &mut Vec<V3>| -> Vec<Tri> {
+        let base = points.len() as u32;
+        for z in [0.0, 1000.0] {
+            points.extend(outline.iter().map(|[x, y]| [*x, *y, z]));
+        }
+        let (lo, hi) = (|i: u32| base + i, |i: u32| base + 6 + i);
+        // The sides first, the flange's long face the very first.
+        let mut tris = Vec::new();
+        for i in 0..6u32 {
+            let j = (i + 1) % 6;
+            tris.extend([[lo(i), lo(j), hi(j)], [lo(i), hi(j), hi(i)]]);
+        }
+        // The caps, as fans from the inner corner (3), which sees the whole L.
+        for (i, j) in [(4, 5), (5, 0), (0, 1), (1, 2)] {
+            tris.extend([[lo(3), lo(j), lo(i)], [hi(3), hi(i), hi(j)]]);
+        }
+        tris
+    };
+    let mut points = Vec::new();
+    let mut first = prism(&mut points);
+    let mut second = prism(&mut points);
+    if volume(&points, &first) < 0.0 {
+        for t in first.iter_mut().chain(second.iter_mut()) {
+            t.swap(1, 2);
+        }
+    }
+    assert!((volume(&points, &first) - (100.0 + 990.0 * 1e-4) * 1000.0).abs() < 1e-6);
+    let mut given: Vec<Tri> = first.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    given.extend(&second);
+    let mut tris = first.clone();
+    tris.extend(&second);
+    by_nesting(&points, &mut tris, &given, NEVER).unwrap();
+    assert!(tris == given, "the first shell was turned out");
+}
+
+#[test]
 fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
     // CodeRabbit's case: a box 8e8 mm across and 1e-6 mm thick, and a cavity 0.2 µm inside
-    // each of its caps. The rounded volume a cap spans from a cavity facet's centre is too
+    // each of its caps (its corners stay apart: the weld joins corners, not facets). The rounded volume a cap spans from a cavity facet's centre is too
     // small to tell its side, so the side is decided exactly, and the cavity is found inside.
     let (mut points, mut triangles) = cuboid([0.0; 3], [8e8, 8e8, 1e-6]);
     let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
@@ -2101,6 +2153,9 @@ fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
     let mut tris = triangles.clone();
     by_nesting(&points, &mut tris, &triangles, NEVER).unwrap();
     assert!(tris == triangles, "the cavity was turned out");
+    // And through the whole repair: 6.4e11 mm³ less the cavity's 2.16e11.
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 4.24e11, 1e-3);
 }
 
 #[test]

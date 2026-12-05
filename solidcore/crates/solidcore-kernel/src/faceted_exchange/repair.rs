@@ -2872,7 +2872,11 @@ fn by_nesting(
             // comes out near a half: that facet says nothing, and the next is tried. Only when
             // every centre is such is one nudged a hair into this shell's own material (it faces
             // out after `orient`), a millionth of the facet's size but no more than a
-            // thousandth of the shell's thinnest extent.
+            // thousandth of the shell's thinnest extent, and it is used only where this shell's
+            // own winding number says it did land in that material (a concave shell may be
+            // thinner there than its bounds): a point of its material lies on the same side of
+            // the other shell as all of it, as the two do not cross. A shell no probe can place
+            // is counted as not inside the other.
             let mut inside = None;
             'probe: for nudge in [0.0, 1e-6] {
                 for t in mine {
@@ -2898,6 +2902,12 @@ fn by_nesting(
                         (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
                         (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
                     ];
+                    if nudge > 0.0 {
+                        match winding(points, mine, at, &mut work, cancelled)? {
+                            Some(own) if own > 0.75 => {}
+                            _ => continue,
+                        }
+                    }
                     let Some(w) = winding(points, theirs, at, &mut work, cancelled)? else {
                         continue;
                     };
