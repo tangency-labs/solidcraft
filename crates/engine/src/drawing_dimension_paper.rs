@@ -8,6 +8,7 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
+use std::cell::OnceCell;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use solidcore_record::{Seg2, Vec2};
@@ -579,50 +580,61 @@ fn ordinate(
     let reading = LineCoords::forward(LinearDirection::Aligned, coords.normal)?.unit;
     let at = |along: f64, across: f64| coords.unit * along + coords.normal * across;
     let reach = [points, &outline.corners].concat();
-    // Each leader and its number's centre with the set's line `distance` past the outline on `side`,
-    // never nearer than [`SHORTEST_SET_MM`].
-    let lay = |side: f64, distance: f64| -> Vec<(Vec<Vec2>, Vec2)> {
-        let end = coords.reach(&reach, side) + side * distance.max(SHORTEST_SET_MM);
-        // The way each leader runs from its point, and how far: to the line, or to where it turns.
-        let outward = coords.normal * side;
-        let pieces = places.iter().zip(ideal.iter().zip(&spread));
-        pieces
-            .map(|((p, text), (&want, &got))| {
-                let leader = if (got - want).abs() <= SAME_POINT_MM {
-                    vec![clear_start(*p, outward, side * (end - coords.across(*p)), &outline.lines), at(want, end)]
-                } else {
-                    let knee = end - side * JOG_MM;
-                    vec![clear_start(*p, outward, side * (knee - coords.across(*p)), &outline.lines), at(want, knee), at(got, end)]
-                };
-                (leader, at(got, end + side * (SIZES.gap + text.half.x)))
-            })
-            .collect()
-    };
-    // Whether a layout keeps off every other view: its leaders and its numbers' boxes, on paper.
-    let turn = out.turn;
+    let (positive, negative) = (coords.reach(&reach, 1.0), coords.reach(&reach, -1.0));
+    let (positive_starts, negative_starts) = (OnceCell::new(), OnceCell::new());
     let halves: Vec<Vec2> = places.iter().map(|(_, text)| text.half).collect();
-    let keeps_off = |laid: &[(Vec<Vec2>, Vec2)]| {
-        laid.iter().zip(&halves).all(|((leader, centre), half)| {
-            let leader: Vec<Vec2> = leader.iter().map(|p| turn.on(*p)).collect();
-            let number: Aabb2 = text_box(turn.on(*centre), turn.reading(reading), *half).into_iter().collect();
-            outline
-                .neighbours
+    // Even the nearest knee is at least a gap past the outline along the leader. Moving the
+    // knee farther out leaves the first clear point in place. Find the starts once per side.
+    let lay = |side: f64, distance: f64| {
+        let (outer, starts) = if side > 0.0 { (positive, &positive_starts) } else { (negative, &negative_starts) };
+        let starts: &Vec<Vec2> = starts.get_or_init(|| {
+            let near = outer + side * SHORTEST_SET_MM;
+            places
                 .iter()
-                .all(|other| !leader.windows(2).any(|piece| crosses_inside(piece[0], piece[1], other)) && !shares_area(&number, other))
+                .zip(ideal.iter().zip(&spread))
+                .map(|((p, _), (&want, &got))| {
+                    let knee = if (got - want).abs() <= SAME_POINT_MM { near } else { near - side * JOG_MM };
+                    clear_start(*p, coords.normal * side, side * (knee - coords.across(*p)), &outline.lines)
+                })
+                .collect()
+        });
+        let end = outer + side * distance.max(SHORTEST_SET_MM);
+        starts.iter().zip(ideal.iter().zip(&spread)).zip(&halves).map(move |((&start, (&want, &got)), half)| {
+            let knee = ((got - want).abs() > SAME_POINT_MM).then(|| at(want, end - side * JOG_MM));
+            let tip = if knee.is_some() { got } else { want };
+            (start, knee, at(tip, end), at(got, end + side * (SIZES.gap + half.x)))
+        })
+    };
+    // Check one member at a time so a blocked candidate needs no allocated polylines.
+    let turn = out.turn;
+    let keeps_off = |(side, distance)| {
+        lay(side, distance).zip(&halves).all(|((start, knee, end, centre), half)| {
+            let (start, end) = (turn.on(start), turn.on(end));
+            let knee = knee.map(|p| turn.on(p));
+            let number: Aabb2 = text_box(turn.on(centre), turn.reading(reading), *half).into_iter().collect();
+            outline.neighbours.iter().all(|other| {
+                !shares_area(&number, other)
+                    && !crosses_inside(start, knee.unwrap_or(end), other)
+                    && !knee.is_some_and(|knee| crosses_inside(knee, end, other))
+            })
         })
     };
     let side = if offset < 0.0 { -1.0 } else { 1.0 };
-    let wanted = lay(side, offset.abs());
-    let laid = if outline.neighbours.is_empty() || keeps_off(&wanted) {
+    let wanted = (side, offset.abs());
+    let chosen = if outline.neighbours.is_empty() || keeps_off(wanted) {
         wanted
     } else {
-        let nearer = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
-        let nearer: Vec<f64> = nearer.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM)).collect();
-        let tries = std::iter::once((-side, offset.abs())).chain(nearer.iter().map(|d| (side, *d))).chain(nearer.iter().map(|d| (-side, *d)));
-        tries.map(|(side, distance)| lay(side, distance)).find(|laid| keeps_off(laid)).unwrap_or(wanted)
+        let nearer = || {
+            let steps = (1..).map(|k| offset.abs() - SET_STEP_MM * f64::from(k)).take_while(|d| *d > NEAREST_SET_MM);
+            steps.chain((offset.abs() > NEAREST_SET_MM).then_some(NEAREST_SET_MM))
+        };
+        let mut tries = std::iter::once((-side, offset.abs())).chain(nearer().map(|d| (side, d))).chain(nearer().map(|d| (-side, d)));
+        tries.find(|&candidate| keeps_off(candidate)).unwrap_or(wanted)
     };
-    for ((leader, centre), (_, text)) in laid.into_iter().zip(places) {
+    let laid: Vec<_> = lay(chosen.0, chosen.1).collect();
+    for ((start, knee, end, centre), (_, text)) in laid.into_iter().zip(places) {
         // Each leader projects its point out to the line, as an extension line does.
+        let leader = knee.map_or_else(|| vec![start, end], |knee| vec![start, knee, end]);
         out.line(LineRole::Extension, leader);
         out.text(text, centre, reading);
     }

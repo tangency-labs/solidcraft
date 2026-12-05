@@ -9283,3 +9283,77 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
         .sum();
     assert_eq!(view_segs_big, 2);
 }
+
+// Count materialized candidate leaders by compiling the same layout module with a scoped vec!.
+// The probe can also compile the layout from main with only this test file copied over.
+#[path = "."]
+mod ordinate_layout_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static LEADERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    macro_rules! vec {
+        ($first:expr, $second:expr $(, $rest:expr)* $(,)?) => {{
+            $crate::drawing_scene::tests::ordinate_layout_probe::LEADERS.with(|count| count.set(count.get() + 1));
+            ::std::vec![$first, $second $(, $rest)*]
+        }};
+        ($($tokens:tt)*) => { ::std::vec![$($tokens)*] };
+    }
+
+    #[allow(dead_code)]
+    #[path = "drawing_dimension_paper.rs"]
+    pub(super) mod paper;
+}
+
+/// An A3 sheet with a row of blocks almost touching its left edge. The spread numbers reach past
+/// that edge on either side of the view, so the search tries shorter offsets and keeps its original
+/// offset. In both the short and the long set only the final leaders need to be built.
+#[test]
+fn ordinate_search_builds_one_leader_per_member() {
+    use ordinate_layout_probe::{LEADERS, paper};
+
+    let mut s = Session::default();
+    for i in 0..36 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 2, "width": 6, "height": 8, "corner": [3 * i, 0, 0], "body_name": format!("Block {}", i + 1), "operation": "new"}),
+        );
+    }
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let placed = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [56, 120]}));
+    let view = ids::decode(placed["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+
+    for target_count in [8, 35] {
+        let targets: Vec<_> = (1..=target_count).map(|i| [3 * i, 0, 8]).collect();
+        let added = run(
+            &mut s,
+            "drawing.dimension.add",
+            json!({
+                "view": ids::encode(view),
+                "kind": {"ordinate": {"origin": [0, 0, 8], "targets": targets, "direction": "horizontal"}},
+                "offset_mm": 90,
+            }),
+        );
+        assert_eq!(added["status"], "ok");
+        assert_eq!(added["members"].as_array().unwrap().len(), target_count);
+        let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+        let d = s.drawing("test").unwrap();
+        let dimension = d.dimension(id).unwrap();
+        let resolved = s.doc.resolve_dimensions(&s.model, d, &[id]).unwrap();
+        let on = crate::drawing_view::view_on_sheet(&s, d, view, true, "test").unwrap();
+        let shape = view_shape_now(&s, d, view).unwrap();
+        assert_eq!(shape.neighbours.len(), 4, "only the ISO sheet edges bound the view");
+        let fonts = PaperFonts::new(&d.font, &d.language, true);
+        let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
+
+        LEADERS.with(|count| count.set(0));
+        let laid = paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, &fonts, local).unwrap();
+        let built = LEADERS.with(std::cell::Cell::get);
+        assert_eq!(laid.layout.lines.len(), target_count + 1);
+        assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");
+    }
+}
