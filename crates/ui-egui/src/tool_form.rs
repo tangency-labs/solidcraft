@@ -54,7 +54,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
         }
         fields
     };
-    for Field { id, mut element, help, target, enabled } in fields {
+    for Field { id, mut element, help, target, enabled, .. } in fields {
         // The kit already publishes each editor. Only look up its subrectangle when a
         // caller requests an additional target, after the editor has actually been drawn.
         let scoped = match parent {

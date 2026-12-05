@@ -2541,20 +2541,24 @@ pub(crate) fn cover_moved_trims(
     before: &TrimsBeforeMove,
     m: [[f64; 4]; 4],
 ) -> Result<()> {
-    cover_moved_trims_in(k, b, before, m, false)
+    cover_moved_trims_in(k, b, before, m, false, None)
 }
 
 /// [`cover_moved_trims`]; with `direct_past_tol` (#22596: a temporary move's round trip,
 /// [`prove_temporary_move`]), a trim whose data before and after differ by the tolerance or
 /// more (`room`, an edge the operation in between changed) is proved directly on the data
 /// after, as where they differ in structure, instead of bisecting the data before down to a
-/// cutoff at or below zero.
+/// cutoff at or below zero. With `left` (#22596: the move back's proof after the round trip's,
+/// [`prove_temporary_move`]), each edge's tolerance as the move left it, before an earlier
+/// proof raised it: an edge that proof raised is still proved, against the tolerance its trims
+/// were covered within before the move, and raised further only past the earlier raise.
 fn cover_moved_trims_in(
     k: &Kernel,
     b: &mut Brep,
     before: &TrimsBeforeMove,
     m: [[f64; 4]; 4],
     direct_past_tol: bool,
+    left: Option<&std::collections::BTreeMap<EdgeId, f64>>,
 ) -> Result<()> {
     let Some(norm) = crate::query::curve_surface_gap::affine_linear_norm_upper(m) else {
         return Ok(());
@@ -2563,7 +2567,9 @@ fn cover_moved_trims_in(
     for edge in &before.edges {
         // (the check is not upstream: an edge it cannot read or raise keeps what the move left
         // it, as before it; only unported and cancelled work is passed on)
-        if let Err(err) = cover_moved_edge(k, b, edge, m, norm, limit, direct_past_tol) {
+        let moved_left = left.and_then(|l| l.get(&edge.e)).copied();
+        if let Err(err) = cover_moved_edge(k, b, edge, m, norm, limit, direct_past_tol, moved_left)
+        {
             if err.is_unported_or_cancelled() {
                 return Err(err);
             }
@@ -2721,7 +2727,9 @@ pub(crate) fn before_temporary_move(
 ///   after lies within that room of, and where the data differ in structure, or by more than the
 ///   tolerance, the distance after is proved directly on the data after), so it covers both
 ///   moves and the operation's change; then against its trims before the move back, as any move
-///   proves it (that proof leaves an edge the first raised alone);
+///   proves it, against the tolerance the move back left the edge where the first raised it
+///   (those trims include the uses the operation made, which the first does not know), and
+///   raised only past the first's raise;
 /// - each edge it did not change whose content is again the one it had before the move away
 ///   (the move back set it back bit for bit): nothing, since its distances to its trims'
 ///   images are the ones before the move away;
@@ -2802,9 +2810,21 @@ pub(crate) fn prove_temporary_move(
         }
     }
     round_trip.edges = proved;
-    cover_moved_trims_in(k, b, &round_trip, ROUND_TRIP, true)?;
+    // (the tolerances the move back left the edges it proves next: the round trip's proof
+    // below may raise one of them, and that edge's trims before the move back, which include
+    // the uses the operation made and the round trip does not know, are still proved against
+    // the tolerance they were covered within; CodeRabbit on #26342)
+    let left: std::collections::BTreeMap<EdgeId, f64> = match &trims {
+        Some(trims) => trims
+            .edges
+            .iter()
+            .filter_map(|edge| Some((edge.e, b.edge(edge.e).ok()?.tolerance)))
+            .collect(),
+        None => std::collections::BTreeMap::new(),
+    };
+    cover_moved_trims_in(k, b, &round_trip, ROUND_TRIP, true, None)?;
     if let Some(trims) = &trims {
-        cover_moved_trims(k, b, trims, m)?;
+        cover_moved_trims_in(k, b, trims, m, false, Some(&left))?;
     }
     Ok(())
 }
@@ -2875,7 +2895,10 @@ fn is_identity_linear(m: [[f64; 4]; 4]) -> bool {
 }
 
 /// [`cover_moved_trims`] for one edge: `m` is the move's matrix, `norm` its `‖A‖` and `limit`
-/// the B-rep check's edge tolerance limit; `direct_past_tol` as [`cover_moved_trims_in`].
+/// the B-rep check's edge tolerance limit; `direct_past_tol` as [`cover_moved_trims_in`];
+/// `moved_left`, where an earlier proof may have raised the edge since the move, the
+/// tolerance the move left it ([`cover_moved_trims_in`]'s `left`).
+#[allow(clippy::too_many_arguments)]
 fn cover_moved_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -2884,6 +2907,7 @@ fn cover_moved_edge(
     norm: f64,
     limit: f64,
     direct_past_tol: bool,
+    moved_left: Option<f64>,
 ) -> Result<()> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::query::curve_surface_gap::{
@@ -2895,14 +2919,18 @@ fn cover_moved_edge(
     let up = |x: f64| x * (1.0 + 4.0 * f64::EPSILON);
     let pure_translation = is_identity_linear(m);
     let rec = b.edge(edge.e)?;
-    let tol = rec.tolerance;
+    // (`now` the edge's tolerance; `tol` the one the move left it, which an earlier proof of
+    // the same move back may have raised to `now`: the trims are proved against `tol`, and the
+    // edge raised only past `now`)
+    let now = rec.tolerance;
+    let tol = moved_left.unwrap_or(now);
     let range = [rec.interval.min(), rec.interval.max()];
     let Some(curve) = rec.curve.as_ref() else {
         return Ok(());
     };
     let curve = curve.clone_for_evaluation()?;
-    // (a tolerance the move changed is not the one proved)
-    if tol.to_bits() != edge.tolerance.to_bits() || !(tol.is_finite() && tol > 0.0) {
+    // (a tolerance the move changed is not the one proved; nor one lowered since)
+    if tol.to_bits() != edge.tolerance.to_bits() || !(tol.is_finite() && tol > 0.0) || now < tol {
         return Ok(());
     }
     let floor = TRIM_BOUND_FLOOR * tol;
@@ -3052,7 +3080,7 @@ fn cover_moved_edge(
             need = need.max(b1);
         }
     }
-    if need > tol && need.is_finite() && within_edge_tolerance_limit(b, need) {
+    if need > now && need.is_finite() && within_edge_tolerance_limit(b, need) {
         raise_moved_edge(k, b, edge.e, need)?;
     }
     Ok(())
@@ -5196,6 +5224,168 @@ mod tests {
             }
         }
         assert!(kept > 0, "the rounding check keeps no far raise");
+    }
+
+    /// The largest distance, over `n + 1` even parameters of edge `e`'s interval, between its
+    /// curve and use `eu`'s UV trim's image on its face (sampled, a lower bound of the gap).
+    fn sampled_trim_gap(k: &Kernel, b: &Brep, e: EdgeId, eu: EdgeuseId, n: u32) -> f64 {
+        let rec = b.edge(e).unwrap();
+        let (lo, hi) = (rec.interval.min(), rec.interval.max());
+        let curve = rec.curve.as_ref().unwrap();
+        let trim = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref().unwrap();
+        let (_, surface) = trim_pair_surface(b, eu).unwrap().unwrap();
+        (0..=n)
+            .map(|i| {
+                let t = lo + (hi - lo) * f64::from(i) / f64::from(n);
+                let uv = trim.evaluate_point(k, t).unwrap();
+                let on = surface.evaluate_point(k, Point2::new(uv.x, uv.y)).unwrap();
+                (curve.evaluate_point(k, t).unwrap() - on).length()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// #22596 (`CodeRabbit` on solidcraft#26342): a temporary move's move back proves a changed
+    /// edge twice, first against its trims from before the move away (the round trip), then
+    /// against its trims from before the move back, which hold the uses the operation in
+    /// between made. Where the first proof raised the edge, the second used to see a tolerance
+    /// it had not proved and leave the edge, so a use the first did not know kept a gap past
+    /// the raise. A sphere edge at `T = 1e-5` with two trimmed uses `A` and `B`: the round trip
+    /// knows only `A`, whose trim the operation shifts to about `3 T` from the curve, so the
+    /// first proof raises the edge to about that; `B` lies within `T` before the move back,
+    /// and the move back (here the identity, the shift of `B`'s trim standing in for its
+    /// rounding) leaves it about `9 T` away. The edge ends covering `B`'s gap.
+    #[test]
+    fn the_move_back_proves_an_edge_the_round_trip_raised() {
+        let (k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        let trimmed = |b: &Brep, e: EdgeId| -> Vec<EdgeuseId> {
+            b.edge(e)
+                .unwrap()
+                .edgeuses
+                .iter()
+                .copied()
+                .filter(|&eu| {
+                    b.edgeuse(eu).unwrap().uv_trim_curve.is_some()
+                        && trim_pair_surface(b, eu).unwrap().is_some()
+                })
+                .collect()
+        };
+        let (e, ua, ub) = edges
+            .iter()
+            .find_map(|&(e, _, _)| {
+                let uses = trimmed(&b, e);
+                (uses.len() >= 2).then(|| (e, uses[0], uses[1]))
+            })
+            .expect("a sphere edge with two trimmed uses");
+        let t = b.edge(e).unwrap().tolerance;
+        assert_eq!(t, 1e-5);
+        let c0 = edge_move_content(&b, e)
+            .unwrap()
+            .expect("the edge's content");
+        let shifted = |b: &Brep, eu: EdgeuseId, du: f64| -> Curve {
+            let mut trim = b
+                .edgeuse(eu)
+                .unwrap()
+                .uv_trim_curve
+                .as_ref()
+                .unwrap()
+                .clone_for_evaluation()
+                .unwrap();
+            let mut p = Axis2Placement::IDENTITY;
+            p.translate(Vec3::new(du, 0.0, 0.0));
+            trim.transform(&k, &p, None).unwrap();
+            trim
+        };
+        let gap_with = |b: &mut Brep, eu: EdgeuseId, trim: Curve| -> f64 {
+            let was = b.edgeuse_mut(eu).unwrap().uv_trim_curve.replace(trim);
+            let gap = sampled_trim_gap(&k, b, e, eu, 64);
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = was;
+            gap
+        };
+        // (the smallest shift `2^i 1e-10` of `A`'s trim that leaves it `3 T` away)
+        let du = std::iter::successors(Some(1e-10_f64), |d| Some(2.0 * d))
+            .take(60)
+            .find(|&du| {
+                let trim = shifted(&b, ua, du);
+                gap_with(&mut b, ua, trim) >= 3.0 * t
+            })
+            .expect("a shift of 3 T");
+        // (before the move away: both uses within `T`; the round trip knows only `A`)
+        let mut away = edge_before_move(&b, e).unwrap().unwrap();
+        away.trims.retain(|tr| tr.eu == ua);
+        assert_eq!(away.trims.len(), 1);
+        assert!(sampled_trim_gap(&k, &b, e, ub, 64) <= t);
+        // (the operation: `A` about `3 T` away)
+        let trim_a = shifted(&b, ua, du);
+        b.edgeuse_mut(ua).unwrap().uv_trim_curve = Some(trim_a);
+        let gap_a = sampled_trim_gap(&k, &b, e, ua, 64);
+        // (before the move back: `B` still within `T`, its trims the ones the move back proves)
+        let mut back = edge_before_move(&b, e).unwrap().unwrap();
+        back.trims.retain(|tr| tr.eu == ub);
+        assert_eq!(back.trims.len(), 1);
+        // (the move back: `B` three times as far as `A`, shifted to the side where its trim stays
+        // within its surface's knot box, so that the distance after the move is proved, as a
+        // move's rounding leaves it: a trim off the box is not enclosed, and no move raises
+        // for it)
+        let rec = b.edge(e).unwrap();
+        let range = [rec.interval.min(), rec.interval.max()];
+        let curve = rec.curve.as_ref().unwrap().clone_for_evaluation().unwrap();
+        let (_, surface_b) = trim_pair_surface(&b, ub).unwrap().unwrap();
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        let trim_b = [3.0 * du, -3.0 * du]
+            .into_iter()
+            .map(|d| shifted(&b, ub, d))
+            .find(|trim| {
+                crate::query::curve_surface_gap::trim_image_gap_bound_for_move(
+                    &k,
+                    &surface_b,
+                    &curve,
+                    trim,
+                    range,
+                    TRIM_BOUND_FLOOR * t,
+                    [t, limit],
+                    Some(MOVE_COVER_PIECES),
+                )
+                .unwrap()
+                .is_some_and(|g| g.is_finite() && g > t)
+            })
+            .expect("a shift of B's trim whose distance is proved");
+        b.edgeuse_mut(ub).unwrap().uv_trim_curve = Some(trim_b);
+        let gap_b = sampled_trim_gap(&k, &b, e, ub, 64);
+        assert!(gap_b > 2.0 * gap_a, "{gap_b:e} {gap_a:e}");
+        assert!(within_edge_tolerance_limit(&b, 2.0 * gap_b));
+        let before = BeforeTemporaryMove {
+            trims: Some(TrimsBeforeMove { edges: vec![back] }),
+            contents: None,
+            back: Some((
+                MovedAway {
+                    before: Some(TrimsBeforeMove { edges: vec![away] }),
+                    contents: [(e, [c0, c0])].into_iter().collect(),
+                },
+                std::collections::BTreeSet::new(),
+            )),
+        };
+        prove_temporary_move(
+            &k,
+            &mut b,
+            before,
+            ROUND_TRIP,
+            &mut TemporaryMove::default(),
+        )
+        .unwrap();
+        let tol = b.edge(e).unwrap().tolerance;
+        eprintln!("T {t:e}, gap A {gap_a:e}, gap B {gap_b:e}, tolerance after {tol:e}");
+        assert!(
+            tol >= gap_a,
+            "the round trip raised the edge to {tol:e}, below {gap_a:e}"
+        );
+        assert!(
+            tol >= gap_b,
+            "use B {gap_b:e} from the curve, past the edge's {tol:e}"
+        );
+        assert!(
+            tol <= 2.0 * gap_b,
+            "edge raised to {tol:e}, past twice {gap_b:e}"
+        );
     }
 
     /// #19910: a rigid move after a tolerance was proved keeps it covering the trim. One
