@@ -12,6 +12,14 @@ fn horizon(p: ShellPoint, d: vec3<f32>) -> f32 {
     let distance = ((SCREEN_Y-p.hi.y)-p.lo.y)/d.y;
     return select(1e20,distance,distance>0.0);
 }
+// A virtual source-side detector observes only the outgoing reflected
+// branch. It never gives a hit bound to the incoming light transport.
+fn receiver_horizon(p: ShellPoint, d: vec3<f32>) -> f32 {
+    if !ROTOR_RETURN_SCREEN { return horizon(p,d); }
+    if d.y >= 0.0 { return 1e20; }
+    let distance = ((ROTOR_RETURN_Y-p.hi.y)-p.lo.y)/d.y;
+    return select(1e20,distance,distance>0.0);
+}
 fn rotor_nearest(o: ShellPoint,d: vec3<f32>,end: f32,source: u32) -> RotorHit {
     var hit=RotorHit(end,NONE);
     for (var k=0u;k<arrayLength(&rotor_faces);k++) {
@@ -93,7 +101,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     result.path.x=3.0;
     if !exit.transmitted { rotor_results[id.x]=result;return; }
     result.path.x=4.0;
-    let end=horizon(outside,exit.direction);
+    let end=receiver_horizon(outside,exit.direction);
     if end>=1e20 { rotor_results[id.x]=result;return; }
     let next=rotor_nearest(outside,exit.direction,end,exit_face_index);
     if next.index!=NONE { result.path.x=6.0;rotor_results[id.x]=result;return; }

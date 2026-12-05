@@ -1044,3 +1044,14 @@ arrivals remain unchanged.
 This is strong evidence against spurious forward energy in this setup,
 not a positive forward multi-reflection caustic. The present diagnostic
 does not add a generic branch sampler or enable this path in Final.
+
+A separate virtual receiver on the source side (it does not intercept
+the incoming panel rays) turns that zero-forward test into a positive
+once-reflected control. Of the same 256 input paths, 233 deposit energy,
+three miss the new receiver and 20 miss the rotor. Both adapters and
+both triangle orders match the exact CPU classifications and per-emitter
+counts. CPU flux is about 0.01108545 and 0.00838344 W/W from the two
+emitters. The native maximum per-cell difference is 5.31e-10 W,
+the Radeon position discrepancy is at most 2.50e-5 mm, and reversing
+triangle input preserves each adapter's receiver bytes. This is still
+one isolated branch, not image transport enabled in the renderer.

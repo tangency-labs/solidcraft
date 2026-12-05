@@ -3,7 +3,7 @@ import math
 from fractions import Fraction as Q
 import unittest
 
-from run_rotor_finite_first_through import BIN_SIDE, cell, compare_bins, oracle, pack
+from run_rotor_finite_first_through import BIN_SIDE, add_return_screen, cell, compare_bins, oracle, pack
 
 
 class DepositTests(unittest.TestCase):
@@ -65,3 +65,25 @@ class DepositTests(unittest.TestCase):
         self.assertEqual((reflected[0],reflected[5],reflected[6]),(4,0.,(0.,-1.,0.)))
         self.assertEqual(reflected[-1][:2],(0,1.))  # next real boundary is the entry face.
         self.assertAlmostEqual(reflected[-1][2],f,places=14)
+
+
+    def test_return_detector_yields_analytic_positive_reflected_throughput(self):
+        front = ((-2,-2,-2),(2,-2,-2),(-2,-2,2))
+        rear = tuple((x,-1,z) for x,_,z in front[::-1])
+        cfg = {"screen_y":1.,"screen_box":[-3.,3.,-3.,3.],"ior":1.5,"sigma":0.125,
+               "panel_center": [0.,-4.,0.]}
+        _, model, _ = pack([front,rear],cfg["ior"])
+        returning = add_return_screen(cfg,[front,rear],-3.)
+        sample = ((-.25,-4.,-.25),(0.,1.,0.),1.)
+        reflected = oracle(model,sample,returning,reflected=True)
+        f = ((1-1.5)/(1+1.5))**2
+        self.assertEqual(reflected[0],5)
+        self.assertEqual(reflected[4],(Q(-1,4),-3,Q(-1,4)))
+        self.assertAlmostEqual(reflected[5],(1-f)**2*f*math.exp(-2*0.125),places=14)
+        # Exact material entry/exit leg distances don't depend on the receiver.
+        ordinary = oracle(model,sample,cfg,reflected=True)
+        self.assertEqual(reflected[1:4],ordinary[1:4])
+        self.assertEqual(reflected[-1],ordinary[-1])
+        for bad in (-5.,-4.,-2.,0.,float("nan"),True):
+            with self.assertRaises(ValueError):
+                add_return_screen(cfg,[front,rear],bad)

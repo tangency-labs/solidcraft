@@ -131,11 +131,24 @@ def launch(config):
             yield o,d,cosine/(0.875*project+0.125*cosine)/128
 
 
-def horizon(ray, config):
-    if ray.direction[1] <= 0:
+def horizon(ray, config, outgoing=False):
+    screen = config.get("return_screen_y") if outgoing else None
+    returning = screen is not None
+    d = ray.direction[1]
+    if (returning and d>=0) or (not returning and d<=0):
         return None
-    t = (config["screen_y"]-ray.origin[1])/ray.direction[1]
+    y = screen if returning else config["screen_y"]
+    t = (y-ray.origin[1])/d
     return t if t>0 else None
+
+
+def add_return_screen(config, mesh, y):
+    require(type(y) in (float,int) and math.isfinite(y) and abs(y)<=1e5,
+            "invalid return screen ordinate")
+    y = f32(y)
+    require(config["panel_center"][1] < y < min(p[1] for t in mesh for p in t),
+            "return screen must be strictly between the finite panels and the rotor")
+    return dict(config, return_screen_y=y)
 
 
 def inside(p, config):
@@ -201,10 +214,10 @@ def oracle(model,item,config,reflected=False):
         return 3,a,b,t1,(0,0,0),0.,None,t2,info
     exit = reflectance(ci,ct,ior,1)
     outside = Continuation.from_hit(source.ray,last,forward,"transmit",model.revision)
-    end = horizon(outside.ray,config)
+    end = horizon(outside.ray,config,outgoing=True)
     if end is None:
         return 4,a,b,t1,(0,0,0),0.,forward,t2,info
-    later = get_event(model,outside.ray,config,outside)
+    later = model.first_event(outside.ray,continuation=outside,end=end).event
     if later is not None:
         return 6,a,b,t1,(0,0,0),0.,forward,t2,info
     p = outside.ray.at(end)
@@ -224,6 +237,9 @@ def shader(config, reflected=False):
         ("SCREEN_Z0",z0), ("SCREEN_Z1",z1), ("ROTOR_IOR",config["ior"]), ("ROTOR_SIGMA",config["sigma"]),
     ))
     constants += f"const ROTOR_REFLECT: bool = {str(reflected).lower()};\n"
+    returning = "return_screen_y" in config
+    constants += f"const ROTOR_RETURN_SCREEN: bool = {str(returning).lower()};\n"
+    constants += f"const ROTOR_RETURN_Y: f32 = {float(config.get('return_screen_y',0.0))!r};\n"
     return decl+helper+(WAVE/"smooth_interface.wgsl").read_text()+constants+(
         HERE/"rotor_finite_first_through.wgsl").read_text()
 
@@ -278,7 +294,7 @@ def verify(mesh, probe, tmp, config, reverse=False, reflected=False):
     records, native = control(geom,launches,probe,tmp,config,reflected) if probe else (None,None)
     cpu = [[0.,0.,0,0] for _ in range(BIN_SIDE**2)]
     tags,totals = Counter(),[0.,0.]
-    pos,energy,t_error,reflectance_error = 0.,0.,0.,0.
+    pos,landed,energy,t_error,reflectance_error = 0.,0.,0.,0.,0.
     back_exits = total_internal = 0
     for i,ray in enumerate(launches):
         try:
@@ -305,12 +321,18 @@ def verify(mesh, probe, tmp, config, reverse=False, reflected=False):
                     "wrong native outcome, primitive or nonfinite receipt")
             t_error = max(t_error,abs(gt-t),abs(g2-t2),abs(g3-t3))
             if state in (0,5):
-                pos=max(pos,length(sub(tuple(map(float,p)),gp)))
+                delta=length(sub(tuple(map(float,p)),gp))
+                pos=max(pos,delta)
+                if state==5:
+                    landed=max(landed,delta)
                 energy=max(energy,abs(gw-w))
             reflectance_error=max(reflectance_error,abs(gf2-f2))
             require(reflectance_error<1e-4, "reflected Fresnel exceeds tolerance")
             if d is not None:
                 require(length(sub(gd,d))<1e-4, "refraction direction exceeds tolerance")
+    if "return_screen_y" in config:
+        require(reflected and tags[5]>=20 and all(w>0 for w in totals),
+                "insufficient positive reflected receiver evidence")
     if reflected:
         # The forward screen may receive no single-reflection paths. Require
         # actual reflected interface work and compare even an all-zero grid.
@@ -324,8 +346,10 @@ def verify(mesh, probe, tmp, config, reverse=False, reflected=False):
         "maximum_reflected_fresnel_error":reflectance_error if native is not None else None,
     } if reflected else {})
     return {**deposit,**reflected_diagnostics,"rays":len(launches),"state_counts":dict(tags),
+            "receiver_side":"return" if "return_screen_y" in config else "forward",
             ("cpu_single_reflection_w_per_w" if reflected else "cpu_first_through_w_per_w"):totals,"maximum_travel_error_mm":t_error,
-            "maximum_landing_error_mm":pos,"maximum_branch_weight_error":energy,"reverse":reverse}
+            "maximum_landing_error_mm":pos,"maximum_deposit_position_error_mm":landed,
+            "maximum_branch_weight_error":energy,"reverse":reverse}
 
 
 if __name__=="__main__":
@@ -335,10 +359,14 @@ if __name__=="__main__":
     arg.add_argument("fixture",type=Path)
     arg.add_argument("--probe",type=Path)
     arg.add_argument("--reflected",action="store_true",help="force one interior reflection, then try exit")
+    arg.add_argument("--return-screen-y",type=float,help="optional virtual detector between panels and rotor")
     a=arg.parse_args()
     config=fixture(a.fixture)
     mesh=mesh_from(a.flux_source,config["source_sha256"])
     require(len(mesh)==120, "unexpected rotor triangle count")
+    if a.return_screen_y is not None:
+        require(a.reflected, "return detector requires the reflected branch")
+        config=add_return_screen(config,mesh,a.return_screen_y)
     outcomes = [verify(mesh,a.probe,a.scratch,config,reverse,a.reflected) for reverse in (False,True)]
     require(outcomes[0].get("receiver_bin_sha256") == outcomes[1].get("receiver_bin_sha256"),
             "reordered scene changed the native receiver ledger bits")
