@@ -554,7 +554,7 @@ mod tests {
         h.frames(3);
         assert!(h.widget("Window (IfcWindow)").is_some(), "the element's class, not its name or the selected body's");
         assert!(h.widget("SKYLIGHT").is_some());
-        assert!(h.widget("Pset_WindowCommon").is_some());
+        assert!(h.widget("Pset_WindowCommon · Custom").is_some());
         let read = |h: &mut Harness| h.app.run("ifc.element", json!({"body": body})).unwrap()["properties"]["Pset_WindowCommon"]["External"].clone();
         for action in ["Cancel", "Apply"] {
             for label in ["Edit", "External", action] {

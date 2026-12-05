@@ -221,7 +221,7 @@ impl Picker {
                 self.subtype_search.clear();
             }
         }
-        if self.subtype == "USERDEFINED" && kit::row(ui, "ObjectType", |ui| kit::text_field(ui, &mut self.custom, "")).1 {
+        if self.subtype == "USERDEFINED" && kit::row(ui, tr!("ifc.picker.object_type"), |ui| kit::text_field(ui, &mut self.custom, "")).1 {
             self.edit_class();
         }
         for name in class.required_attributes() {
