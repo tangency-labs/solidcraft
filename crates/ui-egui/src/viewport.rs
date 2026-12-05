@@ -14006,9 +14006,14 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
         if custom_cube {
             crate::navigation::orbit_custom_gizmo(app, rect, dx, dy, snap);
         } else {
-            // The widget has no model point under the cursor, but an explicit origin pivot still applies.
-            let around_origin = app.preferences.orbit_around == crate::prefs::OrbitAround::Origin;
-            orbit_drag(app, rect, dx, dy, None, snap, around_origin);
+            // View centre takes the same pivot as a mouse orbit (the view middle). Cursor keeps
+            // the camera target, as the widget has no model point under it; an explicit origin
+            // pivot still applies.
+            let around = matches!(
+                app.preferences.orbit_around,
+                crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Origin
+            );
+            orbit_drag(app, rect, dx, dy, None, snap, around);
         }
     }
     orbit.orbiting
@@ -23479,7 +23484,7 @@ mod tests {
     }
 
     #[test]
-    fn view_axis_drag_keeps_the_camera_target_for_view_centre_and_cursor() {
+    fn view_axis_drag_uses_the_view_middle_for_view_centre_and_the_target_for_cursor() {
         for around in [crate::prefs::OrbitAround::ViewCentre, crate::prefs::OrbitAround::Cursor] {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"navigator_style":"axes", "look_at_anim":false}));
@@ -23490,14 +23495,23 @@ mod tests {
             // The model and the camera's target differ, so choosing a model pivot would move it.
             h.app.cam.target = Vec3::new(40.0, -25.0, 15.0);
             h.frames(2);
+            let rect = h.app.viewport.rect.expect("the view's rect");
+            let middle = crate::navigation::view_middle(&h.app, rect).expect("the model's middle");
+            let middle_before = h.app.cam.frame_coords(middle);
             let before = h.app.cam;
             let undo = h.app.session.undo.len();
             let p = crate::scenario::handle_at("axis_view:-y").unwrap();
             h.call("ui.drag", json!({"x0":p.x, "y0":p.y, "x1":p.x - 48.0, "y1":p.y, "steps":8}));
             assert!(h.app.cam.back().dist(before.back()) > 1e-3, "{around:?}: the widget must turn the view");
-            assert_eq!(h.app.cam.target, before.target, "{around:?}: the widget keeps its existing camera-target pivot");
             assert_eq!(h.app.cam.distance, before.distance);
             assert_eq!(h.app.session.undo.len(), undo);
+            match around {
+                crate::prefs::OrbitAround::ViewCentre => {
+                    assert!(h.app.cam.target.dist(before.target) > 1e-3, "{around:?}: the widget no longer turns about the camera target");
+                    assert!(h.app.cam.frame_coords(middle).dist(middle_before) < 1e-6, "{around:?}: the model's middle stays where it is");
+                }
+                _ => assert_eq!(h.app.cam.target, before.target, "{around:?}: the widget keeps its existing camera-target pivot"),
+            }
         }
     }
 
