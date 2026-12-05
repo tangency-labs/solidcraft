@@ -892,9 +892,10 @@ mod smlib {
     /// The crest above refused in a fast run that the evaluation runs again certified: the
     /// refusal is dropped for the certified run's, so no thinner wall is tried for it (each is a
     /// whole shell); it is the kernel's own refusal, with the same failure code, and the run says
-    /// it left the hint to the certified run, so the evaluation runs that whatever the refusal's
-    /// kind. Run certified, or fast with no certified run after it, the hint is tried and named
-    /// as before, and nothing is left.
+    /// its wording depends on its rigor, so the evaluation runs the certified run whatever the
+    /// refusal's kind. Run certified, or fast with no certified run after it (a preview), the
+    /// hint is tried and named as before; the fast one still says its wording is its rigor's (the
+    /// walls it tried were built fast), so a preview does not keep it as the feature's result.
     #[test]
     fn a_fast_shell_refusal_run_again_certified_tries_no_thinner_wall() {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
@@ -914,7 +915,7 @@ mod smlib {
         let hinted_code = crate::failure::code_for(&hinted);
         let retry = CertifiedRetry::follows(true);
         let bare = with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 3.0)).unwrap_err();
-        assert!(retry.left_wording(), "{bare}");
+        assert!(retry.worded_by_rigor(), "{bare}");
         drop(retry);
         let e = bare.to_string();
         assert!(!e.contains("builds") && !e.contains("does not fit"), "{e}");
@@ -923,7 +924,7 @@ mod smlib {
         for (rigor, retried) in [(Rigor::Certified, true), (Rigor::Fast, false)] {
             let retry = CertifiedRetry::follows(retried);
             let e = with_rigor(rigor, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string();
-            assert!(!retry.left_wording(), "{e}");
+            assert_eq!(retry.worded_by_rigor(), rigor == Rigor::Fast, "{e}");
             drop(retry);
             assert!(e.contains("shell: a wall of 3 mm does not fit: an edge of the wall closes to nothing"), "{e}");
             assert!(e.contains("a wall of 1.5 mm builds"), "{e}");

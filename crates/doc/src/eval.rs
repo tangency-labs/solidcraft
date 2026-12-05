@@ -2833,7 +2833,8 @@ pub struct Model {
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
     /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
-    /// geometry" off is not run again certified, and that refusal is not cached.
+    /// geometry" off is not run again certified, and that refusal is not cached unless the
+    /// certified run would not change it (`proofs_cannot_change`).
     preview: bool,
     /// The checks the last `evaluate` left running ([`Model::settle_feature_checks`]).
     feature_checks: Option<Arc<overlap::Pending>>,
@@ -7185,14 +7186,16 @@ fn now() -> web_time::Instant {
 /// Whether a feature whose run with "Certify geometry" off failed with `error` fails the same way,
 /// word for word, when run again certified, so the evaluation reports the fast run's failure
 /// instead of running the feature a second time, which doubled the time of every such refusal
-/// (the fillet audit of 2026-12-04). Decided by the error's type, never its words. The proofs decide only how the work's approximations are
-/// bounded, so what they cannot reach is final:
+/// (the fillet audit of 2026-12-04). Decided by the error's type, never its words. The rule is
+/// one of measurement, not a proof: the proofs decide how the work's approximations are bounded,
+/// and a refusal of these types can follow work they reach (a fit noted after a step that
+/// failed, a corner refused after its surfaces were built), but these types came back the same
+/// every time they were measured:
 /// - the input a feature reads before it builds anything (a name that is unknown, a reference
 ///   to reselect, a projection whose source is gone);
-/// - the kernel's refusal of the input itself ([`kernel::KernelError::Invalid`]: a smooth edge, a
+/// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
-///   large for the faces around it ([`kernel::KernelError::TooLarge`]), which the fit's exact
-///   geometry names.
+///   large for the faces around it ([`kernel::KernelError::TooLarge`]).
 ///
 /// Every other failure keeps its certified run: a step that failed (a check of the result, a
 /// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
@@ -8594,9 +8597,9 @@ impl Model {
                                     }
                                 })
                             });
-                            // A refusal whose wording the fast run left to the certified run is not
-                            // the one to show, whatever its kind.
-                            let settled = settled && !retried.left_wording();
+                            // A refusal the fast run worded by its rigor (a shell's thinner-wall
+                            // hint) is not the certified run's, whatever its kind.
+                            let settled = settled && !retried.worded_by_rigor();
                             drop(retried);
                             let again = r.is_err()
                                 && !settled
