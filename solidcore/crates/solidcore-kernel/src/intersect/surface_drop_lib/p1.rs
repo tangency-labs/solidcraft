@@ -751,29 +751,81 @@ impl DropPt {
             (on(s) || near(s)) && (on(e) || near(e))
         };
 
+        // A span whose four Hermite control coordinates stay inside the domain and cross the
+        // boundary band strictly monotonically (an oblique arrival or departure) is not an
+        // isoline: zeroing its cross-boundary tangents turns it into an S-curve with endpoint
+        // radius of curvature `along^2 / (6 * across)`. Keep the traced tangents whenever
+        // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
+        // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
+        let h = end.t - start.t;
+        let would_cusp_monotone_crossing = |c0: f64,
+                                            d0: f64,
+                                            c3: f64,
+                                            d3: f64,
+                                            lo: f64,
+                                            hi: f64,
+                                            tol: f64,
+                                            along: f64,
+                                            along_dom: f64| {
+            if !(h.is_finite() && h > 0.0 && along_dom.is_finite() && along_dom > 0.0) {
+                return false;
+            }
+            let c1 = c0 + d0 * h / 3.0;
+            let c2 = c3 - d3 * h / 3.0;
+            let inside = |c: f64| c.is_finite() && lo <= c && c <= hi;
+            let monotone = (c0 < c1 && c1 < c2 && c2 < c3) || (c0 > c1 && c1 > c2 && c2 > c3);
+            if !(monotone && inside(c0) && inside(c1) && inside(c2) && inside(c3)) {
+                return false;
+            }
+            let across = (c3 - c0).abs();
+            across > 1e-2 * tol && along * along < 6.0 * across * (along_dom * 1e-4)
+        };
+        let mono_u = would_cusp_monotone_crossing(
+            start.uv_pd[0].x,
+            start.uv_pd[1].x,
+            end.uv_pd[0].x,
+            end.uv_pd[1].x,
+            min.x,
+            max.x,
+            uv_tol_x,
+            v_step,
+            max.y - min.y,
+        );
+        let mono_v = would_cusp_monotone_crossing(
+            start.uv_pd[0].y,
+            start.uv_pd[1].y,
+            end.uv_pd[0].y,
+            end.uv_pd[1].y,
+            min.y,
+            max.y,
+            uv_tol_y,
+            u_step,
+            max.x - min.x,
+        );
+
         // SpanStart and SpanEnd DropUVPts on UMin bdry - moving in V dir
-        if across_u(start, end, min.x, uv_tol_x) && v_step > u_step {
+        if !mono_u && across_u(start, end, min.x, uv_tol_x) && v_step > u_step {
             start.uv_pd[1].x = 0.0;
             end.uv_pd[1].x = 0.0;
             changed = true;
         }
 
         // SpanStart and SpanEnd DropUVPts on UMax bdry - moving in V dir
-        if across_u(start, end, max.x, uv_tol_x) && v_step > u_step {
+        if !mono_u && across_u(start, end, max.x, uv_tol_x) && v_step > u_step {
             start.uv_pd[1].x = 0.0;
             end.uv_pd[1].x = 0.0;
             changed = true;
         }
 
         // SpanStart and SpanEnd DropUVPts on VMin bdry - moving in U dir
-        if across_v(start, end, min.y, uv_tol_y) && u_step > v_step {
+        if !mono_v && across_v(start, end, min.y, uv_tol_y) && u_step > v_step {
             start.uv_pd[1].y = 0.0;
             end.uv_pd[1].y = 0.0;
             changed = true;
         }
 
         // SpanStart and SpanEnd DropUVPts on VMax bdry - moving in U dir
-        if across_v(start, end, max.y, uv_tol_y) && u_step > v_step {
+        if !mono_v && across_v(start, end, max.y, uv_tol_y) && u_step > v_step {
             start.uv_pd[1].y = 0.0;
             end.uv_pd[1].y = 0.0;
             changed = true;
@@ -1861,6 +1913,17 @@ mod tests {
         assert!(!start.fix_boundary_tangents(&domain, &mut end, 0.01, 0.01, 1e-3));
         assert_eq!(start.uv_pd[1].y, -1.0);
         assert_eq!(end.uv_pd[1].y, -1.0);
+
+        // A short oblique monotone arrival onto a boundary (staying inside the domain) where
+        // zeroing the cross-boundary tangents would induce a cusp-scale radius of curvature
+        // (`along^2 / (6 * across) < 1e-4 * along_dom`) keeps its traced tangents.
+        let mut s_oblique = DropPt::new(0.0, None);
+        let mut e_oblique = DropPt::new(2e-5, None);
+        s_oblique.uv_pd = [Point2::new(2e-7, 0.999_998_6), Vec2::new(-0.01, 0.07)];
+        e_oblique.uv_pd = [Point2::new(0.0, 1.0), Vec2::new(-0.01, 0.07)];
+        assert!(!s_oblique.fix_boundary_tangents(&domain, &mut e_oblique, 1e-6, 1e-6, 1e-5));
+        assert_eq!(s_oblique.uv_pd[1].x, -0.01);
+        assert_eq!(e_oblique.uv_pd[1].x, -0.01);
 
         // Likewise a two-span polygon whose interior knot is within tolerance of
         // the boundary but whose neighbours lie mostly across it stays as it is.
