@@ -75,14 +75,29 @@ impl Volume {
 /// shells' nesting reads it, never a body's shape.
 pub fn winding_number(triangles: impl IntoIterator<Item = [Vec3; 3]>, q: Vec3) -> f64 {
     let mut angle = 0.;
-    for [a, b, c] in triangles {
-        let (a, b, c) = (a - q, b - q, c - q);
-        let (la, lb, lc) = (a.length(), b.length(), c.length());
-        angle += 2.
-            * crate::math::det::atan2(
-                a.dot(b.cross(c)),
-                la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb,
-            );
+    for triangle in triangles {
+        // A point on a triangle adds nothing: nesting is read at points off the shells.
+        angle += triangle_solid_angle(triangle, q).unwrap_or(0.);
     }
     angle / (4. * std::f64::consts::PI)
+}
+
+/// The signed solid angle, in steradians, that the planar triangle `a b c` subtends at `q`:
+/// positive when `q` lies behind the triangle's right-hand normal (inside a closed outward
+/// shell), negative in front of it, within (-2π, 2π). A. van Oosterom, J. Strackee, "The Solid
+/// Angle of a Plane Triangle", IEEE TBME 1983.
+///
+/// `None` when `q` lies on the closed triangle (in its plane, inside it, on its rim or at a
+/// corner): the angle jumps there, and the caller decides what such contact means. A point in
+/// the triangle's plane beside it sees it edge-on, and gets 0.
+#[must_use]
+pub fn triangle_solid_angle([a, b, c]: [Vec3; 3], q: Vec3) -> Option<f64> {
+    let (a, b, c) = (a - q, b - q, c - q);
+    let (la, lb, lc) = (a.length(), b.length(), c.length());
+    let over = a.dot(b.cross(c));
+    let under = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+    if over == 0. && under <= 0. {
+        return None;
+    }
+    Some(2. * crate::math::det::atan2(over, under))
 }
