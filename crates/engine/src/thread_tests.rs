@@ -5178,3 +5178,28 @@ fn a_chamfered_internal_thread_in_a_shallow_blind_hole_does_not_cut_the_bottom()
         assert_eq!(entry_cones > 0, want_cone, "{label}: expected entry cone={want_cone}, got {entry_cones}");
     }
 }
+
+/// A point that is given but is not numbers used to be read as 0, 0, 0 (#26808, #26809).
+#[test]
+fn scale_and_sketch_inserts_refuse_a_point_that_is_not_numbers() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+    let before = s.doc.to_json();
+    for origin in [json!(["10 mm", 0, 0]), json!([10, "0", 0]), json!({"x": "10 mm", "y": 0, "z": 0}), json!([1, 2])] {
+        let e = s.execute("solid.scale", &json!({"bodies": ["A"], "factor": 2, "origin": origin})).unwrap_err().to_string();
+        assert!(e.contains("`origin` must be a point [x, y, z] of numbers"), "{origin}: {e}");
+    }
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+    for (command, mut params) in [
+        ("sketch.insert_svg", json!({"text": svg})),
+        ("sketch.insert_airfoil", json!({"text": "F\n1 0\n0.5 0.05\n0 0\n0.5 -0.05\n1 0\n", "chord": 10})),
+    ] {
+        params["at"] = json!(["5 mm", 0]);
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("`at` must be a point [x, y] of numbers"), "{command}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+    // Left out and null still mean zero.
+    run(&mut s, "solid.scale", json!({"bodies": ["A"], "factor": 2, "origin": null}));
+    run(&mut s, "sketch.insert_svg", json!({"text": svg, "at": null}));
+}

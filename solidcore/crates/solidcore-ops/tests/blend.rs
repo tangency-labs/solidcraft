@@ -16001,3 +16001,142 @@ fn sequential_fillet_over_acute_convex_mitre_seam() {
         }
     }
 }
+
+/// A prism on a closed spline (two cubic halves meeting with vertical tangents) with its top
+/// rim rounded at `r`: its two rounds are procedural blends.
+fn spline_prism_rim_rounded(r: f64) -> Body {
+    let bezier = |p: [[f64; 2]; 4]| Curve::Nurbs {
+        degree: 3,
+        points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        bezier([[-20.0, 0.0], [-20.0, 15.0], [20.0, 18.0], [20.0, 0.0]]),
+        bezier([[20.0, 0.0], [20.0, -12.0], [-20.0, -15.0], [-20.0, 0.0]]),
+    ];
+    let body = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let top: Vec<usize> = (0..record.edges.len())
+        .filter(|&i| {
+            record.edges[i]
+                .vertices
+                .iter()
+                .all(|&v| record.vertices[v as usize].point[2] == 10.0)
+        })
+        .collect();
+    assert_eq!(top.len(), 2, "the top rim is the two halves");
+    blend_ordered(
+        &body,
+        &order,
+        Blend::Round,
+        &top,
+        &[r],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    body
+}
+
+/// A check takes the gap samples of a body's rounds' edges side by side before it
+/// (`Body::check`), and each is the sample the check would take itself: on a spline prism with
+/// its top rim rounded there is one sample to take per edge and round; once they are taken on
+/// another kernel sharing the memos, none is left to take, and the gap each edge use reads from
+/// the memo is, bit for bit, the gap a kernel with its memos off measures afresh. A check that
+/// takes them side by side itself says what the kernel's full check (no memo) says of the same
+/// body built again.
+#[test]
+fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
+    use solidcore::topology::brep::validation::{
+        check_brep_full, CheckLevel as Level, ValidityScope,
+    };
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    // the check itself, its samples taken side by side, against the full check of a copy
+    let checked = spline_prism_rim_rounded(1.5);
+    let report = checked.check(CheckLevel::All).unwrap();
+    // (on a second body built alike: the full check writes its gaps on what it checks)
+    let alike = spline_prism_rim_rounded(1.5);
+    let full = solidcore_ops::session::with_body("full check", &alike, |k, b| {
+        let c = check_brep_full(k, b, Level::Level2, ValidityScope::Body)?;
+        Ok(Some((c.lines(), c.is_valid())))
+    })
+    .unwrap()
+    .unwrap();
+    assert!(report.is_valid() && full.1, "{}", report.text);
+    assert_eq!(report.failures, 0);
+    assert!(full.0.is_empty(), "{:?}", full.0);
+
+    let body = spline_prism_rim_rounded(2.0);
+    solidcore_ops::session::with_body("gap samples", &body, |k, b| {
+        let samples = eu1::blend_gap_samples(k, b, 2, false)?;
+        // every edge use on a round: its two rails and the edges across it
+        let mut uses = Vec::new();
+        for &f in b.face_list() {
+            let on_round = b
+                .face(f)?
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)));
+            let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            if on_round {
+                for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+                    if eu1::has_edge_face_gap(b, eu)? && eu1::face(b, eu)? == Some(f) {
+                        uses.push(eu);
+                    }
+                }
+            }
+        }
+        assert!(samples.len() >= 4, "two rails per round: {}", samples.len());
+        assert!(
+            samples.len() <= uses.len(),
+            "{} of {}",
+            samples.len(),
+            uses.len()
+        );
+        let mut other = Kernel {
+            fixes: k.fixes,
+            certify_geometry: k.certify_geometry,
+            ..Kernel::default()
+        };
+        other.share_memos(&k.shared_memos());
+        for s in &samples {
+            s.take(&other)?;
+        }
+        assert!(
+            eu1::blend_gap_samples(k, b, 2, false)?.is_empty(),
+            "every sample is held"
+        );
+        let fresh = Kernel {
+            fixes: k.fixes,
+            certify_geometry: k.certify_geometry,
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        for eu in uses {
+            let held = eu1::calc_max_edge_face_gap(k, b, eu, false)?;
+            let afresh = eu1::calc_max_edge_face_gap(&fresh, b, eu, false)?;
+            assert_eq!(
+                held.gap_3d.to_bits(),
+                afresh.gap_3d.to_bits(),
+                "{eu:?}: {} against {}",
+                held.gap_3d,
+                afresh.gap_3d
+            );
+        }
+        Ok(Some(()))
+    })
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
