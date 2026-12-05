@@ -3157,8 +3157,8 @@ fn an_edge_of_a_member_is_its_line_and_a_corner_its_point() {
     app.session.selection = vec![Sel::Body { name: "Rail".into() }];
     app.start("frame.trim");
     let mut d = app.dialog.clone().unwrap();
-    let edge = Sel::Edge { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(22.5, 0.0, 22.5) };
-    d.inputs[1].items = vec![edge.clone(), Sel::Vertex { body: "Post".into(), point: solidcore_record::Vec3::new(22.5, 100.0, 22.5) }];
+    let edge = Sel::Edge { body: "Post".into(), index: 0, point: Vec3::new(22.5, 0.0, 22.5) };
+    d.inputs[1].items = vec![edge, Sel::Vertex { body: "Post".into(), point: Vec3::new(22.5, 100.0, 22.5) }];
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].1["to"], json!([{"line": {"edge": [22.5, 0.0, 22.5]}}, {"point": {"vertex": [22.5, 100.0, 22.5]}}]), "{}", c[0].1);
 
@@ -3170,12 +3170,72 @@ fn an_edge_of_a_member_is_its_line_and_a_corner_its_point() {
         assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
     }
 
-    // Trimmed to the edge's line, the rail runs on to the post's side, x = 22.5.
-    d.inputs[1].items = vec![edge];
+    // Trimmed to the line of the post's far edge, the rail runs on through the post to x = -22.5;
+    // butting the post would stop it at the near side, x = 22.5.
+    d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: Vec3::new(-22.5, 0.0, 22.5) }];
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
+    assert!((b.min.x + 22.5).abs() < 1e-6, "{b:?}");
+}
+
+/// Each edge of a member as a pick, with its index and the middle of its polyline.
+fn member_edges(app: &SolveApp, body: &str) -> Vec<Sel> {
+    let st = app.session.world_state().unwrap();
+    let m = st.body(body).unwrap().mesh();
+    m.edges.iter().enumerate().map(|(index, e)| Sel::Edge { body: body.into(), index, point: e[e.len() / 2] }).collect()
+}
+
+/// A window over a member in To takes every edge of it: they are that member, so a window over
+/// the posts butts the rails against them. A window that takes one edge is still its line.
+#[test]
+fn a_window_over_a_member_butts_it() {
+    let mut app = post_and_rail();
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    d.active = 1;
+    let edges = member_edges(&app, "Post");
+    d.take_box(&app.session, edges.clone(), false);
+    assert_eq!(d.inputs[1].items, [Sel::Body { name: "Post".into() }]);
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+
+    let one = edges.iter().find(|e| crate::dialogs::is_straight_edge(&app.session, e)).unwrap().clone();
+    d.take_box(&app.session, vec![one.clone()], false);
+    assert_eq!(d.inputs[1].items, [one]);
+    assert!(apply_commands(&app, &d).unwrap()[0].1["to"][0]["line"].is_object());
+
+    d.take_box(&app.session, edges, false);
     let c = apply_commands(&app, &d).unwrap();
     run_all(&mut app, c);
     let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
     assert!((b.min.x - 22.5).abs() < 1e-6, "{b:?}");
+}
+
+/// A curved edge of a member has no line: a click on a round tube's end circle butts the tube.
+#[test]
+fn a_curved_edge_of_a_member_butts_it() {
+    let mut app = app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Posts"})),
+        ("sketch.line", json!({"points": [[0, -100], [0, 100]]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": "XY", "name": "Rails"})),
+        ("sketch.line", json!({"points": [[100, 0], [300, 0]]})),
+        ("sketch.finish", json!({})),
+        ("frame.member", json!({"sketch": "Posts", "profile": {"kind": "round_tube", "diameter": 40, "wall": 3}, "body_name": "Post"})),
+        ("frame.member", json!({"sketch": "Rails", "profile": {"kind": "bar", "width": 20, "height": 20}, "body_name": "Rail"})),
+    ]);
+    app.session.selection = vec![Sel::Body { name: "Rail".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    let rim = member_edges(&app, "Post").into_iter().find(|e| !crate::dialogs::is_straight_edge(&app.session, e)).unwrap();
+    d.inputs[1].items = vec![rim];
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+    run_all(&mut app, c);
+    let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
+    assert!((b.min.x - 20.0).abs() < 1e-6, "{b:?}");
 }
 
 /// Paul's frame: a 40x40 tube meeting an I-beam's line at 50°, trimmed to the beam's edge in the
@@ -3216,7 +3276,7 @@ fn a_tube_trimmed_to_an_edge_in_an_i_beams_web_ends_on_the_web() {
     app.session.selection = vec![Sel::Body { name: "Tube".into() }];
     app.start("frame.trim");
     let mut d = app.dialog.clone().unwrap();
-    d.inputs[1].items = vec![Sel::Edge { body: "Beam".into(), index, point: solidcore_record::Vec3::new(400.0, on.y, on.z) }];
+    d.inputs[1].items = vec![Sel::Edge { body: "Beam".into(), index, point: Vec3::new(400.0, on.y, on.z) }];
     let cmds = apply_commands(&app, &d).unwrap();
     assert!(cmds[0].1["to"][0]["line"]["edge"].is_array(), "{}", cmds[0].1);
     run_all(&mut app, cmds);

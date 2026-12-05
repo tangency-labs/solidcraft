@@ -2038,6 +2038,37 @@ fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
     app.session.model.state().frame_member(body).is_some().then(|| body.clone())
 }
 
+/// Whether `body` is a frame member nothing has changed since it was made, so its line and
+/// profile still describe it and a pick on it can butt it.
+fn unchanged_member(s: &Session, body: &str) -> bool {
+    let st = s.model.state();
+    st.frame_member(body).zip(st.body(body)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
+}
+
+/// A window in Trim/Extend's To: the edges it takes of an unchanged member, when there are
+/// several, are that member (a window means "these members"); a lone edge stays its line.
+pub(crate) fn trim_window(s: &Session, sels: Vec<Sel>) -> Vec<Sel> {
+    let mut edges: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for x in &sels {
+        if let Sel::Edge { body, .. } = x {
+            *edges.entry(body.as_str()).or_default() += 1;
+        }
+    }
+    let mut out: Vec<Sel> = Vec::new();
+    for x in &sels {
+        let pick = match x {
+            Sel::Edge { body, .. } if edges.get(body.as_str()).is_some_and(|n| *n > 1) && unchanged_member(s, body) => {
+                Sel::Body { name: body.clone() }
+            }
+            _ => x.clone(),
+        };
+        if !out.contains(&pick) {
+            out.push(pick);
+        }
+    }
+    out
+}
+
 /// The command Trim/Extend's OK runs (`extra`: parameters kept from the feature being edited).
 pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let mut members: Vec<String> = Vec::new();
@@ -2052,17 +2083,16 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
     }
     let mut to: Vec<Value> = Vec::new();
     for pick in crate::selection::items(inputs, 1) {
-        // A member's body or a face of it butts the member; an edge of it is that edge's line and
-        // a corner that point, as on any other body.
+        // A member's body or a face of it butts the member; a straight edge of it is that edge's
+        // line and a corner that point, as on any other body. A curved edge has no line: it
+        // butts the member. (A window's edges of one member arrive as its body: `trim_window`.)
         let member = member_body(app, pick).filter(|name| match pick {
             // Picking the whole body of a changed member still gives the refusal.
             Sel::Body { .. } => true,
             // A face picked on a changed member follows that actual face, rather than using
             // a stale sketch/profile side.
-            Sel::Face { .. } => {
-                let st = app.session.model.state();
-                st.frame_member(name).zip(st.body(name)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
-            }
+            Sel::Face { .. } => unchanged_member(&app.session, name),
+            Sel::Edge { .. } => !crate::dialogs::is_straight_edge(&app.session, pick) && unchanged_member(&app.session, name),
             _ => false,
         });
         let target = match (member, pick) {

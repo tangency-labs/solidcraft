@@ -727,6 +727,8 @@ themselves trimmed to the posts).
 ```json
 {"command": "frame.trim", "params": {"members": ["Rail", "Rail (2)", "Rail (3)", "Rail (4)"], "to": ["Post", "Post (2)", "Post (3)", "Post (4)"]}}
 {"command": "frame.trim", "params": {"members": ["Brace"], "to": {"plane": {"face": [0, 200, 500]}}, "gap": "1.5 mm"}}
+{"command": "frame.trim", "params": {"members": ["Tube"], "to": {"line": {"edge": [400, 2.25, 38.5]}}}}
+{"command": "frame.trim", "params": {"members": ["Rail"], "to": {"point": {"construct_point": "Stop"}}}}
 ```
 
 - `members`: the members to trim, each a member's body name or `{feature, line}` (its Frame Member
@@ -736,7 +738,15 @@ themselves trimmed to the posts).
   `side` one of `right`, `left`, `top`, `bottom` of its profile; by default the side the trimmed
   member meets), or `{plane}` as `sketch.create` takes it (`XY`, a construction plane,
   `{origin, normal}`, or `{face: [x, y, z]}` for a planar face, with `body`, `index` and `path` for
-  the exact face picked).
+  the exact face picked), or:
+  - `{line: …}`: a straight line, as `construct` reads one: `{edge: [x, y, z]}` (a straight model
+    edge through or nearest the point), `{sketch, curve}` (a sketch line) or `{axis: name}`;
+  - `{point: …}`: a point, as `construct` reads one: `{vertex: [x, y, z]}`, `{sketch, point}`,
+    `{construct_point: name}`, `{type: "origin"}` or a snap point;
+  - `{surface: {face: [x, y, z]}}`: a face, flat or curved, whose surface cuts the end;
+  - `{body: name}`: a body (a member's too) the end is coped to.
+
+  Edit Feature gives saved lines and points back as saved (`{type, …}`), and takes them so.
 - `end`: `auto` (the default: for each target, the end of the member nearer it), `start` or `end`.
 - `gap`: the weld gap between each end and its target, a length expression (default 0, at most
   1 m).
@@ -745,7 +755,9 @@ A member meets a member target when the line through the middle of its profile p
 target's profile and along the target's length; a plane it crosses. With several targets, each
 moves the end it meets, so one trim can butt every rail of a frame against its posts. It is refused,
 with the reason, when a member meets none of the targets, when two targets would move the same end
-(trim them in separate features), when a chosen side faces away from the member, and when the
+(trim them in separate features), when a chosen side faces away from the member, when a line target
+runs along the member (it gives no end) or is a round edge (only a straight edge is a line), when a
+curved face or body doesn't cut across the member's whole section, and when the
 member's body was changed after it was made (a hole drilled in it, say): a trim rebuilds the member
 from its line and profile, and would lose that change, so trim it before the features that change
 it. A changed member is also refused as a member target, because its sketch line and profile
@@ -762,8 +774,11 @@ are not supported yet.
   - a face on a modified member or on any other body: that face's plane, or its surface when it
     is curved;
   - a body that isn't a member: coped to it;
-  - an edge, of a member or any other body (clicked or caught in a window): that edge's line;
+  - a straight edge, of a member or any other body: that edge's line; a curved edge of an
+    unmodified member: butt that member;
   - a corner (vertex), of a member or any other body: that point;
+  - a window: the edges it takes are lines, except that several edges of one unmodified member
+    are that member, so a window over the posts butts the rails against them;
   - a plane, a sketch line or axis, a sketch or construction point: the plane, line or point.
 - **End** (Nearer End, Start, End) and **Gap** as above.
 - **Edit Feature** reopens the dialog with the trim's picks and values. Targets a pick can't show
