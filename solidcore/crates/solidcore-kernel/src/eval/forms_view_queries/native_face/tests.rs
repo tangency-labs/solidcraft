@@ -853,7 +853,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
     }
     let mut later_visible = |point: Vec3, _: &mut usize| Ok(point.x == 40.0);
     assert_eq!(
-        PreparedFace::group_has_visible(
+        PreparedFace::group_has_visible_for_test(
             &[face, later],
             &projection(),
             &area,
@@ -867,7 +867,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
     let mut hidden = |_: Vec3, _: &mut usize| Ok(false);
     let mut certified = |_: &[HPoint], _: &mut usize| Ok(true);
     assert_eq!(
-        PreparedFace::group_has_visible(
+        PreparedFace::group_has_visible_for_test(
             std::slice::from_ref(&face),
             &projection(),
             &area,
@@ -877,7 +877,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
         ),
         Ok(false)
     );
-    assert!(PreparedFace::group_has_visible(
+    assert!(PreparedFace::group_has_visible_for_test(
         std::slice::from_ref(&face),
         &projection(),
         &area,
@@ -886,7 +886,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
         &mut unknown
     )
     .is_err());
-    assert!(PreparedFace::group_has_visible(
+    assert!(PreparedFace::group_has_visible_for_test(
         &[],
         &projection(),
         &area,

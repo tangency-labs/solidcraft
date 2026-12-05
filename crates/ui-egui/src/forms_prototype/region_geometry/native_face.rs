@@ -1,7 +1,7 @@
 //! Convert viewport inputs and display-occlusion callbacks for the native-face query.
 use super::super::curves::projection;
 use crate::{selection::BoxSel, viewport::Proj};
-pub(super) use exact::{Control, PreparedFace, QueryError};
+pub(super) use exact::{PreparedFace, QueryError};
 use solidcraft_engine::doc::kernel::Body;
 use solidcraft_kernel::{api::Vec3, services::forms_view_queries::native_face as exact};
 
@@ -16,7 +16,7 @@ pub(super) fn group_has_visible(
     remaining: &mut usize,
     cancelled: impl Fn() -> bool,
     visible: &mut impl FnMut(Vec3, &mut usize) -> Result<bool>,
-    occluded: &mut impl FnMut(&[Control], &mut usize) -> Result<bool>,
+    occluded: &mut impl FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
 ) -> Result<bool> {
     PreparedFace::group_has_visible(
         faces,
@@ -45,7 +45,7 @@ pub(super) fn diagnostic(
     area: &BoxSel,
     budget: usize,
     visible: &mut impl FnMut(Vec3, &mut usize) -> Result<bool>,
-    occluded: &mut impl FnMut(&[Control], &mut usize) -> Result<bool>,
+    occluded: &mut impl FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
 ) -> String {
     face.visibility_diagnostic(
         &projection(proj),

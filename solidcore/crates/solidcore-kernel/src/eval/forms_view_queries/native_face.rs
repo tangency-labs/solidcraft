@@ -129,6 +129,17 @@ impl Tile {
             .unwrap_or_else(|| enclosed_control(point))
     }
 
+    fn occlusion_controls(&self, remaining: &mut usize) -> Result<Vec<[[f64; 2]; 4]>> {
+        // Keep the control coordinates correlated. A single world AABB adds
+        // corners far from tilted surfaces, preventing depth and footprint proofs.
+        spend(remaining, self.controls.len())?;
+        Ok(self
+            .bounded_controls()
+            .map(|h| h.map(Interval::pair))
+            .collect())
+    }
+
+    #[cfg(test)]
     fn occluded<O>(&self, remaining: &mut usize, occluded: &mut O) -> Result<bool>
     where
         O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
@@ -238,7 +249,7 @@ impl PreparedFace {
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
         O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
     {
-        Self::group_has_visible(
+        Self::group_has_visible_for_test(
             std::slice::from_ref(self),
             proj,
             region,
@@ -247,16 +258,8 @@ impl PreparedFace {
             occluded_hull,
         )
     }
-    /// Iterative deepening gives every native piece and root the same depth
-    /// before descending farther. Roots remain borrowed. A pass retains only
-    /// one depth-first branch and its siblings, at most `2 * (MAX_DEPTH + 1)`
-    /// tiles. Each stores at most `(MAX_DEGREE + 1)^2` nominal coefficients and
-    /// an equally sized interval net when rounding requires one. Thus a wide
-    /// unresolved silhouette cannot evict a later exact visible witness.
-    /// A bounded, query-local proof cache avoids reclassifying known subtrees.
-    /// Eviction causes recomputation only; it never discards an unresolved path.
-    /// Every pass, cache access and reconstruction debits the shared budget.
-    pub fn group_has_visible<V, O>(
+    #[cfg(test)]
+    fn group_has_visible_for_test<V, O>(
         faces: &[Self],
         proj: &Proj,
         region: &impl RegionBoundary,
@@ -267,6 +270,48 @@ impl PreparedFace {
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
         O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
+    {
+        Self::group_has_visible_with(faces, proj, region, remaining, visible, &mut |tile, w| {
+            tile.occluded(w, occluded_hull)
+        })
+    }
+    /// Search for a visible material point using the original homogeneous control enclosures.
+    pub fn group_has_visible<V, O>(
+        faces: &[Self],
+        proj: &Proj,
+        region: &impl RegionBoundary,
+        remaining: &mut usize,
+        visible: &mut V,
+        occluded_hull: &mut O,
+    ) -> Result<bool>
+    where
+        V: FnMut(Vec3, &mut usize) -> Result<bool>,
+        O: FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
+    {
+        Self::group_has_visible_with(faces, proj, region, remaining, visible, &mut |tile, w| {
+            occluded_hull(&tile.occlusion_controls(w)?, w)
+        })
+    }
+    /// Iterative deepening gives every native piece and root the same depth
+    /// before descending farther. Roots remain borrowed. A pass retains only
+    /// one depth-first branch and its siblings, at most `2 * (MAX_DEPTH + 1)`
+    /// tiles. Each stores at most `(MAX_DEGREE + 1)^2` nominal coefficients and
+    /// an equally sized interval net when rounding requires one. Thus a wide
+    /// unresolved silhouette cannot evict a later exact visible witness.
+    /// A bounded, query-local proof cache avoids reclassifying known subtrees.
+    /// Eviction causes recomputation only; it never discards an unresolved path.
+    /// Every pass, cache access and reconstruction debits the shared budget.
+    fn group_has_visible_with<V, O>(
+        faces: &[Self],
+        proj: &Proj,
+        region: &impl RegionBoundary,
+        remaining: &mut usize,
+        visible: &mut V,
+        occluded_hull: &mut O,
+    ) -> Result<bool>
+    where
+        V: FnMut(Vec3, &mut usize) -> Result<bool>,
+        O: FnMut(&Tile, &mut usize) -> Result<bool>,
     {
         screen::validate(region, remaining)?;
         if faces.is_empty() {
@@ -344,7 +389,7 @@ impl PreparedFace {
     ) -> Result<FaceVisibilityPass>
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
+        O: FnMut(&Tile, &mut usize) -> Result<bool>,
     {
         let node = match search.get(visit)? {
             Some(FaceVisibilityProof::Hidden) => return Ok(FaceVisibilityPass::Hidden),
@@ -355,7 +400,7 @@ impl PreparedFace {
                     .checked_mul(tile.degree[0] + tile.degree[1] + 2)
                     .ok_or("native Form reconstruction work overflowed")?;
                 spend(search.remaining, work)?;
-                FaceVisibilityNode::Split(split_tile(tile, visit.depth % 2, search.remaining)?)
+                FaceVisibilityNode::Split
             }
             None => self.visible_tile(
                 proj,
@@ -373,12 +418,13 @@ impl PreparedFace {
                 search.remember(visit, FaceVisibilityProof::Hidden)?;
                 Ok(FaceVisibilityPass::Hidden)
             }
-            FaceVisibilityNode::Split(children) => {
+            FaceVisibilityNode::Split => {
                 search.remember(visit, FaceVisibilityProof::Split)?;
                 if visit.depth == visit.limit {
                     return Ok(FaceVisibilityPass::Cutoff(None));
                 }
                 spend(search.remaining, 2)?;
+                let children = split_tile(tile, visit.depth % 2, search.remaining)?;
                 let mut cutoff = false;
                 let mut uncertain = None;
                 for (index, child) in children.iter().enumerate() {
@@ -436,7 +482,7 @@ impl PreparedFace {
     ) -> Result<FaceVisibilityNode>
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
+        O: FnMut(&Tile, &mut usize) -> Result<bool>,
     {
         let [p, q] = tile.degree;
         if p == 0
@@ -510,9 +556,7 @@ impl PreparedFace {
                 return Ok(FaceVisibilityNode::Visible);
             }
         }
-        if (!material && self.empty_tile(tile, remaining)?)
-            || tile.occluded(remaining, occluded_hull)?
-        {
+        if (!material && self.empty_tile(tile, remaining)?) || occluded_hull(tile, remaining)? {
             return Ok(FaceVisibilityNode::Hidden);
         }
         if visit.limit == 0
@@ -524,8 +568,7 @@ impl PreparedFace {
         if visit.depth == MAX_DEPTH {
             return Err("Form face visibility remains unresolved; move the selection boundary or view slightly".into());
         }
-        let children = split_tile(tile, visit.depth % 2, remaining)?;
-        Ok(FaceVisibilityNode::Split(children))
+        Ok(FaceVisibilityNode::Split)
     }
 
     fn root_corner_visible<V>(
@@ -590,7 +633,7 @@ impl PreparedFace {
     ) -> String
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
+        O: FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
     {
         let mut remaining = budget;
         let mut details = Vec::new();
@@ -646,7 +689,9 @@ impl PreparedFace {
                     }
                 }
             }
-            let certificate = tile.occluded(&mut remaining, occluded_hull);
+            let certificate = tile
+                .occlusion_controls(&mut remaining)
+                .and_then(|h| occluded_hull(&h, &mut remaining));
             certified += usize::from(certificate == Ok(true));
             roots += 1;
             if index < 8 {
@@ -863,7 +908,7 @@ impl PreparedFace {
 enum FaceVisibilityNode {
     Visible,
     Hidden,
-    Split([Tile; 2]),
+    Split,
 }
 enum FaceVisibilityPass {
     Visible,
