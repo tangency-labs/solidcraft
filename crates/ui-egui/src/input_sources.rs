@@ -260,6 +260,7 @@ pub struct Pointers {
     /// A single unchorded contact that can still become a short, still tap.
     tool_tap: Option<PointerEvent>,
     tool_tap_release: Option<(Pos2, Pos2)>,
+    held_tool_tap_release: Option<(Pos2, Pos2)>,
     /// The pen tip that pressed on the canvas, with every button held before its lift.
     pen_contact: Option<(i64, u16)>,
     /// An eraser press, independent of the contact retained while a barrel button is held.
@@ -407,6 +408,19 @@ impl Pointers {
         self.tool_tap_release
     }
 
+    /// Keep a tool's tap with a click held after typing, including a filtered finger click.
+    pub(crate) fn hold_tool_tap(&mut self, held: bool) {
+        if held {
+            self.held_tool_tap_release = self.tool_tap_release.take().or(self.held_tool_tap_release);
+        } else {
+            self.tool_tap_release = self.tool_tap_release.or(self.held_tool_tap_release.take());
+        }
+    }
+
+    pub(crate) fn has_held_tool_tap(&self) -> bool {
+        self.held_tool_tap_release.is_some()
+    }
+
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
@@ -416,6 +430,9 @@ impl Pointers {
         for event in &frame.events {
             if matches!(event.phase, Phase::Down | Phase::Cancel) {
                 self.tool_tap_release = None;
+            }
+            if event.phase == Phase::Cancel {
+                self.held_tool_tap_release = None;
             }
             if event.phase == Phase::Down {
                 self.tool_tap = (active.is_empty()
@@ -452,6 +469,7 @@ impl Pointers {
         if frame.lost || frame.dropped != 0 {
             self.tool_tap = None;
             self.tool_tap_release = None;
+            self.held_tool_tap_release = None;
         }
         let mut taps = PlatformTaps {
             stylus: stylus_touches(&self.contacts, self.pen_contact.map(|(id, _)| id), &mut self.eraser_contact, &frame, events),

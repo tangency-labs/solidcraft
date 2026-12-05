@@ -3394,6 +3394,61 @@ fn pen_and_finger_taps_finish_move_only_on_empty_canvas() {
 }
 
 #[test]
+fn an_empty_tap_waits_for_typing_and_is_dropped_on_contact_loss() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for (source, pencil) in [(Source::Pen, false), (Source::Touch, true)] {
+        for (lost, cancelled, dropped) in [(false, false, 0), (true, false, 0), (false, true, 0), (false, false, 1)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.pencil_mode = pencil;
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            h.app.start("solid.move");
+            if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                *x = "10 mm".into();
+            }
+            h.frames_after_preview(4);
+            assert!(h.app.applying.is_none());
+            h.ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+            let pos = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut input = PointerFrame::default();
+            for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+                let mut event = PointerEvent::new(source, 1, phase, pos, time);
+                event.buttons = u16::from(phase == Phase::Down);
+                event.button = Some(0);
+                input.push(event);
+            }
+            let mut events = vec![egui::Event::Text("2".into()), egui::Event::PointerMoved(pos), button(true), button(false)];
+            if source == Source::Touch {
+                for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+                    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None });
+                }
+                events.push(egui::Event::PointerGone);
+            }
+            h.frame_with_input(events, input);
+            assert!(h.app.dialog.is_some() && h.app.applying.is_none(), "an empty canvas tap waits while typing is read");
+            let mut next = PointerFrame { lost, dropped, ..Default::default() };
+            if cancelled {
+                next.push(PointerEvent::new(source, 1, Phase::Cancel, pos, 1.2));
+            }
+            let events = if lost { vec![egui::Event::WindowFocused(false), egui::Event::PointerGone] } else { Vec::new() };
+            h.frame_with_input(events, next);
+            h.frames_after_preview(4);
+            assert_eq!(
+                h.app.dialog.is_some(),
+                lost || cancelled || dropped != 0,
+                "interrupted input cancels a held tap; otherwise its replay confirms Move"
+            );
+        }
+    }
+}
+
+#[test]
 fn empty_tap_keeps_an_invalid_move_open_like_ok() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
