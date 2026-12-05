@@ -231,29 +231,13 @@ fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Optio
     let gap = 0.5 * (joint.gap[0] + joint.gap[1]).abs();
     let reach = gap + tol;
     let mut tries = vec![middle];
-    if let Some(side) = (b - a).cross(Vec3::from(joint.air)).normalized() {
+    if let Some(side) = solidcraft_feature_weld::run::across(joint.path, joint.air).map(Vec3::from) {
         tries.extend([middle + side * gap, middle - side * gap]);
     }
     tries.into_iter().find_map(|p| {
         let dropped = part.point_lies_on_face(face, p, reach).ok()??;
         part.point_lies_on_face(face, dropped, tol).ok()?.map(Into::into)
     })
-}
-
-/// Where `piece`'s ends lie along `run`, as fractions of its length from its start; None when it
-/// is the whole run (within `tol`), or the run has no length.
-fn fractions(run: [[f64; 3]; 2], piece: [[f64; 3]; 2], tol: f64) -> Option<[f64; 2]> {
-    let start = Vec3::from(run[0]);
-    let d = Vec3::from(run[1]) - start;
-    let len2 = d.len2();
-    if !(len2.is_finite() && len2 > 0.0) {
-        return None;
-    }
-    let t = |p: [f64; 3]| ((Vec3::from(p) - start).dot(d) / len2).clamp(0.0, 1.0);
-    let (s, e) = (t(piece[0]), t(piece[1]));
-    let [s, e] = if s <= e { [s, e] } else { [e, s] };
-    let slack = tol / len2.sqrt();
-    (s > slack || e < 1.0 - slack).then_some([s, e]).filter(|[s, e]| s < e)
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
@@ -322,7 +306,7 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
                     pieces = kept;
                 }
                 for (path, gap) in pieces {
-                    let stretch = fractions(joint.path, path, tol);
+                    let stretch = solidcraft_feature_weld::run::fractions(joint.path, path, tol);
                     out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path, gap, ..joint.clone() }, stretch });
                 }
             }
