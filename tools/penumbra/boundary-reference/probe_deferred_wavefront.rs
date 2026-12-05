@@ -41,7 +41,9 @@ fn main() -> Result<()> {
     let mut input = input.lock();
     let output = std::io::stdout();
     let mut output = output.lock();
-    let glass = std::env::args().nth(1).as_deref() == Some("--glass");
+    let run_mode = std::env::args().nth(1);
+    let retained = run_mode.as_deref() == Some("--retained-glass-shade");
+    let glass = retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
     input.read_exact(&mut camera_bytes)?;
     let width = word(&camera_bytes, 112);
@@ -104,7 +106,15 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>()
             .join("\n");
         (
-            base.replace(classify, "if glass_wait(i,ray,h) { return; }"),
+            base.replace(classify, "if glass_wait(i,ray,h) { return; }")
+                .replace(
+                    "// PENUMBRA_DEFERRED_GLASS_ATTENUATION",
+                    "w *= deferred_exit_attenuation(i,ray.state.y,ray.medium.xyz);",
+                )
+                .replace(
+                    "// PENUMBRA_DEFERRED_GLASS_ANCHOR",
+                    "origin = deferred_exit_anchor(i,ray.state.y,origin);",
+                ),
             interval + "\n" + include_str!("deferred_glass_wavefront.wgsl"),
         )
     } else {
@@ -189,13 +199,26 @@ fn main() -> Result<()> {
             usage,
         })
     };
-    let mut ctl = vec![0; if glass { 144 } else { 48 }];
+    let mut ctl = vec![0; if glass { 368 } else { 48 }];
     ctl[..8].copy_from_slice(&flags);
     let camera = create(&camera_bytes, B::UNIFORM);
     let triangles = create(&geometry, B::STORAGE);
     let nodes = create(&tree, B::STORAGE);
-    let paths = create(&[0; 352], B::STORAGE | B::COPY_SRC);
-    let q0 = create(&[0; 12], B::STORAGE | B::COPY_DST);
+    let mut path_data = [0; 352];
+    let mut incoming = [0; 12];
+    if retained {
+        // Private input is submitted only after independent exact CPU replay
+        // over all geometry. The compact textureless fixture shades the
+        // actual retained facets; it is not a full scene traversal.
+        input.read_exact(&mut ctl)?;
+        input.read_exact(&mut path_data)?;
+        let paths = word(&ctl, 4);
+        assert!(paths == 1 || paths == 2);
+        incoming[..4].copy_from_slice(&paths.to_le_bytes());
+        incoming[8..].copy_from_slice(&1u32.to_le_bytes());
+    }
+    let paths = create(&path_data, B::STORAGE | B::COPY_SRC);
+    let q0 = create(&incoming, B::STORAGE | B::COPY_DST);
     let q1 = create(&[0; 12], B::STORAGE | B::COPY_DST);
     let film = create(&[0; 32], B::STORAGE | B::COPY_SRC);
     let lights = create(&[0; 9744], B::UNIFORM);
@@ -230,6 +253,21 @@ fn main() -> Result<()> {
         }
         queue.submit([encoder.finish()]);
     };
+    if retained {
+        let count = word(&ctl, 4) as usize;
+        let size = (176 * count) as u64;
+        dispatch(&even, &[&resume]);
+        let result = readback(&device, &queue, &deferred, 80)?;
+        output.write_all(&result)?;
+        output.write_all(&readback(&device, &queue, &paths, size)?)?;
+        if (0..count).any(|i| word(&result, 16 + 32 * i) != 2) {
+            return Ok(());
+        }
+        dispatch(&even, &[&shade]);
+        output.write_all(&readback(&device, &queue, &paths, size)?)?;
+        output.write_all(&readback(&device, &queue, &deferred, 368)?[336..])?;
+        return Ok(());
+    }
     if glass {
         let capacity = word(&flags, 0);
         assert!(capacity == 1 || capacity == 2);
@@ -239,7 +277,7 @@ fn main() -> Result<()> {
             ctl.fill(0);
             ctl[..4].copy_from_slice(&epoch);
             ctl[4..8].copy_from_slice(&capacity.to_le_bytes());
-            queue.write_buffer(&deferred, 0, &ctl);
+            queue.write_buffer(&deferred, 0, &ctl[..336]);
             let (bind, outgoing) = if bounce % 2 == 0 {
                 (&even, &q1)
             } else {
@@ -251,13 +289,16 @@ fn main() -> Result<()> {
             let waiting = [16, 48].map(|i| word(&receipt, i) == 1);
             output.write_all(&receipt)?;
             output.write_all(&readback(&device, &queue, &paths, 352)?)?;
+            if bounce == 2 {
+                output.write_all(&readback(&device, &queue, &deferred, 368)?[336..])?;
+            }
             output.flush()?;
             if word(&receipt, 8) != 0 {
                 output.write_all(&readback(&device, &queue, &film, 32)?)?;
                 return Ok(());
             }
             if waiting.iter().any(|&active| active) {
-                let mut answers = [0; 64];
+                let mut answers = [0; 256];
                 input.read_exact(&mut answers)?;
                 queue.write_buffer(&deferred, 80, &answers);
                 dispatch(bind, &[&resume]);

@@ -15,10 +15,13 @@ PATH_BYTES = 176
 SIGMA_D = (0.25, 0.5, 1.0)
 
 
-def scene(depth, *, reverse=False):
+def scene(depth, *, reverse=False, oblique=False):
     camera, _, _, _ = fixture(-1.0, False, True)
     camera = bytearray(camera)
     struct.pack_into("<4f", camera, 0, 0, .5, 0, 0)
+    if oblique:
+        struct.pack_into("<4f",camera,0,-0.125,.5,0,0)
+        struct.pack_into("<4f",camera,48,-0.6,0,0.8,0)
     struct.pack_into("<I", camera, 120, 804)
     struct.pack_into("<4I", camera, 128, 1, 0, 1, 0)
     struct.pack_into("<4f", camera, 160, -4, -4, -1-depth, 1)
@@ -76,10 +79,21 @@ def read_exact(pipe,n):
     return data
 
 
-def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacity=2):
-    camera, geometry, tree = scene(depth,reverse=reverse)
+def encode_owned_exit(positive, *, epoch, sample, pixel, source_slot, hit_slot):
+    """Trusted host's split reply; keys name slots in this exact upload."""
+    origin, hit, travel = positive.origin, positive.endpoint, positive.travel
+    vectors = (
+        (*origin.hi, travel.lo[0]), (*origin.lo, travel.radius[0]),
+        (*origin.radius, 0), (*hit.hi, 0), (*hit.lo, 0), (*hit.radius, 0),
+    )
+    return (struct.pack("<4I f I f I",epoch,sample,pixel,source_slot,
+                        positive.owner,hit_slot,float(travel.hi[0]),1)
+            + struct.pack("<24f",*(v for row in vectors for v in row)))
+
+def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacity=2, oblique=False):
+    camera, geometry, tree = scene(depth,reverse=reverse,oblique=oblique)
     snapshot = CertifiedBvh(geometry, tree)
-    incident_rays, entries = [], []
+    incident_rays, entries, receipts = [], [], []
     count = 0
     payload = (camera + struct.pack("<2I",len(geometry)//144,len(tree)//32)
                + geometry + tree + struct.pack("<2I",capacity,0))
@@ -107,26 +121,26 @@ def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacit
                     assert event is not None and event.kind == "glass-entry"
                     assert len(event.hits) == 1
                     assert struct.unpack_from("<I",path,148)[0] == event.hits[0].triangle.primitive
-                    assert struct.unpack_from("<f",path,76)[0] == float(event.hits[0].t)
+                    test_distance = struct.unpack_from("<f",path,76)[0]
+                    assert abs(test_distance - float(event.hits[0].t)) < 2e-6
                     incident_rays.append(incident)
                     entries.append(event)
             if bounce == 1:
-                answers = bytearray(64)
+                answers = bytearray(256)
                 for i,path in enumerate(paths):
                     current = path_ray(path)
                     owner = struct.unpack_from("<f",path,172)[0]
-                    assert owner == 1 and current.origin == entries[i].point, (i, owner, current, entries[i].point)
+                    assert owner == 1, (i, owner)
                     source_slot = entries[i].hits[0].triangle.primitive
-                    # Reprove over all packed geometry with the real retained
-                    # camera direction and post-shade direction. The native
-                    # slot is a cross-check, not authority to consume zero.
                     prefix = [Step((source_slot,), "transmit", current.direction)]
                     exit_proof = certify_owned_exit(snapshot,incident_rays[i],prefix,current,owner)
-                    travel = exit_proof.exact_legacy_distance()
-                    assert Fraction(travel) == Fraction(depth)
-                    # Verify the scalar WGSL reconstruction on this exact
-                    # axis-aligned fixture, not just its provenance.
-                    assert current.at(Fraction(travel)) == exit_proof.endpoint.hi
+                    travel = Fraction(depth) / abs(current.direction[2])
+                    lo,hi = exit_proof.travel.enclose()[0]
+                    assert lo <= travel <= hi
+                    if not oblique:
+                        assert exit_proof.native_origin_matches
+                        assert Fraction(exit_proof.exact_legacy_distance()) == travel
+                    receipts.append(exit_proof)
                     if i not in active:
                         assert struct.unpack_from("<I",path,148)[0] == exit_proof.primitive
                         continue
@@ -134,15 +148,25 @@ def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacit
                     assert (state, epoch, sample, pixel, reason) == (1,9001,9,26+i,1)
                     assert source == exit_proof.source
                     assert owner_bits == struct.unpack("<I",struct.pack("<f",owner))[0]
-                    struct.pack_into("<6IfI",answers,i*32,epoch,sample,pixel,source,owner_bits,
-                                     exit_proof.primitive,travel,1)
+                    at = i*128
+                    answers[at:at+128] = encode_owned_exit(
+                        exit_proof,epoch=epoch,sample=sample,pixel=pixel,
+                        source_slot=source,hit_slot=exit_proof.primitive)
                 if active:
                     if corrupt == "stale-second":
-                        struct.pack_into("<I",answers,32,9000)
+                        struct.pack_into("<I",answers,128,9000)
                     elif corrupt == "source-second":
-                        struct.pack_into("<I",answers,44,0xffffffff)
+                        struct.pack_into("<I",answers,140,0xffffffff)
+                    elif corrupt == "travel-second":
+                        # Syntactically valid and topologically right index.
+                        # Reject because it cannot reach the promised endpoint.
+                        struct.pack_into("<f",answers,128+24,.125)
+                    elif corrupt == "off-plane":
+                        struct.pack_into("<f",answers,128+80+8,-1.25)
+                    elif corrupt == "inflated-radius":
+                        struct.pack_into("<f",answers,128+112+8,.125)
                     elif corrupt == "crossed":
-                        answers[:] = answers[32:] + answers[:32]
+                        answers[:] = answers[128:] + answers[:128]
                     p.stdin.write(answers)
                     p.stdin.flush()
                     reply = read_exact(p.stdout,80)
@@ -155,14 +179,26 @@ def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacit
                     assert [struct.unpack_from("<I",reply,i)[0] for i in (16,48)] == [2,2]
                     count += len(active)
             if bounce == 2:
-                for path in paths:
+                carry = read_exact(p.stdout,32)
+                for i,path in enumerate(paths):
                     assert struct.unpack_from("<f",path,172)[0] == 0
                     assert struct.unpack_from("<I",path,148)[0] == 0xffffffff
                     assert struct.unpack_from("<I",path,156)[0] == 0
+                    if expect_pause:
+                        hit = receipts[i].endpoint
+                        assert struct.unpack_from("<3f",path,0) == hit.hi
+                        assert struct.unpack_from("<3f",path,128) == hit.lo
+                        assert struct.unpack_from("<3f",carry,16*i) == hit.radius
+                        if oblique:
+                            assert any(hit.lo) and any(hit.radius)
+                            assert not receipts[i].native_origin_matches
         data = read_exact(p.stdout,32)
         assert not p.communicate(timeout=50)[0] and p.returncode == 0
     values = struct.unpack("<8f",data)
-    ideal = (*map(lambda v: math.exp(-v), SIGMA_D), 1.0) * 2
+    ideal = []
+    for proof in receipts:
+        t = sum((proof.travel.hi[0],proof.travel.lo[0])) / depth
+        ideal.extend([*(math.exp(-v*t) for v in SIGMA_D),1.0])
     assert max(map(lambda x: abs(x[0]-x[1]),zip(values,ideal,strict=True))) < 3e-6, values
     return count, data
 
@@ -176,9 +212,12 @@ if __name__ == "__main__":
     assert paused == 2
     assert run(exe,narrow,expect_pause=True,reverse=True) == (2,exact)
     assert normal == exact
-    for error in ("stale-second","source-second","crossed"):
+    oblique_count, oblique_linear = run(exe,narrow,expect_pause=True,oblique=True)
+    assert oblique_count == 2 and oblique_linear != exact
+    assert run(exe,narrow,expect_pause=True,oblique=True,reverse=True) == (2,oblique_linear)
+    for error in ("stale-second","source-second","travel-second","off-plane","inflated-radius","crossed"):
         run(exe,narrow,expect_pause=True,corrupt=error)
     run(exe,narrow,expect_pause=True,capacity=1)
     print("Two automatic inside-glass deferrals reached native exit/shade. "
           "Linear RGB/alpha match thick glass bitwise; reversed packing matches; "
-          "three invalid batches and an overflow never shaded or accumulated.")
+          "six invalid batches and an overflow never shaded or accumulated.")

@@ -1288,3 +1288,30 @@ by split binary32 high/low words plus a residual no larger than
 was sent down the scalar test lane as if its origin were exactly owned.
 The absence of exact anchor transport and mixed contact shading in the
 production dispatcher still blocks a full Opus V render.
+
+### Compensated continuation through actual smooth glass shade
+
+The bounded probe can now upload the CPU-proved source and exit as
+high/low pairs with a canonical outward remainder, plus split physical
+travel. The GPU checks the offered endpoint against the ray and both
+loaded planes. A bad second-slot distance, an off-plane endpoint or an
+inflated enclosure cannot shade the first slot. The frame-level overflow
+rule is unchanged. For accepted exits, Beer uses the high and signed low
+travel terms, and the next origin is the certified exit rather than a
+newly rounded reconstruction. A per-path experimental sidecar retains the
+outward residual across clearing the completed bounce's reply. Oblique
+non-dyadic controls preserve all three components into the next bounce;
+both Radeon and software Vulkan results were checked.
+
+The 21 captured real Opus V glass exits were each proved by exact CPU
+replay over the complete retained BVH and then fed to native Radeon
+shade using their actual incident directions and packed source/exit
+facets. The compact shade replay preserved every high word, low word and
+outward residual; it took 11 transmission and 10 reflection branches
+with its diagnostic RNG. Maximum per-channel weight discrepancy from an
+independent Beer and scalar transmission control was 2.16e-7. The
+diagnostic does not claim that those are the original stochastic branch
+choices, or that its compact GPU upload traverses Opus interference.
+Further work must bind an immutable source history and full conservative
+candidate enumeration to the production GPU dispatch and preserve the
+enclosure for all subsequent scattering and contact cases.

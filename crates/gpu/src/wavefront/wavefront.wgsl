@@ -1225,7 +1225,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let n_glass=select(glass.w,optics[camera_band(i)],optics.x!=optics.z);
         let ni=select(n_glass,1.0,entering);
         let nt=select(1.0,n_glass,entering);
-        let w=ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w);
+        var w=ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w);
+        // PENUMBRA_DEFERRED_GLASS_ATTENUATION
         var rng=ray.state.x;
         var direction=vec3(0.0);
         var weight=0.0;
@@ -1272,7 +1273,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             var delta=ray.hit.xyz-p0;
             delta[k]=0.0;
             delta[k]=-dot(delta,n0)/n0[k];
-            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
+            var origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
+            // PENUMBRA_DEFERRED_GLASS_ANCHOR
             ray.o=vec4(origin.hi,ray.o.w);
             ray.transport_low=vec4(origin.lo,0.0);
         } else {

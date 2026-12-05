@@ -369,3 +369,30 @@ to the native source origin. The CPU can enclose those anchors with split
 words and an explicit residual. The remaining production gate is to carry
 that bound through native rays and shade, not to round or silently widen
 it. This block does not qualify the 8K image.
+
+## Ten-lane re-audit: production gates versus finished controls
+
+"Verified" below means a particular check is complete. It does not mark
+the corresponding renderer feature complete in the desktop product.
+
+| Priority | What is verified now | Pending / improvement to make |
+|---|---|---|
+| 1. Carry exact continuations | Experimental glass re-entry can send source, travel and exit as high/low words plus an outward residual; the real shade stage uses the certified anchor instead of its rounded reconstruction, and Beer uses the signed travel correction. Both normal and oblique synthetic controls exercise re-entry. | Carry the enclosure across subsequent production bounces without losing it at the next trace. Handle reflection, secondary source ownership, and opaque/medium contacts in the production dispatcher. |
+| 2. Prove the first event | Regression shows that a valid nominal exit can hide an earlier positive candidate. Exact BVH replay does not rely on the nominated face. | The native fast path must conservatively enumerate or defer possible earlier contenders, including same-source positive travel and exact tie groups. |
+| 3. Atomic, owned replies | Malformed batches, stale scopes and overflow refuse before recording a partial frame. GPU cross-checks the split endpoint against the ray and its two planes. | Preserve job, scene, camera, sample, bounce and attempt identity through the production readback, and keep the CPU certificate authoritative; local GPU plausibility checks are not a first-event proof. |
+| 4. 8K region qualification | The region wrapper no longer lets a returned manifest directory appoint its own authority; independent pin, provenance and lossless evidence gates tested. | Execute all nine previously failing regions and independent controls on one build with authentic timings and receipts. Regional success alone does not authorize full export. |
+| 5. Tiled Final and memory | Audited the production estimator and the buffer release order. 8K 2× reuses the 1× EXR size but raises tile residency; a dense 1.25M case can exceed both the host cap and GPU binding envelope. | Separate render, independent decode and denoise leases or verify the file in bounded chunks; instrument actual dense-Opus allocations. Refusal must not look like a CPU/GPU hang. |
+| 6. Desktop Final and saved shots | Desktop still exposes the manual standard experimental host. Saved denoise or clamp is either applied or explicitly refused; it must not be stripped. | Register tiled Final safely, prove engine/profile routing and save/reopen, then validate fallback and rollback before any default change. |
+| 7. Interactive Quick | The checkpoint model now accepts no intermediate frame at 1–3 SPP and waits for the real completion; it refuses stale jobs/size mismatches and honors cancellation. | Wire this policy into the real desktop rather than treating a sparse preview checkpoint as failure. Validate edits, busy/restart, and preset framing in a mouse-driven session. |
+| 8. Curved glass and lights | The synthetic curved first-through path classifies blockers on the real bent segments, not the straight source chord. Finite rectangle power closes under blocking. | Qualification still needs original Opus rotor/curved emitters, physically calibrated metal contacts and scene-time animation. |
+| 9. PBR, weathering and HDRI | The atlas now checks linear-light color vs scalar roughness and normal-map filtering. Saved library fixtures exercised PLA relief, rubber and paint/clearcoat; oak end grain is still a proxy. | Qualify the actual catalog in a reopened SolidCraft project, including map ownership, legal photo-scale wood, FDM orientation and native HDRI controls. |
+| 10. Animation and delivery | A native-delivery manifest gate distinguishes the full still from the 1,440-frame video and requires 1,434 within-shot temporal checks, raw masters, alpha retention and proven derivatives. | Render the authored scene, run authentic independent temporal/edge scoring, and deliver actual images. Draft, not merged and not enabled by default. |
+
+The 21 previously non-representable Opus V exits now also have a **native
+Radeon shade replay**: exact CPU full-inventory proof, real packed source
+and exit facets and recorded incident directions in a compact GPU
+diagnostic. Both corrected position words and the remainder survive; 11
+transmission and 10 reflection branches (diagnostic RNG) agree with the
+Beer and scalar transport reference within 2.16e-7 per channel. This
+finishes the isolated shade contract, not production GPU traversal or the
+whole Opus scene.
