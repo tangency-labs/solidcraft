@@ -120,7 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REACH_CONTRACT)
         .output(output_schema_for::<ReachResult>)
         .params(
-        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other; from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; reason: why nothing can move",
+        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; reason: why nothing can move",
     ),
     CommandSpec::new("joint.motion_link", "Motion Link", crate::checked!("joint.motion_link", motion_link)).begins_edit()
         .at("SOLID", "ASSEMBLE")
@@ -2576,7 +2576,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     if !from.is_empty() && s.doc.assembly.contact_enabled {
         return Err(bad(cmd, "`from` can't be used with contact sets on: the move to it isn't checked for contact"));
     }
-    let seeded: BTreeSet<u64> = from.iter().map(|(id, _)| *id).collect();
+    let mut seeded: BTreeSet<u64> = from.iter().map(|(id, _)| *id).collect();
     if !from.is_empty() {
         let doc = s.doc_mut();
         for (id, q) in from {
@@ -2586,7 +2586,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let st = s.model.state();
-    let r = joints::reach(&s.doc, &st, &joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone() });
+    let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone() };
+    let r = joints::reach(&s.doc, &st, &asked);
     let mut stopped_by_contact = None;
     let reached = match &r {
         // Only a reach that moves something touches the design (and so adds an undo step).
@@ -2619,6 +2620,10 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(_) => joints::Reached::default(),
     };
+    // (Not while an axis is turned as well: each joint would trade the point against the turn.)
+    if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
+        seeded.extend(reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true)));
+    }
     // Loops closed again from there, and where it ended up.
     let sol = resolve_uncaptured(s, response_analysis(p));
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
@@ -2651,7 +2656,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let name = |id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id);
     // As joint.list gives them: with what motion links set.
     let effective = active_joint_values(&s.doc);
-    // The joints the reach moved, and those `from` set elsewhere first.
+    // The joints the reach moved, those `from` set elsewhere first, and any more that went on past a
+    // contact.
     let values = reached
         .values
         .keys()
@@ -2694,6 +2700,88 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     reply(cmd, result)
+}
+
+/// After a contact stopped a reach: the joints of its chain that leave the two touching parts where
+/// they are go on toward the point, together. The reach moved every joint along one path and the
+/// contact stopped them all, so a part beyond the contact froze with it: a slide carried by a slide
+/// that a block stops, a handle on a linkage that has reached its stop. They are driven with contact
+/// as the first reach was, and a move that leaves the point further away, or that cannot be checked
+/// for contact, is not taken. `frame`: a frame of a drag, solved at a frame's effort. Returns the
+/// joints that went on.
+fn reach_on_past_a_contact(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, reached: &joints::Reached, frame: bool) -> Vec<u64> {
+    let miss = |s: &Session| {
+        let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
+        solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point).dist(asked.to)
+    };
+    // Where every copy of the two is, with all that is inside it: a set may hold a subassembly, and a
+    // joint inside it moves part of what touches.
+    let touching: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.name == stop.a || o.name == stop.b).map(|o| o.id).collect();
+    let stands = |s: &Session| -> Vec<solidcraft_doc::Mat> {
+        s.doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
+    };
+    let reach = |s: &Session, joints: BTreeSet<u64>, frame: bool| {
+        let r = joints::Reach {
+            occurrence: asked.occurrence,
+            point: asked.point,
+            to: asked.to,
+            axis: None,
+            joints: Some(joints),
+            path: asked.path.clone(),
+        };
+        let found = if frame {
+            joints::reach_frame(&s.doc, &s.model.state(), &r, &mut joints::FrameCarry::default())
+        } else {
+            joints::reach(&s.doc, &s.model.state(), &r)
+        };
+        found.map(|found| found.values).unwrap_or_default()
+    };
+    resolve_uncaptured(s, joints::Analysis::Placement);
+    let before = stands(s);
+    let (mut free, mut tried) = (BTreeSet::new(), BTreeSet::new());
+    for joint in reached.values.keys().copied() {
+        // (One that followed another's move, in a closed loop, moves what that one does.)
+        if tried.contains(&joint) {
+            continue;
+        }
+        let alone = reach(s, BTreeSet::from([joint]), true);
+        tried.extend(alone.keys().copied());
+        let mut there = s.scratch();
+        set_values(&mut there, &alone);
+        resolve_uncaptured(&mut there, joints::Analysis::Placement);
+        let after = stands(&there);
+        let still = before.len() == after.len()
+            && before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
+        if still && !alone.is_empty() {
+            free.insert(joint);
+        }
+    }
+    if free.is_empty() {
+        return Vec::new();
+    }
+    let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame).into_iter().collect();
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let (from, was) = (miss(s), s.doc.clone());
+    let driven = super::motion::drive_with_contact(s, &want, &BTreeSet::new());
+    resolve_uncaptured(s, joints::Analysis::Placement);
+    if driven.is_err() || miss(s) > from + joints::REACH_TOL {
+        // Back to the whole design as it was, which the drive before found clear.
+        s.doc = was;
+        s.doc_mut();
+        return Vec::new();
+    }
+    want.into_iter().map(|(joint, _)| joint).collect()
+}
+
+/// Stores `values` in the joints they are of, unsolved.
+fn set_values(s: &mut Session, values: &BTreeMap<u64, Vec<f64>>) {
+    for j in &mut s.doc_mut().assembly.joints {
+        if let Some(q) = values.get(&j.id) {
+            j.values.clone_from(q);
+        }
+    }
 }
 
 /// One of `joint.reach`'s `from`: a joint and the values it starts from (joint.list's units),
