@@ -8,8 +8,6 @@
 //!   leader, a reference part's edge, hatching) are narrow. A hidden line is dashed, 12 line widths
 //!   on and 3 off.
 
-use crate::drawing_sheet::{PaperSize, SheetSize};
-
 /// A line group, named by its wide line's width, and saved by it as text: `"0.25"` to `"2"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum LineGroup {
@@ -44,37 +42,8 @@ impl LineGroup {
     /// The group a drawing's lines are in until it chooses one.
     pub const DEFAULT: LineGroup = LineGroup::Mm0_5;
 
-    /// The default group for ASME/US drawings (ASME Y14.2-2014 §3.1 recommends ~0.6 mm wide /
-    /// ~0.3 mm thin metric, and 0.032 / 0.016 in inch): ISO 128 group `0.7` (0.7 / 0.35 mm).
-    pub const ASME_DEFAULT: LineGroup = LineGroup::Mm0_7;
-
     /// The names a group is saved and asked for by, smallest first.
     pub const NAMES: [&'static str; 7] = ["0.25", "0.35", "0.5", "0.7", "1", "1.4", "2"];
-
-    /// The default line group for a sheet of `size`: [`Self::ASME_DEFAULT`] (`0.7`) for ASME/US
-    /// standard paper sizes, and [`Self::DEFAULT`] (`0.5`) for ISO 216 A-series and custom sheets.
-    pub const fn default_for(size: SheetSize) -> LineGroup {
-        match size {
-            SheetSize::Standard(
-                PaperSize::Letter
-                | PaperSize::Legal
-                | PaperSize::AnsiA
-                | PaperSize::AnsiB
-                | PaperSize::AnsiC
-                | PaperSize::AnsiD
-                | PaperSize::AnsiE
-                | PaperSize::AnsiF
-                | PaperSize::ArchA
-                | PaperSize::ArchB
-                | PaperSize::ArchC
-                | PaperSize::ArchD
-                | PaperSize::ArchE
-                | PaperSize::ArchE1,
-            ) => LineGroup::ASME_DEFAULT,
-            SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5)
-            | SheetSize::Custom { .. } => LineGroup::DEFAULT,
-        }
-    }
 
     /// Its wide and narrow lines' widths, in millimetres.
     const fn widths_mm(self) -> (f64, f64) {

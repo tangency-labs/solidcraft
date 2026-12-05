@@ -745,58 +745,16 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
-/// ASME/US standard paper sizes default to ISO 128 line group `0.7` (0.7 / 0.35 mm, ASME
-/// Y14.2-2014 §3.1 recommends ~0.6 mm thick / ~0.3 mm thin metric and 0.032 / 0.016 in inch),
-/// while ISO sheets stay on `0.5`, explicit `line_group` choices always win, and custom saved
-/// templates keep their own line group.
+/// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
 #[test]
-fn asme_paper_defaults_to_line_group_0_7_and_keeps_explicit_choices() {
-    use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet};
-
-    // ASME/US standard sheets default to 0.7 (0.70 / 0.35 mm), including when a built-in template
-    // is named alongside `first_sheet_paper` (as the UI's Blank Sheet flow does).
-    for params in [
-        json!({"first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}}),
-        json!({"first_sheet_paper": {"size": {"standard": "letter"}, "orientation": "landscape"}}),
-        json!({"template": "iso-a3-part", "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}}),
-    ] {
-        let mut s = design();
-        let made = run(&mut s, "drawing.create", params.clone());
-        assert_eq!(made["line_group"], "0.7", "{params}");
-    }
-
-    // ISO paper and custom paper stay on 0.5; an explicit `line_group` always wins on ASME paper.
-    for (params, want) in [
-        (json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape"}}), "0.5"),
-        (json!({"first_sheet_paper": {"size": {"custom": {"sides_mm": [300.0, 200.0]}}}}), "0.5"),
-        (json!({"first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}, "line_group": "0.5"}), "0.5"),
-    ] {
-        let mut s = design();
-        let made = run(&mut s, "drawing.create", params.clone());
-        assert_eq!(made["line_group"], want, "{params}");
-    }
-
-    // A saved user template keeps its own line group even when `first_sheet_paper` is overridden.
-    let folder = Folder::new("asme-template-line-group");
-    let path = folder.path("shop.scdwg");
-    let mut s = design();
-    run(&mut s, "drawing.create", json!({"line_group": "0.35"}));
-    run(&mut s, "drawing.template.save", json!({"path": path}));
-    let mut from_file = design();
-    let made = run(
-        &mut from_file,
-        "drawing.create",
-        json!({"template": path, "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}}),
-    );
-    assert_eq!(made["line_group"], "0.35");
-
-    // `Drawing::new` itself picks 0.7 for ASME/US paper and 0.5 for ISO paper.
-    let mut ids = IdSource::seeded(1);
-    let ansi =
-        Drawing::new("ANSI", "en", "Sheet 1", Sheet::standard(PaperSize::AnsiB, Orientation::Landscape), None, &BTreeSet::new(), &mut ids).unwrap();
-    let iso = Drawing::new("ISO", "en", "Sheet 1", Sheet::standard(PaperSize::A3, Orientation::Landscape), None, &BTreeSet::new(), &mut ids).unwrap();
-    assert_eq!(ansi.line_group, LineGroup::Mm0_7);
-    assert_eq!(iso.line_group, LineGroup::Mm0_5);
+fn ansi_paper_keeps_the_template_line_group() {
+    let mut params = json!({
+        "template": "iso-a3-part",
+        "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+    });
+    assert_eq!(run(&mut design(), "drawing.create", params.clone())["line_group"], "0.5");
+    params["line_group"] = json!("0.7");
+    assert_eq!(run(&mut design(), "drawing.create", params)["line_group"], "0.7");
 }
 
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";

@@ -521,7 +521,7 @@ impl Drawing {
             updates: Updates::default(),
             language: language.into(),
             font: String::new(),
-            line_group: LineGroup::default_for(paper.size),
+            line_group: LineGroup::DEFAULT,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
