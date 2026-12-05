@@ -533,16 +533,12 @@ pub(crate) struct KeptIndex {
 /// The mesh buffers an index is kept for at most ([`KeptIndex`]).
 const KEPT_INDEX_BYTES: usize = 256 << 20;
 
-/// Whether `a` and `b` hold the same mesh: every buffer an index reads, or a scene's lines do.
+/// Whether `a` and `b` hold the same mesh: every buffer an index reads, or a scene's lines do,
+/// equal element for element. Nothing is measured.
 fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
-    a.positions.len() == b.positions.len()
-        && a.triangles.len() == b.triangles.len()
-        && a.triangles == b.triangles
-        && a.positions == b.positions
-        && a.normals == b.normals
-        && a.tri_face == b.tri_face
-        && a.edges == b.edges
-        && a.edge_faces == b.edge_faces
+    let Mesh { positions: p0, normals: n0, triangles: t0, tri_face: f0, edges: e0, edge_faces: a0, .. } = a;
+    let Mesh { positions: p1, normals: n1, triangles: t1, tri_face: f1, edges: e1, edge_faces: a1, .. } = b;
+    p0.len() == p1.len() && t0.len() == t1.len() && t0 == t1 && p0 == p1 && n0 == n1 && f0 == f1 && e0 == e1 && a0 == a1
 }
 
 impl KeptIndex {
