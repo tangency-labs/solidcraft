@@ -30,6 +30,9 @@ use super::grid_tsv::{read_tsv, write_tsv};
 use super::metrics::TableDensity;
 use super::{Column, Table, table_custom};
 
+/// Fixed-width labels in a grid share the text inset of its built-in cells.
+pub(super) const GRID_CELL: &str = "sc_grid_cell";
+
 /// What a cell holds, which decides how it is drawn, edited and pasted into.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CellKind {
@@ -598,7 +601,7 @@ impl<'a> Grid<'a> {
                 let selected = source.row_selected(source_row);
                 let response = table.row_visible(ui, &table_key, selected, true, |table_row| {
                     for (col, column) in columns.iter().enumerate() {
-                        table_row.cell(|ui| {
+                        table_row.cell_with_info(egui::UiStackInfo::default().with_tag(GRID_CELL), |ui| {
                             let rect = ui.max_rect();
                             if embedded {
                                 solidcraft_ui_registry::publish_rect(&format!("dialog:table:{id}:{key}:cell:{}", column.label), rect);

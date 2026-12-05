@@ -105,6 +105,12 @@
 //!   `SM_ERR_NULL_POINTER` (the fork's tangency-labs/smlib@0dbe681). Upstream's
 //!   blocks negate the direction and reverse the points in different orders; the two
 //!   steps touch disjoint state, so the shared method gives all three the same result.
+//! - **Fix (#26569).** With extension clipping on and the forward pass past its last
+//!   through point, `DoPointIntersection`'s extension
+//!   back from the start is clipped the extension distance past the start. Upstream
+//!   keeps the forward pass's last through parameter, which the reversed curve has
+//!   behind the start, so that extension had only what the forward one left of the
+//!   distance. The forward value is restored after the extension.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps), the
 //!   `SM_ASSERT`s and the point-count warnings (`MSG`).
 
@@ -2141,6 +2147,20 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 Some(id) => v.intersector().point(id)?.curve_parameter,
                 None => 0.0,
             };
+            // Not upstream (#26569): a clipped extension back from the start runs the
+            // extension distance past the start, as the one past the end runs it past the
+            // last through point. Upstream keeps the forward pass's last through parameter,
+            // which the reversed curve (its old end at 0) puts behind the start, so the
+            // extension had only what the forward extension left of the distance: one step
+            // when that one ran the whole distance. A forward pass that never reached its
+            // last through point (the parameter still 0, which `TraceCurve` reads as "not
+            // clipping yet") leaves the extension unclipped, as upstream. The forward pass's
+            // value comes back after the extension, so a later pass on this intersector clips
+            // as before.
+            let forward_last_through = v.intersector().last_through_parameter;
+            if v.intersector().doing_extension_clipping && forward_last_through != 0.0 {
+                v.intersector_mut().last_through_parameter = start_param;
+            }
             if v.intersector().extension_stops_on_closure {
                 let ends = (
                     v.intersector().curve_points.first().copied(),
@@ -2158,6 +2178,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
             v.intersector_mut().extension_closes_at = None;
+            v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;
             if v.intersector().extension_closed {
                 if forward_closed {
