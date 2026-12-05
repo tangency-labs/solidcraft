@@ -258,6 +258,13 @@ pub struct NavPreset {
     /// While the middle button drags, holding one of these buttons too does its mode instead (NX:
     /// middle + right pans, middle + left zooms, #22063). Empty: a second button changes nothing.
     pub chords: &'static [(NavButton, NavMode)],
+    /// A chord's second button let go while the middle button stays down switches the rest of
+    /// that middle drag to this mode, until the second button is pressed again (CATIA: zoom,
+    /// #14589). `None`: letting go goes back to the middle drag's own mode.
+    pub chord_release: Option<NavMode>,
+    /// A middle click (no drag) brings the point under the pointer to the middle of the view,
+    /// which the next orbit then turns about (CATIA, #14589).
+    pub middle_click_centres: bool,
 }
 
 impl NavPreset {
@@ -282,6 +289,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // Public navigation documentation; no product code or assets are used.
     // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
@@ -296,6 +305,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(true),
         bindings: &[bind(Right, NavKeys::CTRL, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "solidworks",
@@ -313,6 +324,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // Public Creo Parametric dynamic-viewing bindings; no product code or assets are used.
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
@@ -326,6 +339,28 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // CATIA V5's mouse (#14589): the middle button alone pans; holding left or right too turns the
+    // view (the chords); letting that button go with the middle one still down zooms for the rest
+    // of the drag (`chord_release`). A middle click centres the view on the point under the
+    // pointer. From public descriptions of CATIA-compatible navigation; no product code or
+    // assets are used.
+    // https://support.ptc.com/help/wnc/r12.1.0.0/en/Windchill_Help_Center/common_thingview/Mouse_Navigation_Modes_CATIA.html
+    NavPreset {
+        id: "catia",
+        label_id: "nav.preset.catia",
+        help: "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centers the view",
+        reverse_zoom: false,
+        // CATIA zooms in by pushing the pointer away, which is the drag up this build already does.
+        reverse_drag_zoom: false,
+        middle_double_click: Some("fit"),
+        right_drag_orbits: None,
+        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+        chord_release: Some(Zoom),
+        middle_click_centres: true,
     },
     NavPreset {
         id: "nx",
@@ -339,6 +374,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(false),
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[(Right, Pan), (Left, Zoom)],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "inventor",
@@ -355,6 +392,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "alias",
@@ -373,6 +412,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Orbit),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "maya",
@@ -389,6 +430,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "blender",
@@ -400,6 +443,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "tinkercad",
@@ -411,6 +456,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Right, NavKeys::SHIFT, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: OPENSCAD_NAV,
@@ -428,6 +475,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
         ],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     // FreeCAD's default CAD navigation scheme: middle drags pan, and with the middle held the
     // left or right button orbits (the wiki's two rotate methods); the right button alone stays
@@ -442,6 +491,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: Some(false),
         bindings: &[bind(Middle, NavKeys::NONE, Pan)],
         chords: &[(Left, Orbit), (Right, Orbit)],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: "hfss",
@@ -455,6 +506,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         // also take a Ctrl+click on geometry, which adds to the selection.
         bindings: &[bind(Left, NavKeys::SHIFT_ALT, Zoom), bind(Left, NavKeys::ALT, Pan)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
     NavPreset {
         id: TOUCHPAD_NAV,
@@ -466,6 +519,8 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
         chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
     },
 ];
 
@@ -488,6 +543,7 @@ impl NavPreset {
 
     pub(crate) fn translated_help(&self) -> &str {
         match self.id {
+            "catia" => tr!("nav.catia.help"),
             "creo" => tr!("nav.creo.help"),
             "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
@@ -959,6 +1015,44 @@ pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// How far the origin planes' squares may be scaled (Preferences › Design › Origin › Origin plane
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
+
+/// The angular step for a touchscreen twist in an axis view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchTwistSnap {
+    /// Rotate continuously.
+    #[serde(rename = "off")]
+    Off,
+    /// Snap in 15-degree steps.
+    #[serde(rename = "15")]
+    Fifteen,
+    /// Snap in 45-degree steps.
+    #[serde(rename = "45")]
+    FortyFive,
+    /// Snap in 90-degree steps, preserving the original default.
+    #[default]
+    #[serde(rename = "90")]
+    Ninety,
+}
+
+impl TouchTwistSnap {
+    pub(crate) fn radians(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Fifteen => Some(std::f64::consts::PI / 12.0),
+            Self::FortyFive => Some(std::f64::consts::FRAC_PI_4),
+            Self::Ninety => Some(std::f64::consts::FRAC_PI_2),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "prefs.touch_twist_snap_off",
+            Self::Fifteen => "prefs.touch_twist_snap_15",
+            Self::FortyFive => "prefs.touch_twist_snap_45",
+            Self::Ninety => "prefs.touch_twist_snap_90",
+        }
+    }
+}
 
 /// What an orbit turns around (Preferences: "Orbit around").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2486,6 +2580,21 @@ pub fn nav_chord(app: &SolveApp, other: NavButton) -> Option<NavMode> {
     nav_preset(&app.preferences.nav).chords.iter().find(|(button, _)| *button == other).map(|(_, mode)| *mode)
 }
 
+/// What the rest of a middle drag does once a chord's second button is let go with the middle
+/// button still down (CATIA: zoom, #14589). None under the same conditions as [`nav_chord`].
+pub fn nav_chord_release(app: &SolveApp) -> Option<NavMode> {
+    if nav_choice(&app.preferences, NavButton::Middle).is_some() {
+        return None;
+    }
+    nav_preset(&app.preferences.nav).chord_release
+}
+
+/// Whether a middle click centres the view on the point under the pointer (CATIA, #14589). Off
+/// when the middle button is mapped to something of the user's own in Preferences.
+pub fn middle_click_centres(app: &SolveApp) -> bool {
+    nav_choice(&app.preferences, NavButton::Middle).is_none() && nav_preset(&app.preferences.nav).middle_click_centres
+}
+
 /// +1, or −1 when horizontal scrolling pans the other way (#2007).
 pub fn pan_sign_x(app: &SolveApp) -> f32 {
     if app.preferences.pan_reverse_x { -1.0 } else { 1.0 }
@@ -3258,6 +3367,8 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
+    // A measured device lists all its keys from the start, also those without a job yet.
+    numbers.extend(crate::space_mouse::known_buttons(&device));
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -7143,6 +7254,20 @@ mod tests {
         assert!(h.widget("Fit, held").is_none(), "only for the button that has one");
     }
 
+    /// A measured device's keys are listed before any is pressed, also those without a job (the
+    /// Enterprise's V1 to V3, the Pro's key 4); an Enterprise through smed shows its commands on
+    /// keys 1–12.
+    #[test]
+    fn a_measured_device_lists_every_key_before_any_is_pressed() {
+        let h = space_mouse_buttons_page("smed 256f:c633", None);
+        for key in ["V1", "V3", "1", "12"] {
+            assert!(h.widget(key).is_some(), "smed: the row {key}");
+        }
+        assert!(h.widget("Create Sketch").is_some(), "key 1's command");
+        let h = space_mouse_buttons_page("hid 046d:c62b", None);
+        assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
+    }
+
     /// The keys that carry a symbol get their own row names, so the padlock key's row ("Lock key") is
     /// not a second "Rotation lock" beside the checkbox it switches: a click on that name still hits
     /// the checkbox.
@@ -8211,6 +8336,46 @@ mod tests {
         h.frames(4);
         assert!(h.widget("Eraser (end or button)").is_some(), "the eraser appears once reported");
         assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+    }
+
+    #[test]
+    fn touch_twist_snap_is_shown_only_when_twist_is_enabled() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+        h.call("ui.prefs", json!({"touch_twist_turns":true}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_some());
+        h.call("ui.prefs", json!({"touch_twist_turns":false}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("prefs:touch_twist_snap").is_none());
+    }
+
+    #[test]
+    fn touch_twist_preference_is_stored_and_reset_on_the_pen_page() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
+        h.call("ui.prefs", json!({"touch_twist_turns": true, "touch_twist_snap": "15"}));
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        let saved = serde_json::to_value(&h.app.preferences).unwrap();
+        let mut legacy = saved.clone();
+        legacy.as_object_mut().unwrap().remove("touch_twist_snap");
+        let legacy: Prefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.touch_twist_snap, TouchTwistSnap::Ninety);
+        let restored: Prefs = serde_json::from_value(saved).unwrap();
+        assert!(restored.touch_twist_turns);
+        assert_eq!(restored.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_NAVIGATION>(&mut h.app);
+        assert!(h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Fifteen);
+        page_defaults::<PAGE_PEN>(&mut h.app);
+        assert!(!h.app.preferences.touch_twist_turns);
+        assert_eq!(h.app.preferences.touch_twist_snap, TouchTwistSnap::Ninety);
     }
 
     #[test]
@@ -12721,6 +12886,29 @@ mod tests {
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Top);
     }
 
+    /// CATIA's preset (#14589): the middle button alone pans, middle + left or right turns the
+    /// view, letting that button go with the middle one still down zooms, and a middle click
+    /// centres the view. A middle button the user mapped in Preferences turns all of it off, as it
+    /// does NX's chords. The drag itself is walked in `navigation.rs`'s tests.
+    #[test]
+    fn the_catia_preset_pans_turns_with_a_second_button_and_zooms_once_it_is_let_go() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        choose_nav_preset(&mut app.preferences, nav_preset("catia"));
+        assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
+        assert_eq!(nav_chord(&app, NavButton::Left), Some(NavMode::Orbit));
+        assert_eq!(nav_chord(&app, NavButton::Right), Some(NavMode::Orbit));
+        assert_eq!(nav_chord_release(&app), Some(NavMode::Zoom));
+        assert!(middle_click_centres(&app));
+        assert_eq!(app.preferences.middle_double_click, "fit");
+        // The user's own middle drag wins over the preset's two-button gestures.
+        app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
+        assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
+        // No other preset zooms on letting a button go, or centres on a middle click.
+        for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
+            assert_eq!((preset.chord_release, preset.middle_click_centres), (None, false), "{}", preset.id);
+        }
+    }
+
     #[test]
     fn navigation_builtin_mappings_paint_the_shared_headerless_card_and_keycaps() {
         for theme in ["light", "dark"] {
@@ -12788,6 +12976,17 @@ mod tests {
                     })
                 };
                 assert!(chord(NavButton::Right, "prefs.gesture_pan") && chord(NavButton::Left, "prefs.gesture_zoom"), "{rows:?}");
+            }
+            // CATIA lists its two-button turns and the tap that zooms (#14589).
+            if preset.id == "catia" {
+                let middle = navigation::button_label(NavButton::Middle);
+                let orbit = solidcraft_ui_text::tr_by_id("prefs.gesture_orbit");
+                for other in [NavButton::Left, NavButton::Right] {
+                    let keys = [middle.clone(), navigation::button_label(other)];
+                    assert!(rows.iter().any(|(k, action)| k == &keys && action == orbit), "{rows:?}");
+                }
+                let tap = [middle, tr!("nav.chord.side").to_owned(), tr!("nav.chord.tap").to_owned()];
+                assert!(rows.iter().any(|(k, action)| k == &tap && action == solidcraft_ui_text::tr_by_id("prefs.gesture_zoom")), "{rows:?}");
             }
             if preset.id == TOUCHPAD_NAV {
                 assert!(rows.iter().any(|(keys, action)| keys == &[solidcraft_ui_text::tr_by_id("prefs.shift").to_owned()]
