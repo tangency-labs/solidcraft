@@ -5541,6 +5541,8 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
                 ));
             }
             let approx_tol_3d = solver.approx_tol_3d;
+            // the wedge's side of each support, along its normal, as the solver traced it
+            let sides = [solver.orientation(0)?, solver.orientation(1)?];
             let surface = crate::blend::fillet_standard_solver::p1::LinearCrossSectionFsg
                 .setback_surface(
                     k,
@@ -5552,6 +5554,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
                     [&sur0, &sur1],
                     [uv1, uv2],
                     chamfer,
+                    sides,
                 )?
                 .ok_or_else(|| {
                     SolidError::surface(OP, crate::error::surface::SurfaceFailure::NetNotCertified)

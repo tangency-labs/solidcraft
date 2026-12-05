@@ -234,6 +234,10 @@ pub struct GnSetbackTrace<'a> {
     pub leader: &'a BSplineCurve,
     /// The solver's stations.
     pub points: &'a [TsectPnt],
+    /// Per support, the side along its normal (`evaluate_normal`) on which the wedge's
+    /// interior lies: the solver's orientations, which its stations' feet and chords are
+    /// checked against. The definition keeps them as its sides.
+    pub sides: [f64; 2],
 }
 
 /// What `Build` makes: the surface, and with a law and `bReplaceRails` the centre line it
@@ -1437,6 +1441,7 @@ impl GnSectionFsg {
             None,
             None,
             None,
+            None,
         )?
         .map(|(s, _)| s)
         .ok_or_else(no_surface_built)
@@ -1469,6 +1474,7 @@ impl GnSectionFsg {
             false,
             [0.0, 0.0],
             false,
+            None,
             None,
             None,
             None,
@@ -1508,6 +1514,7 @@ impl GnSectionFsg {
             replace_rails,
             [radius, radius],
             false,
+            None,
             None,
             None,
             None,
@@ -1554,6 +1561,7 @@ impl GnSectionFsg {
             [radius, radius],
             true,
             law,
+            None,
             None,
             None,
         )?;
@@ -1605,6 +1613,7 @@ impl GnSectionFsg {
             None,
             Some(chamfer),
             None,
+            None,
         )?;
         Ok(built.map(|(s, _)| s))
     }
@@ -1615,7 +1624,10 @@ impl GnSectionFsg {
     /// stations solved from the uv curves (the rails need not be the feet yet: no solver
     /// traces them) and the rails and uv curves replaced by the stations' feet. The leader
     /// is `edge` itself. A support that is itself a blend by its definition is refused (its
-    /// net, not its definition, would be what the certificate encloses).
+    /// net, not its definition, would be what the certificate encloses). `sides`: per
+    /// support, the side along its normal on which the wedge's interior lies (±1), the
+    /// definition's sides, which the proof that the chord leaves each support reads
+    /// ([`super::setback_enclose::prove_setback_feet`]).
     ///
     /// # Errors
     ///
@@ -1631,8 +1643,9 @@ impl GnSectionFsg {
         faces: [&Surface; 2],
         uvs: [&mut BSplineCurve; 2],
         chamfer: ChamferDefinition,
+        sides: [f64; 2],
     ) -> Result<Option<Surface>> {
-        let built = self.setback_chord(k, edge, rails, tol, faces, uvs, chamfer, None)?;
+        let built = self.setback_chord(k, edge, rails, tol, faces, uvs, chamfer, sides, None)?;
         Ok(built.map(|(s, _)| s))
     }
 
@@ -1657,7 +1670,17 @@ impl GnSectionFsg {
         uvs: [&mut BSplineCurve; 2],
         chamfer: ChamferDefinition,
     ) -> Result<Option<Surface>> {
-        let built = self.setback_chord(k, center, rails, tol, faces, uvs, chamfer, Some(trace))?;
+        let built = self.setback_chord(
+            k,
+            center,
+            rails,
+            tol,
+            faces,
+            uvs,
+            chamfer,
+            trace.sides,
+            Some(trace),
+        )?;
         Ok(built.map(|(s, c)| {
             if let Some(c) = c {
                 *center = c;
@@ -1677,6 +1700,7 @@ impl GnSectionFsg {
         faces: [&Surface; 2],
         uvs: [&mut BSplineCurve; 2],
         chamfer: ChamferDefinition,
+        sides: [f64; 2],
         traced: Option<GnSetbackTrace<'_>>,
     ) -> Result<Option<Built>> {
         if self.order != 0 || !chamfer.is_setbacks() {
@@ -1707,6 +1731,7 @@ impl GnSectionFsg {
             None,
             Some(chamfer),
             traced,
+            Some(sides),
         )?;
         let Some((surface, new_center)) = built else {
             return Ok(None);
@@ -1725,7 +1750,9 @@ impl GnSectionFsg {
     /// `radius` (cc08236): the ball's radius where the solver gives it (its offsets'), 0
     /// for as the rails stand off the centre line. Order 1, the ball's exact circle
     /// ([`ArcSection::is_exact_circle`]), is the rational quadratic arc between the rails
-    /// (cc08236).
+    /// (cc08236). `wedge` (#13710, a chamfer of setbacks): each support's side, along its
+    /// normal, of the wedge's interior, taken as the definition's sides; otherwise the sides
+    /// are those of the offset from the first station's foot to the centre line.
     #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
@@ -1741,6 +1768,7 @@ impl GnSectionFsg {
         law_round: Option<&GnLawRound<'_>>,
         chamfer: Option<ChamferDefinition>,
         traced: Option<GnSetbackTrace<'_>>,
+        wedge: Option<[f64; 2]>,
     ) -> Result<Option<Built>> {
         // a ball whose radius varies (the ball's circle only): its law r(t) and the curve
         // whose planes square to it at t hold the ball's centre (the solver's), t the
@@ -1945,14 +1973,16 @@ impl GnSectionFsg {
                 None => 0.0,
             };
             let rl: [&BSplineCurve; 2] = [&*rail1, &*rail2];
+            let wedge_sides = wedge.map_or([None, None], |w| w.map(Some));
             let rows = r
                 .iter_mut()
                 .zip(side.iter_mut())
                 .zip(rl)
                 .zip(uvs.iter())
                 .zip(faces)
-                .zip(radii);
-            for (((((rf, sf), rail), uv), face), radius) in rows {
+                .zip(radii)
+                .zip(wedge_sides);
+            for ((((((rf, sf), rail), uv), face), radius), wedge_side) in rows {
                 let rho = rail.evaluate_point(s_first)?;
                 let w = uv.evaluate_point(s_first)?;
                 let nrm = unit_normal(k, face, Point2::new(w.x, w.y))?;
@@ -1966,7 +1996,14 @@ impl GnSectionFsg {
                 } else {
                     off.length()
                 };
-                *sf = if off.dot(nrm) >= 0.0 { 1.0 } else { -1.0 };
+                // a chamfer of setbacks: the wedge's side it is given (its leader lies on the
+                // support, so the offset would read only the support's curvature there)
+                *sf = match wedge_side {
+                    Some(w) if w < 0.0 => -1.0,
+                    Some(_) => 1.0,
+                    None if off.dot(nrm) >= 0.0 => 1.0,
+                    None => -1.0,
+                };
                 let has_radius = *rf > tol;
                 if !has_radius {
                     // "the ball has no radius at the rails' start"
@@ -3478,6 +3515,11 @@ mod tests {
     /// chamfer of setbacks `d1` on the plate and `d2` on the wall built on it, from rails and uv
     /// curves off its feet (the plate's foot near radius `plate_foot`): the kernel, the
     /// supports, the edge, the rails and uv curves after the build, and what it built.
+    ///
+    /// The wedge's sides: the plate's u runs along x and its v along y, `S_u × S_v` = +z, and
+    /// the wedge is above it (+1); the wall's u runs counter-clockwise round z and its v up z,
+    /// `S_u × S_v` outward, and the wedge lies outside it where the plate's foot is beyond the
+    /// wall (+1), inside it where the foot is toward the axis (-1).
     #[allow(clippy::type_complexity)]
     fn wall_on_plate_setbacks(
         plate_foot: f64,
@@ -3623,6 +3665,7 @@ mod tests {
         .unwrap();
         let chamfer = ChamferDefinition::of_setbacks(ChamferSize::Distances([d1, d2])).unwrap();
         let tol = 1e-4;
+        let sides = [1.0, if plate_foot > wall { 1.0 } else { -1.0 }];
         let mut g = GnSectionFsg::chord();
         let built = g.build_setback_chord(
             &k,
@@ -3632,6 +3675,7 @@ mod tests {
             [&plate, &cylinder],
             [&mut uv1, &mut uv2],
             chamfer,
+            sides,
         );
         if let Ok(Some(_)) = &built {
             assert!(g.certified_bound <= tol, "{}", g.certified_bound);
@@ -3688,6 +3732,7 @@ mod tests {
                 [&plate, &cylinder],
                 [&mut uv1, &mut uv2],
                 offsets,
+                [1.0, 1.0],
             )
             .is_err());
     }

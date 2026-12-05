@@ -3846,6 +3846,8 @@ impl super::p1::LinearCrossSectionFsg {
     /// farther, so no fixed multiple of the setback holds them. A side that cannot be
     /// extended is kept as it is. The rails, uv curves and centre line become the stations'
     /// feet and the leader's points, over s. `None` where a face is not an offset surface.
+    /// `sides`: the solver's orientations, the side along each support's normal on which the
+    /// wedge's interior lies, which the definition keeps as its sides.
     ///
     /// The build runs over increasing s; what a surface generator hands back runs along the
     /// trace, from its first point to its last (`FlushCurve` builds every other generator's
@@ -3875,6 +3877,7 @@ impl super::p1::LinearCrossSectionFsg {
         surfaces: [&Surface; 2],
         uv: [&mut BSplineCurve; 2],
         chamfer: crate::surface::procedural_blend::chamfer::ChamferDefinition,
+        sides: [f64; 2],
     ) -> Result<Option<Surface>> {
         use crate::blend::fillet_section::section::{rolled_on, GnSectionFsg, GnSetbackTrace};
         use crate::nurbs::b_spline_surface::SurfParamType;
@@ -3963,6 +3966,7 @@ impl super::p1::LinearCrossSectionFsg {
             GnSetbackTrace {
                 leader: &cut_leader,
                 points,
+                sides,
             },
             center_line,
             [&mut *rail1, &mut *rail2],

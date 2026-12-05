@@ -29,6 +29,16 @@
 //! for every s, they cross at every station of the span. It is a statement about the tube's
 //! root: it is about the foot where [`first_crossing`] holds for that tube.
 //!
+//! **The chord leaves its supports** ([`chord_leaves`], the gouge condition): the chord from
+//! foot i to foot j leaves support i at its foot on the wedge's side,
+//! `σ_i (P_j − P_i) · (S_u × S_v)(u_i, v_i) > 0`, enclosed over both feet's tubes, `σ_i` the
+//! wedge's side along the B-spline's `S_u × S_v` (the definition's side along the support's
+//! normal, times that normal's sign along `S_u × S_v`). Above 0 for every s it holds over the
+//! span; at or below 0 for every s the chord enters the support at every station (the
+//! chamfer would gouge it). The setback solver checks it at its stations
+//! (`check_chord_leaves_supports`); this proves it between them, where a chord can dip into
+//! its support and come back out within one interval.
+//!
 //! **The first crossing** ([`first_crossing`]). "From the edge" is read as from the edge's
 //! projection P(s) on the support, the nearest point near the edge, enclosed by its own tube
 //! (the edge lies on the support only within the model's tolerance, so the edge point itself
@@ -192,6 +202,14 @@ fn sub(a: V3<Ft>, b: V3<Ft>) -> V3<Ft> {
     }
 }
 
+fn cross(a: V3<Ft>, b: V3<Ft>) -> V3<Ft> {
+    V3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
 fn dot_i(a: V3<Ivl>, b: V3<Ivl>) -> Ivl {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
@@ -206,6 +224,14 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// `x.hi − x.lo` (not rounded: a cell's size only, never a bound).
@@ -767,6 +793,81 @@ pub fn crossing(k: &Kernel, edge: &NurbsCurve, foot: &FootTube, at: Span) -> Res
     } else {
         Proof::NotProved
     })
+}
+
+/// Whether the chord from `foot` (on `face`) to `other`, the other support's foot, leaves
+/// `face` on the wedge's side over the span (module docs): the range over the tubes of
+/// `side (P_j − P_i) · (S_u × S_v)(u_i, v_i)`, `side` (±1) the wedge's side along the
+/// B-spline's `S_u × S_v`. Above 0 for every s, the chord leaves the support at its foot into
+/// the wedge; at or below 0 for every s, it enters the support there (the chamfer would gouge
+/// it). `S_u × S_v` is not normalised: only its sign along the chord matters, and where it
+/// vanishes (a pole) the range holds 0 and nothing is proved.
+///
+/// # Errors
+///
+/// A cancel.
+pub fn chord_leaves(
+    k: &Kernel,
+    face: &Nurbs,
+    foot: &FootTube,
+    other: &FootTube,
+    side: f64,
+    at: Span,
+) -> Result<Proof> {
+    k.check_cancelled(OP)?;
+    let sided = side == 1.0 || side == -1.0;
+    if !(at.valid() && sided && foot.span == at && other.span == at) {
+        return Ok(Proof::NotProved);
+    }
+    let Some(p) = face_models(face, foot.piece, foot.uv, 1)? else {
+        return Ok(Proof::NotProved);
+    };
+    let normal = cross(p.at(1, 0), p.at(0, 1));
+    let g = dot(sub(other.point, foot.point), normal)
+        .scale(Ivl::from(side))
+        .range();
+    Ok(if g.lo > 0.0 {
+        Proof::Holds
+    } else if g.hi <= 0.0 {
+        Proof::Fails
+    } else {
+        Proof::NotProved
+    })
+}
+
+/// The wedge's side of `face` along its B-spline's `S_u × S_v` at `x`: `side`, the side
+/// along `support`'s own normal (the definition's), times the sign that normal makes with
+/// `S_u × S_v` there. `None` where either is not defined or they are not within 60 degrees of
+/// parallel or antiparallel (near a pole: nothing is read there).
+///
+/// # Errors
+///
+/// A cancel.
+fn wedge_side(
+    k: &Kernel,
+    support: &crate::surface::surface::Surface,
+    face: &Nurbs,
+    x: [f64; 2],
+    side: f64,
+) -> Result<Option<f64>> {
+    use crate::nurbs::knots::Side;
+    let Some(n) = proved(support.evaluate_normal(
+        k,
+        crate::math::Point2::new(x[0], x[1]),
+        Side::Left,
+        Side::Left,
+    ))?
+    else {
+        return Ok(None);
+    };
+    let n = [n.x, n.y, n.z];
+    let p = face_at(face, x, 1);
+    let nn = cross3(f64_v(p.at(1, 0)), f64_v(p.at(0, 1)));
+    let lengths = dot3(n, n).sqrt() * dot3(nn, nn).sqrt();
+    let c = dot3(n, nn);
+    let regular = lengths.is_finite() && lengths > 0.0 && c.abs() > 0.5 * lengths;
+    let sided = side == 1.0 || side == -1.0;
+    Ok((regular && sided).then(|| side * c.signum()))
 }
 
 // ---- the first crossing ------------------------------------------------------------------
@@ -1710,7 +1811,10 @@ pub const PROOF_SPANS: usize = 1 << 12;
 /// crosses a knot line of its support, which no tube proves across): each foot enclosed
 /// ([`enclose_foot`], from the definition's seeds), its stations not crossing
 /// ([`crossing`]) and the first crossing of its support's section ([`first_crossing`],
-/// from the edge's projection on the support, [`enclose_projection`]). A span on which a
+/// from the edge's projection on the support, [`enclose_projection`]); then, both feet
+/// proved, the chord leaving each support on the wedge's side at its foot
+/// ([`chord_leaves`], the definition's sides read along each B-spline's `S_u × S_v` at the
+/// span's middle, where the support's normal is within 60 degrees of it). A span on which a
 /// proof decides nothing is halved, within [`PROOF_SPANS`] spans in all. Each span is split
 /// first where the edge's projection on a support crosses one of its knot lines along the
 /// edge, so that the projection meets a line only at a span's end. A definition that is not
@@ -1731,7 +1835,8 @@ pub const PROOF_SPANS: usize = 1 << 12;
 /// # Errors
 ///
 /// `NoRoom(SetbacksCross)` where a foot is proved past the edge's polar line (the asked
-/// chamfer does not fit there); `SectionNotProved(SetbackFeet)` where the proofs do not hold
+/// chamfer does not fit there); `NoRoom(SetbacksChordIntoSupport)` where the chord is proved
+/// to enter a support at its foot over a span; `SectionNotProved(SetbackFeet)` where the proofs do not hold
 /// within the budget; `SectionUnsupported(FaceNotNurbs)` for a support without NURBS data;
 /// a cancel; those of the evaluations.
 pub fn prove_setback_feet(
@@ -1890,7 +1995,15 @@ pub fn prove_setback_feet_reading(
             delta: 0.5 * (hi - lo),
         };
         let mut held = true;
-        for ((face, seed), &setback) in faces.iter().zip(&d.seeds).zip(&setbacks) {
+        // each support's foot over the span, and the wedge's side along its `S_u × S_v`
+        let mut feet: Vec<(FootTube, f64)> = Vec::new();
+        let rows = faces
+            .iter()
+            .zip(&d.seeds)
+            .zip(&setbacks)
+            .zip(pb.supports())
+            .zip(d.sides);
+        for ((((face, seed), &setback), support), side) in rows {
             let w = seed.evaluate_point(at.m)?;
             let x_m = [w.x, w.y];
             // each parameter's piece continued towards the nearer of its ends: a foot that
@@ -2062,6 +2175,32 @@ pub fn prove_setback_feet_reading(
                 held = false;
                 break;
             }
+            let Some(sigma) = wedge_side(k, support, face, x_m, side)? else {
+                held = false;
+                break;
+            };
+            feet.push((foot, sigma));
+        }
+        // the chord leaves each support on the wedge's side at its foot, once both feet are
+        // proved theirs
+        if let (true, [(f0, s0), (f1, s1)]) = (held, feet.as_slice()) {
+            for (face, (foot, other, sigma)) in faces.iter().zip([(f0, f1, s0), (f1, f0, s1)]) {
+                match chord_leaves(k, face, foot, other, *sigma, at)? {
+                    Proof::Fails => {
+                        return Err(SolidError::blend(
+                            OP,
+                            BlendFailure::NoRoom(NoRoomReason::SetbacksChordIntoSupport),
+                        ))
+                    }
+                    Proof::NotProved => {
+                        held = false;
+                        break;
+                    }
+                    Proof::Holds => {}
+                }
+            }
+        } else {
+            held = false;
         }
         if held {
             continue;
@@ -2892,6 +3031,266 @@ mod tests {
             proved += 1;
         }
         assert_eq!(proved, 3, "every span's tubes proved");
+    }
+
+    /// The edge x = 5, y = 0 along z, where a fin (the plane y = 0, x from 0 to 20) stands on
+    /// the cylinder of radius 5 about z, and the fin's `face` as a B-spline.
+    fn fin_on_cylinder(k: &Kernel) -> (Nurbs, Nurbs, NurbsCurve) {
+        let cyl = cylinder(k, -10.0, 20.0, -45.0);
+        let fin = Nurbs::of(
+            &BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, -3.0),
+                Point3::new(20.0, 0.0, -3.0),
+                Point3::new(0.0, 0.0, 3.0),
+                Point3::new(20.0, 0.0, 3.0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(R, 0.0, -2.0),
+            Point3::new(R, 0.0, 2.0),
+        )
+        .unwrap();
+        (cyl, fin, NurbsCurve::of(&line).unwrap())
+    }
+
+    /// The sign of `face`'s `S_u × S_v` at the point `p` of it along `dir`: the wedge's side
+    /// along the B-spline's normal where the wedge lies along `dir` (read off the
+    /// parametrisation, not off the proof).
+    fn side_along(face: &Nurbs, p: [f64; 3], dir: [f64; 3]) -> f64 {
+        let pf = face_at(face, uv_of(face, p), 1);
+        let n = cross3(f64_v(pf.at(1, 0)), f64_v(pf.at(0, 1)));
+        let c = dot3(n, dir);
+        assert!(c.abs() > 0.5 * dot3(n, n).sqrt() * dot3(dir, dir).sqrt());
+        c.signum()
+    }
+
+    /// A chamfer of setbacks between a fin and the cylinder it stands on: the edge x = 5,
+    /// y = 0 on the cylinder of radius 5 about z, the fin the plane y = 0 beyond it (x > 5),
+    /// the wedge the air between the fin and the cylinder counter-clockwise from it. In the
+    /// station's plane (z constant), the fin's foot at setback `d1` is `F_p = (5 + d1, 0, z)`
+    /// and the cylinder's at `d2` is `F_c = 5 (cos θ, sin θ, z / 5)` with the chord from the
+    /// edge `10 sin(θ / 2) = d2`. Along the cylinder's outward normal (the wedge's side),
+    /// `(F_p − F_c) · (cos θ, sin θ, 0) = (5 + d1) cos θ − 5`: the chord leaves the cylinder
+    /// iff `(5 + d1) cos θ > 5`. With `cos θ = 1 − 2 sin²(θ / 2) = 1 − d2² / 50` the threshold
+    /// is `d2* = 10 sqrt(d1 / (2 (5 + d1)))`; at `d1 = 5`, `d2* = 5` (θ* = 60 degrees). At
+    /// `d2 = 4.5`, `cos θ = 0.595` and the margin `10 · 0.595 − 5 = 0.95`: it holds; at
+    /// `d2 = 5.5`, `cos θ = 0.395` and `10 · 0.395 − 5 = −1.05`: it fails at every station.
+    /// On the fin, along +y (the wedge's side), `(F_c − F_p) · (0, 1, 0) = 5 sin θ > 0`: it
+    /// holds at both.
+    #[test]
+    fn a_chord_into_the_cylinder_past_its_tangency_fails() {
+        let k = Kernel::default();
+        let (cyl, fin, edge) = fin_on_cylinder(&k);
+        let at = span_of(&edge, 0.1);
+        let c = edge_at(&edge, at.m).unwrap().unwrap()[0];
+        let d1 = 5.0_f64;
+        // the threshold, in closed form
+        let star = 10.0 * (d1 / (2.0 * (5.0 + d1))).sqrt();
+        assert!((star - 5.0).abs() < 1e-15);
+        let sigma_c = side_along(&cyl, [R, 0.0, c[2]], [1.0, 0.0, 0.0]);
+        let sigma_p = side_along(&fin, [R + 1.0, 0.0, c[2]], [0.0, 1.0, 0.0]);
+        for (d2, want) in [(4.5_f64, Proof::Holds), (5.5, Proof::Fails)] {
+            let theta = 2.0 * det::asin(d2 / 10.0);
+            let cos_t = 1.0 - d2 * d2 / 50.0;
+            assert!((det::cos(theta) - cos_t).abs() < 1e-14);
+            let margin = (5.0 + d1) * cos_t - 5.0;
+            assert_eq!(margin > 0.0, want == Proof::Holds, "{d2}: {margin}");
+            let on_cyl = [R * det::cos(theta), R * det::sin(theta), c[2]];
+            let foot_c = enclose_foot(&k, &cyl, &edge, d2, at, uv_of(&cyl, on_cyl))
+                .unwrap()
+                .unwrap();
+            let foot_p = enclose_foot(&k, &fin, &edge, d1, at, uv_of(&fin, [R + d1, 0.0, c[2]]))
+                .unwrap()
+                .unwrap();
+            for t in [-1.0, 0.0, 1.0] {
+                let z = edge_at(&edge, at.m + at.delta * t).unwrap().unwrap()[0][2];
+                assert!(holds(at_t(foot_c.point, t), [on_cyl[0], on_cyl[1], z]));
+                assert!(holds(at_t(foot_p.point, t), [R + d1, 0.0, z]));
+            }
+            assert_eq!(
+                chord_leaves(&k, &cyl, &foot_c, &foot_p, sigma_c, at).unwrap(),
+                want,
+                "{d2} on the cylinder"
+            );
+            assert_eq!(
+                chord_leaves(&k, &fin, &foot_p, &foot_c, sigma_p, at).unwrap(),
+                Proof::Holds,
+                "{d2} on the fin"
+            );
+            // the wedge on the other side: the opposite
+            let other = match want {
+                Proof::Holds => Proof::Fails,
+                _ => Proof::Holds,
+            };
+            assert_eq!(
+                chord_leaves(&k, &cyl, &foot_c, &foot_p, -sigma_c, at).unwrap(),
+                other,
+                "{d2} reversed"
+            );
+            // feet of another span prove nothing here
+            let shifted = Span {
+                m: at.m + 0.1 * at.delta,
+                ..at
+            };
+            assert_eq!(
+                chord_leaves(&k, &cyl, &foot_c, &foot_p, sigma_c, shifted).unwrap(),
+                Proof::NotProved
+            );
+        }
+    }
+
+    /// The gouge between stations: a twisted plate on the edge x = 5, y = 0 of the cylinder of
+    /// radius 5 about z. The plate is the Bezier patch of degree (1, 2) whose u = 0 row is the
+    /// edge, `(5, 0, z_k)`, and whose u = 1 row is `(5 + 10 cos φ_k, 10 sin φ_k, z_k)`,
+    /// `z_k = −3, 0, 3` (z = 6 v − 3, linear in v), `φ_k = 30, −60, 30` degrees. At each v
+    /// its u line is the ray from `(5, 0, z)` along
+    /// `w(v) = (1 − v)² e(30°) + 2 v (1 − v) e(−60°) + v² e(30°)`,
+    /// at the angle φ(v) of w, in the station's plane z: the plate's
+    /// foot at setback 5 is `(5, 0, z) + 5 w / |w|` (|w| ≥ cos 45°, the ray is 7.07 long at
+    /// least), and the cylinder's at 5 is at θ = 60 degrees (`10 sin(θ / 2) = 5`). Along the
+    /// cylinder's outward normal, `g_c = 5 cos θ + 5 cos(φ − θ) − 5 = 5 cos(φ − 60°) − 2.5`,
+    /// positive iff φ is in (0, 120) degrees. φ < 0 where
+    /// `w_y = sin 30° (1 − 2q) + 2q sin(−60°) < 0`, `q = v (1 − v)`:
+    /// `q > sin 30° / (2 (sin 30° + sin 60°)) = 0.183`, v in
+    /// (0.2412, 0.7588). The span is z in [−2.4, 2.4], v in [0.1, 0.9]: at its ends
+    /// `w = 0.82 e(30°) + 0.18 e(−60°)`, φ = 17.6 degrees, `g_c = 1.19 > 0`, so the point
+    /// condition holds at both end stations; at its middle φ = −15 degrees (w bisects
+    /// e(30°) and e(−60°)), `g_c = 5 cos 75° − 2.5 = −1.21`. On the end sub-spans v in
+    /// [0.1, 0.15] (φ ≥ 11.1 degrees) and [0.85, 0.9] the chord leaves the cylinder; on the
+    /// middle one, v in [0.45, 0.55] (φ ≤ −14.4 degrees), it enters it at every station; on
+    /// v in [0.18, 0.3], across the sign change, neither is proved; over the whole span it is
+    /// not proved to hold. On the plate, along the side of the cylinder's foot,
+    /// `(F_c − F_p) · (−sin φ, cos φ, 0) = 5 (sin(60° − φ) + sin φ) = 5 cos(30° − φ)`,
+    /// above 0 for φ in (−60, 120) degrees: it holds on every sub-span.
+    #[test]
+    fn a_chord_that_dips_into_its_support_inside_a_span_is_not_proved() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, CanonicalSurfaceData};
+        let k = Kernel::default();
+        let cyl = cylinder(&k, -10.0, 20.0, -45.0);
+        let (a, d) = (10.0, 5.0);
+        let phis = [30.0_f64, -60.0, 30.0].map(f64::to_radians);
+        let zs = [-3.0, 0.0, 3.0];
+        let mut cps = Vec::new();
+        for far in [false, true] {
+            for (phi, z) in phis.iter().zip(zs) {
+                cps.push(if far {
+                    Point3::new(R + a * det::cos(*phi), a * det::sin(*phi), z)
+                } else {
+                    Point3::new(R, 0.0, z)
+                });
+            }
+        }
+        let plate = Nurbs::of(
+            &BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 2,
+                control_points: &cps,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[3, 3],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(R, 0.0, -3.0),
+            Point3::new(R, 0.0, 3.0),
+        )
+        .unwrap();
+        let edge = NurbsCurve::of(&line).unwrap();
+        // the ruling's direction and angle at the edge's s, in closed form
+        let w_at = |s: f64| {
+            let z = edge_at(&edge, s).unwrap().unwrap()[0][2];
+            let v = (z + 3.0) / 6.0;
+            let b = [(1.0 - v) * (1.0 - v), 2.0 * v * (1.0 - v), v * v];
+            let w = (0..3).fold([0.0, 0.0], |acc, i| {
+                [
+                    acc[0] + b[i] * det::cos(phis[i]),
+                    acc[1] + b[i] * det::sin(phis[i]),
+                ]
+            });
+            (z, v, w, det::atan2(w[1], w[0]))
+        };
+        let theta = 60.0_f64.to_radians();
+        let g_c = |phi: f64| 5.0 * det::cos(phi - theta) - 2.5;
+        let at = span_of(&edge, 0.8);
+        // the span is v in [0.1, 0.9], its ends' point condition holds, its middle's fails
+        for (t, v_want, holds_there) in [(-1.0, 0.1, true), (0.0, 0.5, false), (1.0, 0.9, true)] {
+            let (_, v, _, phi) = w_at(at.m + at.delta * t);
+            assert!((v - v_want).abs() < 1e-12, "{t}: {v}");
+            assert_eq!(g_c(phi) > 0.0, holds_there, "{t}: {phi} {}", g_c(phi));
+        }
+        let q = 0.5 / (2.0 * (0.5 + 0.75_f64.sqrt()));
+        let root = 0.5 * (1.0 - (1.0 - 4.0 * q).sqrt());
+        assert!((root - 0.2412).abs() < 1e-4, "{root}");
+        let sub = |t0: f64, t1: f64| Span {
+            m: at.m + at.delta * 0.5 * (t0 + t1),
+            delta: at.delta * 0.5 * (t1 - t0),
+        };
+        let sigma_c = side_along(&cyl, [R, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let (_, _, _, phi_m) = w_at(at.m);
+        let sigma_p = side_along(
+            &plate,
+            [R + det::cos(phi_m), det::sin(phi_m), 0.0],
+            [-det::sin(phi_m), det::cos(phi_m), 0.0],
+        );
+        let try_feet = |span: Span| {
+            let (z, _, w, _) = w_at(span.m);
+            let l = (w[0] * w[0] + w[1] * w[1]).sqrt();
+            let on_plate = [R + d * w[0] / l, d * w[1] / l, z];
+            let on_cyl = [R * det::cos(theta), R * det::sin(theta), z];
+            let fp = enclose_foot(&k, &plate, &edge, d, span, uv_of(&plate, on_plate)).unwrap()?;
+            let fc = enclose_foot(&k, &cyl, &edge, d, span, uv_of(&cyl, on_cyl)).unwrap()?;
+            assert!(holds(at_t(fp.point, 0.0), on_plate), "{span:?}");
+            assert!(holds(at_t(fc.point, 0.0), on_cyl), "{span:?}");
+            Some((fp, fc))
+        };
+        let feet = |span: Span| {
+            try_feet(span).unwrap_or_else(|| panic!("the feet are enclosed over {span:?}"))
+        };
+        for (t0, t1, want) in [
+            (-1.0, -0.875, Proof::Holds),
+            (-0.125, 0.125, Proof::Fails),
+            (0.875, 1.0, Proof::Holds),
+        ] {
+            let span = sub(t0, t1);
+            let (fp, fc) = feet(span);
+            assert_eq!(
+                chord_leaves(&k, &cyl, &fc, &fp, sigma_c, span).unwrap(),
+                want,
+                "[{t0}, {t1}] on the cylinder"
+            );
+            assert_eq!(
+                chord_leaves(&k, &plate, &fp, &fc, sigma_p, span).unwrap(),
+                Proof::Holds,
+                "[{t0}, {t1}] on the plate"
+            );
+        }
+        // a sub-span across the sign change (v = 0.2412 is t = -0.647): neither
+        let span = sub(-0.8, -0.5);
+        let (fp, fc) = feet(span);
+        assert_eq!(
+            chord_leaves(&k, &cyl, &fc, &fp, sigma_c, span).unwrap(),
+            Proof::NotProved
+        );
+        // the whole span: its ends hold, its middle does not; not proved to hold (its tubes
+        // themselves may not be enclosed over so long a span: then nothing is proved either)
+        if let Some((fp, fc)) = try_feet(at) {
+            assert_ne!(
+                chord_leaves(&k, &cyl, &fc, &fp, sigma_c, at).unwrap(),
+                Proof::Holds
+            );
+        }
     }
 
     /// The 5 x 5 preconditioner inverts.
