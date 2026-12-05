@@ -2714,6 +2714,13 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         "solid.dogbone" => "relieve",
         _ => "round",
     };
+    // A fillet or chamfer with tangent propagation blends each picked edge's whole tangent chain,
+    // so a pick where edges of one chain meet blends the same edges whichever of them it is
+    // (#24659). A variable or spline radius runs from the picked edge on a closed chain, where
+    // the edge does matter.
+    let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
+        && bool_(p, "tangent_chain").unwrap_or(true)
+        && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
     // of the body the feature names, or of any body: a pick far from every edge would round
@@ -2969,7 +2976,11 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 meeting.swap_remove(j);
             }
         }
-        if chains > 1 {
+        // Edges of one tangent chain meeting there, the chain rounded whole, are one pick: as where
+        // a sliver edge a fraction of a micrometre long sits in a spline rim, its middle (all an
+        // app can record for it) within the pick's reach of both its ends (T-4536).
+        let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
+        if chains > 1 && !(chained && in_one_chain()) {
             return Err(bad(
                 cmd,
                 format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
@@ -3032,6 +3043,26 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
     };
     Ok(EdgePicks { points: out, body })
+}
+
+/// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
+/// fillet or chamfer with tangent propagation blends whole
+/// ([`solidcraft_doc::ModelBody::blend_chain`]). The chain is walked from the exact middle of the
+/// edge whose middle lies farthest from `at`: inside that edge, clear of the vertex they share.
+fn one_tangent_chain(b: &solidcraft_doc::ModelBody, at: Vec3, meeting: &[usize]) -> bool {
+    if meeting.len() < 2 {
+        return false;
+    }
+    let middle = |i: usize| {
+        let c = b.body.edge_curve(i)?;
+        let [t0, t1] = c.interval();
+        c.point(0.5 * (t0 + t1)).filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    };
+    let Some((_, seed, from)) = meeting.iter().filter_map(|&i| middle(i).map(|p| (p.dist(at), i, p))).max_by(|a, b| a.0.total_cmp(&b.0)) else {
+        return false;
+    };
+    let chain = b.blend_chain(seed, from);
+    meeting.iter().all(|i| chain.contains(i))
 }
 
 /// "A", "A and B", "A, B and C", and past `most` names "A, B and 3 more".
