@@ -732,8 +732,8 @@ reserved for a future optional extension; it is not available in this version.
 **Resolution** controls both preview sampling and the final trace. Choose **512 px**,
 **1024 px**, **2048 px**, **4096 px** or **Source image**. Source image uses the stored
 image's original pixel dimensions. Smaller images are never enlarged. The proposed
-interactive default is Source image; choosing 512 px restores the previous working
-resolution. Programmatic calls still default to 512 when resolution is omitted.
+interactive default remains 512 px. Programmatic calls also default to 512 when
+resolution is omitted.
 
 Higher resolutions use more time and memory. The preview indicator reports the
 latest mask preparation and overlay composition measurements. Below 100 ms it shows
