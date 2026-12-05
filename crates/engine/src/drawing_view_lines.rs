@@ -12,7 +12,7 @@ use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{Dashes, Group, Item, MAX_RECORDS, ObjectKind};
+use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_RECORDS, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
@@ -387,7 +387,14 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
                 // A source can retain adjacent hidden pieces after tiny visibility islands are
                 // absorbed. Keep their dashes continuous while retaining each stroke's owner.
                 if let Item::Stroke { path, closed, pattern: Some(pattern), .. } = &mut item {
-                    let connected = !*closed && previous_end.zip(path.first()).is_some_and(|(previous, first)| previous.dist(first.start()) <= EPS);
+                    // The finest shared paper grid may give two HLR seam endpoints
+                    // the same printed cell. Carry phase only; keep both points as made.
+                    let connected = !*closed
+                        && previous_end.zip(path.first()).is_some_and(|(previous, first)| {
+                            let next = first.start();
+                            previous.dist(next) <= EPS
+                                || Grid::NANOMETRE.point(previous).ok().zip(Grid::NANOMETRE.point(next).ok()).is_some_and(|(a, b)| a == b)
+                        });
                     if !connected {
                         phase_mm = 0.0;
                     }
@@ -1216,6 +1223,42 @@ mod tests {
         let Item::Stroke { pattern: Some(pattern), .. } = at_four_mm else { panic!("a hidden stroke") };
         assert_eq!(pattern.lengths_mm, [3.0, 0.75]);
         assert!((pattern.phase_mm - 0.25).abs() < 1e-10, "4 mm along a 3.75 mm pattern: {pattern:?}");
+    }
+
+    #[test]
+    fn hidden_dash_runs_share_only_an_eps_join_or_the_same_canonical_paper_cell() {
+        let seam_end = Vec2::new(203.0, 149.19087868710398);
+        let seam_start = Vec2::new(203.0, 149.19087906243251);
+        let neighbor = Vec2::new(203.0, 149.1908796);
+        assert!(seam_end.dist(seam_start) > EPS);
+        assert_eq!(Grid::NANOMETRE.point(seam_end).unwrap(), Grid::NANOMETRE.point(seam_start).unwrap());
+        assert_ne!(Grid::NANOMETRE.point(seam_end).unwrap(), Grid::NANOMETRE.point(neighbor).unwrap());
+        // These endpoints straddle a rounding boundary but keep the earlier EPS match.
+        let eps_end = Vec2::new(3.0, 5.00000049975);
+        let eps_start = Vec2::new(3.0, 5.00000050025);
+        assert!(eps_end.dist(eps_start) <= EPS);
+        assert_ne!(Grid::NANOMETRE.point(eps_end).unwrap(), Grid::NANOMETRE.point(eps_start).unwrap());
+        // Failed grid conversions must not compare equal to one another.
+        let outside = Vec2::new(1e10, 1.0);
+        assert!(Grid::NANOMETRE.point(outside).is_err());
+        for (case, from, end, next, carry) in [
+            ("measured tee seam", Vec2::new(203.0, 147.99996820303792), seam_end, seam_start, true),
+            ("neighboring paper cell", Vec2::new(203.0, 147.99996820303792), seam_end, neighbor, false),
+            ("EPS across a grid boundary", eps_end - Vec2::Y, eps_end, eps_start, true),
+            ("failed paper coordinates", outside - Vec2::Y, outside, outside + Vec2::Y, false),
+        ] {
+            let segments = [Seg2::Line { a: from, b: end }, Seg2::Line { a: next, b: next + Vec2::Y }];
+            let lines = lines_of(segments.iter().map(|seg| piece(Visibility::Hidden, vec![*seg])).collect());
+            let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
+            assert_eq!(owners, [Some(0), Some(0)], "{case}");
+            assert_eq!(group.items.len(), 2, "{case}");
+            for (index, item) in group.items.iter().enumerate() {
+                let Item::Stroke { path, pattern: Some(pattern), .. } = item else { panic!("{case}: a hidden stroke") };
+                assert_eq!(path.as_slice(), [segments[index]], "{case}: stroke coordinates stay untouched");
+                let expected = if index == 1 && carry { end.y - from.y } else { 0.0 };
+                assert!((pattern.phase_mm - expected).abs() < 1e-10, "{case}: {pattern:?}");
+            }
+        }
     }
 
     #[test]
