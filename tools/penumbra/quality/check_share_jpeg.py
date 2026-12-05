@@ -21,6 +21,52 @@ def verify_pin(actual, expected, label):
         raise ValueError(f"{label} does not match trusted SHA-256")
 
 
+def check_markers(blob):
+    # Pillow/libjpeg may stop after the first image. Walk JPEG marker
+    # framing, skipping metadata payloads and entropy-stuffed 0xff bytes,
+    # to require that the EOI for this image is the final content.
+    if not blob.startswith(b"\xff\xd8"):
+        raise ValueError("missing JPEG start-of-image marker")
+    pos = 2
+    in_scan = seen_scan = False
+    while pos < len(blob):
+        if in_scan:
+            pos = blob.find(b"\xff", pos)
+            if pos < 0:
+                break
+        elif blob[pos] != 0xff:
+            raise ValueError("invalid JPEG marker boundary")
+        while pos < len(blob) and blob[pos] == 0xff:
+            pos += 1
+        if pos == len(blob):
+            break
+        marker = blob[pos]
+        pos += 1
+        if in_scan and (marker == 0 or 0xd0 <= marker <= 0xd7):
+            continue
+        if marker == 0xd9:
+            if not seen_scan:
+                raise ValueError("JPEG ended without a scan")
+            if pos != len(blob):
+                raise ValueError("trailing data after JPEG end-of-image marker")
+            return
+        if marker == 0x01:  # standalone TEM marker
+            continue
+        if marker in (0, 0xd8) or 0xd0 <= marker <= 0xd7:
+            raise ValueError("invalid standalone JPEG marker")
+        if pos + 2 > len(blob):
+            raise ValueError("truncated JPEG segment length")
+        length = int.from_bytes(blob[pos:pos + 2], "big")
+        if length < 2 or pos + length > len(blob):
+            raise ValueError("invalid JPEG segment length")
+        pos += length
+        # DNL can occur in an entropy-coded segment; do not make DNL the
+        # start of a new scan, but retain the current scan state for it.
+        in_scan = marker == 0xda or (in_scan and marker == 0xdc)
+        seen_scan |= marker == 0xda
+    raise ValueError("missing final JPEG end-of-image marker")
+
+
 def inspect(path, expected_size, sha256=None, icc_sha256=None):
     width, height = expected_size
     if width < 1 or height < 1 or width * height > MAX_PIXELS:
@@ -36,8 +82,7 @@ def inspect(path, expected_size, sha256=None, icc_sha256=None):
         raise ValueError("JPEG changed during capture")
     jpeg_hash = hashlib.sha256(blob).hexdigest()
     verify_pin(jpeg_hash, sha256, "JPEG")
-    if not blob.endswith(b"\xff\xd9"):
-        raise ValueError("missing final JPEG end-of-image marker")
+    check_markers(blob)
 
     with Image.open(io.BytesIO(blob), formats=["JPEG"]) as image:
         if image.size != expected_size:

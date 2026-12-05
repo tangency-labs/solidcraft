@@ -97,6 +97,8 @@ test('native typed Final assembly joins camera and finite light edits with exact
   const frames=assembleNativeFinalBatch(p,r,saved);
   assert.deepEqual(frames.map(f=>[f.index,f.scene.handle,f.scene.sceneGeneration]),[[3,'scratch-3',103],[4,'scratch-4',104]]);
   assert.deepEqual(Object.keys(frames[1].params).sort(),['experimental_executor','replace','settings']);
+  assert.equal(frames[1].clip,p.clip);
+  assert.equal(frames[1].clipGeneration,p.generation);
   const settings=frames[1].params.settings, opt=settings.job.options;
   assert.equal(settings.camera.yaw,2);
   assert.deepEqual(opt.lighting.area_lights[0].radiance,[4,2,1]);

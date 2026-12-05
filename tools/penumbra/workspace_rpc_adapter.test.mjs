@@ -172,7 +172,7 @@ function stagedFixture() {
   const lighting={area_lights:[{center:[40,30,20],u:[1,0,0],v:[0,1,0],radiance:[3,2,1]}]};
   const hdr={resource:'a'.repeat(64),rotation_rad:.43,intensity:2};
   const opts={samples:48,max_depth:4,seed:12,linear_exr:true,denoise:false,lighting};
-  const frame={index:3,scene,params:{experimental_executor:'penumbra',replace:false,settings:{
+  const frame={index:3,clip:'opus-frozen-30',clipGeneration:10,scene,params:{experimental_executor:'penumbra',replace:false,settings:{
     mode:'final',format:'png',width:640,height:460,camera,
     job:{method:'gpu_path',transparent_background:false,options:{...opts,hdr}},
   }}};
@@ -185,7 +185,7 @@ function stagedFixture() {
   check.stage_panels=2; // deliberately absent from runtime replies
   check.transparency='opaque_only';
   const calls=[];
-  const bind=({scene,index})=>({scene,index,owner:job.session,captureHandle:'worker-3',execute(name,p){
+  const bind=({scene,index,clip,clipGeneration})=>({scene,index,clip,clipGeneration,owner:job.session,captureHandle:'worker-3',execute(name,p){
     calls.push([name,p]);
     if(name==='render.preflight') return check;
     if(name==='render.export') return receipt(final,p);
@@ -200,6 +200,11 @@ test('animation Final uses intact typed requests and exports only through the sa
   assert.equal(r.stale,false);
   assert.equal(r.captureHandle,'worker-3');
   assert.equal(r.sceneGeneration,15);
+  assert.deepEqual(r.frameBinding('opus-3.exr'),{
+    index:3,clip:'opus-frozen-30',clipGeneration:10,captureHandle:'worker-3',
+    sceneGeneration:15,path:'opus-3.exr',job:final.job,
+  });
+  assert.throws(()=>r.frameBinding('opus.png'),/EXR destination/);
   assert.deepEqual(calls.map(([cmd,args])=>[cmd,args]),[
     ['render.preflight',frame.params],['render.start',frame.params]]);
   await r.exportFinal('opus-3.exr');
@@ -278,4 +283,25 @@ test('staged Penumbra refuses GPU-path-only options without binding a scratch ow
       assert.fail('unsupported intent cannot bind or start a scratch job');
     }),/GPU-path-only/);
   }
+});
+
+
+test('a same-index scratch capture cannot be relabelled as another clip with the same revision',async()=>{
+  for (const patch of [{clip:'other-track-revision'},{clipGeneration:16}]) {
+    const {frame,calls,bind}=stagedFixture();
+    await assert.rejects(startStagedFinal(frame,args=>({...bind(args),...patch})),/exact scratch capture/);
+    assert.deepEqual(calls,[]);
+  }
+});
+
+test('export manifest binds the clip before RPC even as the editor or reply is reused',async()=>{
+  const {frame,bind}=stagedFixture();
+  const r=await startStagedFinal(frame,bind);
+  const oldJob=r.start.job.session;
+  r.start.job.session=99;
+  frame.clip='active-newer-clip';
+  const binding=r.frameBinding('frame03.exr');
+  assert.equal(binding.job.session,oldJob);
+  assert.equal(binding.clip,'opus-frozen-30');
+  assert(Object.isFrozen(binding.job));
 });

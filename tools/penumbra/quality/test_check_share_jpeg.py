@@ -63,6 +63,21 @@ class ShareJpegTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected RGB"):
             inspect(self.path, (64, 32))
 
+    def test_appended_second_jpeg_with_final_eoi_fails(self):
+        self.save(self.srgb)
+        image = self.path.read_bytes()
+        self.path.write_bytes(image + image)
+        with self.assertRaisesRegex(ValueError, "trailing data"):
+            inspect(self.path, (64, 32))
+
+    def test_eoi_inside_metadata_and_multiple_progressive_scans(self):
+        image = Image.new("RGB", (64, 32), (18, 83, 171))
+        image.save(self.path, format="JPEG", progressive=True, icc_profile=self.srgb)
+        blob = self.path.read_bytes()
+        # Insert a valid COM segment carrying the EOI byte pattern as data.
+        self.path.write_bytes(blob[:2] + b"\xff\xfe\x00\x06X\xff\xd9Y" + blob[2:])
+        self.assertTrue(inspect(self.path, (64, 32))["delivery_checks_passed"])
+
     def test_byte_and_icc_pin_mismatches_and_truncation_fail(self):
         self.save(self.srgb)
         with self.assertRaisesRegex(ValueError, "JPEG does not match"):

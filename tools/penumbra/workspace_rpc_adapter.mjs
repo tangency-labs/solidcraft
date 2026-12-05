@@ -112,8 +112,9 @@ function matchesTypedFinal(reply,settings) {
 // The native host alone can resolve an immutable staged scene into a fresh
 // scratch render owner. Never dispatch this request on the active editor.
 export async function startStagedFinal(frame, bindScratch) {
-  const {scene,index,params}=structuredClone(frame??{});
-  if (!uint(index) || !record(scene) || typeof scene.handle!=='string' || !scene.handle ||
+  const {scene,index,clip,clipGeneration,params}=structuredClone(frame??{});
+  if (typeof clip!=='string' || !clip || !uint(clipGeneration) || clipGeneration!==scene?.baseGeneration ||
+      !uint(index) || !record(scene) || typeof scene.handle!=='string' || !scene.handle ||
       !uint(scene.sceneGeneration) || (scene.index!==undefined && scene.index!==index) ||
       typeof bindScratch!=='function' || !record(params) || Object.keys(params).length!==3 ||
       params.experimental_executor!=='penumbra' || params.replace!==false ||
@@ -124,8 +125,9 @@ export async function startStagedFinal(frame, bindScratch) {
   const intent=params.settings.job.options;
   if (intent.denoise===true || intent.clamp_indirect!=null)
     throw new Error('staged Penumbra Final cannot preserve native GPU-path-only denoise or clamp_indirect');
-  const bound=await bindScratch({index,scene:structuredClone(scene)});
-  if (!bound || bound.index!==index || !isDeepStrictEqual(bound.scene,scene) ||
+  const bound=await bindScratch({index,clip,clipGeneration,scene:structuredClone(scene)});
+  if (!bound || bound.index!==index || bound.clip!==clip || bound.clipGeneration!==clipGeneration ||
+      !isDeepStrictEqual(bound.scene,scene) ||
       !positive(bound.owner) || typeof bound.captureHandle!=='string' || !bound.captureHandle ||
       typeof bound.execute!=='function')
     throw new Error('Final frame did not bind to its exact scratch capture');
@@ -143,8 +145,15 @@ export async function startStagedFinal(frame, bindScratch) {
   const stale=!own || !sameCapture(start);
   // Expose an accepted stale job, but do not allow this adapter to control an
   // ID it cannot prove belongs to its exact scratch session.
-  return Object.freeze({start,stale,index,captureHandle,sceneGeneration:generation,
+  return Object.freeze({start,stale,index,clip,clipGeneration,captureHandle,sceneGeneration:generation,
     cancel:own ? ()=>rpc.cancel(job) : null,
+    frameBinding:stale ? null : path=>{
+      if (typeof path!=='string' || !/\.exr$/i.test(path)) throw new TypeError('exact Final EXR destination required');
+      // Bind the manifest before writing, without relabelling a returned job
+      // with whichever clip happens to be active by the time it completes.
+      return Object.freeze({index,clip,clipGeneration,captureHandle,sceneGeneration:generation,
+        path,job:Object.freeze(requiredJob(job))});
+    },
     exportFinal:stale ? null : path=>new WorkspaceRpc(async(command,input)=>{
       const reply=await invoke(command,input);
       if (command==='render.status' && !sameCapture(reply))

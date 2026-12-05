@@ -859,3 +859,31 @@ tests (one skipped), 78 quality checks, seven JPEG tests, 17 finite-light Rust
 tests, four checked-budget Rust tests and nine standalone HDRI checks. Native
 contact and sampling replays ran on RX 9070 XT and llvmpipe. These results do
 not establish full-scene rendering, optical image parity or release readiness.
+
+## December 5, 19:18 UTC: ten-priority integration check
+
+Current work is experimental and incremental. Keep the archived Opus IV
+scene immutable and do not treat diagnostic geometry or a passing API
+contract as an authored scene render. Neither the full Opus V still nor
+the one-minute 4K animation is ready to publish.
+
+| Priority | Verified or implemented | Still needed |
+| --- | --- | --- |
+| 1. Camera authority | A capture receipt binds packed camera uniforms to the matching document, frame, rebase lineage, geometry and BVH. Diagnostic windows retain the sampler and aperture. | No trusted authored receipt was found. Capture one through the real workspace; the native camera code sets Sobol, so replaying the old PCG fixture is not equivalent. |
+| 2. First optical continuation | On both Vulkan devices and both packing orders, the actual primary, exterior intersect and shade kernels produced the same per-sample outcome. The 480-address control yielded 71 transmissions, seven Fresnel reflections, eight opaque terminals and 394 misses. Ray direction, throughput, boundary anchor, owner and live queue have independent checks. | The material parameters and fitted cameras remain diagnostic. Route those resulting rays through mixed deferred support/exit events; no full Opus image, finite-light caustic or authored rough conductor claim. |
+| 3. Finite light sampling | A matched CPU estimator rewards weighting when useful power is visible, but detects the failure case when the strongest emitter is occluded: 80.5% less RMSE in one fixture, 3.33× worse in the other at 256 spp. | Matched convergence in actual scenes, including curved glass and occluded sources, before changing the default sampler. |
+| 4. Dense raw streaming | Raw Tiled Final now has an explicit opt-in to the same adapter-derived geometry bounds as the host path. Ordinary callers remain fixed; smaller adapters and memory limits still refuse. Three bounded Rust tests. | Real dense Radeon callback render and end-to-end memory, row order and failure cleanup. |
+| 5. Denoising and JPEG | The delivery JPEG validator now follows markers through progressive scans and refuses an appended second image. Its pin matched the separate 4K CAD delivery, not Opus V. | Calibrated temporal denoise holdouts with disjoint samples, correct alpha, and native scene provenance. |
+| 6. PBR and wood | Wood-atlas fitting now reads packed linear roughness from red, as the CPU and GPU do, rather than taking luminance. The existing licensed oak fixture retained all three map digests. | Real matched end grain, second species, layered textured materials and desktop save/reopen. |
+| 7. HDRI and aging | The backdrop reference wraps angles before converting to radians. A huge equivalent rotation produces an identical preview, preserves covered pixels and leaves the EXR unchanged. | Native glossy and aging demonstrations plus the actual desktop HDRI picker and independent backdrop. |
+| 8. Workspace and migration | The typed Final path still checks capture and job provenance. Host audit: scratch sessions create fresh job owners, but the desktop does not yet expose the opaque binding. | Wire binding and lease release within the engine, then verify Quick/Final and old-project fallbacks. Keep the current renderer default. |
+| 9. Animation and Opus V | The staged contract now carries frozen clip identity/revision through scratch binding and an immutable frame/job manifest entry; a similarly numbered frame from another clip refuses. | Connect the native UI and exports; qualify a short authored sequence before the final minute. |
+| 10. Review graph and release | Recorded this tranche in the umbrella without changing the stack or queue. External review follow-up is read-only and no paid use is authorized. | Verify pending findings and upstream merge-candidate CI; no batch reruns, default migration or legacy removal. |
+
+Local checks: 82 Node; 274 boundary tests (one skipped); 46 Opus tests
+(one skipped); 79 quality checks; nine JPEG; ten HDRI; eight finite-light
+reference; and three isolated Rust budget tests. The mixed native fixture
+adds 1,920 full-grid and 560 regional checks across both devices and packing
+orders. Within each device/packing order, the regional witness matches the
+same addresses in the full grid byte for byte; the devices agree on
+outcomes, not necessarily every floating-point bit.

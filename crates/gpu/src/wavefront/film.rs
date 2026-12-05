@@ -10,6 +10,7 @@ pub struct FilmPlan {
     output: [u32; 2],
     scale: u32,
     tile: [u32; 2],
+    raw_device_geometry_budget: bool,
 }
 impl FilmPlan {
     pub fn new(width: u32, height: u32, scale: u32) -> Result<Self> {
@@ -37,7 +38,28 @@ impl FilmPlan {
             output: [width, height],
             scale,
             tile,
+            raw_device_geometry_budget: false,
         })
+    }
+
+    /// Opt in to adapter-derived geometry bounds for Tiled Final raw scanlines.
+    /// This does not bypass host memory, per-binding, optical or tile checks
+    /// and is not accepted by the ordinary scanline API.
+    #[doc(hidden)]
+    pub fn with_tiled_device_geometry_budget(mut self) -> Self {
+        self.raw_device_geometry_budget = true;
+        self
+    }
+
+    fn scanline_geometry_budget(self, workload: Workload) -> Result<GeometryBudget> {
+        if self.raw_device_geometry_budget {
+            if workload != Workload::TiledFinal {
+                return Err(invalid("device-derived geometry budget requires Tiled Final raw scanlines"));
+            }
+            Ok(GeometryBudget::Device)
+        } else {
+            Ok(GeometryBudget::Fixed)
+        }
     }
 
     pub fn output_size(self) -> [u32; 2] {
@@ -76,6 +98,8 @@ pub fn render_linear_scanlines(
 /// unpublished sink and must discard it if an error or cancellation occurs.
 /// No full-frame RGBA, PNG or EXR vector is retained by this producer. The
 /// ordinary ImageHost, GPU binding limits and optical validation are unchanged.
+/// To opt in to adapter-derived geometry bounds, use
+/// `FilmPlan::with_tiled_device_geometry_budget`.
 #[doc(hidden)]
 pub fn render_tiled_linear_scanlines(
     scene: &ProductScene,
@@ -98,6 +122,7 @@ fn render_scanlines(
     mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
 ) -> Result<()> {
     cancel.check()?;
+    let geometry_budget = plan.scanline_geometry_budget(workload)?;
     if [request.width, request.height] != plan.output || options.supersampling != plan.scale {
         return Err(invalid(
             "Penumbra film plan differs from output or supersampling request",
@@ -132,7 +157,7 @@ fn render_scanlines(
         workload == Workload::TiledFinal,
         cancel,
         request.camera.target,
-        GeometryBudget::Fixed,
+        geometry_budget,
         false,
     )?;
     let [fw, fh] = plan.sampled_size();
@@ -787,6 +812,22 @@ mod tests {
         assert_eq!(p.sampled_tile_size(), [512, 256]);
         assert_eq!(p.tile_count(), 1020);
         assert!(p.scanline_band_bytes() <= 16 << 20);
+    }
+
+    #[test]
+    fn raw_device_budget_is_tiled_only_and_preserves_adapter_limits() {
+        let fixed = FilmPlan::new(7680, 4320, 2).unwrap();
+        let opted = fixed.with_tiled_device_geometry_budget();
+        assert_eq!(fixed.sampled_tile_size(), opted.sampled_tile_size());
+        assert_eq!(fixed.scanline_band_bytes(), opted.scanline_band_bytes());
+        assert!(fixed.scanline_geometry_budget(Workload::TiledFinal).unwrap() == GeometryBudget::Fixed);
+        assert!(fixed.scanline_geometry_budget(Workload::Standard).unwrap() == GeometryBudget::Fixed);
+        assert!(opted.scanline_geometry_budget(Workload::Standard).is_err());
+        let policy = opted.scanline_geometry_budget(Workload::TiledFinal).unwrap();
+        assert!(policy == GeometryBudget::Device);
+        assert!(policy.ceilings(Workload::TiledFinal, 256 << 20, TILED_WORK_LIMIT)[0] >= 1_320_000);
+        assert!(policy.ceilings(Workload::TiledFinal, 128 << 20, TILED_WORK_LIMIT)[0] < 1_320_000);
+        assert!(policy.ceilings(Workload::TiledFinal, 256 << 20, 128 << 20)[0] < 1_320_000);
     }
 
     #[test]

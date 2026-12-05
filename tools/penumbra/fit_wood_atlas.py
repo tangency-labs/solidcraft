@@ -45,8 +45,11 @@ def fit(request_path, output, size):
         # Decode the exact verified byte snapshot, not another open of the path.
         with Image.open(BytesIO(encoded)) as im:
             if min(im.size)<size:raise ValueError("atlas fitting must not increase texture resolution")
-            mode="L" if role=="roughness_linear" else "RGB"
-            a=np.asarray(im.convert(mode)).astype("float32")/255
+            rgb = np.asarray(im.convert("RGB"))
+            # The CPU and GPU material samplers both read the red channel
+            # as linear roughness; Pillow RGB -> L instead computes luma.
+            source = rgb[..., 0] if role == "roughness_linear" else rgb
+            a = source.astype("float32") / 255
         if role=="base_color_srgb":a=np.where(a<=.04045,a/12.92,((a+.055)/1.055)**2.4)
         if role=="normal_opengl":a=a*2-1
         def resize(x):return np.asarray(Image.fromarray(x).resize((size,size),Image.Resampling.BOX))

@@ -80,7 +80,11 @@ def backdrop(hdr, shape, azimuth=0., elevation=0., fov=55., rotation=0., gain=1.
     h,w = shape
     if h < 1 or w < 1 or w*h > MAX_PIXELS:
         raise ValueError("film pixel budget exceeded")
-    a,b,r = map(math.radians, (azimuth,elevation,rotation))
+    # Normalize in degrees before converting. Subtracting a huge unwrapped
+    # angle from each pixel longitude erases local directions before modulo.
+    a = math.radians(math.remainder(azimuth, 360.))
+    b = math.radians(elevation)
+    r = math.radians(math.remainder(rotation, 360.))
     forward = (math.cos(b)*math.cos(a),math.cos(b)*math.sin(a),math.sin(b))
     right = (-math.sin(a),math.cos(a),0.)
     up = np.cross(forward, right)
@@ -178,6 +182,17 @@ class Test(unittest.TestCase):
             p.write_bytes(synthetic_hdr()[:-1])
             with self.assertRaisesRegex(ValueError,"truncated"):
                 read_hdr(p)
+
+    def test_periodic_angles_preserve_asymmetric_panorama(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.hdr"
+            p.write_bytes(synthetic_hdr())
+            h = read_hdr(p)
+            expected = backdrop(h, (16, 24), azimuth=35., rotation=90.)
+            offset = 360. * 2**42
+            actual = backdrop(h, (16, 24), azimuth=35. + offset, rotation=90. - offset)
+            self.assertGreater(float(np.ptp(expected[..., 0])), .01)
+            np.testing.assert_array_equal(actual, expected)
 
     def test_rejects_oversized_exr_dimensions_before_native_reader(self):
         with tempfile.TemporaryDirectory() as d:

@@ -57,6 +57,22 @@ class AtlasContract(unittest.TestCase):
             orig=self.plan["maps"][role]
             self.assertEqual(self.sha(Path(orig["path"])),orig["expected_sha256"])
 
+    def test_packed_roughness_uses_red_data_not_luminance(self):
+        roughness = self.plan["maps"]["roughness_linear"]
+        path = Path(roughness["path"])
+        packed = np.empty((128,128,3), dtype=np.uint8)
+        # Each output texel has high green/blue and a red-only average of
+        # (23+189)/2 = 106, independent of the other packed channels.
+        packed[:, ::2] = (23, 255, 255)
+        packed[:, 1::2] = (189, 255, 255)
+        Image.fromarray(packed).save(path)
+        roughness["expected_sha256"] = self.sha(path)
+        self.source.write_text(json.dumps(self.plan))
+        fit(self.source, self.out, 64)
+        with Image.open(self.out/"roughness_linear.png") as im:
+            self.assertEqual(im.mode, "L")
+            np.testing.assert_array_equal(np.asarray(im), np.full((64,64),106))
+
     def test_cancelling_quantized_normals_fall_back_to_flat(self):
         normal = self.plan["maps"]["normal_opengl"]
         path = Path(normal["path"])

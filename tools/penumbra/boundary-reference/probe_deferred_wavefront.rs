@@ -46,7 +46,8 @@ fn main() -> Result<()> {
     let camera_leg = run_mode.as_deref() == Some("--retained-camera-return");
     let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
-    let grid = run_mode.as_deref() == Some("--camera-grid");
+    let grid_bounce = run_mode.as_deref() == Some("--camera-bounce");
+    let grid = grid_bounce || run_mode.as_deref() == Some("--camera-grid");
     let glass = grid || retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
     input.read_exact(&mut camera_bytes)?;
@@ -114,7 +115,11 @@ fn main() -> Result<()> {
         .ok_or("missing aging mask boundary")?
         .0;
     // Keep the parked Ray in its original GPU buffer throughout the CPU round-trip.
-    let (source, fixture) = if glass {
+    let (source, fixture) = if grid {
+        // Use the ordinary production kernels, without a two-slot proof
+        // overlay. The grid stops before a possible inside-medium hit.
+        (base.to_owned(), include_str!("deferred_wavefront_fixture.wgsl").to_owned())
+    } else if glass {
         let classify = "// PENUMBRA_DEFERRED_CLASSIFY";
         let opaque_guard = "if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}";
         assert_eq!(base.matches(opaque_guard).count(),1);
@@ -205,7 +210,7 @@ fn main() -> Result<()> {
     let [primary, intersect, resume, shade, shadow, sum] = [
         "primary",
         "intersect",
-        if glass {
+        if glass && !grid {
             "resume_glass"
         } else {
             "resume_fixture"
@@ -293,6 +298,16 @@ fn main() -> Result<()> {
         output.write_all(&readback(&device, &queue, &q0, incoming.len() as u64)?)?;
         dispatch(&even, &[&intersect]);
         output.write_all(&readback(&device, &queue, &paths, size)?)?;
+        if grid_bounce {
+            dispatch(&even, &[&shade]);
+            output.write_all(&readback(&device, &queue, &paths, size)?)?;
+            let next = readback(&device, &queue, &q1, incoming.len() as u64)?;
+            let n = word(&next, 0) as usize;
+            if n > pixels as usize {
+                return Err("native camera continuation queue overflow".into());
+            }
+            output.write_all(&next[..4*(1+n)])?;
+        }
         return Ok(());
     }
     if retained {

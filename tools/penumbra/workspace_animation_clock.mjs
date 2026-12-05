@@ -131,7 +131,7 @@ export function assembleNativeFinalBatch(plan, receipts, shot) {
       lighting.punctual_lights=light.punctual_lights;
       lighting.area_lights=light.area_lights;
     }
-    return {index,time,scene:structuredClone(scene),
+    return {index,time,clip:plan.clip,clipGeneration:plan.generation,scene:structuredClone(scene),
       params:{settings,experimental_executor:'penumbra',replace:false}};
   });
 }
