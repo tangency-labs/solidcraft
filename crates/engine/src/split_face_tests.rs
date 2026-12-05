@@ -515,13 +515,12 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
 /// A canopy-like boundary surface from a 5 × 4 network of 3D sketch splines, its top split by a
 /// closed 3D spline of 23 points swept along +Y. Each boundary curve of a strip of the tool's sheet
 /// meets the face through a copy of the face's cache tree, and each copy used to compute again the
-/// polar boxes (a pass over the whole control net each) its first copy had: 636 of them, 4.7 s in
-/// a test build. A box depends only on the surface, its patch and the box asked for, so the copies
+/// polar boxes (a pass over the whole control net each) its first copy had: 636 of them. The count
+/// is the check, not the time, so the test holds under any load. A box depends only on the surface, its patch and the box asked for, so the copies
 /// share the ones computed: 173 distinct boxes. The pieces are the same: 234 388.72 and
 /// 1 807 848.90 mm² (measured before the change; the split's geometry is not touched by it).
 #[test]
 fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
-    const BEFORE_S: f64 = 4.7;
     let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5)];
     let (nu, nv) = (5, 4);
     let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
@@ -552,13 +551,11 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     run(&mut s, "sketch.spline3d", json!({"points": pts}));
     run(&mut s, "sketch.finish", json!({}));
     let built = solidcraft_kernel::polar_boxes_built();
-    let start = std::time::Instant::now();
     run(
         &mut s,
         "solid.split_face",
         json!({"faces": [[0.0, 890.0, 1200.0 - 10.0 - 390.0 / 32.0]], "body": "Canopy", "sketch": "Window", "loops": true, "direction": [0, 1, 0]}),
     );
-    let took = start.elapsed().as_secs_f64();
     let boxes = solidcraft_kernel::polar_boxes_built() - built;
     let f = run(&mut s, "model.faces", json!({"body": "Canopy"}));
     let mut a: Vec<f64> = f["faces"].as_array().cloned().unwrap_or_default().iter().map(|x| x["area"].as_f64().unwrap_or(f64::NAN)).collect();
@@ -566,5 +563,4 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     assert_eq!(a.len(), 2, "{a:?}");
     assert!((a[0] - 234_388.724).abs() < 1e-2 && (a[1] - 1_807_848.896).abs() < 1e-2, "{a:?}");
     assert!(boxes <= 173, "the split computed {boxes} polar boxes, 173 are distinct");
-    assert!(took < 2.0 * BEFORE_S, "solid.split_face took {took:.2} s, budget {:.1} s", 2.0 * BEFORE_S);
 }
