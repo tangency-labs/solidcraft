@@ -970,3 +970,40 @@ anchor positions or a target face. It remains a non-exporting compatibility
 diagnostic: the general renderer still needs source/candidate certification,
 condition/error bounds, and separate shadow state for all paths. This test
 does not certify the full image, original Opus compatibility or denoising.
+
+### Generalization within one audited opaque carrier
+
+The next private Radeon experiment no longer selected individual archived
+rays. It reconstructed eligible outgoing anchors throughout one 64-sample
+region, scoped only to a declared closed contact carrier, with separate
+transport-carry and shadow-origin storage. It constructed 45,103 anchors
+across 9,499 pixels; 16,227 eligible continuations also had a scheduled
+shadow query. The 2,097,152 per-pixel accumulation observations were
+complete and the four original glass faults disappeared. The remaining
+32,764 audit records were unchanged and the native raw film independently
+passed readback. This is not a production or full-region qualification.
+
+Adding the stricter retained-coordinate front-triangle interval accepted
+44,984 continuations but refused 54 others and blocked the same tile from
+publication. One original fault pixel now failed closed at the interval
+rather than silently continuing wrong ownership. The smaller total number
+of attempted continuations in the strict variant is expected: rejected
+paths do not run later bounces. The isolated candidate packet control on
+software Vulkan still matched the exact oracle for 1,248 packets. The
+interval certifies a supplied local triangle, not the global first
+boundary. A deferred candidate must receive an exact, scene-wide fallback
+rather than have its interval widened to make a tile pass.
+
+A different previously clean Radeon tile exercised 26 automatic carrier
+anchors (14 with scheduled shadow queries). All 32,768 sample audit
+records remained byte-identical to the clean control, with the same 64
+observations per pixel and a valid internal raw film readback. This is
+an additional control, not a byte-equivalence claim for the radiance.
+
+Instrumenting the interval deferral branches reproduced the same 54
+refusals: 53 inputs could not establish strictly interior barycentrics;
+one could not establish a strictly positive travel lower bound. None of
+these deferrals is evidence of a wrong normal, corrupt color, non-finite
+film, or excessive recorded travel. The next comparison needs the actual
+incident packets and whole retained inventory, with an exact source-group
+check for edge and zero-travel cases.

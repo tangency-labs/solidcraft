@@ -155,3 +155,10 @@ cannot inherit the mask. Tessellation diagonals, concave edges and open
 boundaries do not create wear. Five tests pass. Outward CAD winding is an
 input requirement; there is no native shader, editable layer, or save/reopen
 qualification for this new mask yet.
+
+The automated opaque-carrier prototype no longer relies on a list of known
+ray coordinates. It cleared the four previous glass failures and generated
+45,103 native continuation anchors in one tightly scoped tile. Adding
+strict local interval admission exposed 54 candidates that need an exact
+fallback. This blocks production promotion despite the clean permissive
+experiment; the next gate is to refine, not suppress, those candidates.
