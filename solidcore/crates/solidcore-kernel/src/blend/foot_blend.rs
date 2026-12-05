@@ -2517,7 +2517,8 @@ impl FootBlend {
 
     /// [`FootBlend::toe_normals_clear`], a face met where `excused` holds not counted: where
     /// the bead is cut afterwards (a neighbour's wall at an inside corner below 90 degrees,
-    /// whose face stands over this bead near the corner).
+    /// whose face stands over this bead near the corner). Only that hit is passed over: a
+    /// face met farther along the same toe's normal, outside the cut, still refuses.
     ///
     /// # Errors
     ///
@@ -2588,9 +2589,11 @@ impl FootBlend {
                 let ray = Ray::new(toe, normal)?;
                 let hits =
                     target.with_rollback_untouched(|copy| face_hits(k, copy, ray), |_| false)?;
-                let mut met = hits
-                    .iter()
-                    .filter(|hit| hit.distance > past && Some(hit.face) != own);
+                // the faces met where the bead is kept: a face where it is cut afterwards is
+                // passed over, and the next face along the ray still counts
+                let mut met = hits.iter().filter(|hit| {
+                    hit.distance > past && Some(hit.face) != own && !excused(hit.point)
+                });
                 let Some(first) = met.next() else {
                     continue;
                 };
@@ -2599,7 +2602,7 @@ impl FootBlend {
                     || met
                         .take_while(|hit| hit.distance <= first.distance + past)
                         .any(|hit| Some(hit.face) == other);
-                if first.distance > length || at_support || excused(first.point) {
+                if first.distance > length || at_support {
                     continue;
                 }
                 let gap = crate::error::blend::WeldGap::FaceBeyondToe;

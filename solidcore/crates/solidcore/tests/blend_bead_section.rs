@@ -5195,32 +5195,49 @@ mod corners {
     }
 
     /// Whether `p` lies inside a rod of radius `ROD` about the vertical through `(x, 0)`,
-    /// deeper than `1e-6`.
-    fn in_rod(p: Point3, x: f64) -> bool {
-        det::hypot(p.x - x, p.y) < ROD - 1e-6 && p.z > 1e-6
+    /// deeper than `e`.
+    fn in_rod(p: Point3, x: f64, e: f64) -> bool {
+        det::hypot(p.x - x, p.y) < ROD - e && p.z > e
     }
 
-    /// Whether `p` lies inside the rod on the origin or the gusset, deeper than `1e-6`.
-    fn in_rod_or_gusset(p: Point3) -> bool {
-        let e = 1e-6;
+    /// Whether `p` lies inside the rod on the origin or the gusset, deeper than `e`.
+    fn in_rod_or_gusset(p: Point3, e: f64) -> bool {
         let gusset = p.x > e
             && p.x < 30.0 - e
             && p.y > GAP + e
             && p.y < GAP + THICK - e
             && p.z > e
             && p.z < HIGH - e;
-        in_rod(p, 0.0) || gusset
+        in_rod(p, 0.0, e) || gusset
     }
 
-    /// The weld does not reach into the walls: none of its vertices lies `inside` them (a bead
-    /// not cut at a wall it runs into has its end section's toe there), nor below the floor.
-    fn clear_of(weld: &Brep, inside: &dyn Fn(Point3) -> bool) {
+    /// The weld does not reach into the walls: none of its vertices lies `inside` them deeper
+    /// than `1e-6` (a bead not cut at a wall it runs into has its end section's toe there), nor
+    /// below the floor, and no point along its edges deeper than the weld's fit tolerance (a
+    /// cut not on the wall's own surface, a plane across a rod, leaves the edges of its face
+    /// inside the rod between their ends).
+    fn clear_of(k: &Kernel, weld: &Brep, inside: &dyn Fn(Point3, f64) -> bool) {
+        use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
         for &v in weld.vertex_list() {
             let p = weld.vertex(v).unwrap().point;
             assert!(
-                !inside(p) && p.z > -1e-6,
+                !inside(p, 1e-6) && p.z > -1e-6,
                 "a vertex of the weld in a wall: {p:?}"
             );
+        }
+        for &e in weld.edge_list() {
+            let Some(curve) = edge::curve(weld, e).unwrap() else {
+                continue;
+            };
+            let ivl = edge::interval(weld, e).unwrap();
+            for i in 1..16_u32 {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 16.0;
+                let p = curve.evaluate(k, t, 0, true, false).unwrap()[0];
+                assert!(
+                    !inside(p, WELD_FIT_TOLERANCE) && p.z > -WELD_FIT_TOLERANCE,
+                    "a point along an edge of the weld in a wall: {p:?}"
+                );
+            }
         }
     }
 
@@ -5247,7 +5264,7 @@ mod corners {
             assert!(smb(&k, &part) == before, "h {h}: the part changed");
             let checked = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
             assert_eq!(checked.failures().count(), 0, "h {h}: {checked:?}");
-            clear_of(&body, &in_rod_or_gusset);
+            clear_of(&k, &body, &in_rod_or_gusset);
             println!("h {h}: volume {}", volume_to(&k, &mut body, 1e-8));
         }
     }
@@ -5274,14 +5291,16 @@ mod corners {
         assert!(smb(&k, &part) == before, "the part changed");
         let checked = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
         assert_eq!(checked.failures().count(), 0, "{checked:?}");
-        clear_of(&body, &|p| in_rod(p, -8.0) || in_rod(p, 8.0));
+        clear_of(&k, &body, &|p, e| in_rod(p, -8.0, e) || in_rod(p, 8.0, e));
     }
 
-    /// T29: a rod's bead that lies wholly behind the gusset's wall (only the piece of the foot
-    /// up to the seam named, 5.2 mm, against a part behind the wall of `lead / sin` = 6.9 mm
-    /// at legs 6) is refused naming the corner, the part unchanged.
+    /// T29: a rod's bead no longer than the bound on its part behind the gusset's wall (only
+    /// the piece of the foot up to the seam named, 5.2 mm, against `lead / sin` = 6.9 mm at
+    /// legs 6) is refused naming the corner, the part unchanged. The bound is a plane's: the
+    /// cut at the gusset would leave some of this bead (its outer toe near the seam lies in
+    /// front of the gusset), so this refusal is conservative, not a body that vanished.
     #[test]
-    fn a_rod_s_bead_wholly_behind_the_gusset_is_refused_at_the_corner() {
+    fn a_rod_s_bead_no_longer_than_its_part_behind_the_gusset_is_refused_at_the_corner() {
         let mut k = kernel();
         let mut part = rod_and_gusset_as_one(&mut k);
         let c = near_corner();
@@ -5381,7 +5400,7 @@ mod corners {
             assert!(before == after, "h {h}: a part changed");
             let checked = check_brep(&mut k, &mut weld, CheckLevel::Level2).unwrap();
             assert_eq!(checked.failures().count(), 0, "h {h}: {checked:?}");
-            clear_of(&weld, &in_rod_or_gusset);
+            clear_of(&k, &weld, &in_rod_or_gusset);
             // the parts turned and moved, then read back
             let mut moved: Vec<Brep> = rod_and_gusset(&mut k, &place)
                 .iter()

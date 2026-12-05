@@ -821,14 +821,16 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// fillet builds on `target`, with square ends as with shaped ones;
 /// [`crate::error::blend::BlendFailure::WeldNotBuilt`]
 /// naming the vertex where `edges` meet in a corner not built yet: an edge with both ends
-/// there, a third bead round an outside corner, an outside
+/// there that its spans both reach, an outside
 /// corner whose floor (the face both beads lie on) is not a plane or one of whose walls leans
-/// out over its bead and is not a plane or leans away from it past the weld's fit tolerance,
-/// an outside pair to mitre at a corner of more beads whose legs differ or whose walls are not
+/// out over its bead while either wall is not flat, or leans away from it past the weld's fit
+/// tolerance, an outside pair to mitre whose legs differ or whose walls are not
 /// square to the floor within that tolerance, an inside corner below 90 degrees with a wall
 /// that is neither a plane nor the outside of a cylinder (T29), two beads that share both
-/// faces without running on, and a bead so short that it lies wholly behind the other's wall
-/// (with the beads it runs on into smoothly); the same naming the edge for a concave bead on a
+/// faces without running on, and a bead no longer than the bound on its part behind the
+/// other's wall (with the beads it runs on into smoothly along material that runs on: the bound
+/// is a plane's, so a bead against a cylinder can be refused although its cut would leave some
+/// of it); the same naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
 /// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
 /// of a joint that is not straight between two planes ([`WeldGap::ConvexNotProved`]), or
@@ -986,6 +988,7 @@ pub fn bead_body_with_notices(
             pair: pairs.get(i).copied().flatten(),
         })
         .collect();
+    let reached = ends_reached(spans)?;
     let mut corners = Vec::new();
     for (&v, at) in &seen {
         let site = Site::vertex(TargetVertex::of_target(v));
@@ -1002,9 +1005,15 @@ pub fn bead_body_with_notices(
             let at_start = match (start == Some(v), end == Some(v)) {
                 (true, false) => true,
                 (false, true) => false,
-                // a closed edge has both ends at this vertex: two bead ends, which the corner
-                // construction does not represent yet
-                _ => return Err(not_built_at(site)),
+                // a closed edge has both ends at this vertex: the ends its spans reach are in
+                // the corner (the others are free ends); both, two bead ends of one joint,
+                // which the corner construction does not represent yet
+                _ => match reached {
+                    [true, true] => return Err(not_built_at(site)),
+                    [true, false] => true,
+                    [false, true] => false,
+                    [false, false] => continue,
+                },
             };
             ends_at.push((i, at_start));
         }
@@ -1184,6 +1193,23 @@ fn not_built_at(site: Site) -> SolidError {
     not_built(WeldGap::BeadsMeetAtVertex, site)
 }
 
+/// Which of a joint's ends a weld in `spans` reaches (its first span starting at the start,
+/// its last ending at the end; none named: the whole joint): only those can be in a corner.
+///
+/// # Errors
+///
+/// Those of the spans' order ([`BeadSpan::along`]).
+fn ends_reached(spans: &[BeadSpan]) -> Result<[bool; 2]> {
+    if spans.is_empty() {
+        return Ok([true; 2]);
+    }
+    let along = BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?;
+    Ok([
+        along.first().is_some_and(|s| s.from <= 0.0),
+        along.last().is_some_and(|s| s.to >= 1.0),
+    ])
+}
+
 /// The beads along `joints` on the parts `parts`, in one body: [`bead_body`]'s beads, each
 /// joint an edge of one part or two faces of two parts along the line where they meet
 /// ([`BeadJoint`]), so one weld can join several parts (a gusset on a plate against a tube:
@@ -1352,6 +1378,7 @@ pub fn beads_among_with_notices(
             site,
         });
     }
+    let reached = ends_reached(spans)?;
     let mut corners = Vec::new();
     for c in found {
         let mut meeting: Vec<usize> = c.ends.iter().map(|e| e.0).collect();
@@ -1361,8 +1388,19 @@ pub fn beads_among_with_notices(
         if meeting.len() < 2 {
             continue;
         }
-        // a closed joint whose ends both meet others there, as at a vertex
-        if meeting.len() != c.ends.len() {
+        // a closed joint whose ends both meet others there, as at a vertex: refused where its
+        // spans reach both (an end no span reaches is a free end, not in the corner)
+        let [first, last] = reached;
+        let active: Vec<usize> = c
+            .ends
+            .iter()
+            .filter(|&&(_, at_start)| if at_start { first } else { last })
+            .map(|e| e.0)
+            .collect();
+        let mut distinct = active.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() != active.len() {
             return Err(not_built_at(c.site));
         }
         corners.push(c);
@@ -2440,8 +2478,9 @@ fn corner_beads(
     // the cuts at inside corners below 90 degrees still to place (T29): a bead whose part
     // behind the other's wall runs past its own edge (a tube's foot split by its seam near
     // the corner) has the cut placed on the beads it runs on into as well
-    let mut smooth: Vec<([usize; 2], [f64; 2])> = Vec::new();
-    let mut walls: Vec<(usize, f64, f64, WallCut, Site)> = Vec::new();
+    // (each bead's index and whether its start is the end there, and its length at that end)
+    let mut smooth: Vec<([(usize, bool); 2], [f64; 2])> = Vec::new();
+    let mut walls: Vec<((usize, bool), f64, f64, WallCut, Site)> = Vec::new();
     // the spans every joint takes, in order (none: the whole joint); a joint's end is in a
     // corner only where its first span starts, or its last ends, there
     let along = if spans.is_empty() {
@@ -2567,7 +2606,7 @@ fn corner_beads(
             // collinear pieces share both their faces, which the corner below refuses.
             let sine = ea.away.cross(eb.away).length();
             if sine <= EFF_ZERO_RAD && ea.away.dot(eb.away) < 0.0 {
-                if let (Some(&(i, _)), Some(&(j, _)), Some(la), Some(lb)) = (
+                if let (Some(&i), Some(&j), Some(la), Some(lb)) = (
                     joined.get(a),
                     joined.get(b),
                     corner.get(a).map(|e| e.2),
@@ -2626,10 +2665,10 @@ fn corner_beads(
             if inside_ab != inside_ba {
                 return Err(refuse());
             }
-            let (ia, ib) = (joined.get(a).map(|e| e.0), joined.get(b).map(|e| e.0));
-            let (Some(ia), Some(ib)) = (ia, ib) else {
+            let (Some(&end_a), Some(&end_b)) = (joined.get(a), joined.get(b)) else {
                 return Err(defect("a pair of a corner's beads had no index in the corner's list, though the pairs are built from it"));
             };
+            let (ia, ib) = (end_a.0, end_b.0);
             if inside_ab {
                 // below 90 degrees each bead runs into the other's wall: cut it there
                 // (90 degrees to rounding is the plain join, the same body)
@@ -2646,8 +2685,8 @@ fn corner_beads(
                     // (a curved wall is the outside of a cylinder, convex toward the bead: it
                     // recedes from the other bead, whose part behind it is shorter still)
                     for (me, cut_end, wall_end, wall, w, u) in [
-                        (ia, (legs_a, a), eb, wb, wb_dir, ub),
-                        (ib, (legs_b, b), ea, wa, wa_dir, ua),
+                        (end_a, (legs_a, a), eb, wb, wb_dir, ub),
+                        (end_b, (legs_b, b), ea, wa, wa_dir, ua),
                     ] {
                         let (legs, own) = cut_end;
                         let length = corner.get(own).map_or(0.0, |c| c.2);
@@ -2816,30 +2855,43 @@ fn corner_beads(
         }
     }
     // each cut at an inside corner below 90 degrees on its bead, and on the beads that bead
-    // runs on into smoothly until their lengths together pass its part behind the wall
-    // (`lead / sine`); a run shorter than that, a bead lying wholly behind the wall, is refused
-    for (me, length, need, cut, site) in walls {
+    // runs on into smoothly from its other end until their lengths together pass its part
+    // behind the wall (`lead / sine`), along material that runs on: a bead whose span stops
+    // short of its other end (a weld in spans) has a gap there, past which nothing of this
+    // part is. A run no longer than that bound (it may lie wholly behind the wall) is refused;
+    // the bound is a plane's, so it can refuse a bead against a cylinder whose cut would leave
+    // some of it (decided from the cut itself: a tracker task)
+    let whole = along.len() == 1 && reaching(true).is_some() && reaching(false).is_some();
+    for ((me, at_start), length, need, cut, site) in walls {
         let mut run = length;
         let mut seen = vec![me];
+        // the bead the run is on, and whether it came in at its start
+        let mut on = (me, at_start);
         if let Some(c) = cuts.get_mut(me) {
             c.push(cut);
         }
         while run <= need {
+            if !whole {
+                return Err(not_built_at(site));
+            }
+            // the run leaves the bead at its other end
+            let out = (on.0, !on.1);
             let next = smooth.iter().find_map(|&([i, j], [li, lj])| {
-                if seen.contains(&i) && !seen.contains(&j) {
+                if i == out && !seen.contains(&j.0) {
                     Some((j, lj))
-                } else if seen.contains(&j) && !seen.contains(&i) {
+                } else if j == out && !seen.contains(&i.0) {
                     Some((i, li))
                 } else {
                     None
                 }
             });
-            let Some((j, lj)) = next else {
+            let Some((into, lj)) = next else {
                 return Err(not_built_at(site));
             };
-            seen.push(j);
+            seen.push(into.0);
             run += lj;
-            if let Some(c) = cuts.get_mut(j) {
+            on = into;
+            if let Some(c) = cuts.get_mut(into.0) {
                 c.push(cut);
             }
         }
@@ -2927,7 +2979,7 @@ struct Wrap {
 /// rung from the root to the floor's foot, the end section to the wall, and back to the root),
 /// how far its wall's foot stands out over the bead from the floor's normal through the root
 /// (negative: back from it), the wall's lean off square to the floor in degrees (signed alike),
-/// the wall's unit normal toward the bead, and whether the wall is a plane.
+/// the wall's unit normal toward the bead, and whether the wall's surface is a plane.
 struct WrapEnd {
     curves: Vec<Curve>,
     off: f64,
@@ -2938,19 +2990,17 @@ struct WrapEnd {
 
 /// The profile of bead end `e` (legs `legs`, floor support `floor`) that a wrap-around turns:
 /// in the plane of its end section, from the root along the floor to the floor's foot, along
-/// the end section (at `sagitta`) to the wall's foot, and back to the root. A wall whose foot
-/// stands out over the bead past `tolerance` is read for flatness within it.
+/// the end section (at `sagitta`) to the wall's foot, and back to the root.
 ///
 /// # Errors
 ///
-/// Those of the end section, the curves, the directions and the wall's planarity test.
+/// Those of the end section, the curves and the directions.
 fn wrap_end(
     k: &Kernel,
     e: &CornerEnd,
     legs: [f64; 2],
     floor: usize,
     sagitta: f64,
-    tolerance: f64,
 ) -> Result<WrapEnd> {
     let wall = 1 - floor;
     let s = &e.station;
@@ -2981,7 +3031,7 @@ fn wrap_end(
         off,
         lean,
         wall_normal,
-        wall_planar: e.planar(wall) || (off > tolerance && e.flat(k, wall, tolerance)?),
+        wall_planar: e.planar(wall),
     })
 }
 
@@ -2991,7 +3041,8 @@ fn wrap_end(
 /// profile to the second's ([`wrap_end`], [`blended_revolve`]), any legs and face profiles. A
 /// wall whose foot stands out over its bead past `tolerance` (a wall leaning out) turns into
 /// the part near the walls' corner: the part's corner, the block behind both walls' planes, is
-/// cut from the piece (Q287), so such a wall must be a plane. A wall leaning away from its bead
+/// cut from the piece (Q287), so both walls must then be flat (a plane, or a surface flat within
+/// `tolerance`). A wall leaning away from its bead
 /// past `tolerance` would put the profile behind the axis; its bead is refused before (its end
 /// toe lies past the wall's face at the corner), and the corner too. With the piece, the larger
 /// lean in degrees where a wall's foot stands off the normal past `tolerance` (what the user is
@@ -3010,15 +3061,22 @@ fn wrap_piece(
 ) -> Result<Option<(Brep, Option<f64>)>> {
     let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
     let (from, to) = (
-        wrap_end(k, ea, legs_a, ja, sagitta, tolerance)?,
-        wrap_end(k, eb, legs_b, jb, sagitta, tolerance)?,
+        wrap_end(k, ea, legs_a, ja, sagitta)?,
+        wrap_end(k, eb, legs_b, jb, sagitta)?,
     );
-    let over = from.off > tolerance || to.off > tolerance;
-    if (over && !(from.wall_planar && to.wall_planar))
-        || from.off < -tolerance
-        || to.off < -tolerance
-    {
+    if from.off < -tolerance || to.off < -tolerance {
         return Ok(None);
+    }
+    // where either wall leans out the part's corner is cut behind both walls' planes: each
+    // must be flat, a plane or a surface flat within the tolerance (an upright wall made as a
+    // B-spline too)
+    let over = from.off > tolerance || to.off > tolerance;
+    if over {
+        for (wall, e, j) in [(&from, ea, ja), (&to, eb, jb)] {
+            if !(wall.wall_planar || e.flat(k, 1 - j, tolerance)?) {
+                return Ok(None);
+            }
+        }
     }
     let mut piece = blended_revolve(
         k,
