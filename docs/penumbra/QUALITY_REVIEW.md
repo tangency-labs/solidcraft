@@ -148,3 +148,10 @@ shader**, and the guarded continuation successfully shaded the four known
 re-entry paths with no injected CPU coordinates. The full diagnostic tile
 was clean again. General source ownership admission and broad controls are
 still required before a native region can qualify.
+
+A CPU reference for millimetre-scale convex edge wear isolates triangles by
+CAD occurrence and face IDs, so a reused face ID on a different instance
+cannot inherit the mask. Tessellation diagonals, concave edges and open
+boundaries do not create wear. Five tests pass. Outward CAD winding is an
+input requirement; there is no native shader, editable layer, or save/reopen
+qualification for this new mask yet.
