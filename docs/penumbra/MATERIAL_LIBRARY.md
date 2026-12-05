@@ -52,3 +52,12 @@ mixtures; this host still refuses transmission, texture maps, aging,
 flakes and metal-energy compensation. The native controls do not yet
 qualify multibounce statistical convergence, broader PBR combinations
 or the desktop. No change to a default or saved material.
+
+The experimental layered host advertises PBR but not refraction; the
+ordinary host still advertises its independently qualified refraction.
+The native fixture verifies the capability distinction on both devices.
+
+A second, non-distributed CAD assembly passed unchanged full preparation
+and an initial 480 × 320 Radeon still with all 1,317,152 triangles. This
+is a small visual regression case for the geometry budget and authored
+opaque finishes, not a dense 4K/8K, animation, or optics qualification.

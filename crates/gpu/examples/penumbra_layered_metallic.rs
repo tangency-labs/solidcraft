@@ -181,6 +181,20 @@ fn main() -> R<()> {
     }))?;
     let ordinary = wavefront::tiled_final_host()?;
     let layered = wavefront::tiled_final_host_with_layered_metallic()?;
+    let advertises = |host: &ImageHost, name: &str| -> R<bool> {
+        let d = serde_json::to_value(host.descriptor()?)?;
+        Ok(d["profiles"].as_array().is_some_and(|profiles| {
+            profiles.iter().any(|p| {
+                p["features"]
+                    .as_array()
+                    .is_some_and(|features| features.iter().any(|f| f.as_str() == Some(name)))
+            })
+        }))
+    };
+    assert!(advertises(&layered, "pbr")?);
+    assert!(!advertises(&layered, "refraction")?);
+    assert!(advertises(&ordinary, "refraction")?);
+
     let active_coat = ClearCoat::new(0.67, 0.32, 1.49)?;
     let zero_coat = ClearCoat::new(0.0, 0.32, 1.49)?;
     let mesh = sphere();

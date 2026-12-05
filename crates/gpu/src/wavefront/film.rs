@@ -421,7 +421,7 @@ impl TiledExecutor {
 }
 impl ImageExecutor for TiledExecutor {
     fn supports_aging(&self) -> bool {
-        true
+        !self.layered_metallic
     }
     fn supports_supersampling(&self) -> bool {
         true
@@ -430,7 +430,7 @@ impl ImageExecutor for TiledExecutor {
         true
     }
     fn supports_glass_models(&self) -> bool {
-        true
+        !self.layered_metallic
     }
     fn memory_limit_bytes(&self) -> u64 {
         TILED_WORK_LIMIT
@@ -444,7 +444,10 @@ impl ImageExecutor for TiledExecutor {
         };
         d.profiles.retain(|p| p.mode == RenderMode::Final);
         for p in &mut d.profiles {
-            p.features.retain(|f| *f != RenderFeature::Progressive);
+            p.features.retain(|f| {
+                *f != RenderFeature::Progressive
+                    && (!self.layered_metallic || *f != RenderFeature::Refraction)
+            });
         }
         d.scratch = ScratchLayout {
             sample_scale: 1,
