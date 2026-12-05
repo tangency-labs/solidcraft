@@ -3595,35 +3595,51 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
 /// How many even steps of position a Plane Along Path's handle samples its path in.
 const PATH_PLANE_STEPS: u32 = 64;
 
+/// The samples a Plane Along Path's handle stands on, kept for one path, chain and model:
+/// the dialog's only slot, so memory stays bounded, and the model held so another design or
+/// a later model never matches by chance. A path that gave no samples is kept too.
+#[derive(Clone)]
+struct PathPlaneSamples {
+    path: String,
+    chain: bool,
+    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    samples: Option<std::sync::Arc<Vec<(f64, Vec3)>>>,
+}
+
 /// Where a Plane Along Path's handle can stand: the point on its path at each of
-/// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane reads the
-/// path (Tangent chain included). Each sample resolves the path, so they are kept in the
-/// context's memory for the picked path and chain and found again on the next frame.
-fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Vec<(f64, Vec3)>> {
+/// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane reads
+/// the path (Tangent chain included). The path is resolved once per path, chain and model, and
+/// the answer kept in the context's memory.
+fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<std::sync::Arc<Vec<(f64, Vec3)>>> {
     use solidcraft_engine::doc::construct::GeoRef;
     let Kind::PathPlane { sketch, chain, .. } = &d.kind else { return None };
     let path = match d.inputs.first()?.items.first()? {
-        Sel::Edge { point, .. } => GeoRef::Edge { at: *point, name: None },
+        // A reopened plane keeps its saved edge, name included, until another is picked.
+        Sel::Edge { point, .. } => d
+            .extra
+            .get("path")
+            .and_then(|saved| serde_json::from_value::<GeoRef>(saved.clone()).ok())
+            .unwrap_or(GeoRef::Edge { at: *point, name: None }),
         Sel::SketchCurve { id, sketch: named } => GeoRef::SketchCurve { sketch: named.or(*sketch)?, curve: id.clone() },
         _ => return None,
     };
-    let key = egui::Id::new(("sc_path_plane_samples", format!("{path:?}"), *chain, app.session.model_revision()));
-    if let Some(kept) = ctx.data(|m| m.get_temp::<std::sync::Arc<Vec<(f64, Vec3)>>>(key)) {
-        return Some(kept.as_ref().clone());
+    let key = format!("{path:?}");
+    let world = crate::open_meshing::session_world(&app.session);
+    let slot = egui::Id::new("sc_path_plane_samples");
+    if let Some(kept) = ctx.data(|m| m.get_temp::<PathPlaneSamples>(slot))
+        && kept.path == key
+        && kept.chain == *chain
+        && std::sync::Arc::ptr_eq(&kept.world, &world)
+    {
+        return kept.samples;
     }
-    let st = crate::open_meshing::session_world(&app.session);
-    let samples: Vec<(f64, Vec3)> = (0..=PATH_PLANE_STEPS)
-        .filter_map(|k| {
-            let t = f64::from(k) / f64::from(PATH_PLANE_STEPS);
-            let at = solidcraft_engine::doc::PlaneRef::AlongPath { path: Box::new(path.clone()), t: format!("{t}").into(), chain: *chain };
-            app.session.doc.resolve_plane_in(&Default::default(), &at, 0, 0, Some(&st)).ok().map(|p| (t, p.origin))
-        })
-        .collect();
-    if samples.len() < 2 {
-        return None;
-    }
-    ctx.data_mut(|m| m.insert_temp(key, std::sync::Arc::new(samples.clone())));
-    Some(samples)
+    let positions: Vec<f64> = (0..=PATH_PLANE_STEPS).map(|k| f64::from(k) / f64::from(PATH_PLANE_STEPS)).collect();
+    let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &path, *chain, &positions)
+        .ok()
+        .filter(|s| s.len() > 1)
+        .map(std::sync::Arc::new);
+    ctx.data_mut(|m| m.insert_temp(slot, PathPlaneSamples { path: key, chain: *chain, world, samples: samples.clone() }));
+    samples
 }
 
 /// The point on the screen path `screen` (position, point) at position `t`, between the two
@@ -3671,7 +3687,8 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let mut handle = None;
     let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
     if let (Some(samples), Some(now)) = (samples, now) {
-        let screen: Vec<(f64, Pos2)> = samples.iter().filter_map(|(s, p)| proj.to_screen(*p).map(|q| (*s, q))).collect();
+        let screen: Vec<(f64, Pos2)> =
+            samples.iter().filter_map(|(s, p)| proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()).map(|q| (*s, q))).collect();
         if screen.len() > 1
             && let Some(at) = path_point_at(&screen, now)
         {
@@ -3687,7 +3704,7 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             }
             if response.dragged()
                 && let Some(pointer) = response.interact_pointer_pos()
-                && let Some(mut moved) = path_position_near(&screen, pointer)
+                && let Some(mut moved) = path_position_near(&screen, pointer).filter(|m| m.is_finite())
             {
                 if !crate::tool_modifiers::manipulator_free() {
                     moved = (moved * 100.0).round() / 100.0;

@@ -1446,6 +1446,17 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     read(last, 1.0)
 }
 
+/// The points at `positions` (each 0…1) of the way along `path` (an edge, with `chain` its
+/// tangent chain, or a sketch curve) in the model `st`, each with its position: the path
+/// picked and walked once, as the saved plane or point reads it. For a caller that shows a
+/// path, such as Plane Along Path's handle. A position the path refuses is left out.
+pub fn along_path_points(doc: &Document, st: &ModelState, path: &GeoRef, chain: bool, positions: &[f64]) -> Result<Vec<(f64, Vec3)>> {
+    let vals = BTreeMap::new();
+    let ctx = Ctx { doc, vals: &vals, st, depth: 0, component: 0 };
+    let run = resolve_path(&ctx, path, chain)?;
+    Ok(positions.iter().filter_map(|&t| path_at(&run, t).ok().map(|(p, _)| (t, p))).collect())
+}
+
 /// What a tangent plane touches: a surface of one of the analytic kinds, or a face of any other
 /// kind (a spline face, such as a loft's), kept as its body and its index there.
 enum Touched<'a> {
