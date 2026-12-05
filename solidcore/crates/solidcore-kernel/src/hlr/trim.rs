@@ -68,9 +68,40 @@ struct Straight {
     t1: f64,
     per_break: usize,
     forward: bool,
+    /// Its chord: its first and last samples, worked out once.
+    ends: (Vec3, Vec3),
 }
 
 impl Straight {
+    /// The straight edge `a`..`b`, sampled from `t0` to `t1` (in reverse unless `forward`),
+    /// `at` chords of curved edges before it.
+    fn new(
+        at: usize,
+        a: Vec3,
+        b: Vec3,
+        [t0, t1]: [f64; 2],
+        per_break: usize,
+        forward: bool,
+    ) -> Straight {
+        let mut s = Straight {
+            at,
+            a,
+            b,
+            t0,
+            t1,
+            per_break,
+            forward,
+            ends: (a, b),
+        };
+        let ts = s.params();
+        let (first, last) = (
+            ts.first().copied().unwrap_or(t0),
+            ts.last().copied().unwrap_or(t1),
+        );
+        s.ends = (s.at(first), s.at(last));
+        s
+    }
+
     /// The parameters it was sampled at, in the boundary's order, as [`build`] samples a piece.
     fn params(&self) -> Vec<f64> {
         let mut ts: Vec<f64> = (0..self.per_break)
@@ -90,12 +121,7 @@ impl Straight {
 
     /// Its chord: its first and last samples.
     fn chord(&self) -> (Vec3, Vec3) {
-        let ts = self.params();
-        let (first, last) = (
-            ts.first().copied().unwrap_or(self.t0),
-            ts.last().copied().unwrap_or(self.t1),
-        );
-        (self.at(first), self.at(last))
+        self.ends
     }
 }
 
@@ -427,16 +453,14 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             let pieces = b.windows(2).count();
             let is_straight = match c {
                 C3::Line { a: from, b: to } if pieces == 1 => {
-                    let [t0, t1] = c.domain();
-                    straight.push(Straight {
-                        at: chords.len(),
-                        a: *from,
-                        b: *to,
-                        t0,
-                        t1,
+                    straight.push(Straight::new(
+                        chords.len(),
+                        *from,
+                        *to,
+                        c.domain(),
                         per_break,
-                        forward: u.forward,
-                    });
+                        u.forward,
+                    ));
                     true
                 }
                 _ => false,
