@@ -3682,20 +3682,14 @@ fn point_in_polygon(point: Vec2, polygon: &[[f64; 2]]) -> bool {
 /// and its half circle of radius `half` stays clear of every drilled hole (#26652).
 fn end_is_clear(end: [f64; 2], half: f64, copper: &[Vec<[f64; 2]>], drills: &[Vec<[f64; 2]>]) -> bool {
     let point = Vec2::new(end[0], end[1]);
-    let within = |outline: &Vec<[f64; 2]>, reach: f64| point_in_polygon(point, outline) || outline_distance(outline, end) < reach;
+    let within = |outline: &Vec<[f64; 2]>, reach: f64| {
+        if outline.len() < 3 {
+            return false;
+        }
+        let outline = Loop2::polygon(&outline.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+        outline.contains(point) || distance_to_loop(&outline, point).is_some_and(|d| d < reach)
+    };
     !copper.iter().any(|outline| within(outline, 1e-9)) && !drills.iter().any(|outline| within(outline, half))
-}
-
-/// How far `p` is from a closed outline's edges.
-fn outline_distance(outline: &[[f64; 2]], p: [f64; 2]) -> f64 {
-    let mut best = f64::INFINITY;
-    for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)).take(outline.len()) {
-        let d = [b[0] - a[0], b[1] - a[1]];
-        let len2 = d[0] * d[0] + d[1] * d[1];
-        let t = if len2 > 0.0 { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        best = best.min((p[0] - (a[0] + t * d[0])).hypot(p[1] - (a[1] + t * d[1])));
-    }
-    best
 }
 
 /// The middle of a drill outline: the average of its points, which is the centre of a round drill
