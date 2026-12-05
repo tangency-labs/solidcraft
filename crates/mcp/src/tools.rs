@@ -914,8 +914,8 @@ impl CallContext {
 }
 
 /// Engine/control commands that only read design or document state (never mutate the design,
-/// undo history, or files). Shared by `server::side_call` and `backend::remote` so read-only
-/// inspections never stall behind slow or cancelled requests.
+/// undo history, or files). Used by `server::side_call` so concurrent read-only inspections never
+/// stall behind an in-flight call on the primary connection.
 #[cfg(not(target_arch = "wasm32"))]
 const READ_ONLY_COMMANDS: &[&str] = &[
     "document.list",

@@ -8198,6 +8198,7 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
         "model.faces",
         "sketch.inspect",
     ];
+    let same_conn_read_only_commands = ["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
     for cmd in read_only_commands {
         let exec_line =
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": cmd}}}).to_string();
@@ -8212,11 +8213,17 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "call_command", "arguments": {"id": cmd}}}).to_string();
         assert!(crate::server::side_call(&call_cmd_line).is_some(), "call_command {cmd} must be allowed as side_call");
 
-        assert!(
+        let expect_same_conn = same_conn_read_only_commands.contains(&cmd);
+        assert_eq!(
             crate::backend::remote::is_read_only_query("engine.execute", &json!({"command": cmd})),
-            "remote engine.execute {cmd} must be marked read_only"
+            expect_same_conn,
+            "remote engine.execute {cmd} same-connection read_only mismatch"
         );
-        assert!(crate::backend::remote::is_read_only_query("command", &json!({"id": cmd})), "remote command {cmd} must be marked read_only");
+        assert_eq!(
+            crate::backend::remote::is_read_only_query("command", &json!({"id": cmd})),
+            expect_same_conn,
+            "remote command {cmd} same-connection read_only mismatch"
+        );
     }
 
     for tool in ["measure", "inspect_design", "body_topology", "find_commands", "list_commands", "describe_command"] {
@@ -8234,9 +8241,12 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
         );
     }
 
-    for method in ["document.inspect", "document.revision", "document.selection", "engine.commands", "mcp.options"] {
+    for method in ["document.revision", "document.selection", "mcp.options"] {
         assert!(crate::backend::remote::is_read_only_query(method, &json!({})), "{method} must be read_only");
     }
+    // Design-content inspection waits behind an outstanding request on the same connection
+    // (matching SolidCraft::is_read_only on the control server); concurrent MCP calls use side_call.
+    assert!(!crate::backend::remote::is_read_only_query("document.inspect", &json!({})));
     assert!(crate::backend::remote::is_read_only_query("ui.documents", &json!({})));
     assert!(!crate::backend::remote::is_read_only_query("ui.documents", &json!({"action": "close"})));
 }
