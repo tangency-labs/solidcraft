@@ -71,10 +71,17 @@ impl crate::Document {
         // The chart tolerance a sketch is drawn and solved at.
         const TOLERANCE: f64 = 1e-6;
         let record = body.body.record();
-        let chart = crate::kernel::surface_chart::SurfaceChart::build(record, face, pick, TOLERANCE)
+        // The pick is a click on the display mesh, not an exact point of the surface: it is
+        // projected onto the face with a tolerance of the body's own size, and the chart is then
+        // stored at the sketch tolerance, with its origin exactly on the surface.
+        let locate = (body.body.size() * 5e-2).clamp(1e-3, 0.5);
+        let found = crate::kernel::surface_chart::SurfaceChart::build(record, face, pick, locate)
             .map_err(|error| crate::DocError::Invalid(format!("no chart on that face: {error}")))?;
-        let axes = *chart.chart();
-        let target = self.strong_face_target(body, face, solidcore_record::Vec3::new(pick[0], pick[1], pick[2]))?;
+        let axes = *found.chart();
+        let chart = crate::kernel::surface_chart::SurfaceChart::from_axes(record, face, axes.origin, axes.u_axis, axes.v_axis, TOLERANCE)
+            .map_err(|error| crate::DocError::Invalid(format!("no chart on that face: {error}")))?;
+        let origin = chart.point(0.0, 0.0).unwrap_or(pick);
+        let target = self.strong_face_target(body, face, solidcore_record::Vec3::new(origin[0], origin[1], origin[2]))?;
         let surface =
             SurfaceRef { target, chart: SurfaceChart { origin: axes.origin, u_axis: axes.u_axis, v_axis: axes.v_axis, tolerance: TOLERANCE } };
         self.add_feature(crate::document::FeatureKind::SurfaceSketch { surface, sketch: solidcraft_sketch::Sketch::new() }, name)

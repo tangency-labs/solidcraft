@@ -23486,10 +23486,33 @@ fn eval_feature_kind(
                 });
             }
             // The curves lifted to the body for display: each drawn curve sampled in the chart
-            // and taken to millimetres through the surface.
+            // and taken to millimetres through the surface. A straight chart segment is not a
+            // straight surface curve: it is split by metric length first, so the lifted polyline
+            // follows the face instead of cutting a chord through the body.
             let mut lines = Vec::new();
             for index in 0..solved.curves.len() {
-                let samples: Vec<[f64; 3]> = solved.polyline(index).into_iter().filter_map(|p| chart.point(p.x, p.y)).collect();
+                let chart_points = solved.polyline(index);
+                let mut samples: Vec<[f64; 3]> = Vec::new();
+                for pair in chart_points.windows(2) {
+                    let [a, b] = pair else { continue };
+                    let (dx, dy) = (b.x - a.x, b.y - a.y);
+                    let steps = match chart.metric(a.x, a.y) {
+                        Some(m) => {
+                            let length = (m.e * dx * dx + 2.0 * m.f * dx * dy + m.g * dy * dy).max(0.0).sqrt();
+                            (length / 0.5).ceil().clamp(1.0, 64.0) as usize
+                        }
+                        None => 16,
+                    };
+                    for k in 0..steps {
+                        let t = k as f64 / steps as f64;
+                        if let Some(point) = chart.point(a.x + dx * t, a.y + dy * t) {
+                            samples.push(point);
+                        }
+                    }
+                }
+                if let Some(last) = chart_points.last().and_then(|p| chart.point(p.x, p.y)) {
+                    samples.push(last);
+                }
                 if samples.len() >= 2 {
                     lines.push(samples);
                 }

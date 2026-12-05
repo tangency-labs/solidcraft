@@ -414,7 +414,9 @@ pub(in crate::cmd) fn surface_pick(s: &Session, value: &Value, cmd: &str) -> Res
             let frame = doc.model_body_offset(body).map(|offset| mat_mul(&placement, offset)).unwrap_or(placement);
             let inverse = mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
             let local_point = apply_point(&inverse, point);
-            let tolerance = (body.body.size() * 1e-4).max(1e-5);
+            // The pick is a click on the display mesh, not an exact point: the faces holding it
+            // are searched with a tolerance of the body's own size, as the chart's build does.
+            let tolerance = (body.body.size() * 5e-2).clamp(1e-3, 0.5);
             let holding = match body.body.faces_within(local_point, tolerance) {
                 Ok(holding) => holding,
                 Err(_) => continue,
