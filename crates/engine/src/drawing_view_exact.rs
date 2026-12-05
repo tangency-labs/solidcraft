@@ -15,8 +15,10 @@
 //! A view that hides tangent edges still closes an outline across one (#26614): a silhouette that
 //! ends with no other silhouette to meet, on a tangent edge, goes on along the seen part of that
 //! edge until it meets another silhouette's end or comes back round ([`carried`]), as a filleted
-//! hole's rim in a pictorial view. Where those edges are seen comes from a second `hlr` call with
-//! those bodies' tangent edges kept ([`Calls::carry`]); every other tangent edge stays out.
+//! hole's rim or a filleted boss's base in a pictorial view. What it goes on along is drawn as
+//! that silhouette, so the closed outline is one line role and one weight. Where those edges are
+//! seen comes from a second `hlr` call with those bodies' tangent edges kept ([`Calls::carry`]);
+//! every other tangent edge stays out.
 //!
 //! A sheet's views lend each other the bodies they prepare for `hlr` ([`PreparedBodies`], #13218):
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
@@ -384,8 +386,10 @@ pub(super) fn lines(
         if !carries.is_empty() {
             let wanted: BTreeSet<usize> =
                 carries.iter().flat_map(|carry| carry.open.keys()).filter_map(|i| placed.get(*i).map(|item| item.group)).collect();
+            let at = web_time::Instant::now();
             let (kept, made) = with_tangent_edges(placed, shown, opts, &wanted, &cancel, &mut *prepared)?;
             exact.prepared += made;
+            exact.prepare_ms += at.elapsed().as_secs_f64() * 1000.;
             for carry in &carries {
                 calls.carry(&prepared.defs, &kept, carry, &cancel, &mut exact)?;
             }
@@ -635,21 +639,24 @@ impl Calls<'_> {
             let rims: Vec<Rim> = of
                 .iter()
                 .filter_map(|line| match line.source {
-                    Source::Edge { edge, .. } if left_out(edge) => Some(Rim::of(edge, line)),
+                    Source::Edge { edge, .. } if left_out(edge) => Some(Rim::of(line)),
                     _ => None,
                 })
                 .collect();
-            let mut by_edge: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
-            for (rim, run) in carried(&rims, ends, self.model_chord) {
-                let Some(edge) = rims.get(rim).map(|rim| rim.edge) else { continue };
-                exact.uncertain += run.iter().filter(|stretch| stretch.uncertain).count();
-                let accuracy = run.iter().map(|stretch| stretch.accuracy).fold(CurveAccuracy::Analytic, worse);
-                let geometry: Vec<Seg2> = run.iter().map(|stretch| stretch.seg).collect();
-                self.pieces(&geometry, accuracy, Visibility::Visible, clip, by_edge.entry(edge).or_default());
+            // What goes on from a silhouette is drawn as that silhouette, the face's outline, seen:
+            // the same line role, so the same weight, layer and name on the sheet, in the
+            // snapshot, the picks and every export, and the closed rim reads as one outline.
+            let mut by_face: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
+            for run in carried(&rims, ends, self.model_chord) {
+                let Some(face) = ends.get(run.end).map(|end| end.face) else { continue };
+                exact.uncertain += run.stretches.iter().filter(|stretch| stretch.uncertain).count();
+                let accuracy = run.stretches.iter().map(|stretch| stretch.accuracy).fold(CurveAccuracy::Analytic, worse);
+                let geometry: Vec<Seg2> = run.stretches.iter().map(|stretch| stretch.seg).collect();
+                self.pieces(&geometry, accuracy, Visibility::Visible, clip, by_face.entry(face).or_default());
             }
             let Some(Ok(drawn)) = exact.drawn.get_mut(i) else { continue };
-            for (edge, pieces) in by_edge {
-                drawn.push(ViewLine { shown: i, reference: carry.of_reference, source: Source::Edge { edge, tangent: true }, pieces });
+            for (face, pieces) in by_face {
+                drawn.push(ViewLine { shown: i, reference: carry.of_reference, source: Source::Silhouette { face }, pieces });
             }
         }
         Some(())
@@ -666,13 +673,23 @@ struct Carry {
 }
 
 /// A silhouette's end that no other silhouette end of its body meets: where it is on `hlr`'s
-/// screen, the way the silhouette leaves it (a unit vector), and how far its piece may lie off
-/// the true curve.
+/// screen, the way the silhouette leaves it (a unit vector), how far its piece may lie off the
+/// true curve, and the face whose silhouette it is (what goes on from it is drawn as that
+/// silhouette).
 #[derive(Clone, Copy, Debug)]
 struct End {
     at: Vec2,
     out: Vec2,
     off: f64,
+    face: usize,
+}
+
+/// What one open end goes on along: the end's index, and the run's stretches (of one rim), end to
+/// end the way it is gone along.
+#[derive(Clone, Debug)]
+struct Run {
+    end: usize,
+    stretches: Vec<Stretch>,
 }
 
 /// One segment of a tangent edge's line as `hlr` drew it with the edge kept: whether the view
@@ -689,13 +706,12 @@ struct Stretch {
 /// A tangent edge the view leaves out: its line's stretches, end to end along it.
 #[derive(Clone, Debug)]
 struct Rim {
-    edge: usize,
     stretches: Vec<Stretch>,
 }
 
 impl Rim {
-    /// Edge `edge`'s `line`.
-    fn of(edge: usize, line: &hlr::Line) -> Rim {
+    /// The edge's `line`.
+    fn of(line: &hlr::Line) -> Rim {
         let stretches = line
             .pieces
             .iter()
@@ -705,7 +721,7 @@ impl Rim {
                 piece.geometry.iter().map(move |seg| Stretch { seg: *seg, seen, uncertain, accuracy: piece.accuracy })
             })
             .collect();
-        Rim { edge, stretches }
+        Rim { stretches }
     }
 }
 
@@ -736,16 +752,17 @@ fn worse(a: CurveAccuracy, b: CurveAccuracy) -> CurveAccuracy {
 fn open_ends(lines: &[&hlr::Line], chord: f64) -> Vec<End> {
     let counts = |piece: &hlr::Piece| piece.visibility != Visibility::Hidden && piece.geometry.iter().map(Seg2::length).sum::<f64>() > chord;
     let mut ends = Vec::new();
-    for line in lines.iter().filter(|line| matches!(line.source, Source::Silhouette { .. })) {
+    for line in lines {
+        let Source::Silhouette { face } = line.source else { continue };
         if let Some(first) = line.pieces.first().filter(|&piece| counts(piece))
             && let (Some(seg), Some(going)) = (first.geometry.first(), first.geometry.iter().find(|seg| seg.length() > 0.0))
         {
-            ends.push(End { at: seg.start(), out: going.start_tangent() * -1.0, off: deviation(first.accuracy) });
+            ends.push(End { at: seg.start(), out: going.start_tangent() * -1.0, off: deviation(first.accuracy), face });
         }
         if let Some(last) = line.pieces.last().filter(|&piece| counts(piece))
             && let (Some(seg), Some(going)) = (last.geometry.last(), last.geometry.iter().rev().find(|seg| seg.length() > 0.0))
         {
-            ends.push(End { at: seg.end(), out: going.end_tangent(), off: deviation(last.accuracy) });
+            ends.push(End { at: seg.end(), out: going.end_tangent(), off: deviation(last.accuracy), face });
         }
     }
     let meets = |a: &End, b: &End| a.at.dist(b.at) <= chord + a.off + b.off;
@@ -778,7 +795,8 @@ struct Touch {
 const ONE_WAY: f64 = 0.5;
 
 /// The stretches of `rims` (one body's tangent edges the view leaves out) that its open silhouette
-/// `ends` go on along (#26614), each run end to end the way it is gone along, with its rim's index.
+/// `ends` go on along (#26614), each run end to end the way it is gone along, with the end it goes
+/// on from.
 /// An end goes on from the nearest rim it lies on (within `chord` and both curves' deviations),
 /// the way its silhouette leaves it, along the rim's seen stretches and on along any rim that goes
 /// on from where one ends (the same rim, when it closes), until it meets another end or comes back
@@ -787,7 +805,7 @@ const ONE_WAY: f64 = 0.5;
 /// The run between two ends is drawn once, from whichever end goes along it first. A rim no end
 /// lies on is not drawn, nor is one an end lies on but leaves the other way, as where the
 /// silhouette lies along the rim itself.
-fn carried(rims: &[Rim], ends: &[End], chord: f64) -> Vec<(usize, Vec<Stretch>)> {
+fn carried(rims: &[Rim], ends: &[End], chord: f64) -> Vec<Run> {
     let boxes: Vec<Vec<Aabb2>> = rims.iter().map(|rim| rim.stretches.iter().map(|stretch| stretch.seg.bounds()).collect()).collect();
     let mut touches: Vec<Touch> = Vec::new();
     for (e, end) in ends.iter().enumerate() {
@@ -819,7 +837,7 @@ fn carried(rims: &[Rim], ends: &[End], chord: f64) -> Vec<(usize, Vec<Stretch>)>
         {
             continue;
         }
-        out.extend(runs);
+        out.extend(runs.into_iter().map(|(_, stretches)| Run { end: touch.end, stretches }));
     }
     out
 }
@@ -1549,28 +1567,31 @@ mod tests {
                 Stretch { seg, seen: middle < PI && !hidden.contains(&k), uncertain: false, accuracy: CurveAccuracy::Analytic }
             })
             .collect();
-        Rim { edge: 7, stretches }
+        Rim { stretches }
     }
 
     /// The ends of a hole's near half arc, the round's silhouette, at either side of [`rim`]: each
-    /// leaves going up the sheet, the way round the rim's far half.
+    /// leaves going up the sheet, the way round the rim's far half. They are told apart as the
+    /// silhouettes of faces 3 and 4.
     fn sides() -> [End; 2] {
         let up = Vec2::new(0.0, 1.0);
-        [End { at: Vec2::new(5.0, 0.0), out: up, off: 0.0 }, End { at: Vec2::new(-5.0, 0.0), out: up, off: 0.0 }]
+        [End { at: Vec2::new(5.0, 0.0), out: up, off: 0.0, face: 3 }, End { at: Vec2::new(-5.0, 0.0), out: up, off: 0.0, face: 4 }]
     }
 
-    /// The segments of `runs`, one after another, each from its rim 0.
-    fn segments_of(runs: &[(usize, Vec<Stretch>)]) -> Vec<Seg2> {
-        assert!(runs.iter().all(|(rim, run)| *rim == 0 && run.iter().all(|stretch| stretch.seen)), "{runs:?}");
-        runs.iter().flat_map(|(_, run)| run.iter().map(|stretch| stretch.seg)).collect()
+    /// The segments of `runs`, one after another, each seen.
+    fn segments_of(runs: &[Run]) -> Vec<Seg2> {
+        assert!(runs.iter().all(|run| run.stretches.iter().all(|stretch| stretch.seen)), "{runs:?}");
+        runs.iter().flat_map(|run| run.stretches.iter().map(|stretch| stretch.seg)).collect()
     }
 
     /// #26614: the silhouette's end at one side goes on along the rim's seen far half, across the
     /// rim's own start, to the end at the other side, end to end: the hole's outline closes. Gone
-    /// along from the other end too, the half is drawn once.
+    /// along from the other end too, the half is drawn once, as the silhouette it goes on from.
     #[test]
     fn an_open_silhouette_goes_on_along_the_seen_half_of_a_rim_to_the_other_end() {
-        let segs = segments_of(&carried(&[rim(&[])], &sides(), 0.01));
+        let runs = carried(&[rim(&[])], &sides(), 0.01);
+        assert!(runs.iter().all(|run| run.end == 0), "{runs:?}");
+        let segs = segments_of(&runs);
         let length: f64 = segs.iter().map(Seg2::length).sum();
         assert!((length - 5.0 * std::f64::consts::PI).abs() < 1e-9, "{length}: {segs:?}");
         for w in segs.windows(2) {
@@ -1583,10 +1604,17 @@ mod tests {
     }
 
     /// Where the rim is hidden on the way (a part in front of it), each end goes on only as far as
-    /// it is seen: the stretch hidden stays out, and nothing hidden is drawn.
+    /// it is seen: the stretch hidden stays out, and nothing hidden is drawn. Each part goes as the
+    /// silhouette it goes on from: the right one from the end at the right, the left from the left.
     #[test]
     fn an_open_silhouette_stops_where_the_rim_is_no_longer_seen() {
-        let segs = segments_of(&carried(&[rim(&[1])], &sides(), 0.01));
+        let runs = carried(&[rim(&[1])], &sides(), 0.01);
+        for run in &runs {
+            let right = run.stretches.iter().all(|stretch| stretch.seg.point_at(0.5).x > 0.0);
+            assert_eq!(run.end, if right { 0 } else { 1 }, "{runs:?}");
+        }
+        assert_eq!(runs.iter().map(|run| run.end).collect::<BTreeSet<_>>(), BTreeSet::from([0, 1]), "{runs:?}");
+        let segs = segments_of(&runs);
         let length: f64 = segs.iter().map(Seg2::length).sum();
         assert!((length - 3.0 * 5.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-9, "{length}: {segs:?}");
         let middle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_4 };
@@ -1600,11 +1628,15 @@ mod tests {
         let full = rim(&[]);
         let (first, second): (Vec<Stretch>, Vec<Stretch>) = (full.stretches[..4].to_vec(), full.stretches[4..].to_vec());
         let back: Vec<Stretch> = second.iter().rev().map(|stretch| Stretch { seg: stretch.seg.reversed(), ..*stretch }).collect();
-        let rims = [Rim { edge: 1, stretches: first }, Rim { edge: 2, stretches: back }];
+        let rims = [Rim { stretches: first }, Rim { stretches: back }];
         let runs = carried(&rims, &sides(), 0.01);
-        let length: f64 = runs.iter().flat_map(|(_, run)| run).map(|stretch| stretch.seg.length()).sum();
+        let length: f64 = runs.iter().flat_map(|run| &run.stretches).map(|stretch| stretch.seg.length()).sum();
         assert!((length - 5.0 * std::f64::consts::PI).abs() < 1e-9, "{length}: {runs:?}");
-        assert_eq!(runs.iter().map(|(rim, _)| *rim).collect::<BTreeSet<_>>(), BTreeSet::from([0, 1]), "{runs:?}");
+        // The far half, 0 to 180 degrees, is a quarter of each half circle.
+        for side in [1.0, -1.0] {
+            let on: f64 = runs.iter().flat_map(|run| &run.stretches).filter(|s| s.seg.point_at(0.5).x * side > 0.0).map(|s| s.seg.length()).sum();
+            assert!((on - 2.5 * std::f64::consts::PI).abs() < 1e-9, "{side}: {on}: {runs:?}");
+        }
     }
 
     /// Where the two half rims meet, a seam that also starts there, seen and leaving within 60
@@ -1620,18 +1652,18 @@ mod tests {
             uncertain: false,
             accuracy: CurveAccuracy::Analytic,
         };
-        let rims = [Rim { edge: 0, stretches: vec![seam] }, Rim { edge: 1, stretches: first }, Rim { edge: 2, stretches: second }];
+        let rims = [Rim { stretches: vec![seam] }, Rim { stretches: first }, Rim { stretches: second }];
         let runs = carried(&rims, &sides(), 0.01);
-        let length: f64 = runs.iter().flat_map(|(_, run)| run).map(|stretch| stretch.seg.length()).sum();
+        let length: f64 = runs.iter().flat_map(|run| &run.stretches).map(|stretch| stretch.seg.length()).sum();
         assert!((length - 5.0 * std::f64::consts::PI).abs() < 1e-9, "{length}: {runs:?}");
-        assert_eq!(runs.iter().map(|(rim, _)| *rim).collect::<BTreeSet<_>>(), BTreeSet::from([1, 2]), "{runs:?}");
+        assert!(runs.iter().flat_map(|run| &run.stretches).all(|s| matches!(s.seg, Seg2::Arc { .. })), "the seam: {runs:?}");
     }
 
     /// A tangent edge no silhouette end lies on stays out; so does one a silhouette ends on but
     /// lies along (a round seen along the flat face it meets, #24560), leaving it the other way.
     #[test]
     fn a_tangent_edge_that_goes_on_from_no_silhouette_stays_out() {
-        assert!(carried(&[rim(&[])], &[End { at: Vec2::new(20.0, 20.0), out: Vec2::new(0.0, 1.0), off: 0.0 }], 0.01).is_empty());
+        assert!(carried(&[rim(&[])], &[End { at: Vec2::new(20.0, 20.0), out: Vec2::new(0.0, 1.0), off: 0.0, face: 0 }], 0.01).is_empty());
         let upright = Stretch {
             seg: Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 10.0) },
             seen: true,
@@ -1639,10 +1671,10 @@ mod tests {
             accuracy: CurveAccuracy::Analytic,
         };
         let along = [
-            End { at: Vec2::new(0.0, 10.0), out: Vec2::new(0.0, 1.0), off: 0.0 },
-            End { at: Vec2::new(0.0, 0.0), out: Vec2::new(0.0, -1.0), off: 0.0 },
+            End { at: Vec2::new(0.0, 10.0), out: Vec2::new(0.0, 1.0), off: 0.0, face: 0 },
+            End { at: Vec2::new(0.0, 0.0), out: Vec2::new(0.0, -1.0), off: 0.0, face: 0 },
         ];
-        assert!(carried(&[Rim { edge: 0, stretches: vec![upright] }], &along, 0.01).is_empty());
+        assert!(carried(&[Rim { stretches: vec![upright] }], &along, 0.01).is_empty());
     }
 
     /// The open ends of one body's silhouettes: two half arcs that meet at the bottom leave their
@@ -1664,7 +1696,7 @@ mod tests {
         let open = open_ends(&lines, 0.01);
         assert_eq!(open.len(), 2, "{open:?}");
         for (at, out) in [(Vec2::new(-5.0, 0.0), Vec2::new(0.0, 1.0)), (Vec2::new(5.0, 0.0), Vec2::new(0.0, 1.0))] {
-            assert!(open.iter().any(|end| end.at.dist(at) < 1e-9 && end.out.dist(out) < 1e-9), "{at:?}: {open:?}");
+            assert!(open.iter().any(|end| end.at.dist(at) < 1e-9 && end.out.dist(out) < 1e-9 && end.face == 3), "{at:?}: {open:?}");
         }
         let circle = line(arc(0.0, 2.0 * PI), Visibility::Visible);
         assert!(open_ends(&[&circle], 0.01).is_empty());
