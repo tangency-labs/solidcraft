@@ -1348,7 +1348,6 @@ mod tests {
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::error::curve::{BaseCurveMethod, CurveFailure};
     use crate::error::topology::TopologyFailure;
-    use crate::error::ErrorKind;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::geom_utility::p2::ContinuityType;
     use crate::math::det;
@@ -1419,7 +1418,7 @@ mod tests {
         assert_eq!(
             e.topology_failure(),
             Some(&TopologyFailure::NoPlaneThroughCurves {
-                class: ErrorKind::InvalidInput
+                class: crate::error::ErrorKind::InvalidInput
             })
         );
         assert_eq!(
@@ -1432,7 +1431,7 @@ mod tests {
         assert_eq!(
             e.topology_failure(),
             Some(&TopologyFailure::NoPlaneThroughCurves {
-                class: ErrorKind::InvalidInput
+                class: crate::error::ErrorKind::InvalidInput
             })
         );
         assert_eq!(
