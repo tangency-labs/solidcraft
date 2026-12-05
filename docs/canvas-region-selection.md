@@ -4,7 +4,13 @@ This step extends raykholo's Canvas to Sketch implementation with the selection
 behaviour developed by CoolAlien999, with ChatGPT and ChatGPT Work assistance.
 It builds on independent tolerances, coloured previews and resolution choices.
 
-## Interaction proposal
+## Current draft behaviour
+
+A plain click replaces the selection. Modifier-click appends a pick immediately,
+including a repeat pick. The shared tolerance applies to every row, and new picks
+inherit it. Row activation highlights a region without changing the tolerance.
+
+## Interaction proposal pending maintainer approval
 
 A plain click keeps existing regions: it activates a matching region or adds a
 new source region. The shared selection toggle modifier adds an unselected region
@@ -24,9 +30,9 @@ a maintainer decision before readiness. The complete candidate's behaviour is
 preserved for review; a legacy interaction option must not be claimed unless it
 actually exists. Existing command inputs and saved sketch geometry are unchanged.
 
-## Source-region identity and queued work
+## Proposed source-region identity and queued work
 
-Each pointer intent records its source, serial, optional marker target and focus
+In the proposed interaction, each pointer intent records its source, serial, optional marker target and focus
 revision. Work resolves queued intents in click order against the selected image
 grid, beside the native window thread. Regions match when each source seed lies
 in the other's connected mask; nearby screen markers alone do not establish
@@ -44,13 +50,8 @@ receiver; completed background selection cannot reopen the tool or alter a desig
 
 ## Validation scope
 
-The extraction must retain the earlier tests' coverage of independent values,
-row activation, removal and command parameters while adapting the plain-click
-expectation to the proposed preservation behaviour. Tests copied from the full
-candidate additionally cover repeated shaded PNG/JPEG picks, broad overlapping
-masks, rapid toggles, marker priority, the region bound, stale results and shared
-modifier settings on supported platforms.
-
-This document describes intended extracted behaviour. Actual executed tests,
-native interactions, screenshots and untested platforms belong in the PR's
-validation report; preparation alone is not a successful test result.
+The current draft is validated against historical replacement and addition, shared
+tolerance, row activation, removal and command parameters. Tests for the separate
+selection proposal exercise queued picks and matching helpers without enabling
+that interaction in the live click route. Executed tests, native captures and
+untested platforms are recorded in the PR description.

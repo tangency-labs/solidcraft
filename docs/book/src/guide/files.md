@@ -698,10 +698,9 @@ or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its 
 ## Canvas to Sketch: selected regions and shared tolerance
 
 Open **Trace Region** from a canvas context menu. Click a shape to select its region.
-A plain click keeps existing regions: it activates a matching region or adds a new one.
-The toggle modifier shown in the card (Ctrl on Windows and Linux) adds an unselected
-region or removes a matching region. Shift follows the existing selection settings.
-Repeated picks in the same source region do not create duplicate entries.
+A plain click replaces the selection with the clicked region. Use the add modifier
+shown in the card to append another pick. Repeated picks can appear as separate
+rows. Use **Remove** to remove a row.
 
 The tolerance slider adjusts all selected regions together. Additional Ctrl-clicked
 regions inherit the current tolerance. Selecting a numbered row highlights that

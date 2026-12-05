@@ -24,6 +24,7 @@ pub(crate) struct TraceState {
     pub active: Option<usize>,
     confirmed: Vec<[f64; 2]>,
     picks: Vec<TracePick>,
+    #[cfg(test)]
     next_pick: u64,
     focus_revision: u64,
     resolution: u32,
@@ -37,6 +38,7 @@ impl Default for TraceState {
             active: None,
             confirmed: Vec::new(),
             picks: Vec::new(),
+            #[cfg(test)]
             next_pick: 0,
             focus_revision: 0,
             resolution: PreparedTrace::DEFAULT_RESOLUTION,
@@ -1216,9 +1218,6 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, _a
     let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).cloned() else {
         return false;
     };
-    if panel.trace && (!c.visible || c.opacity <= 0.0 || app.session.folder_hidden(crate::browser::CANVASES)) {
-        return false;
-    }
     let Some((_, point)) = canvas_point(app, &c, proj, screen, panel.trace) else { return false };
     if panel.trace {
         if add && panel.picked_both && panel.points.len() >= MAX_TRACE_POINTS {
@@ -1262,9 +1261,6 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
     let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else {
         return;
     };
-    if panel.trace && (!c.visible || c.opacity <= 0.0 || app.session.folder_hidden(crate::browser::CANVASES)) {
-        return;
-    }
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
     let anchored_plane = c.anchor.as_ref().filter(|_| panel.trace).and_then(|a| state.sketch(a.sketch).map(|sk| sk.plane));
@@ -1889,6 +1885,18 @@ mod tests {
         // A plain click replaces the picks, including on an existing marker.
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false, false));
         assert_eq!(points(&h).len(), 1);
+        // A repeated modifier pick remains a separate row under the historical policy.
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
+        finish_selection(&mut h);
+        assert_eq!(points(&h).len(), 2);
+        // Trace picking has historically followed the image plane even when the canvas is hidden.
+        h.app.session.doc.canvases[0].visible = false;
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false, false));
+        assert_eq!(points(&h).len(), 1);
+        h.app.session.doc.canvases[0].visible = true;
+        h.app.session.doc.canvases[0].opacity = 0.0;
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
+        assert_eq!(points(&h).len(), 2);
         h.app.tree.canvas_panel.as_mut().unwrap().points.resize(super::MAX_TRACE_POINTS, [0.0, 0.0]);
         assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), true, false));
         assert_eq!(points(&h).len(), super::MAX_TRACE_POINTS);
