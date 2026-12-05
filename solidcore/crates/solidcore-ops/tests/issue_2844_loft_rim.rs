@@ -13,8 +13,8 @@
 //! distance at its edge's middle (its offsets are taken there), so its chord there joins
 //! (10 - d, 0, 30) to the point d down the ruling.
 //!
-//! Its own test binary, on the kernel's default fixes: none is set. The last test rounds a copy
-//! of the loft on a kernel with every fix on, the round built as its definition.
+//! Its own test binary, on the kernel's default fixes: none is set. The last two tests round
+//! the loft with every fix on, the round built as its definition.
 #![allow(clippy::disallowed_methods)] // closed-form oracles, not ops geometry
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 use solidcore::math::det;
@@ -439,12 +439,43 @@ fn one_arc_of_the_rim_rounds_and_ends_square_at_its_joints() {
             [9, 19, 12],
             "r {r}: faces, edges, vertices"
         );
+        // the round takes only what lies in the band between the caps: a quarter of it
         let v = volume(&b);
         let loft = loft_volume();
-        assert!(v < loft && loft - v < band(r), "r {r}: {v}");
+        assert!(v < loft && loft - v < band(r) / 4.0, "r {r}: {v}");
 
         // the round is kept as its definition
         let (_, made) = kernel_copy(&b);
+
+        // the four new vertices, the rails' ends, lie on the caps' planes x = |y|, two on each,
+        // within their own tolerance and the rounding of |x - |y|| / sqrt 2
+        let old = |p: Point3| {
+            let joint = 10.0 * det::cos(FRAC_PI_4);
+            [(15.0, 0.0), (joint, 30.0)]
+                .iter()
+                .any(|&(a, z)| rel(p.x.abs(), a) + rel(p.y.abs(), a) + (p.z - z).abs() < 1e-9)
+        };
+        let mut sides = [0, 0];
+        for &id in made.vertex_list().iter() {
+            let vx = made.vertex(id).unwrap();
+            let p = vx.point;
+            if old(p) {
+                continue;
+            }
+            let off = (p.x - p.y.abs()).abs() / 2.0_f64.sqrt();
+            let rounding = 4.0 * f64::EPSILON * (p.x.abs() + p.y.abs());
+            assert!(
+                p.x > 0.0 && off <= vx.tolerance + rounding,
+                "r {r}: rail end {p:?} {off} off its cap plane, tolerance {}",
+                vx.tolerance
+            );
+            sides[usize::from(p.y > 0.0)] += 1;
+        }
+        assert_eq!(
+            sides,
+            [2, 2],
+            "r {r}: rail ends on the caps at -45 and 45 degrees"
+        );
         let rounds = made
             .face_list()
             .iter()
