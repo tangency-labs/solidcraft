@@ -795,12 +795,14 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 6. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
-For a concave round on a closed edge whose rail leaves its face over a sharp convex far edge, the
-default is edge contact: the ball rolls on that edge and the spine continues as the other offset
-meeting its pipe. The round keeps its radius and the edge stays sharp. Test:
-`tangent_rollover.rs` `a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. A straight wall with
-open ends, and a pocket past its walls, are still refused (`wr696_fit_sizes.rs`, `blend.rs`). Convex
-overflow still moves the sharp edge.
+For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
+contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
+The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
+`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. On an open edge the round ends on its
+end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
+end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
+`wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
