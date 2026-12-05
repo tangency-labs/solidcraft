@@ -182,6 +182,8 @@ pub trait BackingTooltipExt: Sized {
     fn backing_on_disabled_hover_ui(self, body: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_on_hover_ui_at_pointer(self, body: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_on_hover_text(self, text: impl Into<WidgetText>) -> Self;
+    /// Form help with shared paragraph placement, without assigning an accessible name.
+    fn backing_on_hover_help(self, text: impl Into<WidgetText>) -> Self;
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self;
     fn backing_on_hover_text_at_pointer(self, text: impl Into<WidgetText>) -> Self;
     /// The tooltip opens beside `beside` (left of it, else right), not over the widget: for a row of
@@ -246,10 +248,35 @@ impl BackingTooltipExt for egui::Response {
     fn backing_on_hover_text(self, text: impl Into<WidgetText>) -> Self {
         let text = text.into();
         describe_for_accessibility(&self, text.text());
-        self.backing_on_hover_ui(|ui| {
+        self.backing_on_hover_help(text)
+    }
+    fn backing_on_hover_help(self, text: impl Into<WidgetText>) -> Self {
+        let text = text.into();
+        let mut tip = egui::Tooltip::for_enabled(&self);
+        let style = self.ctx.global_style();
+        let font = egui::TextStyle::Body.resolve(&style);
+        let long = tip.popup.is_open() && self.ctx.fonts_mut(|fonts| {
+            let line_height = fonts.row_height(&font);
+            fonts.layout(text.text().to_owned(), font, style.visuals.text_color(), style.spacing.tooltip_width).size().y > 2.0 * line_height
+        });
+        // Paragraphs below a form row can obscure its footer. Prefer the space above
+        // the field, then its sides; retain native placement for short hints.
+        if long {
+            tip.popup = tip.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[
+                egui::RectAlign::TOP_END,
+                egui::RectAlign::RIGHT_START,
+                egui::RectAlign::LEFT_START,
+            ]);
+        }
+        show_backing_tooltip(self.id, tip, |ui| {
             ui.set_max_width(ui.spacing().tooltip_width);
-            ui.label(text);
-        })
+            if long {
+                ui.add(egui::Label::new(text).wrap());
+            } else {
+                ui.label(text);
+            }
+        });
+        self
     }
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self {
         self.backing_on_disabled_hover_ui(|ui| {

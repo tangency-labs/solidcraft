@@ -4791,6 +4791,45 @@ fn importer_file_facts_drive_visibility_enabled_choices_and_defaults_without_run
     assert!(params(&fields).unwrap().get("flatten").is_none());
 }
 
+#[test]
+fn import_options_long_help_does_not_cover_footer() {
+    let help = "Choose the direction that should point upwards after import. The source file may use a different coordinate convention from this design. Inspect the preview before opening the model and choose the axis that keeps the part in its intended working position. This choice rotates the imported geometry without changing its dimensions. If the file contains several parts, the same direction applies to every part so their relative positions stay consistent. Check the orientation of mounting faces and holes as well as the overall outline. When comparing several files from the same source, use the same axis convention for each import to keep their working directions aligned.";
+    for language in ["en", "de"] {
+        let _language = solidcraft_ui_text::scope(language);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = language.into();
+        let mut importer = importing_entry();
+        importer.input_schema = json!({"type":"object","properties":{
+            "axis":{"type":"string","title":"Up axis","enum":["Y","Z"],"default":"Z","description":help}
+        }});
+        h.app.plugin_menu.listed = vec![listed("sample", vec![importer])];
+        h.app.plugin_menu.loaded = true;
+        h.app.home.open = false;
+        open_entry(&mut h.app, 0, 0);
+        h.app.plugin_menu.dialogs.last_mut().unwrap().source = Some("part.smp".into());
+        h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        h.frames(4);
+        let at = crate::scenario::handle_at("plugin_dialog:field:axis").expect("axis choice");
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(4);
+        let mut tooltip = None;
+        for shape in &h.shapes {
+            crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    if text.galley.text() == help {
+                        tooltip = Some(egui::Rect::from_min_size(text.pos, text.galley.size()).expand(8.0));
+                    }
+                }
+            });
+        }
+        let tooltip = tooltip.expect("description tooltip is painted");
+        for key in ["dialog:cancel", "dialog:ok"] {
+            let button = crate::scenario::rect_of(key).expect("footer button");
+            assert!(!tooltip.intersects(button), "help {tooltip:?} covers {key} {button:?}");
+        }
+    }
+}
+
 /// Deliver a completed hook deterministically, preserving the snapshot set when it was submitted.
 fn finish_import_fields(dialog: &mut EntryDialog, schema: Value) {
     let (tx, rx) = std::sync::mpsc::channel();
