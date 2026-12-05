@@ -5429,7 +5429,7 @@ impl SolveApp {
         } else {
             semantic_content::ensure_session(self, ctx);
         }
-        if !self.synthetic.is_empty() || !self.held_click.is_empty() {
+        if !self.synthetic.is_empty() || !self.held_click.is_empty() || self.pointers.has_held_tool_tap() {
             ctx.request_repaint();
         }
         issue_report::tick(self, ctx);
@@ -5576,6 +5576,7 @@ impl SolveApp {
         self.hold_click_after_typing(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
+        self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
         // Over a quiet view, pointer motion asks egui for no frame after this one: the window
         // asked for this one only if the motion lit up something new
         // (`viewport::follow_pointer_without_frame`). Queued control-channel input keeps the frames
