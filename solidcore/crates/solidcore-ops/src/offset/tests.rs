@@ -8444,14 +8444,14 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
 /// and |x| < a (`x sqrt(r^2 - x^2) / 2 + r^2 asin(x / r) / 2` integrated in closed form).
 /// - the part: the cylinder, pi 2.25 4, less the round's corner swept about the axis,
 ///   2 pi (0.3 (1.5^2 - 1.2^2) / 2 - 0.3^3 / 3 - 1.2 pi 0.3^2 / 4), less the notch, the slices
-///   `strip(r_out(z), 1.32, 0.18)` over 2.5..4, r_out 1.5 up to z = 3.7 and on the round
+///   `strip(r_out(z), 1.32, 0.18)` over 2.5..4, `r_out` 1.5 up to z = 3.7 and on the round
 ///   1.2 + sqrt(0.09 - (z - 3.7)^2) above: 28.0117590067;
 /// - less the hollow without the notch: the bore of radius 1.35 from z = 0.15 to 3.7, the inset
 ///   round's ring from 3.7 to 3.85, pi (1.44 0.15 + 0.6 pi 0.15^2 + 2 0.15^3 / 3), and the
 ///   opening of radius 1.2 from 3.85 to the top: 21.823188032;
 /// - plus the notch's walls and floor thickened by 0.15 where they stand in that hollow (every
 ///   edge of the notch is concave, so the insets of its faces meet at sharp edges): the slices
-///   `strip(r_in(z), 1.17, 0.33)` over 2.35..4, r_in the hollow's radius at z: 0.1631508869.
+///   `strip(r_in(z), 1.17, 0.33)` over 2.35..4, `r_in` the hollow's radius at z: 0.1631508869.
 ///
 /// That is 6.3517218615 with the thickened inner wall carried up to the open top, the issue's
 /// hand value. Ending it where it meets the round's inset at z = 3.85, the opening above
