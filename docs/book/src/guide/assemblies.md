@@ -367,7 +367,9 @@ With contact sets on, the joints stop where two parts of a set touch (`stopped_b
 those that leave both parts where they are go on toward the point.
 
 The solver places what it reaches from the root and from grounded components. A chain of joints
-that is joined to nothing grounded is never placed, so driving one of its joints moves nothing.
+that is joined to nothing grounded holds one of its own parts where the design has it and places
+the rest from that, so its parts sit on their joints either way; driving one of its joints still
+moves nothing.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under

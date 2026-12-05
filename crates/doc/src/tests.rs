@@ -6763,6 +6763,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         }),
         copy_of: None,
         sheet: false,
+        unchecked_faces: Vec::new(),
     };
     let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
     let shared = SharedRecords::new(raw.clone());
@@ -7108,6 +7109,129 @@ fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
     m2.evaluate(&bad_fwd);
     let ext_err = m2.result(extrude_id).and_then(|r| r.error.as_deref()).unwrap_or_default();
     assert!(ext_err.contains("forward reference"), "{ext_err}");
+}
+
+/// #23774 follow-up: two lines whose lengths each take what a driven dimension measures on the
+/// other depend on each other: refused as a circular reference, whatever their stored lengths.
+#[test]
+fn dimensions_that_depend_on_each_other_through_driven_dimensions_are_refused() {
+    let mut doc = Document::new("loop");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|k| k.id == c) {
+            c.driven = true;
+        }
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 20.0);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca, Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb, Some("mb")).unwrap();
+    // One way is fine: `a` takes what `b` measures.
+    let pa = doc.new_model_param("mb", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: la, value: 20.0 }, Some(pa.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    // Both ways is a loop: refused, naming both.
+    let pb = doc.new_model_param("ma", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: lb, value: 20.0 }, Some(pb.clone())).unwrap();
+    let e = doc.check_driven_timeline().unwrap_err().to_string();
+    assert!(e.contains("circular reference") && e.contains(&pa) && e.contains(&pb), "{e}");
+    // A saved file that does it fails cleanly, also when the stored lengths differ.
+    if let Some(c) = doc.sketch_mut(s).unwrap().constraints.iter_mut().find(|c| c.param.as_deref() == Some(pb.as_str())) {
+        c.kind.set_value(35.0);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
+}
+
+/// #23774 follow-up: an expression that fails with what a driven dimension of its own sketch
+/// measures now is the sketch's error; the sketch never keeps the value from before.
+#[test]
+fn a_dimension_whose_expression_fails_as_its_sketch_settles_reports_it() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    // Valid while the diagonal is under 60: 50 gives 33.17.
+    let p = doc.new_model_param("sqrt(3600 - (diag / (1 mm))^2) * 1 mm", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 30.0 }, Some(p)).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A 60 wide plate: the diagonal is 67.08, the square root of a negative number.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("diag") || e.contains("sqrt") || e.contains("negative"), "the sketch reports the failed value: {e:?}");
+}
+
+/// #25097 follow-up: in a chain A → B → C of dimensions using driven dimensions of their own
+/// sketch, C's expression may fail for a moment while B still waits for what A measures now. The
+/// sketch settles first; only an expression that still fails then is the error.
+#[test]
+fn a_chain_of_dimensions_settles_before_an_expression_error_is_reported() {
+    let mut doc = Document::new("chain");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64, driven: bool| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = driven.then(|| {
+            let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+            if let Some(k) = sk.constraints.iter_mut().find(|k| k.id == c) {
+                k.driven = true;
+            }
+            c
+        });
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 10.0, true);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0, true);
+    let (lc, _) = line(&mut sk, 20.0, 3.0, false);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca.unwrap(), Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb.unwrap(), Some("mb")).unwrap();
+    let pa = doc.new_model_param("10 mm", "mm").unwrap();
+    let pb = doc.new_model_param("2 * ma", "mm").unwrap();
+    let pc = doc.new_model_param("sqrt((mb - ma) / (1 mm)) * 1 mm", "mm").unwrap();
+    for (l, p, v) in [(la, &pa, 10.0), (lb, &pb, 20.0), (lc, &pc, 10f64.sqrt())] {
+        doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l, value: v }, Some(p.clone())).unwrap();
+    }
+    doc.check_driven_timeline().unwrap();
+    let length = |m: &Model, p: &str| {
+        let state = m.state();
+        let sk = &state.sketch(s).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(p)).and_then(|c| c.kind.value()).unwrap()
+    };
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A at 30: on the first pass B is still 20, so C would take the square root of -10. Once A
+    // and B settle (30 and 60), C is the square root of 30.
+    doc.set_param(&pa, "30 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!((length(&m, &pb) - 60.0).abs() < 1e-6, "B follows A: {}", length(&m, &pb));
+    assert!((length(&m, &pc) - 30f64.sqrt()).abs() < 1e-6, "C follows A and B: {}", length(&m, &pc));
 }
 
 /// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
