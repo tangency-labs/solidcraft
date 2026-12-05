@@ -639,6 +639,78 @@ fn a_lost_pen_contact_in_a_hidden_tile_does_not_capture_the_next_mouse_click() {
 }
 
 #[test]
+fn a_pen_stroke_replays_its_press_after_typing() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for native in [false, true] {
+        let mut h = harness("sketch.line");
+        let screen = |h: &mut Harness, at| {
+            let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+            Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+        };
+        let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let frame = |phase, pos| {
+            let mut e = PointerEvent::new(Source::Pen, 9, phase, pos, 0.0);
+            e.buttons = u16::from(phase != Phase::Up);
+            e.button = (phase != Phase::Move).then_some(0);
+            PointerFrame { events: vec![e], ..Default::default() }
+        };
+        let events = vec![Event::Text("2".into()), Event::PointerMoved(a), button(a, true)];
+        if native {
+            h.frame_with_input(events, frame(Phase::Down, a));
+            h.frame_with_input(Vec::new(), PointerFrame::default());
+        } else {
+            h.frame_with_taps(events, PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+            h.frame_with_taps(Vec::new(), PlatformTaps { pen_down: true, ..Default::default() });
+        }
+        assert!(h.app.viewport.pen_line_stroke.is_some(), "the deferred pen-down starts its stroke when it replays");
+        if native {
+            h.frame_with_input(vec![Event::PointerMoved(b)], frame(Phase::Move, b));
+            h.frame_with_input(vec![button(b, false)], frame(Phase::Up, b));
+        } else {
+            h.frame_with_taps(vec![Event::PointerMoved(b)], PlatformTaps { pen_down: true, ..Default::default() });
+            h.frame_with_taps(vec![button(b, false)], PlatformTaps { pen_release: Some(b), ..Default::default() });
+        }
+        h.settle();
+        assert_eq!(curves(&h), 1, "the replayed stroke places its segment");
+    }
+}
+
+#[test]
+fn a_cancelled_pen_stroke_keeps_a_finished_chain_finished() {
+    use crate::pencil::PlatformTaps;
+    use egui::{Event, PointerButton, Pos2};
+    for continues in [false, true] {
+        let mut h = harness("sketch.line");
+        click_at(&mut h, [-25.0, -15.0]);
+        click_at(&mut h, [0.0, -15.0]);
+        assert_eq!(curves(&h), 1);
+        let previous = h.app.tool.as_ref().unwrap().clone();
+        let at = if continues { [0.0, -15.0] } else { [20.0, 20.0] };
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        let a = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with_taps(vec![Event::PointerMoved(a), button(a, true)], PlatformTaps { pen_press: Some(a), pen_down: true, ..Default::default() });
+        h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(u64::MAX);
+        h.frame_with_taps(vec![Event::WindowFocused(false), Event::PointerGone], PlatformTaps { lost: true, ..Default::default() });
+        h.frames(2);
+        let tool = h.app.tool.as_ref().unwrap();
+        if continues {
+            assert_eq!(tool.pts, previous.pts, "cancelling a continuation keeps the live chain");
+            assert_eq!(tool.picks, previous.picks);
+        } else {
+            assert!(tool.pts.is_empty(), "cancelling a separate pen stroke keeps its old chain finished");
+            assert!(tool.picks.is_empty());
+        }
+        h.frame_with(vec![Event::WindowFocused(true)]);
+        click_at(&mut h, [-10.0, 15.0]);
+        assert_eq!(curves(&h), if continues { 2 } else { 1 }, "the next mouse click continues only a live chain");
+    }
+}
+
+#[test]
 fn reported_pen_input_draws_a_segment_without_pencil_mode() {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
     use egui::{Event, PointerButton, Pos2};
