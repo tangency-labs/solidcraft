@@ -1384,6 +1384,10 @@ This still does not activate the experimental dispatcher in production.
 
 ## A general contact pipeline
 
+See the [contact literature and qualification plan](CONTACT_RESEARCH.md)
+for original papers, proposed experiments, and the scientific scope of
+the compatibility fallback.
+
 The first production refactor distinguishes five kinds of geometric
 evidence in retained separation: certified exterior-only separation,
 exact surface conflict, insufficiently proven clearance, a certified
