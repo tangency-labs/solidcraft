@@ -1346,3 +1346,29 @@ not certify Opus or enable a runtime mode. Replace the linear guard with
 a conservative BVH traversal for an actual submission lease before testing
 large scenes. Keep source uncertainty and the first boundary decision
 separate; falling back on a later glass exit is not safe.
+
+### Bounded traversal of the certified packed tree
+
+The same fixture can now walk the packed BVH instead of scanning the
+triangle array. The host checks complete disjoint leaf ranges, child
+ownership and bounds against the same immutable bytes uploaded for
+native intersection. A swept interval of the split origin and transport
+direction is computed once per ray and shared by the tree and linear
+controls. Bounds reject only strictly separate nodes; leaf tests still
+keep tied and uncertain surfaces. Exceeding the node visit or stack
+budget aborts the pass without committing any shade.
+
+The replay interleaves a 13-facet glass/opaque arrangement with
+192 spatially separated distractor facets. A 32-visit budget is less
+than the total node count and still recovers the first-boundary decision
+for both packed orders; a one-visit budget does not commit film. The
+test also rejects a modified leaf that omits an uploaded vertex before
+GPU dispatch. No-rival fallback reaches native smooth shade with
+bitwise agreement against the original linear RGBA control. These
+checks cover straight and oblique rays on RX 9070 XT and forced llvmpipe.
+
+This is still a two-ray, bounded qualification fixture, not a production
+submission lease or a measured speedup. It deliberately pauses for an
+unproved source and leaves opaque-in-glass shading unimplemented. Next:
+bind the traversal and source evidence to the production submission,
+then trace retained Opus regions before enabling image export.

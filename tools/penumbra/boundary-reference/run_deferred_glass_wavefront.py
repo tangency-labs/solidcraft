@@ -15,7 +15,7 @@ PATH_BYTES = 176
 SIGMA_D = (0.25, 0.5, 1.0)
 
 
-def scene(depth, *, reverse=False, oblique=False, blocker=None):
+def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0):
     camera, _, _, _ = fixture(-1.0, False, True)
     camera = bytearray(camera)
     struct.pack_into("<4f", camera, 0, 0, .5, 0, 0)
@@ -37,6 +37,9 @@ def scene(depth, *, reverse=False, oblique=False, blocker=None):
     if blocker is not None:
         z = blocker
         source.append((0, ((-3.,-3.,z), (5.,-3.,z), (-3.,5.,z))))
+    for i in range(extras):
+        x = 20. + 2*i
+        source.append((0, ((x,0.,-1.125), (x+1,0.,-1.125), (x,1.,-1.125))))
     if reverse:
         source.reverse()
     triangles, nodes = [], [None]
@@ -93,8 +96,8 @@ def encode_owned_exit(positive, *, epoch, sample, pixel, source_slot, hit_slot):
                         positive.owner,hit_slot,float(travel.hi[0]),1)
             + struct.pack("<24f",*(v for row in vectors for v in row)))
 
-def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacity=2, oblique=False, inventory_limit=0, expected_reason=1):
-    camera, geometry, tree = scene(depth,reverse=reverse,oblique=oblique)
+def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacity=2, oblique=False, inventory_limit=0, expected_reason=1, extras=0):
+    camera, geometry, tree = scene(depth,reverse=reverse,oblique=oblique,extras=extras)
     snapshot = CertifiedBvh(geometry, tree)
     incident_rays, entries, receipts = [], [], []
     count = 0

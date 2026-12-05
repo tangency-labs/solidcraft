@@ -44,50 +44,110 @@ fn inside_candidate_proof(t: Triangle, ray: Ray, radius: vec3<f32>) -> vec4<f32>
         vec4(bitcast<vec3<u32>>(t.b.xyz),0u),vec4(bitcast<vec3<u32>>(t.c.xyz),0u)));
 }
 
-fn inventory_separates_on_axis(hi: f32, lo: f32, radius: f32, d: f32,
-                               a: f32, b: f32, c: f32, upper: f32) -> bool {
-    // All coordinates are checked before using this interval. A projection
-    // can exclude a facet only on strict separation; touching survives.
-    let origin = iadd(iadd(vec2(hi), vec2(lo)), vec2(-radius, radius));
-    let swept = iadd(origin, imul(vec2(d), vec2(0.0, upper)));
-    return swept.y < min(a,min(b,c)) || swept.x > max(a,max(b,c));
+const INVENTORY_TREE: u32 = 0x80000000u;
+const INVENTORY_EXHAUSTED: u32 = 5u;
+
+fn supported_inventory_vector(v: vec3<f32>) -> bool {
+    // A flusher can compare subnormal words as zero before valid().
+    return !subnormal(bitcast<vec3<u32>>(v)) && valid(v);
 }
 
-fn inventory_bounds_miss(t: Triangle, ray: Ray, radius: vec3<f32>, upper: f32) -> bool {
+struct InventorySweep {
+    spans: V,
+    usable: bool,
+};
+
+fn swept_axis(hi: f32, lo: f32, radius: f32, d: f32, upper: f32) -> vec2<f32> {
+    let origin = iadd(iadd(vec2(hi), vec2(lo)), vec2(-radius, radius));
+    return iadd(origin, imul(vec2(d), vec2(0.0, upper)));
+}
+
+fn inventory_sweep(ray: Ray, radius: vec3<f32>, upper: f32) -> InventorySweep {
     let hi = ray.o.xyz;
     let lo = ray.transport_low.xyz;
     let d = ray.d.xyz;
-    if !(valid(hi) && valid(lo) && valid(radius) && all(radius >= vec3(0.0)) &&
-         valid(d) && valid(t.a.xyz) && valid(t.b.xyz) && valid(t.c.xyz)) { return false; }
-    // A flusher can compare subnormal words as zero before valid(); do not
-    // let that establish authority to exclude any part of the geometry.
-    if subnormal(bitcast<vec3<u32>>(hi)) || subnormal(bitcast<vec3<u32>>(lo)) ||
-       subnormal(bitcast<vec3<u32>>(radius)) || subnormal(bitcast<vec3<u32>>(d)) ||
-       subnormal(bitcast<vec3<u32>>(t.a.xyz)) || subnormal(bitcast<vec3<u32>>(t.b.xyz)) ||
-       subnormal(bitcast<vec3<u32>>(t.c.xyz)) { return false; }
-    for (var axis = 0u; axis < 3u; axis++) {
-        if inventory_separates_on_axis(hi[axis],lo[axis],radius[axis],d[axis],
-                                       t.a[axis],t.b[axis],t.c[axis],upper) { return true; }
+    if !(supported_inventory_vector(hi) && supported_inventory_vector(lo) &&
+         supported_inventory_vector(radius) && all(radius >= vec3(0.0)) &&
+         supported_inventory_vector(d) && upper > 0.0 && upper < 1e12) {
+        return InventorySweep(vconst(vec3(0.0)),false);
     }
-    return false;
+    return InventorySweep(V(swept_axis(hi.x,lo.x,radius.x,d.x,upper),
+                            swept_axis(hi.y,lo.y,radius.y,d.y,upper),
+                            swept_axis(hi.z,lo.z,radius.z,d.z,upper)),true);
 }
 
-// Walk every triangle in this small immutable fixture, not a caller mask
-// or the nominal BVH leaf alone. Source identity is only diagnostic here:
-// it never grants permission to skip an uncertain or positive source hit.
+fn inventory_separated(s: InventorySweep, lo: vec3<f32>, hi: vec3<f32>) -> bool {
+    if !(s.usable && supported_inventory_vector(lo) &&
+         supported_inventory_vector(hi) && all(lo <= hi)) { return false; }
+    let lower = vec3(s.spans.x.x,s.spans.y.x,s.spans.z.x);
+    let upper = vec3(s.spans.x.y,s.spans.y.y,s.spans.z.y);
+    // Strict separation only: exact contact must survive on every axis.
+    return any(upper < lo) || any(lower > hi);
+}
+
+fn inventory_facet_reason(k: u32, ray: Ray, nominal: u32, upper: f32,
+                          radius: vec3<f32>, sweep: InventorySweep) -> u32 {
+    if k == nominal { return 0u; }
+    let t = triangles[k];
+    if supported_inventory_vector(t.a.xyz) && supported_inventory_vector(t.b.xyz) &&
+       supported_inventory_vector(t.c.xyz) &&
+       inventory_separated(sweep,min(t.a.xyz,min(t.b.xyz,t.c.xyz)),
+                           max(t.a.xyz,max(t.b.xyz,t.c.xyz))) { return 0u; }
+    let proof = inside_candidate_proof(t,ray,radius);
+    if proof.x == 0.0 || (proof.x == 1.0 && proof.z > upper) { return 0u; }
+    // A source ID by itself does not consume any zero or positive hit.
+    return select(3u,4u,k == ray.state.y);
+}
+
 fn glass_inventory_reason(ray: Ray, nominal: u32, upper: f32, radius: vec3<f32>) -> u32 {
-    var source_unproved = false;
+    let sweep = inventory_sweep(ray,radius,upper);
+    var reason = 0u;
     for (var k = 0u; k < arrayLength(&triangles); k++) {
-        if k == nominal { continue; }
-        let facet = triangles[k];
-        if inventory_bounds_miss(facet,ray,radius,upper) { continue; }
-        let proof = inside_candidate_proof(facet,ray,radius);
-        // Only a proved miss or strictly later lower bound can be discarded.
-        if proof.x == 0.0 || (proof.x == 1.0 && proof.z > upper) { continue; }
-        if k != ray.state.y { return 3u; }
-        source_unproved = true;
+        let candidate = inventory_facet_reason(k,ray,nominal,upper,radius,sweep);
+        if candidate == 3u { return candidate; }
+        reason = max(reason,candidate);
     }
-    return select(0u, 4u, source_unproved);
+    return reason;
+}
+
+// The qualification host certifies the exact immutable tree and triangle
+// bytes before supplying this flag. Structural safeguards here prevent an
+// incomplete bounded walk from claiming all candidates were considered.
+fn glass_tree_reason(ray: Ray, nominal: u32, upper: f32, radius: vec3<f32>,
+                     budget: u32) -> u32 {
+    let sweep = inventory_sweep(ray,radius,upper);
+    var stack: array<u32,16>;
+    var size = 1u;
+    stack[0] = 0u;
+    var visits = 0u;
+    var reason = 0u;
+    let node_count = arrayLength(&nodes);
+    let facet_count = arrayLength(&triangles);
+    while size > 0u {
+        size -= 1u;
+        let index = stack[size];
+        if visits >= budget || index >= node_count { return INVENTORY_EXHAUSTED; }
+        visits += 1u;
+        let node = nodes[index];
+        if inventory_separated(sweep,node.lo,node.hi) { continue; }
+        if node.count == 0u {
+            // Increasing child indices prevent self edges and cycles.
+            if size > 14u || node.start <= index || node.start >= node_count ||
+               node_count - node.start < 2u { return INVENTORY_EXHAUSTED; }
+            stack[size] = node.start + 1u;
+            stack[size+1u] = node.start;
+            size += 2u;
+        } else {
+            if node.count > 4u || node.start >= facet_count ||
+               node.count > facet_count - node.start { return INVENTORY_EXHAUSTED; }
+            for (var i = 0u; i < node.count; i++) {
+                let candidate = inventory_facet_reason(node.start+i,ray,nominal,upper,radius,sweep);
+                if candidate == 3u { return candidate; }
+                reason = max(reason,candidate);
+            }
+        }
+    }
+    return reason;
 }
 
 fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
@@ -95,7 +155,10 @@ fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
     var reason = 2u;
     if i >= 2u { atomicOr(&glass_handoff.overflow,1u); return true; }
     let bound = glass_handoff.inventory_limit;
-    if bound != 0u && (bound > 16u || arrayLength(&triangles) > bound) {
+    let use_tree = (bound & INVENTORY_TREE) != 0u;
+    let budget = bound & ~INVENTORY_TREE;
+    if (use_tree && (budget == 0u || budget > 512u)) ||
+       (!use_tree && bound != 0u && (bound > 16u || arrayLength(&triangles) > bound)) {
         atomicOr(&glass_handoff.overflow,2u);
         return true;
     }
@@ -107,7 +170,16 @@ fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
             if proof.x == 1.0 && proof.y == 0.0 &&
                proof.z <= hit.distance && hit.distance <= proof.w {
                 if bound == 0u { return false; }
-                reason = glass_inventory_reason(ray, hit.index, proof.w, glass_handoff.carry_radius[i].xyz);
+                let radius = glass_handoff.carry_radius[i].xyz;
+                if use_tree {
+                    reason = glass_tree_reason(ray,hit.index,proof.w,radius,budget);
+                    if reason == INVENTORY_EXHAUSTED {
+                        atomicOr(&glass_handoff.overflow,2u);
+                        return true;
+                    }
+                } else {
+                    reason = glass_inventory_reason(ray,hit.index,proof.w,radius);
+                }
                 if reason == 0u { return false; }
             }
         }

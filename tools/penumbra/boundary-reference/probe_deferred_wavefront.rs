@@ -56,7 +56,7 @@ fn main() -> Result<()> {
     let (geo_len, node_len) = if glass {
         let n = word(&shapes, 0) as usize;
         let m = word(&shapes, 4) as usize;
-        assert!((1..=16).contains(&n) && (1..=2 * n).contains(&m));
+        assert!((1..=256).contains(&n) && (1..=2 * n).contains(&m));
         (n * 144, m * 32)
     } else {
         (144, 32)

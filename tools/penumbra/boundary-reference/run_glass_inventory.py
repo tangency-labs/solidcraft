@@ -13,16 +13,19 @@ from transport_history import Step
 DEPTH = .25
 EARLY = -1. - 2.**-22
 EXIT = -1. - DEPTH
+TREE = 1 << 31
 
 
-def inspect(executable, z, *, reverse=False, limit=16):
-    camera, geo, tree = scene(DEPTH, blocker=z, reverse=reverse)
+def inspect(executable, z, *, reverse=False, limit=16, extras=0, overflow=False, oblique=False):
+    camera, geo, tree = scene(DEPTH, blocker=z, reverse=reverse, extras=extras, oblique=oblique)
     snapshot = CertifiedBvh(geo, tree)
     count = len(geo)//144
     payload = (camera + struct.pack("<2I",count,len(tree)//32)
                + geo + tree + struct.pack("<2I",2,limit))
     inventory = [snapshot._triangle(i) for i in range(count)]
-    blocker, = [face for face in inventory if face.material == "opaque"]
+    blocker, = [face for face in inventory if face.material == "opaque" and face.vertices[0][0] < 0]
+    if extras:
+        assert len(tree)//32 > (limit & ~TREE)  # a successful proof requires pruning
     with subprocess.Popen([executable,"--glass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         p.stdin.write(payload)
         p.stdin.flush()
@@ -31,7 +34,7 @@ def inspect(executable, z, *, reverse=False, limit=16):
         cameras = [path_ray(path) for path in split_paths(read_exact(p.stdout,2*PATH_BYTES))]
         status = read_exact(p.stdout,80)
         paths = split_paths(read_exact(p.stdout,2*PATH_BYTES))
-        if limit < count and limit:
+        if overflow:
             assert struct.unpack_from("<I",status,8)[0] == 2  # inventory overflow, not queue overflow
             assert not any(struct.unpack_from("<I",status,k)[0] for k in (16,48))
             assert read_exact(p.stdout,32) == bytes(32)
@@ -91,8 +94,27 @@ def inspect(executable, z, *, reverse=False, limit=16):
         assert not p.communicate(timeout=50)[0] and p.returncode == 0
 
 
+def check_modified_leaf_refused():
+    # Keep ranges and the parent valid, but move one leaf away from its own geometry.
+    _, geo, tree = scene(DEPTH, blocker=EARLY, extras=192)
+    bad = bytearray(tree)
+    for i, row in enumerate(struct.iter_unpack("<3fI3fI",tree)):
+        if row[-1] and row[0] >= 20.:
+            struct.pack_into("<f",bad,32*i,row[0]+.25)
+            break
+    else:
+        raise AssertionError("no separated leaf")
+    try:
+        CertifiedBvh(geo,bytes(bad))
+    except Unresolved as exc:
+        assert "vertex" in str(exc)
+    else:
+        raise AssertionError("host accepted a leaf that omitted packed geometry")
+
+
 if __name__ == "__main__":
     exe, = sys.argv[1:]
+    check_modified_leaf_refused()
     _, control = run(exe, DEPTH, expect_pause=False)
     for reverse in (False,True):
         assert run(exe, DEPTH, expect_pause=True, reverse=reverse,
@@ -101,6 +123,15 @@ if __name__ == "__main__":
         inspect(exe, EARLY, reverse=reverse)
         inspect(exe, EXIT, reverse=reverse)
         inspect(exe, EXIT-.125, reverse=reverse)
-        inspect(exe, EARLY, reverse=reverse, limit=12)
+        inspect(exe, EARLY, reverse=reverse, limit=12, overflow=True)
+        for z in (EARLY,EXIT,EXIT-.125):
+            inspect(exe,z,reverse=reverse,limit=TREE|32,extras=192)
+        for z in (EARLY,EXIT-.125):
+            inspect(exe,z,reverse=reverse,limit=TREE|32,extras=192,oblique=True)
+        # Exhaust the walk in a scene with no earlier rival: never fall back
+        # on the nominal exit if the required walk cannot complete.
+        inspect(exe,EXIT-.125,reverse=reverse,limit=TREE|1,extras=192,overflow=True)
+        assert run(exe,DEPTH,expect_pause=True,reverse=reverse,extras=192,
+                   inventory_limit=TREE|32,expected_reason=4) == (2,control)
     print("Both packed orders: earlier sub-EPS opaque, exact tie, later opaque, and bounded overflow. "
-          "Certified source-only fallback preserves native linear RGBA bitwise.")
+          "Pruned 205-facet BVH and linear control agree. Certified fallback preserves native linear RGBA bitwise.")
