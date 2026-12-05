@@ -1417,6 +1417,10 @@ impl SurfaceIntersector<'_> {
     /// and the trace stops there, as upstream's. A step that crosses a line is not
     /// touched: only a stalled trace turns a corner.
     ///
+    /// The point is evaluated and the span tested by this intersector's own methods, not
+    /// through `IntersectorVirtuals`: a trace that overrides them (the fillet trace) runs on
+    /// offset surfaces, which [`KnotLines::of_trace`] gives no lines, so it never gets here.
+    ///
     /// # Errors
     ///
     /// Unported callees and cancellation in the evaluations; an unknown point id is
