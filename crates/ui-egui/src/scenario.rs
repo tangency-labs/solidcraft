@@ -221,6 +221,14 @@ impl Harness {
         h
     }
 
+    /// Use `dir` as this session's plugins folder and find its plugins again, on the worker as after
+    /// an install: a test's own plugins, not the process's (set once for a whole test binary) or
+    /// the user's. The plugins are listed once the scan has finished, some frames later.
+    pub fn use_plugins_dir(&mut self, dir: PathBuf) {
+        self.app.session.plugin_state.plugins_dir = Some(dir);
+        crate::plugin_slots::invalidate(&mut self.app);
+    }
+
     /// File pickers answer like a person would: save into the scenario's folder, open the file
     /// the scenario chose. The status message ages on the harness clock (see [`Harness::tick`]).
     fn install(&mut self) {
