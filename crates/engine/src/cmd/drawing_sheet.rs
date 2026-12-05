@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
 use solidcraft_doc::ids;
-use solidcraft_geom::drawing_sheet::{Orientation, SheetSize};
+use solidcraft_geom::drawing_sheet::{Margins, Orientation, SheetSize};
 use solidcraft_geom::title_block::{self, TitleBlock};
 
 use super::CommandSpec;
@@ -49,11 +49,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET)
         .output(output_schema_for::<SheetsResult>)
         .params(
-            "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision and department; its general tolerances empty) or null \
+            "sheet: id or name; name?, size?, orientation?, margins?: {left_mm?, right_mm?, top_mm?, bottom_mm?} on an existing border; filing_margin?: true for a 20 mm left margin or false to use the saved left margin; title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision and department; its general tolerances empty) or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, line_group?: the ISO 128 line group its views are drawn in \
              (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
-             its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper or title block `outside`: the sheet's views whose \
+             its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, border margins or title block `outside`: the sheet's views whose \
              boundary leaves its drawing space or lies over its title block (none is moved), and after a new title block `lost`: the cells whose typed text \
              it drops. One undo step, none when nothing changes.",
         ),
@@ -231,20 +231,44 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, cmd, Some(id), Vec::new(), Vec::new())
 }
 
+/// A partial edit of the existing border: keep its grid, marks, line and unedited sides.
+fn set_border(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<()> {
+    if p.get("margins").is_none() && p.get("filing_margin").is_none() {
+        return Ok(());
+    }
+    let edit: SheetSetParams = crate::schema::read(cmd, p)?;
+    let border = sheet.border.as_mut().ok_or_else(|| bad(cmd, "this sheet has no drawing border to change"))?;
+    if let Some(patch) = edit.margins {
+        let old = border.margins;
+        border.margins = Margins {
+            left_mm: patch.left_mm.unwrap_or(old.left_mm),
+            right_mm: patch.right_mm.unwrap_or(old.right_mm),
+            top_mm: patch.top_mm.unwrap_or(old.top_mm),
+            bottom_mm: patch.bottom_mm.unwrap_or(old.bottom_mm),
+        };
+    }
+    if let Some(filing) = edit.filing_margin {
+        border.filing_margin = filing;
+    }
+    Ok(())
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.sheet.set";
     check_documents(s, cmd, p)?;
     let (id, room, lost) = s.edit_drawing(cmd, |d| {
         let at = sheet_at(cmd, d, p, "sheet")?;
         let sheet = Arc::make_mut(d.sheets.get_mut(at).ok_or_else(|| bad(cmd, "no such sheet"))?);
-        let was = (sheet.sheet, sheet.title_block.clone());
+        let room = |s: &Sheet| (s.sheet, s.title_block.clone(), s.border.map(|b| b.laid_out_margins()));
+        let was = room(sheet);
         let lost = apply(cmd, sheet, p)?;
-        let changed = (sheet.id, (sheet.sheet, sheet.title_block.clone()) != was, lost);
+        set_border(cmd, sheet, p)?;
+        let changed = (sheet.id, room(sheet) != was, lost);
         // A logo goes with the block that showed it.
         d.drop_unused_images();
         Ok(changed)
     })?;
-    // Only a change of paper or block changes the room views have; each view measured once.
+    // Only a change of paper, laid-out margins or block changes the room views have.
     let d = s.drawing(cmd)?;
     let on: Vec<u64> = if room { d.on_sheet(id).views } else { Vec::new() };
     let outside = super::drawing_view::outside_results(crate::drawing_view::outside(s, d, &on, cmd)?);
