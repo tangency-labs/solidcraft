@@ -2845,7 +2845,10 @@ fn by_nesting(
             // apart from the other is inside it or not, however thin the gap. Where the shells
             // touch or share a plane (a bore's caps in the outer caps' planes), a centre may lie
             // on a facet of the other, where the solid angle reads 0, not a half, and the number
-            // comes out near a half: that facet says nothing, and the next is tried. Only when
+            // comes out near a half: that facet says nothing, and the next is tried. A centre is
+            // used only where it lies in its own facet's plane exactly: one that rounding put a
+            // hair off it might lie a hair past a facet of the other in that plane, and read the
+            // wrong side of it. Only when
             // every centre is such is one nudged a hair into this shell's own material (it faces
             // out after `orient`), a millionth of the facet's size but no more than a
             // thousandth of the shell's thinnest extent, and it is used only where this shell's
@@ -2882,6 +2885,12 @@ fn by_nesting(
                         (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
                         (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
                     ];
+                    if nudge == 0.0 {
+                        charge(&mut work, 1, cancelled)?;
+                        if side_of_plane(&snapped, *t, snap(at)) != Some(0) {
+                            continue;
+                        }
+                    }
                     if nudge > 0.0 {
                         match read_at(me, mine, at, &mut grids, &mut work)? {
                             Reading::Number(own) if own > 0.75 => {}
@@ -2917,10 +2926,15 @@ fn by_nesting(
         }
     }
     for (t, of) in tris.iter_mut().zip(&piece) {
+        charge(&mut work, 1, cancelled)?;
         if flip.contains(of) {
             let [a, b, c] = *t;
             *t = [a, c, b];
         }
+    }
+    // A cancel asked for after the last poll is seen before the turned mesh is returned.
+    if cancelled() {
+        return Err(RepairError::Cancelled);
     }
     Ok(work)
 }

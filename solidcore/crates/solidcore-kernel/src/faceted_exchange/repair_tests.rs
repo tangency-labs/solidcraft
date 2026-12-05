@@ -378,6 +378,67 @@ fn a_bore_given_as_a_second_shell_stays_a_bore() {
 }
 
 #[test]
+fn a_bore_whose_cap_centres_round_off_its_plane_stays_a_bore() {
+    // CodeRabbit's case: the tube above moved 0.7 mm up. The caps still share their planes, but
+    // a bore cap facet's centre, (0.7 + 0.7 + 0.7) / 3, rounds a hair below the bottom plane,
+    // and a ray up from there enters and leaves the outer prism: it reads outside. Such a
+    // centre is not used; a side wall's centre places the bore inside, and it stays a bore.
+    let (mut points, mut triangles) = cylinder(64, 5.0, 10.0);
+    let (inner, inner_triangles) = cylinder(64, 3.0, 10.0);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    for p in &mut points {
+        p[2] += 0.7;
+    }
+    let given = volume(&points, &triangles);
+    assert!(given > 0.0);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert_eq!(volume(&points, &tris), given);
+    assert_solid(&repaired(&points, &triangles), given, 1e-6);
+}
+
+#[test]
+fn a_cancel_after_the_last_reading_is_seen_before_the_mesh_returns() {
+    // A box with a cavity given looking in: the cavity is read once and kept, in far fewer
+    // than 4,096 units, so the cancel is asked twice: once before the shells are read, and
+    // once after the last reading, before the turned mesh returns. A cancel asked for only
+    // then still stops the pass.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let (inner, inner_triangles) = cuboid([3.0; 3], [7.0; 3]);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    let polls = std::cell::Cell::new(0u64);
+    let counting = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], &counting).unwrap();
+    assert_eq!(polls.get(), 2);
+    let asked = std::cell::Cell::new(0u64);
+    let cancel_at_last = || {
+        asked.set(asked.get() + 1);
+        asked.get() >= 2
+    };
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, &[], &cancel_at_last),
+        Err(RepairError::Cancelled)
+    );
+}
+
+#[test]
 fn an_inside_out_outer_shell_is_turned_and_a_nested_shell_keeps_its_way() {
     // The outer box given inside out, its cavity rightly looking in: the box is turned, the
     // cavity kept.
