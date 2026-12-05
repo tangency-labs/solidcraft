@@ -9035,15 +9035,27 @@ fn the_apps_spline_plate_with_touching_bosses_drafts_its_side() {
         bx.min().z.abs() < 1e-9 && (bx.max().z - h).abs() < 1e-9 && bx.max().x > 499.0
     });
     let three = PI / 60.0;
-    super::draft(&body, &o, &[side], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], three)
-        .unwrap_or_else(|e| panic!("the side drafts: {e}"));
+    super::draft(
+        &body,
+        &o,
+        &[side],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        three,
+    )
+    .unwrap_or_else(|e| panic!("the side drafts: {e}"));
     let report = body.check(crate::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     assert!(body.is_manifold_solid().unwrap());
     let t = det::tan(three);
     let want = a0 * h - l * t * h * h / 2.0 + PI * t * t * h * h * h / 3.0 + bosses;
     assert!(rel(want, 160_507.272_948) < 1e-11, "closed form {want}");
-    assert!(rel(volume(&body), want) < 1e-9, "volume {}, want {want}", volume(&body));
+    assert!(
+        rel(volume(&body), want) < 1e-9,
+        "volume {}, want {want}",
+        volume(&body)
+    );
 }
 
 /// SolidCraft #24317: a 100 mm cube with an R30 fillet on one edge, a through-hole puncturing
