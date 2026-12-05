@@ -1615,7 +1615,8 @@ impl OffsetExecutive {
         let tol = max2(b.edge(e)?.tolerance, max2(p.tolerance, q.tolerance));
         let at = p.point;
         // NaN refuses: a distance that is not finite is no closed edge
-        if !(q.point.distance(at) <= tol) {
+        let close = q.point.distance(at) <= tol;
+        if !close {
             return Ok(false);
         }
         let Some(e0) = self.original_edge(original, b, u)? else {
@@ -1633,7 +1634,8 @@ impl OffsetExecutive {
             original.edge(e0)?.tolerance,
             max2(p0.tolerance, q0.tolerance),
         );
-        if a0 == b0 || !(p0.point.distance(q0.point) > tol0) {
+        let longer = p0.point.distance(q0.point) > tol0;
+        if a0 == b0 || !longer {
             return Ok(false);
         }
         let trimmed = edge::create_trimmed_nurbs_curve(kernel, b, e)?
