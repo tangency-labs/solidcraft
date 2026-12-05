@@ -1,12 +1,14 @@
-//! Pencil mode (Preferences › Sketch, web app): pen and finger taps select; fingers move the view.
+//! Pen selection and Pencil mode finger input.
 //!
-//! With the preference on:
+//! Regardless of Pencil mode:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
 //! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
 //!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
+//!
+//! With Pencil mode on:
 //! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out
 //!   of the frame until then; touchscreen orbit, pan and pinch read the touch events, not the
 //!   press. A finger on a panel, a window, a button over the view or the view's axes still clicks
@@ -127,6 +129,55 @@ pub(crate) struct Fingers {
     /// Palms that became fingers this frame (a second finger landed), with where each is now:
     /// navigation starts them there.
     pub(crate) promote_now: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2)>,
+}
+
+/// A pen tip held still off the open view opens the pressed row's menu, as a finger's hold does.
+/// egui's long touch only counts a hold with touch events, and a pen reaches egui as a mouse. Once
+/// the hold outlasts a click, the tip's press ends there and a right-click takes its place, so
+/// the row opens its usual menu; the tip's lift is then dropped. In the view a hold is Select Other.
+pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput) {
+    let release = |e: &Event| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. });
+    if app.pointers.hold_menu {
+        // A new press owns its release, even when both arrive in this frame.
+        if raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            app.pointers.hold_menu = false;
+            return;
+        }
+        let before = raw.events.len();
+        raw.events.retain(|e| !release(e));
+        app.pointers.hold_menu = raw.events.len() == before;
+        return;
+    }
+    let pen_off_view = app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start));
+    if !pen_off_view || raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })) {
+        return;
+    }
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    // The press as egui saw it last frame: still down, still a click, and when and where it began.
+    // Touches mean the platform hands egui the pen as a touch, and egui's own long touch has it.
+    let (still, since, origin) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_down() && p.could_any_button_be_click() && !i.any_touches(), p.press_start_time(), p.press_origin())
+    });
+    let (limit, slop) = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_click_dist));
+    let (Some(since), Some(at)) = (since, origin) else { return };
+    let moved = raw.events.iter().any(|e| match e {
+        Event::PointerMoved(p) => {
+            solidcraft_kernel::points::point_distance([f64::from(p.x), f64::from(p.y), 0.0], [f64::from(at.x), f64::from(at.y), 0.0])
+                .map_or(true, |distance| distance.value > f64::from(slop))
+        }
+        _ => false,
+    });
+    if !still || moved {
+        return;
+    }
+    if now - since <= limit {
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64(limit - (now - since) + 0.01).unwrap_or_default());
+        return;
+    }
+    let button = |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE };
+    raw.events.extend([button(PointerButton::Primary, false), button(PointerButton::Secondary, true), button(PointerButton::Secondary, false)]);
+    app.pointers.hold_menu = true;
 }
 
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
@@ -435,8 +486,7 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
 /// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
 /// point still draws to it, so an outline can close.
 pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    app.preferences.pencil_mode
-        && is_pen_release(app.pen_release, p)
+    is_pen_release(app.pen_release, p)
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
         && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
         && !crate::viewport::pick_for_tool(app, proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { .. }))
