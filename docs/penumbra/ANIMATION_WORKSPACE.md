@@ -2,12 +2,38 @@
 
 This is a focused companion to Judith's [Animations RFC #8330](https://github.com/tangency-labs/solidcraft/issues/8330), not a change to that discussion or a commitment to implement every idea in it. The first useful workflow is an existing Opus V shot with a moving camera, one or more lights, and independent motion channels for the rotor and vehicle. It does not need a third rendering pipeline or a general-purpose animation editor.
 
+## Product boundary: all motion is authored in SolidCraft
+
+Opus is an acceptance model, not an exception or an animation runtime.
+Every deliverable Opus shot must be authored and editable through
+SolidCraft Animation Workspace and its commands. Reuse native joints,
+motion studies and exploded views. Add generic Workspace tracks for
+camera and lights and, if the car needs a route or suspension control the
+existing joint/study tools cannot express, add a native reusable path or
+driver track. Keep that track integrated with joints and the same shot
+clock. Do not silently substitute scripted object coordinates.
+
+The production boundary is an immutable evaluated SolidCraft frame:
+stable occurrence identities and their joint/assembly poses, a transient
+named exploded view when enabled, the active camera and evaluated light
+values. SolidCraft owns editing, interpolation, constraints, timeline
+and persistence. Penumbra consumes the evaluated frame and renders it
+using the same machinery as a still; it has no Opus-specific knowledge
+or animation solver. Preview, scrub, export and automation use the same
+non-mutating evaluator rather than divergent pose logic in a widget.
+
+Acceptance pairs each Opus feature with a small unrelated CAD model.
+A hinge, an exploded service assembly and a camera/light study must
+work through the same authoring, reopen, cancel and render entrypoints.
+Historical generated Opus poses may remain independent test oracles;
+they are not production authoring, playback or export inputs.
+
 ## Minimal controls
 
 | Control | Implementation target |
 | --- | --- |
 | Play / Pause | Advance the same frames that scrubbing and export evaluate. Preview can skip display frames under load but cannot retime the final sequence. |
-| Timeline | One scrubber with frame/time display, in/out stops for draft checks, and read-only lanes showing camera, lights, objects, and exploded motion. First release can load the existing Opus storyboard without a keyframe editor. |
+| Timeline | One scrubber with frame/time display, in/out stops for draft checks, and read-only lanes showing camera, lights, objects, and exploded motion. The first slice can select existing native studies and views plus simple camera/light keys; a general-purpose curve editor is optional. |
 | Explode | Select an existing exploded view by stable ID; preview opened or open-and-return. Do not invent directions, mutate the assembly, or imply simulated physics. |
 | Export | Draft PNG sequence for review, or qualified Final EXR sequence. A video or contact sheet is a separate derivative. Report frame progress and cancellation without declaring incomplete output finished. |
 
@@ -17,7 +43,7 @@ The initial Opus output preset is one minute at 24 fps and 3840 × 2160, or 1,44
 
 - Keep the CAD viewport's animation export as it is. The current [motion exporter](https://github.com/tangency-labs/solidcraft/blob/main/crates/engine/src/cmd/motion_animation.rs) already evaluates an exploded view, a joint or a motion study on a copy, with camera evaluation and GIF/APNG/PNG sequence output. Share its non-mutating pose and camera logic; do not make Penumbra use its display-pixel output or inherit its sequence limits. The existing schema's 1,000-frame bound cannot deliver the 1,440-frame target.
 - Keep the animation evaluator outside the UI. Bind document identity, scene generation, track revision and an immutable Render Workspace settings revision. Resolve stable IDs for the active camera, selected lights, named view and occurrences once; reject missing or ambiguous dependencies. The prototype checks ID shape and uniqueness, not whether IDs exist in a document.
-- Evaluate camera, light and instance values from the same rational frame clock and immutable tracks for play, scrub and export. The evaluator should use the existing Opus storyboard and existing exploded-view transforms, returning overrides for a transient render snapshot, never committing CAD commands. Make an overlapping transform from two authored lanes a preflight error, not a last-write-wins policy.
+- Evaluate camera, light and instance values from the same rational frame clock and immutable tracks for play, scrub and export. The evaluator should compose native joint studies and existing exploded-view transforms, returning overrides for a transient render snapshot, never committing CAD commands. Make an overlapping transform from two authored lanes a preflight error, not a last-write-wins policy.
 - Map the frame snapshot to the same Render Workspace adapter and resolved Penumbra backend as a still. Reuse prepared geometry across frames where possible. Preview cancels or drops superseded work and must not queue scrubs behind Final. Final starts with conservative backend and disk preflight, then uses a bounded queue and unmodified sequence settings. Bind each native preflight, start and status receipt to its exact derived frame generation and job; do not treat the base snapshot generation alone as proof that a frame's overrides were applied.
 - Stage complete per-frame EXRs and an immutable frame ledger before encoding. Re-read and hash each staged file, independently from recorded hashes. A cancelled job keeps its staging set private; future resume must match the exact snapshot and validated artifacts. Keep raw EXR masters; exposure/display transform, any qualified temporal denoising and MP4 encoding produce explicitly separate derivatives. Do not launch the final film while full-scene native Final remains unqualified.
 
