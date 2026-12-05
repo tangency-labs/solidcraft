@@ -553,10 +553,12 @@ fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, offset: f64, p
 }
 
 /// The ends a line across two silhouettes or faces (each from one end to the other) runs between: on
-/// the side a `positive` offset is on, or a negative one. With the line's coordinates.
+/// the side a `positive` offset is on, or a negative one. With the line's coordinates. A cylinder's
+/// tangent the view sees end-on is one point on paper, the tangent of its arc: the line is then
+/// square to the other's, or runs between the two when both are points.
 fn across_ends(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, positive: bool) -> Option<(Vec2, Vec2, LineCoords)> {
-    let [a0, a1] = a;
-    let square = (a1 - a0).normalized()?.perp();
+    let ([a0, a1], [b0, b1]) = (a, b);
+    let square = (a1 - a0).normalized().or_else(|| (b1 - b0).normalized()).map_or(b0 - a0, Vec2::perp);
     let coords = LineCoords::forward(direction, square)?;
     let end = |[p, q]: [Vec2; 2]| if (coords.across(p) >= coords.across(q)) == positive { p } else { q };
     Some((end(a), end(b), coords))

@@ -1400,7 +1400,7 @@ fn turned_plate(lobe: Option<f64>) -> (Session, u64) {
 /// about Y, drawn along its face normal, is 40 wide and 30 high, as the dimension picked between
 /// its end faces reads. Its box in the design's frame reaches 1.5 mm farther along the view's width
 /// than its end faces, which refused the width as a rounded side would be. A disc joined to one
-/// end, which does reach 5 mm past it, is still refused, by that 5 mm.
+/// end reaches 5 mm past it, to its arc's tangent.
 #[test]
 fn an_overall_size_reads_a_plate_turned_in_the_model_on_a_view_square_to_it() {
     let (mut s, view) = turned_plate(None);
@@ -1413,9 +1413,56 @@ fn an_overall_size_reads_a_plate_turned_in_the_model_on_a_view_square_to_it() {
     let height = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "vertical"}}));
     reads(&height, 30.0, "30.00");
 
+    // The disc's arc, seen end-on, bounds it there: 20 + 20 + 5.
     let (mut lobed, view) = turned_plate(Some(5.0));
-    let e = refused(&mut lobed, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Box"}}}));
-    assert!(e.contains("reaches 5.000 mm past"), "{e}");
+    let width = add(&mut lobed, view, json!({"overall": {"body": "Box"}}));
+    reads(&width, 45.0, "45.00");
+}
+
+/// An 80 x 40 x 10 mm plate along X, Y and Z from the origin, called Box, with a disc of radius 20
+/// joined at the middle of its +X end (a full-round end), and with `both` another at its -X end
+/// (a slot's outline); and a drawing of it, open, with its view from `named` at 1:1.
+fn round_ended_plate(both: bool, named: NamedView) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "body_name": "Box"}));
+    let ends: &[f64] = if both { &[80.0, 0.0] } else { &[80.0] };
+    for x in ends {
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [x, 20, 0], "operation": "join"}));
+    }
+    drawn_from(s, named)
+}
+
+/// An overall size goes to the tangent of a round where a round bounds the body (ASME Y14.5
+/// dimensions an overall size to the tangents of arcs): the plate with one full-round end is 100
+/// wide from its flat end to its arc's tangent, seen end-on from the top or as a silhouette from the
+/// front, and with both ends round 120 between the two arcs' tangents. It is saved as a `faces`
+/// dimension measured along the view's width, by the faces' names, and reads exactly. Its height
+/// in the top view is between its flat sides, as before. A shaft of radius 20 with a flat at
+/// x = 12 is 32 across from the flat to its arc's tangent.
+#[test]
+fn an_overall_size_reads_to_the_tangent_of_a_round_end() {
+    for (both, named, wide) in
+        [(false, NamedView::Top, 100.0), (false, NamedView::Front, 100.0), (true, NamedView::Top, 120.0), (true, NamedView::Front, 120.0)]
+    {
+        let (mut s, view) = round_ended_plate(both, named);
+        let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
+        reads(&width, wide, &format!("{wide:.2}"));
+        let saved = &width["record"]["kind"]["faces"];
+        assert_eq!((saved["direction"].clone(), width["exact"].clone()), (json!("horizontal"), json!(true)), "{both} {named:?}: {width}");
+        // It reads the same again, as the drawing finds it.
+        reads(&run(&mut s, INSPECT, json!({"dimension": width["dimension"]})), wide, &format!("{wide:.2}"));
+    }
+    let (mut s, view) = round_ended_plate(false, NamedView::Top);
+    let height = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "vertical"}}));
+    reads(&height, 40.0, "40.00");
+    assert_eq!(height["record"]["kind"]["faces"]["direction"], json!("aligned"), "{height}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Shaft"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 12, "corner": [12, -30, -1], "operation": "cut", "targets": ["Shaft"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let across = add(&mut s, view, json!({"overall": {"body": "Shaft"}}));
+    reads(&across, 32.0, "32.00");
 }
 
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the
