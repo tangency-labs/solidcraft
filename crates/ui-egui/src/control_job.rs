@@ -320,8 +320,13 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "parameter.list",
     "material.list",
     "joint.list",
+    "joint.inspect",
     "configuration.list",
     "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "sketch.inspect",
 ];
 
 /// Pure read-only control/engine requests that do not mutate design state and must not stall
@@ -334,7 +339,9 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
             // Read-only commands match by name first: some (`body.list`) are not engine specs.
             // Anything else the engine does not know, such as a namespaced plugin command that
             // later runs as `plugin.run`, may change the design, so it waits like any change.
-            READ_ONLY_COMMANDS.contains(&command) || spec_id(command).is_some_and(|id| READ_ONLY_COMMANDS.contains(&id))
+            let trimmed = command.trim();
+            READ_ONLY_COMMANDS.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+                || spec_id(trimmed).is_some_and(|id| READ_ONLY_COMMANDS.contains(&id))
         }),
         _ => false,
     }
@@ -1218,6 +1225,10 @@ impl SolveApp {
             && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
         {
             return self.answer_on_a_copy_into(req, id, params, target);
+        }
+        // Read-only queries never evaluate ahead onto `control_job` (which could overwrite an in-flight job).
+        if is_read_only_request(&req) {
+            return Some(req);
         }
         let commands = ahead_commands(&req.method, &req.params);
         let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
@@ -2192,6 +2203,9 @@ fn offload_background_chat_control(
             #[cfg(test)]
             apply_gate,
         );
+    }
+    if is_read_only_request(&req) {
+        return Some(req);
     }
     let commands = ahead_commands(&req.method, &req.params);
     let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
