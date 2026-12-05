@@ -617,7 +617,10 @@ pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeN
 /// sheet lays the dimension out again among the boxes it draws.
 fn last_box(s: &Session, d: &Drawing, id: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
-    (cache.drawing == Some(d.id)).then(|| cache.views.get(&id).and_then(|entry| entry.drawn.boundary)).flatten()
+    if cache.drawing == Some(d.id) {
+        return cache.views.get(&id).and_then(|entry| entry.drawn.boundary);
+    }
+    cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id).and_then(|(_, boxes)| boxes.get(&id).copied())
 }
 
 /// View `id` of `d`'s box and lines as [`view_shape_now`] reads them.
@@ -2833,6 +2836,9 @@ pub struct Cache {
     kept: KeptLines,
     /// The latest view asked of [`begin`]: the one result [`finish`] may take.
     requested: Option<u64>,
+    /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
+    /// ([`Cache::boxes_copy`]), which draws no views of its own: what [`last_box`] reads there.
+    boxes: Option<(u64, BTreeMap<u64, Aabb2>)>,
     /// The bodies pictures are drawn from, for the last world state and design they were read for.
     bodies: Option<Bodies>,
     /// The picture being drawn.
@@ -3211,6 +3217,14 @@ impl Assembled {
 }
 
 impl Cache {
+    /// The cache for a preview's copy of the session ([`Session::scratch_for_preview`]): only the open
+    /// drawing's view boxes as its page last drew them, so a dimension laid out there keeps off the other
+    /// views as on its sheet without drawing them ([`last_box`]).
+    pub(crate) fn boxes_copy(&self) -> Cache {
+        let boxes = self.drawing.map(|drawing| (drawing, self.views.iter().filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()));
+        Cache { boxes, ..Cache::default() }
+    }
+
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
     /// ([`Session::scratch_as_shown`]): the world state its last [`update`] took, each view's and
     /// dimension's last drawing, and the serial they were numbered to, so the copy's numbers never
