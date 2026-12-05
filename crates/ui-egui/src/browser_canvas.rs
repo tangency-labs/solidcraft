@@ -772,6 +772,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     sync_trace_regions(&mut m);
                     store_shared_tolerance(&mut m);
                     trace_rows(ui, &mut m, trace_height);
+                    let wheel_enabled = app.preferences.trace_tolerance_wheel;
+                    if ui_kit::checkbox_row(ui, "trace_tolerance_wheel", tr!("browser.trace_tolerance_wheel_option"), wheel_enabled) {
+                        app.preferences.trace_tolerance_wheel = !wheel_enabled;
+                        reset_wheel(&mut m);
+                    }
                     ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
                     store_shared_tolerance(&mut m);
                 });
@@ -1242,6 +1247,12 @@ fn accelerated_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64, 
 
 /// The image owns this modifier wheel; other wheels retain normal navigation.
 pub(crate) fn tolerance_wheel(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) {
+    if !app.preferences.trace_tolerance_wheel {
+        if let Some(panel) = app.tree.canvas_panel.as_mut() {
+            reset_wheel(panel);
+        }
+        return;
+    }
     let platform = crate::tool_modifiers::Platform::of(ui.ctx());
     let matches = |modifiers| {
         crate::tool_modifiers::resolve(
@@ -2659,6 +2670,24 @@ mod tests {
             modifiers,
             phase: egui::TouchPhase::Move,
         };
+        assert!(!h.app.preferences.trace_tolerance_wheel);
+        let mut restored = crate::scenario::Harness::new();
+        restored.app.load_prefs(&h.app.prefs());
+        assert!(!restored.app.preferences.trace_tolerance_wheel);
+
+        h.frame_with_modifiers(vec![wheel(egui::Modifiers::ALT)], egui::Modifiers::ALT);
+        assert_ne!(h.app.cam.distance, distance, "Alt-wheel still zooms by default");
+        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances, vec![3.9; 2]);
+        h.frames(30);
+
+        h.app.preferences.trace_tolerance_wheel = true;
+        restored.app.load_prefs(&h.app.prefs());
+        assert!(restored.app.preferences.trace_tolerance_wheel);
+        h.app.preferences.trace_tolerance_wheel = restored.app.preferences.trace_tolerance_wheel;
+        let proj = crate::viewport::projection(&h.app, rect);
+        let point = proj.to_screen(solidcore_record::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(point)]);
+        let distance = h.app.cam.distance;
         h.frame_with_modifiers(vec![wheel(egui::Modifiers::ALT)], egui::Modifiers::ALT);
         assert_eq!(h.app.cam.distance, distance, "tolerance wheel must not also zoom");
         let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
