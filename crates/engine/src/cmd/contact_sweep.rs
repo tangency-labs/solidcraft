@@ -8,15 +8,15 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_mul};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
 use crate::{Result, Session};
 
-const MAX_SAMPLES: usize = 4096;
+pub(super) const MAX_SAMPLES: usize = 4096;
 const MAX_PLACEMENTS: usize = 4096;
 const MAX_BODIES: usize = 256;
 const MAX_TRIANGLES: usize = 50_000;
@@ -27,6 +27,29 @@ const MAX_INTERSECTIONS: usize = 2048;
 
 fn limit(message: &str) -> crate::EngineError {
     bad("contact.sweep", message)
+}
+
+const OUT_OF_SAMPLES: &str = "motion exceeds contact sweep sampling budget; drive the joint in smaller increments";
+const OUT_OF_TRANSFORMS: &str = "motion exceeds contact sweep transform budget; simplify the contact set or use smaller increments";
+const OUT_OF_INTERSECTIONS: &str = "motion exceeds contact sweep intersection budget; simplify the contact set or use smaller increments";
+const OUT_OF_COLLISION_WORK: &str = "motion exceeds contact sweep collision budget; simplify the contact set or use smaller increments";
+const OUT_OF_GAP_WORK: &str = "gaps exceed the work budget; check fewer parts or leave out report_gaps";
+
+/// Which work cap an error is, for the checks that stop there with what they found instead of
+/// failing (#5963): `samples`, `intersections` or `work`; `None`: another error.
+pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
+    let crate::EngineError::BadParams { msg, .. } = e else { return None };
+    // A command's own wrapping may add to the message.
+    [
+        (OUT_OF_SAMPLES, "samples"),
+        (OUT_OF_TRANSFORMS, "work"),
+        (OUT_OF_INTERSECTIONS, "intersections"),
+        (OUT_OF_COLLISION_WORK, "work"),
+        (OUT_OF_GAP_WORK, "work"),
+    ]
+    .into_iter()
+    .find(|(m, _)| msg.starts_with(m))
+    .map(|(_, budget)| budget)
 }
 
 #[derive(Clone)]
@@ -60,12 +83,38 @@ pub(crate) struct ContactMesh {
 #[derive(Default)]
 pub(crate) struct ContactMeshes(HashMap<u64, ContactMesh>);
 
+/// The callers of shared body setup give its refusals different command contexts and advice.
+#[derive(Clone, Copy)]
+enum BodySetup {
+    Sweep,
+    Route,
+}
+
+impl BodySetup {
+    fn refused(self, sweep: &str, route: &str) -> crate::EngineError {
+        match self {
+            Self::Sweep => limit(sweep),
+            Self::Route => bad("route.check", route),
+        }
+    }
+
+    fn mesh_refused(self, name: &str) -> crate::EngineError {
+        match self {
+            Self::Sweep => limit("contact sweep does not support mesh bodies; disable their contact set to move them"),
+            Self::Route => bad(
+                "route.check",
+                format!("route check does not measure against mesh body `{name}`; remove the part that contains it from `against`"),
+            ),
+        }
+    }
+}
+
 /// Tessellate `body` for contact checks and measure how thin it is.
-fn contact_mesh(body: &solidcraft_doc::ModelBody) -> Result<ContactMesh> {
+fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup) -> Result<ContactMesh> {
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
     if mesh.triangles.len() > MAX_TRIANGLES || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > 200_000 {
-        return Err(limit("body exceeds contact sweep tessellation budget"));
+        return Err(setup.refused("body exceeds contact sweep tessellation budget", "body exceeds the route check tessellation budget"));
     }
     let extent = mesh.bounds().size();
     // Whole-body widths along bounded distinct facet normals catch tilted
@@ -75,7 +124,7 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody) -> Result<ContactMesh> {
     let mut directions: Vec<Vec3> = Vec::new();
     for triangle in &mesh.triangles {
         let Some([a, b, c]) = mesh.tri(triangle) else {
-            return Err(limit("invalid contact tessellation"));
+            return Err(setup.refused("invalid contact tessellation", "invalid tessellation for the route check"));
         };
         let Some(direction) = (b - a).cross(c - a).normalized() else { continue };
         if directions.len() < 32 && !directions.iter().any(|d| d.dot(direction).abs() > 1.0 - 1e-6) {
@@ -92,7 +141,7 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody) -> Result<ContactMesh> {
         thickness = thickness.min(high - low);
     }
     if !thickness.is_finite() || thickness <= 1e-9 {
-        return Err(limit("body is too thin for a bounded contact sweep"));
+        return Err(setup.refused("body is too thin for a bounded contact sweep", "body is too thin for a bounded route check"));
     }
     // Flat faces tessellate exactly; only planes known from how the face was
     // made count (an unknown face is taken as curved).
@@ -121,11 +170,116 @@ pub(super) struct ContactGeometry {
     step: f64,
 }
 
+/// The bodies under the occurrences whose placement path `keep` accepts, each with its
+/// tessellation (made once per body content through the session's mesh cache), its offset in
+/// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
+/// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
+fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, setup: BodySetup) -> Result<Vec<CachedBody>> {
+    let state = s.model.state();
+    let doc = s.doc.active_assembly();
+    let mut bodies = Vec::new();
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64)> = HashMap::new();
+    let mut stack = vec![(0, Vec::<u64>::new())];
+    let mut count = 0;
+    while let Some((component, path)) = stack.pop() {
+        count += 1;
+        if count > MAX_PLACEMENTS || path.len() > 64 {
+            return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
+        }
+        for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
+            let mut child = path.clone();
+            child.push(occurrence.id);
+            stack.push((occurrence.component, child));
+            if stack.len() > MAX_PLACEMENTS {
+                return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
+            }
+        }
+        if !keep(&path) {
+            continue;
+        }
+        for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
+            if body.body.is_mesh() {
+                return Err(setup.mesh_refused(&body.name));
+            }
+            if bodies.len() >= MAX_BODIES {
+                return Err(setup.refused("too many bodies for a contact sweep", "too many bodies for a route check"));
+            }
+            let (mesh, chord) = if let Some(cached) = meshes.get(&body.name) {
+                cached.clone()
+            } else {
+                let key = body.geometry_key();
+                let known = key.and_then(|k| s.contact_meshes.lock().ok().and_then(|c| c.0.get(&k).cloned()));
+                let made = match known {
+                    Some(made) => made,
+                    None => {
+                        let made = contact_mesh(body, setup)?;
+                        if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
+                            if cache.0.len() >= MAX_CACHED_MESHES {
+                                cache.0.clear();
+                            }
+                            cache.0.insert(k, made.clone());
+                        }
+                        made
+                    }
+                };
+                *step = step.min(made.thickness * 0.25);
+                meshes.insert(body.name.clone(), (made.mesh.clone(), made.chord));
+                (made.mesh, made.chord)
+            };
+            bodies.push(CachedBody {
+                path: path.clone(),
+                offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
+                body: body.body.clone(),
+                exact_box: body.body.exact_bounds()?,
+                mesh,
+                size: body.body.size(),
+                chord,
+            });
+        }
+    }
+    Ok(bodies)
+}
+
+/// One body a route check measures its route's tube against: the body's tessellation in its own
+/// coordinates (with its chord tolerance), its offset in its component, the occurrence path
+/// placing it, and that occurrence's name.
+pub(super) struct AgainstBody {
+    pub(super) name: String,
+    pub(super) mesh: Arc<Mesh>,
+    pub(super) chord: f64,
+    pub(super) path: Vec<u64>,
+    pub(super) offset: Mat,
+}
+
+/// The bodies under `occurrences` (each with everything below it), for a check that measures
+/// against chosen parts without contact sets: `route.check` measures its tube against these.
+pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
+    let mut step = f64::INFINITY;
+    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step, BodySetup::Route)?;
+    let name = |path: &[u64]| {
+        path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
+    };
+    Ok(bodies.into_iter().map(|b| AgainstBody { name: name(&b.path), mesh: b.mesh, chord: b.chord, path: b.path, offset: b.offset }).collect())
+}
+
+/// Where a body stands in the world of `doc`: the occurrences of its path, one after the other,
+/// then the body's offset.
+pub(super) fn path_frame(doc: &Document, path: &[u64], offset: &Mat) -> Result<Mat> {
+    let mut frame = IDENTITY;
+    for (k, id) in path.iter().enumerate() {
+        let occurrence = doc.occurrences.iter().find(|o| o.id == *id).ok_or_else(|| limit("contact occurrence disappeared"))?;
+        // Where the world shows it: inside a flexible occurrence of a linked subassembly,
+        // where that occurrence has its own copy.
+        frame = mat_mul(&frame, &doc.posed_local(path.get(..=k).unwrap_or_default(), occurrence));
+    }
+    Ok(mat_mul(&frame, offset))
+}
+
 impl ContactGeometry {
     pub(super) fn new(s: &Session) -> Result<Self> {
         let assembly = &s.doc.assembly;
         let sets: Vec<Vec<u64>> = if assembly.contact_all {
-            vec![s.doc.occurrences.iter().map(|o| o.id).collect()]
+            vec![s.doc.active_occurrences().map(|o| o.id).collect()]
         } else {
             assembly.contact_sets.iter().filter(|set| !set.suppressed).map(|set| set.occurrences.clone()).collect()
         };
@@ -135,70 +289,12 @@ impl ContactGeometry {
     /// The geometry of the bodies under `sets` (occurrence ids), paired as contact sets pair
     /// them: bodies under different members of one set.
     pub(super) fn of_sets(s: &Session, sets: &[Vec<u64>]) -> Result<Self> {
-        let mut out = Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY };
         if sets.is_empty() {
-            return Ok(out);
+            return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
-        let state = s.model.state();
-        let mut meshes: HashMap<String, (Arc<Mesh>, f64)> = HashMap::new();
-        let mut stack = vec![(0, Vec::<u64>::new())];
-        let mut count = 0;
-        while let Some((component, path)) = stack.pop() {
-            count += 1;
-            if count > MAX_PLACEMENTS || path.len() > 64 {
-                return Err(limit("assembly exceeds contact sweep placement budget"));
-            }
-            for occurrence in s.doc.occurrences.iter().filter(|o| o.parent == component) {
-                let mut child = path.clone();
-                child.push(occurrence.id);
-                stack.push((occurrence.component, child));
-                if stack.len() > MAX_PLACEMENTS {
-                    return Err(limit("assembly exceeds contact sweep placement budget"));
-                }
-            }
-            if !sets.iter().any(|set| path.iter().any(|id| set.contains(id))) {
-                continue;
-            }
-            for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
-                if body.body.is_mesh() {
-                    return Err(limit("contact sweep does not support mesh bodies; disable their contact set to move them"));
-                }
-                if out.bodies.len() >= MAX_BODIES {
-                    return Err(limit("too many bodies for a contact sweep"));
-                }
-                let (mesh, chord) = if let Some(cached) = meshes.get(&body.name) {
-                    cached.clone()
-                } else {
-                    let key = body.geometry_key();
-                    let known = key.and_then(|k| s.contact_meshes.lock().ok().and_then(|c| c.0.get(&k).cloned()));
-                    let made = match known {
-                        Some(made) => made,
-                        None => {
-                            let made = contact_mesh(body)?;
-                            if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
-                                if cache.0.len() >= MAX_CACHED_MESHES {
-                                    cache.0.clear();
-                                }
-                                cache.0.insert(k, made.clone());
-                            }
-                            made
-                        }
-                    };
-                    out.step = out.step.min(made.thickness * 0.25);
-                    meshes.insert(body.name.clone(), (made.mesh.clone(), made.chord));
-                    (made.mesh, made.chord)
-                };
-                out.bodies.push(CachedBody {
-                    path: path.clone(),
-                    offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
-                    body: body.body.clone(),
-                    exact_box: body.body.exact_bounds()?,
-                    mesh,
-                    size: body.body.size(),
-                    chord,
-                });
-            }
-        }
+        let mut step = f64::INFINITY;
+        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step, BodySetup::Sweep)?;
+        let mut out = Self { bodies, pairs: Vec::new(), step };
         let mut pairs = BTreeSet::new();
         for set in sets {
             let tagged: Vec<(usize, u64)> =
@@ -223,6 +319,27 @@ impl ContactGeometry {
     /// Keeps only the pairs of set members (occurrence ids) `keep` takes.
     pub(super) fn keep_pairs(&mut self, keep: impl Fn(u64, u64) -> bool) {
         self.pairs.retain(|(_, _, a, b)| keep(a.0, b.0));
+    }
+
+    /// Leaves out the pairs of bodies one of `excluded` names: (occurrence, occurrence), each
+    /// side matching a body under that occurrence, either way round.
+    pub(super) fn exclude(&mut self, excluded: &[(u64, u64)]) {
+        if excluded.is_empty() {
+            return;
+        }
+        let bodies = &self.bodies;
+        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| b.path.contains(&o));
+        self.pairs.retain(|(a, b, _, _)| !excluded.iter().any(|&(x, y)| (under(*a, x) && under(*b, y)) || (under(*a, y) && under(*b, x))));
+    }
+
+    /// The occurrence path (ids, from the top) body `i` is placed through.
+    pub(super) fn body_path(&self, i: usize) -> &[u64] {
+        self.bodies.get(i).map_or(&[], |b| b.path.as_slice())
+    }
+
+    /// The bodies pair `i` is between.
+    pub(super) fn pair_bodies(&self, i: usize) -> Option<(usize, usize)> {
+        self.pairs.get(i).map(|(a, b, _, _)| (*a, *b))
     }
 
     /// Move the pairs of set members `take` picks into a geometry of their own (with the same
@@ -253,13 +370,10 @@ impl ContactGeometry {
         Self::frame_in(body, &s.doc)
     }
 
+    /// Where `body` stands in the world of `doc`: [`path_frame`] of its path and offset. It
+    /// takes a design and not the session because `travel` compares two.
     fn frame_in(body: &CachedBody, doc: &Document) -> Result<Mat> {
-        let mut frame = IDENTITY;
-        for id in &body.path {
-            let occurrence = doc.occurrences.iter().find(|o| o.id == *id).ok_or_else(|| limit("contact occurrence disappeared"))?;
-            frame = mat_mul(&frame, &occurrence.transform);
-        }
-        Ok(mat_mul(&frame, &body.offset))
+        path_frame(doc, &body.path, &body.offset)
     }
 
     fn bounds(&self, s: &Session) -> Result<Aabb3> {
@@ -273,13 +387,17 @@ impl ContactGeometry {
         Ok(bounds)
     }
 
-    pub(super) fn samples(&self, start: &Session, end: &Session) -> Result<usize> {
-        let a = joints::joint_values(&start.doc.assembly);
-        let b = joints::joint_values(&end.doc.assembly);
+    /// How many samples the motion from `start` to `end` needs (no part passes through another
+    /// between two), and how many the sampling and transform budgets allow.
+    pub(super) fn samples_within(&self, start: &Session, end: &Session) -> Result<(usize, usize)> {
+        let start_doc = start.doc.active_assembly();
+        let end_doc = end.doc.active_assembly();
+        let a = joints::joint_values(&start_doc.assembly);
+        let b = joints::joint_values(&end_doc.assembly);
         let bounds = self.bounds(start)?.union(&self.bounds(end)?);
         let state = start.model.state();
         let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
-        for joint in start.doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
             for (index, _) in joint.kind.dofs().iter().enumerate() {
                 let delta = (a.get(&joint.id).and_then(|q| q.get(index)).copied().unwrap_or(0.0)
                     - b.get(&joint.id).and_then(|q| q.get(index)).copied().unwrap_or(0.0))
@@ -289,9 +407,10 @@ impl ContactGeometry {
                     if delta == 0.0 {
                         continue;
                     }
-                    for session in [start, end] {
-                        for origin in [&joint.a, &joint.b] {
-                            let frame = session.doc.origin_world(&state, origin)?;
+                    for doc in [&*start_doc, &*end_doc] {
+                        for (side, origin) in [&joint.a, &joint.b].into_iter().enumerate() {
+                            let frame = doc.origin_world(&state, origin)?;
+                            let frame = if side == 0 { joint.offset_frame_a(frame) } else { frame };
                             let pivot = apply_point(&frame, Vec3::ZERO);
                             let far = Vec3::new(
                                 (bounds.min.x - pivot.x).abs().max((bounds.max.x - pivot.x).abs()),
@@ -307,14 +426,25 @@ impl ContactGeometry {
             }
         }
         let required = ((linear + angular * (radius + linear)) / self.step).max(angular / 1_f64.to_radians()).ceil().max(1.0);
-        if !required.is_finite() || required > MAX_SAMPLES as f64 {
-            return Err(limit("motion exceeds contact sweep sampling budget; drive the joint in smaller increments"));
+        if !required.is_finite() {
+            return Err(limit(OUT_OF_SAMPLES));
         }
         let vertices: usize = self.bodies.iter().map(|body| body.mesh.positions.len()).sum();
-        if (required as usize).saturating_mul(vertices.saturating_add(self.pairs.len())) > MAX_WORK {
-            return Err(limit("motion exceeds contact sweep transform budget; simplify the contact set or use smaller increments"));
+        let allowed = MAX_SAMPLES.min(MAX_WORK / vertices.saturating_add(self.pairs.len()).max(1));
+        Ok((required.min(usize::MAX as f64) as usize, allowed))
+    }
+
+    /// How many samples the motion from `start` to `end` needs, refused past the sampling and
+    /// transform budgets.
+    pub(super) fn samples(&self, start: &Session, end: &Session) -> Result<usize> {
+        let (required, allowed) = self.samples_within(start, end)?;
+        if required > MAX_SAMPLES {
+            return Err(limit(OUT_OF_SAMPLES));
         }
-        Ok(required as usize)
+        if required > allowed {
+            return Err(limit(OUT_OF_TRANSFORMS));
+        }
+        Ok(required)
     }
 
     /// Each body's mesh placed where `s` has it.
@@ -348,13 +478,19 @@ impl ContactGeometry {
             }
             *intersections = intersections.saturating_add(1);
             if *intersections > MAX_INTERSECTIONS {
-                return Err(limit("motion exceeds contact sweep intersection budget; simplify the contact set or use smaller increments"));
+                return Err(limit(OUT_OF_INTERSECTIONS));
             }
             let undecided = |e: &dyn std::fmt::Display| {
                 bad("contact.sweep", format!("whether {} and {} pass into each other could not be decided ({e})", oa.1, ob.1))
             };
             let (pa, pb) = (self.placed_body(*a, &frames, &mut placed)?, self.placed_body(*b, &frames, &mut placed)?);
-            let Some(shared) = solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect).map_err(|e| undecided(&e))? else {
+            // SMLib's check of the shared part runs here: a part it refuses leaves the pair undecided.
+            let Some(shared) = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+            })
+            .0
+            .map_err(|e| undecided(&e))?
+            else {
                 continue;
             };
             if solidcraft_kernel::measure_mass(&shared).map_err(|e| undecided(&e))?.volume > 0.0 {
@@ -525,7 +661,7 @@ impl ContactGeometry {
             .saturating_add(mb.positions.len().saturating_add(mb.triangles.len().saturating_mul(7)).saturating_mul(ma.triangles.len()));
         *work = work.saturating_add(cost);
         if *work > budget {
-            return Err(limit("motion exceeds contact sweep collision budget; simplify the contact set or use smaller increments"));
+            return Err(limit(OUT_OF_COLLISION_WORK));
         }
         Ok(super::mesh_overlap(ma, mb, tol))
     }
@@ -539,6 +675,8 @@ pub(super) struct Gap {
     pub(super) mm: f64,
     /// The nearest points (world), on a's body and on b's.
     pub(super) at: (Vec3, Vec3),
+    /// The bodies (indices in [`ContactGeometry`]) those points are on.
+    pub(super) bodies: (usize, usize),
 }
 
 impl ContactGeometry {
@@ -569,7 +707,7 @@ impl ContactGeometry {
             }
             let Some(Some(tree)) = trees.get(*b) else { return Err(limit_error("invalid contact geometry pair")) };
             let Some((mm, pa, pb)) = mesh_gap(ta, tb, tree, ba, bb, limit, work, budget)? else { continue };
-            nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb) });
+            nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
         }
         let mut out: Vec<Gap> = nearest.into_values().collect();
         out.sort_by(|x, y| x.mm.total_cmp(&y.mm));
@@ -691,7 +829,7 @@ fn mesh_gap(
         let visits = visits.get();
         *work = work.saturating_add(visits);
         if *work > budget {
-            return Err(limit_error("gaps exceed the work budget; check fewer parts or leave out report_gaps"));
+            return Err(limit_error(OUT_OF_GAP_WORK));
         }
         if bound <= 0.0 {
             return Ok(best);

@@ -6,14 +6,14 @@
 //! parallel boundary: the plain offset of every piece, joined round each corner by an arc
 //! about the corner, keeping only the points that no point of the source is nearer to than
 //! the offset distance. The kept arcs meet at the plain offset's own crossings, where they
-//! form sharp corners. Each kept run of pieces is fitted with an open spline and certified
+//! form sharp corners. Each kept run is fitted with a spline, periodic when the run covers a smooth loop, and certified
 //! like a linked offset; a corner's arc is exact. Every pair of fitted spans is proven
 //! apart except at the nodes they share. The result is ordinary curves: it is not linked
 //! to its source.
-use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, normal_point};
-use crate::{CurveKind, Sketch, fit_beziers};
-use solidcore_record::{Seg2, Vec2};
+use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point};
+use crate::{CurveKind, Sketch, fit_beziers_mode};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 /// Samples of the plain offset used to find its crossings (whole chain).
 const MAX_SAMPLES: usize = 32_768;
@@ -64,8 +64,27 @@ fn rotate(v: Vec2, angle: f64) -> Vec2 {
 /// The plain offset of a chain, by a global parameter `u = piece index + local parameter`.
 struct Raw {
     pieces: Vec<Src>,
+    /// What each piece of `pieces` was in the sketch: a line or an arc of a source keeps that
+    /// form in the offset (#4590 on the tracker); everything else, a corner and a bridge
+    /// between pieces included, is free-form.
+    kinds: Vec<Kind>,
     d: f64,
     closed: bool,
+}
+
+/// What a source piece was drawn as.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Free,
+    /// A source line: its offset is the parallel line.
+    Line,
+    /// A quarter turn (at most) of a source arc of this circle, run counter-clockwise or not:
+    /// its offset is an arc about the same centre.
+    Circle {
+        center: Vec2,
+        radius: f64,
+        ccw: bool,
+    },
 }
 
 impl Raw {
@@ -137,6 +156,7 @@ impl Raw {
             return Err(bad("invalid offset"));
         }
         let mut segs = Vec::new();
+        let mut seg_kinds = Vec::new();
         for (curve, forward) in order {
             // Lines and arcs of the chain come from their analytic form, free-form curves exactly.
             let mut pieces = sk.exact_pieces(*curve);
@@ -148,7 +168,14 @@ impl Raw {
                 pieces = pieces.into_iter().map(|p| p.reversed()).collect();
             }
             for piece in pieces {
-                segs.extend(exact_pieces(piece)?);
+                let kind = match piece {
+                    Seg2::Line { .. } => Kind::Line,
+                    Seg2::Arc { center, radius, sweep, .. } => Kind::Circle { center, radius, ccw: sweep > 0.0 },
+                    _ => Kind::Free,
+                };
+                let exact = exact_pieces(piece)?;
+                seg_kinds.extend(std::iter::repeat_n(kind, exact.len()));
+                segs.extend(exact);
             }
             if segs.len() > MAX_PIECES {
                 return Err(bad("offset source has too many pieces"));
@@ -162,8 +189,10 @@ impl Raw {
         };
         let closed = first.0.dist(last.1) <= SNAP;
         let mut pieces = Vec::with_capacity(segs.len() * 2);
+        let mut kinds = Vec::with_capacity(segs.len() * 2);
         for (i, seg) in segs.iter().enumerate() {
             pieces.push(Src::Seg(*seg));
+            kinds.push(seg_kinds.get(i).copied().unwrap_or(Kind::Free));
             let j = if i + 1 < segs.len() {
                 i + 1
             } else if closed {
@@ -179,20 +208,29 @@ impl Raw {
             // as given, so the chain stays exactly continuous.
             let mut path = vec![seg.point_at(1.0)];
             for p in [joint, next_start, next.point_at(0.0)] {
-                if path.last().is_some_and(|q: &Vec2| q.dist(p) > 1e-12) {
+                // A gap shorter than sketch coincidence (a few 1e-12 between two curves of a saved
+                // design) is no piece: a line that short has no tangent (#11597).
+                if path.last().is_some_and(|q: &Vec2| q.dist(p) > 1e-9) {
                     path.push(p);
                 }
             }
             let mut previous = *seg;
             for w in path.windows(2) {
                 let line = Seg2::Line { a: w[0], b: w[1] };
-                pieces.extend(corner(&previous, &line, d)?);
+                if let Some(c) = corner(&previous, &line, d)? {
+                    pieces.push(c);
+                    kinds.push(Kind::Free);
+                }
                 pieces.push(Src::Seg(line));
+                kinds.push(Kind::Free);
                 previous = line;
             }
-            pieces.extend(corner(&previous, next, d)?);
+            if let Some(c) = corner(&previous, next, d)? {
+                pieces.push(c);
+                kinds.push(Kind::Free);
+            }
         }
-        Ok(Self { pieces, d, closed })
+        Ok(Self { pieces, kinds, d, closed })
     }
 }
 
@@ -219,7 +257,9 @@ fn exact_pieces(seg: Seg2) -> Result<Vec<Seg2>> {
                 })
                 .collect())
         }
-        Seg2::Line { a, b } if a.dist(b) < 1e-12 => Ok(Vec::new()),
+        // A line shorter than sketch coincidence is the gap between two pieces that meet (a few 1e-12
+        // apart in a saved design), not a piece: it has no tangent (#11597).
+        Seg2::Line { a, b } if a.dist(b) < 1e-9 => Ok(Vec::new()),
         other => Ok(vec![other]),
     }
 }
@@ -314,6 +354,21 @@ struct Crossing {
     at: Vec2,
 }
 
+/// The sketch spline of a fitted run: through its nodes, or over its control points and knots.
+fn spline_kind(pts: Vec<usize>, periodic: bool, knots: &Option<Vec<f64>>) -> CurveKind {
+    match knots {
+        Some(knots) => CurveKind::Spline {
+            pts,
+            control: true,
+            degree: 3,
+            periodic: false,
+            nurbs: Some(crate::Nurbs { knots: knots.clone(), weights: Vec::new() }),
+            handles: Vec::new(),
+        },
+        None => CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() },
+    }
+}
+
 /// One kept arc: the global parameters it runs between, and what is at its ends.
 struct Arc {
     a: f64,
@@ -324,17 +379,52 @@ struct Arc {
 
 /// One output curve of a kept arc.
 enum Out {
-    Spline { nodes: Vec<Vec2>, cubics: Vec<[Vec2; 4]> },
-    Arc { center: Vec2, start: Vec2, end: Vec2, sweep: f64 },
+    /// `nodes` are the fit points the spline runs through, or with `knots` the control points
+    /// of the cubic B-spline over those knots.
+    Spline {
+        nodes: Vec<Vec2>,
+        cubics: Vec<[Vec2; 4]>,
+        periodic: bool,
+        knots: Option<Vec<f64>>,
+    },
+    Arc {
+        center: Vec2,
+        start: Vec2,
+        end: Vec2,
+        sweep: f64,
+    },
+    /// The offset of a source line: the parallel line.
+    Line {
+        start: Vec2,
+        end: Vec2,
+    },
 }
 
 impl Out {
     fn ends(&self) -> (Vec2, Vec2) {
         match self {
             Out::Spline { nodes, .. } => (nodes.first().copied().unwrap_or_default(), nodes.last().copied().unwrap_or_default()),
-            Out::Arc { start, end, .. } => (*start, *end),
+            Out::Arc { start, end, .. } | Out::Line { start, end } => (*start, *end),
         }
     }
+    /// Whether a sketch curve of `kind` holds this output, so a rebuild moves it in place.
+    fn fits(&self, kind: &CurveKind) -> bool {
+        matches!(
+            (self, kind),
+            (Out::Spline { .. }, CurveKind::Spline { .. }) | (Out::Arc { .. }, CurveKind::Arc { .. }) | (Out::Line { .. }, CurveKind::Line { .. })
+        )
+    }
+}
+
+/// How a kept run of the plain offset is fitted.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    /// As offsets were made before #4590 on the tracker: every run a spline through nodes. A
+    /// design saved then rebuilds the curves it holds, point for point.
+    Legacy,
+    /// The offset of a source line is a line and of a source arc an arc; a free-form open run is
+    /// one cubic B-spline on the source's pieces ([`hermite_run`]).
+    Exact,
 }
 
 /// A fitted kept arc: its curves in order, and what is at its ends.
@@ -631,7 +721,7 @@ fn arc_pieces(raw: &Raw, arc: &Arc) -> Result<Vec<(usize, f64, f64)>> {
 /// and halves only the spans whose certificate fails, refitting until every span passes:
 /// sharp bends (a fold's neighbourhood, a set-aside tail) get dense nodes, the rest stays
 /// sparse. `first` and `last` are its exact end nodes.
-fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: &mut usize) -> Result<Out> {
+fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, periodic: bool, divisions: u32, work: &mut usize) -> Result<Out> {
     let segs = run
         .iter()
         .map(|(i, _, _)| match raw.piece(*i)? {
@@ -640,11 +730,17 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
         })
         .collect::<Result<Vec<_>>>()?;
     let homogeneous = segs.iter().map(H::from_seg).collect::<Result<Vec<_>>>()?;
+    // A periodic fit needs three distinct samples before returning to its first point.
+    let divisions = if periodic && run.len() == 1 { 4 } else { divisions };
     // Spans as (piece of the run, from, to) in that piece's parameter.
     let mut spans: Vec<(usize, f64, f64)> = run
         .iter()
         .enumerate()
-        .flat_map(|(k, (_, from, to))| (0..2).map(move |j| (k, from + (to - from) * j as f64 / 2.0, from + (to - from) * (j + 1) as f64 / 2.0)))
+        .flat_map(|(k, (_, from, to))| {
+            (0..divisions).map(move |j| {
+                (k, from + (to - from) * f64::from(j) / f64::from(divisions), from + (to - from) * f64::from(j + 1) / f64::from(divisions))
+            })
+        })
         .collect();
     let mut failure = bad("offset arc could not be fitted");
     for _ in 0..32 {
@@ -669,7 +765,7 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
         if let Some(end) = nodes.last_mut() {
             *end = last;
         }
-        let cubics = fit_beziers(&nodes);
+        let cubics = fit_beziers_mode(&nodes, periodic)?;
         if cubics.len() != ranges.len() {
             return Err(bad("offset arc fit has a mismatched span count"));
         }
@@ -695,7 +791,7 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
             }
         }
         if failing.is_empty() {
-            return Ok(Out::Spline { nodes, cubics });
+            return Ok(Out::Spline { nodes, cubics, periodic, knots: None });
         }
         let located = |error: &crate::SketchError| {
             bad(&format!("the offset could not be fitted within {OFFSET_TOLERANCE} mm near ({:.3}, {:.3}): {error}", near.x, near.y))
@@ -719,7 +815,11 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: 
 }
 
 /// Fit one kept arc: a spline for each run of offset pieces, an exact arc for each corner.
-fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], work: &mut usize) -> Result<Fitted> {
+/// `held`: the curves a rebuild holds for this arc's outputs, in order (empty for a new offset).
+/// A run whose held curve is a spline stays a spline: a source read back in another form (an
+/// arc's projection read as a spline, or the other way round, #21018) rebuilds the curves it
+/// made instead of refusing.
+fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[CurveKind], work: &mut usize) -> Result<Fitted> {
     let pieces = arc_pieces(raw, arc)?;
     let at = |end: End, u: f64| match end {
         End::Crossing(i) => crossings.get(i).map(|c| c.at).ok_or_else(|| bad("offset crossing vanished")),
@@ -727,33 +827,278 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], work: &mut usize) -> Re
     };
     let (first, last) = (at(arc.start, arc.a)?, at(arc.end, arc.b)?);
     let is_corner = |p: &(usize, f64, f64)| matches!(raw.pieces.get(p.0), Some(Src::Corner { .. }));
+    // A fresh offset also ends a run where a source line or arc meets a piece of another kind
+    // smoothly (no corner between them), so that line or arc keeps its form.
+    let kind = |p: &(usize, f64, f64)| raw.kinds.get(p.0).copied().unwrap_or(Kind::Free);
+    let splits = |a: &(usize, f64, f64), b: &(usize, f64, f64)| mode == Fit::Exact && (kind(a) != kind(b) || (kind(a) == Kind::Line && a.0 != b.0));
     let mut outs = Vec::new();
     let mut start = 0;
     let mut node = first;
     while start < pieces.len() {
         let corner = pieces.get(start).is_some_and(is_corner);
         let mut end = start + 1;
-        while end < pieces.len() && !corner && !pieces.get(end).is_some_and(is_corner) {
+        while end < pieces.len()
+            && !corner
+            && !pieces.get(end).is_some_and(is_corner)
+            && !pieces.get(end - 1).zip(pieces.get(end)).is_some_and(|(a, b)| splits(a, b))
+        {
             end += 1;
         }
         let run = pieces.get(start..end).ok_or_else(|| bad("offset run out of range"))?;
         let (piece, from, to) = run.last().copied().ok_or_else(|| bad("empty offset run"))?;
         // Runs share their boundary node: the start of the following run, which for a
-        // corner lies exactly on its arc.
+        // corner lies exactly on its arc. Two runs that meet without a corner share the point
+        // midway between their ends, as two pieces of one run do (`fit_run`).
         let next = match pieces.get(end) {
             None => last,
-            Some((following, start_at, _)) => raw.piece_point(*following, *start_at)?,
+            Some(following @ (index, start_at, _)) => {
+                let starts = raw.piece_point(*index, *start_at)?;
+                if corner || is_corner(following) { starts } else { raw.piece_point(piece, to)?.lerp(starts, 0.5) }
+            }
         };
         if corner {
             let Src::Corner { at, sweep, .. } = raw.piece(piece)? else { return Err(bad("offset run changed kind")) };
             outs.push(Out::Arc { center: *at, start: node, end: next, sweep: sweep * (to - from) });
+        } else if let Some(out) =
+            (mode == Fit::Exact && !matches!(held.get(outs.len()), Some(CurveKind::Spline { .. }))).then(|| exact_run(raw, run, node, next)).flatten()
+        {
+            outs.push(out);
         } else {
-            outs.push(fit_run(raw, run, node, next, work)?);
+            let periodic = arc.start == End::Seam && arc.end == End::Seam && start == 0 && end == pieces.len();
+            if mode == Fit::Exact && !periodic {
+                // The one of the two fits that holds fewer points: a B-spline of Hermite pieces
+                // ([`hermite_run`]), or the spline through nodes from one span per piece.
+                let size = |out: &Out| match out {
+                    Out::Spline { nodes, .. } => nodes.len(),
+                    _ => usize::MAX,
+                };
+                let hermite = hermite_run(raw, run, node, next, work);
+                let through = fit_run(raw, run, node, next, false, 1, work);
+                let out = match (hermite, through) {
+                    (Ok(a), Ok(b)) => {
+                        if size(&b) < size(&a) {
+                            b
+                        } else {
+                            a
+                        }
+                    }
+                    (Ok(a), Err(_)) => a,
+                    (Err(_), Ok(b)) => b,
+                    (Err(_), Err(_)) => fit_run(raw, run, node, next, false, 2, work)?,
+                };
+                outs.push(out);
+            } else {
+                outs.push(fit_run(raw, run, node, next, periodic, 2, work)?);
+            }
         }
         node = next;
         start = end;
     }
     Ok(Fitted { outs, start: arc.start, end: arc.end })
+}
+
+/// A run of the plain offset as one cubic B-spline on the source's own pieces (#4590 on the
+/// tracker): each span is the cubic Hermite piece through the exact offset's points and
+/// parameter derivatives at its ends (the source's velocity scaled by `1 - d k`), from one span
+/// per source piece, and a span is halved only where its certificate fails, as `fit_run` does.
+/// The spans share their end points; where two meet with one derivative (inside a source piece,
+/// or across a joint the source crosses smoothly) they share a double knot, elsewhere a triple
+/// one, so the curve is exactly its certified pieces. An offset of a Bezier takes a handful of
+/// control points where a fit through nodes took 65.
+fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, work: &mut usize) -> Result<Out> {
+    let segs = run
+        .iter()
+        .map(|(i, _, _)| match raw.piece(*i)? {
+            Src::Seg(seg) => Ok(*seg),
+            Src::Corner { .. } => Err(bad("offset run changed kind")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let homogeneous = segs.iter().map(H::from_seg).collect::<Result<Vec<_>>>()?;
+    // The exact offset's point and parameter derivative on piece `k` at `t`.
+    let jet = |k: usize, t: f64| -> Result<(Vec2, Vec2)> {
+        let seg = segs.get(k).ok_or_else(|| bad("offset span out of range"))?;
+        let d = seg.derivatives(t, 2).ok_or_else(|| bad("nonfinite offset derivative"))?;
+        let (v, a) = (d.first().copied().unwrap_or_default(), d.get(1).copied().unwrap_or_default());
+        let speed = v.len();
+        if !(speed > 1e-12) || !speed.is_finite() {
+            return Err(bad("offset source has a stationary tangent"));
+        }
+        let curvature = v.cross(a) / speed.powi(3);
+        let velocity = v * (1.0 - raw.d * curvature);
+        // A span the offset runs backwards over (inside a fold) is not a span of this curve.
+        if !(1.0 - raw.d * curvature > 0.0) {
+            return Err(bad("offset runs backwards over a fold"));
+        }
+        Ok((normal_point(seg, t, raw.d)?, velocity))
+    };
+    let mut spans: Vec<(usize, f64, f64)> = run.iter().enumerate().map(|(k, (_, from, to))| (k, *from, *to)).collect();
+    let mut failure = bad("offset arc could not be fitted");
+    for _ in 0..32 {
+        if 3 * spans.len() + 1 >= crate::MAX_SPLINE_POINTS {
+            return Err(bad(&format!("the offset needs too many control points to stay within {OFFSET_TOLERANCE} mm: {failure}")));
+        }
+        let count = spans.len();
+        // The node each span starts at: the run's own first node, a point of the offset inside
+        // a piece, midway between two pieces' ends where they are joined directly.
+        let mut nodes = Vec::with_capacity(count + 1);
+        let mut jets = Vec::with_capacity(count);
+        for (index, (k, a, b)) in spans.iter().enumerate() {
+            let (start, start_velocity) = jet(*k, *a)?;
+            let (end, end_velocity) = jet(*k, *b)?;
+            if index == 0 {
+                nodes.push(first);
+            } else if let Some(previous) = nodes.last_mut()
+                && spans.get(index - 1).is_some_and(|p| p.0 != *k)
+            {
+                *previous = previous.lerp(start, 0.5);
+            }
+            nodes.push(end);
+            jets.push((start_velocity, end_velocity));
+        }
+        if let Some(end) = nodes.last_mut() {
+            *end = last;
+        }
+        let mut cubics = Vec::with_capacity(count);
+        let mut failing = Vec::new();
+        for (index, ((k, a, b), (v0, v1))) in spans.iter().zip(&jets).enumerate() {
+            let (Some(h), Some(&p0), Some(&p3)) = (homogeneous.get(*k), nodes.get(index), nodes.get(index + 1)) else {
+                return Err(bad("offset span out of range"));
+            };
+            let third = (b - a) / 3.0;
+            let cubic = [p0, p0 + *v0 * third, p3 - *v1 * third, p3];
+            let range = h.range(*a, *b);
+            // Either certificate proves a span: the Hermite one where the fit is close over a
+            // long span, the chord one ([`certify`]) where the curves bend a lot but little.
+            let proven = certify_hermite(&range, &cubic, raw.d, FIT_TOLERANCE, work).is_ok()
+                || [false, true].into_iter().any(|align_midpoints| {
+                    match certify(&range, &cubic, raw.d, Certificate { tolerance: FIT_TOLERANCE, align_midpoints }, 0, work) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            failure = error;
+                            false
+                        }
+                    }
+                });
+            if !proven {
+                failing.push(index);
+            }
+            if *work == 0 {
+                return Err(bad("offset certificate work limit exceeded"));
+            }
+            cubics.push(cubic);
+        }
+        if failing.is_empty() {
+            return Ok(bspline_of(&spans, cubics));
+        }
+        let mut refined = Vec::with_capacity(count + failing.len());
+        for (index, (k, a, b)) in spans.iter().copied().enumerate() {
+            if failing.binary_search(&index).is_ok() {
+                let mid = (a + b) / 2.0;
+                if !(mid > a && mid < b) {
+                    return Err(failure);
+                }
+                refined.push((k, a, mid));
+                refined.push((k, mid, b));
+            } else {
+                refined.push((k, a, b));
+            }
+        }
+        spans = refined;
+    }
+    Err(failure)
+}
+
+/// The certified Hermite pieces `cubics` of `spans` as one clamped cubic B-spline over the
+/// spans' parameter lengths: a triple knot where two pieces meet, double where they meet with
+/// one derivative (the shared node then lies where the two inner control points put it, to
+/// rounding), which drops that node from the control points.
+fn bspline_of(spans: &[(usize, f64, f64)], cubics: Vec<[Vec2; 4]>) -> Out {
+    let lengths: Vec<f64> = spans.iter().map(|(_, a, b)| b - a).collect();
+    let scale = 1.0 + cubics.iter().flatten().fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    let mut controls = Vec::with_capacity(2 * cubics.len() + 2);
+    let mut knots = vec![0.0; 4];
+    let mut u = 0.0;
+    for (index, cubic) in cubics.iter().enumerate() {
+        if index == 0 {
+            controls.push(cubic[0]);
+        }
+        controls.push(cubic[1]);
+        controls.push(cubic[2]);
+        u += lengths.get(index).copied().unwrap_or(1.0);
+        match (cubics.get(index + 1), lengths.get(index), lengths.get(index + 1)) {
+            (Some(next), Some(&h0), Some(&h1)) => {
+                let smooth = (cubic[2] * h1 + next[1] * h0) * (1.0 / (h0 + h1));
+                if smooth.dist(cubic[3]) <= 1e-9 * scale {
+                    knots.extend([u, u]);
+                } else {
+                    controls.push(cubic[3]);
+                    knots.extend([u, u, u]);
+                }
+            }
+            _ => {
+                controls.push(cubic[3]);
+                knots.extend([u; 4]);
+            }
+        }
+    }
+    Out::Spline { nodes: controls, cubics, periodic: false, knots: Some(knots) }
+}
+
+/// The offset of a run that is all one source line, or all one source arc, as that line or an
+/// arc about the arc's centre from `first` to `last`; `None` for any other run, and where an
+/// end is not on the exact offset to rounding (a joint joined directly, a crossing found off
+/// it), which is fitted as before. A run's ends are corners, crossings or the chain's ends, so
+/// this gives as many curves as a fit does.
+fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> Option<Out> {
+    let kind = *raw.kinds.get(run.first()?.0)?;
+    if run.iter().any(|(i, _, _)| raw.kinds.get(*i) != Some(&kind)) {
+        return None;
+    }
+    // Rounding of a point the size of the sketch, and a run too short to be a curve of its own.
+    let scale = 1.0 + first.len().max(last.len());
+    let rounding = 1e-9 * scale;
+    if !(first.dist(last) > 1e3 * rounding) {
+        return None;
+    }
+    match kind {
+        Kind::Free => None,
+        Kind::Line => {
+            let [(i, _, _)] = run else { return None };
+            let Ok(Src::Seg(seg @ Seg2::Line { .. })) = raw.piece(*i) else { return None };
+            let (a, b) = (normal_point(seg, 0.0, raw.d).ok()?, normal_point(seg, 1.0, raw.d).ok()?);
+            let direction = (b - a).normalized()?;
+            let off = |p: Vec2| (p - a).cross(direction).abs();
+            (off(first) <= rounding && off(last) <= rounding && (last - first).dot(direction) > 0.0).then_some(Out::Line { start: first, end: last })
+        }
+        Kind::Circle { center, radius, ccw } => {
+            // The offset runs the source's way round while it stays on the source's side of
+            // the centre; past it (a distance beyond the radius, inward) it turns back.
+            let (r0, r1) = (center.dist(first), center.dist(last));
+            let along = if ccw { radius - raw.d } else { radius + raw.d };
+            if !(along > 1e3 * rounding) || (r0 - along).abs() > rounding || (r1 - along).abs() > rounding {
+                return None;
+            }
+            let (u, v) = (first - center, last - center);
+            let mut sweep = u.cross(v).atan2(u.dot(v));
+            if ccw && sweep <= 0.0 {
+                sweep += std::f64::consts::TAU;
+            } else if !ccw && sweep >= 0.0 {
+                sweep -= std::f64::consts::TAU;
+            }
+            // The source turns at most once round within one run.
+            let turned: f64 = run
+                .iter()
+                .filter_map(|(i, from, to)| match raw.piece(*i) {
+                    Ok(Src::Seg(Seg2::Conic { a, b, .. })) => {
+                        let (p, q) = (*a - center, *b - center);
+                        Some(p.cross(q).atan2(p.dot(q)).abs() * (to - from))
+                    }
+                    _ => None,
+                })
+                .sum();
+            ((sweep.abs() - turned).abs() < 0.5).then_some(Out::Arc { center, start: first, end: last, sweep })
+        }
+    }
 }
 
 fn bounds(points: &[Vec2]) -> (Vec2, Vec2) {
@@ -890,6 +1235,7 @@ fn verify_trimmed(fitted: &[Fitted]) -> Result<()> {
     for out in fitted.iter().flat_map(|f| f.outs.iter()) {
         match out {
             Out::Spline { cubics, .. } => prims.extend(cubics.iter().map(|c| Prim::Cubic(*c))),
+            Out::Line { start, end } => prims.push(Prim::Cubic([*start, start.lerp(*end, 1.0 / 3.0), start.lerp(*end, 2.0 / 3.0), *end])),
             Out::Arc { center, start, end, sweep } => {
                 let mut pending = vec![Prim::Arc {
                     center: *center,
@@ -1001,7 +1347,8 @@ impl Sketch {
     /// Offset a free-form curve. A curve whose plain offset is smooth and simple gets a
     /// linked offset ([`Sketch::add_freeform_offset`]). Where the plain offset folds over
     /// a bend tighter than the distance, or crosses itself, its loops are trimmed away and
-    /// the result is open splines meeting at sharp corners, not linked to the source.
+    /// the result is open splines meeting at sharp corners, not linked to the source. A curve
+    /// with a corner of its own is offset the same way, its outer corners rounded.
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         let plain = match self.add_freeform_offset(source, forward, distance) {
             Ok(output) => return Ok(FreeformOffsetOutput::Linked(output)),
@@ -1011,7 +1358,10 @@ impl Sketch {
             return Err(plain);
         };
         let us = samples(&raw);
-        match self.add_trimmed_offset(&raw, &us, true) {
+        // A corner of the curve itself (a closed spline's seam, #26196, or an interior kink) has no
+        // linked offset on either side: like a chain's corner, it is rounded where it is outer.
+        let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
+        match self.add_trimmed_offset(&raw, &us, !cornered) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
             Err(Trim::NothingToTrim) => Err(explain(&raw, &us, distance, plain)),
             Err(Trim::Failed(error)) => Err(explain(&raw, &us, distance, error)),
@@ -1033,15 +1383,14 @@ impl Sketch {
 
     fn add_trimmed_offset(&mut self, raw: &Raw, us: &[f64], require_crossing: bool) -> std::result::Result<Vec<usize>, Trim> {
         let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
-        let src = us.iter().map(|u| raw.source(*u)).collect::<Result<Vec<_>>>()?;
         let crossings = crossings(raw, us, &pts)?;
         if crossings.is_empty() && require_crossing {
             return Err(Trim::NothingToTrim);
         }
-        let arcs = kept_arcs(raw, &crossings, us, &src)?;
-        let mut work = MAX_OFFSET_WORK;
-        let fitted = arcs.iter().map(|arc| fit_arc(raw, arc, &crossings, &mut work)).collect::<Result<Vec<_>>>()?;
-        verify_trimmed(&fitted)?;
+        let fitted = match self.kept_curves(raw, us, &crossings, Fit::Exact, &[]) {
+            Ok(fitted) => fitted,
+            Err(error) => return Err(Trim::Failed(error)),
+        };
         let mut candidate = self.clone();
         let mut corners: Vec<Option<usize>> = vec![None; crossings.len()];
         let mut outputs = Vec::new();
@@ -1075,19 +1424,20 @@ impl Sketch {
                     shared(arc.end, end_at, &mut candidate)?
                 };
                 let kind = match out {
-                    Out::Spline { nodes, .. } => {
+                    Out::Spline { nodes, periodic, knots, .. } => {
                         let mut pts = vec![node];
                         for p in nodes.iter().skip(1).take(nodes.len().saturating_sub(2)) {
                             pts.push(candidate.add_point(*p, None)?);
                         }
                         pts.push(end);
-                        CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None }
+                        spline_kind(pts, *periodic, knots)
                     }
                     Out::Arc { center, sweep, .. } => {
                         let c = candidate.add_point(*center, None)?;
                         // Sketch arcs run counter-clockwise from `a` to `b`.
                         if *sweep >= 0.0 { CurveKind::Arc { c, a: node, b: end } } else { CurveKind::Arc { c, a: end, b: node } }
                     }
+                    Out::Line { .. } => CurveKind::Line { a: node, b: end },
                 };
                 outputs.push(candidate.add_curve(kind, None)?);
                 node = end;
@@ -1102,6 +1452,170 @@ impl Sketch {
         *self = candidate;
         Ok(outputs)
     }
+
+    /// The curves the trimmed offset is made of: the runs of the plain offset that are kept
+    /// between its crossings, each fitted and certified.
+    fn kept_curves(&self, raw: &Raw, us: &[f64], crossings: &[Crossing], mode: Fit, held: &[CurveKind]) -> Result<Vec<Fitted>> {
+        let src = us.iter().map(|u| raw.source(*u)).collect::<Result<Vec<_>>>()?;
+        let arcs = kept_arcs(raw, crossings, us, &src)?;
+        let mut work = MAX_OFFSET_WORK;
+        let mut fitted = Vec::with_capacity(arcs.len());
+        let mut made = 0usize;
+        for arc in &arcs {
+            let arc = fit_arc(raw, arc, crossings, mode, held.get(made..).unwrap_or(&[]), &mut work)?;
+            made += arc.outs.len();
+            fitted.push(arc);
+        }
+        verify_trimmed(&fitted)?;
+        Ok(fitted)
+    }
+
+    /// Rebuild a trimmed chain offset at its distance, keeping the curves it made: their ids
+    /// stay, so a profile that uses them still finds them after the rebuild (#12294).
+    pub(crate) fn rebuild_freeform_chain_offset(&mut self, record: &crate::freeform_offset::FreeformChainOffset) -> Result<()> {
+        let mut order = Vec::with_capacity(record.sources.len());
+        for (id, forward) in &record.sources {
+            let index = self.curve_index(id).ok_or_else(|| bad("an offset source vanished"))?;
+            order.push((index, *forward));
+        }
+        let raw = Raw::chain(self, &order, record.distance)?;
+        let us = samples(&raw);
+        let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
+        let crossings = crossings(&raw, &us, &pts)?;
+        // The curves it holds: a design saved before lines and arcs kept their form (#4590 on
+        // the tracker) holds splines there, and rebuilds them as it made them.
+        let held = record
+            .outputs
+            .iter()
+            .map(|id| self.curve_index(id).and_then(|c| self.curves.get(c)).map(|c| c.kind.clone()).ok_or_else(|| bad("an offset output vanished")))
+            .collect::<Result<Vec<_>>>()?;
+        // Whether `fitted` gives the held curves back in kind, and with the very points.
+        let matches = |fitted: &[Fitted], points: bool| {
+            let outs: Vec<&Out> = fitted.iter().flat_map(|arc| arc.outs.iter()).collect();
+            outs.len() == held.len()
+                && outs.iter().zip(&held).all(|(out, kind)| {
+                    out.fits(kind)
+                        && (!points
+                            || !matches!((out, kind), (Out::Spline { nodes, knots, .. }, CurveKind::Spline { pts, control, .. })
+                                if nodes.len() != pts.len() || knots.is_some() != *control))
+                })
+        };
+        let exact = self.kept_curves(&raw, &us, &crossings, Fit::Exact, &held);
+        let fitted = match exact {
+            Ok(fitted) if matches(&fitted, true) => fitted,
+            exact => {
+                let legacy = self.kept_curves(&raw, &us, &crossings, Fit::Legacy, &[]);
+                match (exact, legacy) {
+                    (_, Ok(legacy)) if matches(&legacy, true) => legacy,
+                    (Ok(exact), _) if matches(&exact, false) => exact,
+                    (_, Ok(legacy)) if matches(&legacy, false) => legacy,
+                    (_, Err(error)) => return Err(error),
+                    _ => return Err(bad("the offset's shape changed at this distance; break the offset and make it again")),
+                }
+            }
+        };
+        // The first curve's own start point is the chain's; every other start point is the
+        // previous curve's end point, which that curve set.
+        let mut first = true;
+        let mut index = 0usize;
+        for arc in &fitted {
+            let outs = arc.outs.len();
+            for (k, out) in arc.outs.iter().enumerate() {
+                let Some(id) = record.outputs.get(index) else {
+                    return Err(bad("an offset output vanished"));
+                };
+                index += 1;
+                let curve = self.curve_index(id).ok_or_else(|| bad("an offset output vanished"))?;
+                // A closed chain's last curve ends where its first one starts: that point is
+                // the first curve's, and the first curve set it.
+                let seam = k + 1 == outs && arc.end == End::Seam;
+                self.move_chain_output(curve, out, first, !seam)?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move one curve of a trimmed offset to the geometry it has now: its points keep their
+    /// ids, so the curve keeps its place in the sketch. `set_start` and `set_end` say whether
+    /// this curve owns the point at each of its ends.
+    fn move_chain_output(&mut self, curve: usize, out: &Out, set_start: bool, set_end: bool) -> Result<()> {
+        let kind = self.curves.get(curve).ok_or_else(|| bad("an offset output vanished"))?.kind.clone();
+        match (kind, out) {
+            (CurveKind::Spline { pts, .. }, Out::Spline { nodes, periodic, knots, .. }) => {
+                let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) else {
+                    return Err(bad("an offset output has no points"));
+                };
+                if nodes.len() < 2 {
+                    return Err(bad("an offset output has no nodes"));
+                }
+                // The fit's interior nodes: the curve keeps the points it has and takes new
+                // ones where the fit needs more.
+                let interior = nodes.len() - 2;
+                let mut points = Vec::with_capacity(interior + 2);
+                points.push(first);
+                let mut old_interior = pts.iter().skip(1).take(pts.len().saturating_sub(2));
+                for i in 0..interior {
+                    let index = match old_interior.next() {
+                        Some(index) => *index,
+                        None => self.add_point(nodes[1 + i], None)?,
+                    };
+                    points.push(index);
+                }
+                points.push(last);
+                // The points the fit no longer uses are dropped, unless something else holds them.
+                let dropped: Vec<usize> = pts.iter().copied().filter(|p| !points.contains(p)).collect();
+                let orphans: Vec<usize> = dropped.into_iter().filter(|p| !self.point_used_by_curve(*p)).collect();
+                if !orphans.is_empty() {
+                    self.remove_points(&orphans);
+                }
+                if set_start {
+                    self.hold_point(first, nodes[0]);
+                }
+                for (i, index) in points.iter().enumerate().skip(1).take(interior) {
+                    self.hold_point(*index, nodes[i]);
+                }
+                if set_end {
+                    self.hold_point(last, nodes[nodes.len() - 1]);
+                }
+                if let Some(curve) = self.curves.get_mut(curve) {
+                    curve.kind = spline_kind(points, *periodic, knots);
+                }
+                Ok(())
+            }
+            (CurveKind::Line { a, b }, Out::Line { start: start_at, end: end_at }) => {
+                if set_start {
+                    self.hold_point(a, *start_at);
+                }
+                if set_end {
+                    self.hold_point(b, *end_at);
+                }
+                Ok(())
+            }
+            (CurveKind::Arc { c, a, b }, Out::Arc { center, start: start_at, end: end_at, sweep }) => {
+                // Sketch arcs run counter-clockwise from `a` to `b`: a positive sweep puts the
+                // run's start at `a` and a negative one at `b`.
+                let (from, to) = if *sweep >= 0.0 { (a, b) } else { (b, a) };
+                self.hold_point(c, *center);
+                if set_start {
+                    self.hold_point(from, *start_at);
+                }
+                if set_end {
+                    self.hold_point(to, *end_at);
+                }
+                Ok(())
+            }
+            _ => Err(bad("the offset's shape changed at this distance; break the offset and make it again")),
+        }
+    }
+
+    /// Hold a point of a rebuilt offset where the offset now runs.
+    fn hold_point(&mut self, index: usize, at: Vec2) {
+        if let Some(point) = self.points.get_mut(index) {
+            point.pos = at;
+            point.fixed = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1112,7 +1626,7 @@ mod tests {
     fn spline(coords: &[(f64, f64)], periodic: bool) -> (Sketch, usize) {
         let mut sk = Sketch::new();
         let pts = coords.iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
-        let source = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None }, None).unwrap();
+        let source = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
         (sk, source)
     }
 
@@ -1185,6 +1699,31 @@ mod tests {
         assert!((source_distance(&exact, sk.points[pts[0]].pos) - 1.26).abs() < 1e-6);
     }
 
+    /// #26196: a closed clamped spline whose first and last control point coincide has a
+    /// corner at its seam. Its offset is the trimmed boundary on both sides: rounded where
+    /// the corner is outer, trimmed where it is inner.
+    #[test]
+    fn closed_spline_with_a_corner_at_its_seam_offsets_both_ways() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [(0., 0.), (10., -15.), (30., -20.), (45., 0.), (30., 20.), (10., 15.)]
+            .into_iter()
+            .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+            .collect();
+        pts.push(pts[0]);
+        let nurbs = crate::Nurbs { knots: vec![0., 0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1., 1.], weights: Vec::new() };
+        let source = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        let exact = sk.exact_segs(source).unwrap();
+        for distance in [2.0, -2.0] {
+            let mut sk = sk.clone();
+            let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, distance).unwrap() else {
+                panic!("a seam corner leaves no smooth linked offset ({distance})");
+            };
+            check_offset(&sk, &exact, &curves, 2.0, true);
+        }
+    }
+
     #[test]
     fn untrimmed_offsets_stay_linked_and_inward_is_unchanged() {
         let (mut sk, source) = spline(&COOKIE, true);
@@ -1212,12 +1751,63 @@ mod tests {
             let mid = [1, 2].map(|i| sk.add_point(Vec2::new(b[i].0, b[i].1), None).unwrap());
             let end = if k + 1 == beziers.len() { first } else { sk.add_point(Vec2::new(b[3].0, b[3].1), None).unwrap() };
             let c = sk
-                .add_curve(CurveKind::Spline { pts: vec![start, mid[0], mid[1], end], control: true, degree: 3, periodic: false, nurbs: None }, None)
+                .add_curve(
+                    CurveKind::Spline {
+                        pts: vec![start, mid[0], mid[1], end],
+                        control: true,
+                        degree: 3,
+                        periodic: false,
+                        nurbs: None,
+                        handles: Vec::new(),
+                    },
+                    None,
+                )
                 .unwrap();
             order.push((c, true));
             start = end;
         }
         (sk, order)
+    }
+
+    #[test]
+    fn an_offset_of_a_smooth_closed_chain_keeps_its_periodic_fit() {
+        let (mut sk, order) = chain_of(&[
+            [(30.0, 0.0), (30.0, 8.0), (14.0, 16.0), (0.0, 16.0)],
+            [(0.0, 16.0), (-12.0, 16.0), (-30.0, 10.0), (-30.0, 0.0)],
+            [(-30.0, 0.0), (-30.0, -9.0), (-14.0, -16.0), (0.0, -16.0)],
+            [(0.0, -16.0), (16.0, -16.0), (30.0, -12.0), (30.0, 0.0)],
+        ]);
+        let outputs = sk.offset_freeform_chain(&order, -3.0).unwrap();
+        let &[rim] = outputs.as_slice() else { panic!("one smooth rim") };
+        sk.record_freeform_chain_offset(&order, &outputs, -3.0).unwrap();
+        let assert_periodic = |sk: &Sketch| {
+            let CurveKind::Spline { periodic, pts, .. } = &sk.curves[rim].kind else { panic!("spline rim") };
+            assert!(*periodic);
+            assert_eq!(pts.first(), pts.last());
+            assert!(!pts[1..pts.len() - 1].contains(&pts[0]), "the seam point belongs only at the ends");
+        };
+        assert_periodic(&sk);
+
+        // Rebuild an older nonperiodic output with fewer interior nodes.
+        let CurveKind::Spline { periodic, pts, .. } = &mut sk.curves[rim].kind else { panic!("spline rim") };
+        *periodic = false;
+        pts.drain(1..3);
+        sk.refresh_freeform_chain_offsets().unwrap();
+        sk.validate_periodic_splines().unwrap();
+        assert_periodic(&sk);
+    }
+
+    #[test]
+    fn a_single_closed_bezier_piece_can_make_a_periodic_offset() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> =
+            [(0., 0.), (20., 0.), (0., 40.), (-20., 0.)].into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        pts.push(pts[0]);
+        let source =
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 4, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let output = sk.offset_freeform_chain(&[(source, true)], -1.0).unwrap();
+        let &[rim] = output.as_slice() else { panic!("one smooth rim") };
+        assert!(matches!(sk.curves[rim].kind, CurveKind::Spline { periodic: true, .. }));
     }
 
     /// An outline like an imported SVG: real corners both ways, a joint with a tiny kink,
@@ -1293,5 +1883,186 @@ mod tests {
             }
         }
         let _ = chain.clone().offset_freeform_chain(&[], 1.0);
+    }
+
+    /// A spline and the line that closes it: the chain of the report, offset as one.
+    fn spline_and_line() -> (Sketch, Vec<(usize, bool)>) {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> =
+            [(-20.0, 0.0), (-10.0, 15.0), (10.0, 15.0), (20.0, 0.0)].iter().map(|p| sk.add_point(Vec2::new(p.0, p.1), None).unwrap()).collect();
+        let spline = sk
+            .add_curve(CurveKind::Spline { pts: pts.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        let line = sk.add_line_pts(pts[3], pts[0], None).unwrap();
+        (sk, vec![(spline, true), (line, true)])
+    }
+
+    /// A trimmed chain offset is rebuilt from its sources when its distance changes, and the
+    /// curves it made keep their ids (#12294).
+    #[test]
+    fn a_trimmed_chain_offset_is_rebuilt_at_its_distance() {
+        let (mut sk, order) = spline_and_line();
+        let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+        let curves = sk.offset_freeform_chain(&order, 1.0).unwrap();
+        sk.record_freeform_chain_offset(&order, &curves, 1.0).unwrap();
+        let ids: Vec<String> = curves.iter().map(|c| sk.curves[*c].id.clone()).collect();
+        check_offset(&sk, &source, &curves, 1.0, true);
+        // The distance changes: the offset is rebuilt at the new distance, in place.
+        sk.freeform_chain_offsets[0].distance = 2.0;
+        sk.refresh_freeform_chain_offsets().unwrap();
+        assert!(ids.iter().all(|id| sk.curve_index(id).is_some()), "the offset keeps its curves");
+        check_offset(&sk, &source, &curves, 2.0, true);
+    }
+
+    /// A line, an arc tangent to it and a spline, cornered where the spline meets them.
+    fn line_arc_spline() -> (Sketch, Vec<(usize, bool)>) {
+        let mut sk = Sketch::new();
+        let p = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let (a, b, c, e) = (p(&mut sk, 0.0, 0.0), p(&mut sk, 20.0, 0.0), p(&mut sk, 20.0, 10.0), p(&mut sk, 30.0, 10.0));
+        let line = sk.add_line_pts(a, b, None).unwrap();
+        // A quarter turn counter-clockwise about (20, 10), leaving the line along its tangent.
+        let arc = sk.add_curve(CurveKind::Arc { c, a: b, b: e }, None).unwrap();
+        let pts = vec![e, p(&mut sk, 25.0, 25.0), p(&mut sk, 5.0, 22.0), a];
+        let spline =
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        (sk, vec![(line, true), (arc, true), (spline, true)])
+    }
+
+    /// The offset of a chain keeps a source line a line and a source arc an arc about the same
+    /// centre (#4590 on the tracker: the offset round a sketch's outline came back as splines of
+    /// hundreds of points, its lines among them), and a free-form run takes no more nodes than
+    /// its certificate needs.
+    #[test]
+    fn a_chain_offset_keeps_lines_lines_and_arcs_arcs() {
+        for distance in [1.0, -1.0] {
+            let (mut sk, order) = line_arc_spline();
+            let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+            let curves = sk.offset_freeform_chain(&order, distance).unwrap();
+            check_offset(&sk, &source, &curves, distance.abs(), true);
+            let kinds: Vec<&CurveKind> = curves.iter().map(|c| &sk.curves[*c].kind).collect();
+            let lines = kinds.iter().filter(|k| matches!(k, CurveKind::Line { .. })).count();
+            assert_eq!(lines, 1, "the line's offset is a line ({distance})");
+            // The arc's offset is an arc about (20, 10), of radius 10 -/+ the distance; any other
+            // arc is a corner's, about a corner of the source.
+            let about = kinds
+                .iter()
+                .filter_map(|k| match k {
+                    CurveKind::Arc { c, a, b } => Some((sk.points[*c].pos, sk.points[*a].pos, sk.points[*b].pos)),
+                    _ => None,
+                })
+                .filter(|(c, _, _)| c.dist(Vec2::new(20.0, 10.0)) < 1e-12)
+                .collect::<Vec<_>>();
+            assert_eq!(about.len(), 1, "the arc's offset is one arc ({distance})");
+            let (c, a, b) = about[0];
+            for end in [a, b] {
+                assert!((c.dist(end) - (10.0 - distance)).abs() < 1e-9, "radius {} ({distance})", c.dist(end));
+            }
+            // The spline's offset: one spline, not two spans per piece up front.
+            let splines: Vec<usize> = kinds
+                .iter()
+                .filter_map(|k| match k {
+                    CurveKind::Spline { pts, .. } => Some(pts.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(splines.len(), 1, "{distance}");
+            let legacy = line_arc_spline().0;
+            let raw = Raw::chain(&legacy, &order, distance).unwrap();
+            let us = samples(&raw);
+            let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>().unwrap();
+            let crossings = crossings(&raw, &us, &pts).unwrap();
+            let before: usize = legacy
+                .kept_curves(&raw, &us, &crossings, Fit::Legacy, &[])
+                .unwrap()
+                .iter()
+                .flat_map(|f| f.outs.iter())
+                .map(|o| match o {
+                    Out::Spline { nodes, .. } => nodes.len(),
+                    _ => 0,
+                })
+                .max()
+                .unwrap();
+            assert!(splines[0] <= before, "{} nodes, {before} before ({distance})", splines[0]);
+        }
+    }
+
+    /// A Bezier closed by a line offsets to one cubic B-spline on the Bezier's own piece, the
+    /// line's parallel line and two corner arcs, every curve within the offset tolerance (#4590
+    /// on the tracker: the Bezier's offset was a spline through dozens of nodes and the line's a
+    /// spline too).
+    #[test]
+    fn a_bezier_closed_by_a_line_offsets_to_one_compact_spline_and_a_line() {
+        for distance in [2.0, -2.0] {
+            let mut sk = Sketch::new();
+            let pts: Vec<usize> =
+                [(0.0, 0.0), (10.0, 20.0), (30.0, 20.0), (40.0, 0.0)].iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+            let (a, b) = (pts[0], pts[3]);
+            let bezier =
+                sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+            let line = sk.add_line_pts(b, a, None).unwrap();
+            let order = vec![(bezier, true), (line, true)];
+            let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+            let curves = sk.offset_freeform_chain(&order, distance).unwrap();
+            check_offset(&sk, &source, &curves, distance.abs(), true);
+            let splines: Vec<usize> = curves
+                .iter()
+                .filter_map(|c| match &sk.curves[*c].kind {
+                    CurveKind::Spline { pts, control: true, degree: 3, nurbs: Some(_), .. } => Some(pts.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(splines.len(), 1, "one control point spline ({distance})");
+            assert!(splines[0] <= 16, "{} control points ({distance})", splines[0]);
+            assert_eq!(curves.iter().filter(|c| matches!(sk.curves[**c].kind, CurveKind::Line { .. })).count(), 1, "{distance}");
+        }
+    }
+
+    /// A chain offset saved before lines kept their form holds a spline for the line's offset:
+    /// a rebuild gives it back as that spline, point for point, and a new distance still moves
+    /// it in place.
+    #[test]
+    fn a_saved_chain_offset_with_a_spline_for_its_line_rebuilds_as_it_was() {
+        let (mut sk, order) = spline_and_line();
+        let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+        let curves = sk.offset_freeform_chain(&order, 1.0).unwrap();
+        sk.record_freeform_chain_offset(&order, &curves, 1.0).unwrap();
+        // As it was saved: the trimmed offset fitted the old way, every run a spline.
+        let raw = Raw::chain(&sk, &order, 1.0).unwrap();
+        let us = samples(&raw);
+        let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>().unwrap();
+        let crossings = crossings(&raw, &us, &pts).unwrap();
+        let legacy = sk.kept_curves(&raw, &us, &crossings, Fit::Legacy, &[]).unwrap();
+        let outs: Vec<&Out> = legacy.iter().flat_map(|f| f.outs.iter()).collect();
+        assert_eq!(outs.len(), curves.len());
+        let mut lines = 0;
+        for (curve, out) in curves.iter().zip(&outs) {
+            let (a, b) = match sk.curves[*curve].kind.clone() {
+                CurveKind::Line { a, b } => {
+                    lines += 1;
+                    (a, b)
+                }
+                CurveKind::Spline { pts, .. } => (pts[0], pts[pts.len() - 1]),
+                _ => continue,
+            };
+            let Out::Spline { nodes, .. } = out else { panic!("the old fit makes splines") };
+            let mut pts = vec![a];
+            for n in nodes.iter().skip(1).take(nodes.len() - 2) {
+                pts.push(sk.add_point(*n, None).unwrap());
+            }
+            pts.push(b);
+            sk.curves[*curve].kind = CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        }
+        assert_eq!(lines, 1, "a fresh offset keeps the line a line");
+        let saved = sk.clone();
+        sk.refresh_freeform_chain_offsets().unwrap();
+        for (now, then) in sk.curves.iter().zip(&saved.curves) {
+            assert_eq!(now.kind, then.kind, "{} keeps its kind and points", now.id);
+        }
+        for (now, then) in sk.points.iter().zip(&saved.points) {
+            assert!(now.pos.dist(then.pos) < 1e-12, "{} stays at {:?}", now.id, then.pos);
+        }
+        sk.freeform_chain_offsets[0].distance = 2.0;
+        sk.refresh_freeform_chain_offsets().unwrap();
+        check_offset(&sk, &source, &curves, 2.0, true);
     }
 }

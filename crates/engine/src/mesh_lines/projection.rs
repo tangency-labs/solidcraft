@@ -5,7 +5,7 @@ use solidcraft_geom::Aabb3;
 #[cfg(test)]
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_render::Camera;
+use solidcraft_viewport::Camera;
 use std::collections::BTreeMap;
 
 use super::Refused;
@@ -26,12 +26,16 @@ pub(crate) struct Drawing {
 #[derive(Clone, Debug)]
 pub(crate) struct Path {
     pub points: Vec<Vec2>,
+    /// The complete run of a closed source curve, rather than a clipped fragment.
+    pub closed: bool,
     pub hidden: bool,
 }
 
 /// One connected run of a sketch curve in world coordinates.
 pub(crate) struct Part {
     pub points: Vec<Vec3>,
+    /// Closed in the source sketch, independent of sampled endpoint rounding.
+    pub closed: bool,
     /// Drawn over the bodies (the sketch being edited) rather than hidden behind them.
     pub on_top: bool,
 }
@@ -83,9 +87,16 @@ impl View {
         Ok(projected)
     }
 
-    /// The direction from `p` toward the eye: `back` itself in an orthographic view.
+    /// The direction from `p` toward the eye, not normalised: `back` itself in an orthographic view.
     pub(super) fn toward(&self, p: Vec3) -> Vec3 {
         self.perspective.map_or(self.back, |distance| self.origin + self.back * distance - p)
+    }
+
+    /// Where the world origin lands in the view's right and up, so a drawing can be shifted to
+    /// put its zero there.
+    pub(crate) fn world_origin(&self) -> Result<Vec2, Refused> {
+        let p = self.project(Vec3::new(0., 0., 0.))?;
+        Ok(Vec2::new(p.x, p.y))
     }
 
     /// How far behind a surface a line must be to count as covered, in the depth `project` gives.

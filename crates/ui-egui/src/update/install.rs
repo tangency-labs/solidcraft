@@ -10,18 +10,23 @@
 //! What "put in place" means per installation:
 //! - AppImage: the new AppImage is written next to the old one and renamed over it (atomic on
 //!   one file system; the running copy keeps its old inode), then SolidCraft offers a restart.
-//! - Windows installer: the `.msi` is started with `msiexec /i … /passive` as SolidCraft exits.
+//! - Windows installer: the `.msi` uses `msiexec /i … /passive REBOOT=ReallySuppress`
+//!   as SolidCraft exits, preventing an unattended system restart (#18774). A "just for me"
+//!   install adds `ALLUSERS=2 MSIINSTALLPERUSER=1`, so the update stays in the user's own context.
 //! - Windows portable `.zip` / standalone `.exe`: the running `solidcraft.exe` is renamed to
 //!   `solidcraft.exe.old` (Windows allows renaming a running executable), the new one takes its
-//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start.
-//! - macOS: the `.dmg` is verified and opened; the user drags the app to Applications. The
-//!   bundle is never replaced in place from the background.
+//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
+//!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
+//!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
+//! - macOS: the `.dmg` is verified and held until the user chooses Quit and update. The
+//!   disk image opens after SolidCraft exits, then the user drags the app to Applications.
+//!   The bundle is never replaced in place from the background (#18844).
 //! - Flatpak, Snap, `.deb`, `.rpm`, `.tar.gz`: never replaced; the window shows the command.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -42,18 +47,19 @@ const MAX_UNZIPPED: u64 = 1 << 30;
 
 /// The host's HTTPS download to a file: calls `progress(done, total)` as it goes and stops when
 /// that returns false.
-pub type HttpDownload = Arc<dyn Fn(&str, &Path, &dyn Fn(u64, Option<u64>) -> bool) -> Result<(), FetchError> + Send + Sync>;
+pub use solidcraft_engine::plugin::github::HttpDownload;
 
 /// How an installation is updated in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
     /// Replace this AppImage file.
     AppImage(PathBuf),
-    /// Run the downloaded `.msi`.
-    Msi,
+    /// Run the downloaded `.msi`; `per_user` for a "just for me" install.
+    Msi { per_user: bool },
     /// Swap the running executable (at this path) for the portable zip's one.
     PortableZip(PathBuf),
-    /// Swap the running executable (at this path) for the downloaded `.exe`.
+    /// Swap the running executable (at this path) for the downloaded `.exe`, or for the
+    /// `solidcraft.exe` in the downloaded portable zip.
     Exe(PathBuf),
     /// Open the downloaded disk image.
     Dmg,
@@ -63,7 +69,8 @@ pub enum Method {
 pub fn method(kind: &InstallKind, exe: Option<&Path>) -> Option<Method> {
     match kind {
         InstallKind::AppImage(path) => Some(Method::AppImage(path.clone())),
-        InstallKind::WindowsMsi => Some(Method::Msi),
+        InstallKind::WindowsMsi => Some(Method::Msi { per_user: false }),
+        InstallKind::WindowsMsiPerUser => Some(Method::Msi { per_user: true }),
         InstallKind::WindowsPortable => exe.map(|e| Method::PortableZip(e.to_path_buf())),
         InstallKind::WindowsExe => exe.map(|e| Method::Exe(e.to_path_buf())),
         InstallKind::MacApp(_) => Some(Method::Dmg),
@@ -78,8 +85,8 @@ pub enum Outcome {
     Restart(PathBuf),
     /// Start this installer (program, arguments) after SolidCraft exits.
     Installer(PathBuf, Vec<String>),
-    /// The disk image was opened for the user.
-    Opened(PathBuf),
+    /// A verified disk image, waiting until the user quits to open in Finder (#18844).
+    DmgReady(PathBuf),
 }
 
 /// `SHA256SUMS.txt` lines (`<hex>  <name>` or `<hex> *<name>`): the lowercase hex for `name`.
@@ -126,6 +133,22 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
     )
 }
 
+/// Start Finder only after the running process has fully exited. The native host spawns
+/// this detached helper during App::drop, while its own process may still hold the old app
+/// bundle open. Passing the path as an argument avoids interpreting it as shell source.
+pub fn open_dmg_after_exit(dmg: &Path, parent_pid: u32) -> (PathBuf, Vec<String>) {
+    (
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".into(),
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"".into(),
+            "solidcraft-dmg-update".into(),
+            parent_pid.to_string(),
+            dmg.to_string_lossy().to_string(),
+        ],
+    )
+}
+
 /// `sums` is signed by `key` (minisign, prehashed) with a trusted comment naming `tag`.
 pub fn verify_signature(sums: &[u8], signature: &str, key: &str, tag: &str) -> Result<(), String> {
     let key = minisign_verify::PublicKey::from_base64(key.trim()).map_err(|e| format!("update signing key: {e}"))?;
@@ -157,10 +180,11 @@ impl Progress {
     pub fn message(&self) -> String {
         let selected = self.selected.lock().unwrap_or_else(|e| e.into_inner());
         match selected.as_ref() {
-            None => crate::i18n::tr("update.refresh_checking").to_string(),
-            Some((release, fallback)) => {
-                crate::i18n::format(if *fallback { "update.refresh_fallback" } else { "update.refresh_selected" }, &[("version", release.version())])
-            }
+            None => tr!("update.refresh_checking").to_string(),
+            Some((release, fallback)) => solidcraft_ui_text::format(
+                if *fallback { "update.refresh_fallback" } else { "update.refresh_selected" },
+                &[("version", release.version())],
+            ),
         }
     }
 }
@@ -170,6 +194,8 @@ pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
     pub feed: Option<PathBuf>,
+    /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
+    pub feed_url: Option<String>,
 }
 
 /// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
@@ -204,9 +230,23 @@ pub fn run(
     }
     // The release shown may be stale by now: install the newest one the feed names, or the one
     // shown when the feed can't be read.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get)) {
+    // The organization's feed is authoritative when it answers: its release is installed when it
+    // is newer than this build (even if older than the one shown: the administrator may have
+    // rolled back). A release the feed offered is never swapped for one from GitHub, which the
+    // organization has not approved and the user has not seen. When a feed is set and fails, the
+    // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
+    // is refreshed from GitHub.
+    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+        Ok(latest) if latest.from_feed => {
+            if !super::is_newer(&latest.tag, super::current_version()) {
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+            }
+            (latest, false)
+        }
+        Ok(_) if release.from_feed => (release.clone(), true),
         Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),
     };
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
@@ -237,7 +277,7 @@ pub fn run(
     let part = match method {
         Method::AppImage(target) => sibling(target, ".update")?,
         Method::Exe(exe) => sibling(exe, ".update")?,
-        Method::Msi | Method::Dmg | Method::PortableZip(_) => {
+        Method::Msi { .. } | Method::Dmg | Method::PortableZip(_) => {
             std::fs::create_dir_all(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
             staging.join(&asset.name)
         }
@@ -275,11 +315,11 @@ pub fn run(
 }
 
 /// Where an AppImage called `path` goes once it holds `version`: if its name is a release name
-/// (`solidcraft-<version>-linux-<arch>.AppImage`, or the old `solvecraft-` one), the new release's name
+/// (`solidcraft-<version>-linux-<arch>.AppImage`), the new release's name
 /// in the same folder; any other name (renamed by the user, or without a version) is kept.
 pub fn release_named(path: &Path, version: &str, arch: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let rest = name.strip_prefix("solidcraft-").or_else(|| name.strip_prefix("solvecraft-"));
+    let rest = name.strip_prefix("solidcraft-");
     if rest.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.contains("-linux-") && r.ends_with(".appimage")) {
         path.with_file_name(format!("solidcraft-{}-linux-{arch}.AppImage", version.trim_start_matches('v')))
     } else {
@@ -294,6 +334,17 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             make_executable(package)?;
             std::fs::rename(package, target).map_err(|e| format!("replacing {}: {e}", target.display()))?;
             Ok(Outcome::Restart(target.clone()))
+        }
+        Method::Exe(exe) if is_zip(package) => {
+            let new = sibling(exe, ".new")?;
+            if !unzip_one(package, "solidcraft.exe", &new)? {
+                return Err("the portable zip has no solidcraft.exe".into());
+            }
+            let _ = std::fs::remove_file(package);
+            swap(exe, &new).inspect_err(|_| {
+                let _ = std::fs::remove_file(&new);
+            })?;
+            Ok(Outcome::Restart(exe.clone()))
         }
         Method::Exe(exe) => {
             swap(exe, package)?;
@@ -324,8 +375,18 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             }
             Ok(Outcome::Restart(exe.clone()))
         }
-        Method::Msi => Ok(Outcome::Installer(PathBuf::from("msiexec"), vec!["/i".into(), package.to_string_lossy().to_string(), "/passive".into()])),
-        Method::Dmg => Ok(Outcome::Opened(package.to_path_buf())),
+        // /passive is non-interactive. Without REBOOT=ReallySuppress, Windows Installer may
+        // restart the user's computer to replace a still-running solidcraft-cli.exe (#18774).
+        // Windows Installer finds the installed version only in its own context, so a per-user
+        // install is updated per-user; without the two properties the MSI defaults to all users.
+        Method::Msi { per_user } => {
+            let mut args = vec!["/i".into(), package.to_string_lossy().to_string(), "/passive".into(), "REBOOT=ReallySuppress".into()];
+            if *per_user {
+                args.extend(["ALLUSERS=2".into(), "MSIINSTALLPERUSER=1".into()]);
+            }
+            Ok(Outcome::Installer(PathBuf::from("msiexec"), args))
+        }
+        Method::Dmg => Ok(Outcome::DmgReady(package.to_path_buf())),
     }
 }
 
@@ -353,6 +414,12 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
     // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
     let _ = std::fs::remove_file(&old);
     Ok(())
+}
+
+/// Whether `path` starts like a zip archive (an `.exe` starts with `MZ`).
+fn is_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"PK\x03\x04"
 }
 
 /// Copy the zip entry whose file name is `name` (in any folder) to `to`. False: no such entry.

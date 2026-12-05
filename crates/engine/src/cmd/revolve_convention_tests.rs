@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, RevolveConvention};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
@@ -378,6 +379,71 @@ fn construction_axis_revolve_follows_the_axis() {
     assert!((volume(&s) - 80.0 * PI).abs() < 0.05, "{}", volume(&s));
 }
 
+/// A revolve finds its construction axis among the features before it, so moving the axis
+/// behind the revolve breaks it, and moving it back mends it, at once (#9544).
+#[test]
+fn construction_axis_moved_behind_its_revolve_and_back() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,30,0]},"name":"Axis1"}));
+    profile(&mut s, false);
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0],"name":"Turn"}));
+    let error = s.execute("timeline.reorder", &json!({"feature":"Axis1","position":2})).unwrap_err().to_string();
+    assert!(error.contains("moving Axis1 there breaks Turn"), "{error}");
+    assert_eq!(s.doc.features[0].name, "Axis1");
+    let moved = run(&mut s, "timeline.reorder", json!({"feature":"Axis1","position":2,"allow_errors":true}));
+    assert_eq!(moved["broken"][0]["feature"], "Turn", "{moved}");
+    let turn = s.doc.find_feature("Turn").unwrap().id;
+    let error = |s: &Session| s.model.result(turn).and_then(|r| r.error.clone());
+    assert!(error(&s).is_some_and(|e| e.contains("Axis1")), "{:?}", error(&s));
+    assert!(s.model.state().bodies.is_empty());
+    // Moved back, the revolve finds its axis again.
+    run(&mut s, "timeline.reorder", json!({"feature":"Axis1","position":0}));
+    assert_eq!(error(&s), None);
+    assert!((solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume - 60.0 * PI).abs() < 0.05);
+}
+
+/// The two vertical sides of one rectangle are different axes. A two-point rectangle numbers
+/// the max-x side and the min-x side separately; a 120° revolve about each must contain a point
+/// swept about that side and not the point swept about the other (#7452).
+#[test]
+fn rectangle_revolve_about_its_right_edge_differs_from_its_left() {
+    for (axis_x, sample_x) in [(30.0, 10.5), (10.0, 29.5)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [30, 10]}));
+        let id = vertical_line(&s, axis_x);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": id, "angle": "120 deg", "operation": "new"}));
+        let body = &s.model.state().bodies[0].body;
+        let on_edge = lift_xy(axis_x, sample_x);
+        let on_other = lift_xy(if axis_x > 20.0 { 10.0 } else { 30.0 }, if sample_x < 20.0 { 29.5 } else { 10.5 });
+        assert!(body.classify_point(on_edge).unwrap() == solidcraft_kernel::PointClass::Inside, "axis x={axis_x} ({id}) should contain {on_edge:?}");
+        assert!(
+            body.classify_point(on_other).unwrap() != solidcraft_kernel::PointClass::Inside,
+            "axis x={axis_x} ({id}) should not contain the other edge's probe {on_other:?}"
+        );
+    }
+}
+
+fn vertical_line(s: &Session, x: f64) -> String {
+    let sk = s.doc.sketch(s.active_sketch.expect("sketch")).expect("sketch");
+    sk.curves
+        .iter()
+        .find_map(|c| {
+            let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { return None };
+            let (pa, pb) = (sk.point(a)?, sk.point(b)?);
+            ((pa.x - x).abs() < 1e-9 && (pb.x - x).abs() < 1e-9).then(|| c.id.clone())
+        })
+        .unwrap_or_else(|| panic!("no vertical line at x={x}"))
+}
+
+/// `(point_x, 5, 0)` rotated 80° about `x = axis_x` toward +Z, the sketch-normal sense on XY.
+fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
+    let dx = point_x - axis_x;
+    let t = 80.0_f64.to_radians();
+    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+}
+
 #[test]
 fn construction_axis_revolve_rejects_invalid_axes_atomically() {
     for (a, b, message) in [
@@ -449,4 +515,227 @@ fn invalid_world_axis_objects_are_rejected_atomically() {
         assert_eq!(s.doc.to_json(), before);
         assert!(s.model.state().bodies.is_empty());
     }
+}
+
+#[test]
+fn explicit_axis_origin_takes_expressions_and_follows_parameters() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+    profile(&mut s, false);
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    let axis = json!({"origin": ["W / 2 - 20", 0, 0], "dir": [0, 1, 0]});
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": axis, "name": "Turn", "operation": "new"}));
+    // W / 2 - 20 is 0 mm: radii 2 to 4 about x = 0.
+    assert!((volume(&s) - 120.0 * PI).abs() < 0.2, "{}", volume(&s));
+    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Line { origin, .. }, .. } = &s.doc.find_feature("Turn").unwrap().kind else {
+        panic!("not a line axis");
+    };
+    assert_eq!(origin[0].as_str(), "W / 2 - 20");
+    let reopened = Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.find_feature("Turn").unwrap().kind, s.doc.find_feature("Turn").unwrap().kind);
+    // Moving the axis follows W: the origin is at x = 1, so the radii are 1 to 3.
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "42 mm"}));
+    assert!((volume(&s) - 80.0 * PI).abs() < 0.2, "{}", volume(&s));
+}
+
+#[test]
+fn explicit_axis_refuses_an_origin_or_dir_it_cannot_read() {
+    let mut s = Session::default();
+    profile(&mut s, false);
+    let before = s.doc.to_json();
+    for axis in [
+        json!({"origin": ["no_such_parameter", 0, 0], "dir": [0, 1, 0]}),
+        json!({"origin": ["1 +", 0, 0], "dir": [0, 1, 0]}),
+        json!({"origin": [0, 0], "dir": [0, 1, 0]}),
+        json!({"origin": [null, 0, 0], "dir": [0, 1, 0]}),
+        json!({"origin": [0, 0, 0], "dir": ["W", 1, 0]}),
+    ] {
+        let error = s.execute("solid.revolve", &json!({"sketch": "Profile", "axis": axis, "operation": "new"})).unwrap_err();
+        assert!(matches!(error, crate::EngineError::BadParams { .. }), "{axis}: {error}");
+        assert!(!error.to_string().contains("sketch plane"), "{axis}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn surface_revolve_axis_origin_follows_a_parameter() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+    profile(&mut s, false);
+    let axis = json!({"origin": ["W / 2 - 20", 0, 0], "dir": [0, 1, 0]});
+    run(&mut s, "surface.revolve", json!({"sketch": "Profile", "axis": axis, "name": "Wall"}));
+    let min_x = |s: &Session| s.model.state().bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap().bounds().min.x;
+    // W / 2 - 20 is 0 mm: the profile (x from 2 to 4) sweeps out to x = -4.
+    assert!((min_x(&s) + 4.0).abs() < 0.05, "{}", min_x(&s));
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "42 mm"}));
+    // The axis is at x = 1: the farthest point is 3 from it.
+    assert!((min_x(&s) + 2.0).abs() < 0.05, "{}", min_x(&s));
+    let reopened = Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.find_feature("Wall").unwrap().kind, s.doc.find_feature("Wall").unwrap().kind);
+}
+
+#[test]
+fn a_parameter_driven_axis_origin_names_revolve_faces_as_the_numeric_origin_does() {
+    let names = |origin: Value| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+        profile(&mut s, false);
+        run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": {"origin": origin, "dir": [0, 1, 0]}, "operation": "new"}));
+        solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec()
+    };
+    let numeric = names(json!([20, 0, 0]));
+    assert!(numeric.iter().all(|n| !n.contains(":face:")), "index names: {numeric:?}");
+    assert_eq!(names(json!(["W / 2", 0, 0])), numeric);
+}
+
+#[test]
+fn symmetric_revolve_of_arc_about_tilted_offset_axis_is_valid() {
+    let mut s = Session::default();
+    run(&mut s, "diagnostics.validation", json!({"mode":"each_feature"}));
+    run(&mut s, "sketch.create", json!({"name":"Profile","plane":"XY"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[-2,-5],"start":[-1.5,-5],"sweep":180}));
+    run(&mut s, "sketch.line", json!({"points":[[-2.5,-5],[-1.5,-5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch":"Profile","axis":{"origin":[60,0,0],"dir":[-1e-9,1,0]},"angle":"60 deg","direction":"symmetric","operation":"new"}),
+    );
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+/// #2667: the semicircular profile consists of two arcs with a common centre,
+/// and its diameter lies on a translated revolution axis.
+#[test]
+fn a_translated_split_half_disc_revolves_to_a_sphere() {
+    let mut s = Session::default();
+    let h = 7.0 / SQRT_2;
+    run(&mut s, "sketch.create", json!({"name":"Profile","plane":{"origin":[5,8,11],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-7],[0,7]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[0,-7],"through":[h,-h],"end":[7,0]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[7,0],"through":[h,h],"end":[0,7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch":"Profile","axis":{"origin":[5,8,11],"dir":[0,0,1]},"angle":"360 deg","operation":"new","body_name":"Ball"}),
+    );
+    let result = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(result["body_count"], 1, "{result}");
+    let b = &result["bodies"][0];
+    assert_eq!(b["closed"], true, "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.powi(3) / 3.0).abs() < 1e-6, "{b}");
+    assert!((b["area_mm2"].as_f64().unwrap() - 4.0 * PI * 49.0).abs() < 1e-6, "{b}");
+    for (i, (lo, hi, c)) in [(-2.0, 12.0, 5.0), (1.0, 15.0, 8.0), (4.0, 18.0, 11.0)].into_iter().enumerate() {
+        assert!((b["bbox"]["min"][i].as_f64().unwrap() - lo).abs() < 1e-6, "{b}");
+        assert!((b["bbox"]["max"][i].as_f64().unwrap() - hi).abs() < 1e-6, "{b}");
+        assert!((b["center_of_mass"][i].as_f64().unwrap() - c).abs() < 1e-6, "{b}");
+    }
+}
+
+/// The volume of a body from its exact faces.
+fn exact_volume(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).body).unwrap().volume
+}
+
+/// #10627: a rectangle revolved a full turn about one of its own edges came out with the flat
+/// faces square to the axis in three 120° pieces each (one could not be extruded). A 3 x 2
+/// rectangle turned about its 2 mm edge is a cylinder of radius 3 and height 2: one cylindrical
+/// face and two whole flat discs, 3 faces in all, volume π 3² 2 = 18π.
+#[test]
+fn a_rectangle_revolved_about_its_own_edge_has_whole_flat_ends() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [3, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "angle": "360 deg", "body_name": "Disc"}),
+    );
+    let body = s.model.state().body("Disc").unwrap().body.clone();
+    assert_eq!(body.face_count(), 3, "a cylinder and two whole discs");
+    let flat = (0..body.face_count()).filter(|&f| body.planar_face(f).is_some()).count();
+    assert_eq!(flat, 2);
+    let v = exact_volume(&s, "Disc");
+    assert!((v - 18.0 * PI).abs() < 1e-6 * 18.0 * PI, "{v}");
+}
+
+/// #11395: a profile of a 10-point control spline closed by three lines on XY, revolved 30°
+/// about the line x = 22 along Y, was refused by the kernel's check on one side (+30°) and built
+/// on the other (-30°). Both build now, and they are mirror images across the sketch plane: the
+/// same volume, one from z = 0 to 16.5 and the other from -16.5 to 0. 16.5 = 33 sin 30°, where
+/// 33 is the profile's farthest reach from the axis (its edge at x = 55).
+#[test]
+fn a_spline_profile_revolves_30_degrees_either_way() {
+    let points = json!([
+        [35.46267, 3.209898],
+        [35.885974082, 3.697465559],
+        [36.737959123, 4.668090923],
+        [38.034343336, 6.107401074],
+        [39.35003709, 7.529420389],
+        [40.687112843, 8.930859476],
+        [42.04410801, 10.313833994],
+        [43.419693491, 11.676921993],
+        [44.793190613, 13.044276759],
+        [46.113582154, 14.461190922]
+    ]);
+    let mut volumes = Vec::new();
+    for angle in ["30", "-30"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [[46.113582154, 14.461190922], [55, 14.461190922], [55, 3.209898], [35.46267, 3.209898]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": {"origin": [22, 0, 0], "dir": [0, 1, 0]}, "angle": angle, "body_name": "R"}));
+        let st = s.model.state();
+        let body = &st.body("R").unwrap().body;
+        assert!(body.validity().is_empty(), "{angle}: {:?}", body.validity());
+        let bounds = s.world_state().unwrap().body("R").unwrap().mesh().bounds();
+        let (low, high) = if angle == "30" { (0.0, 16.5) } else { (-16.5, 0.0) };
+        assert!((bounds.min.z - low).abs() < 1e-6 && (bounds.max.z - high).abs() < 1e-6, "{angle}: z {}..{}", bounds.min.z, bounds.max.z);
+        volumes.push(exact_volume(&s, "R"));
+    }
+    assert!((volumes[0] - volumes[1]).abs() < 1e-6 * volumes[1], "mirror images: {volumes:?}");
+}
+
+/// #11830: a 90° revolve about X of a closed profile made of a 12-point fit spline on an ellipse
+/// quadrant (a = 100 along X, b = 80) and two lines was refused by the kernel's check ("Bad
+/// NonMonotonic CPts") when the second fit point stood out of line (y 33.8 instead of 11.4). It
+/// builds now. The exact ellipse quadrant turned 90° about X is a quarter of a half spheroid:
+/// (π/2) / (2π) · (2/3) π a b² = (π/6) · 100 · 80² = 335103.2 mm³. The control (all points on the
+/// ellipse) is that within 0.1 %; the out-of-line point only adds a bump near x = 99, so that
+/// body is a little larger than the control and still within 1 % of the spheroid's quarter.
+#[test]
+fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
+    let spheroid = PI / 6.0 * 100.0 * 80.0 * 80.0;
+    let tail = json!([
+        [95.9493, 22.5386],
+        [90.9632, 33.2332],
+        [84.1254, 43.2513],
+        [75.575, 52.3889],
+        [65.4861, 60.46],
+        [54.0641, 67.3003],
+        [41.5415, 72.7706],
+        [28.1733, 76.7594],
+        [14.2315, 79.1857],
+        [0.0, 80.0]
+    ]);
+    let mut volumes = Vec::new();
+    for second in [11.3852, 33.8079] {
+        let mut points = vec![json!([100.0, 0.0]), json!([98.9821, second])];
+        points.extend(tail.as_array().unwrap().iter().cloned());
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 80.0], [0, 0], [100.0, 0.0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "X", "operation": "new", "name": "F", "body_name": "A", "angle": "90 deg"}));
+        let body = s.model.state().body("A").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "second point y {second}: {:?}", body.validity());
+        volumes.push(exact_volume(&s, "A"));
+    }
+    let (control, bumped) = (volumes[0], volumes[1]);
+    assert!((control - spheroid).abs() < 1e-3 * spheroid, "control {control} vs {spheroid}");
+    assert!(bumped > control && (bumped - spheroid).abs() < 1e-2 * spheroid, "{bumped} vs control {control}");
 }

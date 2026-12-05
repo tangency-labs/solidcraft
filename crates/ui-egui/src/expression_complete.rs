@@ -4,7 +4,7 @@ use crate::ui_kit;
 use egui::Key;
 
 use crate::params_dialog::{every_parameter, exact_token, suggestions_for, unit_token, word_before};
-use crate::theme::Tokens;
+use solidcraft_theme::Tokens;
 
 #[derive(Clone)]
 struct Popup {
@@ -43,7 +43,7 @@ struct Popup {
 }
 
 fn popup_id() -> egui::Id {
-    egui::Id::new("expression_completion_keyboard")
+    egui::Id::unique("expression_completion_keyboard")
 }
 
 /// Run before any TextEdit or viewport shortcuts. Only the focused, recently drawn popup
@@ -138,6 +138,20 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
 }
 
+/// Whether [`begin_frame`] just asked the currently focused editor to open completions explicitly
+/// (`Ctrl+Space` or `ArrowDown` in an empty box), after consuming that key from raw input (#24011).
+pub(crate) fn explicit_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
+}
+
+/// Whether the focused editor currently has an open completion popup, and whether it is accepting
+/// the displayed selection on this frame (#24011).
+pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
+        .filter(|p| ctx.memory(|m| m.has_focus(p.editor)) && !p.dismissed)
+        .map_or((false, false), |p| (p.count > 0, p.accept))
+}
+
 /// Whether `editor`'s suggestions were drawn in the last frame.
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
@@ -210,9 +224,16 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     // A unit right after a number (`2 in`, `10 mm`, the form every dialog starts its sizes in)
     // is a unit, not the start of a name: no popup there, so nothing sits over the OK button.
     let number_before = before.is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ')');
+    let suppress_unit = !popup.explicit && number_before && unit_token(&ctx, &popup.word);
+    let wants_completions = !popup.dismissed
+        && (popup.every
+            || (!suppress_unit && (popup.explicit || !popup.word.is_empty()) && !popup.word.chars().next().is_some_and(|c| c.is_ascii_digit())));
+    if wants_completions {
+        crate::params_dialog::request_completions(&ctx);
+    }
     let list = if popup.every {
         every_parameter(&ctx)
-    } else if !popup.explicit && number_before && unit_token(&ctx, &popup.word) {
+    } else if suppress_unit {
         Vec::new()
     } else {
         suggestions_for(&ctx, &popup.word, popup.explicit)
@@ -221,7 +242,9 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     popup.count = list.len();
     popup.selected = popup.selected.min(list.len().saturating_sub(1));
     if list.is_empty() || popup.dismissed {
-        // Nothing drawn: a press where the rows were is not on one.
+        // Nothing drawn: a press where the rows were is not on one, and a stale accept must
+        // never carry over to a later repaint with a different list.
+        popup.accept = false;
         popup.rows.clear();
         ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
         return false;
@@ -238,10 +261,10 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
         .map(|suggestion| ui_kit::PopupOption {
             text: &suggestion.text,
             kind: match suggestion.kind.as_str() {
-                "parameter" => crate::i18n::tr_label("Parameter"),
-                "function" => crate::i18n::tr("ui.function"),
-                "unit" => crate::i18n::tr_label("Unit"),
-                "constant" => crate::i18n::tr("ui.constant"),
+                "parameter" => solidcraft_ui_text::tr_label("Parameter"),
+                "function" => tr!("ui.function"),
+                "unit" => solidcraft_ui_text::tr_label("Unit"),
+                "constant" => tr!("ui.constant"),
                 _ => &suggestion.kind,
             },
             detail: &suggestion.detail,
@@ -261,7 +284,7 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
         &options,
         // Unarmed, the typed word is complete and Enter submits it; an arrow key arms the list.
         // Escape is the window's until the box is typed in.
-        crate::i18n::tr_label(if popup.armed {
+        solidcraft_ui_text::tr_label(if popup.armed {
             "↑ ↓ choose · Enter / Tab complete · Esc dismiss"
         } else if popup.typed {
             "↑ ↓ choose · Enter applies what you typed · Esc dismiss"
@@ -322,7 +345,7 @@ mod tests {
                 app.run("parameters.add", json!({"name":name,"expression":format!("{value} mm")})).unwrap();
             }
             params_dialog::publish(&mut app, &ctx);
-            let id = egui::Id::new("completion_test_editor");
+            let id = egui::Id::unique("completion_test_editor");
             ctx.memory_mut(|m| m.request_focus(id));
             let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new() };
             editor.frame(Vec::new());
@@ -399,7 +422,7 @@ mod tests {
         let long = "Driver_MountHole_to_Cover_Shared_Base_Layout_Angle";
         app.run("parameters.add", json!({"name": long, "expression": "8 deg"})).unwrap();
         params_dialog::publish(&mut app, &ctx);
-        let id = egui::Id::new("long_name_completion");
+        let id = egui::Id::unique("long_name_completion");
         ctx.memory_mut(|m| m.request_focus(id));
         let mut text = "Driver".to_string();
         let mut output = ctx.run_ui(

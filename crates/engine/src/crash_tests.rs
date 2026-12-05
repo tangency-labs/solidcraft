@@ -1,5 +1,6 @@
 use super::*;
 use crate::Session;
+use solidcraft_derive::json;
 
 fn fresh_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("solidcraft-crash-test-{name}-{}", std::process::id()));
@@ -18,7 +19,8 @@ fn child() {
     let (Some(dir), Some(mode)) = (solidcraft_geom::env::var_os("CRASH_CHILD_DIR"), solidcraft_geom::env::var("CRASH_CHILD")) else {
         return;
     };
-    let fresh = install(PathBuf::from(dir), build());
+    let dir = PathBuf::from(dir);
+    let fresh = install(dir.clone(), build());
     println!("FRESH {}", serde_json::to_string(&fresh).unwrap());
     // Dying while starting up, before any command: in a graphics driver, with or without what
     // a native crash handler caught.
@@ -49,6 +51,15 @@ fn child() {
             fs::write(info, v.to_string()).unwrap();
         }
         std::process::abort();
+    }
+    // Up and drawing, then the graphics device is lost: the report is written, and the process
+    // ends at once, without its clean exit, as `device_lost::end` does.
+    if mode == "device_lost" {
+        set_environment("Renderer: Vulkan Test GPU (IntegratedGpu, driver Test Corp 1.2.3), MSAA 4x");
+        phase(RUNNING);
+        let id = device_lost("Lost: Device lost (vkQueueSubmit 17)");
+        println!("DEVICE_LOST {id:?}");
+        std::process::exit(0);
     }
     // Up and running, then a second window's surface (the agent chat on its own), then dying.
     if mode == "late_surface" {
@@ -155,6 +166,49 @@ fn child() {
             assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay drags the sketch to the same place");
             println!("SKETCH_DRAG_JOURNAL_OK");
         }
+        "form_replay" => {
+            s.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
+            let commands = [
+                ("form.prototype.tool.begin".into(), json!({})),
+                ("form.prototype.tool.preview".into(), json!({"topology":{"tool":"subdivide","faces":[0]}})),
+                ("form.prototype.tool.apply".into(), json!({})),
+            ];
+            let prepared = s.scratch().compute_commands(&commands, None).unwrap();
+            s.accept_commands(prepared).unwrap();
+            let control = s.forms_prototype.as_ref().unwrap().control_positions()[0];
+            let prepared = s
+                .prepare_form_transform(
+                    crate::forms_prototype::FormTargetSpace::Control,
+                    json!({"vertices":[0],"positions":[[control.x,control.y,control.z+0.25]]}),
+                )
+                .unwrap()
+                .compute()
+                .unwrap();
+            assert!(s.accept_form_transform(prepared).unwrap().0);
+            s.execute("form.prototype.finish_options", &json!({"tolerance":"0.05 mm"})).unwrap();
+            s.execute("form.prototype.inspect", &json!({})).unwrap();
+            let journal = read_live_journal(STATE.get().unwrap());
+            assert_eq!(journal.base, json!("new"));
+            let ids: Vec<_> = journal.replay.iter().filter_map(|c| c["command"].as_str()).collect();
+            assert_eq!(
+                ids,
+                [
+                    "solid.box",
+                    "form.prototype.create",
+                    "form.prototype.tool.begin",
+                    "form.prototype.tool.preview",
+                    "form.prototype.tool.apply",
+                    "form.prototype.set_vertices",
+                    "form.prototype.finish_options",
+                ]
+            );
+            let mut replay = Session::default();
+            for command in &journal.replay {
+                replay.execute(command["command"].as_str().unwrap(), &command["params"]).unwrap();
+            }
+            assert_eq!(crate::recovery::capture_bytes(&replay).unwrap(), crate::recovery::capture_bytes(&s).unwrap());
+            println!("FORM_JOURNAL_OK");
+        }
         "render" => {
             s.execute("render.settings.set", &json!({"name":"Studio","set":{"exposure_ev":2}})).unwrap();
             s.execute("render.settings.get", &json!({"name":"Studio"})).unwrap();
@@ -182,6 +236,47 @@ fn child() {
         "kernel" => {
             let r = s.execute("diagnostics.crash_test", &json!({"mode": "kernel"}));
             assert!(matches!(&r, Err(crate::EngineError::Internal(id, _)) if id == "diagnostics.crash_test"), "{r:?}");
+        }
+        // A Rayon worker panics while this command is inside the kernel guard. The hook must not
+        // write an unrecovered report at once; the command fails with the kernel's internal error
+        // and the report is recovered, with this command and the design.
+        "worker" => {
+            let r = s.execute("diagnostics.crash_test", &json!({"mode": "worker"}));
+            assert!(
+                matches!(&r, Err(crate::EngineError::Internal(id, msg)) if id == "diagnostics.crash_test" && msg.contains("on a worker")),
+                "{r:?}"
+            );
+            assert_eq!(s.doc.features.len(), 1, "the design is unchanged");
+        }
+        // Same worker, but the panic is not caught by the kernel guard. It stays a command panic.
+        "worker_raw" => {
+            let r = s.execute("diagnostics.crash_test", &json!({"mode": "worker_raw"}));
+            assert!(
+                matches!(&r, Err(crate::EngineError::Internal(id, msg)) if id == "diagnostics.crash_test" && msg.contains("a worker panic in a command")),
+                "{r:?}"
+            );
+            assert_eq!(s.doc.features.len(), 1, "the design is unchanged");
+        }
+        // Between commands: a worker panic is reported at once, as a panic on any other thread is.
+        "worker_idle" => {
+            let r = solidcraft_kernel::crash_test_worker_panic("rayon worker outside a command");
+            assert!(matches!(&r, Err(solidcraft_kernel::KernelError::Internal(_))), "{r:?}");
+        }
+        // The kernel's own parallel path: an item panics inside `guard` on a pool worker while a
+        // command is open (`map_with_local_pools` runs it on its one-thread pool). Nothing is
+        // written until the command ends; then one recovered report with the command's design.
+        "guarded_worker" => {
+            let before = s.doc.clone();
+            let params = json!({"case": "guarded_worker"});
+            command_begin(&s, "test.guarded_worker", &params);
+            let scope = Scope::enter();
+            let r = solidcraft_kernel::map_with_local_pools(&[0], 1, |_| -> solidcraft_kernel::Result<()> {
+                std::panic::panic_any(String::from("a guarded panic on a pool worker"))
+            });
+            drop(scope);
+            assert!(matches!(r.as_slice(), [Err(solidcraft_kernel::KernelError::Internal(_))]), "{r:?}");
+            assert!(list(&STATE.get().unwrap().dir).is_empty(), "the worker's panic waits for the command to end");
+            command_done(true, false, &before, &s.doc, ("test.guarded_worker", &params, s.ids.seed()), Err("the item failed".into()));
         }
         // `thread_dies`: the panic ends the app, as one on the window's thread does.
         "thread" | "thread_dies" => {
@@ -212,6 +307,25 @@ fn child() {
             s.execute("file.new", &json!({})).unwrap();
             s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        // A clean exit whose journal cannot be removed: the directory is read-only.
+        "clean_read_only" => {
+            // Only Unix makes the folder read-only here; elsewhere the session just ends.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let sessions = dir.join("sessions");
+                fs::set_permissions(&sessions, fs::Permissions::from_mode(0o500)).unwrap();
+                end_session();
+                fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            #[cfg(not(unix))]
+            end_session();
+            println!("CLEAN_READ_ONLY_OK");
+        }
+        // A second install in the same process: the journal it opens is an orphan.
+        "install_twice" => {
+            install(dir.clone(), build());
         }
         _ => {}
     }
@@ -260,6 +374,14 @@ fn live_sketch_drag_frames_keep_the_replay() {
     let _ = fs::remove_dir_all(directory);
 }
 
+#[test]
+fn live_form_commands_and_accepted_workers_replay_the_same_draft() {
+    let directory = fresh_dir("form-replay");
+    let (output, ok) = run_child(&directory, "form_replay");
+    assert!(ok && output.contains("FORM_JOURNAL_OK"), "{output}");
+    let _ = fs::remove_dir_all(directory);
+}
+
 fn only_report(dir: &Path) -> (Summary, Value) {
     let all = list(dir);
     assert_eq!(all.len(), 1, "{all:?}");
@@ -282,6 +404,7 @@ fn a_command_panic_is_reported_once_with_the_design_and_the_command() {
     assert_eq!(v["app"]["version"], "9.9.9");
     assert_eq!(v["app"]["commit"], "abc1234");
     assert_eq!(v["system"]["environment"], "Renderer: test");
+    assert!(v["run"]["pid"].as_u64().is_some() && v["run"]["start"].as_str().is_some(), "the run, for its log: {v}");
     assert!(v["message"].as_str().unwrap().contains("an internal error in a command"), "{v}");
     assert!(v["location"].as_str().unwrap().contains("diagnostics.rs"), "{v}");
     let bt = v["backtrace"].as_array().unwrap();
@@ -327,6 +450,82 @@ fn a_kernel_panic_is_reported_as_recovered() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A panic on a Rayon worker inside the kernel guard, during a command (child case `worker`):
+/// one `kernel_panic_recovered` report with the command, its design and its replay.
+#[test]
+fn a_worker_panic_during_a_command_is_recovered_with_the_command() {
+    let d = fresh_dir("worker");
+    let (_, ok) = run_child(&d, "worker");
+    assert!(ok, "the worker panic was caught");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "kernel_panic_recovered");
+    assert_eq!(s.command.as_deref(), Some("diagnostics.crash_test"));
+    assert!(s.replayable);
+    assert_eq!(v["thread"], "solidcraft-kernel-0");
+    assert!(v["message"].as_str().unwrap().contains("on a worker"), "{v}");
+    assert_eq!(v["base"], "the design as it was when the command started");
+    let design = solidcraft_io::read_design(&fs::read(v["design_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(design.features.len(), 1);
+    let replay: Value = serde_json::from_slice(&fs::read(v["replay_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(replay["commands"], json!([{"command": "diagnostics.crash_test", "params": {"mode": "worker"}}]));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The same worker panic resumed outside the guard (child case `worker_raw`): one
+/// `command_panic` with the command and its design, not a recovered kernel panic.
+#[test]
+fn a_worker_panic_outside_the_kernel_guard_is_a_command_panic() {
+    let d = fresh_dir("worker-raw");
+    let (_, ok) = run_child(&d, "worker_raw");
+    assert!(ok, "the worker panic was caught by the command");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "command_panic");
+    assert_eq!(s.command.as_deref(), Some("diagnostics.crash_test"));
+    assert!(s.replayable);
+    assert_eq!(v["thread"], "solidcraft-kernel-0");
+    assert!(v["message"].as_str().unwrap().contains("a worker panic in a command"), "{v}");
+    assert_eq!(v["base"], "the design as it was when the command started");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A worker panic while no command is open (child case `worker_idle`): written at once as a
+/// `panic`, with no command and the journal's base.
+#[test]
+fn a_worker_panic_outside_a_command_is_reported_at_once() {
+    let d = fresh_dir("worker-idle");
+    let (_, ok) = run_child(&d, "worker_idle");
+    assert!(ok, "the worker panic was caught");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "panic");
+    assert_eq!(s.command, None, "no command was running");
+    assert_eq!(v["thread"], "solidcraft-kernel-0");
+    assert_eq!(v["message"], "rayon worker outside a command");
+    assert_eq!(v["base"], "new");
+    assert_eq!(v["recent_commands"][0]["command"], "solid.box");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A panic inside `guard` on a kernel pool worker (`map_with_local_pools`, child case
+/// `guarded_worker`): nothing is written until the command ends, then one recovered report.
+#[test]
+fn a_guarded_panic_on_a_pool_worker_is_reported_when_the_command_ends() {
+    let d = fresh_dir("guarded-worker");
+    let (_, ok) = run_child(&d, "guarded_worker");
+    assert!(ok, "the worker panic was caught");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "kernel_panic_recovered");
+    assert_eq!(s.command.as_deref(), Some("test.guarded_worker"));
+    assert!(s.replayable);
+    assert_ne!(v["thread"], "crash::tests::child", "it ran on the pool's worker");
+    assert_eq!(v["message"], "a guarded panic on a pool worker");
+    assert_eq!(v["base"], "the design as it was when the command started");
+    let design = solidcraft_io::read_design(&fs::read(v["design_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(design.features.len(), 1);
+    let replay: Value = serde_json::from_slice(&fs::read(v["replay_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(replay["commands"], json!([{"command": "test.guarded_worker", "params": {"case": "guarded_worker"}}]));
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_panic_outside_commands_is_reported() {
     let d = fresh_dir("thread");
@@ -354,6 +553,126 @@ fn a_known_panic_that_ends_the_app_is_counted_not_reported_again_as_an_unclean_e
     // A repeat the app survives is counted once, though it then ends cleanly.
     assert!(run_child(&d, "thread").1);
     assert_eq!(only_report(&d).0.count, 3);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A clean exit whose journal cannot be removed (its directory is read-only) is not an unclean
+/// exit at the next start: the journal says the session ended cleanly.
+#[test]
+fn a_clean_exit_whose_journal_cannot_be_removed_is_not_reported_as_an_unclean_exit() {
+    let d = fresh_dir("clean-exit");
+    let (out, ok) = run_child(&d, "clean_read_only");
+    assert!(ok && out.contains("CLEAN_READ_ONLY_OK"), "{out}");
+    // The next start finds the journal the clean exit could not remove: it says nothing about it.
+    let (out, ok) = run_child(&d, "none");
+    assert!(ok);
+    assert!(out.contains("FRESH []"), "{out}");
+    let reports = list(&d);
+    assert!(reports.is_empty(), "{reports:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A second install in the same process leaves no journal behind: the next start has nothing to
+/// report about it.
+#[test]
+fn a_journal_left_behind_by_a_second_install_is_not_reported_as_an_unclean_exit() {
+    let d = fresh_dir("install-twice");
+    let (out, ok) = run_child(&d, "install_twice");
+    assert!(ok, "{out}");
+    let (out, ok) = run_child(&d, "none");
+    assert!(ok);
+    assert!(out.contains("FRESH []"), "{out}");
+    let reports = list(&d);
+    assert!(reports.is_empty(), "{reports:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// An idle session of another version that ended without a clean exit was most likely closed by
+/// an update or an installer: it is not reported (#17890). The same version idle, or another
+/// version in a command, while starting up, before its first startup step or with a journal
+/// that stopped recording, still is.
+#[test]
+fn an_idle_unclean_exit_of_another_version_is_not_reported() {
+    let d = fresh_dir("update-exit");
+    fs::create_dir_all(&d).unwrap();
+    let journal = |name: &str, version: &str, more: &[&str]| {
+        let p = d.join(format!("{name}.jsonl"));
+        let mut lines = vec![format!(r#"{{"start":"2026-11-15T16:01:58Z","version":"{version}"}}"#), r#"{"base":"new"}"#.to_string()];
+        lines.extend(more.iter().map(|l| l.to_string()));
+        fs::write(&p, lines.join("\n")).unwrap();
+        p
+    };
+    let running = format!(r#"{{"phase":"{RUNNING}","ms":900}}"#);
+    let idle = [running.as_str(), r#"{"run":"solid.box","params":{"length":1}}"#, r#"{"ok":true}"#];
+    unclean_exit(&d, &build(), &journal("older-idle", "9.9.8", &idle));
+    assert!(list(&d).is_empty(), "{:?}", list(&d));
+    let in_command = [running.as_str(), r#"{"run":"solid.fillet","params":{"radius":1}}"#];
+    unclean_exit(&d, &build(), &journal("older-busy", "9.9.8", &in_command));
+    let starting = [r#"{"phase":"device creation","ms":400}"#];
+    unclean_exit(&d, &build(), &journal("older-starting", "9.9.8", &starting));
+    unclean_exit(&d, &build(), &journal("same-idle", "9.9.9", &idle));
+    let mut messages: Vec<String> = list(&d).into_iter().map(|s| s.message).collect();
+    messages.sort();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(messages.iter().any(|m| m.starts_with("SolidCraft 9.9.8") && m.contains("while running `solid.fillet`")), "{messages:?}");
+    assert!(messages.iter().any(|m| m.starts_with("SolidCraft 9.9.8") && m.contains("during startup (device creation")), "{messages:?}");
+    assert!(messages.iter().any(|m| m.starts_with("SolidCraft 9.9.9") && m.contains("between commands")), "{messages:?}");
+    let _ = fs::remove_dir_all(&d);
+    // Each on its own, as they would share the report above (the signature leaves out numbers):
+    // a run with no startup step recorded never got up, so it did not end idle; and a journal
+    // that stopped recording may have missed the command the app was in.
+    let full = [running.as_str(), r#"{"full":true}"#];
+    for (name, more) in [("older-no-phase", &[][..]), ("older-full", &full[..])] {
+        let d = fresh_dir(name);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join(format!("{name}.jsonl"));
+        let mut lines = vec![r#"{"start":"2026-11-15T16:01:58Z","version":"9.9.8"}"#.to_string(), r#"{"base":"new"}"#.to_string()];
+        lines.extend(more.iter().map(|l| l.to_string()));
+        fs::write(&p, lines.join("\n")).unwrap();
+        unclean_exit(&d, &build(), &p);
+        let messages: Vec<String> = list(&d).into_iter().map(|s| s.message).collect();
+        assert!(messages.len() == 1 && messages[0].starts_with("SolidCraft 9.9.8"), "{name}: {messages:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// A restart after a crash reads what the run left before it becomes a report: the changes after
+/// its last copy, the command in flight, whether it died in the graphics. Only that run's journal,
+/// by process id and time: process ids repeat.
+#[test]
+fn a_dead_session_says_what_its_copy_lacks() {
+    let d = fresh_dir("dead-session");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    // As the app writes them: every line ends with a newline.
+    let write = |name: &str, lines: &[&str]| fs::write(d.join("sessions").join(format!("{name}.jsonl")), format!("{}\n", lines.join("\n"))).unwrap();
+    let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
+    write(
+        "20261128-160158-4242-0",
+        &[
+            header,
+            r#"{"base":{"autosave":"/r/1.sc"}}"#,
+            r#"{"phase":"running","ms":900}"#,
+            r#"{"run":"solid.box","params":{"length":1}}"#,
+            r#"{"ok":true}"#,
+            r#"{"run":"solid.fillet","params":{"radius":1}}"#,
+        ],
+    );
+    write("20261128-160158-4343-0", &[header, r#"{"base":"new"}"#, r#"{"phase":"device creation","ms":400}"#]);
+    write("20261128-160158-4444-0", &[header, r#"{"base":"new"}"#, r#"{"reported":"clean"}"#]);
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
+    // The run's window, taken after every journal is written: it covers them all.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = crate::recovery::Run { pid: 4242, from: now - 86_400, to: now };
+    let dead = dead_session(&d, &run).unwrap();
+    assert_eq!(dead, DeadSession { changes_since_copy: 1, complete: true, in_flight: Some("solid.fillet".into()), graphics: false, native: false });
+    // Another run with the same process id, long before: not this one's.
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4242, from: 1, to: 2 }), None);
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4243, ..run }), None);
+    // Died while the graphics came up; one that ended cleanly has nothing to say.
+    assert!(dead_session(&d, &crate::recovery::Run { pid: 4343, ..run }).unwrap().graphics);
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4444, ..run }), None);
+    // A journal cut off in the middle of a line is not known to be complete.
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 4545, ..run }).unwrap().complete);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -518,6 +837,76 @@ fn a_crash_signal_is_reported_with_its_thread_and_its_walk_up_the_stack() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A lost graphics device leaves a report the next start offers (#4172): with the run's renderer
+/// and which run it was, and not an unclean exit as well. The same loss again is counted.
+#[test]
+fn a_lost_graphics_device_leaves_a_report_the_next_start_offers() {
+    let d = fresh_dir("device_lost");
+    let (out, ok) = run_child(&d, "device_lost");
+    assert!(ok, "{out}");
+    assert!(out.contains("DEVICE_LOST Some("), "{out}");
+    let (out, ok) = run_child(&d, "none");
+    assert!(ok);
+    let fresh = out.lines().find_map(|l| l.split_once("FRESH ").map(|x| x.1)).unwrap_or_else(|| panic!("{out}"));
+    assert!(fresh.contains("\"device_lost\""), "the next start is told about it: {fresh}");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "device_lost");
+    assert!(s.graphics_failure);
+    assert!(s.message.contains("Lost: Device lost (vkQueueSubmit 17)"), "{}", s.message);
+    assert_eq!(s.renderer.as_deref(), Some("Renderer: Vulkan Test GPU (IntegratedGpu, driver Test Corp 1.2.3), MSAA 4x"));
+    assert!(v["run"]["pid"].as_u64().is_some() && v["run"]["start"].as_str().is_some(), "{v}");
+    assert!(v.get("startup_phase").is_none(), "not a startup crash: {v}");
+    let _ = run_child(&d, "device_lost");
+    let _ = run_child(&d, "none");
+    let (s, _) = only_report(&d);
+    assert_eq!(s.count, 2, "the same loss again is counted");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A graphics failure is a lost device, a death in a graphics startup step, or a native crash in
+/// a graphics driver; a crash in a command or a native one in another module is not.
+#[test]
+fn graphics_failures_are_told_apart_from_other_crashes() {
+    assert!(graphics_failure(&json!({"kind": "device_lost"})));
+    // A device replaced in place still counts as a graphics failure, though nothing closed.
+    assert!(graphics_failure(&json!({"kind": "device_lost_recovered"})));
+    assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "device creation"}})));
+    assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\DriverStore\\igvk64.dll"}})));
+    assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\nvoglv64.dll"}})));
+    assert!(!graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "design"}})));
+    assert!(!graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Program Files\\SolidCraft\\solidcraft.exe"}})));
+    assert!(!graphics_failure(&json!({"kind": "unclean_exit"})));
+    assert!(!graphics_failure(&json!({"kind": "command_panic", "startup_phase": {"step": "device creation"}})));
+}
+
+/// The renderer line reads back as the API, adapter, device type and driver, in the form the
+/// adapter step and the running app write it and in earlier releases' form.
+#[test]
+fn a_renderer_line_reads_back_as_api_adapter_and_driver() {
+    let g = graphics("Renderer: Vulkan Intel(R) UHD Graphics 620 (IntegratedGpu, driver Intel Corporation 31.0.101.2111)").unwrap();
+    assert_eq!((g.api.as_str(), g.api_id()), ("Vulkan", Some("vulkan")));
+    assert_eq!(g.adapter, "Intel(R) UHD Graphics 620");
+    assert_eq!(g.device_type.as_deref(), Some("IntegratedGpu"));
+    assert_eq!(g.driver.as_deref(), Some("Intel Corporation 31.0.101.2111"));
+    let g = graphics("Renderer: Dx12 Microsoft Basic Render Driver (Cpu, driver  ), MSAA 1x").unwrap();
+    assert_eq!(
+        (g.api_id(), g.adapter.as_str(), g.device_type.as_deref(), g.driver),
+        (Some("dx12"), "Microsoft Basic Render Driver", Some("Cpu"), None)
+    );
+    // Earlier releases: the driver's name alone, then MSAA.
+    let g = graphics("Renderer: Gl NVIDIA GeForce GT 220 (nvidia), MSAA 4x").unwrap();
+    assert_eq!((g.api_id(), g.adapter.as_str(), g.device_type, g.driver.as_deref()), (Some("gl"), "NVIDIA GeForce GT 220", None, Some("nvidia")));
+    // A driver's own brackets stay in it.
+    let g = graphics("Renderer: Vulkan llvmpipe (LLVM 19.1.7, 256 bits) (Cpu, driver llvmpipe Mesa 25.0 (LLVM 19.1.7)), MSAA 4x").unwrap();
+    assert_eq!(g.adapter, "llvmpipe (LLVM 19.1.7, 256 bits)");
+    assert_eq!((g.device_type.as_deref(), g.driver.as_deref()), (Some("Cpu"), Some("llvmpipe Mesa 25.0 (LLVM 19.1.7)")));
+    let g = graphics("Renderer: Vulkan Test GPU (driver 1.2.3)").unwrap();
+    assert_eq!((g.adapter.as_str(), g.driver.as_deref()), ("Test GPU", Some("1.2.3")));
+    assert_eq!(graphics("Renderer: CPU"), None);
+    assert_eq!(graphics("Renderer: test"), None);
+    assert_eq!(graphics(""), None);
+}
+
 #[test]
 fn a_window_surface_after_startup_is_not_a_startup_crash() {
     let d = fresh_dir("late_surface");
@@ -600,7 +989,7 @@ fn fake_report(dir: &Path, secs: u64, sig: u64, kind: &str) -> String {
 fn a_report_from_an_earlier_release_still_finds_its_design() {
     let d = fresh_dir("legacy-design");
     let id = fake_report(&d, 1_700_000_000, 7, "command_panic");
-    fs::write(d.join(&id).join("design.solidcraft"), solidcraft_io::write_design(&solidcraft_doc::Document::default())).unwrap();
+    fs::write(d.join(&id).join("design.solidcraft"), solidcraft_io::write_design(&solidcraft_doc::Document::default()).unwrap()).unwrap();
     let v = read(&d, &id).unwrap();
     assert!(v["design_path"].as_str().unwrap().ends_with("design.solidcraft"), "{v}");
     let _ = fs::remove_dir_all(&d);
@@ -668,6 +1057,22 @@ fn signatures_ignore_numbers_but_not_places() {
     assert_eq!(signature("a.rs:1", "face 12 of 40"), signature("a.rs:1", "face 7 of 3"));
     assert_ne!(signature("a.rs:1", "face 12"), signature("a.rs:2", "face 12"));
     assert_ne!(signature("a.rs:1", "edge"), signature("a.rs:1", "face"));
+}
+
+/// A graphics device reset met first by a queue write panics inside wgpu-core (#10240, #6528):
+/// that is the device loss, which the app restarts after, not a crash to report. The same words
+/// from anywhere else, and wgpu's other panics, still are.
+#[test]
+fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
+    let lost = "called `Result::unwrap()` on an `Err` value: Lost";
+    let windows = r"C:\Users\runneradmin\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-30.0.1\src\device\queue.rs:503";
+    let linux = "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/queue.rs:503";
+    assert!(graphics_device_lost(lost, windows));
+    assert!(graphics_device_lost(lost, linux));
+    assert!(!graphics_device_lost(lost, "crates/gpu/src/view.rs:3189"), "not inside wgpu");
+    assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux));
+    assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux));
+    assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1"));
 }
 
 #[test]

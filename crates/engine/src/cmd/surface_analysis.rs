@@ -1,22 +1,29 @@
-//! Surface analyses: zebra stripes, draft angle and curvature map shading of the model's faces.
+//! Surface analyses: zebra stripes, draft, overhang and curvature map shading of the model's faces.
 //! View state only: no geometry changes and no undo step. The view analyses (these shadings,
 //! continuity seams, isocurves and curvature combs) are one group: one at a time is on, and
 //! `inspect.analysis` says which or turns it off.
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
+use solidcraft_feature_fabrication::overhang::{Settings, report_body};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_, vec3};
+use crate::params::{bad, bool_, direction3, num, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
 use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
 const ZEBRA: TypedContract<contract::ZebraParams> = TypedContract::new();
 const DRAFT: TypedContract<contract::DraftParams> = TypedContract::new();
+const OVERHANG: TypedContract<contract::OverhangParams> = TypedContract::new();
+const OVERHANG_REPORT: TypedContract<contract::OverhangReportParams> = TypedContract::new();
+const OVERHANG_COMMAND: &str = "inspect.overhang";
+const OVERHANG_REPORT_COMMAND: &str = "inspect.overhang.report";
+const MAX_OVERHANG_FACES: usize = 10_000;
 const ENVIRONMENT: TypedContract<contract::EnvironmentParams> = TypedContract::new();
 const ACCESSIBILITY: TypedContract<contract::AccessibilityParams> = TypedContract::new();
 const CURVATURE: TypedContract<contract::CurvatureParams> = TypedContract::new();
+const THICKNESS: TypedContract<contract::ThicknessParams> = TypedContract::new();
 const CONTINUITY: TypedContract<contract::ContinuityParams> = TypedContract::new();
 /// Most edges one call may pick, and most bodies one call may analyse at once.
 const MAX_PICKS: usize = 512;
@@ -37,6 +44,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("draft_analysis")
         .noundo()
         .params("pull?: [x,y,z] direction (default Z); angle?: degrees (default 1); clear?: true turns the analysis off"),
+    CommandSpec::new(OVERHANG_COMMAND, "Overhang Analysis", crate::checked!("inspect.overhang", overhang))
+        .contract(&OVERHANG)
+        .output(output_schema_for::<contract::AnalysisResult>)
+        .at("SKETCH", "INSPECT")
+        .icon("overhang_analysis")
+        .noundo()
+        .params(
+            "direction?: X, Y, Z or [x,y,z] build direction (default +Z); angle?: limit in degrees from vertical, 0…90 (default 45); \
+             angle_tolerance_deg?: degrees added to the limit (default 0, capped with the limit at 90); clear?: true turns the analysis off",
+        ),
+    CommandSpec::new(OVERHANG_REPORT_COMMAND, "Measure Overhangs", crate::checked!("inspect.overhang.report", overhang_report))
+        .contract(&OVERHANG_REPORT)
+        .output(output_schema_for::<contract::OverhangReport>)
+        .icon("measure")
+        .noundo()
+        .read_only()
+        .params(
+            "body?: a placed body name (default visible bodies); direction?: X, Y, Z or [x,y,z] (default +Z); angle?: degrees from vertical (default 45); \
+             angle_tolerance_deg?: degrees added to the limit (default 0, capped with the limit at 90). Measures overhangs above the lowest point of the chosen scope, \
+             as numerical estimates from trimmed B-rep faces. Returns the area, steepest angle and its location, and lowest location for each measured face; \
+             totals cover the measured faces. Check complete and unchecked to find geometry the report could not measure.",
+        ),
     CommandSpec::new("inspect.environment_map", "Environment Map Analysis", crate::checked!("inspect.environment_map", environment))
         .contract(&ENVIRONMENT)
         .output(output_schema_for::<contract::AnalysisResult>)
@@ -58,6 +87,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("curvature_map")
         .noundo()
         .params("radius?: mm shown red (default: a tenth of the model's size); clear?: true turns the analysis off"),
+    CommandSpec::new("inspect.thickness", "Thickness Analysis", crate::checked!("inspect.thickness", thickness))
+        .contract(&THICKNESS)
+        .output(output_schema_for::<contract::ThicknessResult>)
+        .at("SKETCH", "INSPECT")
+        .icon("shell")
+        .noundo()
+        .params(
+            "min?: the thinnest wall wanted, a length (default 1 mm), shown red and thinner red too; max?: the thickest wall \
+             wanted, a length (default none), shown blue and thicker blue too (without it, blue starts at twice `min`); a \
+             limit given as an expression follows the parameters it names; clear?: true turns the analysis off. Each shown solid body is shaded by the thickness of material behind its \
+             faces: from each point of its display mesh into the body along the face's inward normal to the face across, \
+             measured on the exact faces. → for each body, how many points were measured, the thinnest and thickest of \
+             them ({thickness, point, face}) and how many are thinner than `min` (and thicker than `max`); the \
+             thinnest place of all, with its body; and, past 64 shown bodies, the ones left out",
+        ),
     CommandSpec::new("inspect.analysis", "View Analysis", crate::checked!("inspect.analysis", analysis))
         .icon("zebra")
         .noundo()
@@ -66,8 +110,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::surface_analysis::AnalysisState>)
         .params(
             "off?: true turns the view analysis on now off. → active: the command id of the view analysis on (inspect.zebra, \
-             inspect.draft, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.continuity, \
-             inspect.isocurve or inspect.curvature_comb), or null. One is on at a time: turning one on turns the one on before \
+             inspect.draft, inspect.overhang, inspect.curvature_map, inspect.environment_map, inspect.accessibility, inspect.thickness, \
+             inspect.continuity, inspect.isocurve or inspect.curvature_comb), or null. One is on at a time: turning one on turns the one on before \
              off. Read-only without `off`",
         ),
     CommandSpec::new("inspect.continuity", "Continuity Analysis", crate::checked!("inspect.continuity", continuity))
@@ -141,9 +185,11 @@ impl SurfaceAnalysis {
         match self {
             SurfaceAnalysis::Zebra { .. } => "inspect.zebra",
             SurfaceAnalysis::Draft { .. } => "inspect.draft",
+            SurfaceAnalysis::Overhang { .. } => OVERHANG_COMMAND,
             SurfaceAnalysis::Curvature { .. } => "inspect.curvature_map",
             SurfaceAnalysis::Environment => "inspect.environment_map",
             SurfaceAnalysis::Access { .. } => "inspect.accessibility",
+            SurfaceAnalysis::Thickness { .. } => "inspect.thickness",
         }
     }
 }
@@ -166,6 +212,12 @@ fn environment(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn set(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Result<Value> {
+    let analysis = turn_on(s, p, a);
+    serde_json::to_value(contract::AnalysisResult { analysis, param_warnings: Vec::new() }).map_err(|e| bad("surface analysis", e.to_string()))
+}
+
+/// Turn analysis `a` on (`clear: true` in `p`: turn the analysis on now off), and say which is on.
+fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::Analysis> {
     if bool_(p, "clear").unwrap_or(false) {
         s.analysis = None;
     } else {
@@ -176,14 +228,17 @@ fn set(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Result<Value> {
     s.status_analysis_changed((!bool_(p, "clear").unwrap_or(false)).then_some(crate::status_items::StatusId::SurfaceAnalysis));
     s.refresh_display();
     let vector = |v: Vec3| [v.x, v.y, v.z];
-    let analysis = s.analysis.map(|a| match a {
+    s.analysis.map(|a| match a {
         SurfaceAnalysis::Zebra { stripes } => contract::Analysis::Zebra { stripes },
         SurfaceAnalysis::Draft { pull, angle } => contract::Analysis::Draft { pull: vector(pull), angle },
+        SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
+            contract::Analysis::Overhang { direction: vector(direction), angle, angle_tolerance_deg }
+        }
         SurfaceAnalysis::Curvature { radius } => contract::Analysis::Curvature { radius },
         SurfaceAnalysis::Environment => contract::Analysis::Environment,
         SurfaceAnalysis::Access { dir } => contract::Analysis::Access { dir: vector(dir) },
-    });
-    serde_json::to_value(contract::AnalysisResult { analysis, param_warnings: Vec::new() }).map_err(|e| bad("surface analysis", e.to_string()))
+        SurfaceAnalysis::Thickness { min, max } => contract::Analysis::Thickness { min, max },
+    })
 }
 
 fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
@@ -197,7 +252,7 @@ fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
 fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.draft";
     let pull = match p.get("pull") {
-        Some(v) => vec3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
+        Some(v) => direction3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
     let angle = num(p, "angle").unwrap_or(1.0);
@@ -207,9 +262,104 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     set(s, p, SurfaceAnalysis::Draft { pull, angle })
 }
 
+fn overhang(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: contract::OverhangParams = crate::schema::read(OVERHANG_COMMAND, p)?;
+    let Settings { direction, angle_deg, angle_tolerance_deg } =
+        overhang_settings(OVERHANG_COMMAND, request.direction, request.angle, request.angle_tolerance_deg)?;
+    set(s, p, SurfaceAnalysis::Overhang { direction, angle: angle_deg, angle_tolerance_deg })
+}
+
+fn overhang_settings(cmd: &str, direction: Option<crate::schema::AxisDir>, angle: Option<f64>, tolerance: Option<f64>) -> Result<Settings> {
+    let angle_deg = angle.unwrap_or(45.0);
+    let angle_tolerance_deg = tolerance.unwrap_or(0.0);
+    if !(0.0..=90.0).contains(&angle_deg) {
+        return Err(bad(cmd, "`angle` must be 0…90 degrees from vertical"));
+    }
+    if !(0.0..=90.0).contains(&angle_tolerance_deg) {
+        return Err(bad(cmd, "`angle_tolerance_deg` must be 0…90 degrees"));
+    }
+    Ok(Settings { direction: direction.map_or(Vec3::Z, |d| d.0), angle_deg, angle_tolerance_deg })
+}
+
+fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = OVERHANG_REPORT_COMMAND;
+    let request: contract::OverhangReportParams = crate::schema::read(cmd, p)?;
+    let settings = overhang_settings(cmd, request.direction, request.angle, request.angle_tolerance_deg)?;
+    let world = s.world_state()?;
+    let bodies: Vec<_> = match request.body.as_deref() {
+        Some(name) => vec![world.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?],
+        None => world.bodies.iter().filter(|b| s.overhang_body_visible(b)).take(MAX_BODIES + 1).collect(),
+    };
+    if bodies.len() > MAX_BODIES {
+        return Err(bad(cmd, format!("at most {MAX_BODIES} visible bodies (pass `body`)")));
+    }
+    if bodies.iter().map(|b| b.body.face_count()).fold(0, usize::saturating_add) > MAX_OVERHANG_FACES {
+        return Err(bad(cmd, format!("at most {MAX_OVERHANG_FACES} faces can be measured at a time")));
+    }
+    let plate_level_mm = if request.body.is_some() {
+        crate::view::overhang_plate_for_bodies(bodies.iter().map(|b| &b.body), settings.direction)
+    } else {
+        s.overhang_plate_level(settings.direction)
+    };
+    let mut faces = Vec::new();
+    let mut unchecked = Vec::new();
+    for b in bodies {
+        let unmeasured_body = |reason: String| contract::UncheckedOverhang { body: b.name.clone(), face: None, reason };
+        if b.body.is_mesh() {
+            unchecked.push(unmeasured_body("mesh body has no trimmed B-rep faces".into()));
+            continue;
+        }
+        let Some(plate_level) = plate_level_mm else {
+            unchecked.push(unmeasured_body("could not find the automatic build plate".into()));
+            continue;
+        };
+        let body = match report_body(&b.body, settings, plate_level) {
+            Ok(body) => body,
+            Err(error) => {
+                unchecked.push(unmeasured_body(error.to_string()));
+                continue;
+            }
+        };
+        faces.extend(body.faces.into_iter().map(|f| contract::OverhangFace {
+            body: b.name.clone(),
+            face: f.face,
+            area_mm2: f.area_mm2,
+            steepest_angle_deg: f.steepest_angle_deg,
+            steepest_point_mm: f.steepest_point_mm,
+            lowest_point_mm: f.lowest_point_mm,
+        }));
+        unchecked.extend(body.unchecked_faces.into_iter().map(|face| contract::UncheckedOverhang {
+            body: b.name.clone(),
+            face: Some(face),
+            reason: "could not measure the overhang on the trimmed face".into(),
+        }));
+    }
+    let direction = settings.direction.into();
+    let height = |f: &contract::OverhangFace| kernel::affine::distance_along([0.0; 3], direction, f.lowest_point_mm);
+    let steepest = faces.iter().max_by(|a, b| a.steepest_angle_deg.total_cmp(&b.steepest_angle_deg));
+    let lowest = faces.iter().min_by(|a, b| height(a).total_cmp(&height(b)));
+    let report = contract::OverhangReport {
+        direction,
+        angle_deg: settings.angle_deg,
+        angle_tolerance_deg: settings.angle_tolerance_deg,
+        effective_angle_deg: settings.effective_angle_deg(),
+        plate_level_mm,
+        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum(),
+        face_count: faces.len(),
+        steepest_angle_deg: steepest.map(|f| f.steepest_angle_deg),
+        steepest_point_mm: steepest.map(|f| f.steepest_point_mm),
+        lowest_point_mm: lowest.map(|f| f.lowest_point_mm),
+        faces,
+        complete: unchecked.is_empty(),
+        unchecked,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(report).map_err(|e| bad(cmd, e.to_string()))
+}
+
 fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = match p.get("direction") {
-        Some(v) => vec3(v).and_then(Vec3::normalized).ok_or_else(|| bad("inspect.accessibility", "`direction` must be a non-zero [x,y,z]"))?,
+        Some(v) => direction3(v).and_then(Vec3::normalized).ok_or_else(|| bad("inspect.accessibility", "`direction` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
     set(s, p, SurfaceAnalysis::Access { dir })
@@ -227,6 +377,276 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     set(s, p, SurfaceAnalysis::Curvature { radius })
+}
+
+/// `inspect.thickness`: shade each shown solid body by the thickness of material behind its
+/// faces, and say where it is thinnest and thickest. Each thickness is measured on the body's
+/// exact faces, at the points of its display mesh ([`Session::thickness_map`]). View state only,
+/// as the other analyses are.
+fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.thickness";
+    if bool_(p, "clear").unwrap_or(false) {
+        s.thickness_limits = [None, None];
+        let analysis = turn_on(s, p, SurfaceAnalysis::Thickness { min: DEFAULT_THICKNESS, max: None });
+        let result = contract::ThicknessResult { analysis, bodies: Vec::new(), left_out: Vec::new(), thinnest: None, param_warnings: Vec::new() };
+        return serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()));
+    }
+    let min = match p.get("min") {
+        None | Some(Value::Null) => DEFAULT_THICKNESS,
+        Some(_) => length_mm(s, p, "min", cmd)?,
+    };
+    let max = match p.get("max") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(length_mm(s, p, "max", cmd)?),
+    };
+    if !(min > 0.0 && min < MAX_THICKNESS) {
+        return Err(bad(cmd, format!("`min` must be more than 0 and less than {MAX_THICKNESS} mm")));
+    }
+    if let Some(max) = max
+        && !(max > min && max < MAX_THICKNESS)
+    {
+        return Err(bad(cmd, format!("`max` must be more than `min` and less than {MAX_THICKNESS} mm")));
+    }
+    // The bodies as the view shows them: a moved occurrence's where it stands.
+    let st = s.world_state()?;
+    // An expression is kept, so the limit follows the parameters it names ([`Session::follow_thickness_limits`]).
+    let text = |key: &str| p.get(key).and_then(Value::as_str).map(str::to_string);
+    s.thickness_limits = [text("min"), text("max")];
+    let analysis = turn_on(s, p, SurfaceAnalysis::Thickness { min, max });
+    let shown: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let left_out: Vec<String> = shown.iter().skip(MAX_BODIES).map(|b| b.name.clone()).collect();
+    let bodies: Vec<contract::BodyThickness> = shown.iter().take(MAX_BODIES).map(|b| body_thickness(&s.thickness_map(b), min, max)).collect();
+    let thinnest = bodies
+        .iter()
+        .filter_map(|b| b.thinnest.as_ref().map(|t| (b, t)))
+        .min_by(|(_, a), (_, b)| a.thickness.total_cmp(&b.thickness))
+        .map(|(b, t)| contract::BodyPlace { body: b.body.clone(), thickness: t.thickness, point: t.point, face: t.face });
+    serde_json::to_value(contract::ThicknessResult { analysis, bodies, left_out, thinnest, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The thinnest wall a Thickness analysis looks for when none is given (mm).
+const DEFAULT_THICKNESS: f64 = 1.0;
+/// Thicknesses a Thickness analysis takes stay under this (mm): far past any real part.
+const MAX_THICKNESS: f64 = 1.0e6;
+/// Most display mesh points a Thickness analysis measures on one body: a body with more is left
+/// unmeasured, saying so.
+const MAX_THICKNESS_POINTS: usize = 400_000;
+/// Most points of one body a Thickness analysis measures with the kernel's general ray fire
+/// (a few milliseconds each): those whose ray may meet a face the closed-form ray cannot answer
+/// for. The rest are left unmeasured.
+const MAX_EXACT_RAYS: usize = 600;
+/// Most points of one body measured by every hit along the ray (tens of milliseconds each):
+/// those whose general ray would start on the surface. The rest are left unmeasured.
+const MAX_SLOW_RAYS: usize = 40;
+
+/// Length parameter `key` in mm: a number in the design's length unit or an expression.
+fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
+    let e = crate::params::req_expr(cmd, p, key)?;
+    expr_mm(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))
+}
+
+/// Expression `e` as a length in mm, a bare number in the design's length unit.
+fn expr_mm(s: &Session, e: &str) -> std::result::Result<f64, String> {
+    let typed: solidcraft_doc::Expr = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length).into();
+    let v = s.doc.eval(&typed, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string())?;
+    if v.is_finite() { Ok(v) } else { Err("not a finite length".to_string()) }
+}
+
+/// What one body's [`crate::ThicknessMap`] says: how many points were measured, the thinnest and
+/// thickest of them, and how many are thinner than `min` (and thicker than `max`).
+fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>) -> contract::BodyThickness {
+    let place = |i: usize| {
+        let at = m.mesh.positions.get(i).copied().unwrap_or_default();
+        contract::ThicknessPlace {
+            thickness: m.thickness.get(i).copied().unwrap_or(f64::NAN),
+            point: [at.x, at.y, at.z],
+            face: m.face.get(i).map_or(0, |f| *f as usize),
+        }
+    };
+    let measured: Vec<(usize, f64)> = m.thickness.iter().copied().enumerate().filter(|(_, t)| t.is_finite()).collect();
+    let thinnest = measured.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
+    let thickest = measured.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
+    contract::BodyThickness {
+        body: m.body.clone(),
+        measured: measured.len(),
+        unmeasured: m.thickness.len() - measured.len(),
+        skipped: m.skipped.map(str::to_string),
+        thinnest,
+        thickest,
+        below_min: measured.iter().filter(|(_, t)| *t < min).count(),
+        above_max: max.map(|max| measured.iter().filter(|(_, t)| *t > max).count()),
+    }
+}
+
+impl Session {
+    /// The thickness of material behind body `b` at each position of its display mesh
+    /// ([`crate::ThicknessMap`]): measured when first asked for and kept while that mesh lives,
+    /// so the viewport, a picture and `inspect.thickness` read one measurement.
+    pub fn thickness_map(&self, b: &solidcraft_doc::ModelBody) -> std::sync::Arc<crate::ThicknessMap> {
+        let mesh = b.mesh();
+        let kept = |m: &&std::sync::Arc<crate::ThicknessMap>| m.body == b.name && std::sync::Arc::ptr_eq(&m.mesh, &mesh);
+        if let Some(m) = self.thickness.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(kept) {
+            return m.clone();
+        }
+        let made = std::sync::Arc::new(measure_thickness(b, mesh.clone()));
+        // A cancelled measurement can leave points unmeasured: it is not kept, so the next asks again.
+        if solidcraft_doc::progress::cancelled() {
+            return made;
+        }
+        let mut maps = self.thickness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A map is kept while something else holds its mesh: the model, or an undo step (whose
+        // mesh is much larger than the map), so every body shown keeps its own however many.
+        maps.retain(|m| std::sync::Arc::strong_count(&m.mesh) > 1);
+        maps.push(made.clone());
+        made
+    }
+
+    /// A Thickness analysis's limits given as expressions follow the parameters they name: after a
+    /// refresh each is worked out again from the design as it is now. One that no longer gives a
+    /// usable limit (its parameter deleted, a maximum no longer past the minimum) keeps the limit
+    /// it had.
+    pub(crate) fn follow_thickness_limits(&mut self) {
+        let Some(SurfaceAnalysis::Thickness { min, max }) = self.analysis else { return };
+        if self.thickness_limits.iter().all(Option::is_none) {
+            return;
+        }
+        let now = |text: &Option<String>, was: f64| text.as_deref().map_or(Some(was), |e| expr_mm(self, e).ok());
+        let new_min = now(&self.thickness_limits[0], min).filter(|v| *v > 0.0 && *v < MAX_THICKNESS).unwrap_or(min);
+        let new_max = match max {
+            Some(was) => Some(now(&self.thickness_limits[1], was).filter(|v| *v > new_min && *v < MAX_THICKNESS).unwrap_or(was)),
+            None => None,
+        };
+        // Both together, or the pair as it was: a maximum the new minimum passes is not usable.
+        let (new_min, new_max) = if new_max.is_some_and(|m| m <= new_min) { (min, max) } else { (new_min, new_max) };
+        if (new_min, new_max) != (min, max) {
+            self.analysis = Some(SurfaceAnalysis::Thickness { min: new_min, max: new_max });
+        }
+    }
+}
+
+/// Measure [`crate::ThicknessMap`] for body `b` at the positions of `mesh`, its display mesh.
+/// Each position lies on a face of the body, and its way into the material is that face's exact
+/// outward normal there, reversed ([`inward_normals`]). The thickness is how far along it the ray
+/// meets the body's surface again, on the exact faces:
+/// - by the kernel's closed-form ray against planes, cylinders, cones and spheres
+///   ([`solidcraft_kernel::query::Query::ray_known`]), where it answers for every face the ray
+///   may meet. A meeting on another face the position is on too, with the ray still on that face
+///   halfway there, is the ray running along the face (from a hole's rim down its wall), not
+///   meeting it: the next meeting is the one;
+/// - by the kernel's general ray fire from just inside the face
+///   ([`solidcraft_kernel::Body::fire_rays`]), where a face the closed form cannot answer for (a
+///   torus, a spline, a blend) may lie on the ray: at most [`MAX_EXACT_RAYS`] positions a body;
+/// - and where that ray would start on the surface (it runs along a face), by every hit along the
+///   ray ([`solidcraft_kernel::Body::face_hits_by_ray`]): at most [`MAX_SLOW_RAYS`] positions a body.
+///
+/// A position past those limits, or with no normal or no hit, is left unmeasured (NaN). Nothing
+/// here comes from the mesh but where to measure.
+fn measure_thickness(b: &solidcraft_doc::ModelBody, mesh: std::sync::Arc<solidcraft_geom::Mesh>) -> crate::ThicknessMap {
+    let n = mesh.positions.len();
+    let mut thickness = vec![f64::NAN; n];
+    let mut face = vec![u32::MAX; n];
+    for (t, f) in mesh.triangle_indices().iter().zip(&mesh.tri_face) {
+        for &v in t {
+            if let Some(slot) = face.get_mut(v as usize)
+                && *slot == u32::MAX
+            {
+                *slot = *f;
+            }
+        }
+    }
+    let skipped = if b.body.is_mesh() {
+        Some("a mesh body has no exact faces to measure from")
+    } else if !b.is_closed() {
+        Some("a body that is not closed has no material behind its faces")
+    } else if n > MAX_THICKNESS_POINTS {
+        Some("too many display mesh points to measure")
+    } else {
+        None
+    };
+    if skipped.is_none() {
+        let inward = inward_normals(b, &mesh.positions, &face);
+        let position = |i: usize| mesh.positions.get(i).copied();
+        let way = |i: usize| inward.get(i).copied().flatten();
+        // How far off a face a point may lie and still be on it: a meeting nearer the start than
+        // this is the face the ray starts on.
+        let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
+        let q = solidcraft_kernel::query::Query::of(&b.body);
+        let mut exact: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let (Some(d), Some(p), Some(&own)) = (way(i), position(i), face.get(i)) else { continue };
+            let (meets, untested) = q.ray_known(p, d, accept, f64::INFINITY);
+            if untested.is_some() {
+                exact.push(i);
+                continue;
+            }
+            let along = |m: &&(f64, usize, Vec3)| {
+                let (s, g, _) = **m;
+                g as u32 != own && q.face_contains(g, p, accept) && q.face_contains(g, p + d * (0.5 * s), accept)
+            };
+            if let (Some((s, _, _)), Some(slot)) = (meets.iter().find(|m| !along(m)), thickness.get_mut(i)) {
+                *slot = *s;
+            }
+        }
+        // A ray starting on a face meets it at once: the general ray fire starts this far inside,
+        // and the distance is added back.
+        let start = 2.0 * accept;
+        let fired: Vec<(usize, (Vec3, Vec3))> =
+            exact.iter().filter_map(|&i| Some((i, (position(i)? + way(i)? * start, way(i)?)))).take(MAX_EXACT_RAYS).collect();
+        let rays: Vec<(Vec3, Vec3)> = fired.iter().map(|(_, r)| *r).collect();
+        let mut on_surface: Vec<usize> = Vec::new();
+        for ((i, _), hit) in fired.iter().zip(b.body.fire_rays(&rays)) {
+            match (hit, thickness.get_mut(*i)) {
+                (Ok(Some(hit)), Some(slot)) if hit.depth.is_finite() => *slot = hit.depth + start,
+                (Ok(_), _) => {}
+                (Err(_), _) => on_surface.push(*i),
+            }
+        }
+        for &i in on_surface.iter().take(MAX_SLOW_RAYS) {
+            let (Some(p), Some(d)) = (position(i), way(i)) else { continue };
+            let Ok(hits) = b.body.face_hits_by_ray([p.x, p.y, p.z], [d.x, d.y, d.z]) else { continue };
+            if let (Some(hit), Some(slot)) = (hits.iter().find(|h| h.distance > accept), thickness.get_mut(i)) {
+                *slot = hit.distance;
+            }
+        }
+    }
+    let values = std::sync::Arc::new(thickness.iter().map(|t| -(*t as f32)).collect());
+    crate::ThicknessMap { body: b.name.clone(), mesh, thickness, face, values, skipped }
+}
+
+/// The way into the material at each of `positions`, a point of face `face[i]` of body `b`: that
+/// face's exact outward unit normal there, reversed
+/// ([`solidcraft_kernel::Body::classify_points_with_normals`], a face's points at once).
+/// `None` where it has none (a pole, an apex, a point the kernel does not place on its face).
+fn inward_normals(b: &solidcraft_doc::ModelBody, positions: &[Vec3], face: &[u32]) -> Vec<Option<Vec3>> {
+    use solidcraft_kernel::points::{ClassifiedPoint, PointNormalFace};
+    let mut by_face: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, f) in face.iter().enumerate().filter(|(_, f)| **f != u32::MAX) {
+        by_face.entry(*f).or_default().push(i);
+    }
+    let mut inward: Vec<Option<Vec3>> = vec![None; positions.len()];
+    for (f, at) in &by_face {
+        let points: Vec<Vec3> = at.iter().map(|&i| positions.get(i).copied().unwrap_or_default()).collect();
+        match b.body.classify_points_with_normals(&points, Some(PointNormalFace::Index(*f as usize))) {
+            Ok(classes) => {
+                for (&i, c) in at.iter().zip(classes) {
+                    if let (ClassifiedPoint::On { normal, .. }, Some(slot)) = (c, inward.get_mut(i)) {
+                        *slot = Some(-Vec3::from(normal.value));
+                    }
+                }
+            }
+            // One point the face has no normal at (a pole) refuses them all: each on its own
+            // ([`solidcraft_kernel::Body::face_normal_at`]).
+            Err(_) => {
+                for (&i, p) in at.iter().zip(points) {
+                    if let (Ok(Some(n)), Some(slot)) = (b.body.face_normal_at(*f as usize, p), inward.get_mut(i)) {
+                        *slot = Some(-n);
+                    }
+                }
+            }
+        }
+    }
+    inward
 }
 
 /// `inspect.continuity`: measure how far the two faces meeting at each picked edge (or at every
@@ -649,10 +1069,10 @@ mod tests {
             s.execute("inspect.continuity", &json!({"edges": [[5, 0, 0]]})).unwrap();
             s.execute("inspect.continuity", &json!({"clear": true})).unwrap();
             assert!(s.analysis.is_some());
-            assert!(s.section.is_some());
+            assert!(!s.section.is_empty());
             assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
             assert!(!s.is_dirty());
-            assert_eq!(s.undo.len(), undo);
+            assert_eq!(s.undo.len(), undo + 1, "the section's step alone");
         }
     }
 
@@ -701,7 +1121,7 @@ mod tests {
                 assert_eq!(status(&mut s)[0].id, if latest_continuity { StatusId::Continuity } else { StatusId::SurfaceAnalysis });
                 assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
                 assert!(!s.is_dirty());
-                assert_eq!(s.undo.len(), undo);
+                assert_eq!(s.undo.len(), undo + 1, "the section's step alone");
                 assert!(!s.scratch().single_surface_analysis());
                 s.execute("file.new", &json!({})).unwrap();
                 assert!(!s.single_surface_analysis(), "new/open retain SDK session configuration");
@@ -721,6 +1141,7 @@ mod tests {
             ("inspect.environment_map", json!({}), StatusSetting::Environment, false),
             ("inspect.accessibility", json!({"direction": [-3, 0, 0]}), StatusSetting::Accessibility { direction: [-1.0, 0.0, 0.0] }, true),
             ("inspect.curvature_map", json!({"radius": 2.75}), StatusSetting::Curvature { radius_mm: 2.75 }, true),
+            ("inspect.thickness", json!({"min": 2.5, "max": "7 mm"}), StatusSetting::Thickness { min_mm: 2.5, max_mm: Some(7.0) }, true),
         ] {
             s.execute(command, &params).unwrap();
             let items = status(&mut s);
@@ -784,6 +1205,69 @@ mod tests {
         }
     }
 
+    /// The status item shows the section's planes on show: every plane hidden (or undone away)
+    /// gives up its slot, and the section shown again comes after what was turned on meanwhile.
+    #[test]
+    fn status_items_section_slot_follows_the_planes_on_show() {
+        use crate::status_items::StatusId::{Section, SurfaceAnalysis};
+        let ids = |s: &mut Session| status(s).iter().map(|item| item.id).collect::<Vec<_>>();
+        let mut s = Session::default();
+        s.execute("inspect.section", &json!({"plane": "XY"})).unwrap();
+        s.execute("inspect.section", &json!({"plane": "XZ", "add": true})).unwrap();
+        s.execute("inspect.section", &json!({"hide": 1})).unwrap();
+        let shown = status(&mut s);
+        assert!(
+            matches!(&shown[..], [item] if item.setting == crate::status_items::StatusSetting::Section { origin_mm: s.section[0].origin.into(), normal: s.section[0].normal.into(), hatch: true })
+        );
+        s.execute("inspect.section", &json!({"hide": 2})).unwrap();
+        assert_eq!(ids(&mut s), vec![], "every plane hidden: no section on show");
+        s.execute("inspect.zebra", &json!({})).unwrap();
+        s.execute("inspect.section", &json!({"show": [1, 2]})).unwrap();
+        assert_eq!(ids(&mut s), vec![SurfaceAnalysis, Section]);
+        // The Analysis folder's eye: hidden, no section on show; shown, or a plane added, it is back.
+        s.execute("inspect.section", &json!({"folder": false})).unwrap();
+        assert_eq!(ids(&mut s), vec![SurfaceAnalysis], "the folder hidden: no section on show");
+        s.execute("inspect.section", &json!({"folder": true})).unwrap();
+        assert_eq!(ids(&mut s), vec![SurfaceAnalysis, Section]);
+        s.execute("inspect.section", &json!({"folder": false})).unwrap();
+        s.execute("inspect.section", &json!({"plane": "YZ", "add": true})).unwrap();
+        assert_eq!(ids(&mut s), vec![SurfaceAnalysis, Section], "a plane added shows the folder again");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ids(&mut s), vec![SurfaceAnalysis], "undone to the folder hidden");
+
+        let mut s = Session::default();
+        s.execute("inspect.section", &json!({"plane": "XY"})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.section.is_empty() && ids(&mut s).is_empty());
+        s.execute("inspect.zebra", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(ids(&mut s), vec![SurfaceAnalysis, Section], "redone after Zebra, it comes after it");
+    }
+
+    /// A plane made or brought on show, or the section undone back, makes it the newest effect;
+    /// hiding a plane does not.
+    #[test]
+    fn newest_status_follows_section_planes_made_or_shown() {
+        use crate::status_items::StatusId::{Continuity, Section, SurfaceAnalysis};
+        let all = [SurfaceAnalysis, Continuity, Section];
+        let mut s = Session::default();
+        s.execute("inspect.section", &json!({"plane": "XY"})).unwrap();
+        s.execute("inspect.section", &json!({"plane": "XZ", "add": true})).unwrap();
+        s.execute("inspect.zebra", &json!({})).unwrap();
+        s.execute("inspect.section", &json!({"hide": 2})).unwrap();
+        assert_eq!(s.newest_status_item(&all).unwrap().command, "inspect.zebra", "hiding a plane activates nothing");
+        s.execute("inspect.section", &json!({"show": 2})).unwrap();
+        assert_eq!(s.newest_status_item(&all).unwrap().id, Section);
+        s.execute("inspect.zebra", &json!({})).unwrap();
+        s.execute("inspect.section", &json!({"plane": "YZ", "add": true})).unwrap();
+        assert_eq!(s.newest_status_item(&all).unwrap().id, Section);
+        s.execute("inspect.zebra", &json!({})).unwrap();
+        s.execute("inspect.section", &json!({"clear": true})).unwrap();
+        assert_eq!(s.newest_status_item(&all).unwrap().command, "inspect.zebra");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.newest_status_item(&all).unwrap().id, Section, "undone back on show");
+    }
+
     #[test]
     fn status_items_continuity_shares_the_analysis_slot_and_failures_keep_effects() {
         use crate::status_items::{StatusId, StatusSetting};
@@ -802,7 +1286,7 @@ mod tests {
         assert_eq!(status(&mut s)[0].setting, StatusSetting::Continuity { edge_count: 2 });
         let before = status(&mut s);
         let order = s.status_order.clone();
-        let effects = (s.analysis, s.continuity.clone(), s.section, s.section_hatch, s.revision);
+        let effects = (s.analysis, s.continuity.clone(), s.section.clone(), s.section_hatch, s.revision);
         for (command, params) in [
             ("inspect.continuity", json!({"body": "missing"})),
             ("inspect.continuity", json!({"samples": 2})),
@@ -813,7 +1297,7 @@ mod tests {
             assert!(s.execute(command, &params).is_err());
             assert_eq!(status(&mut s), before);
             assert_eq!(s.status_order, order);
-            assert_eq!((s.analysis, s.continuity.clone(), s.section, s.section_hatch, s.revision), effects);
+            assert_eq!((s.analysis, s.continuity.clone(), s.section.clone(), s.section_hatch, s.revision), effects);
         }
         s.execute("inspect.draft", &json!({})).unwrap();
         assert!(s.continuity.is_empty());
@@ -842,7 +1326,7 @@ mod tests {
             ("solid.extrude", json!({"distance":5})),
             ("inspect.zebra", json!({"stripes": 10.5})),
             ("inspect.section", json!({"plane":"XY", "at": 2})),
-            ("sketch.edit", json!({"sketch":"Sketch1"})),
+            ("sketch.edit", json!({"sketch":"Sketch1","restore_marker":false})),
         ] {
             s.execute(command, &params).unwrap();
         }
@@ -879,7 +1363,7 @@ mod tests {
             ("sketch.finish", json!({})),
             ("solid.extrude", json!({"distance":5})),
             ("inspect.continuity", json!({"samples":5})),
-            ("sketch.edit", json!({"sketch":"Sketch1"})),
+            ("sketch.edit", json!({"sketch":"Sketch1","restore_marker":false})),
         ] {
             s.execute(command, &params).unwrap();
         }
@@ -1141,12 +1625,9 @@ mod tests {
         assert!(s.continuity_target_points(&seam.body, seam.edge).is_none());
         s.execute("edit.undo", &json!({})).unwrap();
         let restored_key = s.model.state().body(&seam.body).unwrap().geometry_key();
-        assert_ne!(
-            restored_key, seam.details.geometry_key,
-            "feature redefinition undo produces a new evaluated generation, despite restoring dimensions"
-        );
-        assert!(!s.continuity_details()[0].current);
-        assert!(s.continuity_target_points(&seam.body, seam.edge).is_none());
+        assert_eq!(restored_key, seam.details.geometry_key, "undoing the redefinition takes back the body the report measured");
+        assert!(s.continuity_details()[0].current, "restored matching geometry may be targeted again");
+        assert!(s.continuity_target_points(&seam.body, seam.edge).is_some());
         s.execute("inspect.continuity",&json!({"body":seam.body,"edges":[{"index":seam.edge}],"samples":seam.details.samples,
             "gap_tolerance_mm":seam.details.gap_tolerance_mm,"angle_tolerance_deg":seam.details.angle_tolerance_deg,"curvature_tolerance_per_mm":seam.details.curvature_tolerance_per_mm})).unwrap();
         assert!(s.continuity_details()[0].current, "a real fresh report validates the restored geometry generation");
@@ -1211,5 +1692,204 @@ mod tests {
         assert!(s.execute("inspect.continuity", &json!({"edges": many})).is_err(), "513 picks");
         assert!(s.continuity.is_empty(), "a refused call shades nothing");
         assert_eq!(s.undo.len(), 1, "only the box is an undo step");
+    }
+
+    /// What `inspect.thickness` says of the one shown body.
+    fn thickness_of(s: &mut Session, params: Value) -> Value {
+        let out = s.execute("inspect.thickness", &params).unwrap();
+        assert_eq!(out["bodies"].as_array().map(Vec::len), Some(1), "{out}");
+        out["bodies"][0].clone()
+    }
+
+    /// Every thickness measured on the one shown body, in mm.
+    fn thicknesses(s: &Session) -> Vec<f64> {
+        let st = s.model.state();
+        let map = s.thickness_map(&st.bodies[0]);
+        map.thickness.iter().copied().filter(|t| t.is_finite()).collect()
+    }
+
+    /// A box is as thick, from each face, as it is across to the face opposite: every point of
+    /// a 40 x 20 x 4 box reads 4, 20 or 40 mm, the thinnest is on its top or bottom and the
+    /// thickest on its ends; `min` and `max` count the points past them.
+    #[test]
+    fn a_thickness_analysis_reads_a_box_across_each_face() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 4})).unwrap();
+        let body = thickness_of(&mut s, json!({"min": 5, "max": 30}));
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 5.0, max: Some(30.0) }));
+        let all = thicknesses(&s);
+        assert_eq!(body["measured"].as_u64(), Some(all.len() as u64));
+        assert_eq!(body["unmeasured"].as_u64(), Some(0), "{body}");
+        let near = |t: f64, want: f64| (t - want).abs() < 1e-9;
+        assert!(all.iter().all(|t| near(*t, 4.0) || near(*t, 20.0) || near(*t, 40.0)), "{all:?}");
+        let (thin, thick) = (all.iter().filter(|t| near(**t, 4.0)).count(), all.iter().filter(|t| near(**t, 40.0)).count());
+        assert!(thin > 0 && thick > 0);
+        assert_eq!(body["below_min"].as_u64(), Some(thin as u64));
+        assert_eq!(body["above_max"].as_u64(), Some(thick as u64));
+        let thinnest = &body["thinnest"];
+        assert!(near(thinnest["thickness"].as_f64().unwrap(), 4.0), "{thinnest}");
+        let z = thinnest["point"][2].as_f64().unwrap();
+        assert!(near(z, 0.0) || near(z, 4.0), "the thinnest place is on the top or the bottom: {thinnest}");
+        assert!(near(body["thickest"]["thickness"].as_f64().unwrap(), 40.0));
+        // The viewport colours by the thicknesses negated, so the thin end reads red.
+        let st = s.model.state();
+        let map = s.thickness_map(&st.bodies[0]);
+        assert!(map.thickness.iter().zip(map.values.iter()).all(|(t, v)| *v == -(*t as f32)));
+        assert_eq!(
+            SurfaceAnalysis::Thickness { min: 5.0, max: Some(30.0) }.mode(),
+            solidcraft_viewport::AnalysisMode::Values { low: -30.0, high: -5.0 }
+        );
+        assert_eq!(SurfaceAnalysis::Thickness { min: 5.0, max: None }.mode(), solidcraft_viewport::AnalysisMode::Values { low: -10.0, high: -5.0 });
+    }
+
+    /// A Ø6 hole 8 mm from the end of a 40 x 20 x 10 block leaves a 5 mm wall, the thinnest
+    /// anywhere: no point reads less, and the thinnest point is on the hole's wall facing the
+    /// end, where the ray from a point at angle a off that direction runs 8 / cos(a) - 3 mm to
+    /// the end face.
+    #[test]
+    fn the_wall_beside_a_hole_is_measured_on_the_exact_faces() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 3, "height": 10, "base": [8, 10, 0], "axis": "Z", "operation": "cut"})).unwrap();
+        let body = thickness_of(&mut s, json!({"min": 6}));
+        assert_eq!(body["unmeasured"].as_u64(), Some(0), "{body}");
+        assert!(thicknesses(&s).iter().all(|t| *t >= 5.0 - 1e-9));
+        let thinnest = &body["thinnest"];
+        let t = thinnest["thickness"].as_f64().unwrap();
+        let [x, y] = [thinnest["point"][0].as_f64().unwrap(), thinnest["point"][1].as_f64().unwrap()];
+        // On the hole's wall, on the side toward the end face, and within 20 degrees of facing it
+        // (any display of a 3 mm circle has a point that close).
+        assert!((((x - 8.0).powi(2) + (y - 10.0).powi(2)).sqrt() - 3.0).abs() < 1e-6, "{thinnest}");
+        let cos = (8.0 - x) / 3.0;
+        assert!(cos > 20f64.to_radians().cos(), "{thinnest}");
+        assert!((t - (8.0 / cos - 3.0)).abs() < 1e-6, "{t} at {x}, {y}");
+        assert!(t < 5.5);
+        assert!(body["below_min"].as_u64().unwrap() > 0);
+        assert!(body.get("above_max").is_none(), "no maximum, nothing counted above it: {body}");
+    }
+
+    /// A ball reads its diameter everywhere: the ray from each point goes through the centre.
+    #[test]
+    fn a_ball_is_as_thick_as_it_is_wide_everywhere() {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius": 10})).unwrap();
+        let body = thickness_of(&mut s, json!({}));
+        assert_eq!(body["unmeasured"].as_u64(), Some(0), "{body}");
+        let all = thicknesses(&s);
+        assert!(!all.is_empty());
+        assert!(all.iter().all(|t| (t - 20.0).abs() < 1e-6), "{all:?}");
+    }
+
+    /// A tube of 10 and 8 mm radii, 30 long: its walls read 2 mm, its ends 30. A point on a rim,
+    /// whose ray runs down the bore's wall rather than meeting it, reads the tube's length too.
+    #[test]
+    fn a_tube_reads_its_wall_and_its_length_along_the_rims() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 30, "base": [0, 0, 0], "axis": "Z"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 30, "base": [0, 0, 0], "axis": "Z", "operation": "cut"})).unwrap();
+        let body = thickness_of(&mut s, json!({"min": 3}));
+        assert_eq!(body["unmeasured"].as_u64(), Some(0), "{body}");
+        let all = thicknesses(&s);
+        assert!(all.iter().all(|t| (t - 2.0).abs() < 1e-6 || (t - 30.0).abs() < 1e-6), "{all:?}");
+        assert!((body["thinnest"]["thickness"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    /// The limits take a length expression (a bare number in the design's unit) and refuse what
+    /// is no wall: none, a negative one, a maximum not past the minimum, something not a length.
+    #[test]
+    fn thickness_limits_are_lengths_and_refuse_what_is_no_wall() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("parameters.add", &json!({"name": "wall", "expression": "3 mm"})).unwrap();
+        s.execute("inspect.thickness", &json!({"min": "wall / 2", "max": "1 cm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.5, max: Some(10.0) }));
+        for bad in [
+            json!({"min": 0}),
+            json!({"min": -1}),
+            json!({"min": 2, "max": 2}),
+            json!({"min": 3, "max": 2}),
+            json!({"min": "wide"}),
+            json!({"min": 1e7}),
+            json!({"min": true}),
+        ] {
+            assert!(s.execute("inspect.thickness", &bad).is_err(), "{bad}");
+            assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.5, max: Some(10.0) }), "a refusal leaves the analysis as it was: {bad}");
+        }
+        let off = s.execute("inspect.thickness", &json!({"clear": true})).unwrap();
+        assert!(off["analysis"].is_null() && s.analysis.is_none(), "{off}");
+        s.execute("inspect.thickness", &json!({})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.0, max: None }));
+        assert_eq!(s.active_analysis(), Some("inspect.thickness"));
+    }
+
+    /// The analysis stays on through an edit and measures the body as it is now: a 4 mm plate
+    /// made 6 mm reads 6, and the old measurement is let go.
+    #[test]
+    fn a_thickness_analysis_follows_an_edit() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 4})).unwrap();
+        assert!((thickness_of(&mut s, json!({"min": 2}))["thinnest"]["thickness"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+        let feature = s.doc.features[0].id;
+        s.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.box", "params": {"length": 30, "width": 20, "height": 6}}))
+            .unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+        let all = thicknesses(&s);
+        assert!((all.iter().copied().fold(f64::INFINITY, f64::min) - 6.0).abs() < 1e-9, "{all:?}");
+        // A measurement is kept only while something else (the model, an undo step) keeps its mesh.
+        assert!(s.thickness.lock().unwrap().iter().all(|m| std::sync::Arc::strong_count(&m.mesh) > 1));
+    }
+
+    /// A limit given as an expression follows the parameter it names; one that stops evaluating
+    /// (its parameter deleted) keeps the limit it had, and a number stays as given.
+    #[test]
+    fn thickness_limits_follow_their_parameters() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("parameters.add", &json!({"name": "wall", "expression": "3 mm"})).unwrap();
+        s.execute("inspect.thickness", &json!({"min": "wall / 2", "max": 8})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.5, max: Some(8.0) }));
+        s.execute("parameters.change", &json!({"name": "wall", "expression": "6 mm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 3.0, max: Some(8.0) }));
+        // Past the maximum: the pair is not usable, so it stays as it was.
+        s.execute("parameters.change", &json!({"name": "wall", "expression": "20 mm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 3.0, max: Some(8.0) }));
+        s.execute("parameters.change", &json!({"delete": "wall"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 3.0, max: Some(8.0) }));
+        // Numbers are kept as given.
+        s.execute("parameters.add", &json!({"name": "wall", "expression": "1 mm"})).unwrap();
+        s.execute("inspect.thickness", &json!({"min": 2})).unwrap();
+        s.execute("parameters.change", &json!({"name": "wall", "expression": "4 mm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    }
+
+    /// The command measures the bodies where the view shows them: a plate made a component and
+    /// moved 100 mm along X reads its thinnest place where it now stands, not where its part is.
+    /// (The first part made, a thicker base, is grounded and stays.)
+    #[test]
+    fn a_moved_occurrence_is_measured_where_it_stands() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 2, "corner": [0, 0, 20], "body_name": "Plate"})).unwrap();
+        s.execute("component.from_bodies", &json!({"bodies": ["Base", "Plate"]})).unwrap();
+        let plate = s.doc.occurrences.iter().find(|o| o.name.starts_with("Plate")).unwrap().name.clone();
+        s.execute("occurrence.move", &json!({"occurrence": plate, "translate": [100, 0, 0], "capture": false})).unwrap();
+        let out = s.execute("inspect.thickness", &json!({"min": 1})).unwrap();
+        let thinnest = &out["thinnest"];
+        assert!((thinnest["thickness"].as_f64().unwrap() - 2.0).abs() < 1e-9, "{out}");
+        let x = thinnest["point"][0].as_f64().unwrap();
+        assert!((100.0 - 1e-9..=120.0 + 1e-9).contains(&x), "where the plate stands now: {out}");
+    }
+
+    /// A surface body has no material behind its faces: it is shown but not measured, and says so.
+    #[test]
+    fn a_surface_body_is_not_measured() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "body_name": "Wall"})).unwrap();
+        let body = thickness_of(&mut s, json!({}));
+        assert_eq!(body["body"], "Wall");
+        assert!(body["skipped"].is_string() && body["measured"].as_u64() == Some(0) && body["thinnest"].is_null(), "{body}");
     }
 }

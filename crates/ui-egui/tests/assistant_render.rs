@@ -1,6 +1,5 @@
 //! Render the actual Assistant panel with a public-safe transcript, without an agent or GPU.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use std::collections::HashMap;
 
@@ -12,12 +11,11 @@ use solidcraft_ui_egui::{
         backend::{PermissionOption, ToolStatus},
     },
     scenario::{self, Harness},
-    theme,
 };
 
 #[test]
 fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
-    let previous = theme::is_dark();
+    let previous = solidcraft_theme::is_dark();
     for dark in [false, true] {
         for width in [280.0, 440.0, 760.0] {
             let mut h = Harness::new();
@@ -32,6 +30,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
                     pictures: vec![],
                     context: Default::default(),
                     files: vec!["plate-notes.txt".into()],
+                    quotes: vec![],
                 },
                 Item::Agent { thought: false, text: "I’ll update the width and check the selected edges before exporting.".into() },
                 Item::Tool {
@@ -58,6 +57,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
                     key: 1,
                     title: "Export plate.step".into(),
                     answer: None,
+                    plan: None,
                     options: vec![
                         PermissionOption { id: "deny".into(), name: "Deny".into(), kind: "reject_once".into() },
                         PermissionOption { id: "always".into(), name: "Always allow".into(), kind: "allow_always".into() },
@@ -68,7 +68,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
             h.ctx = egui::Context::default();
             h.ctx.enable_accesskit();
             solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
-            theme::apply(&h.ctx);
+            solidcraft_theme::apply(&h.ctx);
             let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
             for _ in 0..8 {
                 raster::paint(&mut h, &mut textures, vec![]);
@@ -109,5 +109,5 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
             }
         }
     }
-    theme::set_dark(previous);
+    solidcraft_theme::set_dark(previous);
 }

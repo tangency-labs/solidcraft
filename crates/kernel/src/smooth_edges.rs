@@ -14,6 +14,10 @@
 //! display-only: the edge keeps its identity, stays pickable and stays in the wireframe, and its
 //! faces stay apart (pieces of one surface are [`crate::topo::seam_flags`]'s business). Unknown
 //! geometry (a station that does not evaluate) keeps its existing presentation.
+//!
+//! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
+//! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
+//! authored split.
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcraft_geom::Mesh;
@@ -26,8 +30,14 @@ const MAX_FACES: usize = 50_000;
 const MAX_EDGES: usize = 200_000;
 /// Surface evaluations one body may spend (two per station).
 const WORK: usize = 2_000_000;
-/// Stations along each edge: the middles of this many equal parameter spans, so neither end
-/// (where a pole or a vertex of a degenerate face sits) is one.
+/// Stations along each edge: the middles of this many equal parameter spans, and the edge's
+/// two ends, its exact end parameters (a join is G2 only if it is at its ends too: a G2 corner
+/// patch meets its round G2 along the middle of its side but only G1 where the side ends on a
+/// face, #13542). An end where the normal is undefined (a pole, an apex) or that does not
+/// evaluate says nothing and is skipped; the middles keep their rule. This is still sampling:
+/// a join that departs from G2 only between stations reads smooth. The certified decision is a
+/// whole-edge G2 enclosure (tangency-labs/solidcraft#13914); moving these stations onto
+/// solidcore's continuity measure is tangency-labs/solidcraft#14171.
 const STATIONS: usize = 8;
 /// Largest angle between the faces' normals, in radians, that still counts as tangent: half a
 /// degree. Shading is the visible trace of a join: across a crease of angle θ the lit intensity
@@ -67,10 +77,31 @@ struct Join {
     /// points lie some distance off the edge's curve (measured at the station), and over that
     /// distance a normal turns by at most the distance times the surface's largest curvature.
     crease: bool,
+    /// Every station's normals agree within [`ANGLE`], whatever the curvatures (G1).
+    tangent: bool,
+}
+
+/// Per edge: smooth (G2, the shaded view leaves it out), sharp (a crease or an authored split,
+/// kept) and tangent (G1, not on an authored split: a drawing view's tangent edge).
+#[derive(Default)]
+struct Flags {
+    smooth: Vec<bool>,
+    sharp: Vec<bool>,
+    tangent: Vec<bool>,
 }
 
 pub(crate) fn flags(body: &Body, mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
-    crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default()
+    let Flags { smooth, sharp, .. } = crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default();
+    (smooth, sharp)
+}
+
+/// Per edge of `mesh` (the body's edges, in its record's order): whether its faces meet with one
+/// tangent plane all along it (G1, within [`ANGLE`] at every station), as a fillet's boundary or a
+/// plane tangent to a cylinder does, and it is not an authored split. These are the tangent edges
+/// a drawing view leaves out or draws as its setting says (#24560); the shaded view leaves out
+/// only the smooth (G2) ones among them. Empty where the body's geometry can't be measured.
+pub(crate) fn tangent_joins(body: &Body, mesh: &Mesh) -> Vec<bool> {
+    crate::guard("tangent drawing edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default().tangent
 }
 
 /// A face ready to evaluate: its surface and the sign that turns the natural normal outward.
@@ -159,8 +190,8 @@ fn station(face: &FaceEval, uv: [f64; 2]) -> Option<Option<Station>> {
     Some(Some(Station { point, normal: unit * face.side, su, sv, second, curvature }))
 }
 
-/// How the two uses of edge `e` meet: their faces' outward normals compared at [`STATIONS`]
-/// stations, each through its own pcurve.
+/// How the two uses of edge `e` meet: their faces' outward normals compared at the middles of
+/// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve.
 fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: &mut usize) -> Join {
     let unknown = Join::default();
     let Some(edge) = record.edges.get(e) else { return unknown };
@@ -177,19 +208,26 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
         return unknown;
     }
     let curve = CurveEval::new(edge.parameters()).ok();
-    let (mut measured, mut smooth, mut crease) = (false, true, false);
-    for k in 0..STATIONS {
+    let (mut measured, mut smooth, mut crease, mut tangent) = (false, true, false, true);
+    // The middles of the spans, then the two ends (`true`: an end, skipped where it says nothing).
+    let middles = (0..STATIONS).map(|k| (t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64, false));
+    for (t, end) in middles.chain([(t0, true), (t1, true)]) {
         let Some(left) = work.checked_sub(2) else { return unknown };
         *work = left;
-        let t = t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64;
-        let (Some(ua), Some(ub)) = (solidcraft_geom::brep::pcurve::eval(pa, t), solidcraft_geom::brep::pcurve::eval(pb, t)) else { return unknown };
-        let (Some(sa), Some(sb)) = (station(fa, ua), station(fb, ub)) else { return unknown };
-        let (Some(sa), Some(sb)) = (sa, sb) else { continue };
+        let evaluated =
+            solidcore_ops::pcurve::eval(pa, t).zip(solidcore_ops::pcurve::eval(pb, t)).and_then(|(ua, ub)| station(fa, ua).zip(station(fb, ub)));
+        let (sa, sb) = match evaluated {
+            Some((Some(sa), Some(sb))) => (sa, sb),
+            Some(_) => continue,
+            None if end => continue,
+            None => return unknown,
+        };
         let angle = sa.normal.cross(sb.normal).len().atan2(sa.normal.dot(sb.normal));
         if !angle.is_finite() {
             return unknown;
         }
         measured = true;
+        tangent &= angle <= ANGLE;
         smooth &= angle <= ANGLE && same_bend(&sa, &sb, curve.as_ref().and_then(|c| c.derivs(t)).map(|d| d.1), length);
         // How far each evaluated point lies off the edge, measured on the edge's own curve
         // (its tolerance where the curve does not evaluate).
@@ -202,7 +240,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
         }
         crease |= angle > ANGLE;
     }
-    if measured { Join { smooth, crease } } else { unknown }
+    if measured { Join { smooth, crease, tangent } } else { unknown }
 }
 
 /// Do the two faces bend alike across the edge at a station (G2 there): their normal
@@ -229,21 +267,23 @@ fn same_faces(record: &Brep, mesh: &Mesh, e: usize) -> bool {
     used == listed
 }
 
-fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>) {
-    let Ok(rec) = crate::native::brep_record(body) else { return (Vec::new(), Vec::new()) };
+fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> Flags {
+    // Measured on solidcore's own form of the body: its faces' parameters and its edges' pcurves.
+    let Ok(rec) = crate::native::shared_brep_record(body) else { return Flags::default() };
     if rec.faces.len() > MAX_FACES || mesh.edges.len() > MAX_EDGES {
-        return (Vec::new(), Vec::new());
+        return Flags::default();
     }
     let mut split_points = 0usize;
     for line in body.split_keep() {
-        let Some(left) = work.checked_sub(line.len().saturating_add(1)) else { return (Vec::new(), Vec::new()) };
+        let Some(left) = work.checked_sub(line.len().saturating_add(1)) else { return Flags::default() };
         work = left;
-        let Some(total) = split_points.checked_add(line.len()) else { return (Vec::new(), Vec::new()) };
+        let Some(total) = split_points.checked_add(line.len()) else { return Flags::default() };
         split_points = total;
     }
     let faces = face_evals(&rec);
     let mut smooth = vec![false; mesh.edges.len()];
     let mut sharp = vec![false; mesh.edges.len()];
+    let mut tangent_joins = vec![false; mesh.edges.len()];
     // Edges of one join: the measured edges between the same faces that continue each other.
     let mut joins: Vec<usize> = Vec::new();
     // The mesh's edges are the record's, in its order.
@@ -258,9 +298,12 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>)
         } else {
             joins.push(current);
             let length: f64 = line.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0. }).sum();
-            let Join { smooth: tangent, crease } =
+            let Join { smooth: g2, crease, tangent } =
                 if length > 0. && length.is_finite() { join(&rec, &faces, current, length, &mut work) } else { Join::default() };
-            if let (true, Some(flag)) = (tangent, smooth.get_mut(current)) {
+            if let (true, Some(flag)) = (g2, smooth.get_mut(current)) {
+                *flag = true;
+            }
+            if let (true, Some(flag)) = (tangent, tangent_joins.get_mut(current)) {
                 *flag = true;
             }
             crease.then(|| sharp.get_mut(current)).flatten()
@@ -273,7 +316,7 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>)
         }
     }
     whole_joins(&rec, &joins, &mut smooth, work);
-    (smooth, sharp)
+    Flags { smooth, sharp, tangent: tangent_joins }
 }
 
 /// One verdict for each join, however the B-rep splits it: the edges in `measured` between the
@@ -388,7 +431,7 @@ mod tests {
         let holed = crate::trim(&sheet, &tool, Vec3::new(9., 9., 0.)).unwrap();
         assert!(crate::native::brep_record(&holed).unwrap().edges.iter().any(|e| e.vertices[0] == e.vertices[1]), "a closed edge");
         let mesh = holed.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
-        let (smooth, sharp) = classify(&holed, &mesh, WORK);
+        let Flags { smooth, sharp, .. } = classify(&holed, &mesh, WORK);
         assert_eq!((smooth.len(), sharp.len()), (mesh.edges.len(), mesh.edges.len()));
     }
 
@@ -429,14 +472,15 @@ mod tests {
         let mut unknown = mesh.clone();
         unknown.edge_faces[index].push(999);
         assert!(!flags(&body, &unknown).0[index]);
-        assert!(classify(&body, &mesh, 0).0.iter().all(|f| !*f));
+        assert!(classify(&body, &mesh, 0).smooth.iter().all(|f| !*f));
     }
 
-    /// A G2 corner patch's sides are G2 to their rounds except near the faces they end on, and
-    /// SMLib holds each side as two edges: the side is one join, drawn whole, not up to the
-    /// vertex in its middle where the G2 half begins (the 20 mm box's r3 corner).
+    /// A G2 corner patch's sides are G2 to their rounds except near the faces they end on: each
+    /// side is one join, drawn whole (the 20 mm box's r3 corner). Since tangency-labs/solidcore#2988 the
+    /// corner SMLib leaves open is the blend corner's Setback, whose sections are not split, so
+    /// each side is one edge (the N x N patch before it held each side as two).
     #[test]
-    fn a_seam_split_in_two_edges_is_drawn_whole() {
+    fn a_g2_corner_s_side_to_its_round_is_drawn_whole() {
         let body = crate::box_solid(Vec3::ZERO, Vec3::new(20., 20., 20.)).unwrap();
         let picks = [Vec3::new(20., 20., 10.), Vec3::new(20., 10., 20.), Vec3::new(10., 20., 20.)];
         let g2 = crate::fillet_g2_corners(&body, &picks, 3., &[]).unwrap();
@@ -452,8 +496,27 @@ mod tests {
         for round in rounds {
             let side: Vec<usize> =
                 (0..mesh.edges.len()).filter(|e| mesh.edge_faces[*e].contains(&patch) && mesh.edge_faces[*e].contains(&round)).collect();
-            assert_eq!(side.len(), 2, "SMLib splits the side in two: {side:?}");
+            assert_eq!(side.len(), 1, "the Setback's section is one edge (tangency-labs/solidcore#2988): {side:?}");
             assert!(side.iter().all(|e| mesh.shaded_edge_visible(*e)), "the side to round {round} is drawn whole: {side:?}");
+        }
+    }
+
+    /// The edges' ends are measured too, and a join that is G2 at them stays hidden: the ring's
+    /// wall joins, pieces of one cubic spline, are G2 along their whole length, ends included,
+    /// so measuring the ends turns none of them visible (#13542).
+    #[test]
+    fn measuring_the_ends_keeps_a_g2_join_hidden() {
+        for count in [8, 16] {
+            let body = ring(count);
+            let mesh = body.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+            assert_eq!(mesh.edges.len(), 6 * count);
+            let vertical: Vec<usize> =
+                (0..mesh.edges.len()).filter(|i| (mesh.edges[*i].first().unwrap().z - mesh.edges[*i].last().unwrap().z).abs() > 2.9).collect();
+            assert_eq!(vertical.len(), 2 * count);
+            for i in vertical {
+                assert!(mesh.smooth_edges[i], "{count}: wall join {i} is G2, ends included");
+                assert!(!mesh.shaded_edge_visible(i), "{count}: wall join {i}");
+            }
         }
     }
 
@@ -550,6 +613,33 @@ mod tests {
             assert!(!mesh.smooth_edges[i] && mesh.shaded_edge_visible(i) && mesh.edge_pickable(i), "edge {i} {a:?}..{b:?} is drawn");
             assert_eq!(mesh.sharp_edges[i], bottom || square_upright || miter, "edge {i} {a:?}..{b:?}: only the box's edges are creases");
         }
+    }
+
+    /// Drawing is its own angle ([`ANGLE`], half a degree), not the tangent chain's 2°: the
+    /// upright edges of a prism whose outline turns 1° at every vertex are all drawn, and those of
+    /// one turning 0.4° are all hidden.
+    #[test]
+    fn edge_drawing_still_hides_a_join_only_under_half_a_degree() {
+        let uprights = |n: usize| {
+            let at = |k: usize| {
+                let a = std::f64::consts::TAU * k as f64 / n as f64;
+                Vec2::new(20. * a.cos(), 20. * a.sin())
+            };
+            let outer = Loop2::polygon(&(0..n).map(at).collect::<Vec<_>>());
+            let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 3.).unwrap().remove(0);
+            let mesh = body.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+            let upright: Vec<bool> = mesh
+                .edges
+                .iter()
+                .zip(&mesh.smooth_edges)
+                .filter(|(line, _)| line.first().zip(line.last()).is_some_and(|(a, b)| (a.z - b.z).abs() > 1.))
+                .map(|(_, smooth)| *smooth)
+                .collect();
+            assert_eq!(upright.len(), n);
+            upright
+        };
+        assert!(uprights(360).iter().all(|smooth| !smooth), "1° is drawn");
+        assert!(uprights(900).iter().all(|smooth| *smooth), "0.4° is hidden");
     }
 
     /// A plane tangent to a cylinder (a D-shaped prism): one tangent plane, but the curvature

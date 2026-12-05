@@ -11,38 +11,62 @@
 //! them (bill of materials types, folding, materials, mass, item numbers) are
 //! `solidcraft_doc::bom`'s.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
-use solidcraft_doc::BomType;
 use solidcraft_doc::bom::{self, Bom, Group, ItemNumbers, MAX_ITEM, Mass, Numbering, Order, Quantity, Request, Row, Tree, Uncounted, View};
-use solidcraft_doc::metadata::{BOM_KEYS, BOM_QUANTITY, BOM_TYPE, MATERIAL, MAX_KEYS, Owner, PART_ONLY, VIRTUAL, check_text, key_list};
+use solidcraft_doc::metadata::{
+    BOM_KEYS, BOM_QUANTITY, DESCRIPTION, FINISH, MATERIAL, MAX_KEYS, Owner, PART_NUMBER, PART_ONLY, REVISION, check_text, key_list,
+};
+use solidcraft_doc::{BomType, ComponentNameSplit};
 
 use super::CommandSpec;
 use crate::params::{bad, str_};
-use crate::schema::bom::{BomParams, OccurrenceBomTypeParams, OccurrenceBomTypeResult};
+use crate::schema::bom::{
+    BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult, OccurrenceBomTypeParams,
+    OccurrenceBomTypeResult,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const BOM_CONTRACT: TypedContract<BomParams> = TypedContract::new();
 const OCCURRENCE_BOM_TYPE_CONTRACT: TypedContract<OccurrenceBomTypeParams> = TypedContract::new();
+const METADATA_CONTRACT: TypedContract<ComponentMetadataParams> = TypedContract::new();
+const METADATA_SET_CONTRACT: TypedContract<ComponentMetadataSetParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("component.metadata", "Part Properties", read).icon("settings").noundo().doc_only().params(
-        "component: id or name (0 or \"root\": the design's own properties) → component, name, part_number, description, revision, \
-         bom_type, material (its static material or null), bom_quantity (or null) and virtual (components only), metadata (as saved, other tools' keys too), \
-         properties: {name: text}",
-    ),
-    CommandSpec::new("component.metadata.set", "Change Part Properties", set).icon("settings").doc_only().params(
-        "component: id or name (not the root: use document.metadata.set); part_number?, description?, revision?: text (empty or null \
-         removes); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
+    CommandSpec::new("component.metadata", "Part Properties", crate::checked!("component.metadata", read))
+        .icon("settings")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&METADATA_CONTRACT)
+        .output(output_schema_for::<ComponentMetadataResult>)
+        .params(
+            "component: id or name (0 or \"root\": the design's own properties) → component, name, part_number, description, revision, \
+         material (its static material or null), finish (or null), bom_type, bom_quantity (or null) and virtual (components only), metadata (as saved, other tools' keys too), \
+         properties: {name: text} (authored values), name_split?: the component's rule for drawing properties",
+        ),
+    CommandSpec::new("component.metadata.set", "Change Part Properties", crate::checked!("component.metadata.set", set))
+        .icon("settings")
+        .doc_only()
+        .contract(&METADATA_SET_CONTRACT)
+        .output(output_schema_for::<ComponentMetadataSetResult>)
+        .params(
+            "component: id or name (not the root: use document.metadata.set, which takes material and finish too); part_number?, description?, revision?: text (empty or null \
+         removes); part_number_expression?: a text expression the part number follows as parameters change, as a sketch text's words \
+         (\"'STRIP-' + number(k, 0)\", or a text parameter's name; empty or null removes it and keeps the part number; a part_number \
+         given as text ends it); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
          material: what its bill of materials rows say it is made of, in place of its bodies' materials (it doesn't change the \
          mass; empty or null clears it); bom_quantity?: an expression, what one placement means in a bill of materials: a \
          number of pieces (\"4\") or a length (\"2.5 m\", \"2 * span + 50 mm\"), evaluated with the design's parameters, above \
          0 (empty or null removes it: one piece); virtual?: true|false (a component with no geometry, such as grease or a \
          label: it can't be the active component or hold bodies, sketches or components); values?: {key: value} (SolidCraft's \
-         keys, as document.metadata's properties lists them, bom_type, material, bom_quantity, virtual, or a reverse-DNS key \
-         holding an object); properties?: {name: text, …} (free properties; empty or null removes). All or nothing, one undo step → component, metadata, \
-         properties, changed: [keys]",
-    ),
+         keys, as document.metadata's properties lists them (material and finish too), bom_type, bom_quantity, virtual, or a reverse-DNS key \
+         holding an object); properties?: {name: text, …} (free properties; empty or null removes); name_split?: {separator, left_property, right_property} \
+         derives missing drawing properties from the current name, split at the first literal separator (null removes the rule). All or nothing, one undo step \
+         → component, metadata, properties, name_split?, changed: [keys]",
+        ),
     CommandSpec::new("occurrence.bom_type", "Bill of Materials Type", crate::checked!("occurrence.bom_type", occurrence_type))
         .icon("bom")
         .doc_only()
@@ -65,7 +89,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component?: id or name (default the design); levels?: flat (default: every part at any depth, counted through its \
          subassemblies) | top (the component's direct children, subassemblies as one row each) | all (as top, each subassembly's \
          own rows listed after it, to any depth: items 1.1, 1.1.1, as in the CSV); show_purchased_contents?: true (in all, a \
-         purchased part's contents listed under it too); group_by?: [\"part_number\"] \
+         purchased part's contents listed under it too); show_suppressed_parts?: true (a part a configuration switches off, with \
+         no bodies and a suppressed feature of its own, listed as placed; by default it counts nowhere); group_by?: [\"part_number\"] \
          (default; components without a part number get a row per definition) | [\"definition\"]; group_children?: true (a component \
          with a part number is one row, the parts placed inside it listed under it as children: [{item, part_number, description, \
          revision, each, count, definition, material, mass_g?}], not as rows of their own); mass?: true (measures each part: \
@@ -73,12 +98,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          their own beside it (in parts only a part's contents are rows of their own, but not a folded part's or a purchased one's, \
          and of an inseparable one's only its purchased parts are), so the rows add up to the assembly; a reference placement \
          adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); path?: write \
-         a .csv (columns item, part_number, description, revision, count, definition, material, quantity) or .json file (children as \
+         a .csv (columns item, part_number, description, revision, count, definition, material, quantity, finish, and mass_g with mass) or .json file (children as \
          items 1.1, 1.2…); format?: csv|json (default from the path). Each placement counts as \
          its occurrence's bom_type, else its component's: phantom has no row (what it holds counts here; its own bodies, \
          if it has any, are a row of their own), reference counts nowhere, purchased and inseparable are one row (in flat, an inseparable one's purchased parts are listed too, under it with group_children and a part number); placements \
          of one component that count as different types are different rows → rows: [{item, part_number, description, revision, \
-         bom_type, count, definition, material (the physical materials of the definitions' own bodies, \"; \" between them; a \
+         bom_type, count, definition, finish (the part's finish property, else a free property named finish), material (the physical materials of the definitions' own bodies, \"; \" between them; a \
          row that weighs what is placed inside it shows the one material all of that shares, else \"\"), mass_g?, quantity? \
          (when its definitions have a bom_quantity: what its placements add up to, a number with quantity_unit pieces or mm, a \
          placement without one counting 1 piece; null with quantity_unknown mixed (pieces and a length) or invalid (a quantity \
@@ -91,7 +116,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          by the next change), locked and duplicate when true",
         ),
     CommandSpec::new("assembly.bom.renumber", "Renumber Items", renumber).icon("bom").params(
-        "component?, levels?, group_by?, group_children?, show_purchased_contents?: the view, as assembly.bom takes them; \
+        "component?, levels?, group_by?, group_children?, show_purchased_contents?, show_suppressed_parts?: the view, as assembly.bom takes them; \
          start?: 1; step?: 1 (whole numbers, 1 to 999999); order?: list (default: by part number, as an unnumbered view \
          lists) | item (in item-number order, closing the gaps). Numbers every row from start by step, each level on its \
          own (in all levels, within its parent); locked rows keep their numbers and the others skip them; rows that are \
@@ -100,7 +125,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          assembly.bom gives it",
     ),
     CommandSpec::new("assembly.bom.item.set", "Change Item Number", item_set).icon("bom").params(
-        "component?, levels?, group_by?, group_children?, show_purchased_contents?: the view, as assembly.bom takes them; \
+        "component?, levels?, group_by?, group_children?, show_purchased_contents?, show_suppressed_parts?: the view, as assembly.bom takes them; \
          row: the row's item as the view shows it now (\"3\", or \"1.2\" under row 1); item?: 1 to 999999 (a number \
          another row has is allowed: both are marked duplicate); locked?: true|false (a renumber keeps a locked number). \
          A view not numbered yet is numbered first, every row keeping the number it shows. One undo step → the view as \
@@ -121,44 +146,54 @@ fn key(v: Option<&Value>) -> Option<String> {
 
 fn component_id(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     let k = key(p.get("component")).ok_or_else(|| bad(cmd, "`component` must be a component id or name"))?;
-    s.doc.find_component(&k).ok_or_else(|| bad(cmd, format!("no component `{k}`")))
+    s.doc.resolve_component(&k).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{k}`")))
 }
 
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.metadata";
     let id = component_id(s, p, cmd)?;
     // The root is the design: its own properties, and no free ones.
-    let (name, m, properties) = if id == 0 {
-        (&s.doc.name, &s.doc.metadata, json!({}))
+    let (name, m, properties, name_split) = if id == 0 {
+        (&s.doc.name, &s.doc.metadata, BTreeMap::new(), None)
     } else {
         let c = s.doc.components.iter().find(|c| c.id == id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
-        (&c.name, &c.metadata, json!(c.properties))
+        (&c.name, &c.metadata, c.properties.clone(), c.name_split.clone())
     };
-    let mut out = Map::new();
-    out.insert("component".into(), json!(id));
-    out.insert("name".into(), json!(name));
-    for k in BOM_KEYS {
-        out.insert(k.to_string(), json!(m.text(k)));
+    let text = |k: &str| m.text(k).map(str::to_string);
+    // A bill of materials type, quantity and virtual flag are a component's; the design has none.
+    // A material and a finish are a design's too: a single part has no component to hold them.
+    let part = id != 0;
+    let reply = ComponentMetadataResult {
+        component: id,
+        name: name.clone(),
+        part_number: text(PART_NUMBER),
+        description: text(DESCRIPTION),
+        revision: text(REVISION),
+        bom_type: part.then(|| m.bom_type().as_str().to_string()),
+        material: Some(m.material().map(str::to_string)),
+        finish: Some(m.finish().map(str::to_string)),
+        bom_quantity: part.then(|| m.bom_quantity().map(str::to_string)),
+        r#virtual: part.then(|| m.is_virtual()),
+        metadata: m.0.clone(),
+        properties,
+        name_split,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn check_property_name(name: &str, cmd: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > MAX_PROPERTY_NAME_BYTES || name.chars().any(char::is_control) {
+        let shown: String = name.chars().take(64).collect();
+        return Err(bad(cmd, format!("property name `{shown}` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));
     }
-    // A bill of materials type, static material, quantity and virtual flag are a component's;
-    // the design has none.
-    if id != 0 {
-        out.insert(BOM_TYPE.into(), json!(m.bom_type().as_str()));
-        out.insert(MATERIAL.into(), json!(m.material()));
-        out.insert(BOM_QUANTITY.into(), json!(m.bom_quantity()));
-        out.insert(VIRTUAL.into(), json!(m.is_virtual()));
-    }
-    out.insert("metadata".into(), json!(m));
-    out.insert("properties".into(), properties);
-    Ok(Value::Object(out))
+    Ok(())
 }
 
 /// A free property as it may be saved (`None`: remove it), or why not.
 fn property(name: &str, value: &Value, cmd: &str) -> Result<Option<String>> {
+    check_property_name(name, cmd)?;
     let shown: String = name.chars().take(64).collect();
-    if name.trim().is_empty() || name.len() > MAX_PROPERTY_NAME_BYTES || name.chars().any(char::is_control) {
-        return Err(bad(cmd, format!("property name `{shown}` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));
-    }
     let text = match value {
         Value::Null => return Ok(None),
         Value::String(t) if t.is_empty() => return Ok(None),
@@ -172,14 +207,37 @@ fn property(name: &str, value: &Value, cmd: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+fn read_name_split(value: &Value, cmd: &str) -> Result<Option<ComponentNameSplit>> {
+    let rule: Option<ComponentNameSplit> = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("`name_split`: {e}")))?;
+    if let Some(rule) = &rule {
+        if rule.separator.is_empty() || rule.separator.len() > MAX_PROPERTY_NAME_BYTES || rule.separator.chars().any(char::is_control) {
+            return Err(bad(cmd, format!("`name_split.separator` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));
+        }
+        check_property_name(&rule.left_property, cmd)?;
+        check_property_name(&rule.right_property, cmd)?;
+        if rule.left_property == rule.right_property {
+            return Err(bad(cmd, "`name_split` must use two distinct property names"));
+        }
+    }
+    Ok(rule)
+}
+
+/// `component.metadata.set`: changes a component's part properties and free properties, all or
+/// nothing, and replies with what changed. The root is refused here: the design's own properties
+/// are `document.metadata.set`'s.
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.metadata.set";
     let id = component_id(s, p, cmd)?;
     if id == 0 {
         return Err(bad(cmd, "the root is the design: its properties are document.metadata.set's"));
     }
+    // Its part properties are the linked design's, which Update Links writes again.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
     let c = s.doc.components.iter().find(|c| c.id == id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
     let (mut metadata, mut properties) = (c.metadata.clone(), c.properties.clone());
+    let name_split = p.get("name_split").map(|v| read_name_split(v, cmd)).transpose()?.unwrap_or_else(|| c.name_split.clone());
     let mut entries: Vec<(String, Value)> = Vec::new();
     match p.get("values") {
         None => {}
@@ -187,7 +245,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`values` can hold at most {MAX_KEYS} keys"))),
         Some(_) => return Err(bad(cmd, "`values` must be an object: {key: value, …}")),
     }
-    for k in BOM_KEYS.iter().chain(PART_ONLY.iter()) {
+    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH, &solidcraft_doc::metadata::PART_NUMBER_EXPRESSION]).chain(PART_ONLY.iter()) {
         if let Some(v) = p.get(*k) {
             entries.push((k.to_string(), v.clone()));
         }
@@ -198,18 +256,27 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`properties` can hold at most {MAX_KEYS} names"))),
         Some(_) => return Err(bad(cmd, "`properties` must be an object: {name: text, …}")),
     };
-    if entries.is_empty() && props.is_empty() {
+    if entries.is_empty() && props.is_empty() && p.get("name_split").is_none() {
         return Err(bad(
             cmd,
-            format!("give {}, {}, values or properties ({})", BOM_KEYS.join(", "), PART_ONLY.join(", "), key_list(Owner::Component)),
+            format!(
+                "give {}, {MATERIAL}, {FINISH}, {}, values or properties ({})",
+                BOM_KEYS.join(", "),
+                PART_ONLY.join(", "),
+                key_list(Owner::Component)
+            ),
         ));
     }
     let mut changed: Vec<String> = Vec::new();
+    if name_split != c.name_split {
+        changed.push("name_split".to_string());
+    }
     for (k, v) in entries {
         if metadata.set(Owner::Component, &k, v).map_err(|e| bad(cmd, e.to_string()))? && !changed.contains(&k) {
             changed.push(k);
         }
     }
+    super::metadata::built_part_number(cmd, &s.doc, Owner::Component, &mut metadata, &mut changed)?;
     if changed.iter().any(|k| k == BOM_QUANTITY)
         && let Some(text) = metadata.bom_quantity()
     {
@@ -242,9 +309,18 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     {
         c.metadata = metadata;
         c.properties = properties;
+        c.name_split = name_split;
     }
-    let c = s.doc.components.iter().find(|c| c.id == id);
-    Ok(json!({"component": id, "metadata": c.map(|c| &c.metadata), "properties": c.map(|c| &c.properties), "changed": changed}))
+    let c = s.doc.components.iter().find(|c| c.id == id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
+    let reply = ComponentMetadataSetResult {
+        component: id,
+        metadata: c.metadata.0.clone(),
+        properties: c.properties.clone(),
+        name_split: c.name_split.clone(),
+        changed,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The word that clears an occurrence's own bill of materials type.
@@ -310,7 +386,15 @@ fn request(s: &Session, p: &Value, cmd: &str) -> Result<Request> {
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, format!("`{k}` is true or false"))),
     };
-    Ok(Request { source, view, group, fold: flag("group_children")?, mass: flag("mass")?, purchased_contents: flag("show_purchased_contents")? })
+    Ok(Request {
+        source,
+        view,
+        group,
+        fold: flag("group_children")?,
+        mass: flag("mass")?,
+        purchased_contents: flag("show_purchased_contents")?,
+        suppressed_parts: flag("show_suppressed_parts")?,
+    })
 }
 
 fn group_key(g: &str, cmd: &str) -> Result<Group> {
@@ -343,7 +427,8 @@ fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
 /// provisional only in a `numbered` view (in one never numbered every number is).
 fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -> Value {
     let mut v = json!({"part_number": row.part_number, "description": row.description, "revision": row.revision,
-        "bom_type": row.bom_type.as_str(), "count": row.count, "definition": row.names.join("; "), "material": row.materials.join("; ")});
+        "bom_type": row.bom_type.as_str(), "count": row.count, "definition": row.names.join("; "), "material": row.materials.join("; "),
+        "finish": row.finish});
     if item.len() <= 1 {
         v["item"] = json!(row.item);
         v["components"] = json!(row.components);
@@ -392,15 +477,17 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
     v
 }
 
-/// A CSV field, always quoted.
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-/// The bill of materials as CSV: fixed columns, every field quoted, each row followed by the rows
-/// listed under it. A column added later goes at the end, so the others keep their places.
-fn csv(list: &Bom) -> String {
-    let mut out = ["item", "part_number", "description", "revision", "count", "definition", "material", "quantity"].map(quote).join(",");
+/// The bill of materials as CSV: fixed columns, every field quoted, and a field a spreadsheet
+/// would run as a formula written as text; each row followed by the rows listed under it. A column
+/// added later goes at the end, so the others keep their places. With `mass`, `mass_g` ends each
+/// row: the row's mass in grams in the text JSON writes, empty where JSON has null.
+fn csv(list: &Bom, mass: bool) -> String {
+    let quote = solidcraft_doc::csv::quoted;
+    let mut out = ["item", "part_number", "description", "revision", "count", "definition", "material", "quantity", "finish"].map(quote).join(",");
+    if mass {
+        out.push(',');
+        out.push_str(&quote("mass_g"));
+    }
     out.push('\n');
     for (item, r) in list.rows_deep() {
         let (item, count, definition, material) = (bom::item_text(&item), r.count.to_string(), r.names.join("; "), r.materials.join("; "));
@@ -409,8 +496,17 @@ fn csv(list: &Bom) -> String {
             Quantity::Length(mm) => format!("{mm} mm"),
             Quantity::Count | Quantity::Unknown(_) => String::new(),
         };
-        let fields: [&str; 8] = [&item, &r.part_number, &r.description, &r.revision, &count, &definition, &material, &quantity];
+        let fields: [&str; 9] = [&item, &r.part_number, &r.description, &r.revision, &count, &definition, &material, &quantity, &r.finish];
         out.push_str(&fields.map(quote).join(","));
+        if mass {
+            // The text JSON writes for the same mass (`1290.0`, `1.29e-9`), so both files agree.
+            let text = match grams(r.mass) {
+                number @ Value::Number(_) => serde_json::to_string(&number).unwrap_or_default(),
+                _ => String::new(),
+            };
+            out.push(',');
+            out.push_str(&quote(&text));
+        }
         out.push('\n');
     }
     out
@@ -428,6 +524,7 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("group_by".into(), json!([request.group.as_str()]));
     out.insert("group_children".into(), json!(request.fold));
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
+    out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
@@ -437,7 +534,7 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
         };
         let text = match format.as_str() {
-            "csv" => csv(&list),
+            "csv" => csv(&list, request.mass),
             "json" => {
                 let mut file = json!({"rows": rows, "total_occurrences": list.total.occurrences});
                 if request.mass {

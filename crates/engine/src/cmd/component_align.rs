@@ -28,7 +28,7 @@ fn parse_path(v: &Value, key: &str, cmd: &str) -> Result<Vec<u64>> {
         .ok_or_else(|| bad(cmd, format!("`{key}` must list 1..64 occurrence ids")))
 }
 
-fn resolve_paths(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec<u64>>> {
+pub(crate) fn resolve_paths(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec<u64>>> {
     let raw: Vec<Vec<u64>> = if let Some(v) = p.get("paths") {
         if ["occurrences", "occurrence", "path"].into_iter().any(|k| p.get(k).is_some()) {
             return Err(bad(cmd, "give `paths`, `occurrences`, or `occurrence`/`path`, not more than one"));
@@ -107,7 +107,7 @@ fn world_pick(
             return Err(bad(cmd, format!("give `{pk}_plane` or `{pk}`/`{fk}`, not both")));
         }
         let world = s.world_state()?;
-        let pl = s.placed_document().resolve_plane_in(vals, pl_ref, 0, Some(&*world)).map_err(|e| bad(cmd, e.to_string()))?;
+        let pl = s.placed_document().resolve_plane_in(vals, pl_ref, 0, 0, Some(&*world)).map_err(|e| bad(cmd, e.to_string()))?;
         return Ok((pl.origin, Some(pl.normal())));
     }
     if let Some(fv) = p.get(fk) {
@@ -140,6 +140,9 @@ fn world_pick(
         .ok_or_else(|| bad(cmd, format!("give `{pk}`, `{fk}` or `{pk}_plane` ([x, y, z], \"origin\", or a plane)")))
 }
 
+/// `occurrence.align`, as the module comment describes it: one rigid move in the world, from
+/// `from` to `to`, for every placement chosen. A placement that is grounded (without
+/// `move_grounded`), kept by a link or held in a rigid group refuses the whole call.
 pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.align";
     let paths = resolve_paths(s, p, cmd)?;
@@ -157,6 +160,9 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
                 cmd,
                 format!("{} is grounded: unground it first (occurrence.ground; a design's first part is grounded when it is made)", o.name),
             ));
+        }
+        if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
+            return Err(bad(cmd, why));
         }
         if let Some(mut group) = s.held_by_rigid_group(id) {
             for _ in 0..64 {
@@ -207,25 +213,31 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         if !valid_position(&next) {
             return Err(bad(cmd, "alignment transform exceeds supported numeric range"));
         }
-        updates.push((placement.occurrence, next));
+        updates.push((placement.occurrence, next, local_delta));
     }
 
-    let moved: Vec<u64> = updates.iter().map(|(id, _)| *id).collect();
+    let moved: Vec<u64> = updates.iter().map(|(id, _, _)| *id).collect();
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
     if capture {
-        if world_move != IDENTITY || updates.iter().any(|(id, _)| s.pending_moves.contains_key(id)) {
-            for (id, next) in updates {
-                s.pending_moves.remove(&id);
+        if world_move != IDENTITY || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
+            for (id, next, _) in updates {
+                s.clear_pending_move(id);
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
+                    let prev = x.transform;
                     x.transform = next;
+                    x.adjust_base_for_direct_move(&prev, &next);
                 }
             }
         }
     } else {
-        for (id, next) in updates {
+        for (id, next, local_delta) in updates {
+            let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(IDENTITY);
+            let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
             s.pending_moves.insert(id, next);
+            let step = crate::occurrences::captured_move_from_delta(id, solidcraft_doc::MoveSpace::Local, &local_delta, None);
+            s.record_pending_move(id, doc_transform, prior_uncaptured, None, next, step);
         }
         s.revision += 1;
     }

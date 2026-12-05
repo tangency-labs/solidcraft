@@ -2,8 +2,11 @@
 
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
-use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::{
+    Sel,
+    doc::{FeatureKind, PlaneRef},
+};
 
 use crate::scenario::Harness;
 
@@ -50,7 +53,11 @@ fn start(h: &Harness, id: &str) -> Vec2 {
 }
 
 fn clipboard_frame(h: &mut Harness, ctx: &egui::Context, events: Vec<egui::Event>) {
-    let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| super::handle(&mut h.app, ui.ctx()));
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+        let _ = super::handle(&mut h.app, ui.ctx());
+    })
+    .textures_delta
+    .clear();
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
@@ -90,6 +97,29 @@ fn middle_button_release_and_single_frame_click_do_not_paste() {
     }
 }
 
+/// #24684: the web runner paints a frame on pointerup, so the browser's PRIMARY paste that
+/// follows a middle click in the canvas arrives one frame after the release.
+#[test]
+fn paste_in_the_frame_after_a_middle_release_does_not_paste() {
+    let (mut h, _) = rectangle();
+    assert!(super::copy(&mut h.app));
+    let before = curves(&h);
+    let undo = h.app.session.undo.len();
+    let ctx = egui::Context::default();
+    clipboard_frame(&mut h, &ctx, vec![middle_button(true)]);
+    clipboard_frame(&mut h, &ctx, vec![middle_button(false)]);
+    clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("primary selection".into())]);
+    assert_eq!(curves(&h), before, "a middle click in the canvas must only navigate");
+    assert_eq!(h.app.session.undo.len(), undo);
+    // Only that one paste is navigation's: a later paste, and Ctrl+V straight away, still paste.
+    clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("keyboard clipboard".into())]);
+    assert_eq!(curves(&h).len(), before.len() + 4, "the next paste works");
+    clipboard_frame(&mut h, &ctx, vec![middle_button(true), middle_button(false)]);
+    let command = egui::Event::ModifiersChanged(egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+    clipboard_frame(&mut h, &ctx, vec![command, egui::Event::Paste("keyboard clipboard".into())]);
+    assert_eq!(curves(&h).len(), before.len() + 8, "Ctrl+V right after a middle click works");
+}
+
 #[test]
 fn keyboard_paste_still_works_with_and_without_middle_button() {
     for modifiers in [egui::Modifiers::CTRL | egui::Modifiers::COMMAND, egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND] {
@@ -104,7 +134,8 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
         );
         assert_eq!(curves(&h).len(), before + 4, "explicit keyboard paste works while navigating");
         clipboard_frame(&mut h, &ctx, vec![middle_button(false)]);
-        clipboard_frame(&mut h, &ctx, vec![egui::Event::Paste("keyboard clipboard".into())]);
+        // The window system's paste for Ctrl/Cmd+V arrives with the modifier held (#24684).
+        clipboard_frame(&mut h, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Paste("keyboard clipboard".into())]);
         assert_eq!(curves(&h).len(), before + 8, "keyboard paste events work after navigation ends");
     }
 }
@@ -224,8 +255,9 @@ fn completed_sketch_copies_and_pastes_into_a_new_design() {
 }
 
 /// Sketch geometry copied in a sketch pastes into a sketch of another design (tab) with Ctrl+V,
-/// at the cursor, with its constraints and dimensions, in one undo step; the context menu offers
-/// it there too. A copy made since in that design is what pastes back in the first (#9258).
+/// at the copied sketch coordinates whatever the cursor (#21646), with its constraints and
+/// dimensions, in one undo step; the context menu offers it there too. A copy made since in that
+/// design is what pastes back in the first (#9258).
 #[test]
 fn sketch_geometry_copies_into_a_sketch_of_another_design() {
     let (mut h, _) = rectangle();
@@ -243,8 +275,9 @@ fn sketch_geometry_copies_into_a_sketch_of_another_design() {
     clipboard_event(&mut h, egui::Event::Paste("SolidCraft sketch geometry".into()), Some([60.0, 40.0]));
     let pasted = curves(&h);
     assert_eq!(pasted.len(), 4, "{:?}", h.app.status);
+    // Where it was in the copied sketch, its corner on the origin, not at the cursor (#21646).
     let corner = start(&h, &pasted[0]);
-    assert!(corner.dist(Vec2::new(50.0, 35.0)) < 1.0, "{corner:?}");
+    assert!(corner.dist(Vec2::ZERO) < 1e-6, "{corner:?}");
     let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert_eq!(sk.constraints.iter().filter(|c| c.param.is_some()).count(), 2, "both dimensions came along");
     assert_eq!(h.app.session.undo.len(), undo + 1);
@@ -300,6 +333,71 @@ fn ctrl_x_cuts_the_sketch_selection_and_ctrl_v_brings_it_back() {
     assert!(labels.contains(&"Cut"), "{labels:?}");
 }
 
+/// The rectangle copied, a second sketch on XY started in the same design and looked at from the
+/// top: what a paste into another sketch starts from (#21646).
+fn copied_into_a_second_sketch() -> Harness {
+    let (mut h, _) = rectangle();
+    clipboard_event(&mut h, egui::Event::Copy, Some([10.0, 5.0]));
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.camera", json!({"target": [20, 10, 0], "distance": 150}));
+    h.frames(4);
+    assert!(curves(&h).is_empty());
+    h
+}
+
+/// Ctrl+V into another sketch of the same design pastes where the geometry was in the sketch it
+/// was copied from, not at the cursor, which has nothing to do with that sketch (#21646).
+#[test]
+fn ctrl_v_into_another_sketch_pastes_at_the_copied_coordinates() {
+    let mut h = copied_into_a_second_sketch();
+    clipboard_event(&mut h, egui::Event::Paste("SolidCraft sketch geometry".into()), Some([60.0, 40.0]));
+    let pasted = curves(&h);
+    assert_eq!(pasted.len(), 4, "{:?}", h.app.status);
+    let corner = start(&h, &pasted[0]);
+    assert!(corner.dist(Vec2::ZERO) < 1e-6, "{corner:?}");
+}
+
+/// A menu's Paste in another sketch still goes to the point the menu was opened: picking the
+/// place is what the right-click is for (#21646).
+#[test]
+fn the_context_menu_pastes_into_another_sketch_at_the_click() {
+    let mut h = copied_into_a_second_sketch();
+    h.step(&json!({"click": {"sketch": [70, 30]}, "button": "right"})).unwrap();
+    h.call("ui.menuPick", json!({"item": "Paste"}));
+    h.frames(3);
+    let pasted = curves(&h);
+    assert_eq!(pasted.len(), 4, "{:?}", h.app.status);
+    // The rectangle (centre 10, 5) centred on the click.
+    let corner = start(&h, &pasted[0]);
+    assert!(corner.dist(Vec2::new(60.0, 25.0)) < 1.0, "{corner:?}");
+}
+
+/// Paste in Place (Ctrl+Shift+V, or the sketch menu) pastes at the copied coordinates in the
+/// sketch the geometry was copied from too, neither at the cursor nor offset (#21646).
+#[test]
+fn paste_in_place_pastes_at_the_copied_coordinates_in_the_same_sketch() {
+    let (mut h, rect) = rectangle();
+    let before = curves(&h);
+    h.step(&json!({"move": {"sketch": [10, 5]}})).unwrap();
+    h.step(&json!({"key": "C", "cmd": true})).unwrap();
+    h.step(&json!({"move": {"sketch": [60, 40]}})).unwrap();
+    h.step(&json!({"key": "V", "cmd": true, "shift": true})).unwrap();
+    let pasted: Vec<String> = curves(&h).into_iter().filter(|c| !before.contains(c)).collect();
+    assert_eq!(pasted.len(), 4, "{:?}", h.app.status);
+    assert!(start(&h, &pasted[0]).dist(start(&h, &rect[0])) < 1e-6, "{:?}", start(&h, &pasted[0]));
+    // The sketch menu offers it too, beside Paste.
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let item = menu.into_iter().find(|i| i.id == "ui.pasteInPlace").expect("Paste in Place in the sketch menu");
+    assert!(item.enabled);
+    let had = curves(&h).len();
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::new(500.0, 500.0));
+    let again: Vec<String> = curves(&h).into_iter().skip(had).collect();
+    assert_eq!(again.len(), 4, "{:?}", h.app.status);
+    assert!(start(&h, &again[0]).dist(start(&h, &rect[0])) < 1e-6, "{:?}", start(&h, &again[0]));
+}
+
 struct ContributionPart(std::path::PathBuf);
 impl ContributionPart {
     fn new() -> Self {
@@ -335,9 +433,9 @@ fn contribution_linked_design_clipboard_crosses_tabs_reuses_links_and_undoes_onc
         assert_eq!(app.session.doc.occurrences.len(), n);
         assert_eq!(app.session.undo.len(), n);
         assert!(app.session.doc.occurrences.iter().all(|o| !o.grounded));
-        assert!(app.tree.occurrence_move.is_some());
+        assert!(crate::dialogs_move::moving(&app).is_some(), "Move/Copy opens on the pasted component");
     }
-    app.tree.occurrence_move = None;
+    crate::dialogs::cancel(&mut app);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(app.session.doc.occurrences.len(), 1);
     app.run("edit.undo", json!({})).unwrap();
@@ -350,29 +448,30 @@ fn contribution_linked_design_clipboard_crosses_tabs_reuses_links_and_undoes_onc
 }
 
 #[test]
-fn contribution_occurrence_move_panel_belongs_to_its_document() {
+fn contribution_move_copy_of_a_pasted_component_stays_with_its_document() {
     let file = ContributionPart::new();
     let mut app = contribution_saved_part(&file);
     assert!(super::copy(&mut app));
     crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
     assert!(super::paste(&mut app, None));
-    let id = app.tree.occurrence_move.as_ref().unwrap().occurrence;
-    app.run("occurrence.move", json!({"occurrence":id,"translate":[10,0,0],"capture":false})).unwrap();
-    let pending = app.session.pending_moves.clone();
+    let path = crate::dialogs_move::moving(&app).expect("Move/Copy opens on the pasted component");
     crate::documents::switch(&mut app, 0);
-    assert!(app.tree.occurrence_move.is_none());
+    assert!(crate::dialogs_move::moving(&app).is_none(), "the other design shows no Move/Copy of it");
     assert!(app.session.doc.occurrences.is_empty());
     crate::documents::switch(&mut app, 1);
-    assert_eq!(app.tree.occurrence_move.as_ref().unwrap().occurrence, id);
-    assert_eq!(app.session.pending_moves, pending);
+    assert!(app.session.doc.occurrences.iter().any(|o| path.last() == Some(&o.id)));
+    assert!(app.session.pending_moves.is_empty(), "nothing moves before OK");
+    if app.preferences.keep_work_on_tab_switch {
+        assert_eq!(crate::dialogs_move::moving(&app), Some(path));
+    }
 }
 
 #[test]
-fn contribution_linked_paste_uses_the_pointer_and_pending_numeric_move() {
+fn contribution_linked_paste_uses_the_pointer_and_a_numeric_move() {
     use solidcore_record::Vec3;
     let file = ContributionPart::new();
     let mut h = crate::scenario::Harness::new();
-    h.app = contribution_saved_part(&file);
+    *h.app = contribution_saved_part(&file);
     assert!(super::copy(&mut h.app));
     crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
     h.app.run("solid.box", json!({"length":80,"width":50,"height":8,"body_name":"Destination"})).unwrap();
@@ -384,28 +483,30 @@ fn contribution_linked_paste_uses_the_pointer_and_pending_numeric_move() {
     let undo = h.app.session.undo.len();
     assert!(super::paste(&mut h.app, Some(at)));
     h.frames(3);
-    let path = h.app.tree.occurrence_move.as_ref().unwrap().path.clone();
+    let path = crate::dialogs_move::moving(&h.app).expect("Move/Copy opens on the pasted component");
     let initial = solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&path).unwrap().world, Vec3::ZERO);
     assert!((initial - pointed).len() < 1e-5, "{initial:?}");
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let camera = h.app.cam;
-    let field = h.call("ui.at", json!({"handle":"occurrence-move:distance:0"}));
-    h.call("ui.click", json!({"x":field["result"][0],"y":field["result"][1],"double":true}));
+    if let Some(crate::dialogs::Kind::Move { x, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *x = "12 mm".into();
+    }
     h.frames(2);
-    h.step(&json!({"key":"A","cmd":true})).unwrap();
-    h.step(&json!({"text":"12"})).unwrap();
-    h.step(&json!({"key":"Enter"})).unwrap();
-    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
     let moved = solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&path).unwrap().world, Vec3::ZERO);
-    assert!(moved.x > initial.x + 10., "numeric move must retain the pasted occurrence: {initial:?} -> {moved:?}");
+    assert!((moved.x - initial.x - 12.).abs() < 1e-5, "numeric move must retain the pasted occurrence: {initial:?} -> {moved:?}");
+    assert!(h.app.session.pending_moves.is_empty(), "Capture All Positions is ticked at first");
     assert_eq!(h.app.cam, camera, "numeric editing does not move the camera");
-    let movement = h.app.tree.occurrence_move.as_ref().unwrap();
-    assert!((movement.translate[0] - (moved.x - initial.x)).abs() < 1e-5);
-    assert_eq!(h.app.session.undo.len(), undo + 1, "pending movement does not split the initial paste undo");
-    h.app.run("edit.undo", json!({})).unwrap();
+    for _ in 0..3 {
+        if h.app.session.doc.links.is_empty() {
+            break;
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
     h.frames(3);
-    assert!(h.app.session.doc.links.is_empty());
-    assert!(h.app.tree.occurrence_move.is_none());
+    assert!(h.app.session.doc.links.is_empty(), "undo takes back the move and then the paste");
     crate::documents::switch(&mut h.app, 0);
     assert_eq!(h.app.session.doc.features.len(), 1, "source geometry stays untouched");
 }
@@ -473,7 +574,7 @@ fn contribution_feature_copy_replaces_the_linked_design_clipboard() {
 fn contribution_native_copy_paste_events_insert_the_saved_design_in_another_tab() {
     let file = ContributionPart::new();
     let mut h = Harness::new();
-    h.app = contribution_saved_part(&file);
+    *h.app = contribution_saved_part(&file);
     h.frames(3);
     clipboard_event(&mut h, egui::Event::Copy, None);
     assert!(h.app.linked_design_clipboard.is_some());
@@ -791,6 +892,33 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     assert_eq!(app.session.doc.components.len(), 1, "the original stays as it was");
 }
 
+/// The status of a copied component names its paste keys the way the platform names them:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn copied_component_status_names_paste_keys_as_the_platform_names_them() {
+    let mut app = plain_app();
+    let at = app.run("component.create", json!({"name": "Part", "activate": false})).unwrap()["occurrence"].as_u64().unwrap();
+    select(&mut app, json!({"type": "occurrence", "path": [at]}));
+    assert!(super::copy(&mut app));
+    let said = app.status.as_ref().expect("copy reports what happened").0.clone();
+    let (paste, paste_new) = (crate::ui_kit::chord_label("Ctrl+V"), crate::ui_kit::chord_label("Ctrl+Shift+V"));
+    assert_eq!(said, format!("Copied Part:1 ({paste} pastes an instance, {paste_new} a new copy)"));
+}
+
+/// Why a copy, cut or paste can't be done is told in the interface language (#22114).
+#[test]
+fn clipboard_refusals_are_translated() {
+    let mut app = plain_app();
+    app.preferences.language = "es".into();
+    let said = |app: &crate::SolveApp| app.status.as_ref().expect("it says why").0.clone();
+    assert!(!super::copy(&mut app));
+    assert_eq!(said(&app), "Seleccione geometría de boceto, cuerpos u operaciones de la cronología para copiar");
+    assert!(!super::cut(&mut app));
+    assert_eq!(said(&app), "Seleccione componentes, cuerpos, bocetos u operaciones de la cronología para cortar");
+    assert!(!super::paste(&mut app, None));
+    assert_eq!(said(&app), "No hay nada que pegar: copie antes cuerpos u operaciones de la cronología");
+}
+
 /// Whatever was copied last is what pastes: a component copied after a body replaces it, and a
 /// body copied after that replaces the component.
 #[test]
@@ -860,6 +988,84 @@ fn paste_new_is_off_while_a_component_is_cut() {
     assert!(!find("ui.pasteNew").enabled);
 }
 
+/// Paste New from a parent component's menu keeps face-attached sketches in a copied child.
+#[test]
+fn paste_new_into_selected_parent_keeps_child_face_attachment() {
+    use crate::context_menu::{Target, items, run_item};
+
+    let mut app = plain_app();
+    let parent = app.run("component.create", json!({"name":"Component1"})).unwrap();
+    let parent_component = parent["component"].as_u64().unwrap();
+    let parent_occurrence = parent["occurrence"].as_u64().unwrap();
+    let child = app.run("component.create", json!({"name":"Component2"})).unwrap();
+    let child_component = child["component"].as_u64().unwrap();
+    let child_occurrence = child["occurrence"].as_u64().unwrap();
+
+    app.run("sketch.create", json!({"plane":"XY","name":"Sketch1"})).unwrap();
+    app.run("sketch.circle.center", json!({"center":[0,0],"diameter":32})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Sketch1","distance":10,"operation":"new_body","body_name":"Disc"})).unwrap();
+    let source_path = vec![parent_occurrence, child_occurrence];
+    let placed = app.session.placed_document();
+    let body_name = placed.body_frames_with_source(&app.session.model.state()).into_iter().find(|(_, _, _, path, _)| path == &source_path).unwrap().0;
+    let world = app.session.world_state().unwrap();
+    let body = world.body(&body_name).unwrap();
+    let face = body
+        .body
+        .faces(0.01)
+        .unwrap()
+        .into_iter()
+        .find(|face| body.body.face_plane(face.index).is_some_and(|plane| plane.normal().dot(solidcore_record::Vec3::Z) > 0.999))
+        .unwrap();
+    let uncut_volume = app.run("inspect.measure", json!({"bodies":[body_name]})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    app.run("sketch.create", json!({"plane":{"body":body_name,"face":face.centroid,"index":face.index,"path":source_path},"name":"Sketch2"}))
+        .unwrap();
+    app.run("sketch.circle.center", json!({"center":[0,0],"diameter":16})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Sketch2","distance":-10,"operation":"cut","targets":["Disc"]})).unwrap();
+    let cut_volume = app.run("inspect.measure", json!({"bodies":[body_name]})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(cut_volume < uncut_volume, "the face-attached sketch must cut Disc: {cut_volume} >= {uncut_volume}");
+
+    select(&mut app, json!({"type":"occurrence","path":source_path}));
+    assert!(super::copy(&mut app));
+    assert!(super::paste_into(&mut app, None, false, Some((parent_component, vec![parent_occurrence]))));
+    select(&mut app, json!({"type":"occurrence","path":[parent_occurrence,child_occurrence]}));
+    assert!(super::copy(&mut app));
+    select(&mut app, json!({"type":"occurrence","path":[parent_occurrence]}));
+    assert_eq!(app.session.active_component, child_component);
+    let paste_new = items(&app, &Target::Occurrence { path: vec![parent_occurrence] }).into_iter().find(|item| item.id == "ui.pasteNew").unwrap();
+    assert!(paste_new.enabled);
+    run_item(&mut app, &paste_new, egui::Pos2::ZERO);
+    assert!(!app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", app.status);
+
+    let [Sel::Occurrence { path: copied_path }] = app.session.selection.as_slice() else { panic!("Paste New did not select one occurrence") };
+    assert_eq!(copied_path.first(), Some(&parent_occurrence));
+    let copied_occurrence = *copied_path.last().unwrap();
+    let copied_component = app.session.doc.occurrences.iter().find(|occurrence| occurrence.id == copied_occurrence).unwrap().component;
+    let copied_body = app
+        .session
+        .placed_document()
+        .body_frames_with_source(&app.session.model.state())
+        .into_iter()
+        .find(|(_, _, _, body_path, _)| body_path == copied_path)
+        .unwrap()
+        .0;
+    let copied_anchor = app
+        .session
+        .doc
+        .features
+        .iter()
+        .find_map(|feature| {
+            if feature.component != copied_component {
+                return None;
+            }
+            let FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. } = &feature.kind else { return None };
+            Some(anchor)
+        })
+        .expect("copied Sketch2 has no face anchor");
+    assert_eq!(copied_anchor.target.body, copied_body);
+}
+
 /// A body of a component's second placement is that component's body seen there: it isn't cut on
 /// its own (that would take it out of every placement), but it copies, and pastes where that
 /// placement shows it.
@@ -885,4 +1091,259 @@ fn a_second_placements_body_copies_but_is_not_cut() {
     let world = app.session.world_state().unwrap();
     let (there, copy) = (world.body(&seen).unwrap().mesh().bounds(), world.body("Cube (2)").expect("the copy").mesh().bounds());
     assert!(there.min.dist(copy.min) < 1e-6 && there.max.dist(copy.max) < 1e-6, "{there:?} vs {copy:?}");
+}
+
+/// #26078: a control request between painted frames runs `SolveApp::logic` inside
+/// `egui::Context::run_logic`, which leaves the last painted pass's `InputState` in place.
+/// One Ctrl+Shift+V (Paste New) of a part inside a linked subassembly must paste once even when
+/// followed by many logic-only passes, and a subsequent painted Ctrl+Shift+V must still paste.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn paste_new_from_linked_subassembly_does_not_replay_across_logic_passes() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-paste-new-logic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("part.sc");
+    let sub_path = dir.join("subassembly.sc");
+
+    // Build and save a linked subassembly containing a child part with a box body.
+    let mut part = plain_app();
+    part.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    part.run("file.save", json!({"path": part_path.to_string_lossy()})).unwrap();
+    let mut sub = plain_app();
+    sub.run("component.insert_design", json!({"path": part_path.to_string_lossy(), "name": "SubPart"})).unwrap();
+    sub.run("file.save", json!({"path": sub_path.to_string_lossy()})).unwrap();
+
+    for use_paste_event in [false, true] {
+        let mut h = Harness::new();
+        crate::install_logic_input_guard(&h.ctx);
+        let inserted =
+            h.app.run("component.insert_design", json!({"path": sub_path.to_string_lossy(), "name": "LinkedSub", "structure": true})).unwrap();
+        let sub_occ = inserted["occurrence"].as_u64().unwrap();
+        let sub_comp = inserted["component"].as_u64().unwrap();
+        let child_occ = h
+            .app
+            .session
+            .doc
+            .occurrences
+            .iter()
+            .find(|occ| occ.parent == sub_comp)
+            .expect("linked subassembly must contain its child part occurrence")
+            .id;
+
+        // Copy the part inside the linked subassembly via Ctrl+C in a painted pass.
+        select(&mut h.app, json!({"type": "occurrence", "path": [sub_occ, child_occ]}));
+        h.frames(1);
+        let copy_events = if use_paste_event {
+            vec![egui::Event::Copy]
+        } else {
+            vec![egui::Event::Key { key: egui::Key::C, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]
+        };
+        h.ctx
+            .run_ui(egui::RawInput { events: copy_events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        for _ in 0..5 {
+            let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        }
+
+        // Switch to the top component and trigger Paste New (Ctrl+Shift+V) in one painted pass.
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        let components_before = h.app.session.doc.components.len();
+        let occurrences_before = h.app.session.doc.occurrences.len();
+        let undo_before = h.app.session.undo.len();
+
+        let paste_new_events = if use_paste_event {
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT), egui::Event::Paste("SubPart:1".into())]
+        } else {
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                },
+            ]
+        };
+        h.ctx
+            .run_ui(egui::RawInput { events: paste_new_events.clone(), ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        assert_eq!(h.app.session.doc.components.len(), components_before + 1, "one painted Paste New makes one copy (paste_event={use_paste_event})");
+        assert_eq!(h.app.session.doc.occurrences.len(), occurrences_before + 1);
+        let undo_after_first = h.app.session.undo.len();
+        assert!(undo_after_first > undo_before);
+
+        // Many logic-only passes (as an AI agent's control requests trigger) must not paste again.
+        for _ in 0..25 {
+            let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        }
+        assert_eq!(
+            h.app.session.doc.components.len(),
+            components_before + 1,
+            "logic-only passes must not replay Ctrl+Shift+V (paste_event={use_paste_event})"
+        );
+        assert_eq!(h.app.session.doc.occurrences.len(), occurrences_before + 1);
+        assert_eq!(h.app.session.undo.len(), undo_after_first);
+        assert!(h.ctx.input(|i| i.events.is_empty() && i.raw.events.is_empty() && i.raw.dropped_files.is_empty()));
+
+        // A second genuine painted frame with Ctrl+Shift+V still pastes a second copy.
+        h.ctx
+            .run_ui(egui::RawInput { events: paste_new_events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        assert_eq!(
+            h.app.session.doc.components.len(),
+            components_before + 2,
+            "a later painted Paste New still works (paste_event={use_paste_event})"
+        );
+        for _ in 0..10 {
+            let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        }
+        assert_eq!(h.app.session.doc.components.len(), components_before + 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #26078: shortcuts (like Undo) and dropped files read on a painted pass must not replay during
+/// logic-only passes, while clipboard text queued for flush still goes out on a logic pass.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-logic-input-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dropped_path = dir.join("dropped.sc");
+    let mut seed = plain_app();
+    seed.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Seed"})).unwrap();
+    seed.run("file.save", json!({"path": dropped_path.to_string_lossy()})).unwrap();
+
+    let mut h = Harness::new();
+    crate::install_logic_input_guard(&h.ctx);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box2"})).unwrap();
+    assert_eq!(h.app.session.doc.features.len(), 2);
+
+    // One painted Ctrl+Z undoes Box2 once; subsequent logic passes must not undo Box1.
+    let undo_event = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    h.ctx
+        .run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND), undo_event], ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    for _ in 0..10 {
+        let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+    }
+    assert_eq!(h.app.session.doc.features.len(), 1, "logic-only passes must not replay Ctrl+Z");
+
+    // Queued clipboard text still flushes during a logic-only pass.
+    super::leave_text(&mut h.app, "from-logic-pass".into());
+    let logic_out = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+    assert!(
+        logic_out.platform_output.commands.contains(&egui::OutputCommand::CopyText("from-logic-pass".into())),
+        "a logic pass must still flush pending clipboard text"
+    );
+
+    // A dropped file is consumed once on its painted pass and not replayed on logic passes.
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+    let dropped = std::sync::Arc::new(Dropped(dropped_path.clone()));
+    h.ctx
+        .run_ui(egui::RawInput { dropped_files: vec![dropped], ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+        })
+        .drop_without_applying_deltas();
+    assert!(h.ctx.input(|i| i.raw.dropped_files.is_empty()), "dropped_files must be cleared once logic reads them");
+    let docs_after_drop = h.app.docs.count();
+    for _ in 0..10 {
+        let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+    }
+    assert_eq!(h.app.docs.count(), docs_after_drop, "logic-only passes must not reopen dropped files");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
+    let (mut h, _) = rectangle();
+    crate::install_logic_input_guard(&h.ctx);
+    assert!(super::copy(&mut h.app));
+    h.app.run("select.clear", json!({})).unwrap();
+    assert!(h.app.session.active_sketch.is_some());
+
+    let press = |h: &mut Harness, time: f64, events: Vec<egui::Event>| {
+        h.ctx
+            .run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+    };
+    let esc = vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+    ];
+    let paste = vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND },
+    ];
+
+    // Escape, then Ctrl+V, then Escape across separate frames within 0.4s must not finish sketch.
+    press(&mut h, 10.0, esc.clone());
+    assert!(h.app.last_escape.is_some());
+    press(&mut h, 10.1, paste.clone());
+    assert!(h.app.last_escape.is_none(), "handled Ctrl+V must reset last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 10.2, esc.clone());
+    assert!(h.app.session.active_sketch.is_some(), "Ctrl+V between two Escapes must not finish the sketch");
+
+    // Batched in one pass: Escape followed by Ctrl+V must reset last_escape AFTER Escape so a
+    // following Escape within 0.4s does not finish the sketch.
+    let mut esc_then_paste = esc.clone();
+    esc_then_paste.extend(paste.clone());
+    press(&mut h, 12.0, esc_then_paste);
+    assert!(h.app.last_escape.is_none(), "Ctrl+V after Escape in the same pass must reset last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 12.1, esc.clone());
+    assert!(h.app.session.active_sketch.is_some(), "Escape after batched [Escape, Ctrl+V] must not finish the sketch");
+
+    // Batched in one pass: Escape, Ctrl+V, Escape all in one pass must not finish the sketch.
+    let mut esc_paste_esc = esc.clone();
+    esc_paste_esc.extend(paste.clone());
+    esc_paste_esc.extend(esc.clone());
+    press(&mut h, 14.0, esc_paste_esc);
+    assert!(h.app.session.active_sketch.is_some(), "[Escape, Ctrl+V, Escape] in one pass must not finish the sketch");
+
+    // Batched in one pass: Ctrl+V BEFORE Escape keeps Escape's timestamp so a following Escape
+    // within 0.4s still finishes the sketch.
+    let mut paste_then_esc = paste;
+    paste_then_esc.extend(esc.clone());
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 16.0, paste_then_esc);
+    assert!(h.app.last_escape.is_some(), "Escape after Ctrl+V in the same pass must keep last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 16.1, esc);
+    assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes after Ctrl+V must finish the sketch");
 }

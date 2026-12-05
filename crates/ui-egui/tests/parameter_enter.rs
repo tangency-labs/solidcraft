@@ -1,7 +1,7 @@
 //! Enter submits only the focused Parameters editor row.
 use egui::{Event, Key, Modifiers};
 use serde_json::json;
-use solidcraft_ui_egui::scenario::Harness;
+use solidcraft_ui_egui::scenario::{self, Harness};
 
 fn open() -> Harness {
     open_in_units("mm")
@@ -39,7 +39,7 @@ fn parameter_enter_adds_once_and_focuses_next_name() {
     enter(&mut h, false);
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert!(h.app.params.as_ref().unwrap().new_name.is_empty());
-    assert!(h.app.params.as_ref().unwrap().error.is_none());
+    assert!(h.app.params.as_ref().unwrap().banner().is_none());
     let saved = h.app.session.doc.to_json();
     enter(&mut h, true);
     assert_eq!(h.app.session.doc.to_json(), saved);
@@ -73,12 +73,12 @@ fn parameter_enter_invalid_preserves_draft_and_other_rows() {
     let d = h.app.params.as_ref().unwrap();
     assert_eq!(d.new_name, "bad");
     assert_eq!(d.new_expr, "missing + 1 mm");
-    assert!(d.error.is_some());
+    assert!(d.banner().is_some());
     fill(&mut h, "name", "existing");
     fill(&mut h, "expression", "15 mm");
     enter(&mut h, false);
     assert_eq!(h.app.session.doc.to_json(), saved);
-    assert!(h.app.params.as_ref().unwrap().error.is_some());
+    assert!(h.app.params.as_ref().unwrap().banner().is_some());
 }
 #[test]
 fn parameter_enter_edits_expression_without_adding_draft() {
@@ -93,7 +93,7 @@ fn parameter_enter_edits_expression_without_adding_draft() {
     enter(&mut h, false);
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert_eq!(h.app.params.as_ref().unwrap().new_name, "unsubmitted");
-    assert!(h.app.params.as_ref().unwrap().error.is_none(), "Enter in the existing row never attempts the invalid draft");
+    assert!(h.app.params.as_ref().unwrap().banner().is_none(), "Enter in the existing row never attempts the invalid draft");
     let result = h.app.session.execute("parameters.list", &json!({})).unwrap();
     let ps = result["parameters"].as_array().unwrap();
     assert!(ps.iter().any(|p| p["name"] == "width" && p["expression"] == "20 mm"));
@@ -121,7 +121,7 @@ fn parameter_enter_comment_uses_selected_unit_and_unrelated_focus_does_not_submi
     h.app.params.as_mut().unwrap().new_expr = "2 cm".into();
     enter(&mut h, false);
     assert_eq!(h.app.session.undo.len(), undo);
-    assert!(h.app.params.as_ref().unwrap().error.is_none(), "unrelated Enter never attempts the pending draft");
+    assert!(h.app.params.as_ref().unwrap().banner().is_none(), "unrelated Enter never attempts the pending draft");
     h.run(&json!([{"click":{"handle":"param:new:comment"}}])).unwrap();
     enter(&mut h, false);
     let result = h.app.session.execute("parameters.list", &json!({})).unwrap();
@@ -171,7 +171,7 @@ fn invalid_parameter_name_stays_editable_after_leaving_it() {
 
 #[test]
 fn parameter_add_resets_expression_for_next_row() {
-    for (units, selected) in [("mm", 0), ("cm", 1), ("m", 2), ("in", 3), ("ft", 4)] {
+    for (units, selected) in [("mm", 0), ("cm", 1), ("m", 2), ("in", 5), ("ft", 7)] {
         let mut h = open_in_units(units);
         let d = h.app.params.as_ref().unwrap();
         assert!(d.new_expr.is_empty(), "{units}: the initial draft is blank");
@@ -186,4 +186,26 @@ fn parameter_add_resets_expression_for_next_row() {
         assert!(d.new_expr.is_empty(), "{units}: adding a parameter clears the next draft");
         assert_eq!(d.new_unit, selected, "{units}: adding preserves the selected unit");
     }
+}
+
+#[test]
+fn narrow_parameter_draft_can_save_a_unitless_count() {
+    let mut h = Harness::new();
+    h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_width"), 520.0_f32));
+    h.call("ui.start", json!({"command":"parameters.change"}));
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
+    fill(&mut h, "name", "hole_count");
+    fill(&mut h, "expression", "4");
+    assert!(scenario::rect_of("dialog:table:user:new:cell:Unit").is_none(), "the narrow table hides the Unit column");
+    h.step(&json!({"click":{"handle":"param:new:unit"}})).unwrap();
+    let first = scenario::handle_at("dialog:Unit:mm").unwrap();
+    h.call("ui.scroll", json!({"x":first.x, "y":first.y, "delta":-10000}));
+    h.frames(20);
+    h.step(&json!({"click":{"handle":"dialog:Unit:none"}})).unwrap();
+    assert!(h.app.session.doc.param("hole_count").is_none(), "choosing the unit keeps the draft open");
+    h.step(&json!({"click":{"handle":"dialog:Filter"}})).unwrap();
+    let saved = h.app.session.doc.param("hole_count").unwrap();
+    assert_eq!((saved.expr.as_str(), saved.unit.as_str()), ("4", ""));
+    assert_eq!(h.app.session.doc.eval("hole_count", solidcraft_engine::doc::expr::Kind::Unitless).unwrap(), 4.0);
 }

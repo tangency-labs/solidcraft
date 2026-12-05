@@ -2,17 +2,17 @@ use super::{Tool, polygon_outline, preview_curve};
 use crate::scenario::Harness;
 use crate::viewport::Proj;
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::render::{Camera, Mat4};
 use solidcraft_engine::sketch::Sketch;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+use solidcraft_viewport::{Camera, Mat4};
 
 fn tool(command: &str, points: &[[f64; 2]]) -> Tool {
     let mut tool = Tool::for_command(command).unwrap();
     tool.pts = points.iter().map(|p| (Vec2::new(p[0], p[1]), None)).collect();
     tool
 }
-fn spans(sk: &Sketch) -> Vec<solidcore_record::Seg2> {
+fn spans(sk: &Sketch) -> Vec<solidcraft_kernel::api::record::Seg2> {
     sk.exact_segs(0).unwrap_or_else(|| sk.segs(0))
 }
 fn projection(scale: f64) -> Proj {
@@ -20,6 +20,7 @@ fn projection(scale: f64) -> Proj {
         cam: Camera::default(),
         vp: Mat4([[scale / 700.0, 0.0, 0.0, 0.0], [0.0, scale / 450.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.5, 1.0]]),
         rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)),
+        bounds: None,
     }
 }
 fn screen_error(paths: &[Vec<Vec3>], point: Vec3, proj: &Proj, ppp: f32) -> f32 {
@@ -270,8 +271,8 @@ fn typed_small_slot_width_preview_matches_the_final_click() {
         super::place(&mut h.app, click);
         let state = h.app.session.world_state().unwrap();
         let committed = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
-        assert_eq!(committed.curves.len(), 4, "{command}: final click commits the typed width");
-        let solidcore_record::Seg2::Arc { radius, .. } = committed.segs(1)[0] else { panic!("missing slot cap") };
+        assert_eq!(committed.curves.len(), 5, "{command}: final click commits the typed width (and the middle's centre line)");
+        let solidcraft_kernel::api::record::Seg2::Arc { radius, .. } = committed.segs(1)[0] else { panic!("missing slot cap") };
         assert!((radius - 0.00005).abs() < 1e-10, "{command}: the typed width determines the cap radius");
         let mut output = ctx.run_ui(input(), |ui| {
             super::paint_preview_curve(committed.clone(), &Plane::XY, ui.painter(), &proj, egui::Stroke::new(1.5, egui::Color32::WHITE), 0);

@@ -95,7 +95,7 @@ pub(crate) fn paint(ui: &egui::Ui, rect: egui::Rect, pose: &Pose, moving: [bool;
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     let (_, at) = view(rect);
-    let (faint, accent) = (crate::theme::Tokens::get().text_dim, visuals.selection.stroke.color);
+    let (faint, accent) = (solidcraft_theme::Tokens::get().text_dim, visuals.selection.stroke.color);
     let marker = |live: bool| Stroke::new(if live { 2.5 } else { 1.5 }, if live { accent } else { faint });
     let outline = Stroke::new(1.0, faint);
     let (base_side, base_top) = (visuals.widgets.noninteractive.bg_stroke.color, visuals.widgets.inactive.bg_fill);
@@ -173,7 +173,7 @@ fn rolled(ui: &egui::Ui, site: &str, travel: [f32; 6], repaint: bool) -> ball::B
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
     ui.data_mut(|data| {
-        let ball = data.get_temp_mut_or_insert_with(ui.id().with(("sc_space_mouse_ball", site)), ball::Ball::new);
+        let ball = data.get_temp_mut_or_insert_with(ui.scope_id().with(("sc_space_mouse_ball", site)), ball::Ball::new);
         ball.roll(rate, seconds);
         *ball
     })
@@ -204,10 +204,12 @@ const CORNER: egui::Vec2 = egui::vec2(160.0, 120.0);
 
 /// Where the corner picture sits in `view`: the two left positions at its lower left, the right one
 /// at its lower right, each a margin in from the edge (the caller passes the viewport area for the
-/// Viewport positions and the whole window for Left Window). Any of `obstacles` (the History bar,
-/// the navigation bar, the agent chip) that would cover it moves it up to just above them, and it
-/// stays inside `view`.
-pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGhost, obstacles: &[egui::Rect]) -> egui::Rect {
+/// Viewport positions and the whole window for Left Window, each above the History bar). Left
+/// Viewport moves right of any of `beside` (the panels along the left, such as a Browser grown
+/// down to the bottom) that would cover it, the same margin from its edge. Any of `obstacles` (the
+/// navigation bar, the agent chip) that would cover it moves it up to just above them, then it is
+/// checked against the panels again. It stays inside `view`.
+pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGhost, obstacles: &[egui::Rect], beside: &[egui::Rect]) -> egui::Rect {
     use crate::prefs::SpaceMouseGhost;
     const MARGIN: f32 = 12.0;
     let x = match position {
@@ -215,9 +217,27 @@ pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGh
         SpaceMouseGhost::RightViewport => (view.right() - MARGIN - CORNER.x).max(view.left() + MARGIN),
     };
     let mut rect = egui::Rect::from_min_size(egui::pos2(x, view.bottom() - MARGIN - CORNER.y), CORNER);
-    for _ in 0..obstacles.len() {
+    // A move up can bring it under a panel again, and a move right under a bar: each is checked
+    // after every move. Each kind of move is counted, so this ends.
+    let (mut ups, mut rights) = (0, 0);
+    loop {
+        if position == SpaceMouseGhost::LeftViewport
+            && rights < beside.len() * (obstacles.len() + 1)
+            && let Some(panel) = beside.iter().find(|panel| panel.is_positive() && panel.intersects(rect))
+        {
+            let right = (panel.right() + MARGIN).min(view.right() - MARGIN - CORNER.x).max(view.left() + MARGIN);
+            if right > rect.left() {
+                rect = rect.translate(egui::vec2(right - rect.left(), 0.0));
+                rights += 1;
+                continue;
+            }
+        }
+        if ups >= obstacles.len() {
+            break;
+        }
         let Some(blocking) = obstacles.iter().find(|bar| bar.is_positive() && bar.intersects(rect)) else { break };
         rect = rect.translate(egui::vec2(0.0, blocking.top() - MARGIN - rect.bottom()));
+        ups += 1;
     }
     // Stacked obstacles in a short view must not push it out of the top.
     rect.translate(egui::vec2(0.0, (view.top() - rect.top()).max(0.0)))
@@ -226,8 +246,37 @@ pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGh
 /// The device in a corner of the 3D view (`rect`, from `corner_rect`), see-through so it doesn't hide the design:
 /// cap or trackball as `calibration` says, moving as the device does. A device without a
 /// calibration is read as it reports: each axis as a share of the full deflection a reading is
-/// scaled to (`FULL_SCALE`).
-pub(crate) fn corner(ui: &mut egui::Ui, rect: egui::Rect, calibration: Option<&Calibration>, raw: [i16; 6]) {
+/// scaled to (`FULL_SCALE`). The picture shows the device: each of the view's axes shows the
+/// motion that drives it (`source` and the driver's `mapping`), the way the device moves it. The
+/// user's own inversions are left to the view: they are a matter of taste, and a picture leaning
+/// against the user's hand would be worse than one that disagrees with the view.
+pub(crate) fn corner(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    calibration: Option<&Calibration>,
+    raw: [i16; 6],
+    source: [usize; 6],
+    mapping: Option<crate::space_mouse::DriverMapping>,
+) {
+    let (kind, travel, moving) = corner_reading(calibration, raw, source, mapping);
+    crate::scenario::publish_rect("space_mouse:corner", rect);
+    let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("sc_space_mouse_corner").max_rect(rect));
+    corner.set_opacity(0.6);
+    let (travel, moving) = as_gestures(travel, moving);
+    draw(&corner, "corner", rect, kind, travel, moving);
+}
+
+/// What the corner picture shows for a reading: the kind of device, how far each of the view's
+/// axes has moved, and which markers light. The axes are the view's own — pan sideways, zoom, pan
+/// up and down, orbit up and down, orbit sideways and roll — so the picture shows every motion
+/// where the view uses it. The picture shows the device, though: the inversions belong to the
+/// view, so the cap in the picture leans the way the user leans it.
+fn corner_reading(
+    calibration: Option<&Calibration>,
+    raw: [i16; 6],
+    source: [usize; 6],
+    mapping: Option<crate::space_mouse::DriverMapping>,
+) -> (Kind, [f32; 6], [bool; 6]) {
     let (kind, travel, moving) = match calibration {
         Some(calibration) => (calibration.kind, calibration.travel(raw), calibration.apply(raw).map(|value| value != 0)),
         None => {
@@ -235,11 +284,52 @@ pub(crate) fn corner(ui: &mut egui::Ui, rect: egui::Rect, calibration: Option<&C
             (Kind::ReturnToCenter, travel, travel.map(|value| value.abs() > 0.05))
         }
     };
-    let travel = still_unless_moving(kind, travel, moving);
-    crate::scenario::publish_rect("space_mouse:corner", rect);
-    let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("sc_space_mouse_corner").max_rect(rect));
-    corner.set_opacity(0.6);
-    draw(&corner, "corner", rect, kind, travel, moving);
+    let (travel, moving) = by_view_axis(travel, moving, source, mapping);
+    (kind, still_unless_moving(kind, travel, moving), moving)
+}
+
+/// The reading as the picture shows it: the rows are the device's own, each taking the motion it
+/// reads (`source`), and the driver's mapping (`mapping`) sends each row to the axis it drives in
+/// the view, so the picture shows every motion where the view uses it. The picture shows the
+/// device, so no inversion is drawn: the user's own inversions never reach the picture, and the
+/// driver's reversals are not drawn either — they are what makes the view follow the cap, and the
+/// cap is what the picture shows. An assignment that doesn't drive each motion once reads as the
+/// default, as the view does. A device with no mapping yet is read as it reports.
+fn by_view_axis(
+    travel: [f32; 6],
+    moving: [bool; 6],
+    source: [usize; 6],
+    mapping: Option<crate::space_mouse::DriverMapping>,
+) -> ([f32; 6], [bool; 6]) {
+    let source = if crate::space_mouse::drives_each_once(source) { source } else { crate::space_mouse::SAME_AXES };
+    let mapping = mapping.unwrap_or_default();
+    let mut values = [0.0; 6];
+    let mut lights = [false; 6];
+    for (row, from) in source.iter().enumerate() {
+        let Some(rule) = mapping.axes.get(row).copied() else { continue };
+        if !rule.enabled {
+            continue;
+        }
+        let Some(value) = values.get_mut(rule.output) else { continue };
+        *value = travel.get(*from).copied().unwrap_or(0.0);
+        if let Some(light) = lights.get_mut(rule.output) {
+            *light = moving.get(*from).copied().unwrap_or(false);
+        }
+    }
+    (values, lights)
+}
+
+/// The view's axes as the cap's gestures: the view pans sideways, zooms and pans up and down
+/// with the cap's slide, pull and press, and orbits up and down with the cap's tilt. The view
+/// spins sideways with the cap's twist and rolls with the cap's tilt, so the last two swap.
+fn as_gestures(travel: [f32; 6], moving: [bool; 6]) -> ([f32; 6], [bool; 6]) {
+    let mut gestures = [0.0; 6];
+    let mut lit = [false; 6];
+    for (axis, gesture) in [0usize, 1, 2, 3, 5, 4].into_iter().enumerate() {
+        gestures[gesture] = travel[axis];
+        lit[gesture] = moving[axis];
+    }
+    (gestures, lit)
 }
 
 /// A trackball's reading is a speed: within the dead zone it is noise, and rolling the picture by
@@ -291,7 +381,7 @@ pub(crate) fn demo_swing(seconds: f32) -> f32 {
 /// rest again whenever the step changes.
 pub(crate) fn demo(ui: &mut egui::Ui, step: Step, kind: Kind) {
     let now = ui.input(|i| i.time);
-    let id = egui::Id::new("sc_space_mouse_demo");
+    let id = egui::Id::unique("sc_space_mouse_demo");
     let key = (step.axis, step.positive);
     let started = ui.data_mut(|data| {
         let (shown, started) = data.get_temp_mut_or_insert_with(id, || (key, now));
@@ -397,7 +487,7 @@ pub(crate) mod ball {
         let painter = ui.painter_at(rect);
         let visuals = ui.visuals();
         let (scale, at) = view(rect);
-        let (faint, accent) = (crate::theme::Tokens::get().text_dim, visuals.selection.stroke.color);
+        let (faint, accent) = (solidcraft_theme::Tokens::get().text_dim, visuals.selection.stroke.color);
         let outline = Stroke::new(1.0, faint);
         let flat = |radius: f32, height: f32| ring(radius, height).into_iter().map(at).collect::<Vec<Pos2>>();
         let base: Vec<Pos2> = ring(BASE_RADIUS, 0.0).into_iter().chain(ring(BASE_RADIUS, BASE_HEIGHT)).map(at).collect();

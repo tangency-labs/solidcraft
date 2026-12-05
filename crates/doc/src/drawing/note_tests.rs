@@ -25,7 +25,7 @@ fn noted() -> (Drawing, [u64; 3]) {
     let a3 = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
     let mut d = Drawing::new("Noted", "en", "Sheet 1", a3, None, &BTreeSet::new(), &mut id_source).unwrap();
     let source = d.allocate_id(&mut id_source).unwrap();
-    d.sources.push(DrawingSource { id: source });
+    d.sources.push(DrawingSource { id: source, path: None });
     let (view, sheet) = (d.allocate_id(&mut id_source).unwrap(), d.sheets[0].id);
     let kind = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) };
     d.add_views([Arc::new(View {
@@ -35,13 +35,25 @@ fn noted() -> (Drawing, [u64; 3]) {
         place: ViewPlace::At([150.0, 150.0]),
         settings: ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
     })]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge }];
+    let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
     let mut added = [0; 3];
     for (anchor, id) in anchors.into_iter().zip(&mut added) {
         *id = d.allocate_id(&mut id_source).unwrap();
-        d.notes.add([Arc::new(Note { id: *id, anchor, at: [40.0, 25.0], content: text("Break all edges"), cap_mm: None })]);
+        d.notes.add([Arc::new(Note {
+            id: *id,
+            anchor,
+            at: [40.0, 25.0],
+            content: text("Break all edges"),
+            cap_mm: None,
+            align: None,
+            branches: Vec::new(),
+            hardware: None,
+        })]);
     }
     d.validate().unwrap();
     (d, added)
@@ -98,6 +110,33 @@ fn notes_save_what_they_say_and_read_back_as_saved() {
     assert!(Drawing::from_json(&older.to_string()).unwrap().notes.is_empty());
 }
 
+/// An edge branch as a file saves it.
+fn edge_branch() -> Value {
+    json!({"edge": {"body": "Bolt", "origin_feature": 4, "name": "F1:side|F2:head", "path": [3]}})
+}
+
+/// A note on a view saves its branches by name, in order, after its anchor, and reads back as saved;
+/// a note without them saves none, so an older note reads as it was.
+#[test]
+fn a_notes_branches_save_by_name_and_read_back() {
+    let (mut d, [_, on_view, on_edge]) = noted();
+    let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
+    let point =
+        ModelPoint { body: "Bolt".into(), origin_feature: 4, edges: vec!["a".into(), "b".into()], centre: false, end_of_first: None, path: vec![] };
+    let at = d.notes.index_of(on_edge).unwrap();
+    Arc::make_mut(d.notes.get_mut(at).unwrap()).branches = vec![Branch::Corner(point), Branch::Edge(edge)];
+    d.validate().unwrap();
+    let mut v = file(&d);
+    let corner = json!({"corner": {"body": "Bolt", "origin_feature": 4, "edges": ["a", "b"]}});
+    assert_eq!(note(&mut v, &ids::encode(on_edge))["branches"], json!([corner, edge_branch()]));
+    assert_eq!(note(&mut v, &ids::encode(on_view)).get("branches"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    let noted = reopened.notes.by_id(on_edge).unwrap();
+    let paths: Vec<Vec<u64>> = noted.paths().map(<[u64]>::to_vec).collect();
+    assert_eq!(paths, [vec![3], vec![], vec![3]], "the anchor's, then each branch's");
+}
+
 /// What reading refuses, on both sides of every cap.
 #[test]
 fn the_notes_rules_are_kept_on_reading() {
@@ -123,6 +162,17 @@ fn the_notes_rules_are_kept_on_reading() {
         assert_eq!(content(json!([{"field": {"source": source, "key": "x"}}])), rule(&on_view, reads), "{source}");
     }
     assert_eq!(content(json!([{"text": "Sheet "}, {"field": {"source": "sheet", "key": "number"}}])), "read");
+    // A field its source doesn't have is refused when given, never on opening: the note opens.
+    assert_eq!(content(json!([{"field": {"source": "component", "key": "weight"}}])), "read");
+    // Branches: only on a view, 16 leaders in all, the anchor's included, each keeping a reference's rules.
+    let branches = |id: &str, n: usize| refused(&d, |v| note(v, id)["branches"] = json!(vec![edge_branch(); n]));
+    let most = "a note has at most 16 leaders, its anchor's included";
+    assert_eq!(branches(&on_sheet, 1), rule(&on_sheet, "a note on a sheet has no branches: it points at no model"));
+    assert_eq!([branches(&on_edge, 15), branches(&on_edge, 16)], ["read".to_string(), rule(&on_edge, most)]);
+    assert_eq!([branches(&on_view, 16), branches(&on_view, 17)], ["read".to_string(), rule(&on_view, most)]);
+    let unnamed = json!([{"edge": {"body": "", "origin_feature": 4, "name": "e", "path": []}}]);
+    assert_eq!(refused(&d, |v| note(v, &on_view)["branches"] = unnamed), rule(&on_view, names));
+    assert!(refused(&d, |v| note(v, &on_view)["branches"] = json!([{"face": {}}])).starts_with("damaged drawing: "));
     // Its place and height are on paper.
     let paper = rule(&on_sheet, "its place is at most 5000 mm on paper");
     let at = |at: [f64; 2]| refused(&d, |v| note(v, &on_sheet)["at"] = json!(at));
@@ -185,9 +235,23 @@ fn an_anchor_moves_to_a_view() {
     let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
     assert_eq!(Anchor::Sheet(1).on_view(9), Anchor::Sheet(1));
     assert_eq!(Anchor::View(1).on_view(9), Anchor::View(9));
-    assert_eq!(Anchor::Edge { view: 1, edge: edge.clone() }.on_view(9), Anchor::Edge { view: 9, edge });
+    assert_eq!(Anchor::Edge { view: 1, edge: edge.clone(), along: None }.on_view(9), Anchor::Edge { view: 9, edge, along: None });
     assert_eq!(Anchor::Sheet(1).view(), None);
     assert_eq!(Anchor::View(2).view(), Some(2));
+}
+
+/// A note is on its own sheet, or on its view's; a view the drawing doesn't have is on none.
+#[test]
+fn a_note_is_on_its_sheet_or_its_views() {
+    let (mut d, _) = noted();
+    let (sheet, view) = (d.sheets[0].id, d.views[0].id);
+    let mut id_source = IdSource::seeded(SEED + 1);
+    let second = d.allocate_id(&mut id_source).unwrap();
+    d.sheets.insert(0, Arc::new(crate::drawing::Sheet { id: second, name: "Sheet 0".into(), ..(*d.sheets[0]).clone() }));
+    let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
+    let anchors = [Anchor::Sheet(second), Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
+    assert_eq!(anchors.map(|anchor| d.sheet_of(&anchor)), [Some(0), Some(1), Some(1), Some(1)]);
+    assert_eq!([Anchor::Sheet(99), Anchor::View(99)].map(|anchor| d.sheet_of(&anchor)), [None, None]);
 }
 
 /// Seeded mutations of a noted drawing's file never panic, and whatever reads again keeps the rules.
@@ -209,4 +273,27 @@ fn mutated_note_files_read_or_are_refused() {
             assert_eq!(Drawing::from_json(&read.to_json().unwrap()).unwrap(), read, "seed {seed}");
         }
     }
+}
+
+/// A note's alignment saves as `left`, `centre` or `right` and reads back; a note with none saves none,
+/// and a note saved without one has none, as before alignments, so an older drawing is the same bytes again.
+#[test]
+fn a_notes_alignment_saves_and_an_older_note_has_none() {
+    let (mut d, [on_sheet, on_view, on_edge]) = noted();
+    for (id, align) in [(on_sheet, Some(HAlign::Left)), (on_view, Some(HAlign::Right))] {
+        let at = d.notes.index_of(id).unwrap();
+        Arc::make_mut(d.notes.get_mut(at).unwrap()).align = align;
+    }
+    let mut v = file(&d);
+    assert_eq!(note(&mut v, &ids::encode(on_sheet))["align"], json!("left"));
+    assert_eq!(note(&mut v, &ids::encode(on_view))["align"], json!("right"));
+    assert_eq!(note(&mut v, &ids::encode(on_edge)).get("align"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.notes.by_id(on_edge).unwrap().align, None);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    note(&mut v, &ids::encode(on_sheet))["align"] = json!("centre");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().notes.by_id(on_sheet).unwrap().align, Some(HAlign::Centre));
+    note(&mut v, &ids::encode(on_sheet))["align"] = json!("middle");
+    assert!(Drawing::from_json(&v.to_string()).is_err());
 }

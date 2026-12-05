@@ -1,8 +1,98 @@
 //! Headless test fixtures. Callers retain frame counts, input and command parameters.
 use crate::{Services, SolveApp, scenario::Harness};
-use egui::{Event, FullOutput, RawInput, Shape, Ui};
 use serde_json::{Value, json};
 use solidcraft_engine::{Sel, Session};
+
+// The generic frame and event helpers are the kit's; SolidCraft's tests use them under these names.
+pub(crate) use crate::ui_kit::test_support::{each_shape, key, pointer, raw_frame as frame, text_shapes};
+
+/// What SolidCraft installs into the shared crates before its first frame: its catalogs, its
+/// icons, its tab table, its navigation slots and its built-in themes. A test that reads theme files or draws icons without an app or a
+/// test context ([`crate::fonts::test_context`]) calls it first.
+/// The UI kit crate's sources (`crates/ui-kit/src`), which SolidCraft's source guards read beside
+/// its own.
+pub(crate) fn kit_src() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui-kit/src")
+}
+
+/// The kit's components and their tests, as paths in [`kit_src`]. The source guards hold them to
+/// the rules of SolidCraft's own UI code (they are drawn from the kit's controls), not to the
+/// kit's.
+pub(crate) const KIT_COMPONENTS: &[&str] = &[
+    "app_bar.rs",
+    "app_bar_tests.rs",
+    "blur.rs",
+    "blur.wgsl",
+    "blur_native.rs",
+    "frame.rs",
+    "history_bar.rs",
+    "history_bar_tests.rs",
+    "nav_bar.rs",
+    "nav_bar_layout.rs",
+    "nav_bar_tests.rs",
+    "navigation_bar.rs",
+    "panel_runtime",
+    "prefs_window.rs",
+    "prefs_window_tests.rs",
+    "ribbon.rs",
+    "ribbon_tests.rs",
+    "start_page.rs",
+    "theme_files.rs",
+    "theme_options.rs",
+    "view_compass.rs",
+    "window_chrome",
+    "window_chrome.rs",
+];
+
+/// Whether `path` (under [`kit_src`]) is kit code proper rather than one of its components.
+pub(crate) fn in_kit(path: &std::path::Path) -> bool {
+    path.strip_prefix(kit_src()).is_ok_and(|relative| !KIT_COMPONENTS.iter().any(|component| relative.starts_with(component)))
+}
+
+/// Every file of the kit crate's sources with the name the source guards give it: `ui_kit/<path>`
+/// for kit code, the bare path for a component (the names they had in `ui-egui`).
+pub(crate) fn kit_files() -> Vec<(std::path::PathBuf, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { walk(&path, out) } else { out.push(path) }
+        }
+    }
+    let root = kit_src();
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            let relative = if relative == "lib.rs" { "mod.rs".to_string() } else { relative };
+            let name = if in_kit(&path) { format!("ui_kit/{relative}") } else { relative };
+            (path, name)
+        })
+        .collect()
+}
+
+/// The file a source guard names (`ui_kit/<path>`, a component, or a SolidCraft file).
+pub(crate) fn guard_file(name: &str) -> std::path::PathBuf {
+    if let Some(kit) = name.strip_prefix("ui_kit/") {
+        return kit_src().join(if kit == "mod.rs" { "lib.rs" } else { kit });
+    }
+    if KIT_COMPONENTS.iter().any(|component| name.starts_with(component)) {
+        let kit_path = kit_src().join(name);
+        if kit_path.exists() {
+            return kit_path;
+        }
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name)
+}
+
+pub(crate) fn host_data() {
+    crate::i18n::install();
+    solidcraft_look::install_tables();
+    crate::workspace::install_tabs();
+    crate::navigation_slots::install();
+}
 
 pub(crate) fn app_with_script(script: Value) -> SolveApp {
     let mut session = Session::default();
@@ -67,33 +157,91 @@ pub(crate) fn selected_text(text: &str, at: [i32; 2]) -> (Harness, String, Strin
     (h, link, curve)
 }
 
-/// A frame without a renderer. Preserve all caller-supplied timing and viewport options.
-pub(crate) fn frame(ctx: &egui::Context, input: RawInput, add: impl FnMut(&mut Ui)) -> FullOutput {
-    let mut output = ctx.run_ui(input, add);
-    output.textures_delta.clear();
-    output
+/// SolidCraft's two-colour built-in themes (1-bit and 1-bit Dark): pure black and white, so a few
+/// looks other themes tell apart by colour are told apart by text or shape instead.
+pub(crate) fn is_two_colour(id: &str) -> bool {
+    matches!(id, "1-bit" | "1-bit-dark")
 }
 
-pub(crate) fn pointer(pos: egui::Pos2, pressed: bool) -> Vec<Event> {
-    vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]
+/// A theme file with per-tab tables for SolidCraft's tabs (`tests/fixtures/theme-tabs.json`).
+pub(crate) fn tab_fixture(base: &str) -> crate::theme_files::ThemeFile {
+    let catalog: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/theme-tabs.json")).unwrap();
+    crate::theme_files::from_value(&catalog[base]).unwrap()
 }
 
-pub(crate) fn key(key: egui::Key) -> Vec<Event> {
-    vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]
+/// What lights up with the pointer at `p` ([`crate::viewport::follow_pointer_without_frame`]
+/// compares it).
+pub(crate) fn lit(h: &Harness, p: egui::Pos2) -> String {
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("the viewport was laid out"));
+    crate::viewport::hover_drawn(&crate::viewport::candidate(&h.app, &crate::viewport::pick(&h.app, &proj, p)).map(|(hit, _)| hit))
 }
 
-/// Top-level text shapes only, in their original paint order.
-pub(crate) fn text_shapes(output: &FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
-    output.shapes.iter().filter_map(|clipped| match &clipped.shape {
-        Shape::Text(text) => Some(text),
-        _ => None,
-    })
+/// Points around `at`, from 10 to 160 screen points away, that light up what `at` does and that
+/// `skip` leaves.
+pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::Pos2) -> bool) -> Vec<egui::Pos2> {
+    let want = lit(h, at);
+    (10..=160)
+        .step_by(6)
+        .flat_map(|r| (0..24).map(move |k| at + egui::Vec2::angled(k as f32 * std::f32::consts::TAU / 24.0) * r as f32))
+        .filter(|p| !skip(*p) && lit(h, *p) == want)
+        .collect()
 }
 
-/// Every leaf of a shape list, in paint order.
-pub(crate) fn each_shape(shape: &Shape, visit: &mut impl FnMut(&Shape)) {
-    match shape {
-        Shape::Vec(shapes) => shapes.iter().for_each(|shape| each_shape(shape, visit)),
-        shape => visit(shape),
+thread_local! {
+    /// How far [`skip_wall_clock`] moved this test's wall clock on.
+    static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
+/// loaded that `ms` go by between two frames.
+pub(crate) fn skip_wall_clock(ms: f64) {
+    WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).
+pub(crate) fn wall_clock_skipped_ms() -> f64 {
+    WALL_CLOCK_SKIPPED_MS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The status clock of the scenario harness running on this test's thread, in ms.
+    static HARNESS_STATUS_CLOCK_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the harness's status clock, which an app without its own ([`crate::SolveApp::status_clock_ms`]
+/// is `None` until its first frame) ages its status message on.
+pub(crate) fn set_harness_status_clock(ms: f64) {
+    HARNESS_STATUS_CLOCK_MS.with(|c| c.set(Some(ms)));
+}
+
+/// The harness's status clock on this thread, if a harness has run.
+pub(crate) fn harness_status_clock() -> Option<f64> {
+    HARNESS_STATUS_CLOCK_MS.with(std::cell::Cell::get)
+}
+
+/// Save the complete native panel, including its feature footer, for requested visual evidence.
+pub(crate) fn capture_tool_panel(app: &mut SolveApp, path: std::ffi::OsString) {
+    capture_tool_panel_with_card(app, path, None);
+}
+
+pub(crate) fn capture_tool_panel_with_card(app: &mut SolveApp, path: std::ffi::OsString, open_card: Option<&str>) {
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 3200.0));
+    let mut textures = Default::default();
+    for index in 0..7 {
+        let mut events = Vec::new();
+        if let Some(title) = open_card.filter(|_| matches!(index, 3 | 4)) {
+            let pos = crate::scenario::handle_at(&format!("dialog:card_header:{title}")).unwrap();
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: index == 3, modifiers: Default::default() });
+        } else if index == 5 {
+            events.push(egui::Event::PointerGone);
+        }
+        let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| crate::dialogs::show(app, ui.ctx()));
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        if index == 6 {
+            let rect = crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            crate::ui_kit::test_raster(&ctx, frame.shapes, frame.pixels_per_point, rect.expand(5.0), &textures).save(&path).unwrap();
+        }
     }
 }

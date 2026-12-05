@@ -18,30 +18,7 @@ const CORNER: f64 = 0.35;
 /// Samples per profile segment where a closed sweep checks that its last section lands on its first.
 const SEG_SAMPLES: usize = 12;
 
-/// How the profile turns as it follows a sweep path.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum SweepOrientation {
-    /// Square to the path, turned along it by a rotation-minimising frame.
-    #[default]
-    Perpendicular,
-    /// As drawn: the profile only moves along the path, never turning.
-    Parallel,
-    /// Square to the path, its turn about the path fixed by a direction: the direction's
-    /// projection onto the profile's plane stays where it was at the start.
-    Direction(Vec3),
-}
-
-/// How guide rails reshape the profile at each station.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RailFit {
-    /// The profile grows or shrinks evenly with its distance across to the rail (between the
-    /// two rails).
-    #[default]
-    Scale,
-    /// The profile stretches only across to the rail (between the rails), keeping its size the
-    /// other way.
-    Stretch,
-}
+pub use solidcraft_kernel_api::{RailFit, SweepOrientation};
 
 /// Sweep options beyond following the path. `twist` turns the profile about the path by that
 /// many radians over the path's length (right hand about the direction of travel, in proportion
@@ -225,9 +202,25 @@ fn frames_toward(tangents: &[Vec3], d: Vec3) -> Result<Vec<[Vec3; 3]>> {
 /// Kept as drawn (parallel), the profile flattens to nothing where the path runs along its
 /// plane: the path, by its directions of travel `tangents` (the first leaving the profile), has to
 /// cross the plane at 5 degrees or more all the way.
-pub(crate) fn crossing_check(plane: &Plane, tangents: &[Vec3]) -> Result<()> {
+///
+/// With `turning` (any orientation but parallel) the profile is instead carried by motions that
+/// take the path's direction where it starts onto its direction farther along, so the angle
+/// between its plane and the path stays what it is at the start. `tangents` is then the start
+/// direction alone, and a profile the path starts in (the caller's test) whose plane holds it
+/// (to 1e-6 rad) lies along the path everywhere and sweeps no volume, for example a circle drawn on XZ swept round a coil's end
+/// section, a circle in XZ.
+pub(crate) fn crossing_check(plane: &Plane, tangents: &[Vec3], turning: bool) -> Result<()> {
     let n = plane.normal().normalized().ok_or_else(|| KernelError::Invalid("sweep frame".into()))?;
     let t0 = *tangents.first().ok_or_else(|| KernelError::Invalid("sweep path".into()))?;
+    if turning {
+        let t = t0.normalized().ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?;
+        if n.dot(t).abs() < 1e-6 {
+            return Err(KernelError::Invalid(
+                "the profile lies along the path where the sweep starts (its plane holds the path's direction there), so carried along the path it would sweep no volume: draw the profile across the path".into(),
+            ));
+        }
+        return Ok(());
+    }
     let axis = if n.dot(t0) < 0.0 { n * -1.0 } else { n };
     if tangents.iter().any(|t| t.dot(axis) < 5f64.to_radians().sin()) {
         return Err(KernelError::Invalid(
@@ -238,7 +231,7 @@ pub(crate) fn crossing_check(plane: &Plane, tangents: &[Vec3]) -> Result<()> {
 }
 
 /// Stations shaped by sweep options: each maps a world vector at the first station to its image
-/// at its own (twisted and scaled about the profile's normal through the first station, then
+/// at its own (twisted and scaled about the path's start tangent through the first station, then
 /// turned by the orientation's frames), optionally stretched across a corner (mitre). Twist and
 /// scale grow with the length run along `pts`.
 pub(crate) fn controlled_stations(
@@ -259,11 +252,12 @@ pub(crate) fn controlled_stations(
         SweepOrientation::Direction(d) => frames_toward(tangents, d)?,
     };
     let f0 = *f.first().ok_or_else(bad)?;
-    // Twist and scale act about the profile's normal, pointing the way the path leaves it.
-    let n = plane.normal().normalized().ok_or_else(|| KernelError::Invalid("sweep frame".into()))?;
-    let axis = if n.dot(t0) < 0.0 { n * -1.0 } else { n };
+    // Twist and scale act about the path where it leaves the profile (its start tangent): the
+    // same axis whatever plane the profile was drawn on (solidcraft#12337). Where the profile is
+    // square to the path this is its normal, pointing the way the path leaves it.
+    let axis = t0.normalized().ok_or_else(|| KernelError::Invalid("sweep frame".into()))?;
     if ctl.orientation == SweepOrientation::Parallel {
-        crossing_check(plane, tangents)?;
+        crossing_check(plane, tangents, false)?;
     }
     let mut run = Vec::with_capacity(pts.len());
     let mut total = 0.0;
@@ -592,6 +586,31 @@ mod tests {
         assert!(end.iter().any(|a| (a - (FRAC_PI_4 + twist)).abs() < 0.2f64.to_radians()), "{end:?}");
         // One wall per side and two caps, as an untwisted sweep.
         assert_eq!(b.faces(0.01).unwrap().len(), 6);
+    }
+
+    /// The twist turns the profile about the path, whichever plane it was drawn on
+    /// (solidcraft#12337): a line along Y swept 40 along X with a quarter turn is the same
+    /// helicoid strip drawn on the XY plane (the path's plane) as on the YZ plane (square to the
+    /// path): its far end stands along Z, and its area is the strip's,
+    /// 40 ∫₀²⁰ √(1 + (kr)²) dr with k = (π/2)/40, which is 875.9.
+    #[test]
+    fn twist_turns_about_the_path_whatever_the_profiles_plane() {
+        let ctl = SweepControl { twist: FRAC_PI_2, ..SweepControl::default() };
+        let path = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(40.0, 0.0, 0.0) }];
+        let k = FRAC_PI_2 / 40.0;
+        let strip = |r: f64| 0.5 * r * (1.0 + (k * r).powi(2)).sqrt() + (k * r).asinh() / (2.0 * k);
+        let area = 40.0 * strip(20.0);
+        for (plane, line) in [
+            (Plane::XY, solidcore_record::Seg2::Line { a: Vec2::ZERO, b: Vec2::new(0.0, 20.0) }),
+            (Plane::YZ, solidcore_record::Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 0.0) }),
+        ] {
+            let sheet = crate::sweep_sheet_with(&plane, &[vec![line]], &path, &ctl).unwrap_or_else(|e| panic!("{plane:?}: {e}"));
+            let mesh = sheet.mesh(&crate::MeshTolerance::chord(0.002)).unwrap();
+            let (zmax, ymax) = mesh.positions.iter().fold((0.0f64, 0.0f64), |(z, y), p| (z.max(p.z), y.max(p.y)));
+            assert!((zmax - 20.0).abs() < 0.05 && (ymax - 20.0).abs() < 0.05, "{plane:?}: y to {ymax}, z to {zmax}");
+            let a = crate::measure(&sheet).unwrap().area;
+            assert!((a - area).abs() < 0.01 * area, "{plane:?}: area {a} vs {area}");
+        }
     }
 
     /// Parallel keeps the profile as drawn along a curved path: the volume is its area times

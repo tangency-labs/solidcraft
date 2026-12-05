@@ -1,18 +1,278 @@
 //! The Edit Canvas / Calibrate card the Browser opens for a reference image: position, size,
 //! angle, opacity and flip (live, one undo step per opening), or two points on the image and
-//! their true distance. Calibrate accepts clicks in the viewport on the image (#9108).
+//! their true distance. Calibrate accepts clicks in the viewport on the image (#9108). Straighten
+//! takes two points along an edge of the image the same way and turns the image so that edge is
+//! horizontal, vertical or at a typed angle (#11989).
 
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
-use solidcraft_engine::doc::canvas::Canvas;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::browser::panel_pos;
-use crate::theme::Tokens;
 use crate::ui_kit;
 use crate::viewport::Proj;
+use solidcraft_theme::Tokens;
+
+use solidcraft_engine::cmd::{PreparedTrace, TracePlacement};
+use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
+use std::sync::{Arc, mpsc};
+
+#[derive(Clone, Debug)]
+struct RegionMask {
+    seed: [usize; 2],
+    tolerance: f64,
+    pixels: Arc<Vec<u8>>,
+}
+
+/// Transient preview data; cloned panels share the immutable pixels and one native worker.
+#[derive(Debug, Default)]
+pub(crate) struct TracePreview {
+    source: Option<Blob>,
+    prepared: Option<Arc<PreparedTrace>>,
+    masks: Vec<RegionMask>,
+    applied: Option<u64>,
+    applied_layout: Option<u64>,
+    running: Option<(u64, u64, mpsc::Receiver<TraceResult>)>,
+    error: bool,
+    overlay: Option<TraceOverlay>,
+}
+
+#[derive(Debug)]
+struct TraceResult {
+    source: Blob,
+    prepared: Option<Arc<PreparedTrace>>,
+    masks: Vec<RegionMask>,
+    error: bool,
+}
+
+type OverlayKey = (u64, Option<usize>, Vec<egui::Color32>, usize);
+
+#[derive(Debug)]
+struct TraceOverlay {
+    key: OverlayKey,
+    version: u64,
+    size: [u32; 2],
+    rgba: Arc<Vec<u8>>,
+}
+
+thread_local! {
+    static TRACE_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn region_colors(count: usize, active: Option<usize>) -> Vec<egui::Color32> {
+    let t = Tokens::get();
+    let palette = [t.sketch_accent, t.surface_accent, t.mesh_accent, t.form_accent, t.render_accent];
+    (0..count)
+        .map(|i| {
+            let color = palette.get(i % palette.len()).copied().unwrap_or(t.accent);
+            color.gamma_multiply(if Some(i) == active { 0.65 } else { 0.35 })
+        })
+        .collect()
+}
+
+fn trace_frame(app: &SolveApp, c: &Canvas) -> Option<[Vec2; 4]> {
+    c.anchor.as_ref().and_then(|a| app.session.doc.canvas_anchor_frame(c, a, &app.session.model.state()).ok())
+}
+
+fn preview_key(c: &Canvas, frame: Option<[Vec2; 4]>, regions: &[([f64; 2], f64)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    c.bytes().as_ptr().hash(&mut h);
+    c.bytes().len().hash(&mut h);
+    c.flip.hash(&mut h);
+    for v in [c.center.x, c.center.y, c.width, c.angle] {
+        v.to_bits().hash(&mut h);
+    }
+    for p in frame.into_iter().flatten() {
+        p.x.to_bits().hash(&mut h);
+        p.y.to_bits().hash(&mut h);
+    }
+    for (p, t) in regions {
+        p[0].to_bits().hash(&mut h);
+        p[1].to_bits().hash(&mut h);
+        t.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn compute_trace(
+    c: Canvas,
+    frame: Option<[Vec2; 4]>,
+    regions: Vec<([f64; 2], f64)>,
+    prepared: Option<Arc<PreparedTrace>>,
+    old: Vec<RegionMask>,
+) -> TraceResult {
+    let prepared = prepared.or_else(|| PreparedTrace::new(c.bytes()).map(Arc::new));
+    let mut result = TraceResult { source: c.data.clone(), prepared, masks: Vec::new(), error: false };
+    let Some(image) = result.prepared.as_ref() else {
+        result.error = true;
+        return result;
+    };
+    let placement = TracePlacement::new(&c, frame, image.dimensions());
+    for (point, tolerance) in regions {
+        let Some(seed) = placement.pixel(Vec2::new(point[0], point[1])) else {
+            result.error = true;
+            return result;
+        };
+        let mask = old.iter().find(|m| m.seed == seed && m.tolerance == tolerance).cloned().unwrap_or_else(|| RegionMask {
+            seed,
+            tolerance,
+            pixels: Arc::new(image.mask(seed, tolerance).into_iter().map(|v| u8::from(v > 0.5)).collect()),
+        });
+        result.masks.push(mask);
+    }
+    result
+}
+
+fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::CanvasPanel, c: &Canvas) {
+    let regions: Vec<_> = panel.points.iter().zip(&panel.trace_tolerances).map(|(p, t)| (*p, *t)).collect();
+    let frame = trace_frame(app, c);
+    let key = preview_key(c, frame, &regions);
+    let layout = preview_key(c, frame, &regions.iter().map(|(p, _)| (*p, 0.0)).collect::<Vec<_>>());
+    let Ok(mut cache) = panel.trace_preview.lock() else { return };
+    if let Some((running_key, running_layout, rx)) = cache.running.as_ref() {
+        let (running_key, running_layout) = (*running_key, *running_layout);
+        match rx.try_recv() {
+            Ok(result) => {
+                cache.running = None;
+                cache.source = Some(result.source);
+                cache.prepared = result.prepared;
+                cache.masks = result.masks;
+                cache.error = result.error;
+                cache.applied = Some(running_key);
+                cache.applied_layout = Some(running_layout);
+                cache.overlay = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                cache.running = None;
+                cache.error = true;
+                cache.applied = Some(running_key);
+                cache.applied_layout = Some(running_layout);
+                cache.overlay = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    if cache.applied == Some(key) || cache.running.is_some() {
+        if cache.running.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        return;
+    }
+    let same_source = cache.source.as_ref().is_some_and(|b| std::ptr::eq(b.as_bytes(), c.bytes()));
+    let prepared = same_source.then(|| cache.prepared.clone()).flatten();
+    let masks = if same_source { cache.masks.clone() } else { Vec::new() };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = mpsc::channel();
+        let worker_ctx = ctx.clone();
+        let canvas = c.clone();
+        match std::thread::Builder::new().name("canvas-region-preview".into()).spawn(move || {
+            let _ = tx.send(compute_trace(canvas, frame, regions, prepared, masks));
+            worker_ctx.request_repaint();
+        }) {
+            Ok(_) => cache.running = Some((key, layout, rx)),
+            Err(_) => {
+                cache.error = true;
+                cache.applied = Some(key);
+                cache.applied_layout = Some(layout);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let result = compute_trace(c.clone(), frame, regions, prepared, masks);
+        cache.source = Some(result.source);
+        cache.prepared = result.prepared;
+        cache.masks = result.masks;
+        cache.error = result.error;
+        cache.applied = Some(key);
+        cache.applied_layout = Some(layout);
+        cache.overlay = None;
+    }
+    ctx.request_repaint();
+}
+
+fn overlay_version() -> u64 {
+    TRACE_VERSION.with(|v| {
+        let next = v.get().wrapping_add(1);
+        v.set(next);
+        next
+    })
+}
+
+fn make_overlay(key: OverlayKey, [w, h]: [usize; 2], masks: Vec<RegionMask>) -> TraceOverlay {
+    let longest = w.max(h).max(1);
+    let limit = key.3.max(1).min(longest);
+    let ow = ((w as u64 * limit as u64 / longest as u64) as usize).max(1);
+    let oh = ((h as u64 * limit as u64 / longest as u64) as usize).max(1);
+    let mut rgba = vec![0; ow * oh * 4];
+    let order = (0..masks.len()).filter(|i| Some(*i) != key.1).chain(key.1);
+    for i in order {
+        let (Some(mask), Some(color)) = (masks.get(i), key.2.get(i)) else { continue };
+        let color = color.to_srgba_unmultiplied();
+        if [ow, oh] == [w, h] {
+            for (pixel, selected) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.pixels.iter()) {
+                if *selected != 0 {
+                    pixel.copy_from_slice(&color);
+                }
+            }
+        } else if w != 0 && h != 0 {
+            // Pool coverage only for display when the device cannot hold a larger texture.
+            // Every selected source pixel contributes, including a tiny isolated detail.
+            // Selection masks and final geometry retain their full requested resolution.
+            for (index, selected) in mask.pixels.iter().enumerate() {
+                if *selected == 0 {
+                    continue;
+                }
+                let x = (index % w) as u64 * ow as u64 / w as u64;
+                let y = (index / w) as u64 * oh as u64 / h as u64;
+                let at = (y as usize * ow + x as usize) * 4;
+                if let Some(pixel) = rgba.get_mut(at..at + 4) {
+                    pixel.copy_from_slice(&color);
+                }
+            }
+        }
+    }
+    TraceOverlay { key, version: 0, size: [ow as u32, oh as u32], rgba: Arc::new(rgba) }
+}
+
+/// Same image quad for every renderer; the active mask wins overlaps without accumulating alpha.
+pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::GpuImage> {
+    let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.canvas == canvas && !p.points.is_empty())?;
+    let c = app.session.doc.canvases.iter().find(|c| c.id == canvas && c.visible && c.opacity > 0.0)?;
+    let mut cache = panel.trace_preview.lock().ok()?;
+    let applied = cache.applied?;
+    let regions: Vec<_> = panel.points.iter().map(|p| (*p, 0.0)).collect();
+    let current_layout = preview_key(c, trace_frame(app, c), &regions);
+    if cache.error || cache.applied_layout != Some(current_layout) {
+        return None;
+    }
+    let colors = region_colors(panel.points.len(), panel.trace_active);
+    let limit = 512;
+    let key = (applied, panel.trace_active, colors.clone(), limit);
+    if cache.overlay.as_ref().is_none_or(|o| o.key != key) {
+        let dimensions = cache.prepared.as_ref()?.dimensions();
+        let mut overlay = make_overlay(key, dimensions, cache.masks.clone());
+        overlay.version = overlay_version();
+        cache.overlay = Some(overlay);
+    }
+    overlay_image(app, c, cache.overlay.as_ref()?)
+}
+
+fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<crate::gpu::GpuImage> {
+    let (vals, _) = app.session.doc.param_values();
+    let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
+    Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+}
+
+/// Why `c` can no longer be placed by a sketch: the sketch whose frame it follows is deleted.
+/// A suppressed or rolled-back sketch is still in the design, so it is not reported.
+pub(crate) fn lost_frame(doc: &solidcraft_engine::doc::Document, c: &solidcraft_engine::doc::canvas::Canvas) -> Option<String> {
+    let anchor = c.anchor.as_ref()?;
+    doc.feature(anchor.sketch).is_none().then(|| tr!("browser.canvas_sketch_gone").to_string())
+}
 
 pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.tree.canvas_panel.clone() else { return };
@@ -21,24 +281,50 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     };
     let mut edit: Option<Value> = None;
+    // "Follow a frame in the sketch" clicked: Some(true) ties the image to a construction
+    // rectangle in a sketch (Frame Sketch), Some(false) sets it free again (#18405).
+    let mut follow: Option<bool> = None;
+    // Edit Sketch clicked: the sketch whose frame the image follows.
+    let mut open_sketch: Option<u64> = None;
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
-    let title = crate::i18n::format(if m.calibrate { "browser.calibrate_title" } else { "browser.edit_canvas_title" }, &[("name", &c.name)]);
-    let at = panel_pos(app);
-    let (calibrate, name) = (m.calibrate, c.id);
-    let (ok, cancel) = if calibrate { (crate::i18n::tr_label("Calibrate"), crate::i18n::tr("ui.cancel")) } else { ("", crate::i18n::tr("ui.close")) };
-    let (closed, action) = ui_kit::Window::new(egui::Id::new("sc_canvas_panel"), "canvas", &title)
-        .placed(egui::Align2::LEFT_TOP, at)
+    let title_id = if m.trace {
+        "browser.trace_title"
+    } else if m.straighten {
+        "browser.straighten_title"
+    } else if m.calibrate {
+        "browser.calibrate_title"
+    } else {
+        "browser.edit_canvas_title"
+    };
+    let title = solidcraft_ui_text::format(title_id, &[("name", &c.name)]);
+    let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
+    let (picks, straighten, name) = (m.picks_points(), m.straighten, c.id);
+    let (ok, cancel) = if m.trace {
+        (tr!("ui.trace"), tr!("ui.cancel"))
+    } else if straighten {
+        (tr!("ui.straighten"), tr!("ui.cancel"))
+    } else if picks {
+        (solidcraft_ui_text::tr_label("Calibrate"), tr!("ui.cancel"))
+    } else {
+        ("", tr!("ui.close"))
+    };
+    let trace_height = crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())).height();
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_canvas_panel"), "canvas", &title)
+        .placed(pivot, at)
         .fields()
         .actions(ok, cancel, None)
         .show(ctx, true, |ui| {
-            if calibrate {
-                ui_kit::text(
-                    ui,
-                    crate::i18n::tr(if m.next == 0 { "browser.calibrate_click_a" } else { "browser.calibrate_click_b" }),
-                    ui_kit::Text::Note("calibrate_hint"),
-                );
+            if m.trace {
+                sync_trace_regions(&mut m);
+                store_shared_tolerance(&mut m);
+                trace_rows(ui, &mut m, trace_height);
+                ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
+                store_shared_tolerance(&mut m);
+                update_trace(app, ctx, &m, &c);
+            } else if picks {
+                ui_kit::text(ui, solidcraft_ui_text::tr_by_id(hint(&m)), ui_kit::Text::Note("calibrate_hint"));
                 for (label, p) in [("Point A", &mut m.a), ("Point B", &mut m.b)] {
-                    ui_kit::row(ui, crate::i18n::tr_label(label), |ui| {
+                    ui_kit::row(ui, solidcraft_ui_text::tr_label(label), |ui| {
                         let [x, y] = p;
                         ui.horizontal(|ui| {
                             ui_kit::length_field(ui, x, &units, decimals);
@@ -46,18 +332,64 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                         });
                     });
                 }
-                ui_kit::row(ui, crate::i18n::tr_label("Distance"), |ui| ui_kit::length_field(ui, &mut m.distance, &units, decimals));
-                m.distance = m.distance.clamp(0.001, 1e6);
+                if straighten {
+                    let options = [tr!("browser.straighten_horizontal"), tr!("browser.straighten_vertical"), tr!("ui.angle")];
+                    let targets = ["straighten:horizontal", "straighten:vertical", "straighten:angle"];
+                    ui_kit::row(ui, tr!("browser.straighten_angle"), |ui| {
+                        ui_kit::segmented(ui, &mut m.direction, &options, ui_kit::Segments { targets: &targets, ..Default::default() })
+                    });
+                    if m.direction == 2 {
+                        ui_kit::row(ui, tr!("ui.angle"), |ui| ui_kit::angle_field(ui, &mut m.angle));
+                        if !m.angle.is_finite() {
+                            m.angle = 0.0;
+                        }
+                        m.angle = m.angle.clamp(-360.0, 360.0);
+                    }
+                } else {
+                    ui_kit::row(ui, solidcraft_ui_text::tr_label("Distance"), |ui| ui_kit::length_field(ui, &mut m.distance, &units, decimals));
+                    m.distance = m.distance.clamp(0.001, 1e6);
+                }
+            } else if let Some(anchor) = &c.anchor {
+                if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), true) {
+                    follow = Some(false);
+                }
+                // Its sketch's points place, turn and size it: only its look is edited here.
+                let lost = lost_frame(&app.session.doc, &c);
+                // Edit Sketch is off while the sketch is deleted.
+                let there = lost.is_none();
+                match lost {
+                    Some(why) => ui_kit::text(ui, &why, ui_kit::Text::Note("canvas_sketch_gone")),
+                    None => ui_kit::text(ui, tr!("browser.canvas_anchored"), ui_kit::Text::Note("canvas_anchored")),
+                };
+                if ui_kit::button(ui, tr!("cmd.sketch_edit"), ui_kit::Button::Enabled(there)).clicked() {
+                    open_sketch = Some(anchor.sketch);
+                }
+                let (mut op, mut flip) = (c.opacity, c.flip);
+                let mut changed =
+                    ui_kit::row(ui, solidcraft_ui_text::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default()))
+                        .changed();
+                if ui_kit::checkbox_row(ui, "flip", solidcraft_ui_text::tr_label("Flip"), flip) {
+                    flip = !flip;
+                    changed = true;
+                }
+                if changed {
+                    edit = Some(json!({ "canvas": name, "opacity": op, "flip": flip }));
+                }
             } else {
+                if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), false) {
+                    follow = Some(true);
+                }
                 let (mut x, mut y, mut w, mut ang, mut op, mut flip) = (c.center.x, c.center.y, c.width, c.angle.to_degrees(), c.opacity, c.flip);
                 let mut changed = false;
-                changed |= ui_kit::row(ui, crate::i18n::tr_label("Center X"), |ui| ui_kit::length_field(ui, &mut x, &units, decimals)).changed();
-                changed |= ui_kit::row(ui, crate::i18n::tr_label("Center Y"), |ui| ui_kit::length_field(ui, &mut y, &units, decimals)).changed();
-                changed |= ui_kit::row(ui, crate::i18n::tr_label("Width"), |ui| ui_kit::length_field(ui, &mut w, &units, decimals)).changed();
-                changed |= ui_kit::row(ui, crate::i18n::tr_label("Angle"), |ui| ui_kit::angle_field(ui, &mut ang)).changed();
                 changed |=
-                    ui_kit::row(ui, crate::i18n::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default())).changed();
-                if ui_kit::checkbox_row(ui, "flip", crate::i18n::tr_label("Flip"), flip) {
+                    ui_kit::row(ui, solidcraft_ui_text::tr_label("Center X"), |ui| ui_kit::length_field(ui, &mut x, &units, decimals)).changed();
+                changed |=
+                    ui_kit::row(ui, solidcraft_ui_text::tr_label("Center Y"), |ui| ui_kit::length_field(ui, &mut y, &units, decimals)).changed();
+                changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Width"), |ui| ui_kit::length_field(ui, &mut w, &units, decimals)).changed();
+                changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Angle"), |ui| ui_kit::angle_field(ui, &mut ang)).changed();
+                changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default()))
+                    .changed();
+                if ui_kit::checkbox_row(ui, "flip", solidcraft_ui_text::tr_label("Flip"), flip) {
                     flip = !flip;
                     changed = true;
                 }
@@ -76,8 +408,46 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             app.session.undo.extend(keep);
         }
     }
+    match follow {
+        Some(true) => {
+            if let Err(e) = app.run("canvas.frame_sketch", json!({ "canvas": c.id })) {
+                app.set_status(e, true);
+            }
+        }
+        Some(false) => {
+            if let Err(e) = app.run("canvas.edit", json!({ "canvas": c.id, "anchor": null })) {
+                app.set_status(e, true);
+            }
+        }
+        None => {}
+    }
+    if let Some(sketch) = open_sketch {
+        app.tree.canvas_panel = None;
+        app.edit_sketch(sketch);
+        return;
+    }
+    if action == ui_kit::Action::Ok && m.trace {
+        if !m.picked_both {
+            app.set_status(hint_text(&m), false);
+            app.tree.canvas_panel = Some(m);
+            return;
+        }
+        match app.run("canvas.to_sketch", trace_params(&mut m, c.id)) {
+            Ok(_) => app.tree.canvas_panel = None,
+            Err(e) => {
+                app.set_status(e, true);
+                app.tree.canvas_panel = Some(m);
+            }
+        }
+        return;
+    }
     if action == ui_kit::Action::Ok {
-        if app.run("canvas.calibrate", json!({ "canvas": c.id, "a": m.a, "b": m.b, "distance": m.distance })).is_ok() {
+        let (id, p) = if m.straighten {
+            ("canvas.straighten", json!({ "canvas": c.id, "a": m.a, "b": m.b, "angle": m.target_angle() }))
+        } else {
+            ("canvas.calibrate", json!({ "canvas": c.id, "a": m.a, "b": m.b, "distance": m.distance }))
+        };
+        if app.run(id, p).is_ok() {
             app.tree.canvas_panel = None;
         }
         return;
@@ -85,12 +455,170 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     app.tree.canvas_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
 }
 
+/// Reconcile transient options with picked points, including older callers that populate points directly.
+fn sync_trace_regions(panel: &mut crate::browser::CanvasPanel) {
+    panel.trace_tolerances.resize(panel.points.len(), finite_tolerance(panel.tolerance));
+    panel.trace_active =
+        if panel.points.is_empty() { None } else { Some(panel.trace_active.unwrap_or(panel.points.len() - 1).min(panel.points.len() - 1)) };
+}
+
+fn finite_tolerance(value: f64) -> f64 {
+    if value.is_finite() { value.clamp(0.0, 100.0) } else { 20.0 }
+}
+
+fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
+    panel.tolerance = finite_tolerance(panel.tolerance);
+    panel.trace_tolerances.fill(panel.tolerance);
+}
+
+fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
+    store_shared_tolerance(panel);
+    if index < panel.points.len() {
+        panel.trace_active = Some(index);
+    }
+}
+
+fn remove_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
+    sync_trace_regions(panel);
+    store_shared_tolerance(panel);
+    if index >= panel.points.len() {
+        return;
+    }
+    panel.points.remove(index);
+    panel.trace_tolerances.remove(index);
+    panel.picked_both = !panel.points.is_empty();
+    if panel.points.is_empty() {
+        panel.trace_active = None;
+    } else {
+        let active = panel.trace_active.unwrap_or(0);
+        let next = if active > index { active - 1 } else { active.min(panel.points.len() - 1) };
+        panel.trace_active = Some(next);
+    }
+}
+
+fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
+    sync_trace_regions(panel);
+    store_shared_tolerance(panel);
+    let regions: Vec<_> =
+        panel.points.iter().zip(&panel.trace_tolerances).map(|(at, tolerance)| json!({ "at": at, "tolerance": tolerance })).collect();
+    json!({ "canvas": canvas, "regions": regions })
+}
+
+fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, available_height: f32) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let t = Tokens::get();
+    let hint = ui_kit::text(ui, &hint_text(panel), ui_kit::Text::Note("trace_hint"));
+    let status_height = ["browser.trace_preview_loading", "browser.trace_preview_failed"]
+        .into_iter()
+        .map(|key| {
+            ui.painter()
+                .layout(solidcraft_ui_text::tr_by_id(key).to_owned(), egui::FontId::proportional(t.font_small), t.form_dim, ui.available_width())
+                .size()
+                .y
+                + t.space_4 * 2.0
+        })
+        .fold(0.0_f32, f32::max);
+    // The list gets the workspace height left after the fixed chrome, hint, status and slider.
+    let reserved =
+        t.form_header_height + t.form_footer_height + t.space_24 * 2.0 + hint.rect.height() + status_height + t.control_height + t.form_gap_y * 4.0;
+    let list_height = (available_height.min(ui.ctx().content_rect().height()) - reserved).max(t.control_height);
+    let colors = region_colors(panel.points.len(), panel.trace_active);
+    let mut selected = None;
+    let mut removed = None;
+    let regions = ui
+        .scope(|ui| {
+            ui.spacing_mut().scroll.floating = false;
+            egui::ScrollArea::vertical().id_salt("trace_regions").max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+                let width = ui.available_width();
+                for i in 0..panel.points.len() {
+                    ui.push_id(i, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_width(width);
+                            let color = colors.get(i).copied().unwrap_or(t.accent);
+                            let (rect, _) = ui.allocate_exact_size(vec2(t.space_8, t.space_8), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), t.space_4, color);
+                            let label = crate::tr!("browser.trace_region", number = &(i + 1).to_string());
+                            let style = if panel.trace_active == Some(i) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                            if ui_kit::button(ui, label, style).clicked() {
+                                selected = Some(i);
+                            }
+                            ui_kit::text(ui, &format!("{:.2} %", panel.trace_tolerances.get(i).copied().unwrap_or(20.0)), ui_kit::Text::Inline);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let response = ui_kit::button(ui, crate::tr!("browser.trace_remove"), ui_kit::Button::Small);
+                                solidcraft_ui_registry::publish_rect(&format!("trace:remove:{i}"), response.rect);
+                                if response.clicked() {
+                                    removed = Some(i);
+                                }
+                            });
+                        });
+                    });
+                }
+            })
+        })
+        .inner;
+    if let Some(i) = selected {
+        activate_region(panel, i);
+    }
+    if let Some(i) = removed {
+        remove_region(panel, i);
+    }
+    if let Ok(cache) = panel.trace_preview.lock() {
+        let status = if cache.error {
+            Some("browser.trace_preview_failed")
+        } else if cache.running.is_some() {
+            Some("browser.trace_preview_loading")
+        } else {
+            None
+        };
+        // Keep the status row in the layout while idle so preview updates cannot move the slider.
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), status_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            if status.is_none() {
+                ui.set_invisible();
+            }
+            let message = status.unwrap_or("browser.trace_preview_loading");
+            let text = solidcraft_ui_text::tr_by_id(message);
+            ui_kit::text(ui, text, ui_kit::Text::Note("trace_preview_status"));
+        });
+    }
+    regions
+}
+
+/// The most regions one trace takes: the most points `canvas.to_sketch` accepts in `at`.
+const MAX_TRACE_POINTS: usize = 64;
+
+pub(crate) fn hint_text(panel: &crate::browser::CanvasPanel) -> String {
+    hint_text_for_platform(panel, cfg!(target_os = "macos"))
+}
+
+fn hint_text_for_platform(panel: &crate::browser::CanvasPanel, mac: bool) -> String {
+    if panel.trace {
+        let modifier = ui_kit::chord_label_for_platform("Ctrl", mac);
+        let count = panel.points.len().to_string();
+        let args = [("modifier", modifier.as_str()), ("count", count.as_str())];
+        return solidcraft_ui_text::format(hint(panel), &args);
+    }
+    solidcraft_ui_text::tr_by_id(hint(panel)).to_string()
+}
+
+/// The message id of the card's hint (and the status line) for what the user does next.
+pub(crate) fn hint(panel: &crate::browser::CanvasPanel) -> &'static str {
+    if panel.trace {
+        return if panel.picked_both { "browser.trace_picked" } else { "browser.trace_click" };
+    }
+    match (panel.straighten, panel.next, panel.picked_both) {
+        (true, 0, true) => "browser.straighten_choose",
+        (true, 0, false) => "browser.straighten_click_a",
+        (true, _, _) => "browser.straighten_click_b",
+        (false, 0, _) => "browser.calibrate_click_a",
+        (false, _, _) => "browser.calibrate_click_b",
+    }
+}
+
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
-pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2) -> bool {
+pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool) -> bool {
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
-    if !panel.calibrate {
+    if !panel.picks_points() && !panel.trace {
         return false;
     }
     let doc = &app.session.doc;
@@ -98,34 +626,69 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2) -> bool {
         return false;
     };
     let (vals, _) = doc.param_values();
-    let Ok(plane) = doc.canvas_plane(&vals, &c) else {
-        return false;
+    let state = app.session.model.state();
+    // An anchored canvas shows, and is traced, in its anchor sketch's plane through the anchor's
+    // frame: a trace click is read there, as `canvas.to_sketch` reads its point.
+    let anchored = c.anchor.as_ref().filter(|_| panel.trace).and_then(|a| {
+        let frame = doc.canvas_anchor_frame(&c, a, &state).ok()?;
+        Some((state.sketch(a.sketch)?.plane, frame))
+    });
+    let (plane, corners) = match anchored {
+        Some(found) => found,
+        None => {
+            let Ok(plane) = doc.canvas_plane(&vals, &c, &state) else {
+                return false;
+            };
+            (plane, c.corners())
+        }
     };
     let (origin, direction) = proj.ray(screen);
     let Some(world) = plane.intersect_ray(origin, direction) else {
         return false;
     };
     let local = plane.to_local(world);
-    if !on_image(&c, local) {
+    if !on_image(corners, local) {
         return false;
     }
     let point = [local.x, local.y];
-    if panel.next == 0 {
+    if panel.trace {
+        // Ctrl+click adds one more region (up to what `canvas.to_sketch` takes); a plain click picks
+        // that one alone.
+        if add && panel.picked_both && panel.points.len() >= MAX_TRACE_POINTS {
+            app.set_status(tr!("browser.trace_limit", max = &MAX_TRACE_POINTS.to_string()), true);
+            return true;
+        }
+        sync_trace_regions(&mut panel);
+        store_shared_tolerance(&mut panel);
+        if !add || !panel.picked_both {
+            panel.points.clear();
+            panel.trace_tolerances.clear();
+        }
+        let tolerance = panel.tolerance;
+        panel.points.push(point);
+        panel.trace_tolerances.push(tolerance);
+        panel.tolerance = tolerance;
+        panel.trace_active = Some(panel.points.len() - 1);
+        panel.a = point;
+        panel.picked_both = true;
+    } else if panel.next == 0 {
         panel.a = point;
         panel.next = 1;
-        app.set_status(crate::i18n::tr("browser.calibrate_click_b"), false);
+        panel.picked_both = false;
     } else {
         panel.b = point;
         panel.next = 0;
-        app.set_status(crate::i18n::tr("browser.calibrate_click_a"), false);
+        panel.picked_both = true;
     }
+    app.set_status(hint_text(&panel), false);
     app.tree.canvas_panel = Some(panel);
     true
 }
 
-/// Markers for the two calibration points on the image.
+/// Markers for the two calibration or straightening points on the image. Straighten also draws
+/// the line A–B; while it waits for Point B, the line follows the pointer from Point A (#11989).
 pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some(panel) = app.tree.canvas_panel.as_ref().filter(|p| p.calibrate) else {
+    let Some(panel) = app.tree.canvas_panel.as_ref().filter(|p| p.picks_points() || p.trace) else {
         return;
     };
     let doc = &app.session.doc;
@@ -133,10 +696,42 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         return;
     };
     let (vals, _) = doc.param_values();
-    let Ok(plane) = doc.canvas_plane(&vals, c) else {
+    let Ok(plane) = doc.canvas_plane(&vals, c, &app.session.model.state()) else {
         return;
     };
     let t = Tokens::get();
+    if panel.straighten {
+        let a = proj.to_screen(plane.to_world(Vec2::new(panel.a[0], panel.a[1])));
+        let b = if panel.next == 1 {
+            // The pointer, when it is over the view.
+            painter.ctx().pointer_hover_pos().filter(|p| painter.clip_rect().contains(*p))
+        } else {
+            proj.to_screen(plane.to_world(Vec2::new(panel.b[0], panel.b[1])))
+        };
+        if let (Some(a), Some(b)) = (a, b) {
+            painter.line_segment([a, b], Stroke::new(1.5, t.accent));
+        }
+    }
+    if panel.trace {
+        // A ring on every region picked, the row being edited in the accent.
+        for (i, point) in panel.points.iter().enumerate() {
+            let Some(screen) = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))) else {
+                continue;
+            };
+            let last = panel.trace_active.map_or(i + 1 == panel.points.len(), |active| active == i);
+            let stroke = Stroke::new(if last { 2.0 } else { 1.5 }, if last { t.accent } else { t.sel_edge });
+            painter.circle_stroke(screen, 7.0, stroke);
+            painter.circle_filled(screen, 2.5, if last { t.accent } else { t.sel_vertex });
+            painter.text(
+                screen + vec2(10.0, -10.0),
+                egui::Align2::LEFT_BOTTOM,
+                (i + 1).to_string(),
+                egui::FontId::proportional(t.font_body),
+                if last { t.accent } else { t.text },
+            );
+        }
+        return;
+    }
     for (i, point) in [panel.a, panel.b].into_iter().enumerate() {
         let Some(screen) = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))) else {
             continue;
@@ -156,8 +751,7 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
     }
 }
 
-fn on_image(c: &Canvas, p: Vec2) -> bool {
-    let [bl, br, _, tl] = c.corners();
+fn on_image([bl, br, _, tl]: [Vec2; 4], p: Vec2) -> bool {
     let (u, v) = (br - bl, tl - bl);
     let (uu, vv) = (u.dot(u), v.dot(v));
     if !(uu > 1e-18 && vv > 1e-18) {
@@ -178,8 +772,408 @@ mod tests {
         png.extend(400u32.to_be_bytes());
         png.extend(200u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let data = solidcraft_engine::doc::canvas::base64_encode(&png);
-        h.app.run("canvas.insert", json!({"data": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+        let data = crate::scenario::image_file(&png);
+        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+    }
+
+    /// An image that follows a sketch's frame offers to edit that sketch.
+    #[test]
+    fn trace_preview_updates_keep_the_following_controls_in_place() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        panel.points = vec![[1.0, 1.0]];
+        panel.trace_tolerances = vec![20.0];
+        super::activate_region(&mut panel, 0);
+        let mut positions = Vec::new();
+        for running in [false, true, false, true, false] {
+            let (_sender, receiver) = std::sync::mpsc::channel();
+            panel.trace_preview.lock().unwrap().running = running.then_some((1, 1, receiver));
+            let _ = h.ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(320.0);
+                super::trace_rows(ui, &mut panel, 700.0);
+                positions.push(ui.next_widget_position());
+            });
+        }
+        assert!(positions.windows(2).all(|pair| pair[0] == pair[1]), "preview status moved the controls: {positions:?}");
+    }
+
+    #[test]
+    fn trace_list_grows_then_scrolls_without_widening_or_staggering_actions() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut heights = Vec::new();
+        for count in [3, 4, 5, 20] {
+            panel.points = vec![[1.0, 1.0]; count];
+            panel.trace_tolerances = vec![20.0; count];
+            super::activate_region(&mut panel, count - 1);
+            let mut size = None;
+            let _ = h.ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(320.0);
+                let list = super::trace_rows(ui, &mut panel, 700.0);
+                // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
+                size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
+            });
+            let (width, height, viewport_height, content) = size.unwrap();
+            assert!(width <= 320.5, "{count} regions widened the panel to {width}");
+            let first = crate::scenario::rect_of("trace:remove:0").unwrap();
+            for i in 1..count {
+                let button = crate::scenario::rect_of(&format!("trace:remove:{i}")).unwrap();
+                assert!((button.right() - first.right()).abs() < 0.5, "region {i} has a staggered action");
+            }
+            if count <= 5 {
+                assert!(content <= viewport_height + 0.5, "{count} regions should fit without scrolling");
+            } else {
+                assert!(content > viewport_height, "20 regions must scroll within the workspace");
+            }
+            heights.push(height);
+        }
+        assert!(heights[0] < heights[1] && heights[1] < heights[2] && heights[2] < heights[3], "occupied heights: {heights:?}");
+    }
+
+    fn colored_canvas(h: &mut crate::scenario::Harness) -> solidcraft_engine::doc::canvas::Canvas {
+        let mut image = image::RgbaImage::from_pixel(80, 40, image::Rgba([255, 255, 255, 255]));
+        for y in 10..30 {
+            for x in 10..35 {
+                image.put_pixel(x, y, image::Rgba([200, 0, 0, 255]));
+            }
+            for x in 35..45 {
+                image.put_pixel(x, y, image::Rgba([230, 30, 30, 255]));
+            }
+            for x in 55..70 {
+                image.put_pixel(x, y, image::Rgba([0, 0, 200, 255]));
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref()), "width": 80})).unwrap();
+        h.app.session.doc.canvases.last().unwrap().clone()
+    }
+
+    #[test]
+    fn preview_reuses_other_masks_and_active_region_wins_overlaps_in_both_render_paths() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
+        let p = placement.point(super::Vec2::new(20.0, 20.0));
+        let q = placement.point(super::Vec2::new(60.0, 20.0));
+        let regions = vec![([p.x, p.y], 0.0), ([q.x, q.y], 0.0), ([p.x, p.y], 15.0)];
+        let first = super::compute_trace(c.clone(), None, regions.clone(), Some(prepared.clone()), vec![]);
+        let mut changed = regions.clone();
+        changed[0].1 = 15.0;
+        let second = super::compute_trace(c.clone(), None, changed, Some(prepared), first.masks.clone());
+        assert!(std::sync::Arc::ptr_eq(&first.masks[1].pixels, &second.masks[1].pixels));
+        assert_eq!(first.masks[0].pixels.iter().filter(|v| **v != 0).count(), 25 * 20);
+        assert_eq!(second.masks[0].pixels.iter().filter(|v| **v != 0).count(), 35 * 20);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.points = regions.iter().map(|r| r.0).collect();
+        panel.trace_tolerances = regions.iter().map(|r| r.1).collect();
+        super::activate_region(&mut panel, 0);
+        {
+            let mut cache = panel.trace_preview.lock().unwrap();
+            cache.applied = Some(super::preview_key(&c, None, &regions));
+            cache.applied_layout = Some(super::preview_key(&c, None, &regions.iter().map(|(p, _)| (*p, 0.0)).collect::<Vec<_>>()));
+            cache.prepared = first.prepared;
+            cache.source = Some(first.source);
+            cache.masks = first.masks;
+        }
+        h.app.tree.canvas_panel = Some(panel);
+        let overlay = super::trace_overlay(&h.app, c.id).unwrap();
+        let expected = super::region_colors(3, Some(0))[0].to_srgba_unmultiplied();
+        let index = (20 * 80 + 20) * 4;
+        assert_eq!(&overlay.rgba[index..index + 4], &expected);
+        let images = crate::ref_images::gpu_images(&h.app);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].corners, images[1].corners);
+        assert_eq!(images[1].rgba, overlay.rgba);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = crate::viewport::projection(&h.app, rect);
+        let output = h.ctx.run_ui(Default::default(), |ui| {
+            crate::ref_images::show(&h.app, ui, ui.painter(), &proj);
+        });
+        assert!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count() >= 2);
+        // A changed selection cannot be painted with the old masks, even before the next poll.
+        h.app.tree.canvas_panel.as_mut().unwrap().points.remove(0);
+        assert!(super::trace_overlay(&h.app, c.id).is_none());
+    }
+
+    #[test]
+    fn preview_overlay_follows_each_visible_component_occurrence() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Picture"})).unwrap();
+        let c = colored_canvas(&mut h);
+        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
+        let p = placement.point(super::Vec2::new(20.0, 20.0));
+        let regions = vec![([p.x, p.y], 20.0)];
+        let result = super::compute_trace(c.clone(), None, regions.clone(), Some(std::sync::Arc::new(prepared)), vec![]);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.points = vec![[p.x, p.y]];
+        panel.trace_tolerances = vec![20.0];
+        panel.trace_active = Some(0);
+        {
+            let mut cache = panel.trace_preview.lock().unwrap();
+            cache.applied = Some(super::preview_key(&c, None, &regions));
+            cache.applied_layout = Some(super::preview_key(&c, None, &[([p.x, p.y], 0.0)]));
+            cache.source = Some(result.source);
+            cache.prepared = result.prepared;
+            cache.masks = result.masks;
+        }
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let copied = h.app.run("occurrence.copy", json!({"component": "Picture", "translate": [100, 0, 0]})).unwrap();
+        h.app.tree.canvas_panel = Some(panel);
+        let images = crate::ref_images::gpu_images(&h.app);
+        assert_eq!(images.len(), 4, "each occurrence needs its picture followed by its overlay");
+        for pair in images.as_chunks::<2>().0 {
+            assert_eq!(pair[0].id, c.id);
+            assert_eq!(pair[1].id, u64::MAX);
+            assert_eq!(pair[0].corners, pair[1].corners);
+        }
+        assert!((images[2].corners[0][0] - images[0].corners[0][0] - 100.0).abs() < 1e-3);
+        h.app.run("browser.visibility", json!({"visible": false, "paths": [[copied["occurrence"]]]})).unwrap();
+        let visible = crate::ref_images::gpu_images(&h.app);
+        assert_eq!(visible.len(), 2, "hiding an occurrence also hides its overlay");
+        assert_eq!(visible[0].corners, visible[1].corners);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn completed_old_tolerance_is_not_mistaken_for_the_current_request() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
+        let p = placement.point(super::Vec2::new(20.0, 20.0));
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.points = vec![[p.x, p.y]];
+        panel.trace_tolerances = vec![0.0];
+        let current = vec![([p.x, p.y], 0.0)];
+        let old = vec![([p.x, p.y], 15.0)];
+        let current_key = super::preview_key(&c, None, &current);
+        let old_key = super::preview_key(&c, None, &old);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(super::compute_trace(c.clone(), None, old, None, vec![])).unwrap();
+        {
+            let mut cache = panel.trace_preview.lock().unwrap();
+            cache.applied = Some(current_key);
+            cache.running = Some((old_key, current_key, rx));
+        }
+        super::update_trace(&h.app, &h.ctx, &panel, &c);
+        let cache = panel.trace_preview.lock().unwrap();
+        assert_eq!(cache.applied, Some(old_key));
+        assert_eq!(cache.running.as_ref().unwrap().0, current_key, "returning the slider must schedule the current value again");
+    }
+
+    #[test]
+    fn an_anchored_canvas_opens_its_sketch_from_the_panel() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let sketch = h.app.session.doc.canvases[0].anchor.as_ref().unwrap().sketch;
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(3);
+        h.step(&json!({"widget": "Edit Sketch"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        assert!(h.app.tree.canvas_panel.is_none());
+    }
+
+    /// An image whose frame sketch is deleted says so, in the Browser, its menu and its card (#24357).
+    #[test]
+    fn a_canvas_whose_sketch_is_deleted_says_so() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let sketch = h.app.session.doc.canvases[0].anchor.as_ref().unwrap().sketch;
+        let lost = |h: &crate::scenario::Harness| super::lost_frame(&h.app.session.doc, &h.app.session.doc.canvases[0]);
+        assert_eq!(lost(&h), None);
+        h.app.run("timeline.delete", json!({ "features": [sketch] })).unwrap();
+        let why = lost(&h).expect("the frame sketch is gone");
+        assert!(why.contains("was deleted"), "{why}");
+        let menu = crate::browser::canvas_items(&h.app, id);
+        assert!(format!("{menu:?}").contains("was deleted"), "{menu:?}");
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(4);
+        assert!(h.widget(&why).is_some(), "the card says why");
+        // Setting the image free ends the warning.
+        h.step(&json!({"widget": "Follow a frame in the sketch"})).unwrap();
+        h.frames(3);
+        assert_eq!(lost(&h), None);
+        assert!(h.app.session.doc.canvases[0].anchor.is_none());
+    }
+
+    #[test]
+    fn trace_region_asks_for_a_click_then_the_tolerance() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, id);
+        assert!(panel.trace && !panel.picks_points() && panel.tolerance == 20.0, "{panel:?}");
+        assert_eq!(super::hint(&panel), "browser.trace_click");
+        assert!(super::hint_text_for_platform(&panel, true).contains("Cmd+click"));
+        assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
+        panel.picked_both = true;
+        assert_eq!(super::hint(&panel), "browser.trace_picked");
+        // Several regions picked (Ctrl+click): the hint counts them, Trace sends them all.
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
+        assert!(super::hint_text(&panel).contains("2"), "{}", super::hint_text(&panel));
+        assert!(super::hint_text_for_platform(&panel, true).contains("Cmd+click"));
+        assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
+    }
+
+    #[test]
+    fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
+        panel.picked_both = true;
+        super::sync_trace_regions(&mut panel);
+        panel.tolerance = 35.0;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.trace_tolerances, vec![35.0; 3]);
+        super::activate_region(&mut panel, 0);
+        assert_eq!(panel.tolerance, 35.0);
+        panel.tolerance = 7.0;
+        super::activate_region(&mut panel, 1);
+        assert_eq!(panel.tolerance, 7.0);
+        assert_eq!(panel.trace_tolerances, vec![7.0; 3]);
+        super::remove_region(&mut panel, 0);
+        assert_eq!(panel.points, vec![[3.0, 4.0], [5.0, 6.0]]);
+        assert_eq!(panel.trace_active, Some(0));
+        assert_eq!(panel.trace_tolerances, vec![7.0; 2]);
+        super::remove_region(&mut panel, 0);
+        assert_eq!(panel.tolerance, 7.0);
+        super::remove_region(&mut panel, 0);
+        assert!(panel.points.is_empty() && panel.trace_tolerances.is_empty());
+        assert!(!panel.picked_both);
+        assert_eq!(panel.trace_active, None);
+        assert_eq!(panel.tolerance, 7.0);
+    }
+
+    #[test]
+    fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
+        panel.trace_tolerances = vec![8.0, 25.0];
+        panel.trace_active = Some(1);
+        panel.tolerance = 40.0;
+        let params = super::trace_params(&mut panel, 7);
+        assert_eq!(
+            params,
+            json!({"canvas":7,"regions":[
+                {"at":[1.0,2.0],"tolerance":40.0}, {"at":[3.0,4.0],"tolerance":40.0}
+            ]})
+        );
+        assert!(params.get("at").is_none() && params.get("tolerance").is_none() && params.get("resolution").is_none());
+    }
+
+    #[test]
+    fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
+        super::sync_trace_regions(&mut panel);
+        panel.tolerance = f64::NAN;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.tolerance, 20.0);
+        super::activate_region(&mut panel, 0);
+        panel.tolerance = -2.0;
+        super::activate_region(&mut panel, 1);
+        assert_eq!(panel.trace_tolerances, vec![0.0; 2]);
+        panel.tolerance = 101.0;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.tolerance, 100.0);
+        assert_eq!(panel.trace_tolerances, vec![100.0; 2]);
+        super::activate_region(&mut panel, usize::MAX);
+        super::remove_region(&mut panel, usize::MAX);
+        assert_eq!(panel.trace_active, Some(1));
+        assert_eq!(panel.points.len(), 2);
+    }
+
+    #[test]
+    fn trace_region_additions_inherit_the_shared_tolerance_and_plain_click_starts_over() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, id));
+        h.frames(6);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        let first = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x - 20.0, c.center.y))).unwrap();
+        assert!(super::click(&mut h.app, &proj, first, false));
+        h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 4.0;
+        for (i, [x, y]) in [[20.0, 0.0], [0.0, 10.0], [0.0, -10.0], [-10.0, 10.0]].into_iter().enumerate() {
+            let screen = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x + x, c.center.y + y))).unwrap();
+            assert!(super::click(&mut h.app, &proj, screen, true));
+            let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+            assert_eq!(panel.points.len(), i + 2);
+            assert_eq!(panel.tolerance, 4.0);
+            assert_eq!(panel.trace_tolerances, vec![4.0; i + 2]);
+            assert_eq!(panel.trace_active, Some(i + 1));
+        }
+        h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 12.0;
+        h.frames(2);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.trace_tolerances, vec![12.0; 5]);
+        assert!(h.widget("Tolerance").is_some());
+        assert!(h.widget("Tolerance — Region 5").is_none());
+        assert!(super::click(&mut h.app, &proj, first, false));
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.points.len(), 1);
+        assert_eq!(panel.trace_tolerances, vec![12.0]);
+        assert_eq!(panel.trace_active, Some(0));
+    }
+
+    /// Trace Region: a click picks one region, Ctrl+click adds another, a plain click starts over (#20798).
+    #[test]
+    fn trace_region_ctrl_click_adds_a_region() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, id));
+        h.frames(6);
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+        let points = |h: &crate::scenario::Harness| h.app.tree.canvas_panel.as_ref().unwrap().points.clone();
+        let (a, b, d) = ((c.center.x - 20.0, c.center.y), (c.center.x + 20.0, c.center.y), (c.center.x, c.center.y + 10.0));
+        assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), false));
+        assert_eq!(points(&h).len(), 1);
+        // Ctrl+click adds, in the order picked; the card's hint counts them.
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true));
+        assert!(super::click(&mut h.app, &proj, screen(d.0, d.1), true));
+        let picked = points(&h);
+        assert_eq!(picked.len(), 3, "{picked:?}");
+        assert!((picked[0][0] - a.0).abs() < 1e-3 && (picked[1][0] - b.0).abs() < 1e-3 && (picked[2][1] - d.1).abs() < 1e-3, "{picked:?}");
+        assert!(super::hint_text(h.app.tree.canvas_panel.as_ref().unwrap()).contains('3'));
+        // A plain click replaces them all.
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false));
+        let picked = points(&h);
+        assert!(picked.len() == 1 && (picked[0][0] - b.0).abs() < 1e-3, "{picked:?}");
+        // At the limit, Ctrl+click is refused with the selection kept; a plain click still replaces it.
+        h.app.tree.canvas_panel.as_mut().unwrap().points = vec![[0.0, 0.0]; super::MAX_TRACE_POINTS];
+        assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), true));
+        assert_eq!(points(&h).len(), super::MAX_TRACE_POINTS);
+        assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), false));
+        assert_eq!(points(&h).len(), 1);
+        // A click off the image adds nothing, even with Ctrl.
+        assert!(!super::click(&mut h.app, &proj, screen(c.center.x + 500.0, c.center.y), true));
+        assert_eq!(points(&h).len(), 1);
     }
 
     #[test]
@@ -223,6 +1217,62 @@ mod tests {
         assert!((width(&h) - 40.0).abs() < 1e-6, "calibrating to half the distance halves the image: {}", width(&h));
     }
 
+    /// Straighten takes two clicks along an edge and turns the image so the edge is
+    /// horizontal, vertical or at the typed angle (#11989).
+    #[test]
+    fn straighten_picks_two_points_and_turns_the_canvas() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::straighten(&h.app, id));
+        h.frames(6);
+        assert!(h.widget("Straighten").is_some() && h.widget("Calibrate").is_none());
+        for target in ["straighten:horizontal", "straighten:vertical", "straighten:angle"] {
+            assert!(crate::scenario::handle_at(target).is_some(), "{target}");
+        }
+        // Two clicks along a line that rises 10 units over 30.
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        let screen = |x: f64, y: f64| proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, y))).expect("on screen");
+        let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(super::click(&mut h.app, &proj, screen(c.center.x - 15.0, c.center.y - 5.0), false));
+        assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_click_b");
+        assert_eq!(status(&h), crate::i18n::tr_diagnostic(tr!("browser.straighten_click_b")));
+        assert!(super::click(&mut h.app, &proj, screen(c.center.x + 15.0, c.center.y + 5.0), false));
+        // With both points picked, the card and the status line ask for the direction, not Point A.
+        assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_choose");
+        assert_eq!(status(&h), crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_by_id("browser.straighten_choose")));
+        let picked = h.app.tree.canvas_panel.clone().unwrap();
+        let rise = (picked.b[1] - picked.a[1]).atan2(picked.b[0] - picked.a[0]).to_degrees();
+        assert!((rise - 18.43).abs() < 1.0, "{picked:?}");
+        // Vertical: the image turns by 90 - rise about Point A, in one undo step.
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "straighten:vertical"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tree.canvas_panel.as_ref().map(|p| p.direction), Some(1));
+        h.step(&json!({"widget": "Straighten"})).unwrap();
+        h.frames(2);
+        assert!(h.app.tree.canvas_panel.is_none());
+        let first = h.app.session.doc.canvases[0].angle.to_degrees();
+        assert!((first - (90.0 - rise)).abs() < 1e-6, "{first}");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        // The typed angle is what the command gets.
+        let mut panel = crate::browser::CanvasPanel::straighten(&h.app, id);
+        (panel.a, panel.b, panel.direction, panel.angle) = ([0.0, 0.0], [10.0, 0.0], 2, 30.0);
+        assert_eq!(panel.target_angle(), 30.0);
+        h.app.tree.canvas_panel = Some(panel);
+        h.frames(4);
+        assert!(crate::scenario::handle_at("dialog:angle:Angle").is_some());
+        h.step(&json!({"widget": "Straighten"})).unwrap();
+        h.frames(2);
+        let turned = h.app.session.doc.canvases[0].angle.to_degrees() - first;
+        assert!((turned - 30.0).abs() < 1e-6, "{turned}");
+    }
+
     /// Viewport clicks on the image fill Point A then Point B (#9108).
     #[test]
     fn calibrate_picks_two_points_from_viewport_clicks() {
@@ -235,23 +1285,23 @@ mod tests {
         let proj = crate::viewport::projection(&h.app, rect);
         let c = h.app.session.doc.canvases[0].clone();
         let (vals, _) = h.app.session.doc.param_values();
-        let plane = h.app.session.doc.canvas_plane(&vals, &c).unwrap();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
         let ax = c.center.x - 20.0;
         let bx = c.center.x + 20.0;
         let sa = proj.to_screen(plane.to_world(solidcore_record::Vec2::new(ax, c.center.y))).expect("point A on screen");
         let sb = proj.to_screen(plane.to_world(solidcore_record::Vec2::new(bx, c.center.y))).expect("point B on screen");
-        assert!(super::click(&mut h.app, &proj, sa), "first click sets A");
+        assert!(super::click(&mut h.app, &proj, sa, false), "first click sets A");
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(panel.next, 1);
         assert!((panel.a[0] - ax).abs() < 0.5, "{:?}", panel.a);
-        assert!(super::click(&mut h.app, &proj, sb), "second click sets B");
+        assert!(super::click(&mut h.app, &proj, sb, false), "second click sets B");
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(panel.next, 0);
         assert!((panel.b[0] - bx).abs() < 0.5, "{:?}", panel.b);
         let before = panel.a;
         let miss = plane.to_world(solidcore_record::Vec2::new(c.center.x + 500.0, c.center.y));
         if let Some(sm) = proj.to_screen(miss) {
-            assert!(!super::click(&mut h.app, &proj, sm));
+            assert!(!super::click(&mut h.app, &proj, sm, false));
             assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().a, before);
         }
     }

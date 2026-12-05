@@ -8,7 +8,7 @@ Keep one editable master per resource and place shipped derivatives in `exports/
 assets/
   icons/
     app/
-      shared/source/                 # original Rust mark and executable ICO encoder
+      shared/source/                 # original executable ICO encoder
       macos/source/SolidCraft.icon/   # approved Composer project and linked SVGs
       macos/exports/                 # paired Assets.car and icon.icns
       windows/exports/               # executable DIB ICO and installer PNG ICO
@@ -17,11 +17,10 @@ assets/
     ui/design/tools/                 # authoring bases, checks and included review app
     ui/source/                       # Rust viewport glyphs, markers and navigation
   branding/web/source/og.png          # shared social preview card
-  styles/ui/palettes.rs               # light/dark defaults
+  branding/logo/                     # print/web logo files; guide in branding/README.md
   styles/web/loading.css             # web loading/canvas styles
   appearances/library.rs             # built-in visual presets
   materials/library.rs               # physical defaults and colours
-  shaders/viewport.wgsl               # original viewport shader
   fonts/<family>/                    # unmodified fonts and OFL licences
   locales/{en,de,ja,ko}.json          # shared offline catalogs
   platforms/{macos,linux,windows}/    # bundle, freedesktop and WiX templates
@@ -68,6 +67,9 @@ Review and commit source changes and required exports together. Temporary render
 tool caches and package staging belong under ignored `target/` or `dist/`.
 Normal builds use the committed exports and require no design applications.
 The CLI still supports arbitrary PNG/ICO exports with `solidcraft-cli icon`.
+The Rust mark has one owner, `crates/viewport/src/app_icon.rs`, exposed as
+`solidcraft_viewport::app_icon` to both apps; the unpublished xtask includes that
+source directly for its ICO encoder.
 
 ## Platform bindings
 
@@ -86,7 +88,9 @@ The CLI still supports arbitrary PNG/ICO exports with `solidcraft-cli icon`.
 
 Resources remain compiled by their owning layer through existing APIs:
 `ui-egui::icons::paint_icon` and `Tokens` at L5, model presets in L2 `doc`, and sketch
-fonts at L1. State, projection, interaction, commands and GPU bindings stay in
+fonts at L1. The sketch crate owns its built-in Liberation Sans font and OFL
+licence under `crates/sketch/assets/fonts/liberation-sans/`, so Cargo source
+packages and vendored builds include both files. State, projection, interaction, commands and GPU bindings stay in
 their current modules. Embedded data uses `CARGO_MANIFEST_DIR`; application code
 needs no runtime resource registry or repository lookup.
 

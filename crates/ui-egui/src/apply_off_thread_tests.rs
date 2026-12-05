@@ -104,6 +104,61 @@ fn cancel_while_computing_applies_nothing() {
 }
 
 #[test]
+fn applying_a_rectangular_hole_pattern_after_skipping_a_copy_finishes_on_the_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":90,"width":60,"height":8,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,10,8],"diameter":8,"depth":8,"name":"Seed hole"})).unwrap();
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"features":["Seed hole"],"dir1":[1,0,0],"count1":3,"spacing1":20,"dir2":[0,1,0],"count2":2,"spacing2":20,"name":"Grid"}),
+        )
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature":"Grid"}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[49,30,0],"distance":185}));
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"pattern:instance:3"}})).unwrap();
+    let skips = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(skips, [3]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    let faces = h.app.run("model.faces", json!({"body":"Plate"})).unwrap();
+    let bores = faces["faces"].as_array().unwrap().iter().filter(|face| face.get("cylinder").is_some_and(|c| !c.is_null())).count();
+    assert_eq!(bores, 5);
+}
+
+#[test]
+fn a_pattern_marker_cannot_change_the_copies_after_ok() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Copies", "skip": [3]}))
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature": "Copies"}));
+    h.settle();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(dialog.pattern_skip_active());
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, dialog), [3]);
+
+    let _finish = hold_result(&mut h, false);
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [3]);
+
+    h.app.applying = None;
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [2, 3]);
+}
+
+#[test]
 fn removing_the_edited_feature_discards_its_pending_result() {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -173,6 +228,33 @@ fn switching_tabs_cancels_the_transaction_without_changing_either_document() {
     assert!(std::sync::Arc::ptr_eq(&other_doc, &h.app.session.doc));
     crate::documents::switch(&mut h.app, 0);
     assert!(std::sync::Arc::ptr_eq(&original, &h.app.session.doc));
+}
+
+/// With "Keep dialogs and tools open when switching designs", a switch while OK computes still
+/// cancels the feature, but Parameters and Design Properties stay with their design, with what
+/// was typed in them: they hold no part of the feature (#26352).
+#[test]
+fn switching_tabs_while_ok_computes_keeps_parameters_and_design_properties_with_the_preference() {
+    let mut h = square_on_a_block();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    crate::params_dialog::open(&mut h.app);
+    h.app.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+    crate::design_properties::open(&mut h.app);
+    *h.app.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert!(progress.is_cancelled(), "the feature still computing is cancelled");
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(h.app.params.is_none() && h.app.design_properties.is_none(), "both windows stay with the first design");
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.dialog.is_none(), "the cancelled feature's dialog does not come back");
+    let held = h.app.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+    assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+    let typed = h.app.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+    assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
 }
 
 /// #2929: the feature must not appear in the frame OK starts computing in. The window thread
@@ -354,10 +436,15 @@ fn an_edit_without_a_preview_adopts_its_suffix_without_window_evaluation() {
     if let Some(crate::dialogs::Kind::OffsetPlane { offset }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         *offset = "15".into();
     }
+    // The worker's result is held until OK has been seen computing: the click settles over a few
+    // frames, and a window thread held up under load would find it in and apply it at once.
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
     let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
     solidcraft_engine::doc::progress::watch(window.clone(), || {
         h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
         assert!(h.app.applying.is_some(), "computing beside the window");
+        finish.send(()).unwrap();
         until_applied(&mut h);
     });
     assert_eq!(window.features(), (0, 0), "nothing evaluated on the window thread");
@@ -535,4 +622,143 @@ fn a_changed_display_quality_warms_the_result_without_replaying_commands() {
     assert_eq!(progress.features(), (0, 0), "changing display quality does not replay the geometry commands");
     assert!(h.app.dialog.is_none());
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
+}
+
+/// OK's result waits for the display quality this window draws at, not for the process-wide
+/// level: another window in the process (every other test's, on a busy test run) setting its own
+/// level each frame kept the result waiting until `until_applied` gave up.
+#[test]
+fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let mut h = square_on_a_block();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.preferences.display_quality = "fine".into();
+    let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Normal);
+    finish.send(prepared).ok().unwrap();
+    h.frames(1);
+    let progress = h.app.applying.as_ref().expect("the new display plans run off the window thread").progress.clone();
+    until_applied(&mut h);
+    assert!(h.app.applying.is_none(), "the warmed result is still waiting for the process-wide display quality");
+    assert_eq!(progress.features(), (0, 0), "changing display quality does not replay the geometry commands");
+    assert!(h.app.dialog.is_none());
+    h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
+}
+
+/// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
+/// computes it beside the window though the dialog has no live preview, and adopts it as one
+/// undo step.
+#[test]
+fn a_section_stack_is_computed_beside_the_window() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.section_stack");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().expect("the Section Stack dialog");
+    d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    if let crate::dialogs::Kind::MeshSectionStack { spacing, .. } = &mut d.kind {
+        *spacing = "10 mm".into();
+    }
+    let undo = h.app.session.undo.len();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    assert!(h.app.applying.is_some(), "computing beside the window");
+    finish.send(()).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let sketches = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).count();
+    assert_eq!(sketches, 4, "0.001, 10.001, 20.001 and 29.999");
+}
+
+/// An imported 10 × 20 × 30 box mesh, selected, with the Convert Mesh dialog open on it.
+fn imported_mesh_for_conversion() -> Harness {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.convert");
+    h.frames(1);
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "Convert Mesh has no live preview");
+    h
+}
+
+/// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
+/// window, which goes on drawing, and applies it once it is in, without evaluating it again.
+#[test]
+fn convert_mesh_is_computed_beside_the_window() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some(), "OK computes beside the window");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing applied in the frame OK starts");
+    finish.send(()).unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_applied(&mut h));
+    assert_eq!(window.features(), (0, 0), "adoption does not evaluate on the window thread");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(!h.app.session.model.state().body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
+}
+
+/// Cancel while Convert Mesh computes stops it and leaves the imported mesh and the design as they were.
+#[test]
+fn cancelling_convert_mesh_while_it_computes_keeps_the_mesh() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some());
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(progress.is_cancelled(), "the worker is told to stop");
+    finish.send(()).ok();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert!(h.app.session.model.state().body("Mesh").unwrap().body.is_mesh());
 }

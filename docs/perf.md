@@ -14,6 +14,7 @@ What it records, as nested spans on each thread:
 | `import` | the stages of a STEP or IGES import: parse, index, each solid, placement, mesh check, convert batches |
 | `feature` | each feature computed, by its type; `doc evaluate` around them |
 | `command` | each `Session::execute`, by command id |
+| `sketch` | the stages of a sketch feature's evaluation: its clone, links, offsets, solve, profiles, 3D profiles, loose ends |
 | `io` | import, export, design read and write |
 
 Self time is a span's time less the spans inside it; its total counts only its outermost run
@@ -33,6 +34,163 @@ work, then `diagnostics.profile {"top": 30, "trace": "trace.json"}`. A STEP or I
 reply carries its own profile while recording.
 
 # Design loading
+
+## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
+
+SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
+(`BREP_WITH_VOIDS`) names its outer shell and its voids, and the reader lists the outer shell
+first. SMLib was not told so: making its body of the record, it proved the order again
+(`put_enclosing_shells_first`), one containment test per void, each casting rays from the void
+through the faces of the outer shell. The work grows with the voids times the outer shell's faces:
+in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
+
+The reader now says when the order is the file's and certain: a solid with voids whose outer
+shell was certified to face out and every void into its cavity
+(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
+with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+test, and the body says its order is proven. A copy of the part moved to another place keeps it
+too. Whether each void really lies inside the outer shell is still the modelling check's to say,
+as for any body.
+
+`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
+of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
+20 threads, `profiling` build):
+
+| SMLib's body made | Containment tests | Median | Range |
+|---|---:|---:|---:|
+| Proving the order | 100 | 1,706 ms | 1,689–1,851 ms |
+| Keeping the file's order | 0 | 21 ms | 19–22 ms |
+
+Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_order_proven`
+(`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
+order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
+3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
+## An imported SVG: one search, and a preview imported once (2026-11-25)
+
+A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to
+insert, and every change of its position or angle in the Insert SVG window took as long again:
+the window previews a placement by running `sketch.insert_svg` on a scratch session and
+evaluating the result, so it reads the file, adds the geometry, solves the sketch and finds its
+profiles each time. `--profile` put 55 ms of that insert (78 %) in one span, `sketch profiles`,
+the search for the closed regions the sketch draws; changing the angle once the sketch already
+holds the drawing put 76 ms of 119 ms there. That span is where the time goes for any change to a
+sketch holding an imported drawing, not only an import.
+
+Two parts of that search were slower than they needed to be:
+
+1. `without_lobes_of_no_area` walks each traced loop looking for a stretch that comes back to the
+   node it left (a lobe of no area, which is not a region). It scanned forward from every edge to
+   find the next edge leaving its node, so a loop that visits each of its own nodes once — every
+   imported outline — cost the square of its length. It now takes the next edge from the node's
+   list of them, and a loop where no node is left twice has no lobe to look for at all.
+2. `islands` groups the curves into islands whose boxes touch, to search each group on its own.
+   Every line became 16 boxes whatever its length: 84,000 boxes to sort and sweep for this
+   emblem. The parts are now a 64th of the drawing's extent: a short segment is one box, a long
+   line is still cut up.
+
+`sketch.insert_svg` through `solidcraft-cli run`, alternating the old and the new search in one
+build, three runs each, medians (Apple M2 Max, `profiling` build, machine with a load average of 42 from other
+work, so the times are high; the ratio is what the change is):
+
+| Drawing | Before | After | |
+|---|---:|---:|---:|
+| the emblem, 5,256 segments | 120 ms | 79 ms | 1.5× |
+| a drawn outline, 12,000 segments | 713 ms | 166 ms | 4.3× |
+| a drawn outline, 19,800 segments | 1,717 ms | 301 ms | 5.7× |
+
+Both columns come from the same alternating runs, so the machine's load counts in both. Timed
+once more with the change in and nothing else running, the three take 48 ms, 107 ms and 190 ms.
+
+Nothing changed in what the search finds: the profiles, their order and their curve ids are the
+same, which the sketch crate's tests check by comparing an island-by-island search with one over
+the whole sketch, and two new tests cover the loop that visits each node once and an imported
+outline of 3,000 segments as one profile.
+
+The Insert SVG window used to re-import and re-evaluate the drawing for every change of X, Y,
+scale or angle: 59 ms a change for this emblem, 120 ms once the sketch already held the drawing.
+It now imports the drawing once, as drawn with its middle at the sketch's origin, and draws that
+preview moved by the window's placement: the similarity goes on each piece before it is sampled
+(`sketch_display::curve_with_budget_placed`), so it is exact — an arc keeps its sweep, a conic its
+weight. Each change costs a frame, 4-6 ms, and starts no worker at all. The drawing's box follows
+the placement, so Fit and the view's depth range see where it is, and OK still imports it once
+more with the placement shown.
+
+Painting the drawing was never the cost: a frame of the window over the 5,256-curve preview costs
+1.3 ms still, and 4-6 ms while it moves. Its segment count is what the region search reads, so
+fewer segments make imports and every later edit of the sketch cheaper too.
+
+### Simplifying a dense drawing on the way in
+
+The insert now takes `simplify`, the Simplify box of the Insert SVG/DXF window: a distance in mm
+of the drawing as it is drawn (the same at any size factor, so the window's preview at scale 1
+and the confirmed insert retain the same edges), within which runs of lines that meet end to end
+are followed by fewer lines (Douglas-Peucker, each removed vertex no further than that from the
+outline kept; arcs, circles, splines and text stay as drawn). It is off by default, 0 — it moves
+the outline by up to its value.
+
+A dense drawing's Simplify row opens on **Auto**: the smallest distance at which `sketch.insert_svg`
+actually adds the drawing to a sketch, worked out by `sketch.drawing_bounds`' `fit` on the read the
+window already does. It tries the insert on a scratch sketch at the cap (a hundredth of the
+drawing's span), doubles down to a distance that fits, then bisects to 0.01 mm, so the answer is
+the distance asked for, not a guess from the drawing's size: a distance no distance can fit (more
+splines or circles than a sketch takes, which Simplify leaves as drawn) leaves Auto unavailable
+instead. Auto owns the number; turning it off keeps it and lets it be lowered by hand. Reading and
+fitting cost a 55 mm, 900,000-edge drawing 373–402 ms (`drawing_bounds`, `profiling`, three runs),
+against 155–195 ms to read it without the fit; a 1,000,000-edge one 700 ms against 486–494 ms —
+all of it beside the window, in the operations panel's row, so nothing of it is on the window
+thread.
+
+`sketch.insert_svg` through `solidcraft-cli run`, `profiling` build, a quiet machine (load 17),
+three runs each, medians:
+
+| Drawing | As drawn | Simplify 0.05 mm |
+|---|---:|---:|
+| the emblem, 5,256 edges | 49 ms, 5,256 curves | 19 ms, 1,807 curves |
+| a circle of 30,000 edges | refused (a sketch takes 20,000) | 9 ms, 64 curves |
+| a circle of 200,000 edges | refused (a sketch takes 20,000) | 54 ms, 64 curves |
+| a circle of 500,000 edges, 8.7 MB | refused (a sketch takes 20,000) | 130 ms, 64 curves |
+
+The reader took at most 200,000 drawn entities; it now takes 1,000,000 (about 80 MB of geometry,
+on top of the 64 MB file cap), so a very dense drawing can be simplified on the way in instead of
+being refused. Nothing else about the import changed: every edge as drawn at 0, the same arcs,
+circles, splines and text whatever the distance, and the sketch's own point cap still applies to
+the curves added. A run too complex for the simplifier's work budget is kept as drawn, with a
+warning, never coarser than the distance asked for.
+
+## Building for measurements: the `profiling` profile (2026-10-29, #8185)
+
+`cargo build --profile profiling -p solidcraft -p solidcraft-cli` builds `release` without
+its thin LTO and incrementally, into `target/profiling/` (run `target/profiling/solidcraft-cli`,
+not the one in `target/release/`). Iterate with it, and take the numbers a pull
+request reports with `--release`.
+
+Apple M4 Max, `main` at 9cba66c1, a private function added to one file, then the app rebuilt:
+
+| | edit in `ui-egui` | edit in `kernel` |
+|---|---:|---:|
+| `release` | 86–94 s | 127–128 s |
+| `profiling` | 3.3–3.5 s | 8.7–9.3 s |
+
+65–70 s of each `release` rebuild was the thin LTO link of the `solidcraft` binary. The cost
+when running, three alternating runs each: `bench-open` of a 1,280-body design without the
+model cache took 9.6 s of CPU time against 9.0 s (wall 3.94–5.08 s against 3.76–4.82 s), and
+`run examples/acceptance/sensor_enclosure.json` 3.4 s against 3.2–3.3 s (wall 1.40–1.42 s
+against 1.33–1.41 s): about 4–7% more CPU time.
+## The stand-up offer waits beside the window (2026-11-12)
+
+After a STEP or IGES file opens, SolidCraft may offer to stand it up, after weighing how its
+bodies rest. That meshes up to 64 of them. Just after an open, the same bodies are being meshed
+beside the window (`open_meshing`), and the window thread waited for that work: the frame that
+finished the open of a 561-body STEP printer assembly took 0.96–1.66 s, of which 0.79–1.51 s
+was the offer (`SOLIDCRAFT_PROFILE_FRAMES=1`, NVIDIA GB10, release build, three opens each,
+alternating). Only about 0.2 s of that was work: `perf` found the window thread waiting on the
+meshes' `OnceLock`.
+
+While bodies are being meshed, the estimate now runs on a thread of its own and the offer is made
+on a later frame; a design changed meanwhile gets no offer. The same frame now takes 136–168 ms,
+none of it in the offer.
 
 ## Edges made by booleans: each point evaluated once (2026-10-16)
 
@@ -212,7 +370,7 @@ work budget - is unchanged.
 
 ## Display tessellation plans (#303, 2026-10-12)
 
-`Body::display_mesh` meshes from a `TessPlan` (`crates/kernel/src/tess`): every edge is
+`Body::display_mesh` meshes from a `TessPlan` (`solidcore/crates/solidcore-tess/src/mesher`): every edge is
 sampled once and both faces use those nodes exactly (watertight by construction); planar
 faces are a constrained Delaunay triangulation of their edge nodes alone; faces bounded by
 their parameter box are structured grids zipped to the edge nodes; other four-cornered faces
@@ -641,6 +799,194 @@ and paint nothing (no text layout, icons or eye/fold buttons), so the cost follo
 screen rather than the rows in the tree. Scrolling, Find in Browser and drag and drop still see
 every row's place.
 
+## The active placement's bodies: one name index for the listing (2026-11-12)
+
+With a component active (a STEP assembly opens with its top component active), the model scene
+asks for the active placement's bodies at every build. Listing them named each placement's
+bodies with a fresh index of every occurrence and body in the design (`WorldNames::new`), once for
+every placement in the subtree: the subtree times the design. On a 561-body STEP printer
+assembly that was about 70 ms of each model scene build, so every appearance or visibility edit
+cost a frame of over 100 ms. The listing now makes the index once, when a placement first needs
+it.
+
+Measured on that assembly (NVIDIA GB10, release build, `SOLIDCRAFT_PROFILE_FRAMES=1`, two runs
+each, alternating): eight colour changes of 20 bodies, and the model scene of the frame that
+finishes the open.
+
+| | each colour change | model scene, finishing the open |
+|---|---|---|
+| before (`main`) | 111–202 ms | 136–188 ms |
+| after | under 50 ms (no slow frame) | 7–8 ms |
+
+## Each frame of a large assembly: less work for what is not on screen (2026-11-12)
+
+Every pointer move over the window draws a frame, and a laptop draws up to 120 of them a second
+(ProMotion): a frame's own work is what the window costs in power while it is used. On a
+561-body STEP printer assembly (hundreds of Rigid Group joints), the window thread spent about
+5 ms on each frame with the pointer over nothing. A third of it went to work for things off
+screen or answers that had not changed:
+
+- The History bar made every joint chip at every frame (hit-testing, painting, a tooltip and a
+  menu each), its scroll area showing a few dozen; it also copied every joint's name first. Chips
+  out of view now keep only their place and their handle.
+- The Browser's placement rows each went through every joint of the design, naming the other
+  placement by a search of every occurrence. The joints of each placement are now indexed once
+  per design version.
+- The view's free-area search, quartic in the edges of the panels over the view, ran several
+  times a frame with the same panels. Its recent answers are remembered.
+- Every icon drawn looked its id up along the alias and accent lists; an id's master and accent
+  are now remembered (the icon audit still hears every request).
+- Which joint glyphs to draw looked up the Joints folder's visibility again for every joint.
+
+Window thread CPU per pointer move (400 moves through the control channel, NVIDIA GB10, release
+build, median of three runs each, alternating; a busy shared machine, so the runs vary):
+
+| | over empty view | over the model | over the Browser |
+|---|---|---|---|
+| before (`main`) | 5.4 ms | 4.6 ms | 4.9 ms |
+| after | 3.5 ms | 3.9 ms | 3.6 ms |
+
+What is left is mostly what is on screen: about 100 joint chips, the Browser's rows, the
+toolbar, and egui's tessellation and painting. With nothing moving, the window draws no frames
+(0.8 % of a core idle with the assembly open).
+
+## Whole-body highlights: edges drawn from the model's own lines (2026-11-11, #5646)
+
+Hovering a Browser row that holds a whole assembly lights every body under it. The faces were
+already lit from what the model has on the GPU (its plans, blocks and placements), but the
+edges were not: the highlight built a copy of every edge of every lit body on the CPU (a halo, a
+line and a dimmed hidden line for each segment) and uploaded it, at each change of the hovered
+row.
+
+Now each body's edge lines are recorded where the model's blocks hold them, and the highlight
+draws those same lines again in its own colours and widths (`LitEdges`, the `vs_line_lit`
+shader entry, which reads the style from the draw's first vertex). Nothing is built or uploaded.
+Where the view draws no edges (Shaded), the highlight still copies them.
+
+Measured on a 561-body STEP printer assembly (194 parts, 2.8 million triangles, 600,000 edge
+segments), NVIDIA GB10, 3774 × 2094 viewport, release build, Shaded with edges: the pointer
+moved on and off the assembly's row 20 times through the control channel, `SOLIDCRAFT_PROFILE_FRAMES=1`
+reporting each highlight build.
+
+| | highlight build | edge bytes built and uploaded |
+|---|---|---|
+| before (`main`) | 20–24 ms (median 22) | 57 MB (38 MB lines, 19 MB hidden) |
+| after | 1–2 ms | 0 |
+
+The GPU draws the same segments as before. The few edges a body can be picked by that the view
+does not draw (smooth edges between tangent faces, in a shaded view) are still copied, so the
+highlight lights the same edges as before. `whole_body_hover_edges_look_as_their_copies_did`
+renders the hover both ways.
+
+In Wireframe the model draws no faces, so a whole hovered body's faces are still copied (239 MB
+and about 150 ms for this assembly): the next section removes that copy.
+
+## Whole-body highlights in Wireframe: faces evaluated from plans (2026-11-12)
+
+In Wireframe the model draws no faces, so a whole hovered or selected body's faces could not be
+drawn again from the model's own triangles, as they are when the view shades: the highlight
+copied every triangle of every lit body on the CPU and uploaded it, at each change of the
+hovered row. Now the highlight hands the GPU each body's display plan and draws the triangles
+the GPU evaluates from it (the highlight scene's own `planned` bodies), as the model does when
+it shades. Without GPU evaluation the triangles are copied as before.
+
+Measured on the 561-body STEP printer assembly (2.8 million triangles), NVIDIA GB10, 3774 × 2094
+viewport, release build, Wireframe: the pointer moved on and off the assembly's Browser row 20
+times through the control channel, `SOLIDCRAFT_PROFILE_FRAMES=1` reporting each highlight build.
+
+| | highlight build | triangle bytes built and uploaded |
+|---|---|---|
+| before (`main`) | 178–190 ms, each a frame over 180 ms | 239 MB |
+| after | 21–36 ms (median 22) | 0 |
+
+The GPU evaluates the 561 plans in under 5 ms (the longest GPU workload in an `nsys` trace of
+the same hovers). The remaining CPU time was the copy of the bodies' edges, which drawing the
+model's own edge lines again (the section above) removes as well.
+
+## The History bar: a step out of view only takes its place (2026-11-13)
+
+The History bar paints only the steps in view, but every step of a long history still did work
+at every frame. The bar copied each feature's name into a list and built a table of every
+result. Then, for each step, in view or not, its widget copied the theme, built the step's handle
+name and copied it into the handle registry. For each step out of view it also asked egui twice,
+for the focus and for open menus. On Rover-v7 (3,324 features) that was 0.86 ms of every frame.
+
+What changed:
+- **The bar's list is kept while the features stay the same**: each feature's name, icon, icon
+  accent and handle name. Its key is of the same kind as the vertical History's row plan's: the
+  session, its revision, the document's address and the feature count. When the key changes,
+  the list is checked against the features, value by value and without allocating (about
+  0.06 ms here), and built again only if one differs: a selection or a step of a sketch drag
+  builds nothing. Nothing in the list depends on the theme, the results, the selection or the
+  marker.
+- **A step's result is read at its own place** while the results line up with the features, one
+  result each. Otherwise the table is built as before.
+- **A step out of view takes its place and publishes its kept handle**, nothing more. A run of
+  such steps asks egui once about the focus and open menus.
+
+Every step still publishes its `timeline:` handle, and the marker, drops and Shift+click ranges
+see every step's place as before.
+
+Median UI time of a frame on Rover-v7, in a headless test build (Windows 11, 48 CPU threads,
+`ci` profile, 300 frames a round, window 2560 × 1392, the camera turning every frame). Each
+number is the median of the rounds measured, two before and six after. For the frame, the rounds
+stayed within 0.02 ms of each other before and 0.13 ms after; for the bar, within about 0.01 ms.
+
+| | frame, before | frame, after | inside the bar, before | inside the bar, after |
+|---|---|---|---|---|
+| History bar shown | 3.09 ms | 2.34 ms | 0.86 ms | 0.17 ms |
+| a feature selected | 3.12 ms | 2.40 ms | 0.89 ms | 0.20 ms |
+| "Fold the History bar into groups" on | 3.06 ms | 2.61 ms | 0.84 ms | 0.37 ms |
+| History bar hidden | 2.05 ms | 2.07 ms | — | — |
+
+Nothing drawn changed: each state painted the same number of shapes before and after (562, 566,
+772 and 408), and a test compares a frame drawn from the kept list with the frame that built it
+(the same handles at the same points, the same shapes).
+
+What remains inside the bar is one pass over the steps (about 40 ns each). With "Fold the
+History bar into groups" on, the grouping plan (`entries`, `folders`, `view`, `within`) and its
+per-feature marks are now cached across frames in egui context memory keyed by document/session
+state, grouping preference, scope, marker and fold revision (`Folds::revision`), with viewport
+hover (`from_view`) resolved in O(1) without rebuilding either cache; steady-state frames and
+viewport hover changes no longer recompute grouping or rebuild the results table.
+
+## A picked Move feature: each body's faces measured once (2026-11-13)
+
+A Move feature makes no body and names no faces, so the highlight of a picked or hovered one
+comes from `changed_faces`, which compares the states either side of the feature. It skipped
+the bodies a feature left alone (#14166), but a Move changes every body it moves: each was
+measured with `Body::faces` before and after, and `Body::faces` meshes the whole body. The
+highlight is built again at every hover change, and the feature's faces are asked for once for
+the selection and once more while the feature is under the pointer.
+
+Now a body's faces are measured once per geometry and tolerance (`ModelBody::faces_at`, shared
+by snapshots like its mesh), so a rebuild of the highlight meshes nothing. The same faces are
+lit: the measurements are the ones `Body::faces` gave, at the same tolerance. The Configuration
+Table's Add Column menu had the same cost: its Face Appearance list of a body's faces measured
+the body again at each frame while it was open, and now reads the joints' measurement
+(`ModelBody::joint_faces`, the same tolerance).
+
+Measured on an assembly of 103 moved bodies (imported STEP parts, 671 faces, about 1.7 million
+triangles in the design), Ryzen 5 7600X, NVIDIA GeForce RTX 5070, Windows, release build, through
+the control channel with `SOLIDCRAFT_PROFILE_FRAMES=1`. Inside one build of the highlight on
+`main`: 1554 ms in `changed_faces`, of it 1552 ms in `Body::faces`; drawing the lit faces 16 ms.
+
+| | before (`main`) | after |
+|---|---|---|
+| the pointer first comes onto the Move feature's row | 1.5 s | 1.6 s, once |
+| click the row | 3.0 s | 6 ms |
+| 25 pointer moves across the model, the feature picked | 28 s | no frame over 50 ms |
+| the pointer onto the first items of the feature's menu | 1.9 s | no frame over 50 ms |
+
+First hover and edits of a non-copy rigid `Move` feature now avoid calling `Body::faces` on the
+UI thread whenever the evaluated rigid motion alone proves whether every face moved (zero move,
+pure translation, screw motion, or off-axis rotation outside the body's `outline_bounds`),
+emitting face points in a single mesh pass per body and lazily consulting `faces_at` only if a
+later feature renamed a face or a rotation axis passes directly through a body (in which case
+only the post-move body is measured, recovering pre-move centroids/normals by the inverse rigid
+matrix). Selecting multiple faces on one body (such as a picked Move feature) also batches their
+highlight triangles and hidden outlines into a single mesh/edge pass per body.
+
 # Recompute performance
 
 `solidcraft-cli bench-edit <script> <param> "(<old>) * 1.02"` builds a design from its script
@@ -683,6 +1029,159 @@ errors) through edits, suppression, roll-back, undo and redo. Setting a sketch d
 can still recompute (oracle 61, 62): solving the sketch moves its points by rounding noise, so
 its inputs are not exactly the old ones. Oracle 59's first parameter edit fails (a recipe
 expression the bench's `* 1.02` can't scale) and is left out.
+
+Renaming a parameter changes no value, so it recomputes no feature (#611): as for a body or a
+feature rename (#3044), the model keeps every result and takes the renamed design's fingerprints.
+A sketch the rename reaches (a dimension's parameter, a point's or a pattern's expression) keeps
+its solve: the solved copies the model keeps of it take the new name, as solving the renamed
+sketch gives them, and their cache keys follow. A rename that reaches sheet metal or plastic
+rules, canvases or placements, or a message that quotes the old name, is still evaluated. On the
+20 x 20 hole plate (`parameters.rename` of the box length) the step went from 22413 ms (every
+feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
+18660 ms to 1.4 ms.
+
+## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
+
+A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
+grew with the fit points of its four outer curves, not with the surface. A canopy 1.1 m by
+1.78 m through 13 × 7 splines took 33.6 s, all but 0.1 s of it in one kernel query,
+`curve_face_gap_bound`, run 864 times.
+
+After the surface is built, each side's drawn curve is proved to lie within its edges'
+tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
+ran once for every line between two of them. A proof costs the same for a short line as for a
+whole span: 257 nearest-point searches on the surface, the first a global search over its
+control net, then the enclosure of the gap over at least 32 pieces. So one span, a single
+cubic, cost 24 proofs, and a network's proofs were 24 times the spans of its four sides.
+
+A side is now proved against the 3D sketch path's own curves (`CurveSource::Path`,
+`path_pieces`): each span of a drawn spline, each arc, each line, one proof a curve. The
+surface is fitted to the same points as before, and the kernel's proof is the same.
+
+`solidcraft-cli run` of a script that draws the splines and builds the surface, `profiling`
+builds of `main` (0796c7d6c6) and of this change run alternately, three runs each, on an Apple
+M3 Pro (11 cores, load average 6 to 12 from the system's file indexing). Medians and ranges of
+the `surface.boundary` command:
+
+| Network | Proofs before | Proofs now | `main` | Now |
+|---|---:|---:|---|---|
+| Canopy, 5 × 4 splines | 336 | 14 | 8.61 s (8.49–8.87) | 0.72 s (0.70–0.77) |
+| Canopy, 7 × 5 | 480 | 20 | 17.60 s (17.18–17.79) | 0.71 s (0.70–0.78) |
+| Canopy, 9 × 5 | 576 | 24 | 22.35 s (21.95–23.24) | 0.84 s (0.82–0.88) |
+| Canopy, 13 × 7 | 864 | 36 | 33.63 s (33.61–33.76) | 0.98 s (0.96–0.99) |
+| 200 mm panel, 4 × 3 splines, 14 spans on its sides | 336 | 14 | 3.54 s (3.44–3.54) | 0.25 s (0.18–0.26) |
+| 200 mm panel, 4 × 3 splines, 96 spans on its sides | 2,304 | 96 | 16.31 s (15.98–16.67) | 0.67 s (0.66–0.68) |
+
+The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
+the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
+run, 1,056 proofs to 44 (one run each).
+`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
+5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
+
+The surface is the same: one face each, the same area to the last digit printed
+(2,044,045.095397 mm² for 13 × 7), and a STEP export that matches line for line, the split
+of the canopy by a closed 3D spline included. What changes is what the edges' tolerance
+states. It was twice the proved distance of those lines from the surface, so it carried each
+line's sag from the spline. It is twice the proved distance of the spline itself: 0.110 mm
+became 0.015 mm for the 5 × 4 canopy, 0.0125 mm became 0.0021 mm for 13 × 7 (the one
+number that differs in the STEP files, their uncertainty), and 0.023 mm became 0.014 mm in
+the design that showed the problem.
+
+A split of such a face by a closed 3D spline is not faster (3.5 s for 23 fit points, 13.2 s
+for 89 on the 13 × 7 canopy, as on `main`): that is the surface intersection of each span's
+strip with the face, #26359.
+
+## A modelled Thread on holes: every wall set to size in one face move, then one cut (2026-12-04)
+
+A modelled Thread feature on several holes took time that grew with the square of its faces. A
+120 × 200 × 13 mm plate with 4 mm holes 20 mm apart, threaded M4x0.7, took 68 s for 6 holes and
+269 s for 12. Each hole's wall is first set to the thread's size by a face move (`sized_face`,
+`kernel::offset_faces`), then its groove is cut. The holes went one at a time, so the face move
+of the k-th hole ran on a body that already had k − 1 grooves. The face move copies the whole
+body, bounds the trim curves of every face again and checks that the body faces outward. The
+grooves' helical faces are most of that work: 12 holes with 6 of them threaded took 70 s, as 6
+holes all threaded did (69 s). Threading 5 holes, then a 6th in a second feature, took 49.3 s
+and 21.9 s; the 6th hole alone takes 1.5 s.
+
+A Thread feature now cuts internal threads on holes that lie apart as a pattern of tapped holes
+does (`cut_apart_taps`): it sets every wall to size first, joins the grooves into one tool, and
+cuts them with one boolean and one check. The grooves keep the feature's flank style.
+
+The walls also move to size together (`sized_faces`). A face move works on the whole body, so one
+move per wall still cost each wall the body's size: 0.57 s a wall with 6 holes, 0.82 to 0.88 s
+with 12, 10.0 s of the feature's 23.9 s. Walls whose moves differ by no more than `AT_SIZE` (1e-6
+mm) now share one move. One thread's holes measure radii a few bits apart: grouped by exact
+distance, 12 holes made 3 moves and 4 holes 4. A group of external threads (`cut_grouped`) moves
+its faces the same way.
+
+Release builds on a 14-core Mac, run with the command-line tool. `main` (41d4326ba3) and one move
+per wall (131ee45ca5 with the grouped cut) ran alternately, load average under 8. One face move is
+this change on ae46216a22, 6 and 12 holes alternating. The thread code and the face move are the
+same on both bases. `main` at ae46216a22 took 71.8 s for 6 holes and 283.1 s for 12 (one run
+each, load average up to 16).
+
+| Holes threaded | `main` | One move per wall | One face move |
+|---|---|---|---|
+| 1 | 1.6 s | 1.5 s | 1.5 s |
+| 6 | 68.2 s (67.8 to 69.6, 3 runs) | 10.1 s (10.0 to 10.3, 3 runs) | 9.1 s (9.1 to 9.3, 3 runs) |
+| 12 | 269.4 s | 23.3 s | 18.3 s (18.2 to 18.3, 3 runs) |
+| 54 | not run | 218.3 s | not run |
+
+The times are the Thread feature's. A whole run of the 6-hole plate took 10.0 to 10.2 s and the
+12-hole plate 20.0 s (3 runs each), 1.99 times as long. The one face move took 2.29 s for 6 walls
+and 4.55 s for 12, 0.38 s a wall at both. At 6 and 12 holes the plate's volume, area, face count
+and edge count match `main`: 311,212.60 and 310,425.20 mm³.
+
+The walls still go one at a time where the grooves can't share a cut: tools that meet, chamfered
+ends, a thread run to a hole's bottom, a taper thread, a hole narrowed first, and a build with
+validation other than each feature. Each wall there still pays for the grooves before it; that
+cost is the kernel's face move.
+
+## Mirror: a body of planes and splines is its record reflected (2026-12-03)
+
+Mirroring a body made a new body in SMLib: the body's SMLib form, `SmBrep::Transform` on a copy
+of it, then that copy's export read back as the mirror image. A reflection goes through
+`SmBrep::Transform`'s decomposition and mirror steps, and the mirror step makes the trim curves
+of every face again (`solidcore-kernel`'s `topology::brep::mirror`). A user's IGES surface body
+of about 3,000 spline faces took 30 minutes to mirror (`solid.mirror`, 1,797.7 s through
+`solidcraft-cli run`), and moving it took 0.02 s.
+
+A mirror keeps lengths and angles, so a record of planes, splines, lines and conics is reflected
+as it is moved: every point and control point is reflected and every parameter, pcurve and
+tolerance stays (`solidcraft_kernel::placement::reflected`). What a reflection changes is the
+side: each surface's natural normal comes out against the image of its old one, so each shell
+uses each face from its other side, and each edge's radial cycle runs the other way round it.
+The canonical walk takes a face used from its other side backwards, so the edges and vertices
+are numbered again; faces keep their order, and the history maps each edge to its source's. A
+body with other surfaces (cylinders, cones, spheres, tori, revolutions, blends, sweeps) or a
+mirror that also scales still goes through SMLib.
+
+`benchmark_mirror_large_sheet` (`crates/kernel/src/placement_tests.rs`) imports an open sheet of
+n × n bilinear spline patches from IGES and mirrors it both ways, alternating, three runs each in
+one process (Windows 11, 6 cores, `profiling` build, other builds running), medians and ranges:
+
+| Faces | SMLib's mirror | Record reflected |
+|---:|---:|---:|
+| 100 | 272 ms (226–956 ms) | 1.5 ms (1.2–1.6 ms) |
+| 400 | 1,360 ms (1,260–2,912 ms) | 7.5 ms (7.4–8.1 ms) |
+| 900 | 4,348 ms (4,152–4,558 ms) | 17 ms (17–70 ms) |
+| 1,600 | 4,196 ms (4,108–5,050 ms) | 57 ms (36–79 ms) |
+
+At 400 faces `SmBrep::Transform` was 2,528 ms of the 2,912 ms profiled; reading its export back
+took 185 ms more. A rotation of the same sheets takes 0.3–9 ms. On the same machine the user's
+body took 1,709 s through SMLib, 1,707 s of it in `SmBrep::Transform`; its record is reflected in
+0.05–0.29 s (two runs), with the same counts, area and box, and the whole `solid.mirror` command
+takes 0.73 s.
+
+The image is the one SMLib made: `a_mirrored_sheet_is_its_record_reflected` checks, for a sheet
+of patches and a box, the same face, edge and vertex counts, area, volume and box as SMLib's
+mirror, every face at the image of its source's points and facing the image of the side it
+faced, the history, a valid SMLib check of the record read back, and the source again when
+mirrored twice. On the user's body, `inspect.compare` of the body and its mirror image gives the
+same counts and area as before, and the same deviations (largest, mean, area past the tolerance)
+to 1e-12 mm.
 
 
 ## Prism pairs, body measurements and the evaluation cache budget (2026-10-13)
@@ -937,6 +1436,43 @@ all six distance-preview regressions pass, covering intermediate geometry, exact
 convergence, unchanged document/undo, obsolete errors and setup changes. A separate regression
 checks the arrow's position on each held input frame.
 
+## Move drag preview: built once, moved on the GPU (2026-11-13)
+
+The Move preview draws the moved bodies from their own triangles, without evaluating the design.
+It still built a new scene at every change of the move: every triangle of the moved bodies
+transformed on the window thread, every triangle again as the ghost of where the bodies were,
+and the viewport uploaded the whole scene. Now the bodies are built once where they stand and
+the renderer draws them moved by one rigid motion, as it draws a component dragged with its
+triad (`MovingLayer`); the ghost is built once too and stays in the preview's own scene. A step
+of the drag builds and uploads nothing. Where the view draws no layer (no GPU, a section, an
+analysis or isocurves shown, a component moved and not captured), the bodies move differently
+from each other, or they stand more than 65.536 m from the origin along an axis (a layer keeps
+the `f32` rounding of where its bodies stand), they are built where they land as before. A
+frame that draws no layer (Ctrl held to pick through the preview, also when it is pressed
+before or let go after a free drag) makes the renderer let the scene go, so the scenes are
+built once more afterwards. A motion that turns the bodies still moves each of their drawn
+points once a step, to find the preview's extent; the ring's times below include it.
+
+Measured on a Move of 103 bodies (imported STEP parts, about 1.7 million triangles in the
+design), Ryzen 5 7600X, NVIDIA GeForce RTX 5070, Windows, release build: the triad dragged
+through the control channel (`ui.drag`), frame times taken as the gaps between frames.
+
+| Dragging the triad | `main` (`af8a0f755`) | this PR |
+|---|---|---|
+| An arrow, the distance changing at every frame: frame time (two drags of 40 steps, median of each) | 98 and 99 ms (10 fps) | 9 and 27 ms (38 to 111 fps) |
+| The same drags: worst frame | 117 and 119 ms | 33 ms |
+| The same drags: window thread per frame, median | 32 ms | 5 and 19 ms |
+| A ring, 40 steps: frame time, median and 90th percentile | 26 and 80 ms | 11 and 31 ms |
+| An arrow moved slowly (1 px a frame), 120 steps: frame time, median and 90th percentile | 8 and 78 ms | 9 and 30 ms |
+
+During a Move dialog triad drag drawn as a preview `MovingLayer`, pointer picking and hover
+re-evaluation are now suppressed by `viewport_drag_layer::holds_pointer` unless the user enables
+`move_drag_highlights`, eliminating per-frame raycasts and highlight rebuilds whenever the
+pointer crosses faces behind the dragged triad. When the highlight does rebuild with Move bodies
+picked, `build_highlight` uses O(1) `HashSet` lookups for replaced/live/deduplicated bodies and
+passes the rigid carry transform directly to `moved_body_outline` without cloning meshes.
+`a_move_drawn_as_a_layer_looks_as_it_did_built_where_it_lands` renders the preview both ways.
+
 ## Placement-only model reuse
 
 `Model::evaluate_shared(&Arc<Document>)` retains the document that produced a model and a weak
@@ -946,15 +1482,33 @@ explicitly supported local inputs. Session opening and refresh use this entry po
 reach, occurrence movement, scratch sessions and Undo/Redo share its decision. Joint solving,
 motion traces, view revision and world placement still follow the normal refresh path.
 
-Eligibility is computed during ordinary evaluation with its existing feature-owner index.
-The initial supported set is new-body boxes/cylinders/spheres/tori, embedded STEP/mesh imports,
-sketches on explicit local planes without links or 3D wires, and new-body extrudes of their own
-component's sketches without To Object, From Object or Through All. Other features, attachments,
-failed/skipped/stale results, primed evaluation and `no_cache` retain ordinary evaluation.
+Eligibility is computed during ordinary evaluation with its existing feature-owner index and
+per-feature before/after model states. The supported set covers component-local parametric
+features whose inputs and targets stay strictly inside their own component: boxes, cylinders
+(without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
+embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
+extrudes (without To/From Object or picked placements), revolves (without To Object or external
+axes), sweeps and lofts over own sketches/bodies, pipes (along an own sketch or an own body's edges),
+coils (numeric or own-sketch axis; own section sketch), construction planes on local planes, fillets, chamfers, shells, drafts (on local
+neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
+the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
+component patterns, picked placements, external axes or foreign sources), moves (without model
+rotation axes), scales (fixed origin or centre), splits (local plane, own sketch or own tool
+bodies), combines of own bodies, local sheet-metal features (`SheetBase`, `SheetContour`,
+`SheetFlange`, `SheetHem`, `SheetPerforate`, `SheetFold`, `SheetPath`, `SheetTab`, `SheetBead`,
+`SheetUnfold`; excluding world-placement conversions), and local frame features (`FrameMember`
+without cross-component pairs, `FrameMemberTurn`, `FrameTrim` on own members/local planes,
+`FrameCope` on own bodies). Any cross-component reference, external plane/face/axis, foreign
+boolean target, `CapturePosition`, unclassified feature, failed/skipped/stale result, primed
+evaluation, singular occurrence transform or `no_cache` conservatively retains ordinary evaluation.
 The borrowed-document `evaluate` invalidates the retained proof. A saved model establishes a
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
 fingerprints can change while the geometry state stays identical.
+
+`placement_local_feature` matches every feature kind by name, with no catch-all: a new kind does not
+compile until it is given a rule or listed as not classified. Kinds not classified yet are listed
+together, so adding one means checking all of its inputs and moving it to its own arm with a test.
 
 Every non-placement document field and every feature field is compared explicitly. Immutable
 import arrays/text are accepted by retained Arc identity; replacing an allocation conservatively
@@ -1012,3 +1566,221 @@ cache. These counting-only hooks/switch are absent from the published source and
 
 [Reproduction code, exact source/executable hashes and per-operation release samples](https://gist.github.com/takuto-NA/cf4c0c9a40f50d44e1b6cda96bba18bd)
 cover both baseline contexts and the independent counting probe.
+
+## Occurrence placements: one children-by-parent index (2026-11-05)
+
+`Document::placements` walks the assembly tree from the root and, for each component it visits,
+scanned every occurrence for that component's children: placements times occurrences. It runs
+for every world placement (`body_frames`), the Browser, the viewport, edit in place, motion and
+export. `OccurrenceTree` (`crates/doc/src/occurrence_tree.rs`) builds the children of each
+component once, in one pass and in document order, and the walk reads them from it. The walk's
+order, its depth and count caps and where it stops are unchanged; a test compares it with the
+scanning walk on 13 shapes and on hostile generated documents. `inside_component` uses the same
+index.
+
+`benchmark_placements_walk` (ignored; `cargo test --release -p solidcraft-doc --lib
+benchmark_placements_walk -- --ignored --nocapture`) times both walks on a generated board-like
+assembly: `top` modules, each holding `parts` parts of 9 pins. It runs each order in turn (the
+scanning walk first in each round, then the tree first), so neither walk always runs on a cache
+the other warmed. Windows x64, AMD Ryzen 7 7800X3D, Rust 1.99.1, release profile; median of 9
+rounds per order, in milliseconds, the tree's time including building it:
+
+| Occurrences | Placements | First | Scanning | Tree |
+| ---: | ---: | --- | ---: | ---: |
+| 1,010 | 10,011 | scanning | 6.118 | 1.645 |
+| 1,010 | 10,011 | tree | 6.022 | 1.643 |
+| 2,539 | 97,540 | scanning | 121.283 | 15.711 |
+| 2,539 | 97,540 | tree | 120.094 | 15.456 |
+
+The order moves either walk by about 1%.
+
+Both walks return the same placements in the same order (the benchmark asserts it).
+
+## A camera move patches the model scene's changed blocks (2026-11-22)
+
+The model scene was built again after every camera move. `scene_key` hashed the display
+refinement's generation (`display_lod::Lod::generation`), and the planner bumps it whenever the
+set of drawn steps changes — its bodies' edge simplification steps, one per body, chosen from how
+many pixels per millimetre the view gives it. On an assembly, a camera move of any size flips
+some body's step, so the key changed and `publish_model_scene` built the scene again: every shown
+body's draw, its palette slots and its block, to throw away every block the block cache (#1148)
+kept. On grid100 (56,100 bodies, 276 M triangles, 3,600 blocks) the app's own frame log put
+168–180 ms of each camera move's 383 ms in "model scene"; the GPU frame is 9 ms.
+
+The published scene now keeps the draws of each of its blocks, and a change of the refinement's
+generation alone patches it: the bodies whose edge step changed have the blocks they are in
+rebuilt from those draws, keyed as a build keys them, and republished with a new patch number
+(as `publish_levels` already republishes levels) so the renderer uploads only the changed blocks.
+Nothing else in the key may have changed; a body drawn at another step draws other triangles and
+so a new block, which still builds the scene, as any other change does.
+
+`scene_rebuild_cost` (in `crates/ui-egui/src/viewport.rs`, ignored: a manual measurement on
+`SOLIDCRAFT_SCALE_DESIGN`) times the build and the patch on the same design, `ci` profile,
+Apple M2 Max, a load average of 5–18 from other work on the machine (the whole rebuild is the
+number that matters; the patch is two orders below it):
+
+| grid100 | ms |
+|---|---:|
+| whole scene, cold (first build after the open) | 2,784 |
+| whole scene, warm (what a camera move did) | 136 |
+| patch, one body's edge step changed, one block rebuilt | 1.1 |
+| patch, all 56,099 bodies' steps changed, every block rebuilt | 658 |
+
+The still picture is unchanged: the ORBIT harness on grid100 (40 frames orbiting 56,100 bodies)
+printed `painted=bf55f6f89fd7978a` both before and after, over the same 276,227,800 triangles.
+
+The harness never shows the rebuild itself (`scene_builds=0` either way): its pointer orbit does
+not let the camera rest for `REFINE_STILL_MS`, so the refinement, and with it the rebuild, only
+happens in the app when a person's camera move ends.
+
+# Drawings
+
+## A sheet's views: bodies prepared and meshed once between them (2026-12-03, #25781)
+
+A design of 104 bodies with spline (NURBS) skins, on a sheet with the four standard views at 1:5,
+took about 12 s to draw in the Drawing workspace, and each change of the base view's scale took
+about 9 s to draw again (the view and the two projected from it). A CPU sample of the view threads
+put nearly all of a view's time in `hlr::prepare`, which prepares a body for exact hidden lines:
+it trims every face, inverting the face's surface at each boundary sample, and that iterates on a
+spline surface. Two things were done once per view that do not depend on the view:
+
+1. **Each view prepared every body again.** The window draws a view per job, and each job started
+   with nothing prepared, so four views prepared each body four times; a sheet built in one go
+   (`drawing.export`, `drawing.scene`) already shared them. A job now lends what it prepared to the
+   next through the scene cache, for as long as a view of that model state waits. Once no view
+   waits, nothing is kept.
+2. **Each view meshed every body again.** Bodies drawn from the mesh are meshed at the view's
+   chord (0.05 mm of model at 1:5: 611,560 triangles here), then welded and indexed for the
+   hidden-line tests. None of that depends on the direction of view. Views that ask for the same
+   bodies at the same chord now share the meshes and their index, lent with the prepared bodies;
+   this serves a sheet built in one go too.
+
+Opening the sheet in the app, alternating builds of main and of the change, each run on a fresh
+sheet (Apple M2 Max, `profiling` builds, display on, load average 13 to 21 from other work,
+medians with the range):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| four standard views drawn (4 runs each) | 11.6 s (11.5 to 12.9) | 4.2 s (3.8 to 5.0) | 2.8× |
+| base view's scale changed, three views redrawn (6 runs each) | 8.9 s (8.2 to 10.6) | 4.0 s (3.6 to 4.6) | 2.2× |
+
+This table first gave 95 s and 31 s, and 58 s and 26 s. Those were taken with the display off,
+when macOS ran the app on its efficiency cores only: every time was 7 to 10 times longer, the
+ratios about the same. Take timings with the display on (`taskpolicy -b -p <pid>` shows the
+slowdown on demand).
+
+What was left was the first view, which still prepared every body (about 2.8 s of the 4.2 s).
+Nearly all of that trimmed the faces of bodies that have a freeform face and are then drawn from
+their mesh; telling such a body before it is trimmed was a change of its own (#22974, merged).
+
+Nothing changed in what is drawn: the sheet exported as SVG from both builds has the same paths
+(compared with the object ids, which each run draws anew, left out).
+
+Painting was measured too and left alone: with the views drawn, a frame of the sheet page took
+about 3 ms at any zoom.
+
+## A view drawn again: nothing prepared or projected twice for one model (2026-12-03, #25781)
+
+On the same design, changing the base view's scale still took 3.5 s after the change above: the
+view and the two projected from it were drawn from nothing. Two things were thrown away that a view
+drawn again can use:
+
+1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
+   the meshes, and without the bodies themselves once they hold more than 256 MiB as
+   `hlr::Prepared::heap_bytes` estimates it (what `hlr` can't draw stays known either way). The
+   cap was first 200,000 faces, which let a 2,244-body assembly keep about 7.5 GB: a face's trim
+   is sampled whatever the face's size, so the faces alone don't say what a body holds.
+2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
+   what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
+   stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over
+   all scenes), and a view asking for a scene again takes it.
+
+Neither helped until a third thing was fixed: on an assembly, any change to the design gives the
+model a new state, a scale change too, and everything kept was kept for the old one. What is kept
+is now carried to the new state body by body: a body the new state holds unchanged (the same
+display cell under the same name) stays prepared, and a scene stays when every body in it does.
+So a model change prepares only the bodies it changed.
+
+Changing the base view's scale between 1:4 and 1:5, three views redrawn each time, builds run in
+turn (Apple M2 Max, `profiling` builds, display on, load average 17 to 45, 6 runs each):
+
+| | main | views share (above) | this change |
+|---|---:|---:|---:|
+| scale changed, three views redrawn | 8.9 s (8.2 to 10.6) | 3.5 s (3.5 to 3.6) | 0.68 s (0.65 to 0.83) |
+
+A fresh sheet takes what it took (3.7 s in these runs for both). What a scale change still does is
+mesh the bodies drawn from their mesh at the new chord and project them.
+
+The sheets exported as SVG at 1:4, 1:2 and 1:5 after the changes have the same paths from both
+builds.
+
+## A command that reads a drawn sheet draws nothing again (2026-12-03, #25781)
+
+`drawing.export`, `drawing.print`, `drawing.scene` and `drawing.scene.hit` read a sheet by building
+it: every view was drawn again, although the window had just drawn the same views from the same
+model and kept them. On the design above, each export of the sheet the window showed took 5 s. The
+build now takes a view from the provider cache when the cache holds it as it draws now (the same
+model state, or one that shows the same, and the same view settings), and draws only the others.
+A view's job draws as the build does, so the lines are the same.
+
+The sheet with four views, drawn in the window, then read by command (Apple M2 Max, `profiling`
+builds, 2 rounds of each build in turn):
+
+| | Before | After |
+|---|---:|---:|
+| `drawing.export` to SVG (6 runs) | 5.0 s (5.0 to 5.4) | 0.05 s (0.03 to 0.06) |
+| `drawing.export` to PDF (2 runs) | 5.0 s | 0.05 s |
+| `drawing.scene` (2 runs) | 5.0 s (4.9 to 5.1) | 0.05 s |
+
+The SVG has the same paths from both builds (object ids left out, as each run makes new ones). A
+sheet no window has drawn is built as before.
+
+## The drawing changes together, on main (2026-12-03)
+
+The three changes above and #22974 (a body with a freeform face is told before it is trimmed)
+measured together, main before the first of them (1a7ba4b495) against main with all four
+(5122c0de0b), on the same design of 104 bodies and the same sheet (Apple M2 Max, `profiling`
+builds, display on, load average 8 to 23, medians with the range):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| four standard views drawn (4 runs each) | 11.0 s (10.9 to 11.8) | 1.86 s (1.83 to 1.98) | 5.9× |
+| base view's scale changed, three views redrawn (6 runs each) | 8.8 s (8.5 to 9.9) | 0.68 s (0.64 to 0.78) | 13× |
+| `drawing.export` of the sheet on screen, to SVG | about 6 s | 0.05 s | |
+
+The export's "before" was taken in a round with a load average over 65, and is high for that; the
+5 s of the section above is the calmer figure. The sheet exported as SVG has the same paths from
+both builds.
+
+## An assembly's views drawn from its meshes: no hidden pieces nobody draws (2026-12-04)
+
+Every view of an assembly of 2,244 bodies (194 distinct meshes) was refused with "the lines take
+more work than the limit allows", after 7 to 12 s. Its bodies are drawn from their meshes, and the
+mesh projection (`crates/engine/src/mesh_lines/scene.rs`) hit two of its limits:
+
+- It made every hidden piece of every line, and a view with hidden lines off drops them only
+  afterwards. Of the 2.0 to 2.1 million pieces a view of the assembly makes, 2.0 to 2.1 million are
+  hidden and 5,700 to 32,000 visible, against a limit of 1 million pieces.
+- Its occlusion work has a fixed limit of 200 million steps, whatever the scene's size. The
+  assembly's views need 223 to 378 million, about 100 to 180 for each of their 2.0 to 2.1 million
+  segments. With both limits lifted, the occlusion of a view takes 1.5 to 2.3 s.
+
+Now a view that draws no hidden lines makes no hidden pieces, and the work limit grows by 400
+for each segment (up to the 4 million segments allowed). The three views of the assembly are drawn:
+
+| View | Segments | Occlusion | Snapshot, all told |
+|---|---:|---:|---:|
+| front | 2,071,224 | 1.7 s | 11.4 s |
+| top | 2,032,004 | 2.0 s | 7.3 s |
+| iso | 2,138,838 | 2.9 s | 8.3 s |
+
+Most of the rest is meshing the bodies, 4.5 to 5.2 s, once for the views that follow. On the design
+of 104 bodies above, its four standard views take as long as before (3 runs each, alternating:
+2.21 to 2.50 s on main 3c0f5c97f2, 2.01 to 2.33 s with the change), and the sheet it exports as SVG
+draws the same lines: each straight line of it covers the same length in both, to 0.001 mm. A line
+two bodies' edges both lie on can be drawn by the other body's edge, in more pieces, because where
+lines lie on each other the mesh projection gave a stretch to the body with the nearest piece,
+hidden ones included. For the same reason a view without hidden lines reports fewer
+`covered_pieces`: a hidden piece under a visible one no longer counts.
+
+Apple M2 Max, `profiling` builds, display on.

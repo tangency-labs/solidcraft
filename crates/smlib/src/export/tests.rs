@@ -27,8 +27,8 @@ mod native_tests {
             let v = b.mass_properties(MEASURE_ACCURACY).unwrap().volume;
             assert!((v - exact).abs() < 1e-6 * exact, "{name}: SMLib volume {v}, closed form {exact}");
             let (native, report) = b.to_native_report().unwrap_or_else(|e| panic!("{name}: {e}"));
-            solidcraft_geom::brep::check::validate(&native).unwrap();
-            solidcraft_geom::brep::geometry::check(&native).unwrap_or_else(|e| panic!("{name}: {e}"));
+            solidcore_ops::record_check::validate(&native).unwrap();
+            solidcore_ops::record_check::agreement(&native).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(report, Report { nurbs_edges: report.nurbs_edges, ..Report::default() }, "{name}: every face agrees");
             let [f, e, n] = b.counts().unwrap();
             assert_eq!((native.faces.len(), native.edges.len(), native.vertices.len()), (f, e, n), "{name}");
@@ -63,7 +63,7 @@ mod native_tests {
         let mids: Vec<[f64; 3]> = [(0.0, 0.0), (a, 0.0), (0.0, a), (a, a)].iter().flat_map(|&(p, q)| [[h, p, q], [p, h, q], [p, q, h]]).collect();
         let f = Brep::make_box([0.0; 3], [a; 3]).unwrap().fillet(&mids, 0.1, r).unwrap();
         let record = f.to_native().unwrap();
-        solidcraft_geom::brep::check::validate(&record).unwrap();
+        solidcore_ops::record_check::validate(&record).unwrap();
         let corners: Vec<([f64; 3], f64)> = record
             .faces
             .iter()
@@ -143,7 +143,7 @@ mod native_tests {
                 assert!((p - Vec3::new(q[0], q[1], q[2])).len() < 1e-9, "{:?} at {t}", e.curve);
             }
             if let b::Curve::Circle { radius, .. } = e.curve {
-                let [a, z] = solidcraft_geom::brep::label::edge_curve_interval(e).unwrap();
+                let [a, z] = solidcore_ops::label::edge_curve_interval(e).unwrap();
                 assert!((radius - 5.0).abs() < 1e-12 && (z - a - TAU).abs() < 1e-9);
             }
         }
@@ -160,7 +160,7 @@ mod native_tests {
         let near = Brep::make_cone([0.0; 3], 4.0, 4.0 - 1e-12, 10.0).unwrap().to_native().unwrap();
         assert!(near.faces.iter().any(|f| matches!(f.surface, b::Surface::Cylinder { .. })));
         assert!(!near.faces.iter().any(|f| matches!(f.surface, b::Surface::Cone { .. })));
-        solidcraft_geom::brep::check::validate(&near).unwrap();
+        solidcore_ops::record_check::validate(&near).unwrap();
     }
 
     /// A hole tangent to the block's outline from inside: the material touches itself along the
@@ -179,7 +179,7 @@ mod native_tests {
         assert_eq!((record.faces.len(), record.edges.len(), record.vertices.len()), (f, e + 1, v));
         assert_eq!((record.shells.len(), record.regions.len()), (1, 2));
         assert!(record.edges.iter().all(|e| e.uses.len() == 2));
-        solidcraft_geom::brep::geometry::check(&record).unwrap();
+        solidcore_ops::record_check::agreement(&record).unwrap();
         let on_line = |e: &b::Edge| {
             e.vertices.iter().all(|v| {
                 let p = record.vertices[*v as usize].point;
@@ -227,7 +227,7 @@ mod native_tests {
         let r = block.boolean(&hole, crate::BooleanOp::Subtract).unwrap().unwrap();
         let (record, _) = r.to_native_ordered().unwrap();
         assert!(record.edges.iter().all(|e| e.uses.len() == 2));
-        solidcraft_geom::brep::geometry::check(&record).unwrap();
+        solidcore_ops::record_check::agreement(&record).unwrap();
         let on_line = |e: &b::Edge| {
             e.vertices.iter().all(|v| {
                 let p = record.vertices[*v as usize].point;
@@ -279,7 +279,7 @@ mod native_tests {
         assert_eq!(record.regions.len(), 3);
         assert!(record.regions.iter().all(|g| !g.void));
         assert_eq!(record.regions[0].shells.len(), 2, "the infinite region lists both solids");
-        solidcraft_geom::brep::geometry::check(&record).unwrap();
+        solidcore_ops::record_check::agreement(&record).unwrap();
         // V = 180000 - h/6 (A0 + 4 Am + A1), h = 9, Am = 55 x 35.
         let want = 180000.0 - 9.0 / 6.0 * (100.0 + 4.0 * 55.0 * 35.0 + 6000.0);
         let back = Brep::from_record(&record, true).unwrap();
@@ -327,10 +327,10 @@ mod native_tests {
             a
         };
         let (record, _) = native(&shifted(7e-15)).unwrap();
-        solidcraft_geom::brep::check::validate(&record).unwrap();
+        solidcore_ops::record_check::validate(&record).unwrap();
         assert!(record.edges.iter().any(|x| x.interval[0] == first && x.interval[1] <= last), "an interval on the NURBS's first knot");
         assert!(
-            native(&shifted(1e-3)).map(|(r, _)| solidcraft_geom::brep::check::validate(&r)).map_or(true, |v| v.is_err()),
+            native(&shifted(1e-3)).map(|(r, _)| solidcore_ops::record_check::validate(&r)).map_or(true, |v| v.is_err()),
             "a real overshoot is not moved"
         );
     }
@@ -359,7 +359,10 @@ mod native_tests {
         let mut pts: Vec<[f64; 2]> = Vec::new();
         for (pc, &(e, forward)) in curves.first().map(Vec::as_slice).unwrap_or(&[]).iter().zip(outer) {
             let [a, z] = edges.get(e as usize).unwrap().interval;
-            let mut run: Vec<[f64; 2]> = (0..=32).filter_map(|i| point2(pc, a + (z - a) * f64::from(i) / 32.0)).collect();
+            let Some([lo, hi]) = pc.interval() else { continue };
+            let mut run: Vec<[f64; 2]> = (0..=32)
+                .filter_map(|i| solidcore_ops::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
+                .collect();
             if !forward {
                 run.reverse();
             }
@@ -392,6 +395,7 @@ mod native_tests {
                     vertices: e.vertices,
                     reversed: false,
                     trim_map: None,
+                    grown: 0.0,
                 })
                 .collect();
             for (f, rf) in record.faces.iter().enumerate() {
@@ -451,5 +455,651 @@ mod native_tests {
                 let _ = native(&f);
             }
         }
+    }
+}
+
+/// `mapped`: SMLib's UV trim moved onto the edge record's parameter (solidcraft#12365).
+mod mapped_tests {
+    use super::*;
+    use solidcore_ops::pcurve::eval;
+    use solidcore_record::brep::{Budget, check_curve2};
+
+    /// A cubic trim on [3, 5]: clamped, one interior knot.
+    fn base() -> b::Curve2 {
+        b::Curve2::Spline {
+            knots: vec![3.0, 3.0, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5]],
+        }
+    }
+
+    fn same_curve_on(a: &b::Curve2, want: &b::Curve2, [t0, t1]: [f64; 2]) {
+        for i in 0..=8 {
+            let t = t0 + (t1 - t0) * f64::from(i) / 8.0;
+            let (p, q) = (eval(a, t).unwrap(), eval(want, t).unwrap());
+            assert!((p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9, "at {t}: {p:?} vs {q:?}");
+        }
+    }
+
+    /// The trim SMLib hands over can end a rounding past the edge record's interval with a dead
+    /// span there (its last span 3e-11 long after the edge's end, knots `5 x4, 5.00000000003 x4`:
+    /// the slot of a sloped bar, solidcraft#12365). Moving its end knots onto the edge's end
+    /// used to leave a run of 8 at 5, which the record refuses as "knot multiplicity", and the
+    /// body was lost. The remap drops the dead span: the record is valid and the curve on the
+    /// edge is unchanged.
+    #[test]
+    fn a_trim_ending_a_dead_span_past_the_edges_end_is_cut_to_the_edge() {
+        let e = 3e-11;
+        let trim = b::Curve2::Spline {
+            knots: vec![3.0, 3.0, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0 + e, 5.0 + e, 5.0 + e, 5.0 + e],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5], [5.0, 0.5], [5.0, 0.5], [5.0, 0.5], [5.0, 0.5]],
+        };
+        let out = mapped(&trim, true, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([3.0, 5.0]));
+        same_curve_on(&out, &base(), [3.0, 5.0]);
+    }
+
+    /// The other form seen in solidcraft#12365: the last interior knot run a rounding past the
+    /// end knots (`3.0000000000000004 x3, 3 x4`), an unordered knot vector by one ulp. Knots past
+    /// an end by rounding are that end, and the dead span they leave is dropped.
+    #[test]
+    fn a_trims_interior_knots_a_rounding_past_its_end_are_the_end() {
+        let u = 3.0 + 4e-16;
+        let trim = b::Curve2::Spline {
+            knots: vec![1.0, 1.0, 1.0, 1.0, 2.0, u, u, u, 3.0, 3.0, 3.0, 3.0],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5], [5.0, 0.5], [5.0, 0.5], [5.0, 0.5]],
+        };
+        let want = b::Curve2::Spline {
+            knots: vec![1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5]],
+        };
+        let out = mapped(&trim, true, [1.0, 0.0], [1.0, 3.0], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([1.0, 3.0]));
+        same_curve_on(&out, &want, [1.0, 3.0]);
+    }
+
+    /// The same dead span on an edgeuse that runs against its edge, whose trim the arrays carry
+    /// reversed by t ↦ −t (on [−5, −3], the dead span past its end at −3): `mapped` reverses it
+    /// back first, so the dead span is at the start (`2.99999999997 x4, 3 x4`, a run a rounding
+    /// before the edge's start), and the start-side drop runs. The dead span's control points are
+    /// distinct here, so a drop at the wrong end would show.
+    #[test]
+    fn a_reversed_trim_with_a_dead_span_is_cut_at_the_edges_start() {
+        let e = 3e-11;
+        let trim = b::Curve2::Spline {
+            knots: vec![-5.0, -5.0, -5.0, -5.0, -4.0, -3.0, -3.0, -3.0, -3.0, -3.0 + e, -3.0 + e, -3.0 + e, -3.0 + e],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5], [6.0, 1.0], [7.0, 2.0], [8.0, 3.0], [9.0, 4.0]],
+        };
+        let out = mapped(&trim, false, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([3.0, 5.0]));
+        let want = b::Curve2::Spline {
+            knots: vec![3.0, 3.0, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0],
+            points: vec![[5.0, 0.5], [3.5, 1.0], [2.0, -1.0], [1.0, 2.0], [0.0, 0.0]],
+        };
+        let b::Curve2::Spline { points, .. } = &out else { panic!("{out:?}") };
+        assert_eq!(points, &vec![[5.0, 0.5], [3.5, 1.0], [2.0, -1.0], [1.0, 2.0], [0.0, 0.0]]);
+        same_curve_on(&out, &want, [3.0, 5.0]);
+    }
+
+    /// A 1.26 µm edge at the start of a straight Bézier whose knots span 1.02e-7 (Siemens NX
+    /// writes both, solidcraft#15065) lies on [0, 6.4e-12], and the rest of the curve's edge
+    /// starts there, its trim a rounding before it (SMLib's, as handed over). A floor of 1 on the
+    /// rounding (10⁻⁹ absolute) snapped every knot of the micro edge's trim onto its start, an
+    /// empty domain the record refuses, and the solid was lost. Each trim maps onto its edge as
+    /// a valid record, unchanged on it.
+    #[test]
+    fn a_micro_edges_trim_on_a_tiny_interval_keeps_its_span() {
+        let (t, end) = (6.430814112915728e-12, 1.020781457822e-7);
+        let line = |a: f64, b: f64| b::Curve2::Spline { knots: vec![a, a, b, b], points: vec![[a, 0.0], [b, 0.0]] };
+        for (trim, edge) in [(line(0.0, t), [0.0, t]), (line(6.430814112910789e-12, end), [t, end])] {
+            let out = mapped(&trim, true, [1.0, 0.0], edge, &|_, _| false, &|_| true).unwrap();
+            check_curve2(&out, &mut Budget::input()).unwrap();
+            assert_eq!(out.interval(), Some(edge));
+            let at = |c: &b::Curve2, s: f64| eval(c, s).unwrap()[0];
+            for s in edge {
+                assert!((at(&out, s) - s).abs() <= 1e-9 * edge[1], "{out:?} at {s}");
+            }
+        }
+        // A trim genuinely off that edge is still refused, even where the caller finds its ends
+        // on the edge: SMLib's [0, 1] (the issue's message), and one on [0, 5e-10], which the
+        // floor took for a rounding of [0, 6.4e-12].
+        for z in [1.0, 5e-10] {
+            assert!(mapped(&line(0.0, z), true, [1.0, 0.0], [0.0, t], &|_, _| true, &|_| true).is_err(), "[0, {z}]");
+        }
+    }
+
+    /// An edge on an interval of at most `SM_EFF_ZERO` (10⁻¹²) is below SMLib's knot resolution:
+    /// SMLib's check takes its trim's end knots for one ("Bad Knot Count") and its mass properties
+    /// find a trim of fewer than two knots. Such a trim is refused, its interval named, even when
+    /// it lies exactly on the edge (a 1.283 nm edge on solidcraft#15065's Bézier, [0, 6.549e-15]);
+    /// an interval just above the resolution maps.
+    #[test]
+    fn a_trim_on_an_interval_below_smlibs_knot_resolution_is_refused() {
+        let line = |b: f64| b::Curve2::Spline { knots: vec![0.0, 0.0, b, b], points: vec![[0.0, 0.0], [b, 0.0]] };
+        for t in [6.5490500023792094e-15, 1e-12] {
+            let e = mapped(&line(t), true, [1.0, 0.0], [0.0, t], &|_, _| true, &|_| true).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains(&format!("its edge on [0, {t}]")) && e.contains("no longer than SMLib's knot resolution"), "{e}");
+        }
+        let out = mapped(&line(2e-12), true, [1.0, 0.0], [0.0, 2e-12], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        // Each other refusal says which end is off, not the knot resolution.
+        let e = mapped(&line(0.9), true, [1.0, 0.0], [0.0, 0.5], &|_, _| false, &|_| true).unwrap_err().to_string();
+        assert!(e.contains("its end 0.4 from the edge's") && !e.contains("its start") && !e.contains("knot resolution"), "{e}");
+    }
+
+    /// An edge on a spline whose knots run from 5e-12 to 2.5e-4 (a file may write knots in
+    /// metres), its start vertex projecting 4e-12 inside the curve's first knot (0.29 nm along
+    /// it), and the trim of the use against it ending on that knot: one point of the edge, so the
+    /// trim is the edge's. Reversing the trim about its domain took its start to
+    /// (k + 2.5e-4) − 2.5e-4, 2e-20 below the knot and off the curve, so it was not found on the
+    /// edge and the solid came in as no body. Reversed by t ↦ −t, it lands on the knot exactly.
+    #[test]
+    fn a_reversed_trim_starting_on_its_curves_first_knot_near_zero_is_the_edges() {
+        let (k0, k1) = (5e-12, 2.5e-4);
+        let edge = [k0 + 4e-12, k1];
+        let curve = b::Curve::Spline {
+            knots: vec![k0, k0, k0, k0, k1, k1, k1, k1],
+            points: vec![[0.0, 0.0, 0.0], [6.0, 1.0, 0.0], [6.0, 9.0, 0.0], [0.0, 10.0, 0.0]],
+        };
+        assert!((k0 + edge[1]) - edge[1] < k0, "the rounding this case is about");
+        let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&curve).unwrap();
+        let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
+            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
+            _ => false,
+        };
+        // The trim along the use (against the edge), as the arrays carry it (t ↦ −t): from the
+        // edge's end to the curve's knot.
+        let (a, z) = (k0, edge[1]);
+        let trim = b::Curve2::Spline { knots: vec![-z, -z, -z, -z, -a, -a, -a, -a], points: vec![[3.0, 2.5], [2.0, 2.4], [1.0, 2.2], [0.0, 2.0]] };
+        let out = mapped(&trim, false, [1.0, 0.0], edge, &on_edge, &|_| true).unwrap_or_else(|e| panic!("{e}"));
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some(edge));
+        // Reversed: the use's end is the edge's start.
+        assert_eq!(eval(&out, edge[0]), eval(&trim, -a));
+        assert_eq!(eval(&out, edge[1]), eval(&trim, -z));
+    }
+
+    /// A trim already on its edge is left as it is.
+    #[test]
+    fn a_trim_on_its_edge_is_unchanged() {
+        let out = mapped(&base(), true, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
+        assert_eq!(out, base());
+    }
+
+    /// A circle's edge on its NURBS form (a whole turn of four quarters, knots 0 to 4) whose end
+    /// lies a rounding past the quarter line SMLib's trim stops on: the edge ends at 1.00000012,
+    /// the trim at 1, 1.2e-7 of the form's parameter apart, as a file's quarter arc measures once
+    /// its end angle is converted. On a 50 mm circle the two parameters are 0.01 µm apart, one
+    /// point of the edge within its tolerance, so the trim's end is the edge's and the face is
+    /// kept; the engine block and cylinder head of an assembly were lost whole on it.
+    #[test]
+    fn a_trim_ending_on_the_quarter_line_its_circle_edge_ends_a_rounding_past_is_the_edges() {
+        let r = 50.0;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        // The NURBS form of a circle of radius r about z: four rational quadratic quarters.
+        let corners = [[r, 0.0], [r, r], [0.0, r], [-r, r], [-r, 0.0], [-r, -r], [0.0, -r], [r, -r], [r, 0.0]];
+        let circle = b::Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            homogeneous: corners
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let k = if i % 2 == 1 { w } else { 1.0 };
+                    [p[0] * k, p[1] * k, 0.0, k]
+                })
+                .collect(),
+        };
+        let end = 1.0 + 1.2e-7;
+        let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&circle).unwrap();
+        let (p, q) = (edge_eval.point(1.0).unwrap(), edge_eval.point(end).unwrap());
+        assert!(((p[0] - 0.0).abs() + (p[1] - r).abs()) < 1e-9, "{p:?}");
+        let gap = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
+        assert!(gap > 1e-9 && gap < 1e-4, "{gap}");
+        let tolerance = 1e-3;
+        let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
+            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= tolerance,
+            _ => false,
+        };
+        // SMLib's trim of the quarter arc in the face's (u, v), on [0, 1].
+        let trim = b::Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.3, 0.1], [0.7, 0.2], [1.0, 0.4]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [0.0, end], &on_edge, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([0.0, end]));
+        assert_eq!(eval(&out, end), eval(&trim, 1.0));
+        // The same gap where the edge's points there are farther apart than its tolerance is
+        // not the edge's end: the trim is refused, as one a quarter short would be.
+        assert!(mapped(&trim, true, [1.0, 0.0], [0.0, end], &|_, _| false, &|_| true).is_err());
+        // (Its unit-interval form, [0, 1] on an edge [0, 1.5], is the case of a short edge on a spline
+        // face, carried onto the edge's interval; a trim ending at 0.9 there is refused.)
+        assert!(mapped(&trim, true, [0.9, 0.0], [0.0, 1.5], &on_edge, &|_| true).is_err());
+    }
+
+    /// SMLib gives the trim of an edge that runs off its face further than it tolerates on the unit
+    /// interval, whatever the edge's own parameter (solidcraft#20530). That trim is the edge's
+    /// where it is carried onto the edge's interval and lies along the edge there: the face's
+    /// point at each of its parameters is the edge's point at the same parameter. A [0, 1] trim
+    /// on an edge [0, 0.5] that is not the edge's unit trim is refused as it was, naming its end.
+    #[test]
+    fn a_unit_trim_is_carried_onto_its_edge_only_where_it_lies_along_the_edge() {
+        let plane = b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let line = b::Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+        let edge = [0.0, 0.5];
+        let reach = 1e-6;
+        let line_eval = solidcore_ops::pcurve::EdgePointEval::new(&line).unwrap();
+        let along = |c: &b::Curve2| along_edge(c, &plane, Some(&line_eval), edge, reach);
+        let unit = |to: f64| b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [to, 0.0]] };
+        // The edge's own unit trim: the plane's x runs 0 to 0.5 along it.
+        let out = mapped(&unit(0.5), true, [1.0, 0.0], edge, &|_, _| false, &along).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some(edge));
+        assert_eq!(eval(&out, 0.5), Some([0.5, 0.0]));
+        // A [0, 1] trim that reaches x = 1 over the same interval is the edge's at its ends only:
+        // half way along, it is at x = 0.5 where the edge is at 0.25.
+        let e = mapped(&unit(1.0), true, [1.0, 0.0], edge, &|_, _| false, &along).unwrap_err().to_string();
+        assert!(e.contains("its end 0.5 from the edge's") && e.contains("more than a rounding"), "{e}");
+        // The same trim on the same edge, off its face by a hair within the tolerance, is the edge's.
+        let near = |c: &b::Curve2| along_edge(c, &plane, Some(&line_eval), edge, 1e-3);
+        let hair = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5 + 1e-4, 0.0]] };
+        assert!(mapped(&hair, true, [1.0, 0.0], edge, &|_, _| false, &near).is_ok());
+    }
+
+    /// A trim that runs past its edge's end by more than a rounding but within the edge's
+    /// tolerance has its overhang dropped, and an interior knot inside the edge's interval
+    /// nearer its end than the overhang stays where it is: the curve on the edge is unchanged.
+    #[test]
+    fn a_trim_past_its_edge_within_tolerance_keeps_its_interior_knots() {
+        let g = 1e-7;
+        // Interior knot 5 − g/2 (inside the edge, nearer its end than the overhang), end at 5 + g.
+        let trim = b::Curve2::Spline {
+            knots: vec![3.0, 3.0, 3.0, 3.0, 5.0 - 0.5 * g, 5.0 + g, 5.0 + g, 5.0 + g, 5.0 + g],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.5, 1.0], [5.0, 0.5]],
+        };
+        let out = mapped(&trim, true, [1.0, 0.0], [3.0, 5.0], &|_, _| true, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out.interval(), Some([3.0, 5.0]));
+        let b::Curve2::Spline { knots, .. } = &out else { panic!("{out:?}") };
+        assert!(knots.contains(&(5.0 - 0.5 * g)), "{knots:?}");
+        for i in 0..=8 {
+            let t = 3.0 + 2.0 * f64::from(i) / 8.0 * (1.0 - 1e-6);
+            let (p, q) = (eval(&out, t).unwrap(), eval(&trim, t).unwrap());
+            assert!((p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5, "at {t}: {p:?} vs {q:?}");
+        }
+    }
+}
+
+/// Compare the shared curve evaluators against the former independent de Boor reference.
+/// Plain and rational splines cover degrees 1 to 3 and the maximum record degree (16),
+/// endpoints and parameters outside the knot range. Degree 17 is refused for record edges.
+/// The kernel uses basis-function sums, so compare coordinates to rounding rather than bits.
+mod spline_point_tests {
+    use super::*;
+
+    fn reference<const D: usize>(knots: &[f64], pts: &[[f64; D]], t: f64, clamp: bool) -> Option<Vec<f64>> {
+        let n = pts.len();
+        let p = knots.len().checked_sub(n + 1)?;
+        let t = if clamp { t.clamp(*knots.get(p)?, *knots.get(n)?) } else { t };
+        if !clamp && !(*knots.get(p)? <= t && t <= *knots.get(n)?) {
+            return None;
+        }
+        let mut s = p;
+        while s + 1 < n && *knots.get(s + 1)? <= t {
+            s += 1;
+        }
+        let mut d: Vec<[f64; D]> = (0..=p).map(|j| pts.get(s + j - p).copied()).collect::<Option<_>>()?;
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = s + j - p;
+                let den = knots.get(i + p + 1 - r)? - knots.get(i)?;
+                let a = if den == 0.0 { 0.0 } else { (t - knots.get(i)?) / den };
+                let (lo, hi) = (*d.get(j - 1)?, *d.get(j)?);
+                *d.get_mut(j)? = std::array::from_fn(|c| (1.0 - a) * lo[c] + a * hi[c]);
+            }
+        }
+        let q = d.get(p)?;
+        let w = q[D - 1];
+        (w != 0.0).then(|| q[..D - 1].iter().map(|x| x / w).collect())
+    }
+
+    fn knots(n: usize, p: usize) -> Vec<f64> {
+        let mut k = vec![0.0; p + 1];
+        let inner = n - p - 1;
+        k.extend((1..=inner).map(|i| i as f64 / (inner + 1) as f64 * 3.0));
+        k.extend(vec![3.0; p + 1]);
+        k
+    }
+
+    fn assert_same_point(got: Option<Vec<f64>>, want: Option<Vec<f64>>, p: usize, t: f64) {
+        match (&got, &want) {
+            (Some(got), Some(want)) => {
+                assert_eq!(got.len(), want.len());
+                // Both algorithms evaluate the same positive-weight spline, with different
+                // floating-point operation order. The bound is 1e-12 relative, with an
+                // absolute floor at unit scale, far below the trim tolerances in these tests.
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-12 * b.abs().max(1.0)), "p {p} t {t}: {got:?} vs {want:?}");
+            }
+            _ => assert_eq!(got, want, "p {p} t {t}"),
+        }
+    }
+
+    #[test]
+    fn spline_points_match_de_boor_on_copied_points() {
+        for p in [1usize, 2, 3, 16, 17] {
+            let n = p + 6;
+            let k = knots(n, p);
+            let p3: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, (i as f64).sin(), (i as f64 * 0.7).cos()]).collect();
+            let h4: Vec<[f64; 4]> = p3
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let w = 1.0 + 0.1 * i as f64;
+                    [q[0] * w, q[1] * w, q[2] * w, w]
+                })
+                .collect();
+            let p2: Vec<[f64; 2]> = p3.iter().map(|q| [q[0], q[1]]).collect();
+            let h3: Vec<[f64; 3]> = h4.iter().map(|q| [q[0], q[1], q[3]]).collect();
+            let spline3 = b::Curve::Spline { knots: k.clone(), points: p3.clone() };
+            let rational3 = b::Curve::RationalSpline { knots: k.clone(), homogeneous: h4.clone() };
+            let spline2 = b::Curve2::Spline { knots: k.clone(), points: p2.clone() };
+            let rational2 = b::Curve2::RationalSpline { knots: k.clone(), homogeneous: h3.clone() };
+            let w3: Vec<[f64; 4]> = p3.iter().map(|q| [q[0], q[1], q[2], 1.0]).collect();
+            let w2: Vec<[f64; 3]> = p2.iter().map(|q| [q[0], q[1], 1.0]).collect();
+            let spline_eval = solidcore_ops::pcurve::EdgePointEval::new(&spline3);
+            let rational_eval = solidcore_ops::pcurve::EdgePointEval::new(&rational3);
+            if p > solidcore_record::brep::MAX_SPLINE_DEGREE {
+                assert!(spline_eval.is_none() && rational_eval.is_none(), "unsupported record degree {p}");
+            } else {
+                assert!(spline_eval.is_some() && rational_eval.is_some(), "record degree {p}");
+            }
+            for i in -3..=33 {
+                let t = f64::from(i) * 0.1;
+                if let (Some(spline), Some(rational)) = (&spline_eval, &rational_eval) {
+                    assert_same_point(spline.point(t).map(|q| q.to_vec()), reference(&k, &w3, t, false), p, t);
+                    assert_same_point(rational.point(t).map(|q| q.to_vec()), reference(&k, &h4, t, false), p, t);
+                }
+                let clamped = t.clamp(0.0, 3.0);
+                assert_same_point(solidcore_ops::pcurve::eval(&spline2, clamped).map(|q| q.to_vec()), reference(&k, &w2, t, true), p, t);
+                assert_same_point(solidcore_ops::pcurve::eval(&rational2, clamped).map(|q| q.to_vec()), reference(&k, &h3, t, true), p, t);
+            }
+        }
+    }
+}
+
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)] // test fixtures
+mod long_spline_tests {
+    use super::*;
+
+    /// A clamped cubic spline through `m` samples of a helix over `[t0, t1]`, as a chain of cubic
+    /// Beziers (knots of multiplicity 3), the way a fine trace is held.
+    fn helix_chain(m: usize, [t0, t1]: [f64; 2]) -> b::Curve {
+        let w = 6.0 * std::f64::consts::PI;
+        let at = |t: f64| {
+            let u = (t - t0) / (t1 - t0);
+            (
+                [3.0 * (w * u).cos(), 3.0 * (w * u).sin(), 20.0 * u],
+                [-3.0 * w * (w * u).sin() / (t1 - t0), 3.0 * w * (w * u).cos() / (t1 - t0), 20.0 / (t1 - t0)],
+            )
+        };
+        let h = (t1 - t0) / (m - 1) as f64;
+        let mut knots = vec![t0; 4];
+        let mut points = Vec::new();
+        for k in 0..m - 1 {
+            let (a, z) = (t0 + k as f64 * h, t0 + (k + 1) as f64 * h);
+            let ((p0, d0), (p1, d1)) = (at(a), at(z));
+            if k == 0 {
+                points.push(p0);
+            }
+            points.push([0, 1, 2].map(|c| p0[c] + d0[c] * h / 3.0));
+            points.push([0, 1, 2].map(|c| p1[c] - d1[c] * h / 3.0));
+            points.push(p1);
+            if k + 1 < m - 1 {
+                knots.extend([z; 3]);
+            }
+        }
+        knots.extend([t1; 4]);
+        b::Curve::Spline { knots, points }
+    }
+
+    fn count(c: &b::Curve) -> usize {
+        match c {
+            b::Curve::Spline { points, .. } => points.len(),
+            b::Curve::RationalSpline { homogeneous, .. } => homogeneous.len(),
+            _ => 0,
+        }
+    }
+
+    /// (Upstream now evaluates through the cached EdgePointEval; this independent de Boor oracle stays for these tests.) An edge curve's point at `t` within its domain: a line's, or a spline's (de Boor on the
+    /// homogeneous coefficients); none for other kinds, or outside the domain.
+    fn point3(c: &b::Curve, t: f64) -> Option<[f64; 3]> {
+        // the homogeneous control point `i`, read in place: a copy of all of them per point was
+        // most of an export's cost on a long curve
+        let (knots, n, at): (&[f64], usize, &dyn Fn(usize) -> Option<[f64; 4]>) = match c {
+            b::Curve::Line { start, end } => return Some([0, 1, 2].map(|k| start[k] + t * (end[k] - start[k]))),
+            b::Curve::Spline { knots, points } => (knots, points.len(), &|i| points.get(i).map(|p| [p[0], p[1], p[2], 1.0])),
+            b::Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.len(), &|i| homogeneous.get(i).copied()),
+            _ => return None,
+        };
+        let p = knots.len().checked_sub(n + 1)?;
+        if !(*knots.get(p)? <= t && t <= *knots.get(n)?) {
+            return None;
+        }
+        let mut s = p;
+        while s + 1 < n && *knots.get(s + 1)? <= t {
+            s += 1;
+        }
+        // de Boor's points, on the stack for the degrees records hold
+        let mut stack = [[0.0; 4]; 16];
+        let mut heap: Vec<[f64; 4]>;
+        let d: &mut [[f64; 4]] = if p < stack.len() {
+            let d = stack.get_mut(..=p)?;
+            for (j, x) in d.iter_mut().enumerate() {
+                *x = at(s + j - p)?;
+            }
+            d
+        } else {
+            heap = (0..=p).map(|j| at(s + j - p)).collect::<Option<Vec<_>>>()?;
+            &mut heap
+        };
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = s + j - p;
+                let den = knots.get(i + p + 1 - r)? - knots.get(i)?;
+                let a = if den == 0.0 { 0.0 } else { (t - knots.get(i)?) / den };
+                let (lo, hi) = (*d.get(j - 1)?, *d.get(j)?);
+                *d.get_mut(j)? = [0, 1, 2, 3].map(|c| (1.0 - a) * lo[c] + a * hi[c]);
+            }
+        }
+        let q = d.get(p)?;
+        (q[3] != 0.0).then(|| [q[0] / q[3], q[1] / q[3], q[2] / q[3]])
+    }
+    fn point(c: &b::Curve, t: f64) -> [f64; 3] {
+        point3(c, t).unwrap()
+    }
+
+    fn gap(a: &b::Curve, z: &b::Curve, [t0, t1]: [f64; 2]) -> f64 {
+        (0..=2000)
+            .map(|i| {
+                let t = t0 + (t1 - t0) * f64::from(i) / 2000.0;
+                let (p, q) = (point(a, t), point(z, t));
+                (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// A trace of 4201 points comes down to the record's 4096, within the budget it is given, by the
+    /// bound solidcore proves; the bound is what an edge's tolerance grows by.
+    #[test]
+    fn a_trace_over_the_cap_comes_down_to_it_within_its_budget() {
+        let curve = helix_chain(1401, [0.0, 1.0]);
+        assert_eq!(count(&curve), 4201);
+        let budget = 2e-3;
+        let r = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], budget).unwrap();
+        assert!(count(&r.curve) <= long_spline::MAX_POINTS && r.nurbs.is_none());
+        assert!(r.bound > 0.0 && r.bound <= budget, "bound {} budget {budget}", r.bound);
+        assert!(gap(&curve, &r.curve, [0.0, 1.0]) <= r.bound);
+        assert!(b::check_curve(&r.curve, &mut b::Budget::input()).is_ok());
+    }
+
+    /// An edge on a strict part of its spline's knots keeps the points at the ends of that part, so
+    /// they stay within the vertices' tolerance.
+    #[test]
+    fn the_ends_of_a_trimmed_edge_do_not_move() {
+        let curve = helix_chain(1401, [-0.2, 1.2]);
+        let r = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], 4e-3).unwrap();
+        assert!(count(&r.curve) <= long_spline::MAX_POINTS);
+        for t in [-0.2, 0.0, 1.0, 1.2] {
+            let (p, q) = (point(&curve, t), point(&r.curve, t));
+            let moved = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
+            assert!(moved < 1e-11, "at {t}: {moved}");
+        }
+    }
+
+    /// A budget that is not a usable number is refused, at once.
+    #[test]
+    fn a_budget_that_is_not_a_usable_number_is_refused() {
+        let curve = helix_chain(1401, [0.0, 1.0]);
+        for budget in [f64::NAN, f64::INFINITY, 0.0, -1.0, 1e-322] {
+            assert!(long_spline::within_cap(curve.clone(), None, [0.0, 1.0], budget).is_err(), "{budget}");
+        }
+        // the budget too small to reach the cap with is refused with its reason
+        let e = long_spline::within_cap(helix_chain(1401, [0.0, 1.0]), None, [0.0, 1.0], 1e-300).err().unwrap();
+        assert!(e.to_string().contains("cannot be reduced"), "{e}");
+    }
+
+    /// A budget too small for the cap is refused with how far the curve that reaches the cap is
+    /// from the trace, a distance past the budget: what it would take, not a smaller step's.
+    #[test]
+    fn a_budget_too_small_is_refused_with_the_distance_it_would_take() {
+        let curve = helix_chain(1401, [0.0, 1.0]);
+        let needed = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], 2e-3).unwrap().bound;
+        assert!(needed > 0.0, "{needed}");
+        let budget = needed / 2.0;
+        let e = long_spline::within_cap(curve, None, [0.0, 1.0], budget).err().unwrap().to_string();
+        assert!(e.contains("cannot be reduced"), "{e}");
+        let said: f64 = e.rsplit(' ').next().map(|w| w.trim_end_matches(')')).and_then(|w| w.parse().ok()).unwrap();
+        assert!(said > budget && said == needed, "{e}");
+    }
+
+    /// A corner of the trace is kept, and a trace within the cap is left as it is.
+    #[test]
+    fn a_trace_within_the_cap_is_left_alone() {
+        let curve = helix_chain(100, [0.0, 1.0]);
+        let r = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], 1e-3).unwrap();
+        assert_eq!((r.curve, r.bound), (curve, 0.0));
+        // exactly at the cap is left alone too, and one point over it is brought down to it: the
+        // kernel's reduction is what tells the two apart
+        let at_cap = helix_chain((long_spline::MAX_POINTS - 1) / 3 + 1, [0.0, 1.0]);
+        assert_eq!(count(&at_cap), long_spline::MAX_POINTS);
+        let r = long_spline::within_cap(at_cap.clone(), None, [0.0, 1.0], 1e-3).unwrap();
+        assert_eq!((r.curve, r.bound), (at_cap.clone(), 0.0));
+        // a knot put in the middle of the first piece (Boehm's insertion: each of its three new
+        // points halfway between two neighbours): the same curve, one point over the cap
+        let (knots, points) = match &at_cap {
+            b::Curve::Spline { knots, points } => (knots.clone(), points.clone()),
+            _ => (Vec::new(), Vec::new()),
+        };
+        assert!(points.len() > 4, "a chain is a spline");
+        let mid = |p: [f64; 3], q: [f64; 3]| [0, 1, 2].map(|c| (p[c] + q[c]) / 2.0);
+        let mut over_points = vec![points[0], mid(points[0], points[1]), mid(points[1], points[2]), mid(points[2], points[3])];
+        over_points.extend_from_slice(&points[3..]);
+        let mut over_knots = knots[..4].to_vec();
+        over_knots.push((knots[3] + knots[4]) / 2.0);
+        over_knots.extend_from_slice(&knots[4..]);
+        let over = b::Curve::Spline { knots: over_knots, points: over_points };
+        assert_eq!(count(&over), long_spline::MAX_POINTS + 1);
+        let r = long_spline::within_cap(over.clone(), None, [0.0, 1.0], 1e-3).unwrap();
+        assert_eq!(count(&r.curve), long_spline::MAX_POINTS);
+        assert!(r.bound <= 1e-3 && gap(&over, &r.curve, [0.0, 1.0]) <= r.bound);
+    }
+
+    /// Under the cap nothing is reduced or changed, whatever the curve: a rational spline (a
+    /// weighted, quarter-circle-like arc) and an unclamped periodic-style spline go through with
+    /// the same points, weights and knots, and no growth of the edge's tolerance.
+    #[test]
+    fn a_rational_or_unclamped_spline_under_the_cap_is_left_alone() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let rational = b::Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![[2.0, 0.0, 1.0, 1.0], [2.0 * w, 2.0 * w, w, w], [0.0, 2.0, 0.0, 1.0]],
+        };
+        let unclamped = b::Curve::Spline {
+            knots: (0..9).map(|i| f64::from(i) * 0.5).collect(),
+            points: (0..5).map(|i| [f64::from(i), f64::from(i * i) * 0.1, 1.0]).collect(),
+        };
+        for curve in [rational, unclamped] {
+            let r = long_spline::within_cap(curve.clone(), Some(curve.clone()), [0.0, 1.0], 1e-3).unwrap();
+            assert_eq!((&r.curve, r.nurbs.as_ref(), r.bound), (&curve, Some(&curve), 0.0));
+        }
+    }
+
+    /// A rational spline over the cap still gets a refusal that says why and names the record's
+    /// size limit (the record's own check refused it before, as "spline degree or size").
+    #[test]
+    fn a_rational_spline_over_the_cap_names_the_size_limit_and_rational() {
+        let n = long_spline::MAX_POINTS + 1;
+        let rational = b::Curve::RationalSpline {
+            knots: [vec![0.0; 2], (1..n - 1).map(|i| i as f64).collect(), vec![n as f64 - 1.0; 2]].concat(),
+            homogeneous: (0..n).map(|i| [i as f64, 0.0, 0.0, 1.0]).collect(),
+        };
+        let e = long_spline::within_cap(rational, None, [0.0, 1.0], 1e-3).err().unwrap();
+        let text = e.to_string();
+        assert!(matches!(e, ExportError::Unsupported(_)), "{text}");
+        assert!(text.contains("rational") && text.contains(&format!("{n} control points")) && text.contains("4096"), "{text}");
+    }
+
+    /// A rational spline over the cap is refused with the reason, whether it is the edge's curve or
+    /// the NURBS form of its circle or ellipse: not left for the record's check to fail it.
+    #[test]
+    fn a_rational_spline_over_the_cap_is_refused_with_its_reason() {
+        let n = long_spline::MAX_POINTS + 5;
+        let rational = b::Curve::RationalSpline {
+            knots: [vec![0.0; 2], (1..n - 1).map(|i| i as f64).collect(), vec![n as f64 - 1.0; 2]].concat(),
+            homogeneous: (0..n).map(|i| [i as f64, 0.0, 0.0, 1.0]).collect(),
+        };
+        let circle = b::Curve::Circle { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 };
+        for (curve, nurbs) in [(rational.clone(), None), (circle.clone(), Some(rational.clone()))] {
+            let e = long_spline::within_cap(curve, nurbs, [0.0, 1.0], 1e-3).err().unwrap();
+            assert!(matches!(e, ExportError::Unsupported(_)) && e.to_string().contains("rational"), "{e}");
+        }
+    }
+
+    /// The NURBS form of a circle or ellipse over the cap is brought down with the edge's curve,
+    /// and the edge's tolerance grows by the larger of the two bounds.
+    #[test]
+    fn the_nurbs_form_of_a_circle_over_the_cap_is_reduced_too() {
+        let form = helix_chain(1401, [0.0, 1.0]);
+        let circle = b::Curve::Circle { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 };
+        let r = long_spline::within_cap(circle.clone(), Some(form.clone()), [0.0, 1.0], 2e-3).unwrap();
+        assert_eq!(r.curve, circle);
+        let reduced = r.nurbs.unwrap();
+        assert!(count(&reduced) <= long_spline::MAX_POINTS);
+        assert!(r.bound > 0.0 && gap(&form, &reduced, [0.0, 1.0]) <= r.bound);
+    }
+
+    /// An edge reduced to within a bound is carried past the face's tolerance by that bound: the
+    /// outer loop's pcurves and the edge-lookup check accept what the edge's grown tolerance does.
+    #[test]
+    fn a_reduced_edge_is_checked_against_its_grown_tolerance_on_every_path() {
+        // A square loop one hundredth above the plane z = 0, a degree-1 closed spline.
+        let off = 0.008;
+        let corners = [[0.0, 0.0, off], [1.0, 0.0, off], [1.0, 1.0, off], [0.0, 1.0, off], [0.0, 0.0, off]];
+        let curve = b::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0], points: corners.to_vec() };
+        let plane = b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let face = Face {
+            nurbs: None,
+            surface: plane,
+            domain: [[-10.0, 10.0], [-10.0, 10.0]],
+            agrees: true,
+            loops: vec![Loop::Edges(vec![(0, true)])],
+            records: vec![vec![0]],
+            given: vec![vec![None]],
+        };
+        let edge =
+            |grown: f64| Edge { curve: curve.clone(), nurbs: None, interval: [0.0, 4.0], vertices: [0, 0], reversed: false, trim_map: None, grown };
+        // 0.008 off the plane is past half of 0.01, within half of 0.02
+        assert!(outer_pcurves(&face, &[(0, true)], &[edge(0.0)], 0.01).is_err());
+        assert!(outer_pcurves(&face, &[(0, true)], &[edge(0.01)], 0.01).is_ok());
     }
 }

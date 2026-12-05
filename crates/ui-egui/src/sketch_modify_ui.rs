@@ -33,13 +33,14 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{PatternAlignment, VariableUnit};
+use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind};
 use crate::selection::{AXES, CURVES, PROFILES, SKETCH_POINTS, SelInput};
+use crate::tool_form::{Control, Field};
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
-use crate::ui_kit;
 use crate::viewport::{Hit, Proj};
 
 const SELECT_MANIP: &[Scope] = &[Scope::Selection, Scope::Manipulator, Scope::FeaturePreview];
@@ -62,6 +63,8 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.chamfer.distance_angle", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     // Formulas only: no picks and no viewport modifier chords.
     ToolModifiers { tool: "sketch.equation_curve", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    // Divide Curve: curves and a count; no viewport modifier chords.
+    ToolModifiers { tool: "sketch.point.divide", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
 
 /// The equation curve's two forms: x(t) and y(t), or y = f(x).
@@ -72,6 +75,8 @@ const CHAMFER_TYPE_ICONS: [&str; 3] = ["sketch_chamfer_equal", "sketch_chamfer_t
 
 /// The engine's own cap on the copies one sketch pattern may make.
 const MAX_COPIES: f64 = 500.0;
+/// The engine's own cap on the pieces Divide Curve cuts one curve into.
+const DIVIDE_MAX: i64 = 500;
 
 /// The engine's own cap on the offsets `sketch.offset` stacks one behind the other.
 const MAX_OFFSET_INSTANCES: i64 = 100;
@@ -116,15 +121,20 @@ pub enum Mod {
     Mirror,
     /// `sketch.move`: how far the picked entities move along the sketch's own axes, how far they
     /// turn about the centre, and whether the originals stay behind. The command already
-    /// carries the copy flag, so the Create Copy row needs no engine change.
-    Move { x: String, y: String, angle: String, copy: bool },
-    /// `sketch.transform`: the picked entities scaled, turned and moved as one, about the middle
-    /// of their box. `x` and `y` move that middle, `factor` scales and `angle` turns about it.
+    /// carries the copy flag, so the Create Copy row needs no engine change. In a 3D sketch
+    /// (`three_d`, taken when the window opens) `z` moves them off the plane along its normal.
+    Move { x: String, y: String, z: String, angle: String, copy: bool, three_d: bool },
+    /// `sketch.transform`: the picked entities scaled, turned and moved as one, about the picked
+    /// Center point or else the middle of their box. `x` and `y` move that point, `factor` scales
+    /// and `angle` turns about it.
     /// `frame` is the box (middle and size in the sketch, kept up to date from the picks by
     /// `sketch_transform_ui`) the window's size rows and the handles work on.
     Transform { x: String, y: String, factor: String, angle: String, frame: Option<([f64; 2], [f64; 2])> },
     /// `sketch.pattern.rectangular`: how many instances along the picked direction and how far
     /// apart, then the same along a second picked direction (perpendicular by default).
+    /// Each direction's distance type says which of its Quantity, Spacing, Extent and Spacing
+    /// List it is set by, as a solid Rectangular Pattern's does (#23878); the values a type
+    /// doesn't use stay in the window, so switching back finds them.
     PatternRect {
         count: String,
         spacing: String,
@@ -134,6 +144,15 @@ pub enum Mod {
         alignment2: PatternAlignment,
         reversed: bool,
         reversed2: bool,
+        distance: PatternDistance,
+        distance2: PatternDistance,
+        extent: String,
+        extent2: String,
+        /// The spacing list as typed, its gaps separated by semicolons.
+        list: String,
+        list2: String,
+        copy_at_end: bool,
+        copy_at_end2: bool,
     },
     /// `sketch.pattern.circular`: how many instances around the picked centre, and the total
     /// angle they span.
@@ -143,17 +162,70 @@ pub enum Mod {
     /// of the three chamfer commands runs (0 equal distance, 1 two distances, 2 distance and
     /// angle). `size` is the radius or the first distance, `distance2` the second distance and
     /// `angle` the angle from the first line. `flip` names the two lines in the other order, so
-    /// the first distance lands on the other leg of the corner.
+    /// the first distance lands on the other leg of the corner. For a fillet of two parallel
+    /// lines, `flip` joins them at the other end (the half circle's side).
     Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool },
     /// `sketch.equation_curve` (or `.edit` on the curve the window's `curve` extra names): the
-    /// form (an index into [`EQUATION_FORMS`]), x(t) and y(t) (or y(x)), the variable's range and
-    /// how far the curve may stray from the formulas.
-    Equation { form: usize, x: String, y: String, start: String, end: String, tolerance: String, range_unit: bool },
+    /// form (an index into [`EQUATION_FORMS`]), x(t) and y(t) (or y(x)), z(t), the variable's
+    /// range and how far the curve may stray from the formulas. `three_d` is the 3D Sketch
+    /// option of the sketch being edited: only then is z(t) offered, and a formula there makes
+    /// the curve a 3D one (#12662). `radians_trig` keeps an older curve's radians convention.
+    Equation {
+        form: usize,
+        x: String,
+        y: String,
+        explicit_y: String,
+        explicit_range: [String; 2],
+        explicit_range_unit: bool,
+        z: String,
+        start: String,
+        end: String,
+        tolerance: String,
+        range_unit: bool,
+        radians_trig: bool,
+        three_d: bool,
+    },
+    /// `sketch.point.divide` (#8969): the curves picked are each divided into `count` pieces of equal
+    /// length by points held at their shares of it.
+    Divide { count: String },
+    /// `sketch.group.make`, or `sketch.group.properties` on the group the window's `group` extra names
+    /// (`editing`): the group's name and whether its scale is free. The Curves input holds its
+    /// members; Make Group also takes an optional Origin point.
+    Group { name: String, free: bool, show: bool, editing: bool },
 }
 
 impl Mod {
     pub fn previews(&self) -> bool {
-        matches!(self, Self::Mirror | Self::PatternRect { .. } | Self::PatternCirc { .. } | Self::Offset { .. } | Self::Corner { .. })
+        matches!(
+            self,
+            Self::Mirror
+                | Self::Move { .. }
+                | Self::PatternRect { .. }
+                | Self::PatternCirc { .. }
+                | Self::Offset { .. }
+                | Self::Corner { .. }
+                | Self::Divide { .. }
+        )
+    }
+
+    /// The length a rectangular pattern's second drag arrow sets (#2462): what
+    /// [`Mod::primary`] gives for the first direction, for the second.
+    pub fn pattern_length2(&mut self) -> Option<&mut String> {
+        match self {
+            Mod::PatternRect { distance2: PatternDistance::CountExtent, extent2, .. } => Some(extent2),
+            Mod::PatternRect { distance2: PatternDistance::CountList, .. } => None,
+            Mod::PatternRect { spacing2, .. } => Some(spacing2),
+            _ => None,
+        }
+    }
+
+    /// Whether a rectangular pattern's drag arrow may go below zero: a spacing does, reversing
+    /// the direction (#5497); an extent is a length the command wants above zero.
+    pub fn pattern_arrow_signed(&self, second: bool) -> bool {
+        match self {
+            Mod::PatternRect { distance, distance2, .. } => !(if second { distance2 } else { distance }).uses_extent(),
+            _ => true,
+        }
     }
 
     pub fn title(&self) -> &'static str {
@@ -168,23 +240,36 @@ impl Mod {
             Mod::Corner { chamfer: false, .. } => "FILLET",
             Mod::Corner { .. } => "CHAMFER",
             Mod::Equation { .. } => "EQUATION CURVE",
+            Mod::Divide { .. } => "DIVIDE CURVE",
+            Mod::Group { editing: false, .. } => "MAKE GROUP",
+            Mod::Group { .. } => "GROUP PROPERTIES",
         }
     }
 
-    /// The value on the canvas.
-    pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
+    /// The value on the canvas. A move shows its `move_field` (see
+    /// [`crate::dialogs_move::value_field`]).
+    pub fn primary(&mut self, move_field: usize) -> Option<(&'static str, ValueKind, &mut String)> {
         match self {
             Mod::Scale { factor } => Some(("Factor", ValueKind::Unitless, factor)),
             Mod::Offset { distance, .. } => Some(("Distance", ValueKind::Length, distance)),
-            Mod::Move { x, .. } => Some(("X Distance", ValueKind::Length, x)),
+            Mod::Move { x, y, z, angle, .. } => Some(match move_field {
+                1 => ("Y Distance", ValueKind::Length, y),
+                2 => ("Z Distance", ValueKind::Length, z),
+                5 => ("Angle", ValueKind::Angle, angle),
+                _ => ("X Distance", ValueKind::Length, x),
+            }),
             // The handles in the viewport are its manipulator; the window has the numbers.
             Mod::Transform { .. } => None,
             Mod::Mirror => None,
+            // The length the first direction's distance type shows: its Extent when that alone
+            // sets the gaps, else its Spacing. A spacing list has no one length to drag.
+            Mod::PatternRect { distance: PatternDistance::CountExtent, extent, .. } => Some(("ui.pattern_extent", ValueKind::Length, extent)),
+            Mod::PatternRect { distance: PatternDistance::CountList, .. } => None,
             Mod::PatternRect { spacing, .. } => Some(("Spacing", ValueKind::Length, spacing)),
             Mod::PatternCirc { angle, .. } => Some(("Angle", ValueKind::Angle, angle)),
             Mod::Corner { chamfer: false, size, .. } => Some(("Radius", ValueKind::Length, size)),
             Mod::Corner { size, .. } => Some(("Distance", ValueKind::Length, size)),
-            Mod::Equation { .. } => None,
+            Mod::Equation { .. } | Mod::Divide { .. } | Mod::Group { .. } => None,
         }
     }
 }
@@ -197,8 +282,17 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         Mod::Offset { .. } => vec![SelInput::new("Curves", CURVES, true)],
         // AXES is the mask that takes a straight sketch curve (`selection::SelInput::accepts`).
         Mod::Mirror => vec![SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true), SelInput::new("Mirror line", AXES, false)],
-        Mod::Move { .. } => vec![SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true), SelInput::new("Center", SKETCH_POINTS, false)],
-        Mod::Transform { .. } => vec![SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true)],
+        // From and To (#21235): with both picked, the entities move by To - From (Point to Point).
+        Mod::Move { .. } => vec![
+            SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true),
+            SelInput::new("Center", SKETCH_POINTS, false),
+            SelInput::new("From", SKETCH_POINTS, false),
+            SelInput::new("To", SKETCH_POINTS, false),
+        ],
+        // Center: the point Scale and Angle work about (#11718); empty, the middle of the picks' box.
+        Mod::Transform { .. } => {
+            vec![SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true), SelInput::new("Center", SKETCH_POINTS, false)]
+        }
         // The direction is optional: `sketch.pattern.rectangular` documents sketch x as its
         // default, the way the engine reads it.
         Mod::PatternRect { .. } => vec![
@@ -215,6 +309,9 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // point (#1824), for both.
         Mod::Corner { .. } => vec![SelInput::new("Corners", SKETCH_POINTS | CURVES, true)],
         Mod::Equation { .. } => Vec::new(),
+        Mod::Divide { .. } | Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES, true)],
+        // The origin is optional: without it the group's origin goes at its curves' box centre.
+        Mod::Group { .. } => vec![SelInput::new("Curves", CURVES, true), SelInput::new("ui.group_origin", SKETCH_POINTS, false)],
     }
 }
 
@@ -249,8 +346,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "sketch.move" => Mod::Move {
             x: crate::dialogs::length_default(&app.session, "0"),
             y: crate::dialogs::length_default(&app.session, "0"),
+            z: crate::dialogs::length_default(&app.session, "0"),
             angle: "0 deg".into(),
             copy: false,
+            three_d: crate::sketch3d::active(app),
         },
         "sketch.pattern.rectangular" => Mod::PatternRect {
             count: "3".into(),
@@ -261,6 +360,14 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             alignment2: PatternAlignment::Right,
             reversed: false,
             reversed2: false,
+            distance: PatternDistance::default(),
+            distance2: PatternDistance::default(),
+            extent: crate::dialogs::length_default(&app.session, "40"),
+            extent2: crate::dialogs::length_default(&app.session, "40"),
+            list: String::new(),
+            list2: String::new(),
+            copy_at_end: false,
+            copy_at_end2: false,
         },
         "sketch.pattern.circular" => {
             Mod::PatternCirc { count: "6".into(), angle: "360 deg".into(), alignment: PatternAlignment::Right, reversed: false }
@@ -272,13 +379,21 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         // A sine wave to start from: one period, 40 wide and 10 high in the design's unit.
         "sketch.equation_curve" => Mod::Equation {
             form: 0,
-            x: "20 * t / pi".into(),
+            x: "t / 9".into(),
             y: "5 * sin(t)".into(),
+            explicit_y: "5 * sin(x)".into(),
+            explicit_range: ["0".into(), "360".into()],
+            explicit_range_unit: false,
+            z: String::new(),
             start: "0".into(),
-            end: "2 * pi".into(),
+            end: "360".into(),
             tolerance: "0.01 mm".into(),
             range_unit: false,
+            radians_trig: false,
+            three_d: sketch_is_3d(app),
         },
+        "sketch.point.divide" => Mod::Divide { count: "4".into() },
+        "sketch.group.make" => Mod::Group { name: String::new(), free: false, show: false, editing: false },
         _ => return None,
     };
     let i = inputs(&k);
@@ -291,20 +406,49 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
     let Some(eq) = state.sketch(sid).and_then(|s| s.sketch.equation_of(id)).cloned() else { return false };
+    let three_d = state.sketch(sid).is_some_and(|s| s.sketch.view.three_d);
     let kind = Mod::Equation {
         form: usize::from(eq.x.is_none()),
         x: eq.x.clone().unwrap_or_else(|| "t".into()),
-        y: eq.y,
-        start: eq.start,
-        end: eq.end,
+        y: if eq.x.is_some() { eq.y.clone() } else { "5 * sin(t)".into() },
+        explicit_y: if eq.x.is_none() { eq.y } else { "5 * sin(x)".into() },
+        explicit_range: if eq.x.is_none() { [eq.start.clone(), eq.end.clone()] } else { ["0".into(), "360".into()] },
+        explicit_range_unit: eq.x.is_none() && eq.variable_unit == VariableUnit::Range,
+        start: if eq.x.is_some() { eq.start } else { "0".into() },
+        end: if eq.x.is_some() { eq.end } else { "360".into() },
+        z: eq.z.unwrap_or_default(),
         tolerance: format!("{} mm", eq.tolerance),
-        range_unit: eq.variable_unit == VariableUnit::Range,
+        range_unit: eq.x.is_some() && eq.variable_unit == VariableUnit::Range,
+        radians_trig: eq.radians_trig,
+        three_d,
     };
     let mut dialog = Dialog::new(Kind::SketchModify(kind), Vec::new());
     dialog.extra.insert("curve".into(), json!(id));
     app.tool = None;
     app.dialog = Some(dialog);
     true
+}
+
+/// Whether the sketch being edited has its 3D Sketch option on, so an equation curve may leave
+/// the plane (#12662).
+pub(crate) fn sketch_is_3d(app: &SolveApp) -> bool {
+    let Some(sid) = app.session.active_sketch else { return false };
+    crate::open_meshing::session_world(&app.session).sketch(sid).is_some_and(|s| s.sketch.view.three_d)
+}
+
+/// Merge Lines (#20317): the selected lines become one. It has no picks of its own: with fewer
+/// than two lines selected, the status bar says what to select.
+pub fn merge_selected_lines(app: &mut SolveApp) {
+    let curves: Vec<String> =
+        app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect();
+    if curves.len() < 2 {
+        let hint = tr!(app, "ui.merge_lines_pick").to_owned();
+        app.set_status(hint, false);
+        return;
+    }
+    if let Err(e) = app.run("sketch.merge_lines", json!({ "curves": curves })) {
+        app.set_status(e, true);
+    }
 }
 
 /// The equation curve the selection is, when it is one curve that has formulas.
@@ -315,8 +459,46 @@ pub(crate) fn selected_equation(app: &SolveApp) -> Option<String> {
     state.sketch(sid)?.sketch.equation_of(id).map(|e| e.curve.clone())
 }
 
-/// Sketch modify inputs accept only the sketch being edited. Origin axes remain valid
-/// rectangular-pattern directions, while Hole continues using its separate POINTS mask.
+/// What a click on `hit` picks in a sketch modify window: what the active input takes
+/// ([`candidate`]), else what the Entities list takes ([`entities_candidate`]).
+pub(crate) fn pick_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
+    candidate(d, session, hit).or_else(|| entities_candidate(d, session, hit))
+}
+
+/// The selection a hit adds to the Entities list although another input is active: the commands
+/// whose first input is that shared list (Mirror, Move/Copy, Scale, Transform, the patterns) take
+/// a curve, point or region the active input refuses there, so one clicked after the window
+/// automatically moved on to the mirror line, centre or direction joins the others instead of
+/// being dropped without a word (#11700). Once the user explicitly activates that input
+/// (`d.awaiting_pick`), clicks stay with it instead of adding to Entities (#25647).
+pub(crate) fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
+    let active = session.active_sketch?;
+    let shared = matches!(
+        &d.kind,
+        Kind::SketchModify(
+            Mod::Scale { .. } | Mod::Mirror | Mod::Move { .. } | Mod::Transform { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
+        )
+    );
+    if !shared || d.active == 0 || d.awaiting_pick {
+        return None;
+    }
+    if let Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } = hit
+        && *sketch != active
+    {
+        return None;
+    }
+    d.inputs.first().filter(|input| input.multi)?.accepts(hit, Some(active), |_, _| false)
+}
+
+/// Whether a click on `hit` goes to the Entities list rather than the active input (see
+/// [`entities_candidate`]).
+pub(crate) fn picks_entity(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> bool {
+    candidate(d, session, hit).is_none() && entities_candidate(d, session, hit).is_some()
+}
+
+/// What the active input of a sketch modify window takes. Sketch modify inputs accept only the
+/// sketch being edited. Origin axes remain valid rectangular-pattern directions, while Hole
+/// continues using its separate POINTS mask.
 pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
     let active = session.active_sketch?;
     match hit {
@@ -324,10 +506,26 @@ pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) ->
         Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Corner { .. })) => {
             let state = crate::open_meshing::session_world(session);
             let sk = &state.sketch(active)?.sketch;
-            if sk.is_spatial_corner_curve(id) {
+            // Fillet rounds the corner of two drawn 3D lines (#21319); it takes no other 3D
+            // curve, and Chamfer takes none.
+            let line_3d = matches!(d.kind, Kind::SketchModify(Mod::Corner { chamfer: false, .. })) && sk.is_drawn_line(id);
+            if !line_3d {
+                if sk.is_spatial_corner_curve(id) {
+                    return None;
+                }
+                sk.curve_index(id)?;
+            }
+            d.active_input()?.accepts(hit, Some(active), |_, _| false)
+        }
+        // Once the picked curves close a shape, Offset takes no curve that meets it at a corner:
+        // such a curve neither highlights nor picks. A picked curve still does, so clicking it
+        // opens the shape again, and so does a curve of a shape apart from the closed one.
+        Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Offset { .. })) => {
+            let follow = matches!(d.kind, Kind::SketchModify(Mod::Offset { chain: true, .. }));
+            let state = crate::open_meshing::session_world(session);
+            if solidcraft_engine::cmd::offset_leaves_out(&state.sketch(active)?.sketch, &curve_ids(&d.inputs, 0), id, follow) {
                 return None;
             }
-            sk.curve_index(id)?;
             d.active_input()?.accepts(hit, Some(active), |_, _| false)
         }
         _ => d.active_input()?.accepts(hit, Some(active), |_, _| false),
@@ -350,16 +548,26 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
             alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
             reversed: *reversed ^ (*alignment == PatternAlignment::Left),
         },
-        SketchPatternKind::Rectangular { count, spacing, count2, spacing2, alignment, alignment2, reversed, reversed2, .. } => Mod::PatternRect {
-            count: input("count", count.to_string()),
-            spacing: input("spacing", format!("{spacing} mm")),
-            count2: input("count2", count2.to_string()),
-            spacing2: input("spacing2", format!("{spacing2} mm")),
-            alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
-            alignment2: if *alignment2 == PatternAlignment::Left { PatternAlignment::Right } else { *alignment2 },
-            reversed: *reversed ^ (*alignment == PatternAlignment::Left),
-            reversed2: *reversed2 ^ (*alignment2 == PatternAlignment::Left),
-        },
+        SketchPatternKind::Rectangular { count, spacing, count2, spacing2, alignment, alignment2, reversed, reversed2, row, row2, .. } => {
+            Mod::PatternRect {
+                distance: row.distance,
+                distance2: row2.distance,
+                extent: row.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                extent2: row2.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                list: row.spacing_list.join("; "),
+                list2: row2.spacing_list.join("; "),
+                copy_at_end: row.copy_at_end,
+                copy_at_end2: row2.copy_at_end,
+                count: input("count", count.to_string()),
+                spacing: input("spacing", format!("{spacing} mm")),
+                count2: input("count2", count2.to_string()),
+                spacing2: input("spacing2", format!("{spacing2} mm")),
+                alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
+                alignment2: if *alignment2 == PatternAlignment::Left { PatternAlignment::Right } else { *alignment2 },
+                reversed: *reversed ^ (*alignment == PatternAlignment::Left),
+                reversed2: *reversed2 ^ (*alignment2 == PatternAlignment::Left),
+            }
+        }
     };
     let mut dialog = Dialog::new(Kind::SketchModify(kind.clone()), inputs(&kind));
     if let Some(input) = dialog.inputs.first_mut() {
@@ -396,6 +604,41 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+/// The member curve ids of group `id` in the sketch being edited.
+fn group_members(app: &SolveApp, id: &str) -> Option<Vec<String>> {
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(app.session.active_sketch?)?.sketch;
+    sk.groups.iter().find(|b| b.id == id).map(|b| b.curves.clone())
+}
+
+/// Open Group Properties on group `id` of the sketch being edited, with its name, scale and members.
+/// OK runs `sketch.group.properties` on it.
+pub fn edit_group(app: &mut SolveApp, id: &str) -> bool {
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(group) = state.sketch(sid).and_then(|s| s.sketch.groups.iter().find(|b| b.id == id)) else { return false };
+    // An open group is changed in place; Group Properties waits for Close Group.
+    if group.is_open() {
+        return true;
+    }
+    let kind = Mod::Group {
+        name: group.name.clone().unwrap_or_default(),
+        free: group.scale == solidcraft_engine::sketch::GroupScale::Free,
+        show: group.show_held,
+        editing: true,
+    };
+    let members = group.curves.iter().map(|c| Sel::SketchCurve { id: c.clone(), sketch: None }).collect();
+    let mut dialog = Dialog::new(Kind::SketchModify(kind.clone()), inputs(&kind));
+    if let Some(input) = dialog.inputs.first_mut() {
+        input.items = members;
+    }
+    dialog.extra.insert("group".into(), json!(id));
+    dialog.extra.insert("members".into(), json!(group.curves));
+    app.tool = None;
+    app.dialog = Some(dialog);
+    true
+}
+
 pub fn double_click_pattern(app: &mut SolveApp, pos: Pos2) -> bool {
     let Some(glyph) = crate::sketch_tools::glyph_at(pos) else { return false };
     let Some(sid) = app.session.active_sketch else { return false };
@@ -413,12 +656,68 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     let Some(Hit::SketchCurve { sketch, id, .. }) = app.viewport.hover.clone() else {
         return false;
     };
-    if app.session.active_sketch != Some(sketch) {
-        return false;
-    }
     let Some(dialog) = app.dialog.as_mut() else {
         return false;
     };
+    // Sweep paths accept a chain from a sketch other than the profile sketch.
+    if matches!(dialog.kind, Kind::Sweep { .. } | Kind::Surface(crate::dialogs_surface::Surf::Sweep(_))) {
+        if dialog.active != 1 || app.viewport.hover.as_ref().and_then(|hit| dialog.candidate_on(&app.session, hit, None)).is_none() {
+            return false;
+        }
+        // The sketch is finished, so the editing-only sketch.chain command is
+        // unavailable. Use the same chain traversal on the picked sketch.
+        let Ok(sk) = app.session.doc.sketch(sketch) else {
+            return false;
+        };
+        let Some(index) = sk.curve_index(&id) else {
+            return false;
+        };
+        let Some(input) = dialog.inputs.get_mut(1) else {
+            return false;
+        };
+        let items: Vec<Sel> = sk
+            .chain(index)
+            .into_iter()
+            .filter_map(|c| sk.curves.get(c))
+            .filter(|c| !c.construction)
+            .map(|c| crate::selection::curve_pick(&c.id, sketch, app.session.active_sketch))
+            .filter(|s| !input.rejects(s))
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        input.toggle(items);
+        return true;
+    }
+    // Project takes the curves of the other sketches, never the one being edited: the chain
+    // joined to the curve goes into Geometry as one toggle, as for the Entities inputs below.
+    if matches!(dialog.kind, Kind::SketchProject { .. }) {
+        if app.session.active_sketch == Some(sketch) || dialog.active != 0 {
+            return false;
+        }
+        let Ok(v) = app.session.execute("sketch.chain", &json!({ "sketch": sketch, "curve": id })) else {
+            return false;
+        };
+        let Some(input) = dialog.inputs.get_mut(0) else {
+            return false;
+        };
+        let items: Vec<Sel> = v["curves"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str())
+            .map(|id| Sel::ExternalSketchCurve { sketch, id: id.to_string() })
+            .filter(|s| !input.rejects(s))
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        input.toggle(items);
+        return true;
+    }
+    if app.session.active_sketch != Some(sketch) {
+        return false;
+    }
     // Only the commands whose first input is the shared Entities list take a chain here; Offset
     // has its own Chain option, and the corner tools take one corner at a time.
     let entities = matches!(
@@ -473,24 +772,23 @@ pub(crate) fn command(k: &Mod) -> &'static str {
         Mod::Corner { ctype: 2, .. } => "sketch.chamfer.distance_angle",
         Mod::Corner { .. } => "sketch.chamfer.equal_distance",
         Mod::Equation { .. } => "sketch.equation_curve",
+        Mod::Divide { .. } => "sketch.point.divide",
+        Mod::Group { editing: false, .. } => "sketch.group.make",
+        Mod::Group { .. } => "sketch.group.properties",
     }
 }
 
 /// Repeatable operations offer Apply for another selection, with the same typed values.
 pub(crate) fn repeatable(k: &Mod) -> bool {
-    matches!(k, Mod::Offset { .. } | Mod::Mirror | Mod::PatternRect { .. } | Mod::PatternCirc { .. })
+    matches!(k, Mod::Offset { .. } | Mod::Mirror | Mod::PatternRect { .. } | Mod::PatternCirc { .. } | Mod::Divide { .. })
 }
 
-/// A labelled value row. The value carries its own unit text ("2 mm", "45 deg").
-fn number(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
-    ui_kit::row(ui, label, |ui| ui_kit::field(ui, value))
+fn quantity<'a>(id: &'a str, label: &'a str, value: &'a mut String, min: i64, max: i64, evaluate: &'a dyn Fn(&str) -> Option<f64>) -> Field<'a> {
+    Field::control(id, Control::Count { label, value, range: min..=max.max(min), evaluate })
 }
 
-/// A pattern quantity row with step arrows. They keep the count from `min` up to `max`
-/// copies, evaluated against the design's parameters as `whole` evaluates it on OK.
-fn quantity(ui: &mut egui::Ui, doc: &Document, label: &str, value: &mut String, min: i64, max: i64) -> bool {
-    let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
-    ui_kit::count_row(ui, label, value, &ui_kit::Count { min, max: max.max(min), eval: &eval })
+fn position<'a>(x: &'a mut String, y: &'a mut String) -> Field<'a> {
+    Field::control("position", Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: Some(["X Distance", "Y Distance"]) })
 }
 
 /// How many copies the other direction of a rectangular pattern leaves this one, so that
@@ -500,131 +798,326 @@ fn copies_left(doc: &Document, other: &str) -> i64 {
     (MAX_COPIES / other).floor() as i64
 }
 
-fn icons(ui: &mut egui::Ui, label: &str, labels: &[&'static str], icons: &[&'static str], selected: &mut usize) {
-    ui_kit::row(ui, label, |ui| {
-        let choices: Vec<_> =
-            labels.iter().zip(icons).map(|(key, icon)| ui_kit::IconSegment { key, icon, tip: crate::i18n::tr_label(key).to_string() }).collect();
-        ui_kit::segmented_icons(ui, selected, &choices, &[]);
-    });
+fn alignment<'a>(label: &'a str, centered: &'a mut bool, reversed: &'a mut bool) -> Field<'a> {
+    Field::control(
+        "alignment",
+        Control::Toggles { label, items: vec![("Flip direction", "pattern_flip", reversed), ("Center", "pattern_center", centered)] },
+    )
 }
 
-fn alignment(ui: &mut egui::Ui, label: &str, alignment: &mut PatternAlignment, reversed: &mut bool) {
-    ui_kit::row(ui, label, |ui| {
-        ui_kit::toggle_icon(ui, label, "Flip direction", reversed, "pattern_flip");
-        let mut centered = *alignment == PatternAlignment::Center;
-        ui_kit::toggle_icon(ui, label, "Center", &mut centered, "pattern_center");
-        *alignment = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
-    });
+/// One direction's group in the sketch Rectangular Pattern window: the message ids of its rows
+/// (Quantity, Spacing, Alignment, Distance Type, Extent, Spacing List, Copy at the end) and how
+/// many copies the other direction leaves it.
+struct PatternRowUi {
+    key: &'static str,
+    title: &'static str,
+    labels: [&'static str; 7],
+    type_key: &'static str,
+    left: i64,
 }
 
-fn pattern_hint(ui: &mut egui::Ui) {
-    ui_kit::text(
-        ui,
-        crate::i18n::tr_label("Counts include the original. Center balances copies; Flip chooses the extra side for even totals."),
-        ui_kit::Text::Note("pattern"),
-    );
+/// The values of one direction of the sketch Rectangular Pattern window.
+struct PatternRowFields<'a> {
+    distance: &'a mut PatternDistance,
+    count: &'a mut String,
+    spacing: &'a mut String,
+    extent: &'a mut String,
+    list: &'a mut String,
+    copy_at_end: &'a mut bool,
+    alignment: &'a mut PatternAlignment,
+    reversed: &'a mut bool,
+}
+
+impl PatternRowUi {
+    /// The direction's Distance Type, then the values that type takes, in the order the solid
+    /// Rectangular Pattern shows them (#23878), then its Alignment. True when a field accepts
+    /// Enter.
+    fn show(&self, host: &mut impl ToolBody, doc: &Document, fields: PatternRowFields<'_>) -> bool {
+        let PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: align, reversed } = fields;
+        let [quantity_label, spacing_label, align_label, type_label, extent_label, list_label, end_label] = self.labels;
+        let types = crate::dialogs::PATTERN_DISTANCES;
+        let type_labels = types.map(|(_, label)| label);
+        let mut chosen = types.iter().position(|(kind, _)| kind == distance).unwrap_or(0);
+        let mut centered = *align == PatternAlignment::Center;
+        let previous_center = centered;
+        let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
+        let mut fields = vec![Field::choice(self.type_key, type_label, &mut chosen, &type_labels)];
+        if distance.uses_count() {
+            fields.push(quantity("quantity", quantity_label, count, 1, self.left, &evaluate));
+        }
+        if distance.uses_spacing() {
+            fields.push(Field::expr("spacing", spacing_label, spacing, ""));
+        }
+        if distance.uses_extent() {
+            fields.push(Field::expr("extent", extent_label, extent, ""));
+        }
+        if distance.uses_list() {
+            fields.push(Field::expr("spacing_list", list_label, list, "10 mm; 20 mm; 30 mm").with_help(tr!("ui.pattern_spacing_list_tip")));
+        }
+        if *distance == PatternDistance::SpacingExtent {
+            fields.push(Field::toggle("copy_at_end", end_label, copy_at_end));
+        }
+        fields.push(alignment(align_label, &mut centered, reversed));
+        let entered = render(host, [Field::section(self.key, self.title, true, fields)]);
+        *distance = types.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+        if previous_center != centered {
+            *align = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
+        }
+        entered
+    }
+}
+
+fn pattern_hint<'a>() -> Field<'a> {
+    Field::hint("pattern_hint", "Counts include the original. Center balances copies; Flip chooses the extra side for even totals.")
 }
 
 /// Dense rows after the selection inputs; true when an expression field accepts Enter.
 /// `doc` evaluates the pattern counts the step arrows change.
-pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document) -> bool {
-    let mut enter = false;
+/// Whether the window's picks are exactly two parallel lines of the sketch being edited: only then
+/// does a Fillet join them with a half circle and its "Other end" option mean anything (#16238).
+pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> bool {
+    let ids = line_ids(inputs, 0);
+    let [a, b] = ids.as_slice() else { return false };
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
+    let dir = |id: &str| match sk.curve_index(id).and_then(|i| sk.shape(i)) {
+        Some(solidcraft_engine::sketch::Shape::Line { a, b }) => Some(b - a),
+        _ => None,
+    };
+    let (Some(u), Some(v)) = (dir(a), dir(b)) else { return false };
+    let (lu, lv) = (u.len(), v.len());
+    lu > 1e-12 && lv > 1e-12 && ((u.x * v.y - u.y * v.x) / (lu * lv)).abs() < 1e-9
+}
+
+pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
+    let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
-        Mod::Scale { factor } => enter |= number(ui, "Factor", factor),
+        Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
         Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
-            icons(ui, "Direction", &OFFSET_MODES, &OFFSET_MODE_ICONS, mode);
-            enter |= number(ui, "Distance", distance);
-            if *mode == TWO_SIDES {
-                enter |= number(ui, "Distance 2", distance2);
+            let two_sides = *mode == TWO_SIDES;
+            let mut options = Vec::new();
+            if *mode != SYMMETRIC {
+                options.push(Field::toggle("flip", "Flip", flip));
             }
-            // Every instance after the first offsets the one before it by Distance again, so the
-            // arrows walk the offset outwards one ring at a time.
-            enter |= quantity(ui, doc, "Instances", instances, 1, MAX_OFFSET_INSTANCES);
-            ui_kit::section(ui, "offset_options", "Options", true, |ui| {
-                if *mode != SYMMETRIC {
-                    ui_kit::checkbox_grid(ui, &mut [("Flip", flip), ("Chain", chain)], 2);
-                } else {
-                    ui_kit::checkbox_grid(ui, &mut [("Chain", chain)], 2);
-                }
-            });
+            options.push(Field::toggle("chain", "Chain", chain));
+            let mut fields = vec![
+                Field::control(
+                    "direction",
+                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode },
+                ),
+                Field::expr("distance", "Distance", distance, ""),
+            ];
+            if two_sides {
+                fields.push(Field::expr("distance_2", "Distance 2", distance2, ""));
+            }
+            fields.push(quantity("instances", "Instances", instances, 1, MAX_OFFSET_INSTANCES, &evaluate));
+            fields.push(Field::section("offset_options", "Options", true, options));
+            render(host, fields)
         }
-        Mod::Mirror => {}
-        Mod::Move { x, y, angle, copy } => {
-            enter |= ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["X Distance", "Y Distance"]));
-            enter |= number(ui, "Angle", angle);
-            ui_kit::options(ui, "move_options", &mut [("Create Copy", copy)]);
+        Mod::Mirror => false,
+        Mod::Move { x, y, z, angle, copy, three_d } => {
+            let mut fields = vec![position(x, y)];
+            if *three_d {
+                fields.push(Field::expr("translation_z", "Z Distance", z, ""));
+            }
+            fields.push(Field::expr("rotation", "Angle", angle, ""));
+            fields.push(Field::section("move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", copy)]));
+            render(host, fields)
         }
         Mod::Transform { x, y, factor, angle, frame } => {
-            enter |= ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["X Distance", "Y Distance"]));
-            // The size in millimetres follows the factor and the other way round; the aspect is kept.
+            let mut entered = render(host, [position(x, y)]);
             if let Some((_, size)) = frame {
-                for (label, natural) in [("Width", size[0]), ("Height", size[1])] {
-                    let k = crate::prefs::parse_number(factor.trim()).filter(|k| *k > 0.0).unwrap_or(1.0);
+                for (id, label, natural) in [("width", "Width", size[0]), ("height", "Height", size[1])] {
+                    if natural <= 1e-9 {
+                        continue;
+                    }
+                    let k = evaluate(factor).filter(|k| k.is_finite() && *k > 0.0).unwrap_or(1.0);
                     let mut shown = format!("{} mm", crate::sketch_transform_ui::plain(natural * k));
-                    if number(ui, label, &mut shown)
-                        && let Some(mm) = crate::prefs::parse_number(shown.trim_end_matches("mm").trim())
+                    if render(host, [Field::expr(id, label, &mut shown, "")])
+                        && let Ok(mm) = crate::length_input::eval(doc, &shown, ValueKind::Length)
+                        && mm.is_finite()
                         && mm > 0.0
-                        && natural > 1e-9
                     {
                         *factor = format!("{}", ((mm / natural) * 1e6).round() / 1e6);
                     }
                 }
             }
-            enter |= number(ui, "Scale", factor);
-            enter |= number(ui, "Angle", angle);
+            entered |= render(host, [Field::expr("scale", "Scale", factor, ""), Field::expr("rotation", "Angle", angle, "")]);
+            entered
         }
-        Mod::PatternRect { count, spacing, count2, spacing2, alignment: a, alignment2, reversed, reversed2 } => {
-            let (left1, left2) = (copies_left(doc, count2), copies_left(doc, count));
-            for (key, title, count, spacing, align, reverse, label, distance, align_label, left) in [
-                ("direction1", "Direction 1", count, spacing, a, reversed, "Quantity", "Spacing", "Alignment", left1),
-                ("direction2", "Direction 2", count2, spacing2, alignment2, reversed2, "Quantity 2", "Spacing 2", "Alignment 2", left2),
-            ] {
-                ui_kit::section(ui, key, title, true, |ui| {
-                    enter |= quantity(ui, doc, label, count, 1, left);
-                    enter |= number(ui, distance, spacing);
-                    alignment(ui, align_label, align, reverse);
-                });
-            }
-            pattern_hint(ui);
+        Mod::PatternRect {
+            count,
+            spacing,
+            count2,
+            spacing2,
+            alignment: a,
+            alignment2,
+            reversed,
+            reversed2,
+            distance,
+            distance2,
+            extent,
+            extent2,
+            list,
+            list2,
+            copy_at_end,
+            copy_at_end2,
+        } => {
+            // A direction that works its count out leaves the other all the copies.
+            let left = |uses_count: bool, other: &str| if uses_count { copies_left(doc, other) } else { MAX_COPIES as i64 };
+            let (left1, left2) = (left(distance2.uses_count(), count2), left(distance.uses_count(), count));
+            let first = PatternRowUi {
+                key: "direction1",
+                title: "Direction 1",
+                labels: [
+                    "ui.quantity",
+                    "ui.spacing",
+                    "pattern.alignment",
+                    "ui.pattern_distance_type",
+                    "ui.pattern_extent",
+                    "ui.pattern_spacing_list",
+                    "ui.pattern_copy_at_end",
+                ],
+                type_key: "sketch_pattern_distance1",
+                left: left1,
+            };
+            let second = PatternRowUi {
+                key: "direction2",
+                title: "Direction 2",
+                labels: [
+                    "ui.quantity_2",
+                    "ui.spacing_2",
+                    "pattern.alignment_2",
+                    "ui.pattern_distance_type_2",
+                    "ui.pattern_extent_2",
+                    "ui.pattern_spacing_list_2",
+                    "ui.pattern_copy_at_end_2",
+                ],
+                type_key: "sketch_pattern_distance2",
+                left: left2,
+            };
+            let mut enter = first.show(host, doc, PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: a, reversed });
+            enter |= second.show(
+                host,
+                doc,
+                PatternRowFields {
+                    distance: distance2,
+                    count: count2,
+                    spacing: spacing2,
+                    extent: extent2,
+                    list: list2,
+                    copy_at_end: copy_at_end2,
+                    alignment: alignment2,
+                    reversed: reversed2,
+                },
+            );
+            enter | render(host, [pattern_hint()])
         }
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
-            enter |= quantity(ui, doc, "Quantity", count, 2, MAX_COPIES as i64);
-            enter |= number(ui, "Total angle", angle);
-            alignment(ui, "Alignment", a, reversed);
-            pattern_hint(ui);
-        }
-        Mod::Equation { form, x, y, start, end, tolerance, range_unit } => {
-            ui_kit::choice_row(ui, "Form", "equation_form", form, &EQUATION_FORMS);
-            if *form == 0 {
-                enter |= number(ui, "x(t)", x);
-                enter |= number(ui, "y(t)", y);
-            } else {
-                enter |= number(ui, "y(x)", y);
+            let mut centered = *a == PatternAlignment::Center;
+            let previous_center = centered;
+            let entered = render(
+                host,
+                [
+                    quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
+                    Field::expr("total_angle", "Total angle", angle, ""),
+                    alignment("Alignment", &mut centered, reversed),
+                    pattern_hint(),
+                ],
+            );
+            if previous_center != centered {
+                *a = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
             }
-            enter |= number(ui, "Start", start);
-            enter |= number(ui, "End", end);
-            enter |= number(ui, "Tolerance", tolerance);
-            ui_kit::checkbox_grid(ui, &mut [(crate::i18n::tr("ui.equation_variable_unit"), range_unit)], 1);
-            let note = if *range_unit { "ui.equation_note_range" } else { "ui.equation_note" };
-            ui_kit::text(ui, crate::i18n::tr(note), ui_kit::Text::Note("equation"));
+            entered
+        }
+        Mod::Divide { count } => {
+            render(host, [quantity("segments", "Segments", count, 2, DIVIDE_MAX, &evaluate), Field::hint("divide", tr!("sketch.divide_hint"))])
+        }
+        Mod::Group { name, free, show, .. } => {
+            let mut scale = usize::from(*free);
+            let options = [tr!("ui.group_scale_fixed"), tr!("ui.group_scale_free")];
+            let entered = render(
+                host,
+                [
+                    Field::text("group_name", "Name", name, ""),
+                    Field::choice("group_scale", "Scale", &mut scale, &options),
+                    Field::hint("group_scale_note", tr!("ui.group_scale_note")),
+                    Field::toggle("group_show_constraints", tr!("ui.group_show_constraints"), show),
+                ],
+            );
+            *free = scale == 1;
+            entered
+        }
+        Mod::Equation {
+            form,
+            x,
+            y,
+            z,
+            three_d,
+            explicit_y,
+            explicit_range: [x_start, x_end],
+            explicit_range_unit,
+            start,
+            end,
+            tolerance,
+            range_unit,
+            radians_trig,
+        } => {
+            let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
+            let parametric = *form == 0;
+            let (start_id, end_id, unit_id, start, end, range_unit) = if parametric {
+                ("t_start", "t_end", "t_unit", start, end, range_unit)
+            } else {
+                ("x_start", "x_end", "x_unit", x_start, x_end, explicit_range_unit)
+            };
+            let uses_range_unit = *range_unit;
+            let mut fields =
+                vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note)), Field::choice("equation_form", "Form", form, &EQUATION_FORMS)];
+            if parametric {
+                fields.push(Field::text("parametric_x", "x(t)", x, ""));
+                fields.push(Field::text("parametric_y", "y(t)", y, ""));
+                if *three_d {
+                    fields.push(Field::text("parametric_z", "z(t)", z, ""));
+                }
+            } else {
+                fields.push(Field::text("explicit_y", "y(x)", explicit_y, ""));
+            }
+            fields.extend([
+                Field::expr(start_id, "Start", start, ""),
+                Field::expr(end_id, "End", end, ""),
+                Field::expr("tolerance", "Tolerance", tolerance, ""),
+                Field::toggle(unit_id, tr!("ui.equation_variable_unit"), range_unit),
+            ]);
+            if uses_range_unit {
+                fields.push(Field::hint("equation_range", tr!("ui.equation_note_range")));
+            }
+            render(host, fields)
         }
         Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {
+            let mode = *ctype;
+            let mut fields = Vec::new();
             if *chamfer {
-                icons(ui, "Chamfer Type", &CHAMFER_TYPES, &CHAMFER_TYPE_ICONS, ctype);
+                fields.push(Field::control(
+                    "chamfer_type",
+                    Control::Icons { leading: None, label: "Chamfer Type", selected: ctype, labels: &CHAMFER_TYPES, icons: &CHAMFER_TYPE_ICONS },
+                ));
             }
-            enter |= number(ui, size_label(*chamfer, *ctype), size);
-            if *chamfer && *ctype == 1 {
-                enter |= number(ui, "Distance 2", distance2);
+            fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
+            if *chamfer && mode == 1 {
+                fields.push(Field::expr("second_distance", "Distance 2", distance2, ""));
             }
-            if *chamfer && *ctype == 2 {
-                enter |= number(ui, "Angle", angle);
+            if *chamfer && mode == 2 {
+                fields.push(Field::expr("angle", "Angle", angle, ""));
             }
-            if *chamfer && *ctype > 0 {
-                ui_kit::options(ui, "corner_options", &mut [("Flip", flip)]);
+            if *chamfer && mode > 0 {
+                fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)]));
+            } else if !*chamfer && two_parallel_lines {
+                fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("other_end", "Other end", flip)]));
             }
+            render(host, fields)
         }
     }
-    enter
 }
 
 /// The in-plane direction a picked origin axis or straight sketch curve gives the active
@@ -707,6 +1200,31 @@ pub(crate) fn corner_hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Hit,
     Some((Hit::SketchPoint { sketch, id, at }, sel))
 }
 
+/// The Move window's Point to Point step (#21235): To minus From, on the sketch, when both rows
+/// hold a point of the sketch being edited.
+pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2> {
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(app.session.active_sketch?)?.sketch;
+    let at = |i: usize| {
+        let id = point_id(&app.session, items(inputs, i).first()?)?;
+        sk.resolve_point(id).and_then(|p| sk.point(p))
+    };
+    Some(at(3)? - at(2)?)
+}
+
+/// Keep the Move window's X and Y on To minus From while both are picked, so the rows, the value
+/// box and the preview show the step OK will make.
+pub fn refresh_move(app: &mut SolveApp) {
+    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Move { .. }))) else { return };
+    let Some(step) = point_to_point(app, &d.inputs) else { return };
+    // Whole nanometres: a step of 40 reads "40 mm", not "40.00000000000001 mm".
+    let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6 + 0.0);
+    if let Some(Kind::SketchModify(Mod::Move { x, y, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        *x = mm(step.x);
+        *y = mm(step.y);
+    }
+}
+
 /// What input `i` holds.
 fn items(inputs: &[SelInput], i: usize) -> &[Sel] {
     inputs.get(i).map(|x| x.items.as_slice()).unwrap_or(&[])
@@ -728,15 +1246,22 @@ pub(crate) fn point_id<'a>(session: &solidcraft_engine::Session, sel: &'a Sel) -
 }
 
 /// The curves and lone points picked in input `i`, as the engine's `entities` list. A profile
-/// pick expands to every curve of its boundary and its holes (#8390).
-pub(crate) fn entity_ids(session: &solidcraft_engine::Session, inputs: &[SelInput], i: usize) -> Vec<String> {
+/// pick expands to the curves of its outline (#8390): a shape drawn inside it is a region of its
+/// own, picked by a click inside that shape, so a click between two nested rectangles takes the
+/// outer one alone (#14496). With the `region_pick_takes_holes` preference on, the pick also
+/// takes the curves of the region's holes, as it did before.
+pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
+    let session = &app.session;
+    let holes = app.preferences.region_pick_takes_holes;
     let mut out = Vec::new();
     for x in items(inputs, i) {
         match x {
             Sel::SketchCurve { id, .. } => out.push(id.clone()),
             Sel::Profile { sketch, index } => {
-                if let Some(ids) =
-                    crate::open_meshing::session_world(session).sketch(*sketch).and_then(|ss| ss.profiles.get(*index)).map(|p| p.curve_ids())
+                if let Some(ids) = crate::open_meshing::session_world(session)
+                    .sketch(*sketch)
+                    .and_then(|ss| ss.profiles.get(*index))
+                    .map(|p| if holes { p.curve_ids() } else { p.outer_curves.clone() })
                 {
                     out.extend(ids);
                 }
@@ -891,6 +1416,54 @@ fn picked_point(session: &solidcraft_engine::Session, inputs: &[SelInput], i: us
     items(inputs, i).first().and_then(|sel| point_id(session, sel)).map(str::to_string)
 }
 
+/// Tab and Shift+Tab in sketch Mirror, with no box holding the keyboard, make the next or
+/// previous pick field the active one (#24829): the curves and then the line are picked from the
+/// viewport without a click into the window. Runs before layout, so egui does not first hand the
+/// keyboard to the window's first button.
+pub(crate) fn tab_between_picks(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Mirror)) && d.inputs.len() > 1) else {
+        return;
+    };
+    if ctx.memory(|m| m.focused().is_some()) || ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    // Shift+Tab first: a plain Tab pattern also matches a press with Shift held.
+    let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
+    if !back && !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+        return;
+    }
+    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    let last = d.inputs.len().saturating_sub(1);
+    let at = d.active.min(last);
+    let to = if back {
+        at.checked_sub(1).unwrap_or(last)
+    } else if at >= last {
+        0
+    } else {
+        at.saturating_add(1)
+    };
+    activate_pick(d, to);
+}
+
+/// Enter in sketch Mirror with the curves picked and the line still empty goes on to the line
+/// field (#24829) instead of refusing with "Select the mirror line". Returns whether it did.
+pub(crate) fn enter_moves_on(app: &SolveApp, d: &mut Dialog) -> bool {
+    if !matches!(d.kind, Kind::SketchModify(Mod::Mirror)) || d.active_input().is_none_or(|i| i.items.is_empty()) {
+        return false;
+    }
+    let next = d.inputs.iter().enumerate().skip(d.active.saturating_add(1)).find(|(_, i)| i.items.is_empty()).map(|(n, _)| n);
+    let Some(next) = next.filter(|_| crate::dialogs::apply_commands(app, d).is_err()) else { return false };
+    activate_pick(d, next);
+    true
+}
+
+fn activate_pick(d: &mut Dialog, i: usize) {
+    d.active = i;
+    d.awaiting_pick = true;
+    d.pick_refused = None;
+    d.error = None;
+}
+
 /// The command a sketch modify dialog makes. Scale, Move, and patterns send evaluated
 /// numbers, except circular Quantity, which keeps its authored expression. Offset and Fillet
 /// retain expressions in persistent driving dimensions.
@@ -900,7 +1473,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     }
     let (cmd, mut params) = match k {
         Mod::Scale { factor: text } => {
-            let entities = entity_ids(&app.session, inputs, 0);
+            let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to scale first".into());
             }
@@ -912,7 +1485,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.scale", p)
         }
         Mod::Transform { x, y, factor: text, angle, frame } => {
-            let entities = entity_ids(&app.session, inputs, 0);
+            let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to transform first".into());
             }
@@ -920,7 +1493,8 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             let f = factor(app, text)?;
             let turn = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
             let (dx, dy) = (value(app, x, ValueKind::Length, "X")?, value(app, y, ValueKind::Length, "Y")?);
-            ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": middle, "translate": [dx, dy]}))
+            let center = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)).map_or_else(|| json!(middle), |id| json!(id));
+            ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": center, "translate": [dx, dy]}))
         }
         Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
             let curves = curve_ids(inputs, 0);
@@ -951,7 +1525,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.offset", params)
         }
         Mod::Mirror => {
-            let entities = entity_ids(&app.session, inputs, 0);
+            let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to mirror first".into());
             }
@@ -960,15 +1534,11 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 Some(sel @ Sel::Axis { name }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
                     if let Some(axis) = crate::tools::sketch_axis_of(app, name) {
                         json!(axis)
-                    } else {
-                        let (origin, dir) = crate::dialogs::axis_of(app, sel).ok_or("Select an origin axis")?;
-                        let st = crate::open_meshing::session_world(&app.session);
-                        let plane =
-                            st.sketch(app.session.active_sketch.ok_or("No sketch is being edited")?).ok_or("The sketch no longer exists")?.plane;
-                        if plane.normal().dot(dir).abs() > 1e-9 || plane.normal().dot(origin - plane.origin).abs() > 1e-6 {
-                            return Err("The origin axis must lie in the sketch plane".into());
-                        }
+                    } else if sketch_dir(app, sel).is_some() {
+                        // An axis outside the plane still gives the line it makes in the plane.
                         json!({"axis":name})
+                    } else {
+                        return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
                     }
                 }
                 Some(_) => return Err("The mirror line must be a straight curve of this sketch or an origin axis in its plane".into()),
@@ -978,42 +1548,101 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             // picked in one action): the command leaves the line in place and mirrors the rest.
             ("sketch.mirror", json!({"entities": entities, "line": line}))
         }
-        Mod::Move { x, y, angle, copy } => {
-            let entities = entity_ids(&app.session, inputs, 0);
+        Mod::Move { x, y, z, angle, copy, three_d } => {
+            let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to move first".into());
             }
-            let dx = value(app, x, ValueKind::Length, "X Distance")?;
-            let dy = value(app, y, ValueKind::Length, "Y Distance")?;
+            let (dx, dy) = match point_to_point(app, inputs) {
+                Some(d) => (d.x, d.y),
+                None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
+            };
             let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
-            if dx.abs() < 1e-9 && dy.abs() < 1e-9 && deg.abs() < 1e-9 {
+            let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
+            if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
                 return Err("Type a distance or an angle to move by".into());
             }
             let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
+            if dz.abs() >= 1e-9 {
+                p["z"] = json!(dz);
+            }
             if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
                 p["center"] = json!(center);
             }
             ("sketch.move", p)
         }
-        Mod::PatternRect { count, spacing, count2, spacing2, alignment, alignment2, reversed, reversed2 } => {
-            let entities = entity_ids(&app.session, inputs, 0);
+        Mod::PatternRect {
+            count,
+            spacing,
+            count2,
+            spacing2,
+            alignment,
+            alignment2,
+            reversed,
+            reversed2,
+            distance,
+            distance2,
+            extent,
+            extent2,
+            list,
+            list2,
+            copy_at_end,
+            copy_at_end2,
+        } => {
+            let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to pattern first".into());
             }
-            let n1 = whole(app, "Quantity", count)?;
-            let s1 = length(app, "Spacing", spacing)?;
-            let n2 = whole(app, "Quantity 2", count2)?;
-            let s2 = length(app, "Spacing 2", spacing2)?;
-            if n1 > 1 && s1.abs() <= 1e-9 {
-                return Err("Spacing must be a non-zero number".into());
+            // Only the values a direction's distance type shows are checked here; the command
+            // checks the rest (an extent above zero, a spacing that fits it) and says why.
+            let n1 = if distance.uses_count() { whole(app, "Quantity", count)? } else { 1 };
+            let n2 = if distance2.uses_count() { whole(app, "Quantity 2", count2)? } else { 1 };
+            for (distance, n, text, label, zero) in [
+                (distance, n1, spacing, "Spacing", "Spacing must be a non-zero number"),
+                (distance2, n2, spacing2, "Spacing 2", "Spacing 2 must be a non-zero number"),
+            ] {
+                if distance.uses_spacing() && (n > 1 || !distance.uses_count()) && length(app, label, text)?.abs() <= 1e-9 {
+                    return Err(zero.into());
+                }
             }
-            if n2 > 1 && s2.abs() <= 1e-9 {
-                return Err("Spacing 2 must be a non-zero number".into());
+            for (distance, text, label) in [(distance, extent, "Extent"), (distance2, extent2, "Extent 2")] {
+                if distance.uses_extent() {
+                    length(app, label, text)?;
+                }
             }
             if n1.saturating_mul(n2) > MAX_COPIES as u64 {
                 return Err(format!("Quantity and Quantity 2 together must make at most {MAX_COPIES:.0} instances"));
             }
             let mut p = json!({"entities": entities, "count": count, "spacing": spacing, "count2": count2, "spacing2": spacing2, "alignment": alignment, "alignment2": alignment2, "reversed": reversed, "reversed2": reversed2});
+            // The distance types go with the pattern only when one is chosen, or when an edited
+            // pattern has to learn it is back to Quantity and Spacing (a key left out keeps its
+            // value): a new pattern by Quantity and Spacing is sent as it always was.
+            let editing = extra.contains_key("pattern");
+            for (k, distance, extent, list, copy_at_end, count_key, spacing_key) in
+                [("1", distance, extent, list, copy_at_end, "count", "spacing"), ("2", distance2, extent2, list2, copy_at_end2, "count2", "spacing2")]
+            {
+                if distance.is_default() && !editing {
+                    continue;
+                }
+                // Only the values the type uses, as the solid pattern's window sends them.
+                if let Some(sent) = p.as_object_mut() {
+                    if !distance.uses_count() {
+                        sent.remove(count_key);
+                    }
+                    if !distance.uses_spacing() {
+                        sent.remove(spacing_key);
+                    }
+                }
+                p[format!("distance{k}")] = json!(distance.as_str());
+                if distance.uses_extent() {
+                    p[format!("extent{k}")] = json!(extent.trim());
+                }
+                if distance.uses_list() {
+                    // Each gap with the design's unit made explicit, as the other lengths are sent.
+                    p[format!("spacing_list{k}")] = json!(crate::dialogs::spacing_list_values(&app.session.doc, list));
+                }
+                p[format!("copy_at_end{k}")] = json!(*copy_at_end && *distance == PatternDistance::SpacingExtent);
+            }
             // A picked direction that has no component in the sketch plane is reported rather
             // than quietly replaced by the default.
             for (index, vector_key, line_key) in [(1, "dir", "direction"), (2, "dir2", "direction2")] {
@@ -1030,8 +1659,52 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             ("sketch.pattern.rectangular", p)
         }
+        Mod::Group { name, free, show, editing } => {
+            let curves = curve_ids(inputs, 0);
+            if curves.is_empty() {
+                return Err("Select the sketch curves of the group first".into());
+            }
+            let scale = if *free { "free" } else { "fixed" };
+            if !*editing {
+                let mut p = json!({"curves": curves, "scale": scale});
+                if !name.trim().is_empty() {
+                    p["name"] = json!(name.trim());
+                }
+                if *show {
+                    p["show_constraints"] = json!(true);
+                }
+                if let Some(origin) = picked_point(&app.session, inputs, 1) {
+                    p["origin"] = json!(origin);
+                }
+                ("sketch.group.make", p)
+            } else {
+                let group = extra.get("group").and_then(Value::as_str).ok_or("Select the group to edit first")?;
+                let live = group_members(app, group).ok_or("That group is no longer in the sketch")?;
+                // Changes against the members the dialog showed: a member added since stays.
+                let shown: Vec<String> = extra.get("members").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_else(|| live.clone());
+                let (live, shown_set, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (
+                    live.iter().map(String::as_str).collect(),
+                    shown.iter().map(String::as_str).collect(),
+                    curves.iter().map(String::as_str).collect(),
+                );
+                let add: Vec<&String> = curves.iter().filter(|c| !shown_set.contains(c.as_str()) && !live.contains(c.as_str())).collect();
+                let remove: Vec<&String> = shown.iter().filter(|m| !picked.contains(m.as_str()) && live.contains(m.as_str())).collect();
+                ("sketch.group.properties", json!({"scale": scale, "name": name.trim(), "add": add, "remove": remove, "show_constraints": show}))
+            }
+        }
+        Mod::Divide { count } => {
+            let curves = curve_ids(inputs, 0);
+            if curves.is_empty() {
+                return Err("Select the curves to divide first".into());
+            }
+            let v = app.session.doc.eval(count.trim(), ValueKind::Unitless).map_err(|e| format!("Segments: {e}"))?;
+            if !v.is_finite() || !(2.0..=DIVIDE_MAX as f64).contains(&v) || (v - v.round()).abs() > 1e-9 {
+                return Err(format!("Segments must be a whole number from 2 to {DIVIDE_MAX}"));
+            }
+            ("sketch.point.divide", json!({"curves": curves, "segments": v.round()}))
+        }
         Mod::PatternCirc { count, angle, alignment, reversed } => {
-            let entities = entity_ids(&app.session, inputs, 0);
+            let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
                 return Err("Select the sketch curves or points to pattern first".into());
             }
@@ -1056,7 +1729,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 json!({"entities": entities, "center": center, "count": count, "angle": angle, "alignment": alignment, "reversed": reversed}),
             )
         }
-        Mod::Corner { chamfer: false, size, .. } => {
+        Mod::Corner { chamfer: false, size, flip, .. } => {
             let corners = corner_ids(app, inputs, 0);
             let lines = line_ids(inputs, 0);
             // The engine keeps its millimetre API; bare UI values use the design unit.
@@ -1066,7 +1739,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 (true, []) => return Err("select the corners to round first".into()),
                 (false, []) => ("sketch.fillet", json!({"points": corners, "radius": radius})),
                 // Two lines name their corner even where other lines end at its point (#1824).
-                (true, [a, b]) => ("sketch.fillet", json!({"a": a, "b": b, "radius": radius})),
+                // `end` only matters for two parallel lines, which a half circle joins at the
+                // start of the first line, or at its end with "Other end" (#16238).
+                (true, [a, b]) => ("sketch.fillet", json!({"a": a, "b": b, "radius": radius, "end": if *flip { "end" } else { "start" }})),
                 _ => return Err("select corner points, or the two lines of one corner".into()),
             }
         }
@@ -1098,7 +1773,10 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 _ => ("sketch.chamfer.equal_distance", p),
             }
         }
-        Mod::Equation { form, x, y, start, end, tolerance, range_unit } => {
+        Mod::Equation {
+            form, x, y, z, explicit_y, explicit_range: [x_start, x_end], explicit_range_unit, start, end, tolerance, range_unit, ..
+        } => {
+            let (start, end, range_unit) = if *form == 0 { (start, end, range_unit) } else { (x_start, x_end, explicit_range_unit) };
             let filled = |label: &str, text: &str| -> Result<String, String> {
                 let text = text.trim();
                 if text.is_empty() { Err(format!("{label} is empty")) } else { Ok(text.to_string()) }
@@ -1107,9 +1785,16 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if !(tol.is_finite() && (1e-4..=10.0).contains(&tol)) {
                 return Err("Tolerance must be from 0.0001 mm to 10 mm".into());
             }
-            let mut p = json!({"y": filled(if *form == 0 { "y(t)" } else { "y(x)" }, y)?, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
+            let mut p = json!({"y": if *form == 0 { filled("y(t)", y)? } else { filled("y(x)", explicit_y)? }, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
             if *form == 0 {
                 p["x"] = json!(filled("x(t)", x)?);
+                // Empty leaves a new curve on the plane; on an edit it takes the formula away and
+                // the curve is a plane curve again, where leaving `z` out would keep it (#12662).
+                if !z.trim().is_empty() {
+                    p["z"] = json!(filled("z(t)", z)?);
+                } else if extra.contains_key("curve") {
+                    p["z"] = json!(null);
+                }
             } else {
                 p["explicit"] = json!(true);
             }

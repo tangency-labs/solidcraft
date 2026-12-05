@@ -18,6 +18,7 @@ Each of `a` and `b` in `joint.create` is one of these:
 | Named | `"Hinge on frame"` | Made first with `joint.origin {"name":..., "occurrence":..., "point":[...], "z":[...]}`. |
 
 - `occurrence` is an occurrence name (`Wing:1`), an id, or a component name (its first occurrence). Without it, the body nearest the point is used, which can be the wrong part where two touch.
+- **A part in a sub-assembly placed more than once:** add `"path"`, the occurrence ids from the root down to `occurrence` (`occurrence.properties` reports a placement's `path`). Without it, `occurrence` alone means the part in the first copy. The origin is then on that copy: `joint.list` names the copy as its occurrence, and a joint there holds or moves the whole copy.
 - **Use the same form on both sides.** `point` picks its x axis from z. A `frame` with an `x` on one side and a `point` on the other turned a test panel 90 degrees when it was joined.
 - **`flip`:** `false` (the default) mates the origins as two faces meet: b's z points against a's. Two origins at one point with the same `z` then turn part b 180 degrees about the axis, and a joint that closes a loop reports a conflict ("off by 71 mm and 180 degrees" on SELENE). `true` lines b's z up with a's, so parts stay where they are. `joint.edit {"joint":..., "flip":true}` changes it afterwards.
 - **Moving a side:** `joint.edit` takes `a` or `b` in joint.create's form (a joint origin, or a name), so a joint moves its attachment without being deleted and recreated; its limits, values and expressions stay.
@@ -58,6 +59,8 @@ A slider's value grows as b moves along +z of its origin. Give its two origins t
 {"command":"motion.play","params":{"study":"Open","step":5}}
 {"command":"motion.export","params":{"study":"Open","samples":3}}
 {"command":"occurrence.properties","params":{"occurrence":"Wing:1"}}
+{"command":"component.insert_design","params":{"path":"parts/hinge.sc","translate":[0,0,50]}}
+{"command":"component.link_mode","params":{"component":"hinge","occurrence":"hinge:2","flexible":true}}
 ```
 
 - `joint.create` and `joint.as_built` start the joint at its `values` (default 0). A value outside the limits starts at the nearer limit, and the reply's `warnings` say so: the part turned as it was joined.
@@ -67,7 +70,7 @@ A slider's value grows as b moves along +z of its origin. Give its two origins t
 - `joint.gear {a, b, ra, rb, internal?, reverse?}`, `joint.rack_pinion {a, b, radius, reverse?}` and `joint.screw {joint | a, b; pitch, reverse?}` make a motion link whose ratio comes from its sizes: gears -ra/rb (+ra/rb internal), a rack r mm per radian of its pinion (either joint may be `a`), a screw pitch per turn. Each size is mm, an expression, or `{occurrence, circle: [x,y,z]}`: the radius of the round face there, read again whenever the design changes. The reply gives `link` (its index) and `ratio` as `joint.list` does; `link: n` in the params replaces link n and keeps its offset. A new coupling's offset keeps b where it is. `joint.list` `links` carry the `coupling` and an `error` when it can't be worked out (a picked face gone: the last ratio stays). A value two links would set, or a coupling that would drive its own driver, is refused.
 - `joint.cam {a, b, profile, follower?, radius?, tip?, flip?, link?}`: a is the cam's revolute joint, b a slider or revolute follower. `profile` is `{sketch, index?}` (a closed profile of a sketch in the cam's component) or `{edges: [[x,y,z]...], occurrence?}` (edges of the cam's body; one edge continues around its closed loop in the plane). The reply gives `link`, `lift: {min, max, rise, unit}` (b's travel over a turn), `reverse` (the side it rides from; `flip: true` takes the other) and, for a slider, `follower_offset`. `joint.list` `links` show `lift` instead of `ratio` for a cam.
 - `joint.drive`: `values` drives the values it lists, in order (`Spindle` above is cylindrical: 30 degrees, then 5 mm), and `value` the first; values left out keep theirs, or follow in a closed loop. Values are clamped to the limits. The reply gives `values` as `joint.list` does (`{name, value, unit, limits}`), and `moved`; when the joint can move nothing, a `reason`.
-- `joint.reach` (inverse kinematics): moves the joints on the occurrence's chain so its point `at` (world, where it is now; default: the centre of its bodies) gets to `point`, from the pose it is in to the nearest one, within limits, through motion links, and with closed loops kept closed. `z` with `axis` (world, now; default its own z) also turns that axis. `joints: [...]` moves only those (loop followers still follow). The reply: `reached`, `error_mm` (and `error_deg`), `point` where it ended, `values` of the joints that moved, `moved`, and when short, `stopped_by_limit: [{joint, value, limit}]` or `stopped_by_loop: {joint}`. A part that nothing moves answers `moved: false` with a `reason`. Contact sets are not checked; check with `contact.check` afterwards.
+- `joint.reach` (inverse kinematics): moves the joints on the occurrence's chain so its point `at` (world, where it is now; default: the centre of its bodies) gets to `point`, from the pose it is in to the nearest one, within limits, through motion links, and with closed loops kept closed. `z` with `axis` (world, now; default its own z) also turns that axis. `joints: [...]` moves only those (loop followers still follow). The reply: `reached`, `error_mm` (and `error_deg`), `point` where it ended, `values` of the joints that moved, `moved`, and when short, `stopped_by_limit: [{joint, value, limit}]` or `stopped_by_loop: {joint}`. A part that nothing moves answers `moved: false` with a `reason`. `from: [{joint, values}]` (joint.list's units) starts those joints there instead of where the design has them: the viewport's joint drag shows its frames without changing the design and applies the last one this way on release. Contact sets are not checked; check with `contact.check` afterwards.
 - `motion.study {"study":..., ...}` edits a study; `keys` given replace all keys.
 - `motion.play` sets the joints to the study's values at a step (fractions work) and changes the design. `motion.export` does not change it.
 
@@ -109,6 +112,64 @@ A frame holds a panel on a hinge along X at the origin. An actuator runs from a 
 - `joint.drive {"joint":"Hinge","value":20}`: the stroke is `L(20°) - 50 = 7.6268` mm, and Hinge 2 is -20. `occurrence.properties {"occurrence":"Wing:1"}` puts the panel's centre of mass at (0, 18.281, 8.250), and Wing 2's at (0, -18.281, 8.250).
 - `joint.drive {"joint":"Hinge","value":45}` stops at 27.28 degrees with `stopped_by_loop: {"joint":"Stroke", ...}`: the rod reaches +10 mm where `L(θ) = 60`, at `sin θ = 11/24`, θ = 27.280 degrees.
 
+## Linked subassemblies
+
+`component.insert_design {path, translate?, reuse?, structure?, flexible?}` links a saved design as a component; `"reuse":true` places one already linked again.
+
+- **`"structure":true` links a design with components of its own as a linked subassembly.** Without it, all its bodies go into the one linked component, and `assembly.bom` counts it as one part. With it, its components are components inside the linked component, each with its part properties. `assembly.bom` counts them in every occurrence, and so does `assembly.mass_properties {"every_placement":true}` (without that, the components inside are listed at the first occurrence only, and `warnings` says so; with it, a design of 100000 placements or more is refused). `"flexible":true` keeps the components too. `component.list` gives each of them a `link`: the linked component that keeps it. `component.links` lists the linked components, with `structure` and the `flexible` occurrences.
+- **A linked subassembly's occurrence is rigid by default.** A rigid occurrence shows the saved pose: where the linked design was saved with its components. It moves as one body. None of the linked design's joints are in `joint.list`. A joint made here to one of its components moves the whole occurrence. No joint is added for that.
+- **Flexible is per occurrence.** `component.link_mode {"component":..., "occurrence":..., "flexible":true}` gives that occurrence the linked design's joints. A joint has the name that it has in the linked design, or `<occurrence>: <name>` (such as `hinge:2: Hinge`) when a joint here has that name. `joint.drive` and motion studies then move its components. Without `occurrence`, the command changes every occurrence. A linked design without joints stays rigid, and the reply says so.
+- **Rigid again.** `"flexible":false` removes the occurrence's joints and shows the saved pose. It does not read the linked design's file.
+- **Insert flexible.** `"flexible":true` on `component.insert_design` makes the new occurrence flexible. With `reuse`, the reply has `joints` too.
+- **Each flexible occurrence has its own pose.** Two occurrences of one linked subassembly can have different poses. `occurrence.copy` of a flexible occurrence makes a flexible copy with the same pose.
+- **A joint to a component of a flexible occurrence** is on that component when the linked design's joints move it. A loop through the subassembly then closes with those joints. The joint is on the whole occurrence when they do not move the component: the component that the linked design grounds, or a component with no joint.
+- **A side inside a subassembly** is stored as `{"occurrence": <the subassembly's occurrence>, "inside": [<occurrence ids down to the component>]}`. `joint.list` gives it as `a` and `a_inside` (or `b` and `b_inside`).
+- **Which occurrence.** An inner occurrence's id or name alone means the first occurrence of the subassembly. For another occurrence, give `path` in the joint origin: the occurrence ids from the top of the assembly down to the component. `joint.reach` takes `path` in the same way. `joint.as_built` takes an id or a name only, so it reaches the first occurrence.
+- **Refused joints.** Two components of one rigid occurrence. Two components that a flexible occurrence's joints do not move. A second place of a component that those joints move, when the linked design places it more than once.
+- **Ground it to drive it.** Joints move only what is joined to something grounded. For a flexible occurrence that is not grounded and not joined, `joint.drive` answers `moved: false` and `unconnected` names the occurrence. Run `occurrence.ground` on it, or join it to a grounded component.
+- **The linked design decides.** Here you cannot move, copy, ground, delete or rename a component of a linked subassembly, or change its part properties. You cannot make something inside one, or move a body or a sketch into or out of one. You cannot delete or edit a joint that a flexible occurrence has from the linked design, or change a motion link between two of them. Edit the linked design, save it, and run `component.update_links`.
+- **Break Link.** `component.break_link` keeps the components as ordinary components. It makes every occurrence rigid first.
+- **Features read the saved pose.** A sketch on a face of a flexible occurrence is refused while its pose differs from the saved pose. So is a mirror, pattern or copy of one of its bodies, and any other pick that a feature keeps on a component standing in a pose: a `construct.*` reference, a `sketch.project` edge, an extrude's `to` or `from`. The error says so. Make the occurrence rigid before you pick.
+- **Gears and cams.** The linked design's motion links between carried joints come with them. A gear, rack and pinion or screw keeps its ratio. A cam keeps the follower travel that the linked design worked out: `joint.list` gives that link `carried_cam: true` and a `lift`, with no `coupling`. Change them in the linked design, then run `component.update_links`.
+- **Levels.** A flexible occurrence also carries the joints that its linked design has for the flexible occurrences inside it, level after level. Their names carry the way down, such as `unit:2: hinge:2: Hinge`, and `joint.list` gives it in `a_inside` and `b_inside`. Each has its own pose here. A rigid occurrence on the way keeps everything below it at the saved pose: make each level flexible, the lower ones in their linked designs.
+- **Old links** keep the linked design in one component. `component.link_mode {"component":..., "structure":true}` makes a link keep the linked design's components. A joint that was picked on a face of the component then stays as a fixed frame, and `warnings` names it. When the linked design has no components of its own, `subcomponents` is 0 and `warnings` says so: the link keeps them once the design has some and `component.update_links` reads it again.
+- **Large designs.** A link keeps at most 5,000 components and 20,000 occurrences. With `"structure":true` a larger design is refused. With `"flexible":true` alone it goes into one component, and `warnings` says so.
+
+## Worked example: a hinge as a linked subassembly
+
+A base and an arm, each a design of its own, make a hinge design; a machine places the hinge twice, as a linked subassembly (`"structure":true`). `DIR` stands for a folder the server may write to.
+
+```json
+{"commands":[
+ {"command":"file.new","params":{"name":"base"}},
+ {"command":"solid.box","params":{"length":40,"width":20,"height":5,"body_name":"Base"}},
+ {"command":"document.metadata.set","params":{"values":{"part_number":"BS-1"}}},
+ {"command":"file.save","params":{"path":"DIR/base.sc"}},
+ {"command":"file.new","params":{"name":"arm"}},
+ {"command":"solid.box","params":{"length":30,"width":4,"height":4,"body_name":"Arm"}},
+ {"command":"document.metadata.set","params":{"values":{"part_number":"AR-1"}}},
+ {"command":"file.save","params":{"path":"DIR/arm.sc"}},
+ {"command":"file.new","params":{"name":"hinge"}},
+ {"command":"component.insert_design","params":{"path":"DIR/base.sc"}},
+ {"command":"component.insert_design","params":{"path":"DIR/arm.sc","translate":[0,8,5]}},
+ {"command":"joint.create","params":{"type":"revolute","name":"Hinge","flip":true,"limits":[[-90,90]],"a":{"occurrence":"base","point":[0,10,7],"z":[0,0,1]},"b":{"occurrence":"arm","point":[0,10,7],"z":[0,0,1]}}},
+ {"command":"file.save","params":{"path":"DIR/hinge.sc"}},
+ {"command":"file.new","params":{"name":"machine"}},
+ {"command":"component.insert_design","params":{"path":"DIR/hinge.sc","translate":[0,0,50],"structure":true}},
+ {"command":"component.insert_design","params":{"path":"DIR/hinge.sc","reuse":true,"translate":[0,100,50]}}
+]}
+```
+
+**Expected:**
+- `assembly.bom {}` lists `AR-1` and `BS-1` with `count` 2 each: the machine's two hinges, counted through.
+- `joint.list` has no joints: both hinges are rigid. `joint.drive {"joint":"Hinge","value":90}` is refused, as there is no such joint here.
+- `occurrence.properties {"occurrence":"hinge:1"}` puts the hinge's centre of mass at (19.464, 10, 52.982): the base, 4000 mm3 at (20, 10, 52.5), and the arm, 480 mm3 at (15, 10, 57).
+- `component.link_mode {"component":"hinge","occurrence":"hinge:1","flexible":true}` answers `joints: 1` and `flexible` with the id of `hinge:1`. `joint.list` then has the one joint `Hinge`. Its `a` and `b` are both `hinge:1`, and `a_inside` and `b_inside` name the two components inside it.
+- `joint.drive {"joint":"Hinge","value":90}` answers `moved: true` (`hinge:1` is the design's first occurrence, so it is grounded). The arm turns a quarter turn about Z through (0, 10) of the hinge, its centre to (0, 25, 57), so the centre of mass of `hinge:1` moves to (17.857, 11.607, 52.982). `hinge:2` is rigid and stays as its design was saved: (19.464, 110, 52.982).
+- `component.link_mode {"component":"hinge","occurrence":"hinge:2","flexible":true}` gives `hinge:2` the joint `hinge:2: Hinge`. After `occurrence.ground {"occurrence":"hinge:2","grounded":true}`, `joint.drive {"joint":"hinge:2: Hinge","value":-90}` turns its arm the other way: its centre of mass moves to (17.857, 108.393, 52.982), and `hinge:1` stays where it is. The machine's 4 bodies still measure 2 x (4000 + 480) = 8960 mm3.
+- `arm:1` is in both hinges, so `occurrence.properties {"occurrence":"arm:1"}` is refused: it needs `path`, the occurrence ids from `hinge:1` or `hinge:2` down to it (`component.list` gives them).
+- `component.link_mode {"component":"hinge","flexible":false}` makes both rigid: both are back as the design was saved, and `joint.list` has no joints.
+
 ## At scale: SELENE
 
 The same pattern moved the solar wings of the SELENE rover (`Rover-v7.solidcraft` by 0xlillith, 36 occurrences, 1353 features):
@@ -139,7 +200,6 @@ The same pattern moved the solar wings of the SELENE rover (`Rover-v7.solidcraft
 | `a joint needs two different occurrences` | Both origins found the same part. Give `occurrence` on both. If the parts are bodies of one component (an imported STEP file often brings them so), run `component.from_bodies {"bodies": [...]}` first. |
 | "unknown command" for `file.open` | Open a design with the `open` tool or `doc.open {path}`. |
 | Rigid hoses, cables or springs drift as the mechanism moves | Bodies don't bend. Hide them with `browser.visibility`, or model them per link. |
-| `solidcraft-cli snapshot SCRIPT --in design` runs on an empty design | `snapshot` ignores `--in`. Run `solidcraft-cli run SCRIPT --in design --save out.sc` first. |
 | A URDF export lacks a joint | `export` to `.urdf` leaves out each joint that closes a loop, with a warning, because URDF is a tree. |
 
 ## Reply cost
@@ -147,7 +207,7 @@ The same pattern moved the solar wings of the SELENE rover (`Rover-v7.solidcraft
 | Call | Size |
 |---|---|
 | `component.list` | **140 KB** on SELENE (a 4x4 transform per occurrence). Avoid it; use `occurrence.properties`. |
-| `joint.list` | about 0.5 KB per joint: 16 KB for 29 joints |
+| `joint.list` | about 0.5 KB per joint: 16 KB for 29 joints, 230 KB for an imported assembly of 682 rigid joints; `moving_only`, `exclude_rigid_groups`, `occurrences` and `dof_free_only` cut that to the rows that matter, `omitted` counts the rest |
 | `motion.play` | about 0.2 KB per occurrence, per step: 9 KB on SELENE |
 | `motion.export` | the same per sample; pass `samples`, or `path` to write it to a file |
 | `joint.create`, `joint.drive`, `joint.motion_link`, `joint.gear`, `joint.rack_pinion`, `joint.screw` | the `dof` list of every occurrence again, 40 B each; `quiet: true` leaves it out |

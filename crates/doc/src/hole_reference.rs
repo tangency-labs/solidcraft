@@ -103,7 +103,8 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
     if !at.is_finite() || edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
     }
-    let b = body_at(st, at).ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
+    let points: Vec<Vec3> = edges.iter().map(|(p, _)| *p).collect();
+    let b = body_for(st, at, &points).ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
     let m = b.mesh();
     let size = b.body.size().max(1e-9);
     let mut found = Vec::with_capacity(edges.len());
@@ -133,43 +134,132 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
     Ok(ReferenceFrame { body: b.name.clone(), face, origin, normal, lines, edges: found.iter().map(|(_, _, i)| *i).collect() })
 }
 
-/// Whether `p` lies on the flat face a reference frame was made for.
+/// A reference circle's frame (#18047): its centre on the hole's face, and the directions its
+/// offset is measured along.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircleFrame {
+    /// The body and the circle's edge (its index in [`solidcraft_kernel::Body::edges`]).
+    pub body: String,
+    pub edge: usize,
+    /// The circle's centre, on the hole's face (see [`circle_frame`]).
+    pub centre: Vec3,
+    /// Square to the circle's axis: world X projected, else world Y where the axis is world X.
+    pub x: Vec3,
+    /// Square to the circle's axis: the axis out of the material (against the drill) crossed
+    /// with `x`.
+    pub y: Vec3,
+    pub radius: f64,
+}
+
+impl CircleFrame {
+    /// The point at `offset` (X, Y) from the centre, on the hole's face.
+    pub fn place(&self, offset: [f64; 2]) -> Result<Vec3> {
+        let [ox, oy] = offset;
+        if !(ox.is_finite() && ox.abs() < 1e9) {
+            return Err(DocError::Invalid("the circle offset's X must be a length".into()));
+        }
+        if !(oy.is_finite() && oy.abs() < 1e9) {
+            return Err(DocError::Invalid("the circle offset's Y must be a length".into()));
+        }
+        Ok(solidcraft_kernel::affine::parallelogram_point(self.centre.into(), self.x.into(), self.y.into(), ox, oy).into())
+    }
+
+    /// The offset (X, Y) of `p` from the centre.
+    pub fn offset_of(&self, p: Vec3) -> [f64; 2] {
+        let along = |axis: Vec3| solidcraft_kernel::affine::distance_along(self.centre.into(), axis.into(), p.into());
+        [along(self.x), along(self.y)]
+    }
+}
+
+/// The frame of the circle or arc edge at `edge` (a point on it, and its persistent name when it
+/// has one), for a hole at `at` (on its face) drilled along `dir`. Its centre is the circle's
+/// centre moved along the axis onto the face's plane through `at`, so the circle may lie at
+/// another height than the face: the rim at a boss's foot places a hole on its top just as well. A fresh pick (`exact`) must lie on its edge; a stored one is found by its
+/// name, else the edge nearest its point. The edge must be a circle or an arc whose axis is along
+/// the drill. Read from the edge's exact curve.
+pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
+    let (p, name) = edge;
+    let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+    if !at.is_finite() || !p.is_finite() {
+        return Err(DocError::Invalid("a reference circle needs a finite point".into()));
+    }
+    let b = body_for(st, at, &[p]).ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
+    let size = b.body.size().max(1e-9);
+    let index = match name.filter(|n| !n.is_empty()) {
+        Some(n) => crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge,
+        None => {
+            let reach = if exact { (size * 1e-2).max(1e-3) } else { size * 0.25 };
+            match b.body.nearest_edge(p, reach) {
+                Ok(Some((i, d))) if d <= reach => i,
+                _ if exact => return Err(DocError::Invalid(format!("reference circle: no edge at [{}, {}, {}]", p.x, p.y, p.z))),
+                _ => return Err(DocError::Invalid("the reference circle no longer exists".into())),
+            }
+        }
+    };
+    let c = crate::kernel::edge_circle(&b.body, index)
+        .ok_or_else(|| DocError::Invalid("the reference edge is not a circle or an arc: pick a round edge".into()))?;
+    let axis: Vec3 = *c.axis;
+    if solidcraft_kernel::affine::distance_along([0.0; 3], down.into(), axis.into()).abs() < 1.0 - 1e-6 {
+        return Err(DocError::Invalid("the reference circle's axis is not along the hole's direction: pick a circle square to it".into()));
+    }
+    // The kernel's frame about the drill, its `y` along world X's part square to the drill
+    // (world Y's where the drill is along world X): that is the offset's X, and the frame's `x`
+    // is the offset's Y, the axis out of the material crossed with it.
+    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), [1.0, 0.0, 0.0])
+        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), [0.0, 1.0, 0.0]))
+        .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
+    let (x, y) = (Vec3::from(x), Vec3::from(y));
+    // The circle's axis (along the drill) meets the face's plane through the hole's point at the
+    // centre: the circle's centre moved along the drill by the hole point's distance along it.
+    let lift = solidcraft_kernel::affine::distance_along(c.center.into(), down.into(), at.into());
+    let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point(c.center.into(), down.into(), x.into(), lift, 0.0).into();
+    Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, radius: c.radius })
+}
+
+/// Whether `p` lies on the flat face a reference frame was made for, its openings counted as
+/// face: a hole may go on the centre of one already drilled there (#8919). Decided on the face's
+/// exact surface and trim, then on the face with its inner loops taken away.
 pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bool {
     let Some(b) = st.bodies.iter().find(|b| b.name == frame.body) else { return false };
-    let m = b.mesh();
     let tol = (b.body.size() * 1e-4).max(1e-6);
-    m.triangles
-        .iter()
-        .zip(&m.tri_face)
-        .filter(|(_, f)| **f as usize == frame.face)
-        .any(|(t, _)| m.tri(t).is_some_and(|[a, bb, c]| crate::appearance::closest_on_triangle(p, a, bb, c).dist(p) <= tol))
+    if matches!(b.body.point_lies_on_face(frame.face, p, tol), Ok(Some(_))) {
+        return true;
+    }
+    // Not on the face itself: maybe in one of its openings. Untrim fails on a face without one.
+    crate::kernel::untrim(&b.body, frame.face, crate::kernel::UntrimHoles::All, false, false)
+        .is_ok_and(|whole| matches!(whole.point_lies_on_face(0, p, tol), Ok(Some(_))))
 }
 
 /// The persistent names of the edges at `edges`, on the body the hole at `at` is drilled into
 /// (empty where an edge has none).
 pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<String> {
-    match body_at(st, at) {
+    match body_for(st, at, edges) {
         Some(b) => crate::naming::edge_names_at(b, edges),
         None => Vec::new(),
     }
 }
 
-/// The persistent names of a cylinder's reference edges (#6380), on the body it stands on at
-/// `base` (its coordinates are numbers when it has reference edges).
+/// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
+/// it stands on at `base` (its coordinates are numbers when it has reference edges).
 pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
     let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
     reference_edge_names(st, Vec3::new(x, y, z), &edges)
 }
 
-/// The (non-mesh) body whose surface is nearest `p`.
-fn body_at(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
-    st.bodies
-        .iter()
-        .filter(|b| !b.body.is_mesh())
-        .filter_map(|b| crate::appearance::nearest_face(b, p).map(|(d, _)| (d, b)))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, b)| b)
+/// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
+/// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
+/// for on the part beside it.
+fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Option<&'a ModelBody> {
+    let near: Vec<(f64, &ModelBody)> =
+        st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(|b| crate::appearance::nearest_face(b, p).map(|(d, _)| (d, b))).collect();
+    let nearest = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp)?;
+    let tied: Vec<&ModelBody> = near.iter().filter(|(d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6)).map(|(_, b)| *b).collect();
+    let has_edges = |b: &ModelBody| {
+        let reach = (b.body.size() * 1e-2).max(1e-3);
+        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, reach), Ok(Some((_, d))) if d <= reach))
+    };
+    tied.iter().find(|b| has_edges(b)).or(tied.first()).copied()
 }
 
 /// How far `p` is from an edge's polyline.
@@ -221,9 +311,14 @@ fn find_edge(b: &ModelBody, m: &Mesh, k: usize, p: Vec3, name: Option<&str>, exa
 }
 
 /// The flat face a referenced hole goes into (its index, a point on it and its outward normal):
-/// the one under `at` when it faces the drill, else the one the edges border that faces it most.
+/// the one under `at` when it faces the drill, preferring a face the reference edges border when
+/// `at` lies in its plane (so a replayed hole whose opening sits over a shallow blind bore bottom
+/// still picks the outer wall, #23221), else, for a centre in a drilled opening, the flat face in
+/// its plane most square to the drill, then nearest (#23504), else the one the edges border that
+/// faces it most.
 fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3, usize)]) -> Option<(usize, Vec3, Vec3)> {
     let size = b.body.size().max(1e-9);
+    let tol = (size * 1e-4).max(1e-6);
     let plane = |f: usize| match crate::kernel::face_surface(&b.body, f) {
         // Outward, so against the drill.
         Some(crate::kernel::FaceSurface::Plane { normal, point }) => {
@@ -233,12 +328,6 @@ fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3,
         }
         _ => None,
     };
-    if let Some((d, f)) = crate::appearance::nearest_face(b, at)
-        && d <= (size * 1e-4).max(1e-6)
-        && let Some(hit) = plane(f)
-    {
-        return Some(hit);
-    }
     // The faces every edge borders.
     let mut faces: Vec<usize> =
         edges.first().and_then(|(_, _, i)| m.edge_faces.get(*i)).map(|fs| fs.iter().map(|f| *f as usize).collect()).unwrap_or_default();
@@ -246,7 +335,37 @@ fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3,
         let theirs = m.edge_faces.get(*i).map(Vec::as_slice).unwrap_or(&[]);
         faces.retain(|f| theirs.iter().any(|g| *g as usize == *f));
     }
-    faces.into_iter().filter_map(plane).min_by(|x, y| x.2.dot(dir).total_cmp(&y.2.dot(dir)))
+    let at_face = crate::appearance::nearest_face(b, at).filter(|(d, _)| *d <= tol).and_then(|(_, f)| plane(f));
+    if let Some(hit) = at_face
+        && faces.contains(&hit.0)
+    {
+        return Some(hit);
+    }
+    let shared: Vec<(usize, Vec3, Vec3)> = faces.into_iter().filter_map(plane).collect();
+    let by_drill = |x: &(usize, Vec3, Vec3), y: &(usize, Vec3, Vec3)| x.2.dot(dir).total_cmp(&y.2.dot(dir));
+    let coplanar = shared.iter().copied().filter(|hit| b.body.planar_face(hit.0).is_some_and(|pl| pl.height(at).abs() <= tol)).min_by(by_drill);
+    if let Some(hit) = coplanar {
+        return Some(hit);
+    }
+    // A hole already drilled (a mirror or pattern replaying it) has its centre in the opening,
+    // with no face under it: the face it was drilled into is a flat face in the centre's plane
+    // that faces the drill, whether or not the reference edges border it (#23504). The drill
+    // removed everything within its radius of the centre, so the faces left all lie that far or
+    // farther; of those, the one square to the drill wins over one at an angle that meets it
+    // along a line through the centre (a chamfer's hinge), then the nearest, by exact distance.
+    let drilled_into = || {
+        let near = b.body.faces_within(at, size).ok()?;
+        let square = |x: &(f64, (usize, Vec3, Vec3))| x.1.2.dot(dir);
+        near.into_iter()
+            .filter(|(f, _)| b.body.planar_face(*f).is_some_and(|pl| pl.height(at).abs() <= tol))
+            .filter_map(|(f, d)| plane(f).map(|hit| (d, hit)))
+            .min_by(|x, y| {
+                let (sx, sy) = (square(x), square(y));
+                if (sx - sy).abs() > 1e-9 { sx.total_cmp(&sy) } else { x.0.total_cmp(&y.0) }
+            })
+            .map(|(_, hit)| hit)
+    };
+    at_face.or_else(drilled_into).or_else(|| shared.into_iter().min_by(by_drill))
 }
 
 /// Which side of an edge (through `mid`, square to it in the plane along `across`) face `face`

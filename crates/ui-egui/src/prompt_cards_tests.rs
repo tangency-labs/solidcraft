@@ -110,7 +110,10 @@ fn section_card_keeps_its_distance_and_flip() {
     h.step(&json!({"start": "inspect.section"})).unwrap();
     card_is_drawn(&mut h);
     assert!(scenario::handle_at("dialog:Distance").is_some());
-    h.step(&json!({"widget": "Flip"})).unwrap();
+    // The card flips through Keep now (its second option), no longer a Flip checkbox.
+    h.step(&json!({"widget": "This side", "near": "Keep"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Other side"})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { flip: true, .. })));
 }
@@ -167,44 +170,6 @@ fn capture_question_offers_capture_revert_and_cancel() {
     assert!(h.app.session.pending_moves.is_empty() && h.app.dialog.is_some());
 }
 
-/// Type `text` into the card's X distance field.
-fn type_distance(h: &mut Harness, text: &str) {
-    h.step(&json!({"click": {"handle": "occurrence-move:distance:0"}, "double": true})).unwrap();
-    h.frames(2);
-    h.step(&json!({"key": "A", "cmd": true})).unwrap();
-    h.step(&json!({"text": text})).unwrap();
-    h.step(&json!({"key": "Enter"})).unwrap();
-    h.frames(3);
-}
-
-#[test]
-fn occurrence_move_card_edits_distances_and_captures_or_reverts() {
-    let mut h = Harness::new();
-    h.app.home.open = false;
-    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-    let body = h.app.session.model.state().bodies[0].name.clone();
-    h.app.run("component.from_bodies", json!({"bodies": [body]})).unwrap();
-    let occ = h.app.session.doc.occurrences[0].id;
-    h.app.run("occurrence.ground", json!({"occurrence": occ, "grounded": false})).unwrap();
-    h.app.tree.occurrence_move = Some(crate::browser::OccMove::new(occ));
-    card_is_drawn(&mut h);
-    for k in 0..3 {
-        assert!(scenario::handle_at(&format!("occurrence-move:distance:{k}")).is_some());
-        assert!(scenario::handle_at(&format!("occurrence-move:angle:{k}")).is_some());
-    }
-    type_distance(&mut h, "5");
-    assert!(!h.app.session.pending_moves.is_empty(), "the move is pending");
-    press(&mut h, "Cancel");
-    assert!(h.app.tree.occurrence_move.is_none() && h.app.session.pending_moves.is_empty(), "Cancel puts the move back");
-
-    h.app.tree.occurrence_move = Some(crate::browser::OccMove::new(occ));
-    h.frames(3);
-    type_distance(&mut h, "5");
-    assert!(!h.app.session.pending_moves.is_empty(), "the move is pending");
-    press(&mut h, "Capture All Positions");
-    assert!(h.app.tree.occurrence_move.is_none() && h.app.session.pending_moves.is_empty());
-}
-
 #[test]
 fn settings_reset_notice_dismisses_or_opens_the_graphics_page() {
     let mut h = Harness::new();
@@ -212,12 +177,12 @@ fn settings_reset_notice_dismisses_or_opens_the_graphics_page() {
     h.app.settings_reset = vec![crate::prefs::SettingReset::Msaa { requested: 8, reset: 4, supported: vec![1, 4] }];
     card_is_drawn(&mut h);
     press(&mut h, "OK");
-    assert!(h.app.settings_reset.is_empty() && !h.app.prefs_window.open);
+    assert!(h.app.settings_reset.is_empty() && !h.app.prefs_window.shell.open);
     h.app.settings_reset = vec![crate::prefs::SettingReset::Msaa { requested: 8, reset: 4, supported: vec![1, 4] }];
     h.frames(3);
     press(&mut h, "Open Preferences");
-    assert!(h.app.settings_reset.is_empty() && h.app.prefs_window.open);
-    assert_eq!(h.app.prefs_window.section, crate::prefs::PAGE_GRAPHICS);
+    assert!(h.app.settings_reset.is_empty() && h.app.prefs_window.shell.open);
+    assert_eq!(h.app.prefs_window.shell.section, crate::prefs::PAGE_GRAPHICS);
 }
 
 #[test]
@@ -250,4 +215,347 @@ fn delete_confirm_resumes_after_the_issue_draft_closes() {
     assert!(h.app.menu.confirm.is_some() && h.app.session.doc.features.len() == features);
     press(&mut h, "Cancel");
     assert!(h.app.menu.confirm.is_none() && h.app.session.doc.features.len() == features);
+}
+
+#[test]
+fn save_prompt_frames_dont_save_and_clicking_it_discards_for_close_and_quit() {
+    for quit in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        if quit {
+            crate::documents::request_quit(&mut h.app);
+        } else {
+            let active = h.app.docs.active;
+            crate::documents::close(&mut h.app, active, false);
+        }
+        h.ctx = crate::fonts::test_context();
+        h.ctx.enable_accesskit();
+        let mut textures = std::collections::HashMap::new();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = h.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    h.app.logic(ui.ctx());
+                    h.app.ui(ui);
+                },
+            );
+            crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+            output.textures_delta.clear();
+        }
+        h.output = output.platform_output.clone();
+        let discard = scenario::rect_of("dialog:apply").unwrap();
+        assert!(discard.contains(scenario::handle_at("dialog:Don't Save").unwrap()));
+        assert!(
+            h.output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Don't Save") && node.role() == egui::accesskit::Role::Button }),
+            "discard remains an accessible button"
+        );
+        let t = solidcraft_theme::Tokens::get();
+        let mut framed = false;
+        for shape in &output.shapes {
+            crate::test_support::each_shape(&shape.shape, &mut |s| {
+                framed |= matches!(s, egui::Shape::Rect(r) if r.rect == discard
+                    && r.fill == t.control_fill && r.stroke.width > 0.0 && r.stroke.color == t.control_border);
+            });
+        }
+        assert!(framed, "Don't Save needs a visible secondary button frame before hover or selection");
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_SAVE_PROMPT_EVIDENCE") {
+            let bounds = scenario::rect_of("dialog:header").unwrap().union(scenario::rect_of("dialog:footer").unwrap()).expand(t.space_24);
+            let image = crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+            std::fs::create_dir_all(&dir).unwrap();
+            image.save(std::path::Path::new(&dir).join(if quit { "save-quit.png" } else { "save-close.png" })).unwrap();
+        }
+        h.step(&serde_json::json!({"click": {"handle": "dialog:Don't Save"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.docs.closing.is_none());
+        assert!(!h.app.session.is_dirty(), "the changes were discarded");
+        assert_eq!(h.app.quit_requested, quit, "continue the requested close or quit");
+        if !quit {
+            assert!(h.app.session.doc.features.is_empty(), "closing the last tab leaves a blank design");
+        }
+    }
+}
+
+/// A box and the Custom Opacity card open for it.
+fn custom_opacity(percent: u8) -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.run("browser.opacity", json!({"percent": percent, "bodies": ["Block"]})).unwrap();
+    let body = crate::context_menu::Target::Body { name: "Block".into() };
+    let item = crate::context_menu::entries(&h.app, &body).into_iter().find(|i| i.label == "Custom Opacity").unwrap();
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    card_is_drawn(&mut h);
+    h
+}
+
+/// The rows of the box's Opacity menu with the check.
+fn checked_opacity(h: &Harness) -> Vec<String> {
+    let body = crate::context_menu::Target::Body { name: "Block".into() };
+    let opacity = crate::context_menu::items(&h.app, &body).into_iter().find(|i| i.label == "Opacity").unwrap();
+    opacity.children.into_iter().filter(|i| i.shortcut == "current").map(|i| i.label).collect()
+}
+
+fn block_opacity(h: &Harness) -> u8 {
+    h.app.session.visibility.opacity.body("Block")
+}
+
+#[test]
+fn custom_opacity_takes_a_whole_percentage_typed_over_the_current_one() {
+    let mut h = custom_opacity(70);
+    assert!(scenario::handle_at("dialog:Custom opacity %").is_some(), "the field says what it asks for");
+    assert_eq!(h.app.menu.opacity.as_ref().map(|p| p.text.as_str()), Some("70"), "it starts at the current one");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"text": "35"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.opacity.as_ref().map(|p| p.text.as_str()), Some("35"), "typing replaces it");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.opacity.is_none() && block_opacity(&h) == 35);
+    assert_eq!(checked_opacity(&h), ["Custom Opacity"]);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
+#[test]
+fn custom_opacity_refuses_what_is_not_a_percentage_and_stays_open() {
+    let mut h = custom_opacity(70);
+    for wrong in ["101", "1.5", "-4", "abc"] {
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": wrong})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.menu.opacity.is_some() && block_opacity(&h) == 70, "{wrong}");
+        assert!(scenario::rect_of("dialog:report:opacity_error").is_some(), "{wrong}: it says why");
+    }
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "0"})).unwrap();
+    press(&mut h, "OK");
+    assert!(h.app.menu.opacity.is_none() && block_opacity(&h) == 0);
+    assert_eq!(checked_opacity(&h), ["0%"], "typed or picked, a percentage with a row of its own checks that row");
+}
+
+#[test]
+fn custom_opacity_is_left_alone_by_escape_cancel_close_and_another_design() {
+    for leave in ["Escape", "Cancel", "close"] {
+        let mut h = custom_opacity(70);
+        h.step(&json!({"text": "20"})).unwrap();
+        match leave {
+            "Escape" => h.step(&json!({"key": "Escape"})).unwrap(),
+            "close" => h.step(&json!({"click": {"handle": "dialog:close"}})).unwrap(),
+            button => press(&mut h, button),
+        }
+        h.frames(3);
+        assert!(h.app.menu.opacity.is_none() && block_opacity(&h) == 70, "{leave}");
+    }
+    let mut h = custom_opacity(70);
+    h.app.run("file.new", json!({"name": "Other"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.opacity.is_none(), "it was asked for another design");
+}
+
+/// Started without a menu (the command search, a key) it asks for the selection, and with nothing
+/// selected it says so; run with parameters it never asks.
+#[test]
+fn opacity_started_on_its_own_asks_for_the_selection() {
+    let mut h = custom_opacity(70);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("browser.opacity");
+    assert!(h.app.menu.opacity.is_none() && h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Block".into() }]})).unwrap();
+    h.app.start("browser.opacity");
+    assert!(h.app.menu.opacity.is_some());
+    h.app.menu.opacity = None;
+    h.app.run("browser.opacity", json!({"percent": 10, "bodies": ["Block"]})).unwrap();
+    assert!(h.app.menu.opacity.is_none() && block_opacity(&h) == 10);
+}
+
+/// With a feature dialog open under the card, Escape and Enter answer the card alone.
+#[test]
+fn custom_opacity_over_a_feature_dialog_takes_escape_and_enter_for_itself() {
+    // With the viewport's status off, nothing else keeps Escape from the dialog under a card.
+    for (status, key, percent) in [(true, "Escape", 70), (true, "Enter", 25), (false, "Escape", 70), (false, "Enter", 25)] {
+        let mut h = custom_opacity(70);
+        h.app.menu.opacity = None;
+        h.app.preferences.viewport_analysis_status = status;
+        h.app.preferences.viewport_section_status = status;
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        let item = {
+            let body = crate::context_menu::Target::Body { name: "Block".into() };
+            crate::context_menu::entries(&h.app, &body).into_iter().find(|i| i.label == "Custom Opacity").unwrap()
+        };
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        card_is_drawn(&mut h);
+        h.step(&json!({"text": "25"})).unwrap();
+        h.frames(2);
+        let features = h.app.session.doc.features.len();
+        h.step(&json!({ "key": key })).unwrap();
+        h.frames(3);
+        assert!(h.app.menu.opacity.is_none(), "{key} answers the card");
+        assert!(h.app.dialog.is_some(), "{key} leaves the dialog open (status {status})");
+        assert_eq!((block_opacity(&h), h.app.session.doc.features.len()), (percent, features), "{key}");
+    }
+}
+
+/// Opacity on a selection of a placement and another body sets both, and a body selected inside
+/// the placement only through it.
+#[test]
+fn opacity_of_a_mixed_selection_sets_the_placement_and_the_other_bodies() {
+    let mut h = custom_opacity(100);
+    h.app.menu.opacity = None;
+    let part = h.app.run("component.create", json!({"name": "K"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "Inner"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let picked = vec![Sel::Body { name: "Block".into() }, Sel::Body { name: "Inner".into() }, Sel::Occurrence { path: vec![part] }];
+    h.app.run("select.set", json!({ "items": picked })).unwrap();
+    h.app.start("browser.opacity");
+    card_is_drawn(&mut h);
+    h.step(&json!({"text": "40"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let set = &h.app.session.visibility.opacity;
+    assert_eq!((set.body("Block"), set.body("Inner"), set.placement(&[part])), (40, 100, 40), "{set:?}");
+}
+
+#[test]
+fn needs_capture_ignores_explode_show_and_prompts_for_driven_joints_with_revert_and_cancel() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BaseBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10], "body_name": "ArmBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app
+        .run(
+            "joint.as_built",
+            json!({"type": "revolute", "name": "Hinge", "a": "Base:1", "b": "Arm:1", "at": {"occurrence": "Base:1", "point": [0, 0, 10], "z": [0, 0, 1]}}),
+        )
+        .unwrap();
+
+    // Bug 3: active explode.show must NOT trigger needs_capture or sc_capture_prompt.
+    h.app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm:1", "translate": [0, 0, 30]}]})).unwrap();
+    h.app.run("explode.show", json!({"view": "Apart"})).unwrap();
+    assert!(!h.app.session.pending_moves.is_empty());
+    assert!(!crate::browser::needs_capture(&h.app, "sketch.create"));
+    assert!(!crate::browser::needs_capture(&h.app, crate::browser::SAVE));
+    h.app.start("sketch.create");
+    h.frames(3);
+    assert!(h.app.tree.capture_prompt.is_none(), "explode.show must not open sc_capture_prompt");
+    assert!(h.app.dialog.is_some(), "sketch.create should start directly during explode.show");
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("explode.show", json!({})).unwrap();
+
+    // Bug 4: uncaptured joint.drive triggers needs_capture and sc_capture_prompt; Cancel keeps driven pose, Revert restores baseline.
+    h.app.run("joint.drive", json!({"joint": "Hinge", "value": 45})).unwrap();
+    assert!(crate::browser::needs_capture(&h.app, "sketch.create"));
+    assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE));
+    h.app.start("sketch.create");
+    card_is_drawn(&mut h);
+    assert_eq!(h.app.tree.capture_prompt.as_deref(), Some("sketch.create"));
+    press(&mut h, "Cancel");
+    assert!(h.app.tree.capture_prompt.is_none());
+    assert!(h.app.dialog.is_none());
+    let hinge_val = |h: &Harness| h.app.session.doc.assembly.joints[0].values[0].to_degrees();
+    assert!((hinge_val(&h) - 45.0).abs() < 1e-6);
+
+    h.app.start("sketch.create");
+    card_is_drawn(&mut h);
+    press(&mut h, "Revert");
+    assert!(h.app.tree.capture_prompt.is_none());
+    assert!(h.app.dialog.is_some(), "Revert lets sketch.create start");
+    assert!(hinge_val(&h).abs() < 1e-6, "Revert must put pre-capture driven joint back to 0 deg, got {}", hinge_val(&h));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// Click `row` in the Browser, press Delete, then Enter: the confirmation's Delete answers
+/// Enter, not the Browser, which would open (activate) the row it last had the keyboard on
+/// (#26051). Returns the harness once Enter is in, for the caller's checks.
+fn delete_row_with_keys(mut h: Harness, row: &str) -> Harness {
+    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes the arrow keys and Enter by default");
+    h.frames(3);
+    assert!(scenario::handle_at(row).is_some(), "no {row}");
+    h.step(&json!({"click": {"handle": row}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    for _ in 0..40 {
+        if h.app.menu.confirm.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.menu.confirm.is_some(), "deleting {row} asks first");
+    card_is_drawn(&mut h);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.confirm.is_none(), "Enter answered the confirmation");
+    h
+}
+
+#[test]
+fn enter_in_the_delete_confirmation_deletes_a_component_or_body_picked_in_the_browser() {
+    let (mut h, _, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    let h = delete_row_with_keys(h, &format!("row:occurrence:{occurrence}"));
+    assert!(!h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Enter deleted the component");
+    assert_eq!(h.app.session.active_component, 0, "the deleted component was not activated");
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    // With the marker before the hole, removing the plate breaks the hole: the delete asks.
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [20, 10, -1], "radius": 2, "height": 10, "operation": "cut", "name": "Hole"})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    let h = delete_row_with_keys(h, &format!("row:{body}"));
+    assert!(h.app.session.world_state().unwrap().bodies.is_empty(), "Enter deleted the body");
+}
+
+/// Once the confirmation is answered the Browser has its keys again: Esc keeps everything, and
+/// the arrow keys then move the selection over the rows.
+#[test]
+fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
+    let (mut h, _, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    // A second row for the arrow keys to move to.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "base": [30, 0, 0]})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": format!("row:occurrence:{occurrence}")}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    for _ in 0..40 {
+        if h.app.menu.confirm.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.menu.confirm.is_some());
+    h.frames(3);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.confirm.is_none(), "Esc closed the confirmation");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Esc kept the component");
+    let before = h.app.session.selection.clone();
+    // The clicked row may be the first or the last one the keys can reach.
+    for key in ["ArrowDown", "ArrowUp"] {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(3);
+        if h.app.session.selection != before {
+            break;
+        }
+    }
+    assert_ne!(h.app.session.selection, before, "the arrow keys move the Browser's selection again");
 }

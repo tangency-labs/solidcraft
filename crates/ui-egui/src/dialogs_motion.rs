@@ -3,20 +3,22 @@
 //! show while open (a study's pose, an explosion) is display only: pending occurrence moves,
 //! computed on a scratch copy of the design and put back when the dialog closes.
 
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{choice_row, expr_row, text_row};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use egui::{Pos2, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
-use solidcraft_engine::doc::Mat;
-use solidcraft_engine::doc::joints::JointKind;
+use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
+use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
+use solidcraft_engine::{AutomaticExplode, Session};
+use solidcraft_panel_layout::form::CardDelete;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, combo, form_row};
+use crate::dialogs::tool_body::ToolBody;
+use crate::dialogs::{Dialog, Kind};
 use crate::selection::{BODIES, SelInput};
-use crate::theme::Tokens;
+use crate::tool_form::{Control, Field, Numeric};
+#[cfg(test)]
+use solidcraft_theme::Tokens;
 
 #[path = "configurations_ui.rs"]
 mod configurations_ui;
@@ -28,13 +30,123 @@ mod configuration_rules_ui;
 pub mod plot;
 
 /// One keyed value of a motion study: a joint's value (index) at steps.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Track {
-    /// Index into the design's joints.
-    pub joint: usize,
+    card: crate::tool_form::draft_id::DraftId,
+    /// Stable document identity; the chooser's position can change while the editor is open.
+    pub joint: u64,
     pub index: usize,
     /// (step, value expression), in step order.
     pub points: Vec<(u32, String)>,
+    /// Per-segment easing preserved across dialog edits.
+    pub easings: Vec<solidcraft_engine::doc::motion::StudyEasing>,
+    /// Per-segment `step`/`t` formulas preserved across dialog edits.
+    pub curves: Vec<Option<String>>,
+    /// Each target keeps its key values and timing rather than changing the units of existing keys.
+    drafts: BTreeMap<(u64, usize), KeyDraft>,
+}
+
+// Dialog identity is transient. Track comparisons concern only editable motion data.
+impl PartialEq for Track {
+    fn eq(&self, other: &Self) -> bool {
+        (self.joint, self.index, &self.points, &self.easings, &self.curves, &self.drafts)
+            == (other.joint, other.index, &other.points, &other.easings, &other.curves, &other.drafts)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct KeyDraft {
+    points: Vec<(u32, String)>,
+    easings: Vec<solidcraft_engine::doc::motion::StudyEasing>,
+    curves: Vec<Option<String>>,
+}
+
+impl Track {
+    pub(crate) fn length_fields(&mut self, doc: &solidcraft_engine::doc::Document) -> Vec<&mut String> {
+        let mut fields = Vec::new();
+        for ((joint, index), points) in std::iter::once(((self.joint, self.index), &mut self.points))
+            .chain(self.drafts.iter_mut().map(|(target, draft)| (*target, &mut draft.points)))
+        {
+            if doc.joint(joint).is_some_and(|j| !j.kind.is_angle(index)) {
+                fields.extend(points.iter_mut().map(|(_, value)| value));
+            }
+        }
+        fields
+    }
+
+    fn select_target(&mut self, joint: u64, index: usize) {
+        if (self.joint, self.index) == (joint, index) {
+            return;
+        }
+        self.drafts.insert(
+            (self.joint, self.index),
+            KeyDraft {
+                points: std::mem::take(&mut self.points),
+                easings: std::mem::take(&mut self.easings),
+                curves: std::mem::take(&mut self.curves),
+            },
+        );
+        let keys = self.drafts.remove(&(joint, index)).unwrap_or_default();
+        (self.joint, self.index, self.points, self.easings, self.curves) = (joint, index, keys.points, keys.easings, keys.curves);
+    }
+
+    /// Insert a key at `step`, shifting `easings` and `curves` so subsequent segments keep their
+    /// timing metadata. No-op when `step` already exists.
+    pub fn insert_point(&mut self, step: u32, value: String) {
+        if self.points.iter().any(|(s, _)| *s == step) {
+            return;
+        }
+        let old_segs = self.points.len().saturating_sub(1);
+        let idx = self.points.partition_point(|(s, _)| *s < step);
+        let new_segs = self.points.len(); // points.len() + 1 - 1 after insertion
+        if !self.easings.is_empty() {
+            self.easings.resize(old_segs, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            if idx == 0 {
+                self.easings.insert(0, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            } else if idx < self.points.len() {
+                let inherited = self.easings[idx - 1];
+                self.easings.insert(idx, inherited);
+            } else {
+                self.easings.resize(new_segs, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            }
+        }
+        if !self.curves.is_empty() {
+            self.curves.resize(old_segs, None);
+            if idx == 0 {
+                self.curves.insert(0, None);
+            } else if idx < self.points.len() {
+                self.curves.insert(idx, None);
+            } else {
+                self.curves.resize(new_segs, None);
+            }
+        }
+        self.points.insert(idx, (step, value));
+    }
+
+    /// Remove the key at `step`, dropping the adjacent segment entry so remaining segments keep
+    /// their timing metadata.
+    pub fn remove_point(&mut self, step: u32) {
+        let Some(idx) = self.points.iter().position(|(s, _)| *s == step) else {
+            return;
+        };
+        let old_segs = self.points.len().saturating_sub(1);
+        self.points.remove(idx);
+        let new_segs = self.points.len().saturating_sub(1);
+        if new_segs == 0 {
+            self.easings.clear();
+            self.curves.clear();
+            return;
+        }
+        let seg = idx.min(old_segs.saturating_sub(1));
+        if !self.easings.is_empty() {
+            self.easings.resize(old_segs, solidcraft_engine::doc::motion::StudyEasing::Linear);
+            self.easings.remove(seg);
+        }
+        if !self.curves.is_empty() {
+            self.curves.resize(old_segs, None);
+            self.curves.remove(seg);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +162,8 @@ pub enum Mo {
         study: Option<String>,
         steps: String,
         tracks: Vec<Track>,
+        configs: Vec<solidcraft_engine::doc::motion::StudyConfigKey>,
+        params: Vec<solidcraft_engine::doc::motion::StudyParamKey>,
         step: f64,
         playing: bool,
         /// Playback starts over at the end (else it stops there).
@@ -62,11 +176,13 @@ pub enum Mo {
         error: Option<String>,
         /// The chart and the collision check by the timeline.
         analysis: Box<plot::Analysis>,
+        /// Display-only model/world cache for configuration and parameter keyframes.
+        preview: Box<StudyPreview>,
     },
     Explode {
         name: String,
         scale: f64,
-        shown: Option<(u64, u64)>,
+        preview: Option<Box<ExplodePreview>>,
         saved: Option<BTreeMap<u64, Mat>>,
         error: Option<String>,
     },
@@ -75,6 +191,60 @@ pub enum Mo {
         error: Option<String>,
         rule_editor: Box<configuration_rules_ui::Editor>,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct ExplodePreview {
+    doc: Arc<Document>,
+    model: Arc<ModelState>,
+    layout: Option<AutomaticExplode>,
+    attempted_scale: Option<u64>,
+}
+
+type ModelStateKey = (Option<String>, Vec<(String, String)>);
+const MAX_PREVIEW_STATES: usize = 16;
+
+/// Display-only cache for studies with configuration or parameter keyframes: rebuilt once per
+/// distinct `(active_config, active_params)` state while joint keyframes scrub over it.
+#[derive(Clone, Debug, Default)]
+pub struct StudyPreview {
+    base_doc: Option<Arc<Document>>,
+    base_model: Option<Arc<ModelState>>,
+    base_token: Option<u64>,
+    states: BTreeMap<ModelStateKey, (Arc<Document>, Model)>,
+    shown_doc: Option<Arc<Document>>,
+    shown_world: Option<Arc<ModelState>>,
+}
+
+impl StudyPreview {
+    fn clear_shown(&mut self) -> bool {
+        self.shown_doc.take().is_some() | self.shown_world.take().is_some()
+    }
+
+    fn clear(&mut self) -> bool {
+        self.base_doc = None;
+        self.base_model = None;
+        self.base_token = None;
+        self.states.clear();
+        self.clear_shown()
+    }
+}
+
+/// The placed world shown by the open Motion Study dialog when it previews configuration or
+/// parameter keyframes, `None` when the viewport should draw the live session.
+pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
+        return None;
+    };
+    preview.shown_world.clone()
+}
+
+/// The document matching [`preview_world`] for appearance and scene-key lookups.
+pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
+    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
+        return None;
+    };
+    preview.shown_doc.clone()
 }
 
 impl Mo {
@@ -117,6 +287,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 study: None,
                 steps: "100".into(),
                 tracks: Vec::new(),
+                configs: Vec::new(),
+                params: Vec::new(),
                 step: 0.0,
                 playing: false,
                 looping: true,
@@ -125,6 +297,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 saved: None,
                 error: None,
                 analysis: Box::default(),
+                preview: Box::default(),
             },
             // A point to plot, and the parts to check for collisions (each optional).
             vec![
@@ -133,7 +306,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 SelInput::new("Against", BODIES, true),
             ],
         ),
-        "explode.create" => (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, shown: None, saved: None, error: None }, vec![]),
+        "explode.create" => (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, error: None }, vec![]),
         "config.table" | "config.configure" => (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![]),
         _ => return None,
     };
@@ -143,70 +316,24 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 // ---- pure mappings (tested) ----
 
 /// Playback speeds offered (times `STEPS_PER_S`).
-pub const SPEEDS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+const SPEEDS: [(f64, &str); 5] = [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×"), (2.0, "2×"), (4.0, "4×")];
 /// Steps played per second at 1×.
 const STEPS_PER_S: f64 = 24.0;
 
 /// The next playback step: `by` steps on; at the end it starts over (looping) or stops there.
-/// Returns the step and whether it still plays.
+/// Returns the step and whether it still plays. The dialog shows the nearest whole step, so the
+/// end is passed once that would be after the last step.
 pub fn advance(step: f64, by: f64, total: u32, looping: bool) -> (f64, bool) {
     let last = f64::from(total);
     let next = step + by.max(0.0);
-    if next <= last {
+    if next.round() <= last {
         (next, true)
     } else if looping && last > 0.0 {
-        (next % (last + 1.0), true)
+        // Past the last whole step it starts over from step 0, keeping what is left of `by`.
+        (((next + 0.5) % (last + 1.0) - 0.5).max(0.0), true)
     } else {
         (last, false)
     }
-}
-
-#[derive(Clone, Copy)]
-enum Transport {
-    Start,
-    Back,
-    Play,
-    Stop,
-    Forward,
-    End,
-}
-
-/// A media button drawn in code: bars and triangles.
-fn transport(ui: &mut egui::Ui, what: Transport, tip: &str) -> egui::Response {
-    let t = Tokens::get();
-    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
-    let fill = if resp.hovered() { t.hover } else { t.field };
-    ui.painter().rect(r, t.radius_sm.saturating_sub(1), fill, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
-    let c = r.center();
-    let ink = if matches!(what, Transport::Play | Transport::Stop) { t.accent } else { t.icon };
-    let p = ui.painter();
-    let tri = |dir: f32, x: f32| {
-        egui::Shape::convex_polygon(vec![pos2(x - 4.0 * dir, c.y - 5.0), pos2(x + 4.0 * dir, c.y), pos2(x - 4.0 * dir, c.y + 5.0)], ink, Stroke::NONE)
-    };
-    let bar = |x: f32| egui::Shape::rect_filled(egui::Rect::from_center_size(pos2(x, c.y), vec2(2.0, 10.0)), 0.0, ink);
-    match what {
-        Transport::Play => drop(p.add(tri(1.0, c.x + 1.0))),
-        Transport::Stop => drop(p.rect_filled(egui::Rect::from_center_size(c, vec2(9.0, 9.0)), 1.0, ink)),
-        Transport::Back => {
-            p.add(bar(c.x + 4.0));
-            p.add(tri(-1.0, c.x - 1.0));
-        }
-        Transport::Forward => {
-            p.add(bar(c.x - 4.0));
-            p.add(tri(1.0, c.x + 1.0));
-        }
-        Transport::Start => {
-            p.add(bar(c.x - 6.0));
-            p.add(tri(-1.0, c.x - 0.5));
-            p.add(tri(-1.0, c.x + 5.0));
-        }
-        Transport::End => {
-            p.add(tri(1.0, c.x - 5.0));
-            p.add(tri(1.0, c.x + 0.5));
-            p.add(bar(c.x + 6.0));
-        }
-    }
-    resp.backing_on_hover_text(crate::i18n::tr_label(tip))
 }
 
 /// Study `key` as the Motion Study dialog edits it: (id, name, steps, keys as tracks with values
@@ -224,9 +351,9 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
     let tracks = m
         .keys
         .iter()
-        .filter_map(|k| {
-            let joint = s.doc.assembly.joints.iter().position(|j| j.id == k.joint)?;
-            let angle = s.doc.assembly.joints.get(joint)?.kind.is_angle(k.index);
+        .map(|k| {
+            let joint = s.doc.joint(k.joint).ok_or_else(|| tr!("motion.missing_track_joint").to_owned())?;
+            let angle = joint.kind.is_angle(k.index);
             let value = |v: f64| {
                 if !angle {
                     return crate::length_input::model(&s.doc, v);
@@ -237,17 +364,39 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
                 let kept = short.split(' ').next().and_then(|n| n.parse::<f64>().ok()).is_some_and(|y| (y - x).abs() <= 1e-9 * x.abs().max(1.0));
                 if kept { short } else { format!("{x} {unit}") }
             };
-            let points = k.points.iter().map(|(st, v)| (st.round().clamp(0.0, f64::from(m.steps)) as u32, value(*v))).collect();
-            Some(Track { joint, index: k.index, points })
+            let points = k
+                .points
+                .iter()
+                .enumerate()
+                .map(|(i, (st, v))| (st.round().clamp(0.0, f64::from(m.steps)) as u32, k.expr(i).map(str::to_string).unwrap_or_else(|| value(*v))))
+                .collect();
+            Ok(Track {
+                card: Default::default(),
+                drafts: BTreeMap::new(),
+                joint: joint.id,
+                index: k.index,
+                points,
+                easings: k.easings.clone(),
+                curves: k.curves.clone(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     Ok((m.id, m.name.clone(), m.steps.to_string(), tracks))
+}
+
+fn study_model_keys(
+    s: &Session,
+    id: u64,
+) -> (Vec<solidcraft_engine::doc::motion::StudyConfigKey>, Vec<solidcraft_engine::doc::motion::StudyParamKey>) {
+    s.doc.assembly.studies.iter().find(|m| m.id == id).map_or_else(Default::default, |m| (m.configs.clone(), m.params.clone()))
 }
 
 /// What the Motion Study dialog opens on when the control channel's `ui.start` passes `params`:
 /// `study` (an id or a name), opened to edit.
 pub fn preset(s: &Session, k: &mut Mo, p: &Value) -> Result<(), String> {
-    let Mo::MotionStudy { name, study, steps, tracks, shown, .. } = k else { return Err("not a Motion Study dialog".into()) };
+    let Mo::MotionStudy { name, study, steps, tracks, configs, params, shown, preview, .. } = k else {
+        return Err("not a Motion Study dialog".into());
+    };
     let o = p.as_object().ok_or("`params` must be an object")?;
     if let Some(key) = o.keys().find(|k| k.as_str() != "study") {
         return Err(format!("unknown param `{key}` (Motion Study takes study)"));
@@ -259,27 +408,52 @@ pub fn preset(s: &Session, k: &mut Mo, p: &Value) -> Result<(), String> {
         None => return Ok(()),
     };
     let (id, n, st, t) = study_tracks(s, &key, id_first)?;
-    (*study, *name, *steps, *tracks, *shown) = (Some(id.to_string()), n, st, t, None);
+    let (c, pk) = study_model_keys(s, id);
+    (*study, *name, *steps, *tracks, *configs, *params, *shown) = (Some(id.to_string()), n, st, t, c, pk, None);
+    preview.clear();
     Ok(())
 }
 
 /// The study command's parameters.
-pub fn study_params(s: &Session, name: &str, study: Option<&str>, steps: &str, tracks: &[Track]) -> Result<Value, String> {
+pub fn study_params(
+    s: &Session,
+    name: &str,
+    study: Option<&str>,
+    steps: &str,
+    tracks: &[Track],
+    configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
+    model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
+) -> Result<Value, String> {
     let steps: u32 = steps.trim().parse().map_err(|_| "steps must be a whole number".to_string())?;
     let keys: Vec<Value> = tracks
         .iter()
         .filter(|t| !t.points.is_empty())
         .map(|t| {
-            let j = s.doc.assembly.joints.get(t.joint).ok_or("no such joint")?;
+            let j =
+                s.doc.joint(t.joint).filter(|joint| t.index < joint.kind.dofs().len()).ok_or_else(|| tr!("motion.missing_track_joint").to_owned())?;
             let kind = if j.kind.is_angle(t.index) { solidcraft_engine::doc::expr::Kind::Angle } else { solidcraft_engine::doc::expr::Kind::Length };
             let points: Vec<_> = t.points.iter().map(|(st, v)| json!([st, crate::length_input::expression(&s.doc, v, kind)])).collect();
-            Ok(json!({"joint": j.id, "index": t.index, "points": points}))
+            let segs = t.points.len().saturating_sub(1);
+            let mut obj = json!({"joint": j.id, "index": t.index, "points": points});
+            if t.easings.iter().any(|e| !e.is_linear()) {
+                obj["easings"] = json!(t.easings.iter().take(segs).collect::<Vec<_>>());
+            }
+            if t.curves.iter().any(Option::is_some) {
+                obj["curves"] = json!(t.curves.iter().take(segs).collect::<Vec<_>>());
+            }
+            Ok(obj)
         })
-        .collect::<Result<_, &str>>()?;
-    if keys.is_empty() {
+        .collect::<Result<_, String>>()?;
+    if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
         return Err("add a key for a joint first".into());
     }
     let mut p = json!({"name": name, "steps": steps, "keys": keys});
+    if !configs.is_empty() {
+        p["configs"] = json!(configs);
+    }
+    if !model_params.is_empty() {
+        p["params"] = json!(model_params);
+    }
     // The id as a number: a study may be named like another's id.
     if let Some(st) = study {
         p["study"] = st.parse::<u64>().map_or_else(|_| json!(st), |id| json!(id));
@@ -341,7 +515,7 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" => match text.trim().to_ascii_lowercase().as_str() {
+        "suppress" | "suppress_joint" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
             "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
             "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
             _ => json!(text),
@@ -361,9 +535,12 @@ fn display(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, moves: BT
     app.session.revision += 1;
 }
 
+/// Put back what was shown before the dialog showed anything. The poses a study's preview
+/// showed for the parts of flexible subassembly occurrences go with it.
 fn restore(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>) {
     if let Some(m) = saved.take() {
         app.session.pending_moves = m;
+        app.session.pending_poses = None;
         app.session.revision += 1;
     }
 }
@@ -372,16 +549,23 @@ fn restore(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>) {
 pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     let Kind::Motion(k) = &mut d.kind else { return };
     match k {
-        Mo::MotionStudy { saved, .. } => restore(app, saved),
+        Mo::MotionStudy { saved, preview, .. } => {
+            if preview.clear() {
+                app.session.revision += 1;
+            }
+            restore(app, saved);
+        }
         // OK shows the new view itself (explode.show).
         Mo::Explode { saved, .. } if !applied => restore(app, saved),
         _ => {}
     }
 }
 
-/// The occurrence placements of `after` that differ from `before` (as pending moves).
-fn moved(before: &Session, after: &Session) -> BTreeMap<u64, Mat> {
-    let mut out = before.pending_moves.clone();
+/// The occurrence placements of `after` that differ from `before`, as pending moves over `base`:
+/// the moves shown before the dialog showed a pose of its own. Not over the pose it showed last:
+/// a part this pose puts back where the design has it would stay where that pose left it (#13511).
+fn moved(base: &BTreeMap<u64, Mat>, before: &Session, after: &Session) -> BTreeMap<u64, Mat> {
+    let mut out = base.clone();
     for o in &after.doc.occurrences {
         let was = before.doc.occurrences.iter().find(|b| b.id == o.id).map(|b| b.transform);
         if was != Some(o.transform) {
@@ -391,37 +575,149 @@ fn moved(before: &Session, after: &Session) -> BTreeMap<u64, Mat> {
     out
 }
 
-/// The study's pose at `step`, computed on a scratch copy.
-fn study_pose(app: &SolveApp, params: &Value, step: u32) -> Result<BTreeMap<u64, Mat>, String> {
+/// What a study's preview shows: the occurrence moves, and the poses shown in place of the
+/// design's own (`None`: the design's).
+type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
+
+/// The study's pose at `step`, computed on a scratch copy: the occurrence moves over `base`
+/// ([`moved`]), and the poses the copy ends with for the parts of flexible occurrences of linked
+/// subassemblies. Such a part is no occurrence of its own, so no move can show it; its pose can.
+/// No poses when they are the design's own, as in every design without a flexible occurrence.
+fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Mat>) -> Result<StudyPose, String> {
     let mut sc = app.session.scratch();
     let id = scratch_study(&mut sc, params)?;
     sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
-    Ok(moved(&app.session, &sc))
+    let shown = &sc.doc.assembly.poses;
+    let poses = (shown != &app.session.doc.assembly.poses).then(|| shown.clone());
+    Ok((moved(base, &app.session, &sc), poses))
 }
 
-/// Save the study being edited as an animated GIF, seen from the viewport's camera. Drawn on a
-/// scratch copy, so the dialog's keys need not be saved first and the design is not changed.
+fn design_token_hash(app: &SolveApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let token = app.session.design_token();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token.document_id.hash(&mut h);
+    token.revision.hash(&mut h);
+    h.finish()
+}
+
+/// Evaluates a study with configuration/parameter keyframes on a scratch copy, caching the rebuilt
+/// `(Document, Model)` per distinct `(active_config, active_params)` state and solving only joint
+/// poses while scrubbing within that cached state.
+fn study_model_preview(
+    app: &SolveApp,
+    params: &Value,
+    configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
+    model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
+    step: u32,
+    preview: &mut StudyPreview,
+) -> Result<(Arc<Document>, Arc<ModelState>), String> {
+    let live_model = app.session.model.state();
+    let live_token = design_token_hash(app);
+    if !preview.base_doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &app.session.doc))
+        || !preview.base_model.as_ref().is_some_and(|m| Arc::ptr_eq(m, &live_model))
+        || preview.base_token != Some(live_token)
+    {
+        preview.base_doc = Some(app.session.doc.clone());
+        preview.base_model = Some(live_model);
+        preview.base_token = Some(live_token);
+        preview.states.clear();
+    }
+    let mut sorted_configs = configs.to_vec();
+    sorted_configs.sort_by_key(|c| c.step);
+    let mut sorted_params = model_params.to_vec();
+    sorted_params.sort_by_key(|p| p.step);
+    let probe = solidcraft_engine::doc::motion::MotionStudy {
+        id: 0,
+        name: String::new(),
+        steps: 0,
+        keys: Vec::new(),
+        configs: sorted_configs,
+        params: sorted_params,
+    };
+    let state_key = (probe.active_config_at(f64::from(step)).map(str::to_string), probe.active_params_at(f64::from(step)));
+    if !preview.states.contains_key(&state_key) {
+        let matches_live = state_key.1.is_empty()
+            && match state_key.0.as_deref() {
+                None => true,
+                Some(cfg) => app.session.doc.configs.active.as_deref() == Some(cfg) && app.session.doc.configuration_matches(),
+            };
+        let entry = if matches_live {
+            (app.session.doc.clone(), app.session.model.clone())
+        } else {
+            let mut model_req = params.clone();
+            if let Some(obj) = model_req.as_object_mut() {
+                obj.insert("keys".into(), json!([]));
+            }
+            let mut sc = app.session.scratch();
+            sc.pending_moves.clear();
+            sc.pending_poses = None;
+            let id = scratch_study(&mut sc, &model_req)?;
+            sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+            (sc.doc.clone(), sc.model.clone())
+        };
+        if preview.states.len() >= MAX_PREVIEW_STATES
+            && let Some(oldest) = preview.states.keys().next().cloned()
+        {
+            preview.states.remove(&oldest);
+        }
+        preview.states.insert(state_key.clone(), entry);
+    }
+    let (cached_doc, cached_model) = preview.states.get(&state_key).ok_or_else(|| "missing cached preview state".to_string())?;
+    let mut sc = app.session.scratch();
+    sc.doc = cached_doc.clone();
+    sc.model = cached_model.clone();
+    sc.pending_moves.clear();
+    sc.pending_poses = None;
+    let has_keys = params.get("keys").and_then(Value::as_array).is_some_and(|keys| !keys.is_empty());
+    if has_keys {
+        let mut pose_req = params.clone();
+        if let Some(obj) = pose_req.as_object_mut() {
+            obj.insert("configs".into(), json!([]));
+            obj.insert("params".into(), json!([]));
+        }
+        let id = scratch_study(&mut sc, &pose_req)?;
+        sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+    }
+    let world = sc.world_state().map_err(|e| e.to_string())?;
+    Ok((sc.doc.clone(), world))
+}
+
+/// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
+/// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
+/// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
-    // The view as the viewport shows it: its camera, and its grid and axes on or off.
+    // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
+    let bg = match app.preferences.viewport_background_colours() {
+        Some(b) if b.middle.is_none() && b.top == b.bottom => json!(b.top),
+        Some(b) => match b.middle {
+            Some(m) => json!({"top": b.top, "bottom": b.bottom, "middle": m}),
+            None => json!({"top": b.top, "bottom": b.bottom}),
+        },
+        None if app.viewport_dark() => json!("dark"),
+        None => json!("light"),
+    };
     let file = format!("{}.gif", Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Motion Study"));
-    app.pick_save(&file, &["gif"], move |app, path| {
+    app.pick_save(&file, &["gif", "apng"], move |app, path| {
         let Some(mut path) = path else { return };
-        // A name typed without the extension is still a GIF (not a folder of frames).
-        if !path.to_ascii_lowercase().ends_with(".gif") {
+        // A name typed without an animation extension is still a GIF (not a folder of frames).
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".gif") && !lower.ends_with(".apng") {
             path.push_str(".gif");
         }
         let mut sc = app.session.scratch();
         // Cut as the viewport is (a copy leaves the section out).
-        sc.section = app.session.section;
+        sc.section = app.session.section.clone();
         let made = sc.execute("motion.study", &params).and_then(|r| {
             sc.execute(
                 "motion.export_animation",
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes}),
+                // At the rate the dialog plays it, so the animation lasts as long as playing does.
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {
-            Ok(_) => app.set_status(crate::i18n::format("ui.saved_to", &[("path", &path)]), false),
+            Ok(_) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
             Err(e) => app.set_status(e.to_string(), true),
         }
     });
@@ -441,109 +737,182 @@ fn explode_pose(app: &SolveApp, scale: f64) -> Result<BTreeMap<u64, Mat>, String
     Ok(sc.pending_moves.clone())
 }
 
+fn preview_explode(
+    app: &mut SolveApp,
+    scale: f64,
+    preview: &mut Option<Box<ExplodePreview>>,
+    saved: &mut Option<BTreeMap<u64, Mat>>,
+    error: &mut Option<String>,
+) {
+    let s = &app.session;
+    let model = s.model.state();
+    if preview.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.doc, &s.doc) || !Arc::ptr_eq(&p.model, &model)) {
+        *preview = Some(Box::new(ExplodePreview { doc: s.doc.clone(), model, layout: None, attempted_scale: None }));
+    }
+    let Some(preview) = preview.as_mut() else { return };
+    let key = (scale * 1000.0).round() as u64;
+    if preview.attempted_scale == Some(key) {
+        return;
+    }
+    let moves = if s.command_check().is_some() {
+        // A host can check the parameters of both commands, including each requested scale.
+        explode_pose(app, scale)
+    } else {
+        match &preview.layout {
+            Some(layout) => layout.placements(scale),
+            None => s.prepare_automatic_explode().and_then(|layout| preview.layout.insert(layout).placements(scale)),
+        }
+        .map_err(|e| e.to_string())
+    };
+    match moves {
+        Ok(moves) => {
+            display(app, saved, moves);
+            *error = None;
+        }
+        Err(e) => *error = Some(e),
+    }
+    preview.attempted_scale = Some(key);
+}
+
 // ---- rows ----
 
-fn joints_moving(app: &SolveApp) -> Vec<(usize, String, JointKind)> {
-    app.session.doc.assembly.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Rigid).map(|(i, j)| (i, j.name.clone(), j.kind)).collect()
+fn joints_moving(app: &SolveApp) -> Vec<(u64, &str, JointKind)> {
+    app.session.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, j.name.as_str(), j.kind)).collect()
+}
+
+pub fn window_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo) {
+    if let Mo::Configurations { new_row, error, rule_editor } = k {
+        configurations_rows(app, ui, new_row, error, rule_editor);
+    }
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
-    let t = Tokens::get();
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
     let mut enter = false;
     match k {
         Mo::ContactSet { name, check } => {
-            text_row(ui, "Name", name, "");
             let list = app.session.execute("contact.list", &json!({})).unwrap_or(Value::Null);
-            form_row(ui, "Contact", |ui| {
-                let mut on = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                if crate::ui_kit::checkbox(ui, crate::i18n::tr_label("Enabled"), &mut on).changed() {
-                    let _ = app.run("contact.enable_sets", json!({ "enabled": on }));
-                }
-            });
-            for s in list.get("sets").and_then(Value::as_array).cloned().unwrap_or_default() {
-                let n = s.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                let off = s.get("suppressed").and_then(Value::as_bool).unwrap_or(false);
-                crate::ui_kit::section(ui, format!("contact:{n}"), &n, true, |ui| {
-                    ui.horizontal(|ui| {
-                        let count = s.get("occurrences").and_then(Value::as_array).map_or(0, Vec::len);
-                        ui.label(RichText::new(crate::i18n::format("contact.components_count", &[("count", &count.to_string())])).color(t.text_dim));
-                        if crate::ui_kit::button(ui, crate::i18n::tr_label(if off { "Unsuppress" } else { "Suppress" }), crate::ui_kit::Button::Small)
-                            .clicked()
-                        {
-                            let _ = app.run("contact.edit", json!({"set": n, "suppressed": !off}));
-                        }
-                        if crate::ui_kit::button(ui, crate::i18n::tr_label("×"), crate::ui_kit::Button::Small)
-                            .backing_on_hover_text(crate::i18n::tr_label("Delete the set"))
-                            .clicked()
-                        {
-                            let _ = app.run("contact.edit", json!({"set": n, "delete": true}));
-                        }
-                    });
-                });
+            let was_enabled = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let mut enabled = was_enabled;
+            host.show([Field::text("contact_name", "Name", name, "")]);
+            host.show([Field::toggle("contact_enabled", "Contact", &mut enabled)]);
+            if enabled != was_enabled {
+                let _ = app.run("contact.enable_sets", json!({ "enabled": enabled }));
             }
-            ui.vertical(|ui| {
-                if crate::ui_kit::button(ui, crate::i18n::tr_label("Check collisions"), crate::ui_kit::Button::Normal).clicked() {
-                    *check = Some(app.session.execute("contact.check", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()})));
+            for s in list.get("sets").and_then(Value::as_array).into_iter().flatten() {
+                let Some(id) = s.get("id").and_then(Value::as_u64) else { continue };
+                let name = s
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| solidcraft_ui_text::tr_label("Contact sets"));
+                let off = s.get("suppressed").and_then(Value::as_bool).unwrap_or(false);
+                let count = s.get("occurrences").and_then(Value::as_array).map_or(0, Vec::len);
+                let count_label = tr!("contact.components_count", count = &count.to_string());
+                let section_id = format!("contact:{id}");
+                let suppress_id = format!("contact:{id}:suppress");
+                let delete_id = format!("contact:{id}:delete");
+                let delete_help = solidcraft_ui_text::tr_label("Delete the set");
+                let (mut suppress, mut delete) = (false, false);
+                let children = vec![
+                    Field::hint("components_count", &count_label),
+                    Field::action(&suppress_id, if off { "Unsuppress" } else { "Suppress" }, true, &mut suppress).target(&suppress_id),
+                ];
+                host.show([Field::reference_card(&section_id, name, "contact_sets", true, children).with_card_delete(CardDelete {
+                    tooltip: delete_help,
+                    target: &delete_id,
+                    clicked: &mut delete,
+                })]);
+                if suppress {
+                    let _ = app.run("contact.edit", json!({"set": id, "suppressed": !off}));
                 }
-            });
-            if let Some(c) = check {
-                let hits = c.get("collisions").and_then(Value::as_array).cloned().unwrap_or_default();
-                crate::ui_kit::section(ui, "contact_collisions", "Collisions", true, |ui| {
-                    if let Some(e) = c.get("error").and_then(Value::as_str) {
-                        ui.label(RichText::new(crate::i18n::tr_label(e)).color(t.error));
-                    } else if hits.is_empty() {
-                        ui.label(RichText::new(crate::i18n::tr_label("none")).color(t.text_dim));
-                    } else {
-                        ui.vertical(|ui| {
-                            for h in hits {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {}  {:.3} mm",
-                                        name_of(&h["a"]),
-                                        name_of(&h["b"]),
-                                        h["depth_mm"].as_f64().unwrap_or(0.0)
-                                    ))
-                                    .color(t.error),
-                                );
-                            }
-                        });
-                    }
-                });
+                if delete {
+                    let _ = app.run("contact.edit", json!({"set": id, "delete": true}));
+                }
+            }
+            let mut check_collisions = false;
+            host.show([Field::action("contact_check", "Check collisions", true, &mut check_collisions)]);
+            if check_collisions {
+                *check = Some(app.session.execute("contact.check", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()})));
+            }
+            if let Some(c) = check
+                && host.expanded("contact_collisions", "Collisions", true)
+            {
+                let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+                let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
+                    Field::error_status("error", solidcraft_ui_text::tr_label(e))
+                } else if hits.is_empty() {
+                    Field::hint("empty", solidcraft_ui_text::tr_label("none"))
+                } else {
+                    let rows = hits
+                        .iter()
+                        .map(|h| {
+                            let label = format!("{} · {}", name_of(&h["a"]), name_of(&h["b"]));
+                            let value = format!("{:.3} mm", h["depth_mm"].as_f64().unwrap_or(0.0));
+                            ResultRow { label, help: value.clone(), value }
+                        })
+                        .collect();
+                    Field::control(
+                        "pairs",
+                        Control::Results {
+                            id: "contact_collisions",
+                            columns: [tr!("ui.bodies"), tr!("ui.depth")],
+                            groups: vec![ResultGroup {
+                                key: "hits".into(),
+                                label: solidcraft_ui_text::tr_label("Collisions").to_owned(),
+                                severity: ResultSeverity::Error,
+                                rows,
+                            }],
+                        },
+                    )
+                };
+                host.show([body]);
             }
         }
-        Mo::MotionStudy { .. } => enter = motion_study_rows(app, ui, k, inputs, t),
-        Mo::Explode { name, scale, shown, saved, error } => {
-            text_row(ui, "Name", name, "");
-            form_row(ui, "Explode", |ui| {
-                crate::ui_kit::slider(ui, scale, 0.0..=2.0, Default::default());
-            });
-            let key = ((*scale * 1000.0).round() as u64, 0);
-            if *shown != Some(key) {
-                match explode_pose(app, *scale) {
-                    Ok(m) => {
-                        display(app, saved, m);
-                        *error = None;
-                    }
-                    Err(e) => *error = Some(e),
-                }
-                *shown = Some(key);
+        Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
+        Mo::Explode { name, scale, preview, saved, error } => {
+            host.show([
+                Field::text("explode_name", "Name", name, ""),
+                Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0)),
+            ]);
+            let revision = app.session.revision;
+            preview_explode(app, *scale, preview, saved, error);
+            if revision != app.session.revision {
+                host.request_frame_after(std::time::Duration::ZERO);
             }
             if let Some(e) = error {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(crate::i18n::tr_label(e)).color(t.error));
-                });
+                host.show([Field::error_status("explode_error", solidcraft_ui_text::tr_label(e))]);
             }
         }
-        Mo::Configurations { new_row, error, rule_editor } => configurations_rows(app, ui, new_row, error, rule_editor),
+        Mo::Configurations { .. } => {}
     }
     let _ = inputs;
     enter
 }
 
 /// The Motion Study rows; true when Enter was pressed in a value.
-fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput], t: Tokens) -> bool {
-    let Mo::MotionStudy { name, study, steps, tracks, step, playing, looping, speed, shown, saved, error, analysis } = k else { return false };
+fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
+    let Mo::MotionStudy {
+        name,
+        study,
+        steps,
+        tracks,
+        configs,
+        params: model_params,
+        step,
+        playing,
+        looping,
+        speed,
+        shown,
+        saved,
+        error,
+        analysis,
+        preview,
+    } = k
+    else {
+        return false;
+    };
     let mut enter = false;
     // An existing study opens to edit (and to chart); New makes another from these keys.
     // By id: two studies may share a name.
@@ -552,168 +921,166 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         let labels: Vec<&str> = std::iter::once("New study").chain(studies.iter().map(|(_, n)| n.as_str())).collect();
         let was = study.as_ref().and_then(|id| studies.iter().position(|(x, _)| x == id)).map_or(0, |i| i + 1);
         let mut pick = was;
-        choice_row(ui, "Study", "ms_study", &mut pick, &labels);
+        host.show([Field::choice("ms_study", "Study", &mut pick, &labels)]);
         if pick != was {
             match pick.checked_sub(1).and_then(|i| studies.get(i)).map(|(id, _)| study_tracks(&app.session, id, true)) {
-                Some(Ok((id, n, st, t))) => (*study, *name, *steps, *tracks, *shown, *playing) = (Some(id.to_string()), n, st, t, None, false),
+                Some(Ok((id, n, st, t))) => {
+                    let (c, pk) = study_model_keys(&app.session, id);
+                    (*study, *name, *steps, *tracks, *configs, *model_params, *shown, *playing) =
+                        (Some(id.to_string()), n, st, t, c, pk, None, false);
+                    if preview.clear() {
+                        app.session.revision += 1;
+                    }
+                }
                 Some(Err(e)) => app.set_status(e, true),
-                None => *study = None,
+                None => {
+                    *study = None;
+                    if preview.clear() {
+                        app.session.revision += 1;
+                    }
+                }
             }
         }
     }
-    text_row(ui, "Name", name, "");
-    enter |= expr_row(ui, "Steps", steps);
+    enter |= host.show([Field::text("ms_name", "Name", name, ""), Field::expr("ms_steps", "Steps", steps, "")]);
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(crate::i18n::tr_label("no joint that moves yet")).color(t.text_dim));
-        });
-        return enter;
+        host.show([Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+        if tracks.is_empty() {
+            return enter;
+        }
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
-    crate::ui_kit::section(ui, "motion_playback", "Playback", true, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let last = f64::from(total);
-            if transport(ui, Transport::Start, "To the start").clicked() {
-                *step = 0.0;
-                *playing = false;
-            }
-            if transport(ui, Transport::Back, "Step back").clicked() {
-                *step = (step.round() - 1.0).max(0.0);
-                *playing = false;
-            }
-            let (what, tip) = if *playing { (Transport::Stop, "Stop") } else { (Transport::Play, "Play") };
-            if transport(ui, what, tip).clicked() {
-                // Play from the start again when at the end.
-                if !*playing && step.round() >= last {
-                    *step = 0.0;
-                }
-                *playing = !*playing;
-            }
-            if transport(ui, Transport::Forward, "Step on").clicked() {
-                *step = (step.round() + 1.0).min(last);
-                *playing = false;
-            }
-            if transport(ui, Transport::End, "To the end").clicked() {
-                *step = last;
-                *playing = false;
-            }
-            ui.add_space(t.space_6);
-            crate::ui_kit::checkbox(ui, crate::i18n::tr_label("Loop"), looping);
-            let names: Vec<String> = SPEEDS.iter().map(|x| format!("{x}×")).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            ui.allocate_ui(vec2(t.form_label_width, t.control_height), |ui| combo(ui, "ms_speed", &refs, speed));
-        });
-    });
-    form_row(ui, "Step", |ui| {
-        ui.horizontal(|ui| {
-            if crate::ui_kit::slider(
-                ui,
-                step,
-                0.0..=f64::from(total),
-                crate::ui_kit::Slider { show_value: false, integer: true, ..Default::default() },
-            )
-            .dragged()
-            {
-                *playing = false;
-            }
-        });
-    });
-    crate::ui_kit::caption(ui, "Step", &format!("{} / {total}", step.round() as u32));
+    use solidcraft_panel_layout::form::Transport;
+    let mut action = None;
+    let speeds = SPEEDS.map(|(_, label)| label);
+    host.show([Field::section(
+        "motion_playback",
+        "Playback",
+        true,
+        vec![
+            Field::control("transport", Control::Playback { playing: *playing, action: &mut action }),
+            Field::toggle("ms_loop", "Loop", looping),
+            Field::choice("ms_speed", "", speed, &speeds),
+        ],
+    )]);
+    let last = f64::from(total);
+    if let Some(action) = action {
+        *step = match action {
+            Transport::Start => 0.0,
+            Transport::Back => (step.round() - 1.0).max(0.0),
+            Transport::Forward => (step.round() + 1.0).min(last),
+            Transport::End => last,
+            Transport::Play if step.round() >= last => 0.0,
+            Transport::Play | Transport::Stop => *step,
+        };
+        *playing = action == Transport::Play;
+    }
+    let mut whole = step.round().min(last);
+    let (mut changed, mut dragged) = (false, false);
+    host.show([Field::control(
+        "ms_step",
+        Control::TimeSlider { label: "Step", value: &mut whole, last: total, changed: &mut changed, dragged: &mut dragged },
+    )]);
+    if changed {
+        *step = whole;
+    }
+    if dragged {
+        *playing = false;
+    }
+    host.show([Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
     if *playing {
-        let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
-        let fps = STEPS_PER_S * SPEEDS.get(*speed).copied().unwrap_or(1.0);
+        let dt = host.frame_delta_seconds().min(0.1);
+        let fps = STEPS_PER_S * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
         (*step, *playing) = advance(*step, dt * fps, total, *looping);
-        ui.ctx().request_repaint();
+        host.request_frame_after(std::time::Duration::ZERO);
     }
     // The chart and the collision check, by the timeline.
-    let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks);
-    plot::rows(app, ui, analysis, &study_now, step, playing, total, inputs);
-    // Tracks: a row per keyed joint value, its keys on a strip under the steps.
+    let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    plot::rows(app, host, analysis, &study_now, step, playing, total, inputs);
+    // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
     let mut remove: Option<usize> = None;
+    let mut joint_names: Vec<_> = moving.iter().map(|(_, name, _)| *name).collect();
+    joint_names.push(tr!("motion.missing_track_joint"));
     for (ti, tr) in tracks.iter_mut().enumerate() {
-        let labels: Vec<String> = moving.iter().map(|(_, n, _)| n.clone()).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let mut pos = moving.iter().position(|(i, _, _)| *i == tr.joint).unwrap_or(0);
-        form_row(ui, &crate::i18n::format("motion.track_name", &[("number", &(ti + 1).to_string())]), |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - t.control_height - t.space_8).max(0.0);
-                ui.allocate_ui(vec2(width, t.control_height), |ui| combo(ui, &format!("ms_joint{ti}"), &refs, &mut pos));
-                if crate::ui_kit::button(ui, crate::i18n::tr_label("×"), crate::ui_kit::Button::Small)
-                    .backing_on_hover_text(crate::i18n::tr_label("Remove the track"))
-                    .clicked()
-                {
-                    remove = Some(ti);
-                }
-            });
-        });
-        if let Some((ji, _, kind)) = moving.get(pos) {
-            tr.joint = *ji;
-            let dofs = kind.dofs();
-            if dofs.len() > 1 {
-                form_row(ui, "  Of", |ui| {
-                    let caps: Vec<&str> = dofs.to_vec();
-                    combo(ui, &format!("ms_idx{ti}"), &caps, &mut tr.index);
-                });
-            } else {
-                tr.index = 0;
-            }
+        let before = moving.iter().position(|(id, _, _)| *id == tr.joint).unwrap_or(moving.len());
+        let mut pos = before;
+        let dofs = moving.get(before).map_or(&[][..], |(_, _, kind)| kind.dofs());
+        let mut index = tr.index.min(dofs.len().saturating_sub(1));
+        let (mut remove_track, mut add_key, mut delete_key) = (false, false, false);
+        let title = tr!("motion.track_name", number = &(ti + 1).to_string());
+        let card = tr.card.key("motion_track");
+        // Retargeting a track or scrubbing the timeline changes which key the value editor addresses.
+        let value_id = format!("value:{}:{}:{now}", tr.joint, tr.index);
+        let add_help = solidcraft_ui_text::tr_label("Add a key at this step with the joint's value now");
+        let remove_help = solidcraft_ui_text::tr_label("Remove the track");
+        let resolved = before < moving.len();
+        let options = if resolved { &joint_names[..moving.len()] } else { &joint_names };
+        let mut fields = vec![Field::choice("joint", "Joint", &mut pos, options)];
+        if dofs.len() > 1 {
+            fields.push(Field::choice("dof", "Of", &mut index, dofs));
         }
-        form_row(ui, "  Keys", |ui| {
-            key_strip(ui, tr, total, now, &t);
-        });
-        // The key at this step, if any: its value.
-        if let Some(p) = tr.points.iter_mut().find(|(s, _)| *s == now) {
-            // The key's value (Enter commits it; OK makes the study).
-            let _ = expr_row(ui, "Value", &mut p.1);
+        fields.push(Field::control(
+            "keys",
+            Control::Keyframes { label: "Keys", keys: tr.points.iter().map(|(step, _)| *step).collect(), last: total, now },
+        ));
+        if let Some((_, value)) = tr.points.iter_mut().find(|(s, _)| *s == now) {
+            fields.push(Field::expr(&value_id, "Value", value, ""));
         }
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                if crate::ui_kit::button(ui, crate::i18n::tr_label("Key here"), crate::ui_kit::Button::Small)
-                    .backing_on_hover_text(crate::i18n::tr_label("Add a key at this step with the joint's value now"))
-                    .clicked()
-                    && !tr.points.iter().any(|(s, _)| *s == now)
-                {
-                    let unit = app
-                        .session
-                        .doc
-                        .assembly
-                        .joints
-                        .get(tr.joint)
-                        .map(|j| if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) })
-                        .unwrap_or(crate::length_input::unit(&app.session.doc));
-                    tr.points.push((now, format!("0 {unit}")));
-                    tr.points.sort_by_key(|p| p.0);
-                }
-                if crate::ui_kit::button(ui, crate::i18n::tr_label("Delete key"), crate::ui_kit::Button::Small).clicked() {
-                    tr.points.retain(|(s, _)| *s != now);
-                }
-            });
-        });
+        fields.extend([
+            Field::action("add_key", "Key here", resolved, &mut add_key).with_help(add_help),
+            Field::action("delete_key", "Delete key", true, &mut delete_key),
+        ]);
+        enter |= host.show([Field::reference_card(&card, &title, "motion_link", true, fields).with_card_delete(CardDelete {
+            tooltip: remove_help,
+            target: "dialog:widget:×",
+            clicked: &mut remove_track,
+        })]);
+
+        if remove_track {
+            remove = Some(ti);
+        }
+        if let Some((joint, _, _)) = moving.get(pos) {
+            tr.select_target(*joint, if pos == before { index } else { 0 });
+        }
+        if add_key
+            && !tr.points.iter().any(|(s, _)| *s == now)
+            && let Some(j) = app.session.doc.joint(tr.joint)
+        {
+            let unit = if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) };
+            tr.insert_point(now, format!("0 {unit}"));
+        }
+        if delete_key {
+            tr.remove_point(now);
+        }
     }
     if let Some(i) = remove {
         tracks.remove(i);
     }
+    let mut add_track = false;
     let mut export = false;
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            if crate::ui_kit::button(ui, crate::i18n::tr_label("Add Key"), crate::ui_kit::Button::Normal)
-                .backing_on_hover_text(crate::i18n::tr_label("Key a joint's value at this step"))
-                .clicked()
-                && let Some((ji, _, kind)) = moving.first()
-            {
-                let unit = if kind.is_angle(0) { "deg" } else { crate::length_input::unit(&app.session.doc) };
-                tracks.push(Track { joint: *ji, index: 0, points: vec![(now, format!("0 {unit}"))] });
-            }
-            export = crate::ui_kit::button(ui, crate::i18n::tr_label("Export Animation…"), crate::ui_kit::Button::Normal)
-                .backing_on_hover_text(crate::i18n::tr_label("Save the study as an animated GIF, seen as the viewport shows it"))
-                .clicked();
+    host.show([
+        Field::action("ms_add_track", "Add Key", !moving.is_empty(), &mut add_track)
+            .with_help(solidcraft_ui_text::tr_label("Key a joint's value at this step")),
+        Field::action("ms_export_animation", "Export Animation…", true, &mut export)
+            .with_help(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
+    ]);
+    if add_track && let Some((ji, _, kind)) = moving.first() {
+        let unit = if kind.is_angle(0) { "deg" } else { crate::length_input::unit(&app.session.doc) };
+        tracks.push(Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: *ji,
+            index: 0,
+            points: vec![(now, format!("0 {unit}"))],
+            easings: Vec::new(),
+            curves: Vec::new(),
         });
-    });
-    // Show the pose at this step (again when the step or the keys change).
-    let params = study_params(&app.session, name, study.as_deref(), steps, tracks);
+    }
+    // Show the pose at this step (again when the step, the keys, or the design change).
+    let params = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     if export {
         match &params {
             Ok(p) => export_animation(app, p.clone(), name),
@@ -722,24 +1089,46 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     }
     let key = {
         use std::hash::{Hash, Hasher};
+        let token = app.session.design_token();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{params:?}").hash(&mut h);
+        token.document_id.hash(&mut h);
+        token.revision.hash(&mut h);
         h.finish()
     };
     if *shown != Some((u64::from(now), key)) {
-        match params.and_then(|p| study_pose(app, &p, now)) {
-            Ok(m) => {
-                display(app, saved, m);
-                *error = None;
+        if !configs.is_empty() || !model_params.is_empty() {
+            match params.and_then(|p| study_model_preview(app, &p, configs, model_params, now, preview)) {
+                Ok((doc, world)) => {
+                    restore(app, saved);
+                    app.session.pending_poses = None;
+                    preview.shown_doc = Some(doc);
+                    preview.shown_world = Some(world);
+                    app.session.revision += 1;
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
             }
-            Err(e) => *error = Some(e),
+        } else {
+            if preview.clear_shown() {
+                app.session.revision += 1;
+            }
+            // The moves from before the dialog showed anything (it keeps them in `saved`).
+            let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
+            match params.and_then(|p| study_pose(app, &p, now, base)) {
+                Ok((m, poses)) => {
+                    display(app, saved, m);
+                    // With the moves, under the one view revision `display` counts.
+                    app.session.pending_poses = poses;
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
+            }
         }
         *shown = Some((u64::from(now), key));
     }
     if let Some(e) = error {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(crate::i18n::tr_label(e)).color(t.text_dim));
-        });
+        host.show([Field::error_status("motion_error", solidcraft_ui_text::tr_label(e))]);
     }
     enter
 }
@@ -747,28 +1136,6 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
 /// A JSON name or id as text.
 fn name_of(v: &Value) -> String {
     v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
-}
-
-/// A track's keys as diamonds over the steps, with the playhead.
-fn key_strip(ui: &mut egui::Ui, tr: &Track, total: u32, now: u32, t: &Tokens) {
-    let (r, _) = ui.allocate_exact_size(vec2(240.0, 16.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, t.radius_sm.saturating_sub(1), t.field);
-    let x = |s: u32| r.left() + 6.0 + (r.width() - 12.0) * s as f32 / total.max(1) as f32;
-    // Keys joined by a line (the motion between them).
-    let pts: Vec<Pos2> = tr.points.iter().map(|(s, _)| pos2(x(*s), r.center().y)).collect();
-    if pts.len() > 1 {
-        p.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, t.accent.gamma_multiply(0.6))));
-    }
-    for q in pts {
-        p.add(egui::Shape::convex_polygon(
-            vec![q + vec2(0.0, -5.0), q + vec2(5.0, 0.0), q + vec2(0.0, 5.0), q + vec2(-5.0, 0.0)],
-            t.accent,
-            Stroke::new(1.0, t.on_accent),
-        ));
-    }
-    let px = x(now);
-    p.line_segment([pos2(px, r.top()), pos2(px, r.bottom())], Stroke::new(1.5, t.warning));
 }
 
 /// The commands OK runs.
@@ -794,8 +1161,8 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
             }
             vec![("contact.create".into(), json!({"name": name, "occurrences": occs}))]
         }
-        Mo::MotionStudy { name, study, steps, tracks, .. } => {
-            vec![("motion.study".into(), study_params(&app.session, name, study.as_deref(), steps, tracks)?)]
+        Mo::MotionStudy { name, study, steps, tracks, configs, params, .. } => {
+            vec![("motion.study".into(), study_params(&app.session, name, study.as_deref(), steps, tracks, configs, params)?)]
         }
         Mo::Explode { name, scale, .. } => {
             vec![("explode.create".into(), json!({"name": name, "scale": scale})), ("explode.show".into(), json!({ "view": name }))]
@@ -808,6 +1175,37 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
 mod tests {
     use super::*;
 
+    #[test]
+    fn contact_set_rows_edit_the_selected_id_when_names_repeat() {
+        let mut h = crate::scenario::Harness::new();
+        for name in ["A", "B"] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+        }
+        for _ in 0..2 {
+            h.app.run("contact.create", json!({"name": "Shared", "occurrences": ["A", "B"]})).unwrap();
+        }
+        let before = h.app.session.doc.assembly.contact_sets.clone();
+        let second = before[1].id;
+        h.app.start("contact.create");
+        h.frames(3);
+        for suppressed in [true, false] {
+            h.step(&json!({"click": {"handle": format!("contact:{second}:suppress")}})).unwrap();
+            let sets = &h.app.session.doc.assembly.contact_sets;
+            assert_eq!(sets.len(), 2);
+            assert_eq!(sets[0], before[0], "the first same-name set stays unchanged");
+            let mut expected = before[1].clone();
+            expected.suppressed = suppressed;
+            assert_eq!(sets[1], expected, "the clicked second row changes");
+        }
+        h.step(&json!({"click":{"handle":format!("dialog:reference:contact:{second}")}})).unwrap();
+        h.frames(1);
+        assert!(crate::scenario::handle_at(&format!("contact:{second}:suppress")).is_none());
+        assert!(crate::scenario::handle_at(&format!("contact:{}:suppress", before[0].id)).is_some());
+        h.step(&json!({"click": {"handle": format!("contact:{second}:delete")}})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.contact_sets, vec![before[0].clone()]);
+    }
+
     /// Playback runs on, starts over at the end when looping, else stops on the last step.
     #[test]
     fn playback_advances_loops_and_stops() {
@@ -815,6 +1213,120 @@ mod tests {
         assert_eq!(advance(9.5, 2.0, 10, true), (0.5, true));
         assert_eq!(advance(9.5, 2.0, 10, false), (10.0, false));
         assert_eq!(advance(4.0, -3.0, 10, false), (4.0, true));
+    }
+
+    /// Play runs on by itself at every speed, with no input: a frame's part of a step is kept
+    /// until it makes a whole one (the Step slider showed whole steps by rounding the playhead,
+    /// so at 1× and 60 frames a second it never left step 0, #12620).
+    #[test]
+    fn play_advances_without_input_at_every_speed() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        for (index, (speed, _)) in SPEEDS.iter().enumerate() {
+            let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, step, playing, looping, speed: chosen, .. })) =
+                h.app.dialog.as_mut().map(|d| &mut d.kind)
+            else {
+                panic!("no Motion Study dialog");
+            };
+            *steps = "1000".into();
+            *tracks = vec![Track {
+                card: Default::default(),
+                drafts: BTreeMap::new(),
+                joint: h.app.session.doc.assembly.joints[0].id,
+                index: 0,
+                points: vec![(0, "0 deg".into()), (1000, "90 deg".into())],
+                easings: Vec::new(),
+                curves: Vec::new(),
+            }];
+            (*step, *playing, *looping, *chosen) = (0.0, true, false, index);
+            // One second at 60 frames a second, nothing touched.
+            h.frames(60);
+            let (_, at) = match h.app.dialog.as_ref().map(|d| &d.kind) {
+                Some(Kind::Motion(Mo::MotionStudy { step, playing, .. })) => (*playing, *step),
+                _ => panic!("no Motion Study dialog"),
+            };
+            let nominal = STEPS_PER_S * speed;
+            assert!((at - nominal).abs() <= 2.0, "{speed}×: at step {at} after 1 s, not about {nominal}");
+        }
+        // With Loop on, a 10-step study at 1× goes round about 2.2 times in a second and plays on.
+        if let Some(Kind::Motion(Mo::MotionStudy { steps, step, playing, looping, speed, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *steps = "10".into();
+            (*step, *playing, *looping, *speed) = (0.0, true, true, 2);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..60 {
+            h.frame();
+            if let Some(Kind::Motion(Mo::MotionStudy { step, playing, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) {
+                assert!(*playing, "the loop stopped at step {step}");
+                seen.insert(step.round() as u32);
+            }
+        }
+        assert_eq!(seen.len(), 11, "every step 0..=10 is shown: {seen:?}");
+    }
+
+    /// How many parts the dialog shows away from where the design has them.
+    fn displaced(h: &crate::scenario::Harness) -> usize {
+        let off = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
+        let doc = &h.app.session.doc;
+        h.app
+            .session
+            .pending_moves
+            .iter()
+            .filter(|(id, m)| doc.occurrences.iter().find(|o| o.id == **id).is_some_and(|o| off(&o.transform, m)))
+            .count()
+    }
+
+    /// Show step `to` of a 10-step study that turns the hinge from 90° back to 0°.
+    fn show_step(h: &mut crate::scenario::Harness, to: f64) {
+        if let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, step, playing, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *steps = "10".into();
+            *tracks = vec![Track {
+                card: Default::default(),
+                drafts: BTreeMap::new(),
+                joint: h.app.session.doc.assembly.joints[0].id,
+                index: 0,
+                points: vec![(0, "90 deg".into()), (10, "0 deg".into())],
+                easings: Vec::new(),
+                curves: Vec::new(),
+            }];
+            (*step, *playing) = (to, false);
+        }
+        h.frames(3);
+    }
+
+    /// A step that puts a part back where the design has it shows the part there, after Go to
+    /// Start and after the step before it: the pose is shown over the moves from before the
+    /// dialog, not over the pose it showed last (#13511).
+    #[test]
+    fn a_step_that_puts_a_part_back_shows_it_there() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "name": "Hinge", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        // The design has the hinge at 0°, where the study's last step puts it.
+        h.app.run("joint.drive", json!({"joint": "Hinge", "value": 0})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        show_step(&mut h, 0.0);
+        assert_ne!(displaced(&h), 0, "step 0 turns the hinge to 90°");
+        show_step(&mut h, 10.0);
+        assert_eq!(displaced(&h), 0, "Go to End puts it back where the design has it");
+        show_step(&mut h, 9.0);
+        assert_ne!(displaced(&h), 0, "the step before turns it again");
+        show_step(&mut h, 10.0);
+        assert_eq!(displaced(&h), 0, "and the last step puts it back again");
     }
 
     /// What a dialog shows goes away when it closes; an exploded view applied with OK stays.
@@ -836,6 +1348,8 @@ mod tests {
                     study: None,
                     steps: "10".into(),
                     tracks: vec![],
+                    configs: vec![],
+                    params: vec![],
                     step: 0.0,
                     playing: false,
                     looping: true,
@@ -844,15 +1358,74 @@ mod tests {
                     saved,
                     error: None,
                     analysis: Box::default(),
+                    preview: Box::default(),
                 }
             } else {
-                Mo::Explode { name: "E".into(), scale: 1.0, shown: None, saved, error: None }
+                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, error: None }
             };
             let mut d = Dialog::new(Kind::Motion(mo), vec![]);
             closed(&mut app, &mut d, applied);
             assert_eq!(app.session.pending_moves == shown, kept, "{kind} {applied}");
             app.session.pending_moves = before.clone();
         }
+    }
+
+    fn add_explode_parts(app: &mut SolveApp) -> [u64; 2] {
+        [("Left", 0), ("Right", 30)].map(|(name, x)| {
+            let added = app.run("component.create", json!({"name": name})).unwrap();
+            app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+            app.run("component.activate", json!({"component": "root"})).unwrap();
+            added["occurrence"].as_u64().unwrap()
+        })
+    }
+
+    #[test]
+    fn exploded_view_slider_reuses_the_prepared_layout() {
+        let mut h = crate::scenario::Harness::new();
+        let [left, right] = add_explode_parts(&mut h.app);
+        let view = h.app.run("explode.create", json!({"moves": [{"occurrence": "Right", "translate": [0, 20, 0]}]})).unwrap();
+        h.app.start("explode.create");
+        assert!(h.app.dialog.is_some());
+        // A programmatic view change before the dialog draws its first preview.
+        h.app.session.execute("explode.show", &json!({"view": view["view"]})).unwrap();
+        let pending = h.app.session.pending_moves.clone();
+        let prepared = |app: &SolveApp| {
+            let Kind::Motion(Mo::Explode { preview: Some(preview), .. }) = &app.dialog.as_ref().unwrap().kind else {
+                panic!("the prepared explode preview");
+            };
+            std::ptr::from_ref(preview.as_ref())
+        };
+        h.frame();
+        let initial = prepared(&h.app);
+        let Kind::Motion(Mo::Explode { scale, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the explode dialog") };
+        *scale = 0.5;
+        h.frame();
+        assert_eq!(prepared(&h.app), initial);
+        // The centres are 30 mm apart, so each half-scale move has length 7.5 mm.
+        for (id, dx) in [(left, -7.5), (right, 7.5)] {
+            let transform = h.app.session.pending_moves[&id];
+            assert_eq!([transform[3][0], transform[3][1]], [dx, 0.0]);
+        }
+        crate::dialogs::cancel(&mut h.app);
+        assert_eq!(h.app.session.pending_moves, pending);
+    }
+
+    #[test]
+    fn exploded_view_slider_checks_both_commands_and_retries_when_the_scale_changes() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        add_explode_parts(app);
+        app.session.set_command_check(Some(Arc::new(|id, _, _| if id == "explode.show" { Err("temporary refusal".into()) } else { Ok(()) })));
+        let (mut preview, mut saved, mut error) = (None, None, None);
+        preview_explode(app, 1.0, &mut preview, &mut saved, &mut error);
+        assert_eq!(error.as_deref(), Some("temporary refusal"));
+
+        app.session.set_command_check(None);
+        preview_explode(app, 1.0, &mut preview, &mut saved, &mut error);
+        assert!(error.is_some() && app.session.pending_moves.is_empty());
+        preview_explode(app, 0.5, &mut preview, &mut saved, &mut error);
+        assert!(error.is_none());
+        assert_eq!(app.session.pending_moves.len(), 2);
     }
 
     #[test]
@@ -871,27 +1444,17 @@ mod tests {
         assert_eq!(cell_value("param:width", "90 mm"), json!("90 mm"));
     }
 
-    fn click_rule_button(h: &mut crate::scenario::Harness, name: &str) {
-        // The table header also contains this name. Its TextRun may be emitted
-        // after the popup, so select the actual choice rather than matching text.
-        let bounds = h
-            .output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
-            .nodes
-            .iter()
-            .rev()
-            .find_map(|(_, n)| {
-                (n.role() == egui::accesskit::Role::Button && !n.is_disabled() && n.label() == Some(name)).then(|| n.bounds()).flatten()
-            })
-            .expect("rule button");
-        h.step(&json!({"click": [(bounds.x0 + bounds.x1) / 2.0, (bounds.y0 + bounds.y1) / 2.0]})).unwrap();
+    fn select_rule_parameter(h: &mut crate::scenario::Harness, name: &str) {
+        h.step(&json!({"click":{"handle":format!("dialog:Parameter:{name}")}})).unwrap();
+        assert!(h.widget("Choose…").is_none(), "parameter choice should close and update the dropdown");
     }
 
-    fn select_rule_parameter(h: &mut crate::scenario::Harness, name: &str) {
-        click_rule_button(h, name);
-        assert!(h.widget("Choose…").is_none(), "parameter choice should close and update the dropdown");
+    fn assert_preview_parameter(h: &crate::scenario::Harness, name: &str, value: &str) {
+        let cell = crate::scenario::handle_at(&format!("config:preview:param:{name}")).unwrap();
+        assert!(
+            h.widgets(value).iter().any(|at| egui::pos2(at[0] as f32, at[1] as f32).distance(cell) < 1.0),
+            "preview of {name} should show {value}"
+        );
     }
 
     // Kit rows publish identities independently of translated text. Long forms scroll through
@@ -902,7 +1465,7 @@ mod tests {
         for _ in 0..24 {
             let header = crate::scenario::rect_of("dialog:header").unwrap();
             let footer = crate::scenario::rect_of("dialog:footer").unwrap();
-            let at = crate::scenario::handle_at(handle);
+            let at = crate::scenario::handle_at(handle).or_else(|| crate::scenario::rect_of(handle).map(|rect| rect.center()));
             if handle.starts_with("config:activate:") && at.is_none() {
                 h.call("ui.scroll", json!({"x":header.left()+Tokens::get().space_6,"y":(header.bottom()+footer.top())*0.5,"delta":160.0}));
                 h.frames(6);
@@ -938,6 +1501,7 @@ mod tests {
                 Some("Preview Row") => Some("config:preview_row"),
                 Some("Apply") => Some("config:activate:Default"),
                 Some("Drive parameter") => Some("dialog:Then"),
+                Some("Choose…") => Some("config:choice:effect_parameter"),
                 Some("Preview: Default") => Some("dialog:section:Preview: Default"),
                 _ => step
                     .get("click")
@@ -982,14 +1546,42 @@ mod tests {
             {"widget":"Preview Row"},{"widget":"Preview: Default"}
         ])).unwrap();
         reveal_config_handle(&mut h, "config:preview:param:length");
-        assert!(h.widget("length = 20 mm").is_some());
+        assert_preview_parameter(&h, "length", "20 mm");
         assert_eq!(h.app.session.doc.param("length").unwrap().expr, "40 mm");
         click_config_handle(&mut h, "config:rule:last:up");
         click_config_handle(&mut h, "config:preview_row");
         assert_eq!(h.app.session.doc.configs.rules[0].id, "last");
         reveal_config_handle(&mut h, "config:preview:param:length");
-        assert!(h.widget("length = 10").is_some());
+        assert_preview_parameter(&h, "length", "10");
         assert_eq!(h.app.session.doc.param("length").unwrap().expr, "40 mm");
+    }
+
+    #[test]
+    fn configuration_rule_tables_keep_actions_and_preview_bands_at_small_widths() {
+        for width in [1280, 720] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":width,"height":720}));
+            h.run(&json!([
+                {"call":"engine.execute","params":{"command":"parameters.change","params":{"name":"length","expression":"40 mm"}}},
+                {"call":"engine.execute","params":{"command":"config.configure","params":{"params":["length"]}}},
+                {"call":"engine.execute","params":{"command":"config.rule","params":{"rule":{"id":"drive","name":"Drive length","condition":{"type":"always"},"effect":{"type":"drive_parameter","parameter":"length","expression":"20 mm"}}}}},
+                {"start":"config.table"}
+            ])).unwrap();
+            click_config_handle(&mut h, "config:rule:drive:enabled");
+            assert!(!h.app.session.doc.configs.rules[0].enabled);
+            click_config_handle(&mut h, "config:rule:drive:enabled");
+            assert!(h.app.session.doc.configs.rules[0].enabled);
+            let before = h.app.session.doc.clone();
+            configuration_steps(&mut h, &json!([{"widget":"Preview Row"},{"widget":"Preview: Default"}])).unwrap();
+            reveal_config_handle(&mut h, "config:preview:param:length");
+            assert_preview_parameter(&h, "length", "20 mm");
+            assert!(h.widget("Matched").is_some());
+            click_config_handle(&mut h, "dialog:table:configuration_preview:group:parameters");
+            assert!(crate::scenario::handle_at("config:preview:param:length").is_none());
+            click_config_handle(&mut h, "dialog:table:configuration_preview:group:parameters");
+            assert!(crate::scenario::handle_at("config:preview:param:length").is_some());
+            assert_eq!(h.app.session.doc, before, "preview and its section bands leave the design unchanged");
+        }
     }
 
     #[test]
@@ -1067,7 +1659,7 @@ mod tests {
             }
             h.run(&json!([
                 {"call":"engine.execute","params":{"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"Block"}}},
-                {"start":"config.table"}, {"widget":"Add Column"}
+                {"start":"config.table"}, {"widget":"Add column"}
             ]))
             .unwrap();
             if component {
@@ -1102,7 +1694,7 @@ mod tests {
             {"call":"engine.execute","params":{"command":"sketch.circle.center","params":{"center":[0,0],"radius":9.999,"id":"inner"}}},
             {"call":"engine.execute","params":{"command":"sketch.finish","params":{}}},
             {"call":"engine.execute","params":{"command":"solid.extrude","params":{"distance":10,"profiles":[{"point":[9.9995,0]}],"body_name":"Ring"}}},
-            {"start":"config.table"},{"widget":"Add Column"},{"widget":"Face Appearance"},{"widget":"Faces on Ring"}
+            {"start":"config.table"},{"widget":"Add column"},{"widget":"Face Appearance"},{"widget":"Faces on Ring"}
         ]))
         .unwrap();
         assert!(h.widget("side:outer").is_some());
@@ -1170,7 +1762,7 @@ mod tests {
                 ]))
                 .unwrap();
             harness.frames(4);
-            for label in ["Configuration", "Active", "Apply", "Add configuration", "Add Column"] {
+            for label in ["Configuration", "Active", "Apply", "Add configuration", "Add column"] {
                 assert_single_line(&harness, label);
             }
             crate::scenario::check(&mut harness, &json!({"windows_fit":{"max_width":Tokens::get().form_card_width * 3.0}})).unwrap();
@@ -1201,14 +1793,15 @@ mod tests {
     }
 
     /// Export Animation saves the study the dialog shows (its keys need not be saved) as a GIF,
-    /// also when the name is typed without `.gif`, and the design keeps no study.
+    /// also when the name is typed without `.gif`, and the design keeps no study. The GIF plays
+    /// at the dialog's rate: its 5 frames (steps 0 to 4) last 5/24 s, in hundredths.
     #[test]
     fn export_animation_saves_the_dialogs_study_as_a_gif() {
         // Drawn as the CLI draws (the headless device), as scenario shots are.
         #[cfg(not(target_arch = "wasm32"))]
         if solidcraft_engine::capture::installed().is_none() {
             solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
-                let (rgba, renderer) = solidcraft_gpu::capture::headless_rgba(scene, cam, w, h)?;
+                let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
                 Ok(solidcraft_engine::capture::Picture { rgba, renderer })
             }));
         }
@@ -1227,10 +1820,18 @@ mod tests {
         };
         *name = "Swing".into();
         *steps = "4".into();
-        *tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (4, "90 deg".into())] }];
+        *tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: h.app.session.doc.assembly.joints[0].id,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (4, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
-            assert_eq!((name, extensions), ("Swing.gif", &["gif"][..]));
+            assert_eq!((name, extensions), ("Swing.gif", &["gif", "apng"][..]));
             Box::pin(std::future::ready(Some(dir.join("swing").to_string_lossy().into_owned())))
         }));
         h.frames(2);
@@ -1239,6 +1840,19 @@ mod tests {
         let gif = std::fs::read(h.dir.join("swing.gif")).unwrap();
         assert!(gif.starts_with(b"GIF89a"), "{:?}", h.app.status);
         assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
+        // Each frame's delay, from its graphic control block (after the 256-colour table).
+        let (mut at, mut delays) = (13 + 768, Vec::new());
+        while gif[at] != 0x3B {
+            if gif[at] == 0x21 && gif[at + 1] == 0xF9 {
+                delays.push(u16::from_le_bytes([gif[at + 4], gif[at + 5]]));
+            }
+            at += if gif[at] == 0x2C { 11 } else { 2 };
+            while gif[at] != 0 {
+                at += usize::from(gif[at]) + 1;
+            }
+            at += 1;
+        }
+        assert_eq!(delays, [4, 4, 5, 4, 4], "24 frames a second");
         assert!(h.app.session.doc.assembly.studies.is_empty(), "exporting saves no study");
     }
 
@@ -1255,12 +1869,375 @@ mod tests {
             &json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
         )
         .unwrap();
-        let tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (30, "90 deg".into())] }];
-        let p = study_params(&s, "Study1", None, "60", &tracks).unwrap();
+        let tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: s.doc.assembly.joints[0].id,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (30, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        let p = study_params(&s, "Study1", None, "60", &tracks, &[], &[]).unwrap();
         assert_eq!(p["steps"], 60);
         assert_eq!(p["keys"][0]["joint"], s.doc.assembly.joints[0].id);
         assert_eq!(p["keys"][0]["points"], json!([[0, "0 deg"], [30, "90 deg"]]));
-        assert!(study_params(&s, "S", None, "x", &tracks).is_err());
-        assert!(study_params(&s, "S", None, "10", &[]).is_err());
+        assert!(study_params(&s, "S", None, "x", &tracks, &[], &[]).is_err());
+        assert!(study_params(&s, "S", None, "10", &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn deleting_earlier_joints_keeps_active_and_parked_study_keys_on_their_joint() {
+        let mut h = crate::scenario::Harness::new();
+        for (pair, kind) in [("First", "revolute"), ("Rail", "slider"), ("Hinge", "revolute")] {
+            for (end, x) in [("A", 0), ("B", 30)] {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                h.app.run("component.create", json!({"name": format!("{pair}{end}")})).unwrap();
+                h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+            }
+            h.app
+                .run(
+                    "joint.create",
+                    json!({"name":pair,"type":kind,
+                "a":{"occurrence":format!("{pair}A:1"),"face":[10,10,10]},
+                "b":{"occurrence":format!("{pair}B:1"),"face":[40,10,0]}}),
+                )
+                .unwrap();
+        }
+        let rail = h.app.session.doc.assembly.joints[1].id;
+        let hinge = h.app.session.doc.assembly.joints[2].id;
+        h.app.start("motion.study");
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no editor") };
+        let mut track = Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: rail,
+            index: 0,
+            points: vec![(0, "12 mm".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        };
+        track.select_target(hinge, 0);
+        track.points.push((0, "30 deg".into()));
+        *tracks = vec![track];
+        h.app.run("joint.delete", json!({"joint":"First"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no editor") };
+        assert_eq!(study_params(&h.app.session, "Test", None, "20", tracks, &[], &[]).unwrap()["keys"][0]["joint"], hinge);
+        assert_eq!(tracks[0].length_fields(&h.app.session.doc).into_iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["12 mm"]);
+        tracks[0].select_target(rail, 0);
+        assert_eq!(tracks[0].points[0].1, "12 mm");
+        h.app.run("joint.delete", json!({"joint":"Rail"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no editor") };
+        assert_eq!(tracks[0].joint, rail);
+        assert!(study_params(&h.app.session, "Test", None, "20", tracks, &[], &[]).is_err());
+        tracks[0].select_target(hinge, 0);
+        assert_eq!(tracks[0].points[0].1, "30 deg");
+        assert_eq!(study_params(&h.app.session, "Test", None, "20", tracks, &[], &[]).unwrap()["keys"][0]["joint"], hinge);
+    }
+
+    #[test]
+    fn study_tracks_keeps_parametric_expressions_through_round_trip() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            s.execute("component.create", &json!({ "name": name })).unwrap();
+            s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        s.execute("parameters.add", &json!({"name": "stroke", "expression": "15 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name": "swing", "expression": "45 deg"})).unwrap();
+        s.execute(
+            "joint.create",
+            &json!({"type": "cylindrical", "name": "Cyl", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+        s.execute(
+            "motion.study",
+            &json!({
+                "name": "Parametric",
+                "steps": 20,
+                "keys": [
+                    {"joint": "Cyl", "index": 0, "points": [[0, 0], [20, "swing"]]},
+                    {"joint": "Cyl", "index": 1, "points": [[0, 0], [20, "stroke"]]}
+                ]
+            }),
+        )
+        .unwrap();
+        let (id, name, steps, tracks) = study_tracks(&s, "Parametric", false).unwrap();
+        assert_eq!(tracks[0].points[1].1, "swing");
+        assert_eq!(tracks[1].points[1].1, "stroke");
+        let p = study_params(&s, &name, Some(&id.to_string()), &steps, &tracks, &[], &[]).unwrap();
+        s.execute("motion.study", &p).unwrap();
+        s.execute("parameters.change", &json!({"name": "swing", "expression": "90 deg"})).unwrap();
+        s.execute("parameters.change", &json!({"name": "stroke", "expression": "30 mm"})).unwrap();
+        let listed = s.execute("motion.list", &json!({})).unwrap();
+        assert_eq!(listed["studies"][0]["keys"][0]["points"][1][1], json!(90.0));
+        assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "swing"]));
+        assert_eq!(listed["studies"][0]["keys"][1]["points"][1][1], json!(30.0));
+        assert_eq!(listed["studies"][0]["keys"][1]["expressions"], json!([null, "stroke"]));
+    }
+
+    #[test]
+    fn track_cards_keep_their_keys_and_disclosures_after_removal() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1900}));
+        h.app.home.open = false;
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+        }
+        h.app
+            .run(
+                "joint.create",
+                json!({"type":"cylindrical","name":"Spindle","a":{"occurrence":"A:1","face":[10,10,10]},"b":{"occurrence":"B:1","face":[40,10,0]}}),
+            )
+            .unwrap();
+        h.app.run("motion.study",json!({"name":"Feed stroke","steps":40,"keys":[{"joint":"Spindle","index":0,"points":[[0,0],[20,45],[40,90]]},{"joint":"Spindle","index":1,"points":[[0,0],[20,12],[40,24]]}]})).unwrap();
+        h.app.start("motion.study");
+        let Kind::Motion(mo) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        preset(&h.app.session, mo, &json!({"study":"Feed stroke"})).unwrap();
+        let Mo::MotionStudy { step, .. } = mo else { panic!() };
+        *step = 20.;
+        h.frames(3);
+        if let Some(path) = std::env::var_os("SOLIDCRAFT_MOTION_TRACK_CARDS_EVIDENCE") {
+            crate::test_support::capture_tool_panel(&mut h.app, path);
+            h.frames(2);
+        }
+        let Kind::Motion(Mo::MotionStudy { tracks, .. }) = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+        let first = tracks[0].card.key("motion_track");
+        // Close both cards. Header deletion must act on the first track while its editor is folded.
+        h.step(&json!({"click":{"handle":"dialog:card_header:Track 2"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:card_header:Track 1"}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:reference:{first}/delete")}})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!() };
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].index, 1);
+        assert_eq!(study_params(&h.app.session, "Test", None, "40", tracks, &[], &[]).unwrap()["keys"][0]["points"][1][1], "12 mm");
+        assert!(h.widget("Value").is_none(), "the remaining track stays collapsed");
+        h.step(&json!({"click":{"handle":"dialog:card_header:Track 1"}})).unwrap();
+        h.frames(1);
+        assert!(h.widget("Value").is_some());
+    }
+
+    #[test]
+    fn motion_study_preview_refreshes_when_referenced_parameter_changes() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let a_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("A:")).unwrap().id;
+        let b_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("B:")).unwrap().id;
+        h.app.run("occurrence.ground", json!({"occurrence": a_id, "grounded": true})).unwrap();
+        h.app.run("parameters.add", json!({"name": "stroke", "expression": "20 mm"})).unwrap();
+        h.app.run("joint.create", json!({"type": "slider", "name": "Rail", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}})).unwrap();
+        h.app.run("motion.study", json!({"name": "Drive", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]})).unwrap();
+
+        h.app.start("motion.study");
+        {
+            let k = &mut h.app.dialog.as_mut().unwrap().kind;
+            let Kind::Motion(mo) = k else { panic!("no Motion Study dialog") };
+            preset(&h.app.session, mo, &json!({"study": "Drive"})).unwrap();
+            let Mo::MotionStudy { step, .. } = mo else { panic!("no Motion Study dialog") };
+            *step = 10.0;
+        }
+        h.frame();
+        let base_x = h.app.session.doc.occurrences.iter().find(|o| o.id == b_id).unwrap().transform[3][0];
+        let move_x = |h: &crate::scenario::Harness| h.app.session.pending_moves.get(&b_id).map(|m| m[3][0] - base_x).unwrap_or(f64::NAN);
+        assert!((move_x(&h) - 20.0).abs() < 1e-6, "expected 20 mm preview delta, got {}", move_x(&h));
+
+        // Repeated frame with unchanged inputs/design does not recompute the preview.
+        let rev_idle = h.app.session.revision;
+        h.frame();
+        assert_eq!(h.app.session.revision, rev_idle);
+
+        // Changing the referenced parameter refreshes the open dialog preview immediately.
+        h.app.run("parameters.change", json!({"name": "stroke", "expression": "35 mm"})).unwrap();
+        h.frame();
+        assert!((move_x(&h) - 35.0).abs() < 1e-6, "expected refreshed 35 mm preview delta, got {}", move_x(&h));
+
+        let rev_after = h.app.session.revision;
+        h.frame();
+        assert_eq!(h.app.session.revision, rev_after);
+    }
+    #[test]
+    fn track_targets_keep_independent_keys_and_easing() {
+        let mut track = Track {
+            card: Default::default(),
+            joint: 0,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (10, "90 deg".into())],
+            easings: vec![solidcraft_engine::doc::motion::StudyEasing::EaseIn],
+            curves: vec![Some("t * 90 deg".into())],
+            drafts: BTreeMap::new(),
+        };
+        let angular = track.clone();
+        track.select_target(0, 1);
+        assert!(track.points.is_empty() && track.easings.is_empty() && track.curves.is_empty());
+        track.insert_point(10, "6 mm".into());
+        track.select_target(0, 0);
+        assert_eq!((&track.points, &track.easings, &track.curves), (&angular.points, &angular.easings, &angular.curves));
+        track.select_target(0, 1);
+        assert_eq!(track.points, [(10, "6 mm".into())]);
+    }
+
+    #[test]
+    fn track_insert_and_remove_point_keep_segment_easings_and_curves_aligned() {
+        use solidcraft_engine::doc::motion::StudyEasing;
+        let mut tr = Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: 0,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (10, "30 deg".into()), (20, "60 deg".into())],
+            easings: vec![StudyEasing::EaseIn, StudyEasing::Step],
+            curves: vec![None, Some("30 deg + t * 30 deg".into())],
+        };
+        // Inserting in segment 0 shifts segment 1 (`Step`, formula) to index 2.
+        tr.insert_point(5, "15 deg".into());
+        assert_eq!(tr.points.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![0, 5, 10, 20]);
+        assert_eq!(tr.easings, vec![StudyEasing::EaseIn, StudyEasing::EaseIn, StudyEasing::Step]);
+        assert_eq!(tr.curves, vec![None, None, Some("30 deg + t * 30 deg".into())]);
+
+        // Inserting before first key prepends a linear segment, keeping subsequent segments intact.
+        tr.insert_point(0, "dup".into()); // existing step: no-op
+        assert_eq!(tr.points.len(), 4);
+        let mut tr_head = tr.clone();
+        let shifted_points: Vec<(u32, String)> = tr_head.points.into_iter().map(|(s, v)| (s + 2, v)).collect();
+        tr_head.points = shifted_points;
+        tr_head.insert_point(0, "-5 deg".into());
+        assert_eq!(tr_head.easings, vec![StudyEasing::Linear, StudyEasing::EaseIn, StudyEasing::EaseIn, StudyEasing::Step]);
+        assert_eq!(tr_head.curves, vec![None, None, None, Some("30 deg + t * 30 deg".into())]);
+
+        // Appending past last key appends a linear segment at the end.
+        tr.insert_point(30, "90 deg".into());
+        assert_eq!(tr.easings, vec![StudyEasing::EaseIn, StudyEasing::EaseIn, StudyEasing::Step, StudyEasing::Linear]);
+        assert_eq!(tr.curves, vec![None, None, Some("30 deg + t * 30 deg".into()), None]);
+
+        // Removing step 5 merges the first half and brings segment 2 (`Step`, formula) back to index 1.
+        tr.remove_point(5);
+        assert_eq!(tr.easings, vec![StudyEasing::EaseIn, StudyEasing::Step, StudyEasing::Linear]);
+        assert_eq!(tr.curves, vec![None, Some("30 deg + t * 30 deg".into()), None]);
+
+        // Removing the first point drops segment 0; removing trailing points down to 1 clears metadata.
+        tr.remove_point(0);
+        assert_eq!(tr.easings, vec![StudyEasing::Step, StudyEasing::Linear]);
+        assert_eq!(tr.curves, vec![Some("30 deg + t * 30 deg".into()), None]);
+        tr.remove_point(30);
+        assert_eq!(tr.easings, vec![StudyEasing::Step]);
+        assert_eq!(tr.curves, vec![Some("30 deg + t * 30 deg".into())]);
+        tr.remove_point(10);
+        assert!(tr.easings.is_empty() && tr.curves.is_empty());
+    }
+
+    #[test]
+    fn motion_study_preview_swaps_config_geometry_and_restores_on_close() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "span", "expression": "50 mm"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Frame"})).unwrap();
+        h.app.run("solid.box", json!({"length": "span", "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let extra = h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 20, 0]})).unwrap();
+        let extra_id = extra["feature"].as_u64().unwrap();
+        let extra_name = h.app.session.doc.features.iter().find(|f| f.id == extra_id).unwrap().name.clone();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let frame_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("Frame:")).unwrap().id;
+        h.app.run("occurrence.ground", json!({"occurrence": frame_id, "grounded": true})).unwrap();
+        h.app
+            .run(
+                "joint.create",
+                json!({
+                    "type": "revolute",
+                    "name": "Hinge",
+                    "a": {"occurrence": "Frame:1", "face": [5, 5, 10]},
+                    "b": {"occurrence": "Arm:1", "face": [5, 5, 10]}
+                }),
+            )
+            .unwrap();
+
+        // Configure two rows with distinct frame sizes and suppressed feature visibility.
+        h.app.run("config.configure", json!({"params": ["span"], "features": [&extra_name]})).unwrap();
+        let suppress_key = format!("suppress:{extra_name}");
+        h.app.run("config.row", json!({"name": "Large", "values": {"param:span": "50 mm", &suppress_key: false}})).unwrap();
+        h.app.run("config.row", json!({"name": "Small", "values": {"param:span": "20 mm", &suppress_key: true}})).unwrap();
+        h.app.run("config.activate", json!({"row": "Large"})).unwrap();
+
+        h.app
+            .run(
+                "motion.study",
+                json!({
+                    "name": "Resize",
+                    "steps": 50,
+                    "keys": [{"joint": "Hinge", "points": [[0, 0], [50, 90]]}],
+                    "configs": [{"step": 0, "config": "Small"}, {"step": 50, "config": "Large"}]
+                }),
+            )
+            .unwrap();
+
+        let world_bounds = |app: &SolveApp| {
+            let w = crate::open_meshing::shown_world(app);
+            let max_x = w.bodies.iter().filter_map(|b| b.body.exact_bounds().ok()).map(|b3| b3.max.x).fold(f64::NEG_INFINITY, f64::max);
+            (w.bodies.len(), max_x)
+        };
+        let (live_count, live_max_x) = world_bounds(&h.app);
+        assert_eq!(live_count, 3);
+        assert!((live_max_x - 50.0).abs() < 1e-6, "live doc should be Large (50 mm), got {live_max_x}");
+
+        h.app.start("motion.study");
+        {
+            let k = &mut h.app.dialog.as_mut().unwrap().kind;
+            let Kind::Motion(mo) = k else { panic!("no Motion Study dialog") };
+            preset(&h.app.session, mo, &json!({"study": "Resize"})).unwrap();
+        }
+        h.frame();
+
+        // Step 0 previews Small: 20 mm body mesh and suppressed extra body without mutating live doc.
+        let (small_count, small_max_x) = world_bounds(&h.app);
+        assert_eq!(small_count, 2, "Small config suppresses Extra body");
+        assert!((small_max_x - 20.0).abs() < 1e-6, "expected 20 mm Small preview, got {small_max_x}");
+        assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Large"));
+        assert!(h.app.session.pending_moves.is_empty());
+
+        // Step 50 swaps back to Large geometry and unsuppresses Extra body.
+        {
+            let Kind::Motion(Mo::MotionStudy { step, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else {
+                panic!("no Motion Study dialog");
+            };
+            *step = 50.0;
+        }
+        h.frame();
+        let (large_count, large_max_x) = world_bounds(&h.app);
+        assert_eq!(large_count, 3, "Large config unsuppresses Extra body");
+        assert!((large_max_x - 50.0).abs() < 1e-6, "expected 50 mm Large preview, got {large_max_x}");
+
+        // Scrubbing back to step 0 hits the Small cache cleanly.
+        {
+            let Kind::Motion(Mo::MotionStudy { step, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else {
+                panic!("no Motion Study dialog");
+            };
+            *step = 0.0;
+        }
+        h.frame();
+        assert_eq!(world_bounds(&h.app).0, 2);
+        let Kind::Motion(Mo::MotionStudy { preview, .. }) = &h.app.dialog.as_ref().unwrap().kind else {
+            panic!("no Motion Study dialog");
+        };
+        assert_eq!(preview.states.len(), 2, "expected cached Small and Large states");
+
+        // Closing restores live viewport world and clears preview state.
+        crate::dialogs::cancel(&mut h.app);
+        assert!(preview_world(&h.app).is_none());
+        assert!(preview_doc(&h.app).is_none());
+        let (restored_count, restored_max_x) = world_bounds(&h.app);
+        assert_eq!(restored_count, 3);
+        assert!((restored_max_x - 50.0).abs() < 1e-6);
     }
 }

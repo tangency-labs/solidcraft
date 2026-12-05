@@ -42,6 +42,33 @@ fn boss_from_a_face_pick() {
     assert_eq!(c[0].1["params"]["direction"], json!([0.0, 0.0, 1.0]));
 }
 
+/// Paint the same host used when the tool is opened from the application ribbon.
+#[test]
+fn boss_panel_shows_its_fields_and_shared_actions() {
+    let mut app = app_with(&[("solid.box", json!({"length":60,"width":60,"height":3}))]);
+    app.session.selection = face_sel(&app.session, Vec3::new(30.0, 30.0, 3.0)).into_iter().collect();
+    app.start("plastic.boss");
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+    let mut textures = Default::default();
+    let mut output = None;
+    for _ in 0..5 {
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        frame.textures_delta.clear();
+        output = Some(frame);
+    }
+    let frame = output.unwrap();
+    let panel = app.viewport.dialog_rect.expect("open desktop panel");
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_BOSS_PANEL_EVIDENCE") {
+        crate::ui_kit::test_raster(&ctx, frame.shapes.clone(), frame.pixels_per_point, panel.expand(5.0), &textures).save(path).unwrap();
+    }
+    let labels: Vec<_> = crate::test_support::text_shapes(&frame).map(|shape| shape.galley.text()).collect();
+    for label in ["Height", "Cancel", "OK"] {
+        assert!(labels.contains(&solidcraft_ui_text::tr_label(label)), "{labels:?}");
+    }
+}
+
 /// A snap fit's catch points across the face; a groove takes its clearance; rests can be round
 /// or rectangular.
 #[test]
@@ -77,10 +104,57 @@ fn snap_lip_rest() {
     app.start("plastic.rest");
     let mut d = app.dialog.clone().unwrap();
     assert!(apply_commands(&app, &d).unwrap()[0].1.get("length").is_none(), "round");
-    if let Kind::Plastic(Pl::Rest { round, .. }) = &mut d.kind {
+    if let Kind::Plastic(Pl::Rest { round, diameter, width, .. }) = &mut d.kind {
+        *diameter = "8 mm".into();
+        *width = "17 mm".into();
         *round = false;
     }
-    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["length"], "15 mm");
+    let rectangular = &apply_commands(&app, &d).unwrap()[0].1;
+    assert_eq!(rectangular["length"], "15 mm");
+    assert_eq!(rectangular["width"], "17 mm");
+    if let Kind::Plastic(Pl::Rest { round, .. }) = &mut d.kind {
+        *round = true;
+    }
+    let circular = &apply_commands(&app, &d).unwrap()[0].1;
+    assert!(circular.get("length").is_none());
+    assert_eq!(circular["width"], "8 mm");
+}
+
+#[test]
+fn plastic_rule_literal_display_uses_document_units_and_keeps_expressions() {
+    let mut doc = solidcraft_engine::doc::Document::default();
+    for (units, source, shown) in [
+        ("mm", "0.1 in", "2.54 mm"),
+        ("mm", "0.14 in", "3.556 mm"),
+        ("mm", "0.05 in", "1.27 mm"),
+        ("in", "25.4 mm", "1 in"),
+        ("in", "25.4", "1 in"),
+        ("in", "2 * 1 mm", "2 * 1 mm"),
+    ] {
+        doc.units = units.into();
+        assert_eq!(rule_length_display(&doc, source), shown);
+    }
+    doc.units = "mm".into();
+    let original = "0.1 in";
+    let shown = rule_length_display(&doc, original);
+    assert_eq!(doc.eval(original, ValueKind::Length).unwrap(), doc.eval(&shown, ValueKind::Length).unwrap());
+}
+
+#[test]
+fn plastic_rule_literal_display_does_not_round_editable_values() {
+    let mut doc = solidcraft_engine::doc::Document::default();
+    for unit in ["mm", "in"] {
+        doc.units = unit.into();
+        for number in ["0.123456789012345", "0.00000000000000000012"] {
+            let original = format!("{number} {unit}");
+            let shown = rule_length_display(&doc, &original);
+            let (digits, suffix) = shown.split_once(' ').unwrap();
+            let edited = format!("{digits}0 {suffix}");
+            let expected = doc.eval(&original, ValueKind::Length).unwrap();
+            assert_eq!(doc.eval(&shown, ValueKind::Length).unwrap(), expected, "{shown}");
+            assert_eq!(doc.eval(&edited, ValueKind::Length).unwrap(), expected, "{edited}");
+        }
+    }
 }
 
 /// The rule manager edits a library rule into the design; Assign gives bodies a rule.
@@ -198,7 +272,8 @@ fn inch_plastic_rule_edit_preserves_material_angles_and_stored_lengths() {
 /// face", …) are in the user's language: each has a message.
 #[test]
 fn optional_field_hints_have_messages() {
-    let ja = crate::i18n::Locale::for_language("ja");
+    crate::i18n::install();
+    let ja = solidcraft_ui_text::Locale::for_language("ja");
     for hint in ["no hole", "to the face", "from the rule", "none", "at the face", "solid"] {
         assert_ne!(ja.label(hint), hint, "`{hint}` has a Japanese message");
     }

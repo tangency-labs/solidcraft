@@ -1,6 +1,7 @@
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::{
     FeatureKind,
     config::{Column, FaceCertificate},
@@ -76,7 +77,17 @@ fn imported(session: &mut Session, step: String, name: &str) -> u64 {
     let owner = session.active_component;
     let id = session
         .doc_mut()
-        .add_feature(FeatureKind::Import { file: "fixture.step".into(), step: step.into(), components: vec![], skip: Vec::new() }, Some(name))
+        .add_feature(
+            FeatureKind::Import {
+                file: "fixture.step".into(),
+                step: step.into(),
+                components: vec![],
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            Some(name),
+        )
         .unwrap();
     let feature = session.doc_mut().feature_mut(id).unwrap();
     feature.body_names = vec![name.into()];
@@ -117,9 +128,14 @@ fn legacy_v9_imported_emboss_anchor_and_ordinary_face_paint_replay_without_renam
     // Saved before format 14, it keeps naming the pieces it makes in the kernel's shell order,
     // and numbering the pieces of its faces as that build did (#3902); saved before joins split
     // off pieces that touch only along an edge or at a point, it keeps them in
-    // one body.
-    let anchored =
-        solidcraft_doc::Feature { shell_piece_order: true, kernel_piece_order: true, touching: solidcraft_doc::Touching::OneBody, ..anchored };
+    // one body; saved before #21552, it orders its pieces by their least face name.
+    let anchored = solidcraft_doc::Feature {
+        shell_piece_order: true,
+        kernel_piece_order: true,
+        least_face_piece_order: true,
+        touching: solidcraft_doc::Touching::OneBody,
+        ..anchored
+    };
     assert_eq!(reopened.doc.feature(anchored.id).unwrap(), &anchored);
     // Names saved before format 14 open with the legacy mark; the sketch is held by its anchor,
     // not by its name.
@@ -288,4 +304,56 @@ fn certified_import_payload_binding_roundtrip_clone_and_replacement_refusal() {
     assert!(s.execute("config.activate", &json!({"row":"Painted"})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!(s.undo.len(), history);
+}
+
+#[test]
+fn imported_plate_keeps_decal_and_config_paint_after_hole_cut_join_and_split() {
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(60., 40., 10.)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&plate], "decal plate fixture").unwrap();
+    let mut s = Session::default();
+    imported(&mut s, step, "Plate");
+
+    // Place a decal and a configuration face paint on the imported top face.
+    run(&mut s, "canvas.decal", json!({"path": png(20, 10), "face": [20, 20, 10], "width": 10, "name": "Logo"}));
+    paint(&mut s, "Plate", json!([20, 20, 10]));
+    let corners = |s: &Session| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == "Logo").expect("Logo decal");
+        s.doc.canvas_corners(&vals, c, &s.model.state())
+    };
+    let before = corners(&s).expect("decal resolves on imported plate");
+    let assert_same_corners = |s: &Session, label: &str| {
+        let now = corners(s).unwrap_or_else(|e| panic!("decal lost after {label}: {e}"));
+        for (a, b) in before.iter().zip(&now) {
+            assert!(a.dist(*b) < 1e-9, "decal shifted after {label}: {before:?} vs {now:?}");
+        }
+    };
+
+    // 1. Drill a hole beside the decal on the same face (#25067).
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "diameter": 6, "depth": 10}));
+    assert_same_corners(&s, "hole");
+    run(&mut s, "config.activate", json!({"row": "Painted"}));
+    assert!(!s.doc.face_colors(s.model.state().body("Plate").unwrap()).is_empty(), "config paint kept after hole");
+
+    // 2. Join a boss onto the same face (beside the decal).
+    run(&mut s, "solid.box", json!({"corner": [40, 2, 10], "length": 10, "width": 10, "height": 5, "operation": "join", "participants": ["Plate"]}));
+    assert_same_corners(&s, "join");
+    run(&mut s, "config.activate", json!({"row": "Painted"}));
+    assert!(!s.doc.face_colors(s.model.state().body("Plate").unwrap()).is_empty(), "config paint kept after join");
+
+    // 3. Split off an end clear of the decal.
+    run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [54, 0, 0], "normal": [1, 0, 0]}}));
+    assert_same_corners(&s, "split");
+
+    // 4. Cutting away the entire top face must report the decal and config face as lost.
+    run(&mut s, "solid.box", json!({"corner": [-1, -1, 8], "length": 70, "width": 50, "height": 10, "operation": "cut"}));
+    assert!(corners(&s).is_err(), "decal must be lost once its imported face is milled away");
+    assert!(s.execute("config.activate", &json!({"row": "Painted"})).is_err());
 }

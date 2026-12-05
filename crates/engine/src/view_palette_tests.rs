@@ -2,8 +2,8 @@
 //! while `solidcraft-cli snapshot`, MCP screenshots and thumbnails keep [`Palette::DEFAULT`].
 
 use super::*;
-use serde_json::json;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource};
 
 /// #4214: the grid's fade is at full strength in the middle of the view, and gone before the
@@ -61,18 +61,6 @@ fn the_headless_grid_fades_out_with_the_distance() {
     let cut = (cam.half_height() * 3.0 / major).ceil() * major;
     let farthest = pieces.last().map(|(d, _)| *d).unwrap_or(0.0);
     assert!(farthest < cut, "the grid fades out at {farthest}, short of the cut at {cut}");
-}
-
-/// #4214: the grid's half size, the one the picture and the window share: the grid reaches as far
-/// on its plane as the view is wide, and further as the plane is seen at a slant.
-#[test]
-fn the_grid_reaches_further_as_its_plane_is_seen_at_a_slant() {
-    let major = grid_step(40.0).1;
-    let flat = grid_ext(40.0, major, 1.0);
-    assert_eq!(flat, (40.0 * 3.0 / major).ceil() * major, "seen face on, the grid reaches as far as the view is wide");
-    assert!(grid_ext(40.0, major, 0.5) > flat, "seen at a slant, the grid reaches further on its plane");
-    // A plane seen edge-on keeps a usable size.
-    assert!(grid_ext(40.0, major, 0.0).is_finite());
 }
 
 /// #9570: zooming through a switch of the grid's spacing used to swap the whole grid at once, so
@@ -205,6 +193,7 @@ fn the_grid_never_draws_two_levels_that_do_not_nest_at_once() {
 /// No colour here is one of [`colors`] or an appearance below, and each field has its own.
 const MARK: Palette = Palette {
     background: (Rgb(1, 2, 3), Rgb(4, 5, 6)),
+    background_middle: None,
     grid: Rgb(7, 8, 9),
     grid_major: Rgb(10, 11, 12),
     edge: Rgb(13, 14, 15),
@@ -218,11 +207,12 @@ const MARK: Palette = Palette {
     sketch_lost: Rgb(37, 38, 39),
     sketch_construction: Rgb(40, 41, 42),
     sketch_centerline: Rgb(43, 44, 45),
+    sketch_group: Rgb(67, 68, 69),
     axes: [Rgb(46, 47, 48), Rgb(49, 50, 51), Rgb(52, 53, 54)],
     cap: Rgb(55, 56, 57),
     hatch: [Rgb(61, 62, 63), Rgb(64, 65, 66)],
     isocurve: Rgb(58, 59, 60),
-    analysis: solidcraft_render::AnalysisColors {
+    analysis: solidcraft_color::AnalysisColors {
         draft: [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]],
         access: [[0.11, 0.12, 0.13], [0.14, 0.15, 0.16]],
         curvature: [[0.17, 0.18, 0.19], [0.21, 0.22, 0.23], [0.24, 0.25, 0.26]],
@@ -253,7 +243,7 @@ fn the_default_palette_is_the_colour_table() {
         (colors::SKETCH_PROJECTED, colors::SKETCH_LOST, colors::SKETCH_CONSTRUCTION, colors::SKETCH_CENTERLINE)
     );
     assert_eq!((p.axes, p.cap, p.isocurve), ([colors::AXIS_X, colors::AXIS_Y, colors::AXIS_Z], colors::SECTION_CAP, colors::ISOCURVE));
-    assert_eq!(p.analysis, solidcraft_render::AnalysisColors::DEFAULT);
+    assert_eq!(p.analysis, solidcraft_color::AnalysisColors::DEFAULT);
 }
 
 #[test]
@@ -315,6 +305,30 @@ fn each_sketch_state_takes_its_palette_colour() {
     );
 }
 
+/// A sketch group's curves and its axis take the group colour while the group is not fully
+/// constrained, the fully constrained colour once they are, and the finished sketch's colour
+/// outside the sketch; other curves keep theirs.
+#[test]
+fn a_groups_curves_take_the_group_colour_until_they_are_determined() {
+    let line = |sk: &mut Sketch, y: f64| sk.add_line(Vec2::new(0., y), Vec2::new(2., y), None, None, None).unwrap();
+    let mut sk = Sketch::new();
+    let member = line(&mut sk, 0.);
+    let plain = line(&mut sk, 3.);
+    let id = sk.curves[member].id.clone();
+    sk.make_group(&[id], solidcraft_sketch::GroupScale::Fixed, None, None).unwrap();
+    let axis = sk.curve_index(&sk.groups[0].axis).unwrap();
+    let colour = |active: bool, determined: bool, i: usize| {
+        let flags = vec![determined; sk.curves.len()];
+        let lines = sketch_lines_in(&sk, &Plane::XY, active, &flags, by_index, &MARK);
+        lines.iter().find(|(pts, _, _)| pts.first().is_some_and(|p| p.x == i as f64)).map(|(_, c, dashed)| (*c, *dashed))
+    };
+    assert_eq!(colour(true, false, member), Some((MARK.sketch_group, false)));
+    assert_eq!(colour(true, false, axis), Some((MARK.sketch_group, true)), "the axis is dashed in the group colour");
+    assert_eq!(colour(true, false, plain), Some((MARK.sketch, false)));
+    assert_eq!(colour(true, true, member), Some((MARK.sketch_fixed, false)));
+    assert_eq!(colour(false, false, member), Some((MARK.sketch_done, false)));
+}
+
 /// Every colour of a scene comes from its palette, except what the design says: a body's
 /// appearance (even one equal to the default grey) and a face's own colour.
 #[test]
@@ -336,14 +350,14 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
     // Isocurve Analysis on Plain's side face.
     s.execute("inspect.isocurve", &json!({"faces": [[45, 0, 5]], "count": 2})).unwrap();
     s.selection = vec![Sel::Body { name: "Picked".into() }];
-    s.section = Some((Vec3::new(0., 0., 5.), Vec3::Z));
+    s.section = vec![crate::SectionPlane { id: 1, origin: Vec3::new(0., 0., 5.), normal: Vec3::Z }];
     let cam = home_camera(&s).unwrap();
     let names: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
     let mesh = |sc: &Scene, name: &str| {
         names.iter().position(|n| n == name).and_then(|i| sc.meshes.get(i)).map(|m| (m.color, m.face_colors.clone())).unwrap()
     };
 
-    let marked = scene_with_palette(&s, &cam, s.section, world_curve_parts, &MARK).unwrap();
+    let marked = scene_with_palette(&s, &cam, &s.section, world_curve_parts, &MARK).unwrap();
     assert_eq!((marked.background, marked.cap), (Some(MARK.background), Some(MARK.cap)));
     let allowed = [
         MARK.grid,
@@ -360,6 +374,7 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
         MARK.sketch_lost,
         MARK.sketch_construction,
         MARK.sketch_centerline,
+        MARK.sketch_group,
         MARK.isocurve,
     ];
     let all_lines = || marked.grid.iter().chain(&marked.lines);
@@ -373,14 +388,14 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
     assert_eq!(mesh(&marked, "Picked").0, MARK.body_selected);
     let (plain, faces) = mesh(&marked, "Plain");
     assert_eq!(plain, MARK.body);
-    assert!(!faces.is_empty() && faces.iter().all(|(_, c)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
+    assert!(!faces.is_empty() && faces.iter().all(|(_, c, _)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
 
     // The default palette is the scene everyone else gets, line for line.
-    let default = scene_with_palette(&s, &cam, s.section, world_curve_parts, &Palette::DEFAULT).unwrap();
+    let default = scene_with_palette(&s, &cam, &s.section, world_curve_parts, &Palette::DEFAULT).unwrap();
     let plain_scene = scene(&s, &cam).unwrap();
     assert_eq!(
-        (default.background, default.cap, default.clip, default.radius),
-        (plain_scene.background, plain_scene.cap, plain_scene.clip, plain_scene.radius)
+        (default.background, default.cap, &default.clip, default.radius),
+        (plain_scene.background, plain_scene.cap, &plain_scene.clip, plain_scene.radius)
     );
     assert_eq!((default.lines.len(), default.grid.len()), (plain_scene.lines.len(), plain_scene.grid.len()));
     for (a, b) in default.lines.iter().zip(&plain_scene.lines).chain(default.grid.iter().zip(&plain_scene.grid)) {

@@ -11,7 +11,7 @@
 use egui::{Event, Key, Modifiers, MouseWheelUnit};
 
 fn enabled_id() -> egui::Id {
-    egui::Id::new("value_step_enabled")
+    egui::Id::unique("value_step_enabled")
 }
 
 /// Turn stepping on or off for this frame, from the preference (the app calls this every frame).
@@ -63,6 +63,26 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
     // The field was drawn with the old text this frame.
     ui.ctx().request_repaint();
     true
+}
+
+/// The wheel notches over a drag-or-type number field (the kit's `DragValue` fields: a length, an
+/// angle, a count, the section details' Offset) while it is being edited, signed, one per notch
+/// and ten with Shift. The field steps by that many arrow presses. The wheel is then this
+/// field's, so nothing under it scrolls or zooms. 0 with stepping off, the field without the
+/// keyboard, or the pointer off it.
+pub(crate) fn drag_notches(ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+    let wheel_key = id.with("value_step_wheel");
+    if !hovered {
+        ui.data_mut(|d| d.remove::<f32>(wheel_key));
+        return 0;
+    }
+    if !enabled(ui.ctx()) || !ui.memory(|m| m.has_focus(id)) {
+        return 0;
+    }
+    // Read the wheel before claiming it: the claim takes the events.
+    let tenths = wheel_tenths(ui, wheel_key);
+    crate::navigation::claim_wheel(ui.ctx());
+    tenths / 10
 }
 
 /// One step in tenths for these modifiers: 10 (one), 100 with Shift, 1 with Alt. `None` with Ctrl

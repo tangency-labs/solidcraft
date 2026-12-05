@@ -1,22 +1,24 @@
 //! Rest: the marker moves the pad, the ring turns a rectangular one in 5° steps, pulled onto the
 //! face's compass points when near one (Alt or Ctrl held: free), kept as the command's `along`.
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
-use super::{Spec, Turn, angle_of, circle, dir_at, len, pt, pulled, rect, vec3_of};
+use super::{PlaceSource, Spec, Turn, angle_of, circle, dir_at, len, pt, pulled, rect, vec3_of};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_plastic::Pl;
 
 pub(super) static SPEC: Spec = Spec {
     name: "rest",
-    serves: |d| matches!(d.kind, Kind::Plastic(Pl::Rest { .. })),
+    serves: |app, d| super::on(app) && matches!(d.kind, Kind::Plastic(Pl::Rest { .. })),
     snap_commands: &["plastic.rest"],
     move_tip: "Drag to move the rest across the model. It snaps to sketch points on the face.",
-    frame: crate::dialogs_plastic::handle_frame,
-    move_to: crate::dialogs_plastic::handle_move,
+    many: false,
+    place: PlaceSource::Input(0),
+    click: None,
     footprint,
-    turn: Some(Turn { tip: "Drag to turn the rest in 5° steps. Hold Alt or Ctrl to turn it freely.", reach, angle, set }),
+    freedom: super::anywhere,
+    turn: Some(Turn { tip: "Drag to turn the rest in 5° steps. Hold Alt or Ctrl to turn it freely.", reach, angle, set, readout: None }),
 };
 
 /// Rotation step without a modifier (degrees).
@@ -25,9 +27,9 @@ const STEP_DEG: f64 = 5.0;
 /// The pad's footprint: a circle of the diameter, or the rectangle of the length along `along`
 /// and the width across it.
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
-    let Kind::Plastic(Pl::Rest { round, width, length, .. }) = &d.kind else { return Vec::new() };
+    let Kind::Plastic(Pl::Rest { round, diameter, width, length, .. }) = &d.kind else { return Vec::new() };
     if *round {
-        circle(base, n, len(app, width) * 0.5)
+        circle(base, n, len(app, diameter) * 0.5)
     } else {
         rect(base, n, dir_at(n, angle(app, d, n)), len(app, length) * 0.5, len(app, width) * 0.5)
     }

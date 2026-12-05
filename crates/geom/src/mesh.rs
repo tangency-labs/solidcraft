@@ -3,6 +3,21 @@ use serde::{Deserialize, Serialize};
 
 use solidcore_record::Vec3;
 
+#[cfg(test)]
+thread_local! {
+    /// The edges [`Mesh::tangent_chain`] looked at to extend a chain, on this thread: the work a
+    /// scan of every edge for every edge made quadratic (#3745), counted for the test that checks
+    /// it stays linear, whatever else the machine is doing (#9901).
+    pub(crate) static CHAIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The angle, in radians (2°), a tangent chain continues through: the most two edges at a shared
+/// vertex, or the two faces along an edge, may turn from tangent and still be one chain. The one
+/// rule for fillet, chamfer, shell and the edge selection that picks a chain, so a near-smooth
+/// outline (lines and arcs meeting a degree or so off tangent) chains whole. Drawing and hiding
+/// edges is a different question with its own, tighter angle (`smooth_edges::ANGLE`, half a degree).
+pub const TANGENT_CHAIN: f64 = 2.0 * std::f64::consts::PI / 180.0;
+
 /// Axis-aligned bounding box.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Aabb3 {
@@ -92,42 +107,21 @@ impl Extend<Vec3> for Aabb3 {
     }
 }
 
-/// An indexed triangle mesh with per-vertex normals, a face id per triangle (the B-rep face it
-/// came from) and edge polylines (B-rep edges for display and picking, or mesh outlines).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Mesh {
-    pub positions: Vec<Vec3>,
-    pub normals: Vec<Vec3>,
-    /// Triangles as vertex index triples (counter-clockwise seen from outside).
-    pub triangles: Vec<[u32; 3]>,
-    /// B-rep face index per triangle.
-    pub tri_face: Vec<u32>,
-    /// Edge polylines; mesh outlines have `display_only_edges` set.
-    pub edges: Vec<Vec<Vec3>>,
-    /// These polylines belong to a triangle mesh, not selectable B-rep edges. Rebuilt with
-    /// the display mesh; never part of the saved design's geometry.
-    #[serde(skip)]
-    pub display_only_edges: bool,
-    /// Per edge: a seam between two pieces of the same smooth surface (not drawn).
-    #[serde(default)]
-    pub seams: Vec<bool>,
-    /// Display-only tangent joins. Edge identities, picking and face groups stay intact.
-    #[serde(skip)]
-    pub smooth_edges: Vec<bool>,
-    /// Display-protected boundaries: certified current creases or authored splits.
-    /// Overrides coarse seam fits; not a geometric/topological authority.
-    #[serde(skip)]
-    pub sharp_edges: Vec<bool>,
-    /// Per edge: the B-rep faces it bounds (one or two).
-    #[serde(default)]
-    pub edge_faces: Vec<Vec<u32>>,
-}
+/// The display mesh is solidcore-tess's: one type from the kernel's tessellation to the viewport,
+/// with nothing converted on the way. Its geometry here is [`MeshGeom`].
+pub use solidcore_tess::{Mesh, MeshBufferLimits};
 
 /// A triangle with its bounding box, as [`find_close_pair`] takes them.
 pub type BoxedTriangle = ([Vec3; 3], Aabb3);
 
 /// Most grid cells one triangle is filed under; a larger one is tested against every triangle.
 const MAX_CELLS_PER_TRIANGLE: usize = 64;
+
+/// The distance within which an exported mesh's vertices are welded (STL, 3MF and OBJ alike), for
+/// a mesh of characteristic size (bounding box diagonal) `size`.
+pub fn weld_distance(size: f64) -> f64 {
+    (size * 1e-6).max(1e-7)
+}
 
 /// Calls `test` on pairs of triangles, one from `a` and one from `b`, whose boxes come within
 /// `gap` of each other (each such pair once), until it returns true, and says whether it did.
@@ -314,12 +308,195 @@ pub struct MassProperties {
     pub inertia: [[f64; 3]; 3],
 }
 
-impl Mesh {
+/// The geometry of a display mesh (solidcore-tess's [`Mesh`]): its measures, point and ray
+/// queries, and the edge chains and face patches picking extends to. In scope with
+/// `use solidcraft_geom::prelude::*`.
+pub trait MeshGeom {
+    /// Generate angle-weighted corner normals without changing positions or connectivity.
+    /// Only opposite, two-face manifold edges join a smoothing fan. A group of zero
+    /// stays flat; different groups, boundaries and creases never share a normal.
+    /// Degenerate faces do not join or weight a fan; their corner metadata uses
+    /// a unit fallback so mesh-body validation can discard repeated-index faces.
+    /// `groups == None` is an explicitly requested crease policy for unannotated meshes.
+    fn crease_corner_normals(&self, angle: f64, groups: Option<&[u32]>) -> Result<Vec<[Vec3; 3]>, String>;
     /// [`MassProperties`] of a closed mesh, by the divergence theorem over the tetrahedra its
     /// triangles make with the origin. `None` unless every edge (by vertex index: weld first) is
     /// shared by exactly two triangles that cross it in opposite directions (closed, consistently
     /// oriented), or for a mesh without volume or with non-finite values.
-    pub fn mass_properties(&self) -> Option<MassProperties> {
+    fn mass_properties(&self) -> Option<MassProperties>;
+
+    /// Pieces of one surface joined across hidden seams, including `face` itself.
+    fn surface_patch(&self, face: usize) -> Vec<usize>;
+
+    /// A complete circular rim may be split into several kernel edges. Keep its pieces
+    /// together for picking, without joining other tangent curves or changing edge indices.
+    fn circular_rim(&self, edge: usize) -> Vec<usize>;
+
+    /// The edges reached from `e` through vertices where the next edge continues smoothly
+    /// (angle between the end tangents below `max_angle`), including `e` itself.
+    fn tangent_chain(&self, e: usize, max_angle: f64) -> Vec<usize>;
+
+    /// Whether the two faces at edge `i` meet tangentially (within `max_angle` radians) there: the
+    /// join [`MeshGeom::tangent_chain`] passes through. A crease the model protects is never one.
+    fn tangent_join(&self, i: usize, max_angle: f64) -> bool;
+
+    fn bounds(&self) -> Aabb3;
+
+    /// Signed volume (divergence theorem), surface area and volume centroid.
+    fn measure(&self) -> MeshMeasure;
+
+    /// Append another mesh (face ids offset by `face_offset`).
+    fn append(&mut self, o: &Mesh, face_offset: u32);
+
+    /// Number of triangles a ray crosses (for inside/outside tests on closed meshes), each
+    /// crossing counted once ([`ray_crosses`]).
+    fn ray_crossings(&self, o: Vec3, dir: Vec3) -> usize;
+
+    /// Point inside a closed mesh (majority vote of three skewed rays).
+    fn contains(&self, p: Vec3) -> bool;
+
+    /// Whether the surfaces of two meshes pass through each other by more than `tol`: some
+    /// triangle of one has corners more than `tol` to both sides of a triangle of the other,
+    /// and the reverse, and they share a stretch of the line where their planes meet longer
+    /// than `tol`. Faces that only touch, lie on each other or stop on the other surface don't
+    /// count, nor do two facetings of one curved surface that are within `tol` of it. Bodies
+    /// can still overlap without crossing: one inside the other, or sharing a slab between
+    /// faces that are parallel or in one plane.
+    fn crosses(&self, o: &Mesh, tol: f64) -> bool;
+
+    /// [`Mesh::crosses`], leaving out the crossings for which `ignored` holds, asked with the
+    /// middle of the stretch the two triangles share and the faces of this mesh's and `o`'s
+    /// triangle (`u32::MAX` where a mesh has no face for it): where both meshes stand for one
+    /// surface of both bodies, and their facets cross by the facetings' error alone.
+    fn crosses_except(&self, o: &Mesh, tol: f64, ignored: impl Fn(Vec3, u32, u32) -> bool) -> bool;
+
+    /// Closest intersection of a ray with the mesh: (distance along `dir`, triangle index).
+    ///
+    /// Watertight (Woop, Benthin & Wald, "Watertight Ray/Triangle Intersection", JCGT 2(1),
+    /// 2013): the vertices are moved into a frame where the ray runs along +z through the
+    /// origin, and each edge's side test is computed from those per-vertex values alone, so the
+    /// two triangles that share an edge get exactly opposite values there. A ray through a
+    /// shared edge or vertex hits at least one of them; it never slips between them.
+    fn raycast(&self, o: Vec3, dir: Vec3) -> Option<(f64, usize)>;
+
+    /// An index for many `contains` queries on this mesh.
+    fn inside_index(&self) -> InsideIndex<'_>;
+}
+
+impl MeshGeom for Mesh {
+    /// Generate angle-weighted corner normals without changing positions or connectivity.
+    /// Only opposite, two-face manifold edges join a smoothing fan. A group of zero
+    /// stays flat; different groups, boundaries and creases never share a normal.
+    /// Degenerate faces do not join or weight a fan; their corner metadata uses
+    /// a unit fallback so mesh-body validation can discard repeated-index faces.
+    /// `groups == None` is an explicitly requested crease policy for unannotated meshes.
+    fn crease_corner_normals(&self, angle: f64, groups: Option<&[u32]>) -> Result<Vec<[Vec3; 3]>, String> {
+        if !angle.is_finite() || !(0.0..=std::f64::consts::PI).contains(&angle) || groups.is_some_and(|g| g.len() != self.triangles.len()) {
+            return Err("invalid mesh smoothing angle or group count".into());
+        }
+        let corners = self.triangles.len().checked_mul(3).ok_or("mesh smoothing size overflow")?;
+        let mut parent = Vec::new();
+        parent.try_reserve_exact(corners).map_err(|_| "could not reserve mesh smoothing fans")?;
+        parent.extend(0..corners);
+        let mut weld = std::collections::HashMap::new();
+        weld.try_reserve(self.positions.len()).map_err(|_| "could not reserve mesh smoothing vertices")?;
+        let mut canonical = Vec::new();
+        canonical.try_reserve_exact(self.positions.len()).map_err(|_| "could not reserve mesh smoothing vertex indices")?;
+        for p in &self.positions {
+            if !p.is_finite() {
+                return Err("non-finite mesh smoothing position".into());
+            }
+            let next = weld.len();
+            canonical.push(*weld.entry([(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()]).or_insert(next));
+        }
+        let mut normals = Vec::new();
+        normals.try_reserve_exact(self.triangles.len()).map_err(|_| "could not reserve mesh smoothing normals")?;
+        // A third incident face makes an edge non-manifold and prevents a join.
+        let mut edges = std::collections::HashMap::<(usize, usize), (usize, Option<usize>, usize)>::new();
+        edges.try_reserve(corners).map_err(|_| "could not reserve mesh smoothing edges")?;
+        for (i, t) in self.triangles.iter().enumerate() {
+            let [a, b, c] = t.map(|v| self.positions.get(v as usize).copied());
+            let (Some(a), Some(b), Some(c)) = (a, b, c) else { return Err("mesh smoothing index is missing".into()) };
+            let n = (b - a)
+                .cross(c - a)
+                .normalized()
+                .filter(|n| n.is_finite() && [b - a, c - b, a - c].iter().all(|edge| edge.normalized().is_some_and(|v| v.is_finite())));
+            let Some(n) = n else {
+                // An unusable face must not turn its neighbours' shared edge into
+                // a non-manifold edge or contribute a fabricated fan direction.
+                normals.push(Vec3::ZERO);
+                continue;
+            };
+            normals.push(n);
+            for k in 0..3 {
+                let (a, b) = (canonical[t[k] as usize], canonical[t[(k + 1) % 3] as usize]);
+                edges
+                    .entry((a.min(b), a.max(b)))
+                    .and_modify(|e| {
+                        e.1 = Some(i * 3 + k);
+                        e.2 += 1;
+                    })
+                    .or_insert((i * 3 + k, None, 1));
+            }
+        }
+        fn root(parent: &mut [usize], mut k: usize) -> usize {
+            while parent[k] != k {
+                parent[k] = parent[parent[k]];
+                k = parent[k];
+            }
+            k
+        }
+        let cosine = angle.cos();
+        for (_, (first, second, count)) in edges {
+            let Some(second) = second.filter(|_| count == 2) else { continue };
+            let (a, b) = (first / 3, second / 3);
+            if normals[a].dot(normals[b]) < cosine || groups.is_some_and(|g| g[a] == 0 || g[a] != g[b]) {
+                continue;
+            }
+            let (ak, bk) = (first % 3, second % 3);
+            // Consistent winding is required; do not smooth across an ambiguous join.
+            if canonical[self.triangles[a][ak] as usize] != canonical[self.triangles[b][(bk + 1) % 3] as usize]
+                || canonical[self.triangles[a][(ak + 1) % 3] as usize] != canonical[self.triangles[b][bk] as usize]
+            {
+                continue;
+            }
+            for (x, y) in [(first, b * 3 + (bk + 1) % 3), (a * 3 + (ak + 1) % 3, second)] {
+                let (x, y) = (root(&mut parent, x), root(&mut parent, y));
+                parent[y] = x;
+            }
+        }
+        let mut sums = Vec::new();
+        sums.try_reserve_exact(corners).map_err(|_| "could not reserve mesh smoothing sums")?;
+        sums.resize(corners, Vec3::ZERO);
+        for (i, t) in self.triangles.iter().enumerate() {
+            if normals[i] == Vec3::ZERO {
+                continue;
+            }
+            for k in 0..3 {
+                let p = self.positions[t[k] as usize];
+                let a = (self.positions[t[(k + 1) % 3] as usize] - p).normalized().ok_or("degenerate smoothing corner")?;
+                let b = (self.positions[t[(k + 2) % 3] as usize] - p).normalized().ok_or("degenerate smoothing corner")?;
+                let weight = a.dot(b).clamp(-1.0, 1.0).acos();
+                let r = root(&mut parent, i * 3 + k);
+                sums[r] += normals[i] * weight;
+            }
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.triangles.len()).map_err(|_| "could not reserve mesh shading result")?;
+        for (i, n) in normals.into_iter().enumerate() {
+            if n == Vec3::ZERO {
+                out.push([Vec3::Z; 3]);
+                continue;
+            }
+            out.push(std::array::from_fn(|k| {
+                let r = root(&mut parent, i * 3 + k);
+                sums[r].normalized().filter(|v| v.dot(n) > 0.0).unwrap_or(n)
+            }));
+        }
+        Ok(out)
+    }
+
+    fn mass_properties(&self) -> Option<MassProperties> {
         // Closed and consistently oriented: each edge is crossed once in each direction.
         let mut edges: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
         for t in &self.triangles {
@@ -369,29 +546,8 @@ impl Mesh {
         let finite = volume.is_finite() && c.iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
         finite.then_some(MassProperties { volume, centroid, inertia })
     }
-}
 
-impl Mesh {
-    /// Visibility in shaded edge presentation, independent of selection/topology.
-    pub fn shaded_edge_visible(&self, index: usize) -> bool {
-        self.edge_visible(index) && !self.smooth_edges.get(index).copied().unwrap_or(false)
-    }
-
-    /// Visibility in wireframe, including triangle-mesh outlines without B-rep identities.
-    pub fn edge_visible(&self, index: usize) -> bool {
-        !self.seams.get(index).copied().unwrap_or(false) || self.sharp_edges.get(index).copied().unwrap_or(false)
-    }
-
-    pub fn edge_pickable(&self, index: usize) -> bool {
-        !self.display_only_edges && self.edge_visible(index)
-    }
-
-    /// Edges bounding face `f`.
-    pub fn face_edges(&self, f: u32) -> Vec<usize> {
-        self.edge_faces.iter().enumerate().filter(|(_, fs)| fs.contains(&f)).map(|(i, _)| i).collect()
-    }
-    /// Pieces of one surface joined across hidden seams, including `face` itself.
-    pub fn surface_patch(&self, face: usize) -> Vec<usize> {
+    fn surface_patch(&self, face: usize) -> Vec<usize> {
         let mut patch = vec![face];
         let mut todo = vec![face];
         while let Some(f) = todo.pop() {
@@ -415,9 +571,7 @@ impl Mesh {
         patch
     }
 
-    /// A complete circular rim may be split into several kernel edges. Keep its pieces
-    /// together for picking, without joining other tangent curves or changing edge indices.
-    pub fn circular_rim(&self, edge: usize) -> Vec<usize> {
+    fn circular_rim(&self, edge: usize) -> Vec<usize> {
         let single = vec![edge];
         let Some(p) = self.edges.get(edge).filter(|p| p.len() >= 3) else { return single };
         let (Some(&a), Some(&b), Some(&c)) = (p.first(), p.get(p.len() / 2), p.last()) else { return single };
@@ -430,13 +584,26 @@ impl Mesh {
         let radius = center.dist(a);
         let normal = n.normalized().unwrap_or(Vec3::ZERO);
         let tol = (radius * 1e-6).max(1e-9);
-        let mut rim = self.tangent_chain(edge, 2f64.to_radians());
+        let mut rim = self.tangent_chain(edge, TANGENT_CHAIN);
         if rim.len() < 2 || !radius.is_finite() {
             return single;
         }
-        // All samples must lie on this circle, and every end must join exactly one other
-        // piece. Open arcs, ellipses, and branching tangent chains stay separate.
+        // The two surfaces an edge separates, seam-split pieces counted as one surface.
+        let sides = |i: usize| {
+            self.edge_faces.get(i).map(|fs| {
+                let mut s: Vec<Vec<usize>> = fs.iter().map(|&f| self.surface_patch(f as usize)).collect();
+                s.sort_unstable();
+                s
+            })
+        };
+        let first = sides(edge);
+        // All samples must lie on this circle, every end must join exactly one other piece,
+        // and every piece must separate the same two surfaces. Open arcs, ellipses, branching
+        // tangent chains, and a circle shared by two different face pairs stay separate.
         for &i in &rim {
+            if sides(i) != first {
+                return single;
+            }
             let Some(points) = self.edges.get(i) else { return single };
             if points.iter().any(|q| !q.is_finite() || (q.dist(center) - radius).abs() > tol || (*q - center).dot(normal).abs() > tol) {
                 return single;
@@ -458,37 +625,13 @@ impl Mesh {
         rim.sort_unstable();
         rim
     }
-    /// Whether the two faces at edge `i` meet tangentially there (a smooth seam, with no corner).
-    fn smooth_seam(&self, i: usize, cos: f64) -> bool {
-        if self.sharp_edges.get(i).copied().unwrap_or(false) {
-            return false;
-        }
-        if self.smooth_edges.get(i).copied().unwrap_or(false) {
-            return true;
-        }
-        let Some([a, b]) = self.edge_faces.get(i).map(Vec::as_slice) else { return false };
-        if a == b {
-            return false;
-        }
-        let Some(p) = self.edges.get(i) else { return false };
-        let (Some(&first), Some(&mid)) = (p.first(), p.get(p.len() / 2)) else { return false };
-        let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
-            self.triangles
-                .iter()
-                .zip(&self.tri_face)
-                .filter(|(_, tf)| **tf == f)
-                .flat_map(|(t, _)| t.iter().copied())
-                .filter_map(|v| Some((self.positions.get(v as usize)?.dist(q), *self.normals.get(v as usize)?)))
-                .min_by(|x, y| x.0.total_cmp(&y.0))
-                .and_then(|(_, n)| n.normalized())
-        };
-        let both = [first, mid];
-        let sample = if p.len() == 2 { &both[..] } else { std::slice::from_ref(&mid) };
-        sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
+    /// Whether the two faces at edge `i` meet tangentially (within `max_angle` radians) there: the
+    /// join [`MeshGeom::tangent_chain`] passes through. A crease the model protects is never one.
+    fn tangent_join(&self, i: usize, max_angle: f64) -> bool {
+        smooth_seam(self, i, max_angle.cos())
     }
-    /// The edges reached from `e` through vertices where the next edge continues smoothly
-    /// (angle between the end tangents below `max_angle`), including `e` itself.
-    pub fn tangent_chain(&self, e: usize, max_angle: f64) -> Vec<usize> {
+
+    fn tangent_chain(&self, e: usize, max_angle: f64) -> Vec<usize> {
         // (end point, direction leaving the edge there). A polyline's end chord leans inward
         // on a curve by half the turn to the next chord; extrapolating the two end chords
         // recovers the curve's end tangent.
@@ -511,7 +654,7 @@ impl Mesh {
         let tol = size * 1e-7;
         let cos = max_angle.cos();
         let mut chain = vec![e];
-        if self.smooth_seam(e, cos) {
+        if smooth_seam(self, e, cos) {
             return chain;
         }
         // The edges by the grid cell of each end, so each step looks only at the edges that end
@@ -549,7 +692,9 @@ impl Mesh {
             near.sort_unstable();
             near.dedup();
             for i in near {
-                if in_chain.contains(&i) || !self.edge_pickable(i) || self.smooth_seam(i, cos) {
+                #[cfg(test)]
+                CHAIN_CANDIDATES.with(|n| n.set(n.get() + 1));
+                if in_chain.contains(&i) || !self.edge_pickable(i) || smooth_seam(self, i, cos) {
                     continue;
                 }
                 let Some(ne) = ends(i) else { continue };
@@ -564,11 +709,8 @@ impl Mesh {
         }
         chain
     }
-    pub fn tri(&self, t: &[u32; 3]) -> Option<[Vec3; 3]> {
-        Some([*self.positions.get(t[0] as usize)?, *self.positions.get(t[1] as usize)?, *self.positions.get(t[2] as usize)?])
-    }
 
-    pub fn bounds(&self) -> Aabb3 {
+    fn bounds(&self) -> Aabb3 {
         let mut b = Aabb3::EMPTY;
         for p in &self.positions {
             b.add(*p);
@@ -576,8 +718,7 @@ impl Mesh {
         b
     }
 
-    /// Signed volume (divergence theorem), surface area and volume centroid.
-    pub fn measure(&self) -> MeshMeasure {
+    fn measure(&self) -> MeshMeasure {
         let (mut v6, mut area, mut c) = (0.0, 0.0, Vec3::ZERO);
         for t in &self.triangles {
             let Some([a, b, cc]) = self.tri(t) else { continue };
@@ -591,8 +732,7 @@ impl Mesh {
         MeshMeasure { volume, area, centroid }
     }
 
-    /// Append another mesh (face ids offset by `face_offset`).
-    pub fn append(&mut self, o: &Mesh, face_offset: u32) {
+    fn append(&mut self, o: &Mesh, face_offset: u32) {
         let base = u32::try_from(self.positions.len()).unwrap_or(u32::MAX);
         self.positions.extend_from_slice(&o.positions);
         self.normals.extend_from_slice(&o.normals);
@@ -601,34 +741,20 @@ impl Mesh {
         self.edges.extend(o.edges.iter().cloned());
     }
 
-    /// Number of triangles a ray crosses (for inside/outside tests on closed meshes), each
-    /// crossing counted once ([`ray_crosses`]).
-    pub fn ray_crossings(&self, o: Vec3, dir: Vec3) -> usize {
+    fn ray_crossings(&self, o: Vec3, dir: Vec3) -> usize {
         self.triangles.iter().filter_map(|t| self.tri(t)).filter(|&[a, b, c]| ray_crosses(a, b, c, o, dir)).count()
     }
 
-    /// Point inside a closed mesh (majority vote of three skewed rays).
-    pub fn contains(&self, p: Vec3) -> bool {
+    fn contains(&self, p: Vec3) -> bool {
         let dirs = [Vec3::new(0.5773, 0.5774, 0.5776), Vec3::new(-0.6123, 0.3141, 0.7254), Vec3::new(0.2718, -0.8414, 0.4673)];
         dirs.iter().filter(|d| self.ray_crossings(p, **d) % 2 == 1).count() >= 2
     }
 
-    /// Whether the surfaces of two meshes pass through each other by more than `tol`: some
-    /// triangle of one has corners more than `tol` to both sides of a triangle of the other,
-    /// and the reverse, and they share a stretch of the line where their planes meet longer
-    /// than `tol`. Faces that only touch, lie on each other or stop on the other surface don't
-    /// count, nor do two facetings of one curved surface that are within `tol` of it. Bodies
-    /// can still overlap without crossing: one inside the other, or sharing a slab between
-    /// faces that are parallel or in one plane.
-    pub fn crosses(&self, o: &Mesh, tol: f64) -> bool {
+    fn crosses(&self, o: &Mesh, tol: f64) -> bool {
         self.crosses_except(o, tol, |_, _, _| false)
     }
 
-    /// [`Mesh::crosses`], leaving out the crossings for which `ignored` holds, asked with the
-    /// middle of the stretch the two triangles share and the faces of this mesh's and `o`'s
-    /// triangle (`u32::MAX` where a mesh has no face for it): where both meshes stand for one
-    /// surface of both bodies, and their facets cross by the facetings' error alone.
-    pub fn crosses_except(&self, o: &Mesh, tol: f64, ignored: impl Fn(Vec3, u32, u32) -> bool) -> bool {
+    fn crosses_except(&self, o: &Mesh, tol: f64, ignored: impl Fn(Vec3, u32, u32) -> bool) -> bool {
         if !tol.is_finite() {
             return false;
         }
@@ -663,114 +789,12 @@ impl Mesh {
         .unwrap_or(false)
     }
 
-    /// Closest intersection of a ray with the mesh: (distance along `dir`, triangle index).
-    ///
-    /// Watertight (Woop, Benthin & Wald, "Watertight Ray/Triangle Intersection", JCGT 2(1),
-    /// 2013): the vertices are moved into a frame where the ray runs along +z through the
-    /// origin, and each edge's side test is computed from those per-vertex values alone, so the
-    /// two triangles that share an edge get exactly opposite values there. A ray through a
-    /// shared edge or vertex hits at least one of them; it never slips between them.
-    pub fn raycast(&self, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
+    fn raycast(&self, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
         let frame = RayFrame::new(o, dir)?;
-        let mut best: Option<(f64, usize)> = None;
-        for (i, t) in self.triangles.iter().enumerate() {
-            let Some(p) = self.tri(t) else { continue };
-            if let Some(t) = frame.hit(p)
-                && best.is_none_or(|(bt, _)| t < bt)
-            {
-                best = Some((t, i));
-            }
-        }
-        best
-    }
-}
-
-/// A ray in the frame of [`Mesh::raycast`]'s watertight test: its dominant axis becomes z; x and
-/// y follow it cyclically, swapped to keep the frame right-handed when the ray runs towards −z.
-pub(crate) struct RayFrame {
-    o: Vec3,
-    k: [usize; 3],
-    s: [f64; 3],
-}
-
-fn comp(v: Vec3, k: usize) -> f64 {
-    match k {
-        0 => v.x,
-        1 => v.y,
-        _ => v.z,
-    }
-}
-
-impl RayFrame {
-    /// `None` for a direction that is zero or not finite.
-    pub(crate) fn new(o: Vec3, dir: Vec3) -> Option<RayFrame> {
-        let a = [dir.x.abs(), dir.y.abs(), dir.z.abs()];
-        let kz = if a[0] >= a[1] && a[0] >= a[2] {
-            0
-        } else if a[1] >= a[2] {
-            1
-        } else {
-            2
-        };
-        let dz = comp(dir, kz);
-        if !(dz.is_finite() && dz != 0.0) {
-            return None;
-        }
-        let (mut kx, mut ky) = ((kz + 1) % 3, (kz + 2) % 3);
-        if dz < 0.0 {
-            std::mem::swap(&mut kx, &mut ky);
-        }
-        Some(RayFrame { o, k: [kx, ky, kz], s: [comp(dir, kx) / dz, comp(dir, ky) / dz, 1.0 / dz] })
+        frame.nearest(self.triangle_indices().iter().map(|t| self.tri(t)))
     }
 
-    /// A vertex in the ray's frame: (x, y) across the ray, z scaled along it.
-    fn frame(&self, p: Vec3) -> (f64, f64, f64) {
-        let q = p - self.o;
-        let z = comp(q, self.k[2]);
-        (comp(q, self.k[0]) - self.s[0] * z, comp(q, self.k[1]) - self.s[1] * z, self.s[2] * z)
-    }
-
-    /// The distance along the ray to triangle `[pa, pb, pc]` (`None`: missed, or not in front).
-    pub(crate) fn hit(&self, [pa, pb, pc]: [Vec3; 3]) -> Option<f64> {
-        let ((ax, ay, az), (bx, by, bz), (cx, cy, cz)) = (self.frame(pa), self.frame(pb), self.frame(pc));
-        let u = cx * by - cy * bx;
-        let v = ax * cy - ay * cx;
-        let w = bx * ay - by * ax;
-        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
-            return None;
-        }
-        let det = u + v + w;
-        if det == 0.0 {
-            return None;
-        }
-        let t = (u * az + v * bz + w * cz) / det;
-        (t.is_finite() && t > 1e-9).then_some(t)
-    }
-}
-
-/// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
-/// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
-/// whose shadow covers its cell. Answers exactly as `Mesh::contains` does.
-pub struct InsideIndex<'a> {
-    mesh: &'a Mesh,
-    rays: Vec<RayGrid>,
-}
-
-struct RayGrid {
-    dir: Vec3,
-    u: Vec3,
-    v: Vec3,
-    min: (f64, f64),
-    cell: f64,
-    n: (usize, usize),
-    cells: Vec<Vec<u32>>,
-}
-
-const RAY_DIRS: [Vec3; 3] = [Vec3::new(0.5773, 0.5774, 0.5776), Vec3::new(-0.6123, 0.3141, 0.7254), Vec3::new(0.2718, -0.8414, 0.4673)];
-
-impl Mesh {
-    /// An index for many `contains` queries on this mesh.
-    pub fn inside_index(&self) -> InsideIndex<'_> {
+    fn inside_index(&self) -> InsideIndex<'_> {
         let rays = RAY_DIRS
             .iter()
             .map(|d| {
@@ -817,6 +841,57 @@ impl Mesh {
     }
 }
 
+/// Whether the two faces at edge `i` meet tangentially there (a smooth seam, with no corner).
+fn smooth_seam(mesh: &Mesh, i: usize, cos: f64) -> bool {
+    if mesh.sharp_edges.get(i).copied().unwrap_or(false) {
+        return false;
+    }
+    if mesh.smooth_edges.get(i).copied().unwrap_or(false) {
+        return true;
+    }
+    let Some([a, b]) = mesh.edge_faces.get(i).map(Vec::as_slice) else { return false };
+    if a == b {
+        return false;
+    }
+    let Some(p) = mesh.edges.get(i) else { return false };
+    let (Some(&first), Some(&mid)) = (p.first(), p.get(p.len() / 2)) else { return false };
+    let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
+        mesh.triangles
+            .iter()
+            .zip(&mesh.tri_face)
+            .filter(|(_, tf)| **tf == f)
+            .flat_map(|(t, _)| t.iter().copied())
+            .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(q), *mesh.normals.get(v as usize)?)))
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .and_then(|(_, n)| n.normalized())
+    };
+    let both = [first, mid];
+    let sample = if p.len() == 2 { &both[..] } else { std::slice::from_ref(&mid) };
+    sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
+}
+
+pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+
+/// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
+/// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
+/// whose shadow covers its cell. Answers exactly as `Mesh::contains` does.
+pub struct InsideIndex<'a> {
+    mesh: &'a Mesh,
+    rays: Vec<RayGrid>,
+}
+
+struct RayGrid {
+    dir: Vec3,
+    u: Vec3,
+    v: Vec3,
+    min: (f64, f64),
+    cell: f64,
+    n: (usize, usize),
+    cells: Vec<Vec<u32>>,
+}
+
+const RAY_DIRS: [Vec3; 3] = [Vec3::new(0.5773, 0.5774, 0.5776), Vec3::new(-0.6123, 0.3141, 0.7254), Vec3::new(0.2718, -0.8414, 0.4673)];
+
 impl InsideIndex<'_> {
     fn crossings(&self, g: &RayGrid, o: Vec3) -> usize {
         let (x, y) = (o.dot(g.u), o.dot(g.v));
@@ -852,6 +927,9 @@ impl InsideIndex<'_> {
 /// opposite signs; a ray exactly on the edge's line is put on one side by the edge's endpoints
 /// in lexicographic order, the same for both. A triangle the ray runs along is not crossed.
 fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
+    if !ray_meets_triangle_bounds(a, b, c, o, dir) {
+        return false;
+    }
     let side = |p: Vec3, q: Vec3| {
         let v = dir.dot((p - o).cross(q - o));
         if v != 0.0 { v > 0.0 } else { (p.x, p.y, p.z) < (q.x, q.y, q.z) }
@@ -863,4 +941,15 @@ fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
     }
     let s = side(a, b);
     side(b, c) == s && side(c, a) == s && (a - o).dot(normal) / along > 0.0
+}
+
+/// Certify a possible crossing before using signed volumes. Subtracting a distant ray origin
+/// can hide almost-point triangles' edge differences: cancellation then gives three agreeing
+/// side signs for a ray nowhere near the triangle. Intersect the triangle's three coordinate
+/// slabs, rounding each subtraction and division outwards, so this guard excludes only rays
+/// that cannot reach its box. No triangle-size tolerance discards genuine small triangles;
+/// the half-open edge ownership above still decides shared-edge and shared-vertex crossings.
+fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
+    let coordinates = |p: Vec3| [p.x, p.y, p.z];
+    solidcraft_kernel_services::ray_tensor::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }

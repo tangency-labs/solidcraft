@@ -1,13 +1,16 @@
 //! A Single hole placed by distances from reference edges (#37): the centre sits at the typed
 //! distances from straight edges of its face, measured in the face's plane, follows the edges
 //! when the part changes (also after the design is saved and reopened), and a bad reference is
-//! refused with an error. A cylinder takes the same references for its base (#6380).
+//! refused with an error. A cylinder takes the same references for its base (#6380), and so does a
+//! cone (#24230). A hole, a cylinder or a cone may instead go on the centre of a round edge, moved
+//! by an offset on its face (#18047).
 
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
 
 use crate::{EngineError, Session};
@@ -81,6 +84,48 @@ fn a_hole_sits_at_its_distances_from_two_edges() {
 }
 
 #[test]
+fn a_larger_hole_goes_on_the_centre_of_a_hole_already_drilled() {
+    // #8919: the centre lies in the opening of the Ø10 hole, not on the top's material, and is
+    // still on the face: the Ø20 hole opens it up. A centre past the face's outline stays refused.
+    let mut s = plate();
+    run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "diameter": 10, "name": "Small"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10], "diameter": 20, "name": "Big",
+        "references": [{"edge": [0, 20, 10], "distance": 25}, {"edge": [25, 0, 10], "distance": 20}]}),
+    );
+    let (position, _) = hole(&s);
+    assert!(position.dist(Vec3::new(25.0, 20.0, 10.0)) < 1e-6, "the hole is placed at (25, 20), not {position:?}");
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    let expect = 50.0 * 40.0 * 10.0 - PI * 100.0 * 10.0;
+    assert!((volume(&s) - expect).abs() < 1e-6 * expect, "{} != {expect}", volume(&s));
+    // Rebuilt from the design (the edges found again): still on the face.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+    let big = s.doc.find_feature("Big").unwrap().id;
+    assert!(s.model.result(big).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(big).map(|r| &r.error));
+    let expect = 60.0 * 40.0 * 10.0 - PI * 100.0 * 10.0;
+    assert!((volume(&s) - expect).abs() < 1e-6 * expect, "{} != {expect}", volume(&s));
+    let p = json!({"position": [10, 10, 10], "diameter": 20, "references": [{"edge": [0, 20, 10], "distance": 25}, {"edge": [25, 0, 10], "distance": 50}]});
+    match s.execute("solid.hole", &p) {
+        Err(e) => assert!(e.to_string().contains("off its face"), "{e}"),
+        Ok(_) => panic!("a centre past the face's outline is refused"),
+    }
+}
+
+#[test]
+fn a_reference_edge_is_found_on_its_own_part_when_another_part_touches_the_hole() {
+    // A pad lies on the plate where the hole is picked, so both surfaces are as near as can be
+    // and the pad comes first: the plate's edges must still be found on the plate.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [25, 20, 10], "operation": "new", "body_name": "Pad"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.hole", referenced(json!([{"edge": [0, 20, 10], "distance": 10}, {"edge": [25, 0, 10], "distance": "12 mm"}])));
+    let (position, _) = hole(&s);
+    assert!(position.dist(Vec3::new(10.0, 12.0, 10.0)) < 1e-6, "the hole is placed at (10, 12), not {position:?}");
+}
+
+#[test]
 fn a_hole_follows_its_edges_when_the_box_grows() {
     let mut s = plate();
     // From the far edges: 10 mm from x = len, 12 mm from y = wid.
@@ -133,6 +178,51 @@ fn a_referenced_hole_can_be_patterned_and_mirrored() {
 }
 
 #[test]
+fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() {
+    // #24660: an 80 × 40 × 10 extrude of a sketch rectangle, a hole 15 mm from the right top
+    // edge (x = 40) and 12 mm from the front top edge (y = -20), so at (25, -8), and then a fillet
+    // on that right edge. The copies place the hole as it was placed: the rounded edge's name
+    // finds no edge in the model after the fillet, and they were refused ("the reference …
+    // no longer exists as it was picked").
+    for (command, params, copy) in [
+        ("solid.mirror", json!({"features": ["H"], "plane": "YZ", "name": "M"}), (-25.0, -8.0)),
+        ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 12, "name": "P"}), (25.0, 4.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -20], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": 10}));
+        let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        let block = measure(&mut s);
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 5, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"edge": [40, 0, 10], "distance": 15}, {"edge": [0, -20, 10], "distance": 12}]}),
+        );
+        bore_at(&s, 25.0, -8.0, 10.0);
+        let drilled = measure(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 2}));
+        let rounded = measure(&mut s);
+        let r = s.execute(command, &params);
+        assert!(r.is_ok(), "{command}: {r:?}");
+        bore_at(&s, 25.0, -8.0, 10.0);
+        bore_at(&s, copy.0, copy.1, 10.0);
+        // The copy is one more bore like the hole's, in the same one shell.
+        let copied = measure(&mut s);
+        let volume = |m: &Value| m["volume_mm3"].as_f64().expect("a volume");
+        let want = volume(&rounded) - (volume(&block) - volume(&drilled));
+        assert!((volume(&copied) - want).abs() < 1e-6 * want, "{command}: {} mm³, expected {want} mm³", volume(&copied));
+        let count = |m: &Value, what: &str| m[what].as_i64().expect("a count");
+        assert_eq!(copied["kernel"]["shells"].as_i64(), Some(1), "{command}: {copied}");
+        for what in ["faces", "edges", "vertices"] {
+            let want = count(&rounded, what) + count(&drilled, what) - count(&block, what);
+            assert_eq!(count(&copied, what), want, "{command}: {what}: block {block}, drilled {drilled}, rounded {rounded}, copied {copied}");
+        }
+    }
+}
+
+#[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();
     run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "diameter": 10, "name": "Bore"}));
@@ -181,6 +271,10 @@ fn hostile_references_never_panic() {
             json!([{"edge": v, "distance": 5}]),
             json!([{"edge": [0, 20, 10], "distance": v}]),
             json!([{"edge": [0, 20, 10], "distance": 5}, {"edge": v, "distance": v}]),
+            json!([{"circle": v}]),
+            json!([{"circle": [30, 20, 10], "offset": v}]),
+            json!([{"circle": [30, 20, 10], "offset": [v, v]}]),
+            json!([{"circle": v, "offset": [0, v]}, {"edge": v, "distance": 5}]),
         ] {
             for at in [json!([30, 25, 10]), json!([0, 0, 10]), json!([1e300, 0, 10]), v.clone()] {
                 let p = json!({"position": at, "diameter": 5, "references": refs});
@@ -205,6 +299,43 @@ fn cylinder(s: &Session) -> (solidcraft_doc::PointExpr, Vec<solidcraft_doc::Hole
 /// references.
 fn standing(references: Value) -> Value {
     json!({"base": [30, 25, 10], "axis": [0, 0, 1], "radius": 3, "height": 5, "operation": "join", "name": "C", "references": references})
+}
+
+#[test]
+fn reference_distances_keep_their_names_when_edges_are_reordered_or_removed() {
+    let left = json!({"edge": [0, 20, 10], "distance": "5"});
+    let front = json!({"edge": [25, 0, 10], "distance": "8"});
+    let refs = json!([left, front]);
+    for (command, params, name) in
+        [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs.clone()), "C"), ("solid.cone", standing_cone(refs), "K")]
+    {
+        let mut s = plate();
+        run(&mut s, command, params);
+        let names = |s: &Session| {
+            let f = s.doc.find_feature(name).unwrap();
+            f.kind
+                .inputs()
+                .into_iter()
+                .zip(&f.param_names)
+                .filter(|((label, _, _), _)| *label == "Reference distance")
+                .map(|(_, name)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let original = names(&s);
+        let [left_name, front_name] = original.as_slice() else { panic!("expected two distances: {original:?}") };
+        run(&mut s, "parameters.add", json!({"name": "left_clearance", "expression": left_name}));
+        // Old designs may have missing edge names. Pick a different point on the same left edge.
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().edge_names[0].clear();
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front, {"edge": [0, 30, 10], "distance": "5"}]}}));
+        assert_eq!(names(&s), [front_name.clone(), left_name.clone()]);
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [left]}}));
+        assert_eq!(names(&s).as_slice(), std::slice::from_ref(left_name));
+        assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "left_clearance"}))["value"], 5.0);
+        // Replacing the remaining reference with another edge must give it a fresh distance.
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front]}}));
+        assert_ne!(&names(&s)[0], left_name);
+    }
 }
 
 /// The cylinder (Ø6, from z = 10 to 15) stands about (x, y): solid on its axis and up to 2 mm
@@ -309,4 +440,474 @@ fn a_bad_cylinder_reference_is_refused() {
         }
     }
     assert!(panicked.is_empty(), "solid.cylinder panicked:\n{}", panicked.join("\n"));
+}
+
+#[test]
+fn a_referenced_hole_patterned_on_a_shelled_body_stays_in_its_wall() {
+    // #23221: a hole placed by edge distances on one wall of a hollow/shelled body is already
+    // drilled when a pattern or mirror replays it, so its centre sits in the bore opening.
+    // Pattern copies must stay in the front wall (y in 0..4), not jump across the cavity into
+    // the back wall (y in 56..60).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 60, "height": 55}));
+    run(&mut s, "solid.shell", json!({"faces": [[100, 33, 55]], "thickness": 4}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [140, 0, 22],
+            "diameter": 4,
+            "depth": 9,
+            "name": "H",
+            "references": [
+                {"edge": [170, 0, 55], "distance": 33},
+                {"edge": [200, 0, 33], "distance": 60}
+            ]
+        }),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 18, "name": "P"}));
+    for x in [140.0, 158.0, 176.0, 194.0] {
+        assert!(!solid_at(&s, Vec3::new(x, 2.0, 22.0)), "front wall should have a bore at x={x}");
+        assert!(solid_at(&s, Vec3::new(x, 2.0, 25.0)) && solid_at(&s, Vec3::new(x, 2.0, 19.0)), "front wall should be solid beside bore at x={x}");
+        assert!(solid_at(&s, Vec3::new(x, 58.0, 22.0)), "back wall must stay solid at x={x}");
+    }
+    // Mirroring the front-wall hole across the box's midplane drills the back wall at x = 140.
+    run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}, "name": "M"}));
+    assert!(!solid_at(&s, Vec3::new(140.0, 58.0, 22.0)), "mirrored hole should land in back wall at x=140");
+    for x in [158.0, 176.0, 194.0] {
+        assert!(solid_at(&s, Vec3::new(x, 58.0, 22.0)), "unmirrored back wall positions must stay solid at x={x}");
+    }
+}
+
+#[test]
+fn a_single_reference_and_shallow_blind_hole_pattern_stay_in_their_wall() {
+    // One reference edge on a shelled body: copies stay in the front wall.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 60, "height": 55}));
+    run(&mut s, "solid.shell", json!({"faces": [[100, 33, 55]], "thickness": 4}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [140, 0, 22],
+            "diameter": 4,
+            "depth": 9,
+            "name": "H1",
+            "references": [{"edge": [170, 0, 55], "distance": 33}]
+        }),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 18, "name": "P1"}));
+    for x in [140.0, 158.0, 176.0] {
+        assert!(!solid_at(&s, Vec3::new(x, 2.0, 22.0)), "single-ref front wall should have a bore at x={x}");
+        assert!(solid_at(&s, Vec3::new(x, 58.0, 22.0)), "single-ref back wall must stay solid at x={x}");
+    }
+
+    // Shallow blind hole whose bottom lies within `size * 1e-4` of the front face: flat_face
+    // must still resolve to the outer wall bordered by the reference edges, not the bore bottom.
+    let mut b = Session::default();
+    run(&mut b, "solid.box", json!({"corner": [0, 0, 0], "length": 2000, "width": 600, "height": 550}));
+    run(&mut b, "solid.shell", json!({"faces": [[1000, 330, 550]], "thickness": 40}));
+    run(
+        &mut b,
+        "solid.hole",
+        json!({
+            "position": [1400, 0, 220],
+            "diameter": 40,
+            "depth": 0.05,
+            "name": "H2",
+            "references": [
+                {"edge": [1700, 0, 550], "distance": 330},
+                {"edge": [2000, 0, 330], "distance": 600}
+            ]
+        }),
+    );
+    run(&mut b, "solid.pattern.rectangular", json!({"features": ["H2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 180, "name": "P2"}));
+    for x in [1400.0, 1580.0] {
+        assert!(!solid_at(&b, Vec3::new(x, 0.025, 220.0)), "shallow blind bore should open at y=0 for x={x}");
+        assert!(solid_at(&b, Vec3::new(x, 0.1, 220.0)), "shallow blind bore should stop before y=0.1 for x={x}");
+        assert!(solid_at(&b, Vec3::new(x, 580.0, 220.0)), "back wall must stay solid at x={x}");
+    }
+}
+
+/// A 200 × 140 × 20 plate with a 20 × 140 × 100 wall standing on its x = 0 end, and a Ø20 hole
+/// through the plate at (100, 40): 80 mm from the wall top's inner edge (x = 20, z = 100) and
+/// 30 mm from the plate top's back edge (y = 70). The two edges border no face in common.
+fn plate_with_wall_and_hole() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 140, "height": 20, "corner": [0, -70, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 140, "height": 100, "corner": [0, -70, 0], "operation": "join", "targets": ["Body1"]}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [100, 40, 20],
+            "diameter": 20,
+            "depth": 20,
+            "name": "H",
+            "references": [{"edge": [20, 0, 100], "distance": 80}, {"edge": [100, 70, 20], "distance": 30}]
+        }),
+    );
+    s
+}
+
+/// The Ø20 bore through the plate is about (x, y): empty on its axis and up to 8 mm from it,
+/// solid 12 mm from it in every direction.
+fn wide_bore_at(s: &Session, x: f64, y: f64) {
+    let at = Vec3::new(x, y, 10.0);
+    for k in 0..8 {
+        let a = PI / 4.0 * f64::from(k);
+        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        assert!(!solid_at(s, p(0.0)) && !solid_at(s, p(8.0)), "the bore about ({x}, {y}) is empty {a} rad from +x");
+        assert!(solid_at(s, p(12.0)), "the wall about ({x}, {y}) is solid {a} rad from +x");
+    }
+}
+
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+#[test]
+fn a_hole_whose_reference_edges_share_no_face_can_be_mirrored_and_patterned() {
+    // #23504: one edge is on the wall's top, the other on the plate's top. When the hole is made
+    // its centre lies on the plate's top; when a mirror or pattern replays it, the centre is in
+    // the opening, and the copy must still be placed in the plate's top.
+    let plate_and_wall = 200.0 * 140.0 * 20.0 + 20.0 * 140.0 * 80.0;
+    let bore = PI * 10.0 * 10.0 * 20.0;
+    let mut s = plate_with_wall_and_hole();
+    wide_bore_at(&s, 100.0, 40.0);
+    run(&mut s, "solid.mirror", json!({"plane": "XZ", "features": ["H"], "name": "M"}));
+    wide_bore_at(&s, 100.0, 40.0);
+    wide_bore_at(&s, 100.0, -40.0);
+    let v = total_volume(&mut s);
+    assert!((v - (plate_and_wall - 2.0 * bore)).abs() < 1.0, "two Ø20 × 20 bores are cut, volume {v}");
+
+    let mut s = plate_with_wall_and_hole();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, -1, 0], "count1": "3", "spacing1": "45", "name": "P"}));
+    for y in [40.0, -5.0, -50.0] {
+        wide_bore_at(&s, 100.0, y);
+    }
+    let v = total_volume(&mut s);
+    assert!((v - (plate_and_wall - 3.0 * bore)).abs() < 1.0, "three Ø20 × 20 bores are cut, volume {v}");
+    // The copies follow the hole's distances.
+    let h = s.doc.find_feature("H").unwrap();
+    let first = h.kind.inputs().iter().position(|(label, _, _)| *label == "Reference distance").unwrap();
+    let d = h.param_names[first].clone();
+    run(&mut s, "parameters.change", json!({"name": d, "expression": "120 mm"}));
+    let p = s.doc.find_feature("P").unwrap().id;
+    assert!(s.model.result(p).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(p).map(|r| &r.error));
+    for y in [40.0, -5.0, -50.0] {
+        wide_bore_at(&s, 140.0, y);
+    }
+}
+
+#[test]
+fn a_copied_hole_on_a_chamfer_hinge_keeps_the_face_it_was_drilled_into() {
+    // #23504 review: a 40 mm plate whose x = 200 top edge has a 30 mm chamfer, so the top face
+    // and the chamfer meet along x = 170. A Ø20 hole is placed with its centre on that line, 150
+    // mm from the wall top's edge and 30 mm from the top's back edge, drilled down with a Ø40 × 90°
+    // countersink. Replayed, its centre is in the opening and both the top and the chamfer lie in
+    // planes through it; the top's rim is 20 mm away but the chamfer, below it where the
+    // countersink narrows, only about 14.1 mm. The copy must still be measured in the top's plane:
+    // in the chamfer's plane the distance to the wall's edge reads about 12.6 mm longer and the
+    // copy would move.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 140, "height": 40, "corner": [0, -70, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 140, "height": 120, "corner": [0, -70, 0], "operation": "join", "targets": ["Body1"]}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[200, 0, 40]], "distance": 30}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [150, 40, 40],
+            "diameter": 20,
+            "depth": 40,
+            "type": "countersink",
+            "cs_diameter": 40,
+            "cs_angle": 90,
+            "name": "H",
+            "references": [{"edge": [20, 0, 120], "distance": 150}, {"edge": [100, 70, 40], "distance": 30}]
+        }),
+    );
+    wide_bore_at(&s, 170.0, 40.0);
+    run(&mut s, "solid.mirror", json!({"plane": "XZ", "features": ["H"], "name": "M"}));
+    wide_bore_at(&s, 170.0, -40.0);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, -1, 0], "count1": "3", "spacing1": "45", "name": "P"}));
+    for y in [40.0, -5.0, -50.0] {
+        wide_bore_at(&s, 170.0, y);
+    }
+}
+
+/// The plate with a Ø16 × 5 boss on its top, its centre at (`bx`, `by`): parameters.
+fn plate_with_boss() -> Session {
+    let mut s = plate();
+    run(&mut s, "parameters.add", json!({"name": "bx", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "by", "expression": "15 mm"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": ["bx", "by", "10 mm"], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join", "name": "Boss"}),
+    );
+    s
+}
+
+/// A Ø5 × 4 hole picked on the boss's top (z = 15), placed on the centre of the boss's top edge
+/// (picked at its +x side) moved by `offset`.
+fn on_boss(offset: Value) -> Value {
+    json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "name": "H", "references": [{"circle": [28, 15, 15], "offset": offset}]})
+}
+
+#[test]
+fn circle_offset_parameters_follow_the_same_rim_through_a_redefine() {
+    let mut s = plate_with_boss();
+    run(&mut s, "solid.hole", on_boss(json!([1, 2])));
+    let offsets = |s: &Session| {
+        let f = s.doc.find_feature("H").unwrap();
+        f.kind
+            .inputs()
+            .into_iter()
+            .zip(&f.param_names)
+            .filter(|((label, _, _), _)| matches!(*label, "Offset X" | "Offset Y"))
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = offsets(&s);
+    assert_eq!(original.len(), 2);
+    for (rim_height, same_rim) in [(15, true), (10, false)] {
+        let mut params = on_boss(json!([2, 1]));
+        params["references"][0]["circle"] = json!([20, 23, rim_height]);
+        run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params}));
+        if same_rim {
+            assert_eq!(offsets(&s), original);
+        } else {
+            let replaced = offsets(&s);
+            assert_eq!(replaced.len(), 2);
+            assert!(replaced.iter().all(|name| !name.is_empty() && !original.contains(name)));
+        }
+    }
+}
+
+#[test]
+fn a_hole_goes_on_the_centre_of_a_round_edge_and_follows_it() {
+    let mut s = plate_with_boss();
+    run(&mut s, "solid.hole", on_boss(json!([0, 0])));
+    let (position, refs) = hole(&s);
+    assert!(position.dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "the hole is on the boss's centre, not {position:?}");
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].circle.is_some(), "{refs:?}");
+    bore_at(&s, 20.0, 15.0, 15.0);
+    let f = s.doc.find_feature("H").unwrap();
+    let id = f.id;
+    assert_eq!(f.edge_names.len(), 1, "the circle keeps its persistent name");
+    // The offsets are the hole's inputs, named like its other inputs.
+    let labels: Vec<&str> = f.kind.inputs().iter().map(|(label, _, _)| *label).collect();
+    for l in ["Offset X", "Offset Y"] {
+        assert!(labels.contains(&l), "{labels:?}");
+    }
+    // The boss moves: the hole stays on its centre.
+    run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "by", "expression": "22 mm"}));
+    assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+    bore_at(&s, 30.0, 22.0, 15.0);
+    assert!(solid_at(&s, Vec3::new(20.0, 15.0, 8.0)), "the old spot is solid again");
+    // Saved and reopened, it keeps its reference and its place.
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    bore_at(&t, 30.0, 22.0, 15.0);
+    assert_eq!(hole(&t).1, hole(&s).1);
+    run(&mut t, "parameters.change", json!({"name": "bx", "expression": "25 mm"}));
+    bore_at(&t, 25.0, 22.0, 15.0);
+}
+
+#[test]
+fn a_hole_on_a_round_edge_moves_by_its_offset() {
+    let mut s = plate_with_boss();
+    // X and Y are the world's on a face square to Z; the offsets are expressions.
+    run(&mut s, "solid.hole", on_boss(json!([2, "-1 mm"])));
+    let (position, _) = hole(&s);
+    assert!(position.dist(Vec3::new(22.0, 14.0, 15.0)) < 1e-6, "the offset moves the hole to (22, 14), not {position:?}");
+    bore_at(&s, 22.0, 14.0, 15.0);
+    // An offset is a parameter: changing it moves the hole.
+    let f = s.doc.find_feature("H").unwrap();
+    let k = f.kind.inputs().iter().position(|(label, _, _)| *label == "Offset X").unwrap();
+    let x = f.param_names[k].clone();
+    run(&mut s, "parameters.change", json!({"name": x, "expression": "-2 mm"}));
+    bore_at(&s, 18.0, 14.0, 15.0);
+    // The rim at the boss's foot (z = 10) places a hole on its top just the same: the centre is
+    // on the hole's face. (Undo the offset's change, then the hole.)
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.hole", json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "name": "H", "references": [{"circle": [28, 15, 10]}]}));
+    assert!(hole(&s).0.dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "{:?}", hole(&s).0);
+    bore_at(&s, 20.0, 15.0, 15.0);
+}
+
+#[test]
+fn a_bad_reference_circle_is_refused() {
+    let mut s = plate_with_boss();
+    let before = s.doc.features.len();
+    let circle = |p: [f64; 3]| json!({"circle": p});
+    for (refs, why) in [
+        (json!([circle([20.0, 15.0, 15.0])]), "no edge"),
+        (json!([circle([0.0, 20.0, 10.0])]), "not a circle"),
+        (json!([circle([28.0, 15.0, 15.0]), {"edge": [0, 20, 10], "distance": 5}]), "only reference"),
+        (json!([{"edge": [0, 20, 10], "distance": 5}, circle([28.0, 15.0, 15.0])]), "only reference"),
+        (json!([{"circle": [28, 15, 15], "offset": [1, 2, 3]}]), "offset"),
+        (json!([{"circle": [28, 15, 15], "offset": [1, "5 deg"]}]), "references"),
+        (json!([{"circle": [28, 15]}]), "circle"),
+    ] {
+        let p = json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "references": refs});
+        match s.execute("solid.hole", &p) {
+            Err(EngineError::Internal(..)) | Ok(_) => panic!("{refs} is refused"),
+            Err(e) => assert!(e.to_string().contains(why), "{refs}: {e}"),
+        }
+        assert_eq!(s.doc.features.len(), before, "{refs} adds nothing");
+    }
+    // A hole drilled into the plate's side can't take the boss's top circle: its axis is Z.
+    let p = json!({"position": [0, 20, 5], "direction": [1, 0, 0], "diameter": 3, "depth": 4, "references": [circle([28.0, 15.0, 15.0])]});
+    match s.execute("solid.hole", &p) {
+        Err(e) => assert!(e.to_string().contains("axis"), "{e}"),
+        Ok(_) => panic!("a circle square to the drill is refused"),
+    }
+}
+
+#[test]
+fn a_cylinder_stands_on_the_centre_of_a_round_edge() {
+    let mut s = plate_with_boss();
+    // A Ø6 pin on the boss's top, concentric with it.
+    let p = json!({"base": [21, 16, 15], "axis": [0, 0, 1], "radius": 3, "height": 5, "operation": "join", "name": "Pin", "references": [{"circle": [28, 15, 15]}]});
+    run(&mut s, "solid.cylinder", p);
+    let (base, _) = cylinder(&s);
+    assert_eq!(base.map(|c| c.to_string()), ["20", "15", "15"].map(String::from), "the base keeps where the circle put it");
+    let at = |x: f64, y: f64| Vec3::new(x, y, 17.5);
+    assert!(solid_at(&s, at(20.0, 15.0)) && solid_at(&s, at(22.0, 15.0)) && !solid_at(&s, at(24.0, 15.0)), "the pin stands on the boss's centre");
+    run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
+    assert!(solid_at(&s, at(30.0, 15.0)) && !solid_at(&s, at(20.0, 15.0)), "the pin follows the boss");
+}
+
+/// The last feature's base and reference edges, a cone's.
+fn cone(s: &Session) -> (solidcraft_doc::PointExpr, Vec<solidcraft_doc::HoleReference>) {
+    match &s.doc.features.last().map(|f| &f.kind) {
+        Some(FeatureKind::Cone { base, references, .. }) => (base.clone(), references.clone()),
+        other => panic!("the last feature is not a cone: {other:?}"),
+    }
+}
+
+/// A cone joined onto the plate's top (z = 10), picked at (30, 25): Ø6 at its base, Ø2 at its top,
+/// 5 high, with these references.
+fn standing_cone(references: Value) -> Value {
+    json!({"base": [30, 25, 10], "axis": [0, 0, 1], "radius": 3, "top_radius": 1, "height": 5, "operation": "join", "name": "K", "references": references})
+}
+
+/// The cone stands about (x, y): 1 mm above the plate (radius 2.6 there) it is solid on its axis
+/// and 2 mm from it, empty 3.5 mm from it in every direction.
+fn cone_at(s: &Session, x: f64, y: f64) {
+    let at = Vec3::new(x, y, 11.0);
+    for k in 0..8 {
+        let a = PI / 4.0 * f64::from(k);
+        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        assert!(solid_at(s, p(0.0)) && solid_at(s, p(2.0)), "the cone about ({x}, {y}) is solid {a} rad from +x");
+        assert!(!solid_at(s, p(3.5)), "beside the cone about ({x}, {y}) is empty {a} rad from +x");
+    }
+}
+
+#[test]
+fn a_cone_follows_its_edges_when_the_plate_changes() {
+    let mut s = plate();
+    // 10 mm from the far edge (x = len), 12 mm from the front edge (y = 0), as the cylinder's.
+    let refs = json!([{"edge": [50, 20, 10], "distance": 10}, {"edge": [25, 0, 10], "distance": "12 mm"}]);
+    run(&mut s, "solid.cone", standing_cone(refs));
+    let (base, references) = cone(&s);
+    assert_eq!(base.map(|c| c.to_string()), ["40", "12", "10"].map(String::from), "the base keeps where the distances put it");
+    assert_eq!(references.len(), 2);
+    cone_at(&s, 40.0, 12.0);
+    let f = s.doc.find_feature("K").unwrap();
+    let id = f.id;
+    assert_eq!(f.edge_names.len(), 2, "each reference edge keeps its persistent name");
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "K"}));
+    let labels: Vec<&str> = inspected["inputs"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+    assert_eq!(labels.iter().filter(|l| **l == "Reference distance").count(), 2, "{labels:?}");
+    // The plate grows: the cone stays 10 mm from its far edge.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+    cone_at(&s, 70.0, 12.0);
+    assert!(!solid_at(&s, Vec3::new(40.0, 12.0, 11.0)), "nothing stands at the old spot");
+    // A distance changed as a parameter moves it; undo and redo.
+    let d = s.doc.find_feature("K").unwrap().param_names.last().cloned().unwrap();
+    run(&mut s, "parameters.change", json!({"name": d, "expression": "20 mm"}));
+    cone_at(&s, 70.0, 20.0);
+    run(&mut s, "edit.undo", json!({}));
+    cone_at(&s, 70.0, 12.0);
+    run(&mut s, "edit.redo", json!({}));
+    cone_at(&s, 70.0, 20.0);
+    // Saved and reopened, it keeps its references and its place.
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    cone_at(&t, 70.0, 20.0);
+    assert_eq!(cone(&t).1, cone(&s).1);
+    run(&mut t, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+    cone_at(&t, 50.0, 20.0);
+}
+
+#[test]
+fn a_cone_without_references_stays_at_its_base() {
+    let mut s = plate();
+    run(&mut s, "solid.cone", standing_cone(json!([])));
+    assert!(cone(&s).1.is_empty());
+    assert!(!s.doc.to_json().contains("references"), "a cone without references is saved as before");
+    cone_at(&s, 30.0, 25.0);
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    cone_at(&s, 30.0, 25.0);
+}
+
+#[test]
+fn a_cone_stands_on_the_centre_of_a_round_edge() {
+    let mut s = plate_with_boss();
+    // A cone on the boss's top (z = 15), concentric with it, moved 1 mm along X.
+    let p = json!({"base": [21, 16, 15], "axis": [0, 0, 1], "radius": 3, "top_radius": 1, "height": 5, "operation": "join", "name": "Tip",
+        "references": [{"circle": [28, 15, 15], "offset": [1, 0]}]});
+    run(&mut s, "solid.cone", p);
+    let (base, _) = cone(&s);
+    assert_eq!(base.map(|c| c.to_string()), ["21", "15", "15"].map(String::from), "the base keeps where the circle put it");
+    let at = |x: f64, y: f64| Vec3::new(x, y, 16.0);
+    assert!(solid_at(&s, at(21.0, 15.0)) && solid_at(&s, at(23.0, 15.0)) && !solid_at(&s, at(24.5, 15.0)), "the cone stands on the boss's centre");
+    run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
+    assert!(solid_at(&s, at(31.0, 15.0)) && !solid_at(&s, at(21.0, 15.0)), "the cone follows the boss");
+}
+
+#[test]
+fn a_bad_cone_reference_is_refused() {
+    let mut s = plate();
+    let before = s.doc.features.len();
+    let edge = |p: [f64; 3], d: Value| json!({"edge": p, "distance": d});
+    for (refs, why) in [
+        (json!([edge([25.0, 30.0, 10.0], json!(5))]), "no edge"),
+        (json!([edge([0.0, 20.0, 10.0], json!(5)), edge([50.0, 20.0, 10.0], json!(5))]), "parallel"),
+        (json!([edge([0.0, 20.0, 10.0], json!(500))]), "cone's base off its face"),
+        (json!([edge([0.0, 20.0, 10.0], json!("5 deg"))]), "references"),
+    ] {
+        match s.execute("solid.cone", &standing_cone(refs.clone())) {
+            Err(EngineError::Internal(..)) | Ok(_) => panic!("{refs} is refused"),
+            Err(e) => assert!(e.to_string().contains(why), "{refs}: {e}"),
+        }
+        assert_eq!(s.doc.features.len(), before, "{refs} adds nothing");
+    }
+    let p = json!({"base": ["30 mm", "25 mm", "10 mm"], "radius": 3, "height": 5, "references": [edge([0.0, 20.0, 10.0], json!(5))]});
+    match s.execute("solid.cone", &p) {
+        Err(e) => assert!(e.to_string().contains("place a cone by its `base` given as numbers"), "{e}"),
+        Ok(_) => panic!("not with a base given as expressions"),
+    }
+    let values = crate::tests::hostile_values();
+    let mut panicked = Vec::new();
+    for v in &values {
+        for refs in [v.clone(), json!([v]), json!([{"edge": v, "distance": 5}]), json!([{"circle": v}])] {
+            for base in [json!([30, 25, 10]), v.clone()] {
+                let p = json!({"base": base, "radius": 3, "height": 5, "references": refs});
+                if let Err(EngineError::Internal(id, msg)) = s.execute("solid.cone", &p) {
+                    panicked.push(format!("{id} {p}: {msg}"));
+                }
+            }
+        }
+    }
+    assert!(panicked.is_empty(), "solid.cone panicked:\n{}", panicked.join("\n"));
 }

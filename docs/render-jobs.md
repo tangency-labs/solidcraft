@@ -41,8 +41,10 @@ undo, checkpoints and the design format. Closing/replacing a session cancels its
 the worker cannot publish a cancelled frame. Direct host-side document replacement
 preserves the installed image service while allocating fresh job ownership; old IDs
 and completed images never cross into the new document. `replace: true` cancels retained active
-and pending jobs before submitting the new request. A cancelled generation cannot
-publish late. A successful older generation never replaces a newer successful result.
+and pending jobs before submitting the new request. The start reply includes a
+replaced array of cancelled job IDs when it replaces any jobs. Export of a retained
+cancelled or failed job reports why no completed image is available. A cancelled
+generation cannot publish late. A successful older generation never replaces a newer successful result.
 
 Each document retains at most two live jobs, four recent terminal status records and
 one last successful image. Cancellation/failure preserves that image. A new successful
@@ -60,7 +62,21 @@ Cancellation, failure and final publication clear the provisional slot while
 preserving the previous successful result when no newer final exists. Each
 externally retained preview keeps its own admitted memory reservation.
 
+`ui.inspect.render.displayed_receipt` identifies the cached image submitted by the
+last completed, non-discarded UI pass. It contains the job, scene generation, pixel
+size, final/preview kind, optional checkpoint count/sequence and adaptive phase,
+and the egui frame/pass numbers. A live image uses its own captured source identity.
+Merely decoding or retaining an image does not produce a receipt. A completed UI pass
+without an image, or with a hidden, fully clipped, zero-opacity or comparison view,
+publishes no receipt. Logic-only updates retain the old completed pass numbers, so
+receipt presence alone does not establish a fresh paint. This is an image-shape submission receipt,
+not acknowledgement of GPU execution, compositor presentation or every visible paint.
+
 ## Native and browser execution
+
+Native Single, All and live CAD preparation workers use `kernel::kernel_thread`
+with an 8 MiB stack for Solidcore rc1. The admitted image executors consume the
+captured triangles; this worker policy adds no kernel calls to image execution.
 
 Each application installs one CPU host, shared by its documents. Native execution uses
 one worker and at most two queued inputs across documents; it runs without UI polling.
@@ -80,7 +96,9 @@ same clipped, supersampled triangle bounds as the rasterizer, including face opa
 overrides. Raster admission reports `projected_pixel_tests`; CPU raytracing and registered
 GPU executors omit this field and use their own work and memory budgets. Over-budget
 raster requests are rejected before a job is queued, with advice to reduce image
-dimensions or visible geometry.
+dimensions or visible geometry. CPU ray tracing admits the whole job's camera visits
+instead: `width × height × primary samples` over a fixed request, and the progressive
+path's own total, against the profile's published envelope (#23754).
 The worker retains its bounded preparation check. Encoded PNG bytes have an additional
 `8 * output_pixels + 65536` cap. Allocator and codec internals are estimates, not an
 operating-system memory quota. Limits fail with errors rather than allocating unbounded
@@ -98,6 +116,13 @@ render dependency. No external render engine or third-party art is introduced.
 ## Export and automation
 
 `render.export` takes `job`, `path` ending in `.png`, and `overwrite` (default false).
+With no `job` it takes the selected retained result, and while the newest render ended without an
+image (failed or cancelled) that is refused naming the job and carrying its own reason: writing a
+picture from further back is something a script can mistake for the render it asked for, and the
+only other sign is the job serial inside `frame` (#23754). Newest means submitted last, whichever
+of the jobs ended first: a job cancelled while queued stays the newest even when a job that was
+already running completes after it. Naming the job still exports it, and a
+job that ended without an image answers with its own failure rather than an unknown job.
 The destination is checked against the caller's existing file-access scope before
 reading the retained frame or calling either native writer. Disallowed folders and
 traversal are refused in both overwrite modes. Native no-clobber export writes/syncs a temporary beside the target and publishes it
