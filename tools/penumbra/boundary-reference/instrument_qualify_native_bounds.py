@@ -1,0 +1,85 @@
+"""Instrument a private plain native-shader source copy; no write to renderer.
+
+Tests only uncovered-identity scheduling of fixed bindings in the base
+shader. Texture, analytic light or glass-slot bounds remain outside this
+slice and prevent promotion to a general out_of_bounds=0 receipt.
+"""
+import argparse
+from pathlib import Path
+import re
+
+
+def instrument(source, lane):
+    # The scoped proof relies on exactly these evaluated source families.
+    # A new raw address in one of them must be reviewed, not silently left
+    # outside the instrumentation. Other buffer families remain unqualified.
+    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1)]:
+        if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
+            raise ValueError("unrecognized new queue or node index family")
+    if re.search(r"@binding\s*\(\s*12\s*\)",source):
+        raise ValueError("private native bounds binding occupied")
+    substitutions = (
+        ('// PENUMBRA_TEXTURE_BINDING',
+         '// PENUMBRA_TEXTURE_BINDING\n'+lane, 1),
+        ('    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}\n    let xy=',
+         '''    let i=id.x;
+    if !native_bounds_check(NATIVE_BOUNDS_PRIMARY, native_bounds_pixels(camera.dims.x,camera.dims.y,min(arrayLength(&rays),arrayLength(&incoming.ids)))) {return;}
+    if i>=camera.dims.x*camera.dims.y{return;}
+    let xy=''', 1),
+        ('    if id.x>=atomicLoad(&incoming.size){return;}',
+         '''    let native_incoming_count=atomicLoad(&incoming.size);
+    if !native_bounds_check(NATIVE_BOUNDS_INCOMING, native_incoming_count<=arrayLength(&incoming.ids)) {return;}
+    if id.x>=native_incoming_count {return;}''', 3),
+        ('let i=incoming.ids[id.x];',
+         '''let i=incoming.ids[id.x];
+    if !native_bounds_check(NATIVE_BOUNDS_RAY, native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))) {return;}
+    if !native_bounds_check(NATIVE_BOUNDS_RAY, i<camera.dims.x*camera.dims.y) {return;}''', 3),
+        ('        count--; let node=nodes[stack[count]];',
+         '''        count--;
+        let node_slot=stack[count];
+        if !native_bounds_check(NATIVE_BOUNDS_BVH_NODE, node_slot<arrayLength(&nodes)) {return Hit(FAR,MISS,1u);}
+        let node=nodes[node_slot];''', 1),
+        ('        if node.count>0u {',
+         '''        if node.count>0u {
+            if !native_bounds_check(NATIVE_BOUNDS_BVH_LEAF, native_bounds_span(node.start,node.count,arrayLength(&triangles))) {return Hit(FAR,MISS,1u);}''', 1),
+        ('            stack[count]=node.start;stack[count+1u]=node.start+1u;count+=2u;',
+         '''            if !native_bounds_check(NATIVE_BOUNDS_BVH_CHILD, native_bounds_span(node.start,2u,arrayLength(&nodes))) {return Hit(FAR,MISS,1u);}
+            stack[count]=node.start;stack[count+1u]=node.start+1u;count+=2u;''', 1),
+        ('    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}\n    let ray=rays[i];',
+         '''    let i=id.x;
+    let cap=min(arrayLength(&film),arrayLength(&rays));
+    if !native_bounds_check(NATIVE_BOUNDS_ACCUMULATE, native_bounds_pixels(camera.dims.x,camera.dims.y,cap)) {return;}
+    if i>=camera.dims.x*camera.dims.y{return;}
+    let ray=rays[i];''', 1),
+        ('        film[camera.dims.x*camera.dims.y+i]+=vec4<f32>(1.0,0.0,0.0,0.0);',
+         '''        let pixel_count=camera.dims.x*camera.dims.y;
+        if !native_bounds_check(NATIVE_BOUNDS_FILM_GUIDE, native_bounds_span(pixel_count,i+1u,arrayLength(&film))) {return;}
+        film[pixel_count+i]+=vec4<f32>(1.0,0.0,0.0,0.0);''', 1),
+    )
+    for before, after, count in substitutions:
+        if source.count(before)!=count:
+            raise ValueError("native shader revision differs from audited source edge")
+        source=source.replace(before,after)
+    return source
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("shader_root",type=Path)
+    parser.add_argument("output",type=Path)
+    a=parser.parse_args()
+    lane=Path(__file__).with_name("qualify_native_bounds.wgsl").read_text()
+    source=instrument((a.shader_root/"wavefront.wgsl").read_text(),lane)
+    includes=("closed_carrier_forward.wgsl","smooth_interface.wgsl",
+              "rough_interface.wgsl","hdr_stub.wgsl")
+    legacy=(a.shader_root.parent/"path"/"aging.wgsl").read_text()
+    shared, marker, _ = legacy.partition("fn aged_surface(")
+    if not marker:
+        raise ValueError("unavailable native shared aging declarations")
+    with a.output.open("x") as out:
+        out.write(source+"\n"+"\n".join((a.shader_root/k).read_text() for k in includes))
+        out.write("\n"+shared+"\n"+(a.shader_root/"aging_wavefront.wgsl").read_text())
+
+
+if __name__=="__main__":
+    main()

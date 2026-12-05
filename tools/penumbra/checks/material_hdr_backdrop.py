@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -105,6 +106,44 @@ def srgb(rgb):
     return np.rint(255*np.where(v<=.0031308,12.92*v,1.055*np.power(v,1/2.4)-.055)).astype(np.uint8)
 
 
+def bounded_film(path):
+    if path.stat().st_size > 32*MAX_PIXELS+16_384:
+        raise ValueError("film byte budget exceeded")
+    with path.open("rb") as f:
+        buf=io.BytesIO(f.read(16_384))
+    if buf.read(8) != bytes.fromhex("762f310102000000"):
+        raise ValueError("only native scanline EXR is supported")
+    def bounded_string():
+        out=bytearray()
+        for _ in range(129):
+            b=buf.read(1)
+            if b==b"\0":
+                return bytes(out)
+            if not b:
+                break
+            out.extend(b)
+        raise ValueError("invalid bounded EXR header")
+    while name:=bounded_string():
+        kind=bounded_string()
+        data=buf.read(4)
+        if len(data)!=4:
+            raise ValueError("truncated EXR header")
+        n=struct.unpack("<I",data)[0]
+        if n>2048:
+            raise ValueError("EXR attribute too large")
+        data=buf.read(n)
+        if len(data)!=n:
+            raise ValueError("truncated EXR attribute")
+        if name==b"dataWindow":
+            if kind!=b"box2i" or n!=16:
+                raise ValueError("invalid EXR dataWindow")
+            x,y,w,h=struct.unpack("<iiii",data)
+            if (x,y)!=(0,0) or not 1<=w+1<=8192 or not 1<=h+1<=8192 or (w+1)*(h+1)>MAX_PIXELS:
+                raise ValueError("film pixel budget exceeded")
+            return
+    raise ValueError("missing EXR dataWindow")
+
+
 def sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
@@ -133,6 +172,15 @@ class Test(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"truncated"):
                 read_hdr(p)
 
+    def test_rejects_oversized_exr_dimensions_before_native_reader(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"p.exr"
+            p.write_bytes(bytes.fromhex("762f310102000000") +
+                          b"dataWindow\0box2i\0" +
+                          struct.pack("<Iiiii",16,0,0,2**30,100))
+            with self.assertRaisesRegex(ValueError,"film pixel budget"):
+                bounded_film(p)
+
     def test_rejects_bad_exposure_or_coverage(self):
         with self.assertRaisesRegex(ValueError,"independent backplate gain"):
             backdrop(np.ones((8,8,3)),(1,1),gain=float("nan"))
@@ -153,6 +201,7 @@ def main():
         return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Test)).wasSuccessful() else 1
     if a.film is None or a.hdr is None or a.output is None or a.output.suffix.lower()!=".png":
         p.error("provide film EXR, source HDR and a new preview PNG")
+    bounded_film(a.film)
     before=sha(a.film)
     probe=Master(a.film)
     try:

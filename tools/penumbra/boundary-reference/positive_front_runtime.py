@@ -44,6 +44,8 @@ class Capture:
     words: OriginWords
     sample: SampleKey
     previous: Encounter | None = None
+    # Match the native upper segment contract (t < end), without a lower EPS.
+    end: Q | None = None
     ids: tuple[int, ...] = field(init=False)
     payload: bytes | None = field(init=False)
     key: str = field(init=False)
@@ -51,13 +53,22 @@ class Capture:
     def __post_init__(self):
         if not isinstance(self.sample, SampleKey):
             raise Unresolved("closed-carrier ray requires a captured sample identity")
+        if self.end is not None:
+            try:
+                end = Q(self.end)
+            except (TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
+                raise Unresolved("closed-carrier segment end is not a finite retained value") from exc
+            if end <= 0:
+                raise Unresolved("closed-carrier segment end must be positive")
+            object.__setattr__(self, "end", end)
         if not all(lo <= x <= hi for (lo, hi), x in zip(self.words.enclose(), self.ray.origin, strict=True)):
             raise Unresolved("retained origin words do not contain the exact transport anchor")
         facets = tuple(t for body in self.scene.carriers for t in body.facets)
         object.__setattr__(self, "ids", tuple(t.primitive for t in facets))
         key = (
-            "penumbra-positive-front-1",
-            self.scene.revision, self.sample.record(), tuple(map(str, self.ray.origin)),
+            "penumbra-positive-front-2",
+            self.scene.revision, self.sample.record(), None if self.end is None else str(self.end),
+            tuple(map(str, self.ray.origin)),
             tuple(map(str, self.ray.direction)),
             tuple(tuple(map(str, v)) for v in (self.words.base, self.words.hi, self.words.lo, self.words.radius)),
             tuple((t.primitive, t.owner, tuple(tuple(map(str, p)) for p in t.vertices)) for t in facets),
@@ -115,6 +126,21 @@ def _rows(capture, rows):
     return tuple(result)
 
 
+def _clip(bounds, end):
+    if end is None:
+        return bounds
+    clipped = []
+    for b in bounds:
+        if b.kind == "hit" and b.lo >= end:
+            # Even its earliest possible travel is outside the open segment.
+            b = Bound(b.primitive, "miss")
+        elif b.kind == "hit" and b.hi >= end:
+            # The native packet cannot decide the relation to the end yet.
+            b = Bound(b.primitive, "defer", b.lo)
+        clipped.append(b)
+    return tuple(clipped)
+
+
 def _exact(capture, budget, reason):
     if len(capture.ids) > budget:
         return Result("exact_pending", reason + ": exact budget exhausted")
@@ -128,6 +154,8 @@ def _exact(capture, budget, reason):
     t = (h.point[n] - capture.ray.origin[n]) / capture.ray.direction[n]
     if t <= 0:
         return Result("unresolved", "exact fallback failed to prove positive front travel")
+    if capture.end is not None and t >= capture.end:
+        return Result("exact_escape", "first exact positive boundary is outside the open segment")
     return Result("exact_entry", reason, h.primitives, (t, t), h.point)
 
 
@@ -154,10 +182,10 @@ def route(capture, packet, *, exact_budget, queue_capacity):
             return Result("unresolved", "non-exterior origin lacks an authorized previous event")
         if packet is None or not packet.complete:
             return _exact(capture, exact_budget, "incomplete native enumeration")
-        rows = _rows(capture, packet.rows)
+        rows = _clip(_rows(capture, packet.rows), capture.end)
         step = decide(rows, queue_capacity)
         if step.status == "miss":
-            return Result("fast_escape", "all complete candidates had certified misses")
+            return Result("fast_escape", "no complete candidate certificate is inside the open segment")
         if step.status != "fast":
             return _exact(capture, exact_budget, "conservative candidate ordering: " + step.status)
         p, = step.candidates

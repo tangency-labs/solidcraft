@@ -6,9 +6,9 @@ const integer = n => Number.isSafeInteger(n) && n >= 0;
 const copy = v => structuredClone(v);
 const TERMINAL = new Set(['cancelled', 'completed', 'failed']);
 const PHASE = new Set(['queued', 'preparing', 'running', 'encoding', 'cancelling', ...TERMINAL]);
-const nativeId = id => id && typeof id === 'object' &&
+export const nativeId = id => id && typeof id === 'object' &&
   Object.keys(id).length === 3 && ['session','serial','generation'].every(k => integer(id[k]));
-const sameJob = (a,b) => a===b || (nativeId(a) && nativeId(b) &&
+export const sameJob = (a,b) => a===b || (nativeId(a) && nativeId(b) &&
   a.session===b.session && a.serial===b.serial && a.generation===b.generation);
 
 
@@ -123,7 +123,7 @@ export class LiveWorkspace {
     this.#pending = null;
     const key = Object.freeze({session:this.#session, revision:this.#revision,
       generation:p.generation, serial:++this.#serial});
-    this.#active = {key, sample:0};
+    this.#active = {key, sample:0, sequence:0};
     return {action:'startPreview', executor:EXECUTOR, key, mode:p.mode,
       shot:copy(p.shot), dirty:[...this.#dirty].sort()};
   }
@@ -164,9 +164,15 @@ export class LiveWorkspace {
     if (!a || !this.#matches(key) || !nativeId(status?.job) ||
         !sameJob(a.job,status.job) || !PHASE.has(status.progress?.phase)) return false;
     if (status.scene_generation !== key.generation) a.captureMismatch = true;
-    const frame = status.preview?.frame;
-    const ok = frame?.scene_generation===key.generation && sameJob(frame.job,a.job) &&
-      frame.executor===EXECUTOR && this.accept({key,job:status.job,sample:status.preview.samples_per_pixel,film});
+    const preview = status.preview;
+    const frame = preview?.frame;
+    const phase = status.progress.phase;
+    if (phase === 'cancelling') a.cancelling = true;
+    const ok = (phase === 'running' || phase === 'encoding' || phase === 'completed') &&
+      integer(preview?.frame_sequence) && preview.frame_sequence > a.sequence &&
+      frame?.scene_generation===key.generation && sameJob(frame.job,a.job) &&
+      frame.executor===EXECUTOR && this.accept({key,job:status.job,sample:preview.samples_per_pixel,film});
+    if (ok) a.sequence = preview.frame_sequence;
     // A cancel request usually reports cancelling, not a terminal phase.
     if (TERMINAL.has(status.progress.phase)) this.ended(key,status.job);
     return !!ok;

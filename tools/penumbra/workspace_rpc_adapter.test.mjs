@@ -54,3 +54,22 @@ test('simulated Final request retains raw master and exports only exact complete
   await w.exportFinal(f,'opus.exr');
   assert.deepEqual(calls.at(-1),['render.export',{job:f.job,format:'exr',path:'opus.exr',overwrite:false}]);
 });
+
+test('never permits omitted or malformed JobId to select or cancel the live queue by default', async()=>{
+  const calls=[];
+  const w=new WorkspaceRpc((name,p)=>{calls.push([name,p]);return {...snap.status,job:null};});
+  await assert.rejects(w.cancel(),/exact native job/);
+  await assert.rejects(w.poll({...snap.status.job,generation:-1}),/exact native job/);
+  await assert.rejects(w.exportFinal({mode:'final',generation:1},'x.exr'),/exact native job/);
+  assert.deepEqual(calls,[]);
+  const broken=new WorkspaceRpc(name=>name==='render.preflight'?snap.preflight:{...snap.status,job:null});
+  await assert.rejects(broken.start(intent),/exact native job/);
+});
+
+test('rejects malformed or wrong-color retained EXR metadata',async()=>{
+  const final=structuredClone(snap.status);
+  final.resolved.profile.mode='final';
+  final.linear_master.encoding='srgb';
+  const w=new WorkspaceRpc(()=>final);
+  await assert.rejects(w.exportFinal({job:final.job,mode:'final',generation:1},'x.exr'),/matching retained/);
+});

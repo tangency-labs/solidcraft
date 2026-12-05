@@ -5,6 +5,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
     ContactNotCertified,
+    StaleSceneCapture,
     WrongMaterialOwnership,
     UnsupportedMaterial,
     MissingAbsoluteConstants,
@@ -22,20 +23,30 @@ enum OpticalData {
 
 #[derive(Clone, Copy)]
 struct DielectricBand {
+    capture_revision: u64,
     occurrence: u32,
     wavelength_nm: f32,
     ior: f32,
     sigma_per_mm: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetalClosure {
+    SmoothBulk,
+    RoughBulk,
+    Coated,
+}
+
 #[derive(Clone, Copy)]
 struct MetalBand {
+    capture_revision: u64,
     occurrence: u32,
-    smooth_bulk: bool,
+    closure: MetalClosure,
     optical: OpticalData,
 }
 
 struct ContactWitness {
+    capture_revision: u64,
     interface_id: u32,
     glass: u32,
     metal: u32,
@@ -46,6 +57,8 @@ struct ContactWitness {
 // Deliberately non-Copy/non-Clone. The accepted request owns the incident
 // segment, so an admitted packet cannot charge it via this API again.
 struct IncidentSegment {
+    capture_revision: u64,
+    wavelength_nm: f32,
     occupied_medium: u32,
     travel_mm: f32,
     facing_cosine: f32,
@@ -53,6 +66,8 @@ struct IncidentSegment {
 }
 
 struct Admitted {
+    capture_revision: u64,
+    wavelength_nm: f32,
     reflection_medium: u32,
     packet: [f32; 8],
 }
@@ -70,6 +85,13 @@ fn admit(
     if w.interface_id == 0 || !w.reciprocal_exact_face || !w.exits_glass_enters_metal {
         return Err(Refusal::ContactNotCertified);
     }
+    if w.capture_revision == 0
+        || glass.capture_revision != w.capture_revision
+        || metal.capture_revision != w.capture_revision
+        || chord.capture_revision != w.capture_revision
+    {
+        return Err(Refusal::StaleSceneCapture);
+    }
     if w.glass == 0
         || w.metal == 0
         || w.glass == w.metal
@@ -79,7 +101,7 @@ fn admit(
     {
         return Err(Refusal::WrongMaterialOwnership);
     }
-    if !metal.smooth_bulk {
+    if metal.closure != MetalClosure::SmoothBulk {
         return Err(Refusal::UnsupportedMaterial);
     }
     let OpticalData::ExplicitSynthetic {
@@ -90,7 +112,10 @@ fn admit(
     else {
         return Err(Refusal::MissingAbsoluteConstants);
     };
-    if !between(wavelength_nm, 360.0, 830.0) || glass.wavelength_nm != wavelength_nm {
+    if !between(wavelength_nm, 360.0, 830.0)
+        || glass.wavelength_nm != wavelength_nm
+        || chord.wavelength_nm != wavelength_nm
+    {
         return Err(Refusal::BandMismatch);
     }
     if !between(n, 1e-5, 1e3)
@@ -110,6 +135,8 @@ fn admit(
         return Err(Refusal::InvalidPath);
     }
     Ok(Admitted {
+        capture_revision: w.capture_revision,
+        wavelength_nm,
         reflection_medium: w.glass,
         packet: [
             glass.ior,
@@ -135,6 +162,7 @@ mod tests {
     fn test_case() -> (ContactWitness, DielectricBand, MetalBand, IncidentSegment) {
         (
             ContactWitness {
+                capture_revision: 71,
                 interface_id: 42,
                 glass: 4,
                 metal: 7,
@@ -142,14 +170,16 @@ mod tests {
                 exits_glass_enters_metal: true,
             },
             DielectricBand {
+                capture_revision: 71,
                 occurrence: 4,
                 wavelength_nm: 550.0,
                 ior: 1.55,
                 sigma_per_mm: 0.038,
             },
             MetalBand {
+                capture_revision: 71,
                 occurrence: 7,
-                smooth_bulk: true,
+                closure: MetalClosure::SmoothBulk,
                 optical: OpticalData::ExplicitSynthetic {
                     wavelength_nm: 550.0,
                     n: 0.9,
@@ -157,6 +187,8 @@ mod tests {
                 },
             },
             IncidentSegment {
+                capture_revision: 71,
+                wavelength_nm: 550.0,
                 occupied_medium: 4,
                 travel_mm: 12.0,
                 facing_cosine: 1.,
@@ -170,6 +202,8 @@ mod tests {
         let (w, g, m, p) = test_case();
         let a = admit(w, g, m, p).unwrap();
         assert_eq!(a.reflection_medium, 4);
+        assert_eq!(a.capture_revision, 71);
+        assert_eq!(a.wavelength_nm, 550.0);
         assert_eq!(a.packet, [1.55, 0.9, 4.2, 1.0, 0.038, 12.0, 0.0, 0.0]);
     }
 
@@ -227,15 +261,34 @@ mod tests {
             k: 0.0,
         };
         assert_eq!(admit(w, g, m, p).err(), Some(Refusal::InvalidOptics));
-        let (w, g, mut m, p) = test_case();
-        m.smooth_bulk = false;
-        assert_eq!(admit(w, g, m, p).err(), Some(Refusal::UnsupportedMaterial));
+        for closure in [MetalClosure::RoughBulk, MetalClosure::Coated] {
+            let (w, g, mut m, p) = test_case();
+            m.closure = closure;
+            assert_eq!(admit(w, g, m, p).err(), Some(Refusal::UnsupportedMaterial));
+        }
         let (w, g, m, mut p) = test_case();
         p.already_attenuated = true;
         assert_eq!(
             admit(w, g, m, p).err(),
             Some(Refusal::PathAlreadyAttenuated)
         );
+    }
+
+    #[test]
+    fn refuse_mutually_agreeing_materials_for_wrong_path_band_or_stale_pose() {
+        let (w, g, m, mut p) = test_case();
+        p.wavelength_nm = 650.0;
+        assert_eq!(admit(w, g, m, p).err(), Some(Refusal::BandMismatch));
+        for authority in 0..4 {
+            let (mut w, mut g, mut m, mut p) = test_case();
+            match authority {
+                0 => w.capture_revision = 72,
+                1 => g.capture_revision = 72,
+                2 => m.capture_revision = 72,
+                _ => p.capture_revision = 72,
+            }
+            assert_eq!(admit(w, g, m, p).err(), Some(Refusal::StaleSceneCapture));
+        }
     }
 
     #[test]
@@ -253,11 +306,24 @@ mod tests {
             .unwrap();
         let mut expected = Vec::new();
         let mut inp = child.stdin.take().unwrap();
-        for distance in [0.0, 2.0, 12.0, 34.0] {
-            let (w, g, m, mut p) = test_case();
+        for (band, distance) in [(550., 0.), (650., 2.), (550., 12.), (650., 34.)] {
+            let (w, mut g, mut m, mut p) = test_case();
             p.travel_mm = distance;
+            p.wavelength_nm = band;
+            if band == 650.0 {
+                g.wavelength_nm = band;
+                g.ior = 1.48;
+                g.sigma_per_mm = 0.021;
+                m.optical = OpticalData::ExplicitSynthetic {
+                    wavelength_nm: band,
+                    n: 0.51,
+                    k: 5.0,
+                };
+            }
             let bundle = admit(w, g, m, p).unwrap();
             assert_eq!(bundle.reflection_medium, 4);
+            assert_eq!(bundle.capture_revision, 71);
+            assert_eq!(bundle.wavelength_nm, band);
             let [ni, n, k, _, sigma, d, _, _] = bundle.packet.map(f64::from);
             let r = ((n - ni).powi(2) + k.powi(2)) / ((n + ni).powi(2) + k.powi(2));
             let beer = (-sigma * d).exp();

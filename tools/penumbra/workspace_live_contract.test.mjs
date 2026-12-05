@@ -149,12 +149,12 @@ test('native status validates exact job triple, scene generation and frame execu
   w.open(0,proposal(23));
   const a=w.advance(0), job={session:4,serial:8,generation:23};
   const s=(phase, p=2, frame={job:{...job},scene_generation:23,executor:'penumbra'})=>({
-    job:{...job},scene_generation:23,progress:{phase},preview:{samples_per_pixel:p,frame}
+    job:{...job},scene_generation:23,progress:{phase},preview:{samples_per_pixel:p,frame_sequence:1,frame}
   });
   assert(w.startNative(a.key,s('queued')));
   assert(!w.statusNative(a.key,s('running',2,{job,scene_generation:23,executor:'legacy'}),'wrong'));
   assert(w.statusNative(a.key,s('running'),'film'));
-  assert(!w.statusNative(a.key,s('running'),'replay'));
+  assert(!w.statusNative(a.key,s('running',3),'replay'));
   edit(w,1,24,['camera']);
   assert.deepEqual(w.advance(1).job,job);
   assert(!w.statusNative(a.key,s('cancelling'),'stale'));
@@ -173,4 +173,17 @@ test('native start with a mismatched scene is tracked only for safe cancellation
   assert(w.startNative(a.key,{job,scene_generation:3,progress:{phase:'queued'}}));
   assert.deepEqual(w.advance(1).job,job);
   assert.equal(w.advance(1),null);
+});
+
+test('cancelling and failed statuses never publish residual preview metadata', () => {
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  const a=w.advance(0), job={session:4,serial:8,generation:0};
+  const s=phase=>({job,scene_generation:23,progress:{phase},preview:{frame_sequence:1,samples_per_pixel:3,
+    frame:{job,scene_generation:23,executor:'penumbra'}}});
+  assert(w.startNative(a.key,s('queued')));
+  assert(!w.statusNative(a.key,s('cancelling'),'residual'));
+  assert(!w.statusNative(a.key,s('running'),'reordered'));
+  assert(!w.statusNative(a.key,s('failed'),'residual'));
+  assert.equal(w.presentationFrame(),null);
 });

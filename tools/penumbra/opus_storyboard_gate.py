@@ -64,6 +64,8 @@ def completeness(original, captures, document, features, meshes):
          "unexpected saved scene inventory")
     shot = current["setup"]
     need(pin(shot) == pin(document["render"]["setups"]["Opus V"]), "stale saved setup readback")
+    need(pin(compatibility["setup"]) == pin(document["render"]["setups"][compatibility["name"]]),
+         "stale compatibility setup readback")
     app = document["appearances"]["bodies"]
     ids = classify_groups(features)
     by_feature = {i: role for role,i in ids.items()}
@@ -194,36 +196,58 @@ def plan_samples(camera, lights, role_bounds, source_floor, shots=SHOTS):
     return result
 
 
-def finite_tree(x):
-    if isinstance(x,(tuple,list)):
-        return all(finite_tree(y) for y in x)
-    return x is None or isinstance(x,str) or number(x)
+def bounded_tuple(values, size):
+    return isinstance(values, tuple) and len(values) == size and all(number(v) for v in values)
 
 
 def analyze_timeline(rows):
-    need(len(rows) == 60*FPS and all(i == row[0] and finite_tree(row) for i,row in enumerate(rows)),
-         "timeline is not one finite minute at the intended frame rate")
-    names = [s[0] for s in SHOTS]
-    plan = {s[0]:s for s in SHOTS}
-    frame_counts, transitions = Counter(r[1] for r in rows), Counter()
-    need(list(frame_counts) == names and all(frame_counts[name] == plan[name][1]*FPS for name in names),
-         "lost, renamed or shortened editorial shot")
-    for prev, cur in zip(rows, rows[1:]):
-        if not prev[1] == cur[1]:
-            transitions["cuts"] += 1
-            continue
-        need(prev[3] == cur[3], "light selector changed within a shot")
-        for key,i in (("camera",2),("light",4),("car",5),("rotor",6)):
-            transitions[key] += prev[i] != cur[i]
-    need(transitions["cuts"] == len(SHOTS)-1, "shot ranges are not consecutive")
-    for name, _, anchors, light_id, _, turns in SHOTS:
-        s = [row for row in rows if row[1] == name]
-        need(len({r[2] for r in s}) > 1 and len({r[4] for r in s}) > 1 and
-             {r[3] for r in s} == {light_id}, "camera/light animation lane froze")
-        need(("vehicle" in anchors) == (None not in {r[5] for r in s})
-             and ("vehicle" not in anchors or len({r[5] for r in s}) > 1), "vehicle channel missing or frozen")
-        need(bool(turns) == (None not in {r[6] for r in s})
-             and (not turns or len({r[6] for r in s}) > 1), "rotor channel missing or frozen")
+    need(len(rows) == 60*FPS, "timeline is not one finite minute at the intended frame rate")
+    frame_counts, transitions = Counter(), Counter()
+    cursor = 0
+    for name, duration_s, anchors, light_id, _, turns in SHOTS:
+        end = cursor + duration_s*FPS
+        shot = rows[cursor:end]
+        for i, row in enumerate(shot, cursor):
+            need(isinstance(row,tuple) and len(row) == 7 and type(row[0]) is int and
+                 row[0] == i and row[1] == name, "invalid frame or non-contiguous shot")
+            _, _, camera, selected, lamp, car, rotor = row
+            need(bounded_tuple(camera,6) and abs(camera[1]) < math.pi/2 and camera[2] > 0,
+                 "invalid camera orbit/distance/target")
+            need(type(selected) is int and selected == light_id and bounded_tuple(lamp,4) and lamp[3] > 0,
+                 "invalid light selector/position/gain")
+            need(bounded_tuple(car,3) if "vehicle" in anchors else car is None,
+                 "unexpected or malformed vehicle channel")
+            need(number(rotor) if turns else rotor is None, "unexpected or malformed rotor channel")
+        frame_counts[name] = len(shot)
+        cursor = end
+        for prev, cur in zip(shot,shot[1:]):
+            for key,i in (("camera",2),("light",4),("car",5),("rotor",6)):
+                transitions[key] += prev[i] != cur[i]
+            # Renderer-independent editorial guardrails. Discontinuities across
+            # hard cuts are intentional; teleporting between adjacent frames is not.
+            need(abs(cur[2][0]-prev[2][0]) < .02 and abs(cur[2][1]-prev[2][1]) < .02 and
+                 abs(math.log(cur[2][2])-math.log(prev[2][2])) < .02,
+                 "discontinuous camera orbit/zoom")
+            need(vehicle.magnitude(vehicle.sub(cur[2][3:],prev[2][3:])) <= 120.,
+                 "discontinuous camera target")
+            need(vehicle.magnitude(vehicle.sub(cur[4][:3],prev[4][:3])) <= 3. and
+                 abs(cur[4][3]-prev[4][3]) < .03, "discontinuous light position/gain")
+            if cur[5] is not None:
+                # The native track peaks at about 2506 mm/s (105 mm/frame).
+                need(vehicle.magnitude(vehicle.sub(cur[5],prev[5])) <= 120.,
+                     "discontinuous vehicle channel")
+        need(len({r[2][:3] for r in shot}) > 1 and len({r[4][:3] for r in shot}) > 1 and
+             len({r[4][3] for r in shot}) > 1, "camera/light animation lane froze")
+        if "vehicle" in anchors:
+            need(len({r[5] for r in shot}) > 1, "vehicle channel missing or frozen")
+        if turns:
+            step = 2*math.pi*turns/(len(shot)-1)
+            need(all(math.isclose(r[6],i*step,abs_tol=1e-10,rel_tol=0.) for i,r in enumerate(shot)),
+                 "rotor channel missing or frozen, reversed, or discontinuous")
+        if name == "car-follow":
+            offset = vehicle.sub(shot[0][2][3:],shot[0][5])
+            need(all(vehicle.magnitude(vehicle.sub(vehicle.sub(r[2][3:],r[5]),offset)) < 1e-7
+                     for r in shot), "follow camera is detached from the vehicle")
     need(all(transitions[k] > 0 for k in ("camera","light","car","rotor")),
          "one or more independent story lanes never changed")
     need(len({next(r[2][3:] for r in rows if r[1]==name)
@@ -232,7 +256,7 @@ def analyze_timeline(rows):
     need(len({r[2][3:] for r in rows if r[1]=="car-follow"}) > 1, "follow camera did not move its target")
     return {
         "frames_planned": len(rows), "fps": FPS, "seconds": len(rows)/FPS, "delivery_dimensions": DIMENSIONS,
-        "shot_frame_counts": dict(frame_counts), "cut_count": transitions.pop("cuts"),
+        "shot_frame_counts": dict(frame_counts), "cut_count": len(SHOTS)-1,
         "in_shot_frame_to_frame_motion_counts": dict(transitions),
         "scope": "dry_run_motion_coverage_not_native_sequence_or_framing",
         "render_launched": False, "render_qualified": False,

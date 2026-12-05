@@ -1,0 +1,120 @@
+//! Validate the fully patched live-source shader with Naga, then run one
+//! tiny synthetic workgroup using the identical injected lane. Software only.
+use naga::{
+    front::wgsl::parse_str,
+    valid::{Capabilities, ValidationFlags, Validator},
+};
+use std::time::Duration;
+use wgpu::util::DeviceExt;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args_os()
+        .nth(1)
+        .ok_or("missing private instrumented live WGSL")?;
+    let patched = std::fs::read_to_string(path)?;
+    let module = parse_str(&patched).map_err(|e| e.emit_to_string(&patched))?;
+    Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)?;
+    assert!(
+        ["primary", "intersect", "shade", "shadow", "accumulate"]
+            .iter()
+            .all(|p| module.entry_points.iter().any(|e| e.name == *p))
+    );
+
+    let probe = concat!(
+        include_str!("qualify_native_bounds.wgsl"),
+        r#"
+@compute @workgroup_size(8)
+fn probe(@builtin(global_invocation_id) id:vec3<u32>){
+    let x=id.x;
+    if x==0u {_ = native_bounds_check(NATIVE_BOUNDS_PRIMARY,native_bounds_pixels(256u,96u,24576u));}
+    if x==1u {_ = native_bounds_check(NATIVE_BOUNDS_INCOMING,native_bounds_span(0u,8u,8u));}
+    if x==2u {_ = native_bounds_check(NATIVE_BOUNDS_RAY,native_bounds_span(7u,1u,7u));}
+    if x==3u {_ = native_bounds_check(NATIVE_BOUNDS_BVH_NODE,native_bounds_span(0u,1u,0u));}
+    if x==4u {_ = native_bounds_check(NATIVE_BOUNDS_BVH_LEAF,native_bounds_span(0xffffffffu,2u,0xffffffffu));}
+    if x==5u {_ = native_bounds_check(NATIVE_BOUNDS_BVH_CHILD,native_bounds_span(56u,2u,57u));}
+    if x==6u {_ = native_bounds_check(NATIVE_BOUNDS_ACCUMULATE,native_bounds_pixels(0xffffffffu,2u,0xffffffffu));}
+    if x==7u {_ = native_bounds_check(NATIVE_BOUNDS_FILM_GUIDE,native_bounds_span(364u,12u,376u));}
+}
+"#
+    );
+    let inst = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        force_fallback_adapter: true,
+        compatible_surface: None,
+        ..Default::default()
+    }))?;
+    let info = adapter.get_info();
+    assert_eq!(
+        (info.backend, info.device_type),
+        (wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu)
+    );
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+    let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(probe.into()),
+    });
+    let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("probe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let host = [419u32, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let output = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &host,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    });
+    let capture = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        mapped_at_creation: false,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    });
+    let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 12,
+            resource: output.as_entire_binding(),
+        }],
+    });
+    let mut enc = d.create_command_encoder(&Default::default());
+    {
+        let mut p = enc.begin_compute_pass(&Default::default());
+        p.set_pipeline(&pipeline);
+        p.set_bind_group(0, &group, &[]);
+        p.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&output, 0, &capture, 0, 16);
+    let submission = q.submit([enc.finish()]);
+    let slice = capture.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    d.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(8)),
+    })?;
+    rx.recv_timeout(Duration::from_secs(10))??;
+    let buf = slice.get_mapped_range()?;
+    let ledger = buf
+        .chunks_exact(4)
+        .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(ledger, [419, 255, 124, 0]);
+    println!(
+        "Actual live-source WGSL validated. Software Vulkan: 8 guarded domains seen, 5 injected faults sticky."
+    );
+    Ok(())
+}

@@ -66,4 +66,6 @@ The [live-preview contract](../../tools/penumbra/workspace_live_contract.md) and
 - The [boundary record](BOUNDARY_EVENTS.md) separates Radeon diagnostics from software Vulkan fixtures and details why a complete tile receipt still needs observed bounds.
 - The [Workspace RPC replay](../../tools/penumbra/workspace_rpc_adapter.md) reuses real Radeon Preview metadata, and tests Final/export bookkeeping with deliberately synthetic payloads. The desktop connection and true Final remain open.
 - The [Opus V inventory and storyboard gate](opus_storyboard_gate.md) checks authored appearances, lights, aging and separate animation lanes for a planned 60-second 4K sequence. It is not a render launch.
-- `tools/penumbra/checks/check_denoise_temporal.py` compares consecutive EXRs against a pinned independent reference. Synthetic EXR tests distinguish reduced static flicker from a lagged moving edge. It does not replace the per-frame quality gate, test partially covered silhouettes, or qualify OIDN on Opus V animation.
+- `tools/penumbra/checks/check_denoise_temporal.py` compares consecutive EXRs against a pinned independent reference. Synthetic EXR tests distinguish reduced static flicker from a lagged moving edge. It does not replace the per-frame quality gate, qualify all silhouette types, or qualify OIDN on Opus V animation.
+
+See the [code review and prioritized status matrix](QUALITY_REVIEW.md) for the current ten implementation lanes and how each is verified.

@@ -53,11 +53,11 @@ def cube(k,owner,start,end):
     return Carrier(owner,rows)
 
 
-def make_capture(scene,ray,i,*,base=None,previous=None):
+def make_capture(scene,ray,i,*,base=None,previous=None,end=None):
     if base is None:
         base=scene.carriers[0].facets[0].vertices[0]
     return Capture(scene,ray,OriginWords.from_point(base,ray.origin),
-                   SampleKey("closed carrier frame",i,0,3,7),previous)
+                   SampleKey("closed carrier frame",i,0,3,7),previous,end)
 
 
 def scenes():
@@ -93,6 +93,16 @@ def inventory():
                 yield group,make_capture(Scene(scene.revision,scene.carriers[::-1]),ray,count,
                                          base=scene.carriers[0].facets[0].vertices[0])
                 count+=1
+        # The same truly short front ray on either side of the upper bound.
+        # The shader sees identical leaf geometry, but the routing receipt
+        # and expected transport decision must change with the segment.
+        dt=TINY/64
+        p=map_point(k,(0,Q(2,7),Q(1,5)))
+        w=map_vector(k,tuple(map(Q,DIRECTIONS[1])))
+        ray=Ray(sub(p,tuple(TINY*x for x in w)),w)
+        for family,end in (("end-before",TINY-dt),("end-equal",TINY),("end-after",TINY+dt)):
+            yield family,make_capture(scene,ray,count,end=end)
+            count+=1
 
 
 def oracle(capture):
@@ -103,7 +113,10 @@ def oracle(capture):
     if hit is None:
         return None,None,True
     k=next(i for i,d in enumerate(capture.ray.direction) if d)
-    return hit,(hit.point[k]-capture.ray.origin[k])/capture.ray.direction[k],True
+    t=(hit.point[k]-capture.ray.origin[k])/capture.ray.direction[k]
+    if capture.end is not None and t>=capture.end:
+        return None,None,True
+    return hit,t,True
 
 
 def compare(capture,result):
@@ -151,6 +164,12 @@ def run_software(executable):
         if family=="corner":
             assert not defined and result.action=="unresolved",(capture.sample,result)
             totals["noncoplanar_corners_refused"]+=1
+        if family in ("end-before","end-equal"):
+            assert defined and hit is None and result.action in ("fast_escape","exact_escape")
+            totals["exclusive_endpoint_escapes"]+=1
+        if family=="end-after":
+            assert defined and hit is not None and t==TINY
+            totals["positive_hits_before_endpoint"]+=1
         if family=="near" and t is not None and 0<t<=TINY*64:
             totals["strict_near_front"]+=1
     assert min(totals["fast_entry"],totals["exact_entry"],totals["exact_shared_edges"],totals["strict_near_front"])>0
@@ -201,6 +220,38 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(r.action,"exact_entry")
         self.assertEqual(r.interval,(Q(2),Q(2)))
         self.assertIn("zero ownership",r.reason)
+
+    def test_finite_end_is_exclusive_in_fast_and_exact_paths(self):
+        def measured_rows(with_width):
+            vals=[]
+            for body in self.c.scene.carriers:
+                for t in body.facets:
+                    hit=intersection(self.c.ray,t)
+                    if hit is None:
+                        vals.append((0,0,0,0))
+                    else:
+                        width=TINY/128 if with_width else 0
+                        vals.append((1,int(hit.entry),hit.t-width,hit.t+width))
+            return vals
+        for end,wanted in ((TINY-TINY/64,"fast_escape"),(TINY,"fast_escape"),(TINY+TINY/64,"fast_entry")):
+            c=replace(self.c,end=end)
+            result=route(c,Packet(c.key,True,measured_rows(False)),exact_budget=24,queue_capacity=4)
+            self.assertEqual(result.action,wanted)
+            compare(c,result)
+        at=replace(self.c,end=TINY)
+        raw=Packet(at.key,True,measured_rows(True))
+        result=route(at,raw,exact_budget=24,queue_capacity=4)
+        self.assertEqual(result.action,"exact_escape")
+        above=replace(at,end=TINY+TINY/256)
+        self.assertIn("stale",route(above,raw,exact_budget=24,queue_capacity=4).reason)
+        result=route(above,Packet(above.key,True,raw.rows),exact_budget=24,queue_capacity=4)
+        self.assertEqual(result.action,"exact_entry")
+        self.assertEqual(result.interval,(TINY,TINY))
+
+    def test_invalid_finite_end_never_replaces_native_horizon(self):
+        for end in (0,-1,float("nan"),float("inf")):
+            with self.assertRaisesRegex(Unresolved,"end"):
+                replace(self.c,end=end)
 
     def test_back_facing_only_report_requires_exact_retry(self):
         actual=self.scene.first(self.ray).primitives[0]

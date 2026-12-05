@@ -1,0 +1,96 @@
+# Penumbra: code review, status and priorities
+
+Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
+[boundary evidence](BOUNDARY_EVENTS.md), and experimental
+[development PR #26356](https://github.com/tangency-labs/solidcraft/pull/26356).
+A historical reference, an isolated fixture, a native diagnostic, and a
+feature running in the desktop product are different levels of evidence.
+
+## Verified / complete in scope
+
+- The canonical command and runtime selector is `penumbra`. The old
+  `wavefront_v2` spelling is accepted as a compatibility alias. Neither
+  the default engine nor the saved-project migration policy changed.
+- Opus IV is preserved as the original archive. Opus V is the active
+  derived benchmark. The native inventory confirms 701 bodies, 11 authored
+  lights, seven ordered aging layers and 30 transmissive-shadow requests
+  in the active shot, not in the explicitly separate compatibility setup.
+- A bounded synthetic scene exercised native 8K and real 2x supersampling.
+  This is not an Opus V pass. A native 50-separated-glass fixture was
+  verified; this does not establish 50 physically nested or touching media.
+- Full-frame Opus V previews exist for the compatibility setup. The only
+  clean native 64-sample diagnostic **region** in the recent search is not
+  a complete or certifiable Opus V Final frame.
+- The one-minute storyboard covers 1,440 4K frames in six shots and has
+  independently specified light, camera, car and rotor motion. Nothing in
+  the storyboard check submits a series of native animation jobs.
+
+## Ten execution lanes, ordered by product risk
+
+| Priority | Workstream | State and evidence | Gate for completion |
+|---|---|---|---|
+| 1 | Unbiased continuation and medium ownership | **Started.** On Radeon, four first optical mistakes were rewound. Three outgoing glass exits started back inside their source glass while marked as air; the fourth glass test began in air correctly, but the biased continuation from a nearby opaque reflection moved into the glass. All exact previous opaque points for these four paths were outside the glass. | Preserve precise local anchors and known side/consumed interface; remove the normal offset from the transport origin (not from the independent shadow origin); replay four cases and unaffected controls without an override. |
+| 2 | Shared-edge and near-zero intersection logic | **Started / improved.** Real software Vulkan computes interval candidates, with exact fallback tested on generated closed carriers and finite segments. Native fast opaque triangle/BVH paths still apply the global EPS and discard low origin information. | Wire conservative bounds and finite exclusive end into the native path; certify the zero-origin event based on provenance; never choose the material by near-tie order. |
+| 3 | Bonded glass/metal and full transport | **Started / improved.** Paired contacts are geometrically verified. Smooth fixture binds the incident ray wavelength and one build/capture revision; distinct rough/coated cases refuse rather than reuse air F0. | Ingest explicit calibrated per-band material data and stable interface identities. Integrate exact attenuation and reflection; qualify roughness, finite/curved caustics and scene lighting before claiming broad optical parity. |
+| 4 | Native region and bounds receipts | **Started / improved.** Receipt copies bind build, device, tile, scene, camera and submission. A guarded WGSL instrumentation test exercised eight scopes and rejected five injected faults on software Vulkan. It is not complete bounds coverage. | Cover analytic, textured and auxiliary accesses too, bind native readbacks to the same submission, then require all nine 8K-lattice failure regions and unaffected controls to pass one build. |
+| 5 | Tiled Final architecture, budget and raw EXR | **Started / refactored.** CPU trace-input preparation now uses one implementation for validation and execution. GPU texture upload stays execution-only. Existing fixtures support native EXR and tiled reconstruction; high-res capacity is not proof of optical correctness. | Retain preparation once behind an owned, bounded submission lease, instrument actual allocations and device limits, validate resume/streaming, and only then qualify and export the complete raw 8K Opus V master. |
+| 6 | Denoising and animation stability | **Started / improved.** Frame gate tests edge retention and alpha; temporal gate now also scores reference-matched changing-coverage edges, detecting a ghost that full-coverage motion checks miss. Existing OIDN holdouts rejected calibrated edge loss. | Qualify both gates on independent real Opus clips, corresponding camera/light/object motion, and the 8K master; denoised output remains a derivative. |
+| 7 | Desktop workflow and RPC | **Started / improved.** The desktop has a manual path behind `SOLIDCRAFT_EXPERIMENTAL_PENUMBRA=1` using the regular wavefront host, not tiled Final. Recording-transport tests cover well-formed job IDs, stale preview and exact raw Final export. | Connect automatic Quick preview and true Final; apply independent Studio/Workbench/Dark Studio and Quick/Standard/Final defaults; run the four-click workflow, advanced edits, errors, save/reopen and fallback in the real app. |
+| 8 | PBR catalog, aging, HDRI and color | **Started / improved.** Existing ordered aging and synthetic/HDRI controls are qualified at narrow scope. Backdrop validation is separate from native illumination; it does not certify desktop editing. | Validate desk-ready HDRI thumbnails, lighting/backdrop controls and color; licensed photo-scale side/end grain for oak/walnut; first-class plastics, FDM, wood, rubber and paint/clearcoat; physically grounded edge wear and cavities with proper save/reopen. |
+| 9 | Opus V benchmark and validation film | **Started / improved.** Storyboard rejects discontinuities, frozen lights, scope leaks and wrong saved setup, and requires constant follow-camera offset. Car route/collision is a sampled approximation; aesthetics and disocclusion need actual frames. | Validate per-pose camera/light/object animation, fit and realistic vehicle contact, then native high-quality representative frames and the 60-second 4K animation. Keep original content and use the graphite/slate scene floor. |
+| 10 | Review stack, migration and quality target | **Started; switch pending.** Umbrella PR plus separate draft contact, capacity and Opus PRs exist. No new default, removal, merge, or release. | Land foundational changes, then material/optical features, tiled Workspace and Opus qualification, then an opt-in release/fallback test; switch defaults and retire legacy image engines only after saved-project parity and rollback. CAD viewport stays separate. |
+
+## Key review findings and boundaries
+
+1. **P0, trace/shade disagreement:** in
+   `crates/gpu/src/wavefront/wavefront.wgsl` (`trace_filtered`,
+   `intersect`, and the ordinary outgoing `shade` path), the BVH and
+   opaque leaf intersection separately apply a near cutoff. The hit and
+   continuation can lose the low part of an origin, or record the same
+   biased point into transport and shadow storage. The new exact fixture
+   is not reachable in that production path. Three independently rewound
+   segments already start on the wrong side of the exited glass; improving
+   the final refraction equation or increasing samples won't repair that.
+2. **P0, optical journal:** the shader's existing test-only contact modes
+   use a global optical slot and restricted medium model. Their applicability
+   is intentionally confined by admission. Promoting those modes to general
+   glass/metal would transport the wrong medium or material at mixed contacts.
+   Held-out optical receipts must reject absent global bounds evidence.
+3. **P1, admission vs execution:** `film.rs` duplicated preparation and
+   validation, risking diverging retained optics, camera and HDRI checks.
+   The refactor shares CPU input preparation but does **not** make admission
+   and execution share a prepared scene yet. That is a follow-up lifetime
+   and memory-lease change, not a cache of borrowed scene state.
+4. **P1, interface identity:** without a valid explicit native job ID,
+   queue-level status and active-batch cancel have different semantics.
+   The adapter rejects malformed IDs, late previews and inconsistent Final
+   metadata; it is not itself a desktop or native Final implementation.
+5. **P1, frame-level versus sequence quality:** per-frame RMSE may improve
+   while sharp edges blur or changing coverage ghosts. Both hard-edge/alpha
+   and temporal checks are required. No AI upscaling or frame interpolation
+   is being added; that exploration was parked.
+
+## PR order and independent verification
+
+[Umbrella #26356](https://github.com/tangency-labs/solidcraft/pull/26356)
+is a development record. [Contact #26461](https://github.com/tangency-labs/solidcraft/pull/26461)
+is based on the optical-contact branch. [Capacity #26457](https://github.com/tangency-labs/solidcraft/pull/26457)
+and [Opus V #26456](https://github.com/tangency-labs/solidcraft/pull/26456)
+are based on the tiled Workspace branch. Keep these drafts reviewable but
+do not reorder or merge them by PR number. Measure equal-quality runtime on
+matched Cycles-style scenes, and judge Substance as a material/authoring
+workflow rather than as an engine-equivalence label. No parity claim is
+appropriate from these fixtures alone.
+
+### Verification of this review tranche
+
+The production GPU library was rebuilt. The native tiled output fixture
+ran through admission, queue submission and export at 287 x 151. Before
+and after the film refactor the PNG and linear EXR were byte-identical on
+both RX 9070 XT and software Vulkan, and the degenerate control was still
+rejected. This was an opaque fixture, not a general optics regression run.
+The reviewed tools passed 110 boundary Python tests, 17 Workspace tests,
+12 denoise tests, six storyboard tests, four HDRI backdrop tests, and
+11 Rust receipt/material-admission tests. Separate software Vulkan
+fixtures cross-checked the native-source guard and finite-segment oracle.
+No whole-repository build or end-to-end desktop verification is implied.

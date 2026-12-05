@@ -34,15 +34,22 @@ class TemporalTests(unittest.TestCase):
                 filtered = prev + noise*.01
             if profile == "flicker":
                 filtered = filtered + (.12 if i % 2 else -.12)
+            alpha = self.alpha.copy()
+            if profile in ("silhouette", "ghost"):
+                edge = slice(5 + i*4, 9 + i*4)
+                alpha[3:9, edge] = .5
+                ref[3:9, edge] *= .5
+                raw[3:9, edge] *= .5
+                filtered[3:9, edge] *= .5
+                if profile == "ghost":
+                    filtered[3:9, edge] += .5 if i % 2 else -.05
+            output_alpha = alpha.copy() if profile == "alpha" else alpha
             if profile == "alpha":
-                output_alpha = self.alpha.copy()
                 output_alpha[2, 4] = .9
-            else:
-                output_alpha = self.alpha
             row = {"index": i}
             for role, rgb, a in zip(ROLES, (raw, filtered, ref),
-                                    (self.alpha, output_alpha, self.alpha)):
-                rgb[self.alpha == 0] = 0
+                                    (alpha, output_alpha, alpha)):
+                rgb[alpha == 0] = 0
                 p = self.root / f"{i}-{role}.exr"
                 exr(p, rgb, a, role)
                 row[role] = {"path": p.name, "sha256": digest(p)}
@@ -68,6 +75,15 @@ class TemporalTests(unittest.TestCase):
         r = gate(self.sequence("flicker"))
         self.assertFalse(r["transitions"][0]["static_pass"])
         self.assertFalse(gate(self.sequence("static"))["motion_observed"])
+
+    def test_temporal_ghost_on_coverage_edge_is_not_a_clean_frame(self):
+        clean = gate(self.sequence("silhouette"))
+        self.assertTrue(clean["accepted"])
+        self.assertTrue(all(x["coverage_edge_pass"] for x in clean["transitions"]))
+        ghost = gate(self.sequence("ghost"))
+        self.assertFalse(ghost["accepted"])
+        self.assertTrue(all(x["motion_pass"] and not x["coverage_edge_pass"]
+                            for x in ghost["transitions"]))
 
     def test_changed_alpha_and_content_are_refused(self):
         with self.assertRaisesRegex(ValueError, "alpha"):

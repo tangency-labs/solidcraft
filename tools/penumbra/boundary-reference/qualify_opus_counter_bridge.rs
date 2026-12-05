@@ -13,6 +13,7 @@ use receipt::{Evidence, NativeDiagnostics, NativeReadback, Producer, Tile};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NativeCopyId {
     pub device_epoch: u64,
+    pub build_capture: [u8; 32],
     pub scene_capture: [u8; 32],
     pub camera_lattice: [u8; 32],
     pub tile_epoch: u64,
@@ -54,6 +55,7 @@ pub fn issue_from_copies(
         || expected_copy.device_epoch == 0
         || expected_copy.tile_epoch == 0
         || expected_copy.submission == 0
+        || expected_copy.build_capture == [0; 32]
         || expected_copy.scene_capture == [0; 32]
         || expected_copy.camera_lattice == [0; 32]
         || Tile::from_origin(expected_copy.tile.origin)? != expected_copy.tile
@@ -62,10 +64,11 @@ pub fn issue_from_copies(
         return Err("unbound or stale native film copy");
     }
     let job = producer.job();
-    if job["scene_sha256"].as_str() != Some(&hex(expected_copy.scene_capture))
+    if job["build_sha256"].as_str() != Some(&hex(expected_copy.build_capture))
+        || job["scene_sha256"].as_str() != Some(&hex(expected_copy.scene_capture))
         || job["camera_lattice_sha256"].as_str() != Some(&hex(expected_copy.camera_lattice))
     {
-        return Err("native producer differs from copy scene or camera");
+        return Err("native producer differs from copy build, scene or camera");
     }
     let wants = (expected_copy.tile.shape[0] * expected_copy.tile.shape[1]) as usize;
     if film.linear.len() != wants {

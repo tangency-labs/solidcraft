@@ -32,7 +32,7 @@ benchmark, a backend migration, or a scheduler enabled in the application.
   `penumbra`; legacy parsing belongs at the native request boundary. No
   additional desktop command names are implied by this reference.
 
-Run the 10 deterministic lifecycle and preset tests:
+Run the 11 deterministic lifecycle and preset tests:
 
 ```sh
 node --test tools/penumbra/workspace_live_contract.test.mjs

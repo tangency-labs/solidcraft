@@ -899,3 +899,19 @@ an already attenuated path is admitted. On software Vulkan four admitted
 synthetic chords agreed with an independent analytic one-Beer-factor
 calculation to 7.59e-8 absolute error. It establishes neither source-alloy
 constants nor rough bonded shading in Opus V.
+
+### Rewind of the four same-glass ownership faults
+
+The read-only native tape recorded all four histories without changing any
+sample or fault field relative to the controls. All four started with an
+actual glass entry and then an actual exit. The whole retained inventory
+was independently queried with outward-conservative AABBs and exact rational
+triangle tests, and closed-shell winding classified the later origins.
+Three post-exit origins were already inside the glass while the direction
+pointed outward. In the fourth, the glass exit initially remained outside,
+but the next, opaque reflection's displaced origin went into the glass.
+For all four paths the exact opaque hit point was outside the glass, while
+its displaced reflected origin was inside. The final ownership refusal
+was therefore correct; changing its acceptance rule would hide the defect.
+Conservative unbiased transport and independently guarded shadow origins
+must be qualified before trying another complete Opus V 8K frame.

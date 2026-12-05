@@ -1,0 +1,33 @@
+"""Ensure known native source edges cannot silently drift past scope."""
+from pathlib import Path
+import unittest
+
+from instrument_qualify_native_bounds import instrument
+
+HERE=Path(__file__).parent
+NATIVE=HERE.parents[2]/"crates"/"gpu"/"src"/"wavefront"/"wavefront.wgsl"
+LANE=HERE/"qualify_native_bounds.wgsl"
+
+
+class Instrument(unittest.TestCase):
+    def setUp(self):
+        self.source=NATIVE.read_text()
+        self.lane=LANE.read_text()
+
+    def test_exact_native_source_shape_and_checked_read_order(self):
+        text=instrument(self.source,self.lane)
+        self.assertIn("node_slot<arrayLength(&nodes)) {return Hit(FAR,MISS,1u);}\n        let node=nodes[node_slot]",text)
+        self.assertIn("native_bounds_span(node.start,node.count,arrayLength(&triangles))",text)
+        self.assertEqual(text.count("if id.x>=native_incoming_count"),3)
+        self.assertEqual(text.count("native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))"),3)
+        self.assertNotIn("fn no_global_bounds_errors",text)
+
+    def test_drift_or_occupied_binding_refuses(self):
+        for changed in [
+            self.source+"\nfn bad_raw_index(){ let q=incoming.ids[0u]; }\n",
+            self.source+"\nfn bad_node_index(){ let q=nodes[0u]; }\n",
+            self.source+"\n@group(0) @binding(12) var<uniform> other:vec4<u32>;\n",
+            self.source.replace("let i=incoming.ids[id.x];","let i=incoming.ids[id.x+1u];",1),
+        ]:
+            with self.assertRaises(ValueError):
+                instrument(changed,self.lane)

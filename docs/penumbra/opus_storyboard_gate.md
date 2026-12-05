@@ -29,7 +29,9 @@ use the perimeter trajectory and a separately parameterized rotor phase.
 Across shots, the check recorded 1,434 in-shot camera and light transitions,
 717 vehicle transitions, and 597 rotor transitions; the five cuts are not
 counted as motion. Negative tests refuse frozen lanes, missing anchors or
-an incomplete timeline.
+an incomplete timeline. The audit also pins the compatibility capture against
+the saved named setup, checks typed per-frame lanes and shot ranges, and refuses
+within-shot teleports, reversed rotor timing and a camera detached from the car.
 
 This is editorial/motion coverage, **not** per-pose camera visibility,
 native assembly animation, a completed 4K run, or permission to launch

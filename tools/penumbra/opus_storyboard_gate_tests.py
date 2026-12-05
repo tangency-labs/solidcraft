@@ -38,6 +38,32 @@ class StoryboardGate(unittest.TestCase):
                 with self.assertRaisesRegex(Refused,err):
                     analyze_timeline(x)
 
+    def test_in_shot_teleports_do_not_count_as_motion(self):
+        for lane, delta, error in ((2, 1., "camera orbit"), (4, 100., "light position"),
+                                   (5, 400., "vehicle channel")):
+            with self.subTest(lane=lane):
+                rows = self.rows.copy()
+                r = rows[10]
+                rows[10] = r[:lane] + ((r[lane][0]+delta,*r[lane][1:]),) + r[lane+1:]
+                with self.assertRaisesRegex(Refused, error):
+                    analyze_timeline(rows)
+
+    def test_massaged_coverage_does_not_detach_camera_or_add_hidden_motion(self):
+        rows = [r[:2]+((r[2][0],r[2][1],r[2][2],r[2][3]+i*.01,*r[2][4:]),)+r[3:]
+                if r[1]=="car-follow" else r for i,r in enumerate(self.rows)]
+        with self.assertRaisesRegex(Refused, "detached"):
+            analyze_timeline(rows)
+        rows = self.rows.copy()
+        i = next(i for i,r in enumerate(rows) if r[1]=="material-sweep")
+        r = rows[i]
+        rows[i] = r[:5]+((0.,0.,0.),)+r[6:]
+        with self.assertRaisesRegex(Refused, "unexpected or malformed vehicle"):
+            analyze_timeline(rows)
+        rows[i] = r
+        rows[0],rows[1] = rows[1],rows[0]
+        with self.assertRaisesRegex(Refused, "invalid frame"):
+            analyze_timeline(rows)
+
     def test_camera_target_and_group_identity_must_exist(self):
         bad = self.camera | {"distance":0.0}
         with self.assertRaisesRegex(Refused,"invalid saved camera"):

@@ -48,6 +48,7 @@ fn complete() -> (Producer, NativeCopyId) {
     }
     let c = NativeCopyId {
         device_epoch: 13,
+        build_capture: [1; 32],
         scene_capture: [2; 32],
         camera_lattice: hex_arr(p.job()["camera_lattice_sha256"].as_str().unwrap()),
         tile_epoch: 99,
@@ -153,6 +154,10 @@ fn unobserved_bounds_truncated_copies_and_wrong_epoch_never_qualify() {
             ..p
         },
         |p| NativeCopyId {
+            build_capture: [8; 32],
+            ..p
+        },
+        |p| NativeCopyId {
             scene_capture: [6; 32],
             ..p
         },
@@ -182,6 +187,10 @@ fn unobserved_bounds_truncated_copies_and_wrong_epoch_never_qualify() {
     }
     for changer in [
         (|p| NativeCopyId {
+            build_capture: [8; 32],
+            ..p
+        }) as fn(NativeCopyId) -> NativeCopyId,
+        (|p| NativeCopyId {
             scene_capture: [6; 32],
             ..p
         }) as fn(NativeCopyId) -> NativeCopyId,
@@ -192,7 +201,7 @@ fn unobserved_bounds_truncated_copies_and_wrong_epoch_never_qualify() {
     ] {
         assert!(matches!(
             run(&film, Some(&audit), Some(&zero), |p| [changer(p); 4]),
-            Err("native producer differs from copy scene or camera")
+            Err("native producer differs from copy build, scene or camera")
         ));
     }
 }

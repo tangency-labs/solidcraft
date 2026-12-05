@@ -1,5 +1,15 @@
 // Headless adapter over Session.execute(command, params). Presentation owns
 // preview bytes; these command replies carry metadata but not the image itself.
+import {nativeId, sameJob} from './workspace_live_contract.mjs';
+
+const requiredJob=job=>{
+  if (!nativeId(job)) throw new TypeError('exact native job ID required');
+  return structuredClone(job);
+};
+const masterValid=m=>m?.encoding==='scene_linear_srgb_d65' &&
+  m.alpha==='coverage_premultiplied' && Number.isSafeInteger(m.bytes) && m.bytes>0 &&
+  typeof m.sha256==='string' && /^[a-f0-9]{64}$/.test(m.sha256);
+
 export class WorkspaceRpc {
   constructor(execute) {this.execute=execute;}
 
@@ -14,6 +24,7 @@ export class WorkspaceRpc {
     const started=await this.execute('render.start',structuredClone(req));
     // Preflight and start are separate operations. Any accepted but stale job
     // remains tracked until terminal; never free its slot on cancel request.
+    requiredJob(started?.job);
     return {start:started,stale:!this.matches(started,mode,generation)};
   }
 
@@ -25,16 +36,16 @@ export class WorkspaceRpc {
     if (!this.matches(reply,mode,generation)) throw new Error('stale or incompatible Penumbra preflight');
   }
 
-  async poll(job) {return this.execute('render.status',{job:structuredClone(job)});}
-  async cancel(job) {return this.execute('render.cancel',{job:structuredClone(job)});}
+  async poll(job) {return this.execute('render.status',{job:requiredJob(job)});}
+  async cancel(job) {return this.execute('render.cancel',{job:requiredJob(job)});}
   async exportFinal({job,mode,generation},path) {
     if (mode!=='final') throw new Error('preview is not a Final export');
     const status=await this.poll(job);
     this.verify(status,mode,generation);
-    const f=status.frame, same=id=>['generation','serial','session'].every(k=>id?.[k]===job[k]);
-    if (status.progress?.phase!=='completed' || !status.linear_master ||
-        !same(status.job) || !same(f?.job) || f.scene_generation!==generation || f.executor!=='penumbra')
+    const f=status.frame;
+    if (status.progress?.phase!=='completed' || !masterValid(status.linear_master) ||
+        !sameJob(status.job,job) || !sameJob(f?.job,job) || f.scene_generation!==generation || f.executor!=='penumbra')
       throw new Error('no matching retained Final EXR');
-    return this.execute('render.export',{job:structuredClone(job),format:'exr',path,overwrite:false});
+    return this.execute('render.export',{job:requiredJob(job),format:'exr',path,overwrite:false});
   }
 }
