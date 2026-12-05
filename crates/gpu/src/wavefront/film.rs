@@ -147,7 +147,21 @@ pub fn render_linear_scanlines(
     cancel.check()
 }
 
-fn prepare_run(
+// The matching, immutable CPU inputs for one tiled trace. Admission and
+// execution share validation; this value is NOT retained across host stages.
+// Retaining it would need an owned budget lease in PreparedSubmission.
+struct FilmTraceInputs {
+    studio: Studio,
+    sun: V3,
+    rgb: V3,
+    glass: Vec<OpticalVolume>,
+    geometry: Vec<Triangle>,
+    lights: Vec<u8>,
+    camera: Vec<u8>,
+    environment: Option<Vec<u8>>,
+}
+
+fn prepare_trace_inputs(
     executor: &Executor,
     scene: &ProductScene,
     request: &ImageRequest,
@@ -155,8 +169,7 @@ fn prepare_run(
     options: JobOptions,
     plan: FilmPlan,
     cancel: &CancelToken,
-) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
-    let [tw, th] = plan.sampled_tile_size();
+) -> Result<FilmTraceInputs> {
     let limits = executor.admit(scene, tile_request, options)?;
     if let Some(maps) = request.textures.as_deref() {
         textured::certify_dielectric_metallic(maps, scene, cancel)?;
@@ -180,6 +193,63 @@ fn prepare_run(
         retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
     }
     let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+    let [fw, fh] = plan.sampled_size();
+    let camera = camera_window(
+        tile_request,
+        options,
+        &studio,
+        sun,
+        rgb,
+        &glass,
+        [fw, fh, 0, 0],
+    )?;
+    cancel.check()?;
+    let environment = request
+        .environment
+        .as_deref()
+        .map(|source| hdr_environment::pack(source, cancel))
+        .transpose()?;
+    cancel.check()?;
+    Ok(FilmTraceInputs {
+        studio,
+        sun,
+        rgb,
+        glass,
+        geometry,
+        lights,
+        camera,
+        environment,
+    })
+}
+
+fn prepare_run(
+    executor: &Executor,
+    scene: &ProductScene,
+    request: &ImageRequest,
+    tile_request: &ImageRequest,
+    options: JobOptions,
+    plan: FilmPlan,
+    cancel: &CancelToken,
+) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
+    let [tw, th] = plan.sampled_tile_size();
+    let FilmTraceInputs {
+        studio,
+        sun,
+        rgb,
+        glass,
+        geometry,
+        lights,
+        camera,
+        environment,
+    } = prepare_trace_inputs(
+        executor,
+        scene,
+        request,
+        tile_request,
+        options,
+        plan,
+        cancel,
+    )?;
     let textures = request
         .textures
         .as_deref()
@@ -194,16 +264,6 @@ fn prepare_run(
             )
         })
         .transpose()?;
-    let [fw, fh] = plan.sampled_size();
-    let camera = camera_window(
-        tile_request,
-        options,
-        &studio,
-        sun,
-        rgb,
-        &glass,
-        [fw, fh, 0, 0],
-    )?;
     cancel.check()?;
     let run = Run::new(
         executor.gpu.clone(),
@@ -217,11 +277,7 @@ fn prepare_run(
         textures,
         None,
         options.aging.active(),
-        request
-            .environment
-            .as_deref()
-            .map(|source| hdr_environment::pack(source, cancel))
-            .transpose()?,
+        environment,
     )
     .map_err(device_error)?;
     Ok((run, studio, sun, rgb, glass))
@@ -337,36 +393,9 @@ impl ImageExecutor for TiledExecutor {
     ) -> Result<()> {
         let (plan, tile, options) = Self::layout(request, options)?;
         self.admit(scene, request, options)?;
-        // Validate geometry under the already reserved work lease. Use full
-        // sensor coverage for camera validation, not the tile aspect.
-        let limits = self.base.admit(scene, &tile, options)?;
-        if let Some(maps) = request.textures.as_deref() {
-            textured::certify_dielectric_metallic(maps, scene, cancel)?;
-        }
-        let (studio, sun, rgb) = benchmark_lighting(
-            image_lighting_options(options, request),
-            request.camera.target,
-            &self.base.gpu,
-        )?;
-        let mut glass = optical_volumes(scene, &tile, options, self.base.workload)?;
-        let geometry = lower_scene_profile(
-            scene,
-            request.camera.target,
-            limits.triangles as usize,
-            options.metal_energy_compensation,
-            &mut glass,
-            cancel,
-            self.base.workload.recover_opaque_triangle(),
-        )?;
-        if self.base.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
-        }
-        let _ = core::pack_lights(Some(&studio)).map_err(device_error)?;
-        let [fw, fh] = plan.sampled_size();
-        let _ = camera_window(&tile, options, &studio, sun, rgb, &glass, [fw, fh, 0, 0])?;
-        if let Some(hdr) = request.environment.as_deref() {
-            let _ = hdr_environment::pack(hdr, cancel)?;
-        }
+        // Exercise the same CPU preparation with the reserved work lease.
+        // GPU texture resources and pipeline setup remain execution-only.
+        prepare_trace_inputs(&self.base, scene, request, &tile, options, plan, cancel)?;
         cancel.check()
     }
     fn begin(
