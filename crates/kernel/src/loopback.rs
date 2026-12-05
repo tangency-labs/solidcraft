@@ -709,6 +709,7 @@ mod tests {
                     let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
                     assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
                     assert_eq!(held.cylinder_edge_projection(plane, e), solid.cylinder_edge_projection(plane, e), "{what}: edge {e}");
+                    assert_eq!(held.end_tangent_circle_projection(plane, e), solid.end_tangent_circle_projection(plane, e), "{what}: edge {e}");
                 }
             }
             for plane in &planes {
@@ -717,6 +718,21 @@ mod tests {
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+        // A variable round's end arcs, held as splines, read face on as the circles their ends and
+        // end directions give, held as solid alike (3 to 2.9 along the box's 10 mm top front edge:
+        // each end keeps within 0.0858 r 0.01^2, under 3e-5, of its ball's circle).
+        let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
+        let held = hold(round.clone());
+        let side = solidcore_record::Plane::YZ;
+        let read: Vec<_> = (0..round.edge_count())
+            .filter_map(|e| {
+                let circle = round.end_tangent_circle_projection(&side, e);
+                assert_eq!(held.end_tangent_circle_projection(&side, e), circle, "variable round: edge {e}");
+                circle
+            })
+            .collect();
+        assert_eq!(read.len(), 2, "both ends of the round read as circles face on: {read:?}");
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "variable round: {:?}", crate::record_reads().sites);
     }
 
     /// A face's exact surface comes from its kernel, as solidcore reads it from the record, and

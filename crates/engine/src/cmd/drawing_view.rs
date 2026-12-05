@@ -2220,9 +2220,9 @@ fn spread(grid: &Grid, room: Room, floor: f64) -> Option<([Vec2; 4], f64)> {
             too_big = mid;
         }
     }
-    if fits < floor {
-        return None;
-    }
+    // Halving nears the largest gap from below, so it never lands on a floor that fits exactly: the floor itself
+    // is tried, and refused just below when it doesn't fit.
+    let fits = fits.max(floor);
     let (gx, gy) = gaps_for(grid, room, fits)?;
     let (gx, gy) = within_ratio(gx, gy, MAX_GAP_RATIO);
     Some((grid.middles(room.space.min, gx, gy), fits))

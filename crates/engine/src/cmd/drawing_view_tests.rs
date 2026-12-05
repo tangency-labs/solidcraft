@@ -482,14 +482,19 @@ fn the_gaps_between_the_views_stay_within_a_ratio() {
     }
 }
 
-/// The floor: met exactly, the views are spread; a hair over, they aren't. Hostile sizes and an empty room
-/// give nothing or a finite answer, never a panic.
+/// The floor: met exactly, even where halving never lands, the views are spread; a hair over, they aren't.
+/// Hostile sizes and an empty room give nothing or a finite answer, never a panic.
 #[test]
 fn spread_meets_its_floor_and_never_panics() {
     let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
     let r = room((400.0, 200.0), Some(((250.0, 0.0), (400.0, 40.0))));
     let (_, best) = spread(&g, r, 0.0).unwrap();
     assert!(spread(&g, r, best).is_some() && spread(&g, r, best + 1e-6).is_none(), "{best}");
+    // A floor that fits exactly where halving can't land: 120 mm spare up gives 120 / 4 = 30 mm, and 30 is no
+    // halving of 200. The views are spread at it; a hair over, they aren't.
+    let (exact, open) = (grid([(100.0, 20.0), (100.0, 60.0), (60.0, 20.0), (0.0, 0.0)]), room((400.0, 200.0), None));
+    let (_, edge) = spread(&exact, open, 30.0).expect("a floor met exactly is kept");
+    assert!(edge == 30.0 && spread(&exact, open, 30.0 + 1e-9).is_none(), "{edge}");
     for size in [0.0, f64::NAN, f64::INFINITY, -1.0, 1e12, f64::MIN_POSITIVE] {
         for r in [r, room((0.0, 0.0), None), room((400.0, 200.0), None)] {
             if let Some((middles, edge)) = spread(&grid([(size, size); 4]), r, 0.0) {
