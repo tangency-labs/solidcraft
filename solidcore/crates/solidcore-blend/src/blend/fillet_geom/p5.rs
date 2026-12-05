@@ -155,6 +155,7 @@ use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -792,9 +793,10 @@ fn fillet_edge_update_split_face(
     new_face: Option<FaceId>,
     target: &mut Brep,
     corners: &[FilletCorner],
+    new_face_box: Option<&Extent3d>,
 ) -> Result<()> {
     // fork 9b7cd48 passes this on (SER)
-    fb.update_edge_split_face(k, e, orig_face, new_face, target, corners)
+    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, new_face_box)
 }
 
 /// Actual solver records and extended surfaces used by a corner edge calculation.
@@ -3794,6 +3796,22 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
+        self.update_geom_split_face_apart_from(k, g, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::update_geom_split_face`] with a proved box holding the split-off face: a
+    /// rail apart from it stays on its original face without classifying a point (a
+    /// saving only, #2811; [`FilletBrep::should_swap_faces`]).
+    pub(crate) fn update_geom_split_face_apart_from(
+        &mut self,
+        k: &Kernel,
+        g: FilletGeomId,
+        orig_face: Option<FaceId>,
+        new_face: Option<FaceId>,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         // For both rails:
         for ii in 0..2 {
             // Collect all extra rails for this rail.
@@ -3807,7 +3825,16 @@ impl FilletBrep {
                 &geom.other_rails2
             });
             for rail in all_rails {
-                fillet_edge_update_split_face(self, k, rail, orig_face, new_face, target, corners)?;
+                fillet_edge_update_split_face(
+                    self,
+                    k,
+                    rail,
+                    orig_face,
+                    new_face,
+                    target,
+                    corners,
+                    new_face_box,
+                )?;
             }
         }
 
@@ -3816,7 +3843,14 @@ impl FilletBrep {
             if let Some(fe) = self.brep().edgeuse(feu)?.edge {
                 if self.fillet_edge(fe).is_ok() {
                     fillet_edge_update_split_face(
-                        self, k, fe, orig_face, new_face, target, corners,
+                        self,
+                        k,
+                        fe,
+                        orig_face,
+                        new_face,
+                        target,
+                        corners,
+                        new_face_box,
                     )?;
                 }
             }
