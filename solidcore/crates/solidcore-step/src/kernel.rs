@@ -326,10 +326,6 @@ pub(crate) fn sign_cells_estimate(record: &solidcore_record::brep::Brep, shell: 
 /// `from` towards `to`), as a record curve and its interval. Each surface is made over a box of
 /// its parameters round the two points' ([`trace_box`]), so the trace has room to reach `to`.
 ///
-/// The trace sets out from `from` along `start` where given, else towards `to` (the chord):
-/// where the surfaces meet in a closed curve, both of its arcs join the two points, and `start`
-/// says which is meant.
-///
 /// `Ok(Err(why))` where the surfaces do not meet along the way: a point farther than `reach`
 /// from a surface, a trace that fails, stops or strays (its ends more than `reach` from the two
 /// points), or a curve farther than `tol` from either surface by the kernel's own measure. The
@@ -339,7 +335,6 @@ pub(crate) fn intersection_between(
     b: &Surface,
     from: Vec3,
     to: Vec3,
-    start: Option<Vec3>,
     tol: f64,
     reach: f64,
 ) -> Result<Result<(Curve, [f64; 2]), String>, Error> {
@@ -355,18 +350,10 @@ pub(crate) fn intersection_between(
         let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, reach), eval.project(q, None, reach)) else {
             return Ok(Err(format!("a vertex lies more than {reach:e} mm off a face's surface")));
         };
-        // `uv_q` on the period nearest `uv_p`, so the box between them is the short way round;
-        // with a `start`, on the period that way along each periodic parameter, so the box holds
-        // the arc the trace sets out on.
-        let way = start.and_then(|d| uv_direction(&eval, uv_p, c::vec3(d)));
+        // `uv_q` on the period nearest `uv_p`, so the box between them is the short way round.
         for (i, t) in eval.domain().period.into_iter().enumerate() {
             if let (Some(t), Some(a), Some(b)) = (t.filter(|t| *t > 0.0), uv_p.get(i).copied(), uv_q.get_mut(i)) {
                 *b -= t * ((*b - a) / t).round();
-                match way.and_then(|w| w.get(i).copied()) {
-                    Some(w) if w > 0.0 && *b < a => *b += t,
-                    Some(w) if w < 0.0 && *b > a => *b -= t,
-                    _ => {}
-                }
             }
         }
         let Some(domain) = trace_box(s, &eval, uv_p, uv_q, p.distance(q)) else {
@@ -407,7 +394,7 @@ pub(crate) fn intersection_between(
         ea,
         eb,
         [false, false],
-        [Some(start.map_or(q - p, c::vec3)), None],
+        [Some(q - p), None],
         Some(tol),
         None,
     );
@@ -436,17 +423,55 @@ pub(crate) fn intersection_between(
     Ok(Ok((record, held.interval)))
 }
 
-/// The step in parameters at `uv` that moves along `d` on the surface (the least-squares
-/// solution of `su du + sv dv = d`). `None` where the parameters are singular there.
-fn uv_direction(eval: &k::SurfaceEval, uv: [f64; 2], d: solidcore::Vec3) -> Option<[f64; 2]> {
-    let (_, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let (uu, uv_, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
-    let (du, dv) = (d.dot(su), d.dot(sv));
-    let gram = uu * vv - uv_ * uv_;
-    if !(gram.abs() > 1e-12 * uu * vv) {
-        return None;
+/// Prove a closed conic from a loop's other edge lies on both analytic supports.
+/// The complete turn must satisfy both implicit equations. A nondegenerate closed conic
+/// cannot cross a cone's apex, so its centre identifies which nappe the curve is on.
+pub(crate) fn closed_conic_on_surfaces(curve: &Curve, turn: [f64; 2], surfaces: [&Surface; 2], ends: [Vec3; 2], reach: f64) -> Result<bool, Error> {
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::curve::from_parameters::from_parameters;
+    use solidcore::surface::face_surface::face_surface;
+    use solidcore::surface::implicit::{AnalyticSupport, Implicit, curve_lies_on};
+
+    let (Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. }) = curve else {
+        return Ok(false);
+    };
+    let centre = c::vec3(frame.origin.into());
+    let kernel = solidcore::kernel::Kernel::default();
+    let geometry = c::curve(curve).map_err(|e| e.to_string())?;
+    let made = from_parameters(&kernel, &geometry, turn).map_err(|e| e.to_string())?;
+    let CurveKind::Ellipse(ellipse) = made.curve.kind() else {
+        return Ok(false);
+    };
+    let [p, q] = ends.map(c::vec3);
+    for surface in surfaces {
+        let record = c::surface(surface).map_err(|e| e.to_string())?;
+        let eval = k::SurfaceEval::new(&record).map_err(|e| e.to_string())?;
+        let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, reach), eval.project(q, None, reach)) else {
+            return Ok(false);
+        };
+        for (i, period) in eval.domain().period.into_iter().enumerate() {
+            if let (Some(t), Some(a), Some(b)) = (period.filter(|t| *t > 0.0), uv_p.get(i).copied(), uv_q.get_mut(i)) {
+                *b -= t * ((*b - a) / t).round();
+            }
+        }
+        let Some(domain) = trace_box(surface, &eval, uv_p, uv_q, p.distance(q)) else {
+            return Ok(false);
+        };
+        let face = face_surface(&kernel, &record, None, domain, &[]).map_err(|e| e.to_string())?;
+        let Some(support) = AnalyticSupport::of(&face.surface) else {
+            return Ok(false);
+        };
+        let implicit = support.implicit();
+        if let Implicit::Cone { origin, axis, radius, tan_angle } = implicit
+            && !(radius + tan_angle * (centre - origin).dot(axis) > 0.0)
+        {
+            return Ok(false);
+        }
+        if !curve_lies_on(ellipse.base(), &implicit).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
     }
-    Some([(du * vv - dv * uv_) / gram, (dv * uu - du * uv_) / gram])
+    Ok(true)
 }
 
 /// The box of a surface's parameters a trace from `uv_p` to `uv_q` (points `chord` apart, on one

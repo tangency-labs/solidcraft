@@ -815,6 +815,43 @@ fn an_edge_with_no_curve_is_where_its_two_faces_meet() {
     }
 }
 
+fn half_rim_frustum(curveless: &[usize], top_normal: V) -> p21::Exchange {
+    let (big, small, h) = (20.0, 10.0, 10.0);
+    let mut w = W::default();
+    let vb = [w.vertex([big, 0.0, 0.0]), w.vertex([-big, 0.0, 0.0])];
+    let vt = [w.vertex([small, 0.0, h]), w.vertex([-small, 0.0, h])];
+    let cb = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], big);
+    let ct = w.circle([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], small);
+    let b1 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[0], vb[1]));
+    let b2 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[1], vb[0]));
+    let top = |k: usize| {
+        if curveless.contains(&k) { "$".to_string() } else { format!("#{ct}") }
+    };
+    let t1 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[0], vt[1], top(0)));
+    let t2 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[1], vt[0], top(1)));
+    let (o, d) = (w.pt([big, 0.0, 0.0]), w.dir([small - big, 0.0, h]));
+    let v = w.add(format!("VECTOR('',#{d},1.)"));
+    let l = w.add(format!("LINE('',#{o},#{v})"));
+    let seam = w.add(format!("EDGE_CURVE('',#{},#{},#{l},.T.)", vb[0], vt[0]));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let bottom = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let lid = w.plane([0.0, 0.0, h], top_normal, [1.0, 0.0, 0.0]);
+    let axis = w.axis([0.0, 0.0, h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let cone = w.add(format!("CONICAL_SURFACE('',#{axis},{},{})", real(small), real(det::atan2(big - small, h))));
+    let faces = [
+        face(&mut w, &[(b2, false), (b1, false)], bottom),
+        face(&mut w, &[(t1, true), (t2, true)], lid),
+        face(&mut w, &[(b1, true), (b2, true), (seam, true), (t2, false), (t1, false), (seam, false)], cone),
+    ];
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('frustum',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-6)
+}
+
 /// A cone frustum (bottom radius 20, top radius 10, height 10, in a file stating 1e-6 mm) whose
 /// rims are each two half circles, one half of the top rim written with no curve (`$`), found
 /// while testing a synthetic part. The half rim's two vertices lie at the ends of a diameter, so
@@ -828,37 +865,7 @@ fn a_half_rim_with_no_curve_between_opposite_vertices_is_the_half_its_loops_leav
     let (big, small, h) = (20.0, 10.0, 10.0);
     let volume = PI * h * (big * big + big * small + small * small) / 3.0;
     for curveless in [None, Some(0), Some(1)] {
-        let mut w = W::default();
-        let vb = [w.vertex([big, 0.0, 0.0]), w.vertex([-big, 0.0, 0.0])];
-        let vt = [w.vertex([small, 0.0, h]), w.vertex([-small, 0.0, h])];
-        let cb = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], big);
-        let ct = w.circle([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], small);
-        let b1 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[0], vb[1]));
-        let b2 = w.add(format!("EDGE_CURVE('',#{},#{},#{cb},.T.)", vb[1], vb[0]));
-        let top = |k: usize| if curveless == Some(k) { "$".to_string() } else { format!("#{ct}") };
-        let t1 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[0], vt[1], top(0)));
-        let t2 = w.add(format!("EDGE_CURVE('',#{},#{},{},.T.)", vt[1], vt[0], top(1)));
-        let (o, d) = (w.pt([big, 0.0, 0.0]), w.dir([small - big, 0.0, h]));
-        let v = w.add(format!("VECTOR('',#{d},1.)"));
-        let l = w.add(format!("LINE('',#{o},#{v})"));
-        let seam = w.add(format!("EDGE_CURVE('',#{},#{},#{l},.T.)", vb[0], vt[0]));
-        let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
-            let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
-            let bound = w.bound(&oes, true, true);
-            w.face(&[bound], surface, true)
-        };
-        let bottom = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
-        let lid = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        let axis = w.axis([0.0, 0.0, h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
-        let cone = w.add(format!("CONICAL_SURFACE('',#{axis},{},{})", real(small), real(det::atan2(big - small, h))));
-        let faces = [
-            face(&mut w, &[(b2, false), (b1, false)], bottom),
-            face(&mut w, &[(t1, true), (t2, true)], lid),
-            face(&mut w, &[(b1, true), (b2, true), (seam, true), (t2, false), (t1, false), (seam, false)], cone),
-        ];
-        let shell = closed_shell(&mut w, &faces);
-        let solid = w.add(format!("MANIFOLD_SOLID_BREP('frustum',#{shell})"));
-        let r = read_solids_with(&w.file_with_uncertainty(&[solid], 1e-6), &FoldedTrims);
+        let r = read_solids_with(&half_rim_frustum(curveless.as_slice(), [0.0, 0.0, 1.0]), &FoldedTrims);
         assert!(r.failures.is_empty(), "{curveless:?}: {:?}", r.failures);
         assert_eq!(r.solids.len(), 1, "{curveless:?}");
         let s = &r.solids[0];
@@ -867,12 +874,51 @@ fn a_half_rim_with_no_curve_between_opposite_vertices_is_the_half_its_loops_leav
         if curveless.is_some() {
             assert!(s.notes.iter().any(|n| n == "1 edges with no curve rebuilt from their faces' intersection"), "{curveless:?}: {:?}", s.notes);
         }
-        assert_eq!(counts(&s.brep)[2], 3, "{curveless:?}");
+        assert_eq!(counts(&s.brep), [2, 1, 3, 5, 4], "{curveless:?}");
+        let top_edges = s.brep.edges.iter().filter(|e| e.vertices.iter().all(|&v| (s.brep.vertices[v as usize].point[2] - h).abs() < 1e-6));
+        // The two arcs share their vertices. Check both so the rebuilt arc is checked in
+        // either variant, and require a midpoint on each side of the diameter.
+        let mut sides = Vec::new();
+        for edge in top_edges {
+            let eval = CurveEval::new(edge.nurbs.as_ref().unwrap_or(&edge.curve)).unwrap();
+            let [lo, hi] = edge.interval;
+            sides.push(eval.point(0.5 * (lo + hi)).unwrap().y);
+            let slope = (big - small) / h;
+            for i in 0..=64 {
+                let p = eval.point(lo + (hi - lo) * f64::from(i) / 64.0).unwrap();
+                let plane_off = (p.z - h).abs();
+                let cone_off = (det::hypot(p.x, p.y) - (big - slope * p.z)).abs() / det::hypot(1.0, slope);
+                assert!(plane_off <= edge.tolerance, "{curveless:?}: {plane_off:e} off the cap (tolerance {:e})", edge.tolerance);
+                assert!(cone_off <= edge.tolerance, "{curveless:?}: {cone_off:e} off the cone (tolerance {:e})", edge.tolerance);
+            }
+        }
+        sides.sort_by(f64::total_cmp);
+        assert!(matches!(sides.as_slice(), [a, b] if *a < 0.0 && *b > 0.0), "{curveless:?}: {sides:?}");
         solidcore_ops::record_check::validate(&s.brep).unwrap();
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
         assert!(body.is_manifold_solid().unwrap(), "{curveless:?}");
         let mass = body.mass_properties(1e-8).unwrap();
         assert!((mass.volume - volume).abs() < 1e-6 * volume, "{curveless:?}: volume {} vs {volume}", mass.volume);
+    }
+}
+
+#[test]
+fn a_closed_intersection_refuses_unproved_loop_coverage() {
+    // These loops either give neither half of the top rim or supply a circle on the
+    // cone whose endpoints are in the cap but whose interior is outside the tilted plane.
+    for (curveless, normal) in [(&[0, 1][..], [0.0, 0.0, 1.0]), (&[0][..], [0.0, 1e-3, 1.0])] {
+        let read = read_solids_with(&half_rim_frustum(curveless, normal), &FoldedTrims);
+        assert!(read.solids.iter().all(|part| part.sheet), "{curveless:?}: {normal:?}");
+        let messages = read
+            .failures
+            .iter()
+            .map(|failure| failure.message.as_str())
+            .chain(read.solids.iter().flat_map(|part| part.notes.iter().map(String::as_str)))
+            .collect::<Vec<_>>();
+        assert!(
+            messages.iter().any(|msg| msg.contains("coverage of the closed intersection") && msg.contains("could not be proved")),
+            "{messages:?}"
+        );
     }
 }
 
