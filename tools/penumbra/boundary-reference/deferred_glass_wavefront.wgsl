@@ -45,7 +45,9 @@ fn inside_candidate_proof(t: Triangle, ray: Ray, radius: vec3<f32>) -> vec4<f32>
 }
 
 const INVENTORY_TREE: u32 = 0x80000000u;
-const INVENTORY_EXHAUSTED: u32 = 5u;
+const INVENTORY_BAD_LAYOUT: u32 = 5u;
+const INVENTORY_NODE_BUDGET: u32 = 6u;
+const INVENTORY_STACK_BUDGET: u32 = 7u;
 
 fn supported_inventory_vector(v: vec3<f32>) -> bool {
     // A flusher can compare subnormal words as zero before valid().
@@ -126,20 +128,22 @@ fn glass_tree_reason(ray: Ray, nominal: u32, upper: f32, radius: vec3<f32>,
     while size > 0u {
         size -= 1u;
         let index = stack[size];
-        if visits >= budget || index >= node_count { return INVENTORY_EXHAUSTED; }
+        if index >= node_count { return INVENTORY_BAD_LAYOUT; }
+        if visits >= budget { return INVENTORY_NODE_BUDGET; }
         visits += 1u;
         let node = nodes[index];
         if inventory_separated(sweep,node.lo,node.hi) { continue; }
         if node.count == 0u {
             // Increasing child indices prevent self edges and cycles.
-            if size > 14u || node.start <= index || node.start >= node_count ||
-               node_count - node.start < 2u { return INVENTORY_EXHAUSTED; }
+            if node.start <= index || node.start >= node_count ||
+               node_count - node.start < 2u { return INVENTORY_BAD_LAYOUT; }
+            if size > 14u { return INVENTORY_STACK_BUDGET; }
             stack[size] = node.start + 1u;
             stack[size+1u] = node.start;
             size += 2u;
         } else {
             if node.count > 4u || node.start >= facet_count ||
-               node.count > facet_count - node.start { return INVENTORY_EXHAUSTED; }
+               node.count > facet_count - node.start { return INVENTORY_BAD_LAYOUT; }
             for (var i = 0u; i < node.count; i++) {
                 let candidate = inventory_facet_reason(node.start+i,ray,nominal,upper,radius,sweep);
                 if candidate == 3u { return candidate; }
@@ -173,8 +177,10 @@ fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
                 let radius = glass_handoff.carry_radius[i].xyz;
                 if use_tree {
                     reason = glass_tree_reason(ray,hit.index,proof.w,radius,budget);
-                    if reason == INVENTORY_EXHAUSTED {
-                        atomicOr(&glass_handoff.overflow,2u);
+                    if reason >= INVENTORY_BAD_LAYOUT {
+                        // Flags 2 / 4 / 8 distinguish malformed layout,
+                        // exhausted visits, and exhausted live stack.
+                        atomicOr(&glass_handoff.overflow,2u << (reason - INVENTORY_BAD_LAYOUT));
                         return true;
                     }
                 } else {

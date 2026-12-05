@@ -15,7 +15,7 @@ PATH_BYTES = 176
 SIGMA_D = (0.25, 0.5, 1.0)
 
 
-def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0):
+def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0, spine=0):
     camera, _, _, _ = fixture(-1.0, False, True)
     camera = bytearray(camera)
     struct.pack_into("<4f", camera, 0, 0, .5, 0, 0)
@@ -44,7 +44,7 @@ def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0):
         source.reverse()
     triangles, nodes = [], [None]
 
-    def build(group, at):
+    def build(group, at, level=0):
         points = [p for _,tri in group for p in tri]
         lo = [min(p[k] for p in points) for k in range(3)]
         hi = [max(p[k] for p in points) for k in range(3)]
@@ -54,9 +54,9 @@ def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0):
         else:
             start, count = len(nodes), 0
             nodes.extend([None,None])
-            mid = len(group)//2
-            build(group[:mid], start)
-            build(group[mid:], start+1)
+            mid = len(group)-1 if level < spine else len(group)//2
+            build(group[:mid], start, level+1)
+            build(group[mid:], start+1, level+1)
         nodes[at] = struct.pack("<3fI3fI", *lo, start, *hi, count)
 
     build(source, 0)

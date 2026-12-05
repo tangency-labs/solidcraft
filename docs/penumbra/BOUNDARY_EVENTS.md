@@ -1372,3 +1372,12 @@ submission lease or a measured speedup. It deliberately pauses for an
 unproved source and leaves opaque-in-glass shading unimplemented. Next:
 bind the traversal and source evidence to the production submission,
 then trace retained Opus regions before enabling image export.
+
+The bounded qualification now emits separate flags for invalid layout,
+node-visit exhaustion and live stack exhaustion. A complete certified
+tree with a deliberately deep near spine exhausted the 16-entry
+diagnostic stack even though its 512-node visit allowance was sufficient.
+A distinct control exhausted only the node budget. RX 9070 XT and forced
+llvmpipe both isolated the corresponding flag and left every film byte
+untouched. No capacity problem may fall back on the nominal glass exit.
+This still does not activate the experimental dispatcher in production.

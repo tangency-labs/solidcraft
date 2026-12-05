@@ -16,15 +16,15 @@ EXIT = -1. - DEPTH
 TREE = 1 << 31
 
 
-def inspect(executable, z, *, reverse=False, limit=16, extras=0, overflow=False, oblique=False):
-    camera, geo, tree = scene(DEPTH, blocker=z, reverse=reverse, extras=extras, oblique=oblique)
+def inspect(executable, z, *, reverse=False, limit=16, extras=0, overflow=0, oblique=False, spine=0):
+    camera, geo, tree = scene(DEPTH, blocker=z, reverse=reverse, extras=extras, oblique=oblique, spine=spine)
     snapshot = CertifiedBvh(geo, tree)
     count = len(geo)//144
     payload = (camera + struct.pack("<2I",count,len(tree)//32)
                + geo + tree + struct.pack("<2I",2,limit))
     inventory = [snapshot._triangle(i) for i in range(count)]
     blocker, = [face for face in inventory if face.material == "opaque" and face.vertices[0][0] < 0]
-    if extras:
+    if extras and not spine:
         assert len(tree)//32 > (limit & ~TREE)  # a successful proof requires pruning
     with subprocess.Popen([executable,"--glass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         p.stdin.write(payload)
@@ -35,7 +35,7 @@ def inspect(executable, z, *, reverse=False, limit=16, extras=0, overflow=False,
         status = read_exact(p.stdout,80)
         paths = split_paths(read_exact(p.stdout,2*PATH_BYTES))
         if overflow:
-            assert struct.unpack_from("<I",status,8)[0] == 2  # inventory overflow, not queue overflow
+            assert struct.unpack_from("<I",status,8)[0] == overflow
             assert not any(struct.unpack_from("<I",status,k)[0] for k in (16,48))
             assert read_exact(p.stdout,32) == bytes(32)
         else:
@@ -123,15 +123,19 @@ if __name__ == "__main__":
         inspect(exe, EARLY, reverse=reverse)
         inspect(exe, EXIT, reverse=reverse)
         inspect(exe, EXIT-.125, reverse=reverse)
-        inspect(exe, EARLY, reverse=reverse, limit=12, overflow=True)
+        inspect(exe, EARLY, reverse=reverse, limit=12, overflow=2)
         for z in (EARLY,EXIT,EXIT-.125):
             inspect(exe,z,reverse=reverse,limit=TREE|32,extras=192)
         for z in (EARLY,EXIT-.125):
             inspect(exe,z,reverse=reverse,limit=TREE|32,extras=192,oblique=True)
         # Exhaust the walk in a scene with no earlier rival: never fall back
         # on the nominal exit if the required walk cannot complete.
-        inspect(exe,EXIT-.125,reverse=reverse,limit=TREE|1,extras=192,overflow=True)
+        inspect(exe,EXIT-.125,reverse=reverse,limit=TREE|1,extras=192,overflow=4)
         assert run(exe,DEPTH,expect_pause=True,reverse=reverse,extras=192,
                    inventory_limit=TREE|32,expected_reason=4) == (2,control)
-    print("Both packed orders: earlier sub-EPS opaque, exact tie, later opaque, and bounded overflow. "
+    # All pending nodes are disjoint distractors; the near left spine
+    # requires more live entries than the fixture's stack can hold. The
+    # node budget alone is generous enough for this complete exact tree.
+    inspect(exe,EXIT-.125,limit=TREE|512,extras=64,spine=18,overflow=8)
+    print("Both packed orders: earlier sub-EPS opaque, exact tie, later opaque, distinct visit/stack overflow. "
           "Pruned 205-facet BVH and linear control agree. Certified fallback preserves native linear RGBA bitwise.")
