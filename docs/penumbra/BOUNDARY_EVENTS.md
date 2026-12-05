@@ -87,3 +87,18 @@ certified 720 strict depth orders and deferred 730, with zero contradictions.
 Hardware conformance, precision fallback, nearest BVH arbitration and complete
 image integration remain separate gates. The synthetic defer rate is not a
 scene cost estimate.
+
+The same probe produced exactly those aggregate synthetic results on an AMD
+Radeon RX 9070 XT (RADV, Mesa 26.3.1), using the small wgpu 30
+`probe_native.rs` harness and `run_native_probe.py`. The harness expects a
+`probe_native` binary beside the script (dependencies: wgpu 30 with Vulkan,
+WGSL and std features, and pollster). It refuses a different hardware adapter
+instead of reporting a software pass as Radeon. No full images or shaders in
+the normal path run through this harness.
+
+On the four retained Opus V incidents, five of eight triangle predicates
+deferred and all eight candidate-order tests (including source-order
+reversal) deferred. The filter found no contradictory definitive result;
+it deliberately does **not** solve those ties. Those cases are the acceptance
+set for a precision path with exact event/topology semantics, not grounds
+for changing the current renderer default.
