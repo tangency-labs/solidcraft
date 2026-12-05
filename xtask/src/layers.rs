@@ -124,6 +124,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ui-kit", Class::Shared),
     // the app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values (#17363)
     ("panel-layout", Class::Shared),
+    // Semantic UI snapshots and intents shared by all hosts (D1).
+    ("ui-intent", Class::Shared),
     // SolidCraft's look, ready to install into the kit: icon masters and roles, code-drawn glyphs, IBM Plex faces, built-in themes
     ("look", Class::Shared),
     // the control channel: the per-launch token and its files, what a request still running does (#12946)
@@ -187,6 +189,9 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 /// External crates that constitute a UI toolkit / windowing dependency.
 /// Entries ending in `*` are prefixes.
 pub const UI_CRATES: &[&str] = &["egui", "eframe", "egui-wgpu", "wgpu", "winit", "egui_kittest", "rfd", "bevy*"];
+
+/// Shared packages whose normal and build dependency trees must stay toolkit-free (D10).
+pub const TOOLKIT_FREE: &[&str] = &["color", "control", "panel-layout", "ui-intent", "ui-text", "viewport", "views"];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 5;
@@ -343,8 +348,56 @@ impl std::fmt::Display for Violation {
 }
 
 /// Check all rules. Returns violations sorted for stable output.
-pub fn check(crates: &[Crate]) -> Vec<Violation> {
-    check_with(crates, classify)
+pub fn check(crates: &[Crate]) -> Vec<String> {
+    let mut violations: Vec<_> = check_with(crates, classify).into_iter().map(|v| v.to_string()).collect();
+    match toolkit_free_check(&crate::root()) {
+        Ok(found) => violations.extend(found),
+        Err(error) => violations.push(error),
+    }
+    violations.sort();
+    violations
+}
+
+/// The workspace-only metadata used for layer ordering stops at external packages. Ask Cargo
+/// for the resolved trees of these seven roots, including optional and target-specific edges.
+fn toolkit_free_check(root: &std::path::Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut cmd = crate::cargo();
+    cmd.current_dir(root).args([
+        "tree",
+        "--color",
+        "never",
+        "--edges",
+        "normal,build",
+        "--all-features",
+        "--target",
+        "all",
+        "--prefix",
+        "depth",
+        "--format",
+        "|{p}",
+    ]);
+    for package in TOOLKIT_FREE {
+        cmd.arg("-p").arg(format!("solidcraft-{package}"));
+    }
+    let output = cmd.output().map_err(|e| format!("toolkit-free dependency check: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("toolkit-free dependency check: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    let tree = std::str::from_utf8(&output.stdout).map_err(|e| format!("cargo tree output: {e}"))?;
+    let mut violations = std::collections::BTreeSet::new();
+    let mut source = "";
+    for line in tree.lines().filter(|l| !l.is_empty()) {
+        let Some((depth, package)) = line.split_once('|') else {
+            return Err(format!("unexpected cargo tree line: {line}"));
+        };
+        let name = package.split_whitespace().next().ok_or("missing package name in cargo tree")?;
+        if depth == "0" {
+            source = name;
+        } else if is_ui_crate(name) {
+            violations.insert(format!("{source} reaches UI crate `{name}` in its normal or build dependencies"));
+        }
+    }
+    Ok(violations)
 }
 
 /// `check` against any classification (the tests use one with crates TABLE does not have).
@@ -920,6 +973,10 @@ pub fn describe(class: Option<Class>) -> String {
 mod tests {
     use super::*;
 
+    fn check(crates: &[Crate]) -> Vec<Violation> {
+        check_with(crates, classify)
+    }
+
     fn c(name: &str, deps: &[(&str, DepKind, bool)]) -> Crate {
         Crate {
             name: name.into(),
@@ -939,6 +996,50 @@ mod tests {
             c("solidcraft-cli", &[("solidcraft-ui-egui", Normal, true)]),
         ];
         assert!(check(&g).is_empty(), "{:?}", check(&g));
+    }
+
+    /// Ask Cargo to resolve a small offline workspace so this also tests dependency aliases,
+    /// target and feature selection, and build vs dev edges through non-workspace packages.
+    #[test]
+    fn toolkit_free_follows_resolved_normal_and_build_edges_only() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("toolkit-free-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['crates/*']\nexclude = ['external/*']\nresolver = '3'\n").unwrap();
+        let package = |dir: &str, name: &str, deps: &str| {
+            let path = root.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("lib.rs"), "").unwrap();
+            fs::write(
+                path.join("Cargo.toml"),
+                format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n[lib]\npath = 'lib.rs'\n{deps}"),
+            )
+            .unwrap();
+        };
+        for name in TOOLKIT_FREE {
+            let deps = match *name {
+                "ui-intent" => "[dependencies]\nshared-helper = { path = '../helper' }",
+                "control" => "[dev-dependencies]\nrfd = { path = '../../external/rfd' }",
+                "color" => "[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nwgpu = { path = '../../external/wgpu', optional = true }",
+                _ => "",
+            };
+            package(&format!("crates/{name}"), &format!("solidcraft-{name}"), deps);
+        }
+        package("crates/helper", "shared-helper", "[dependencies]\nrenamed = { package = 'adapter', path = '../../external/adapter' }");
+        package(
+            "external/adapter",
+            "adapter",
+            "[build-dependencies]\nbevy_ecs = { path = '../bevy_ecs' }\n[dev-dependencies]\negui = { path = '../egui' }",
+        );
+        for name in ["bevy_ecs", "egui", "rfd", "wgpu"] {
+            package(&format!("external/{name}"), name, "");
+        }
+        let result = toolkit_free_check(&root);
+        fs::remove_dir_all(root).unwrap();
+        let found = result.unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|e| e.contains("solidcraft-ui-intent") && e.contains("`bevy_ecs`")));
+        assert!(found.iter().any(|e| e.contains("solidcraft-color") && e.contains("`wgpu`")));
     }
 
     #[test]
