@@ -6937,26 +6937,22 @@ mod drafts {
     /// four sides (leaning in, the cylinder and the block build: the test below). Drafted by
     /// -3 degrees the cylinder is r = 10 + s z and the block's section (20 + 2 s z)^2,
     /// s = tan 3 degrees: both are 10 + 40 s = 12.096 from the axis at the notch's floor, past
-    /// the notch's 11.2, so the notch is left whole inside the top, and the right bodies are the
-    /// drafted cylinder, pi (100 h + 10 s h^2 + s^2 h^3 / 3), the drafted block,
+    /// the notch's 11.2, so the notch is left whole inside the top, a pocket, and the right
+    /// bodies are the drafted cylinder, pi (100 h + 10 s h^2 + s^2 h^3 / 3), the drafted block,
     /// a^2 h + 2 a s h^2 + (4/3) s^2 h^3, and the frustum leaning out (k = tan(atan(0.3) -
     /// 3 degrees), its top radius 25 - 50 k = 12.812, past 11.2 from z = 40 to 50), each less
     /// the notch's whole disc, pi 1.44 * 10: 20138.347563289, 25653.301548989 and
-    /// 58045.321477400. Each needs the local operation to close the notch's wall inside the top,
-    /// a change of topology it does not make. So each draft is refused naming the drafted face
-    /// and the notch's wall, whose new surfaces are proved apart near the vertex where the wall,
-    /// the side and the top met, and the part is left as it was: the cylinder less the notch's
-    /// overlap with it, 1000 pi less 10 times the two discs' shared area; the block less the
-    /// half disc, 20000 - 7.2 pi. On the cylinder and the frustum the drafted cone and the
-    /// notch's cylinder are apart near their edge's end (`SideMissesFace` from the edge); on the
-    /// block the drafted plane and the top meet on a line 10 + 50 s from the axis, 2.62 from
-    /// the notch's, which its r 1.2 wall misses, and the drafted plane is apart from the wall
-    /// near the vertex (`SideMissesFace` from the corner, where the local operation went on
-    /// and failed at a mate: "an offset edge's extended curve is cut at neither end").
+    /// 58045.321477400. The pocket is the notch's whole band between z = 40 and 50 with its seam,
+    /// a disc for its floor, and a circle in the top: the block has its 6 faces, the band and
+    /// the floor (8), its 12 edges, the two circles and the seam (15), and its 8 corners and the
+    /// seam's ends (10); the cylinder and the frustum their bottom, side and top, the band and
+    /// the floor (5), the bottom's and the top's circles and the side's seam, the band's two
+    /// circles and its seam (6), and the two seams' ends (4). Each has one inner loop, the top's
+    /// circle: V - E + F - 1 = 2.
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
-    fn a_cylinders_and_a_blocks_sides_drafted_out_past_a_notch_in_their_rims_are_refused_naming_it()
-    {
+    fn a_cylinders_a_blocks_and_a_frustums_sides_drafted_out_past_a_notch_in_their_rims_close_it_into_a_pocket(
+    ) {
         all_fixes();
         let notched = |base: crate::Body| {
             let notch = make_cylinder([0.0, 10.0, 40.0], 1.2, 10.0).unwrap();
@@ -6964,60 +6960,43 @@ mod drafts {
                 .unwrap()
                 .unwrap()
         };
-        let cylinder = PI * 100.0 * 50.0 - 10.0 * super::discs_overlap(10.0, 1.2, 10.0);
-        let block = 20000.0 - 7.2 * PI;
-        {
-            let angle = -THREE;
-            for part in ["cylinder", "block", "frustum"] {
-                let b = notched(match part {
-                    "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
-                    "block" => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
-                    _ => make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
-                });
-                let o = order(&b);
-                let before = volume(&b);
-                match part {
-                    "cylinder" => assert!(rel(before, cylinder) < 1e-9, "{before}"),
-                    "block" => assert!(rel(before, block) < 1e-9, "{before}"),
-                    _ => {}
-                }
-                let faces = if part == "block" {
-                    vec![
-                        side(&b, &o, 0, -10.0),
-                        side(&b, &o, 0, 10.0),
-                        side(&b, &o, 1, -10.0),
-                        side(&b, &o, 1, 10.0),
-                    ]
-                } else {
-                    vec![face(&b, &o, |bx| bx.max().x > 9.9 && bx.max().z > 49.0)]
-                };
-                // the drafted face beside the notch: the side, the block's +Y one
-                let beside = *faces.last().unwrap();
-                // the notch's wall, 10 high (the block's +Y side is 50)
-                let notch = face(&b, &o, |bx| {
-                    let high = bx.max().z - bx.min().z;
-                    bx.min().y > 8.7 && high > 5.0 && high < 11.0
-                });
-                let e = draft(&b, &o, &faces, [0.0; 3], Z, Z, angle).unwrap_err();
-                let Error::OffsetRefused {
-                    face: refused_at,
-                    why:
-                        crate::OffsetRefusal::SideMissesFace {
-                            side: Some(wall),
-                            clear,
-                            ..
-                        },
-                } = &e
-                else {
-                    panic!("{part} {angle}: {e:?}");
-                };
-                assert_eq!(*refused_at, Some(beside), "{part} {angle}");
-                assert_eq!(*wall, notch, "{part} {angle}");
-                assert!(*clear > 1e-5, "{part} {angle}: {clear}");
-                assert!(e.to_string().contains("never meets its new surface"), "{e}");
-                assert!(rel(volume(&b), before) < 1e-12, "{part} {angle}");
-                assert!(b.is_manifold_solid().unwrap());
-            }
+        let (h, a, s) = (50.0, 20.0, TAN_THREE);
+        let notch = PI * 1.44 * 10.0;
+        let cylinder = PI * (100.0 * h + 10.0 * s * h * h + s * s * h * h * h / 3.0) - notch;
+        assert!((cylinder - 20138.347563289).abs() < 1e-8, "{cylinder}");
+        let block = a * a * h + 2.0 * a * s * h * h + 4.0 / 3.0 * s * s * h * h * h - notch;
+        assert!((block - 25653.301548989).abs() < 1e-8, "{block}");
+        let k = (0.3_f64.atan() - 3.0_f64.to_radians()).tan();
+        let top = 25.0 - 50.0 * k;
+        assert!((top - 12.812012571).abs() < 1e-8, "{top}");
+        let frustum = PI * h / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top) - notch;
+        assert!((frustum - 58045.321477400).abs() < 1e-8, "{frustum}");
+        for (part, want, counts) in [
+            ("cylinder", cylinder, [5, 6, 4]),
+            ("block", block, [8, 15, 10]),
+            ("frustum", frustum, [5, 6, 4]),
+        ] {
+            let b = notched(match part {
+                "cylinder" => make_cylinder([0.0; 3], 10.0, 50.0).unwrap(),
+                "block" => make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 50.0]).unwrap(),
+                _ => make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
+            });
+            let o = order(&b);
+            let faces = if part == "block" {
+                vec![
+                    side(&b, &o, 0, -10.0),
+                    side(&b, &o, 0, 10.0),
+                    side(&b, &o, 1, -10.0),
+                    side(&b, &o, 1, 10.0),
+                ]
+            } else {
+                vec![face(&b, &o, |bx| bx.max().x > 9.9 && bx.max().z > 49.0)]
+            };
+            draft(&b, &o, &faces, [0.0; 3], Z, Z, -THREE).unwrap_or_else(|e| panic!("{part}: {e}"));
+            assert!(b.is_manifold_solid().unwrap(), "{part}");
+            assert_eq!(b.counts().unwrap(), counts, "{part}");
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{part}: {got} vs {want}");
         }
     }
 

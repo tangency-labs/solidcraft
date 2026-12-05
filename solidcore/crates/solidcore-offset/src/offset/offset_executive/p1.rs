@@ -253,7 +253,11 @@ pub struct OffsetExecutive {
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
     /// when the local surfaces are set and when the relations are cleared.
-    edge_bounds: super::reach::EdgeBounds,
+    pub(super) edge_bounds: super::reach::EdgeBounds,
+    /// Not upstream (solidcraft#18252): the recesses a local operation's move covers
+    /// (`covered_recess`), found before any face is offset and rebuilt once every edge is
+    /// mated.
+    pub(super) covered_recesses: Vec<super::covered_recess::CoveredRecess>,
     /// Not upstream: the faces of a local operation that move to surfaces of their own
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
@@ -390,6 +394,7 @@ impl OffsetExecutive {
             extension_reaches: BTreeMap::new(),
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
+            covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
@@ -862,6 +867,7 @@ impl OffsetExecutive {
         self.extension_reaches.clear();
         self.faceuse_extension_reaches.clear();
         self.edge_bounds.clear();
+        self.covered_recesses.clear();
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();

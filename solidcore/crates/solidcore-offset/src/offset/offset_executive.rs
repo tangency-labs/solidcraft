@@ -15,6 +15,7 @@ mod cancel;
 mod cavity;
 mod clip;
 pub(in crate::offset) mod consumed;
+mod covered_recess;
 mod crossing_loops;
 mod edgeuse;
 mod eliminated_strip;
