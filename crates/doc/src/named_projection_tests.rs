@@ -1588,15 +1588,14 @@ fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_
     // the picked edge ran.
     let (pick, below) = (Vec3::new(25., 100., 20.), Vec3::new(25., 100., 0.));
     let design = |chamfer: Option<(&str, [f64; 3], [f64; 3])>| {
-        let mut features: Vec<serde_json::Value> =
-            (0..400)
-                .map(|i| {
-                    serde_json::json!({
-                        "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
-                        "length": "10", "width": "10", "height": "10", "operation": "new_body"
-                    })
+        let mut features: Vec<serde_json::Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
+                    "length": "10", "width": "10", "height": "10", "operation": "new_body"
                 })
-                .collect();
+            })
+            .collect();
         features.push(serde_json::json!({
             "id": 401, "name": "Cleat", "type": "box", "body_names": ["Cleat"], "corner": [0, 100, 0],
             "length": "50", "width": "20", "height": "20", "operation": "new_body"
