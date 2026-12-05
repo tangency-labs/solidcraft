@@ -20,8 +20,8 @@ use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb2, ArcMap, EPS};
-use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, extension_start};
+use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
 /// A dimension's sizes on paper, with its text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
@@ -52,14 +52,6 @@ const NEAREST_SET_MM: f64 = STACK_MM;
 /// of leader before it, so no leader ends where it starts or runs back towards its point.
 const SHORTEST_SET_MM: f64 = SIZES.gap + JOG_MM + SIZES.gap;
 const SET_STEP_MM: f64 = 1.0;
-/// How close to a gap clear of its view's lines an ordinate leader's start counts as clear: rounding.
-const CLEAR_MM: f64 = 1e-6;
-/// How near a straight line of its view an ordinate leader runs along it: drawn over it.
-const ALONG_MM: f64 = 0.01;
-/// The fewest millimetres a leader's start moves on along it in each step of [`clear_start`]'s search,
-/// and the most steps: a leader across a whole sheet in its smallest steps.
-const CLEAR_STEP_MM: f64 = 1e-4;
-const CLEAR_STEPS: usize = 100_000;
 
 /// What a dimension's view draws, centred on the view as its lines are (and turned with it), and the
 /// other views on its sheet: what an ordinate set keeps clear of. The default knows nothing of them,
@@ -483,7 +475,7 @@ impl Turn {
         if self.sin == 0.0 && self.cos == 1.0 {
             return *seg;
         }
-        seg.mapped(|p| self.back(p), ArcMap::turn(-self.sin.atan2(self.cos), false))
+        turned_back(seg, self.sin, self.cos)
     }
 
     /// A text's direction on paper: turned with the view, and reversed where the turn would leave it
@@ -552,7 +544,7 @@ fn baseline(
 /// leader out to one line `offset` past the outermost point on its side, or past its view's
 /// `outline` there when that reaches further (at least [`SHORTEST_SET_MM`]: an offset under it, 0
 /// included, draws the line there), and its number past the leader's end, reading along it.
-/// Each leader starts as an extension line does, a gap off its point ([`extension_start`]), and on
+/// Each leader starts as an extension line does, a gap off its point ([`solidcraft_sketch::extension_start`]), and on
 /// from there until it is a gap clear of the view's lines and runs along none of them ([`clear_start`],
 /// ASME Y14.5). Numbers that would overlap along the set's line are moved apart as little as can be
 /// ([`spread_along`]); the leader of one that moved runs straight to [`JOG_MM`] short of the line, then
@@ -707,47 +699,10 @@ impl Outline {
     }
 }
 
-/// Where a leader from `p` running along `u` (a unit direction), `across` of it signed along `u`
-/// to where it ends or turns, starts: as an extension line does, a gap along it ([`extension_start`]),
-/// and on past any of `lines` it runs along, until it is a gap clear of them all, so it is never drawn
-/// over an object line and leaves a visible gap from the outline (ASME Y14.5). A leader can cross a
-/// line further out. Where it ends when it is never clear before then; a gap along `u` when it ends
-/// before its point.
+/// Where an ordinate leader from `p` running along `u` starts, clear of the view's `lines`
+/// ([`solidcraft_sketch::clear_start`]).
 fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2]) -> Vec2 {
-    let gap = SIZES.gap;
-    if across.is_nan() || across <= 0.0 {
-        return p + u * gap;
-    }
-    let (to, length) = (p + u * across, across);
-    let first = extension_start(p, to, gap);
-    let corridor: Aabb2 = [p, to].into_iter().collect::<Aabb2>().inflated(gap);
-    let near: Vec<&Seg2> = lines.iter().filter(|seg| seg.bounds().meets(&corridor)).collect();
-    if near.is_empty() {
-        return first;
-    }
-    // A straight line it runs along, from the leader's point: past its far end.
-    let side = u.perp();
-    let along = |seg: &&Seg2| match **seg {
-        Seg2::Line { a, b } => {
-            let parallel = (b - a).normalized().is_some_and(|v| v.perp().dot(u).abs() <= 1e-9);
-            (parallel && side.dot(a - p).abs() <= ALONG_MM && side.dot(b - p).abs() <= ALONG_MM).then(|| u.dot(a - p).max(u.dot(b - p)))
-        }
-        _ => None,
-    };
-    let mut t = near.iter().filter_map(along).fold(p.dist(first), f64::max);
-    // Then on until it is a gap clear of every line: no nearer start can be, as a point moved by `d`
-    // along the leader comes at most `d` nearer a line.
-    for _ in 0..CLEAR_STEPS {
-        if t >= length {
-            return to;
-        }
-        let clear = near.iter().map(|seg| seg.distance_to(p + u * t)).fold(f64::INFINITY, f64::min);
-        if !clear.is_finite() || clear >= gap - CLEAR_MM {
-            break;
-        }
-        t += (gap - clear).max(CLEAR_STEP_MM);
-    }
-    p + u * t.min(length)
+    solidcraft_sketch::clear_start(p, u, across, lines, SIZES.gap)
 }
 
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
