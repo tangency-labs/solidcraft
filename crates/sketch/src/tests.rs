@@ -2797,7 +2797,9 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
     }
     let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], weights };
     let pts: Vec<usize> = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
-    let s = sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() }, None).unwrap();
+    let s = sk
+        .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() }, None)
+        .unwrap();
     let pieces = sk.exact_pieces(s);
     assert_eq!(pieces.len(), 2, "one conic a span: {pieces:?}");
     for (piece, [p0, p1, p2]) in pieces.iter().zip(&quarters) {
