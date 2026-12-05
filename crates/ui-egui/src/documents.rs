@@ -3588,6 +3588,49 @@ fn tab_agent(status: crate::agent_chat::tab_status::TabStatus) -> crate::app_bar
     }
 }
 
+fn chat_assistant_state(chat: &crate::agent_chat::AgentChat, jobs_busy: bool) -> crate::app_bar::TabAssistantState {
+    if chat.waiting() > 0 {
+        crate::app_bar::TabAssistantState::Waiting
+    } else if matches!(chat.state(), crate::agent_chat::State::Busy | crate::agent_chat::State::Starting) || jobs_busy {
+        crate::app_bar::TabAssistantState::Busy
+    } else if chat.state() == crate::agent_chat::State::Ready {
+        crate::app_bar::TabAssistantState::Ready
+    } else {
+        crate::app_bar::TabAssistantState::None
+    }
+}
+
+pub(crate) fn tab_assistant_state(app: &SolveApp, index: usize) -> crate::app_bar::TabAssistantState {
+    if !crate::agent_chat::shown(app) {
+        return crate::app_bar::TabAssistantState::None;
+    }
+    let child = app.view_windows.is_child();
+    let selected = if child || app.docs.slots.is_empty() { 0 } else { app.docs.active };
+    let is_selected = index == selected;
+    let jobs_busy = if is_selected { app.chat_jobs.is_busy() } else { app.docs.slot(index).is_some_and(|slot| slot.jobs.chat_jobs.is_busy()) };
+    if app.preferences.agent_shared_session {
+        let chat = &app.agent_chat;
+        let tab_id = if is_selected { app.docs.current_tab() } else { app.docs.slot(index).map_or(0, |slot| slot.tab) };
+        let active_on_tab = match chat.target_tab() {
+            Some(target) => tab_id != 0 && target == tab_id,
+            None => is_selected,
+        };
+        if active_on_tab {
+            chat_assistant_state(chat, jobs_busy)
+        } else if jobs_busy {
+            crate::app_bar::TabAssistantState::Busy
+        } else {
+            crate::app_bar::TabAssistantState::None
+        }
+    } else if is_selected {
+        chat_assistant_state(&app.agent_chat, jobs_busy)
+    } else if let Some(slot) = app.docs.slot(index) {
+        chat_assistant_state(&slot.agent_chat, jobs_busy)
+    } else {
+        crate::app_bar::TabAssistantState::None
+    }
+}
+
 /// The document tabs in the application bar, from `x0` to `x1` ([`crate::app_bar::tabs`]): click
 /// to switch, × to close, drag to reorder, + for the start page.
 pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
@@ -3768,12 +3811,14 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                     collapsed: false,
                     agent: None,
                     agent_tip: "",
+                    assistant: crate::app_bar::TabAssistantState::None,
                 })
                 .enumerate()
                 .map(|(design, tab)| crate::app_bar::DocTab {
                     collapsed: views_collapsed(app, design),
                     agent: agents.get(design).copied().flatten().map(tab_agent),
                     agent_tip: agent_tips.get(design).map_or("", String::as_str),
+                    assistant: tab_assistant_state(app, design),
                     ..tab
                 })
                 .collect(),
@@ -8539,6 +8584,84 @@ mod tests {
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(said, format!("{path}: the file is not there to revert to"));
         assert!(!said.contains(&stitch), "{said}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tab_assistant_state_tracks_active_and_background_tabs_in_per_tab_mode() {
+        use crate::agent_chat::{Item, State};
+        use crate::app_bar::TabAssistantState;
+
+        let mut a = app();
+        a.preferences.agent_shared_session = false;
+        a.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 5})).unwrap();
+        new_design(&mut a);
+        assert_eq!(a.docs.count(), 2);
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::None, TabAssistantState::None));
+
+        switch(&mut a, 0);
+        a.agent_chat.set_state(State::Ready);
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::Ready, TabAssistantState::None));
+
+        switch(&mut a, 1);
+        assert_eq!(
+            (tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)),
+            (TabAssistantState::Ready, TabAssistantState::None),
+            "background tab keeps its Ready indicator after switching tabs"
+        );
+
+        a.agent_chat.set_state(State::Busy);
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::Ready, TabAssistantState::Busy));
+
+        switch(&mut a, 0);
+        a.agent_chat.items.push(Item::Permission { key: 1, title: "Approve".into(), options: Vec::new(), answer: None, plan: None });
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::Waiting, TabAssistantState::Busy));
+
+        switch(&mut a, 1);
+        assert_eq!(
+            (tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)),
+            (TabAssistantState::Waiting, TabAssistantState::Busy),
+            "waiting on background tab and busy on active tab both remain visible"
+        );
+
+        a.preferences.ai_features = false;
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::None, TabAssistantState::None));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tab_assistant_state_tracks_target_tab_in_shared_session_mode() {
+        use crate::agent_chat::{Item, State};
+        use crate::app_bar::TabAssistantState;
+
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 5})).unwrap();
+        new_design(&mut a);
+        switch(&mut a, 0);
+        let tab0 = a.docs.active_tab();
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::None, TabAssistantState::None));
+
+        a.agent_chat.set_state(State::Ready);
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::Ready, TabAssistantState::None));
+
+        a.agent_chat.set_test_turn_on_tab(&a.session, Some(tab0));
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::Busy, TabAssistantState::None));
+
+        switch(&mut a, 1);
+        assert_eq!(
+            (tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)),
+            (TabAssistantState::Busy, TabAssistantState::None),
+            "shared turn stays marked on its target background tab when browsing another tab"
+        );
+
+        a.agent_chat.items.push(Item::Permission { key: 2, title: "Approve".into(), options: Vec::new(), answer: None, plan: None });
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::Waiting, TabAssistantState::None));
+
+        a.agent_chat.items.clear();
+        a.agent_chat.clear_test_turn();
+        a.agent_chat.set_state(State::Ready);
+        assert_eq!((tab_assistant_state(&a, 0), tab_assistant_state(&a, 1)), (TabAssistantState::None, TabAssistantState::Ready));
     }
 
     #[test]
