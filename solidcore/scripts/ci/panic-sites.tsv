@@ -290,9 +290,9 @@ crates/solidcore-blend/src/blend/fillet_executive/p1.rs	FilletExecutive::remove_
 crates/solidcore-blend/src/blend/fillet_executive/p2.rs	FilletExecutive::collect_tangent_edge_sequence_narrow	Vec::insert	1	proven	insert(0, prev)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionEdgeLookup::solver_pair_ops_mut	split_at	1	open	split_at_mut(hi)	
 crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionObjects::calc_solver_geometry_noting	split_at	1	open	split_at_mut(index)	
-crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	1	open	Vec::with_capacity(STEPS)	
-crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	2	open	Vec::with_capacity(STEPS)	
-crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	3	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular_scan	with_capacity	1	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular_scan	with_capacity	2	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular_scan	with_capacity	3	open	Vec::with_capacity(STEPS)	
 crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	solve4	swap	1	open	swap(kk, pivot)	
 crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	with_capacity	1	open	Vec::with_capacity(meets.len() + 2)	
@@ -384,6 +384,7 @@ crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_sort_points	Vec::insert	
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_trace_to_edge_ends	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c4_cusp_recovery	Vec::insert	1	proven	insert(0, new_pnt)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c4_trace	Vec::drain	1	open	drain(..ii)	
+crates/solidcore-blend/src/blend/fillet_solver/p5/end_sections_fit.rs	rail_at_end_surface	with_capacity	1	proven	Vec::with_capacity(RAIL_SAMPLES + 1)	constant capacity
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piece_definitions	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piecewise_surface	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	LinearCrossSectionFsg::definition_surface	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max

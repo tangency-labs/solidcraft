@@ -85,6 +85,8 @@ pub enum Error {
     WallFolds {
         /// The largest wall that works.
         largest: Option<f64>,
+        /// A point of the face where the fold is proved, when the kernel names one.
+        at: Option<[f64; 3]>,
     },
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
     /// edge): what it cannot.
@@ -556,6 +558,12 @@ impl FailureCode {
     /// The kind of a failure ops itself decided, with no kernel error behind it.
     pub const OPS: u16 = 0;
 
+    /// The kind of a fillet or chamfer whose corner's edges the kernel's executive could not
+    /// compute ([`solidcore::error::ErrorKind::CornerEdgesNotComputed`]), for a caller that
+    /// tells that failure by its kind.
+    pub const CORNER_EDGES_NOT_COMPUTED: u16 =
+        solidcore::error::ErrorKind::CornerEdgesNotComputed.code();
+
     /// The code of `call` failing with the kernel's error `e`.
     #[must_use]
     pub fn of_kernel(call: &'static str, e: &SolidError) -> Self {
@@ -832,6 +840,29 @@ pub enum OffsetRefusal {
         /// Where the feature's underside, the open face and the tangent face meet.
         at: [f64; 3],
     },
+    /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
+    /// on a plane): the dome's inset ball, kept as a void of its own above that wall
+    /// (solidcraft#22788), touches the main cavity at one point, `at`, so the two voids would
+    /// meet there and the body would be no manifold solid. `face` is the dome's index in the
+    /// body's record, where known.
+    VoidsTouch {
+        /// The dome's face.
+        face: Option<usize>,
+        /// Where the two voids would touch.
+        at: [f64; 3],
+    },
+    /// The offset of a face loses its surface's periodic seam, and the seam meets the face's
+    /// boundary at `ends` ends on `rims` rims: the boundary is rebuilt only where the seam
+    /// meets one closed rim at two ends (solidcraft#22792). `face` is the face's index in the
+    /// body's record, where known.
+    SeamIncidence {
+        /// The face whose offset loses its seam.
+        face: Option<usize>,
+        /// The boundary ends the seam meets.
+        ends: usize,
+        /// The rims those ends lie on.
+        rims: usize,
+    },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
@@ -958,11 +989,50 @@ impl std::fmt::Display for OffsetRefusal {
             ),
             OffsetRefusal::FeatureOverhangsOpening { at: [x, y, z] } => write!(
                 f,
-                "a feature standing on the open face overhangs a round tangent to it (at ({}, {},                  {})): this shell takes the hollow up to the open face under the feature, so the                  feature would be held only along the curve where its underside meets the round,                  and that is not built",
+                "a feature standing on the open face overhangs a round tangent to it (at ({}, {}, \
+                 {})): this shell takes the hollow up to the open face under the feature, so the \
+                 feature would be held only along the curve where its underside meets the round, \
+                 and that is not built",
                 down_to_4_places(*x),
                 down_to_4_places(*y),
                 down_to_4_places(*z)
             ),
+            OffsetRefusal::VoidsTouch { face, at: [x, y, z] } => {
+                match face {
+                    Some(i) => write!(f, "the wall is exactly half the radius of the dome of face {i}")?,
+                    None => write!(f, "the wall is exactly half the radius of a dome")?,
+                }
+                write!(
+                    f,
+                    ": its inset ball, kept as a void of its own above that wall, would touch the \
+                     main cavity at one point ({}, {}, {}), where the two voids meet and the body \
+                     is no manifold solid, so it is not built",
+                    down_to_4_places(*x),
+                    down_to_4_places(*y),
+                    down_to_4_places(*z)
+                )
+            }
+            OffsetRefusal::SeamIncidence { face, ends, rims } => {
+                let plural = |n: usize, one: &'static str, many: &'static str| {
+                    if n == 1 {
+                        one
+                    } else {
+                        many
+                    }
+                };
+                match face {
+                    Some(i) => write!(f, "the offset of face {i}")?,
+                    None => write!(f, "a face's offset")?,
+                }
+                write!(
+                    f,
+                    " loses its surface's seam, which meets the face's boundary at {ends} {} on \
+                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim \
+                     at two ends",
+                    plural(*ends, "end", "ends"),
+                    plural(*rims, "rim", "rims")
+                )
+            }
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
@@ -1280,7 +1350,7 @@ impl std::fmt::Display for Error {
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
             ),
-            Error::WallFolds { largest } => write!(f, "the wall folds (largest {largest:?})"),
+            Error::WallFolds { largest, .. } => write!(f, "the wall folds (largest {largest:?})"),
             Error::CornerUnsupported { why, at } => {
                 write!(f, "a blend corner of this kind is not supported yet")?;
                 if let Some([x, y, z]) = at {
@@ -1542,6 +1612,7 @@ fn typed(e: SolidError) -> Error {
     }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
+        e @ SolidError::MeshTopology { .. } => Error::Mesh(e.to_string().into()),
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
         SolidError::NotFound { .. } => Error::Status(SM_ERR),
         SolidError::Degenerate { .. } => Error::Degenerate,

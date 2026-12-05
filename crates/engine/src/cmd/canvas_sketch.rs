@@ -32,7 +32,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("canvas.to_sketch", "Ca
         "canvas?: id or name (default: the last canvas); name?: the new sketch's name. Traces the canvas image (dark drawing on a light background, ",
         "or the reverse) into a new sketch on the canvas plane, lying exactly on the image: lines, splines and holes. ",
         "at?: [x, y] a point on the canvas plane (mm), or a list of such points; given, only the region joined to each point whose colour is within ",
-        "tolerance of the colour there is traced, the regions of all the points together as one sketch; tolerance?: colour difference 0-100 (default 20), with at"
+        "tolerance of the colour there is traced, the regions of all the points together as one sketch; tolerance?: colour difference 0-100 (default 20), with at. ",
+        "regions?: [{at: [x, y], tolerance: 0-100}, ...] (1-64 regions) traces regions with independent tolerances; cannot be combined with at or tolerance"
     ))];
 
 const WORK_RES: u32 = 512;
@@ -59,6 +60,14 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let region = region_params(p, cmd)?;
+    let keep_small_contours = match p.get("keep_small_contours") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(bad(cmd, "`keep_small_contours` must be a boolean")),
+    };
+    if keep_small_contours && p.get("regions").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`keep_small_contours` requires `regions`"));
+    }
     let Loaded { w, h, ink, rgb } = load(bytes).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
     // An anchored canvas is traced where its frame shows it: into its sketch's plane, each pixel
     // placed through the frame's corners (stretched, turned and mirrored as shown).
@@ -74,59 +83,15 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some((_, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
         None => canvas.width / w as f64,
     };
-    let (half_w, half_h) = (w as f64 * sc / 2.0, h as f64 * sc / 2.0);
-    let (sin, cos) = canvas.angle.sin_cos();
-    let (center, flip) = (canvas.center, canvas.flip);
-    let frame = anchored.as_ref().map(|(_, k)| *k);
-    let (wf, hf) = (w as f64, h as f64);
-    // The inverse of `tf`: a point on the canvas plane -> a pixel position of the reduced image.
-    let inv = move |q: Vec2| -> Option<(f64, f64)> {
-        let (x, y) = if let Some([bl, br, _, tl]) = frame {
-            let (e1, e2, d) = (br - bl, tl - bl, q - bl);
-            let det = e1.x * e2.y - e1.y * e2.x;
-            if det.abs() < 1e-12 {
-                return None;
-            }
-            let (u, v) = ((d.x * e2.y - d.y * e2.x) / det, (e1.x * d.y - e1.y * d.x) / det);
-            (u * wf, (1.0 - v) * hf)
-        } else {
-            if sc <= 0.0 {
-                return None;
-            }
-            let d = q - center;
-            let (mut u, v) = (d.x * cos + d.y * sin, -d.x * sin + d.y * cos);
-            if flip {
-                u = -u;
-            }
-            ((u + half_w) / sc, (half_h - v) / sc)
-        };
-        (x.is_finite() && y.is_finite()).then_some((x, y))
-    };
-    let tf = move |q: Vec2| -> Vec2 {
-        if let Some([bl, br, _, tl]) = frame {
-            // Pixel (0, h) is the image's bottom-left corner, (w, h) its bottom-right, (0, 0) its top-left.
-            let xyz = |p: Vec2| [p.x, p.y, 0.0];
-            let [x, y, _] = solidcraft_kernel::affine::parallelogram_point(xyz(bl), xyz(br - bl), xyz(tl - bl), q.x / wf, 1.0 - q.y / hf);
-            return Vec2::new(x, y);
-        }
-        let mut u = q.x * sc - half_w;
-        let v = half_h - q.y * sc;
-        if flip {
-            u = -u;
-        }
-        Vec2::new(center.x + u * cos - v * sin, center.y + u * sin + v * cos)
-    };
+    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, k)| *k), [w, h]);
+    let tf = |q| placement.point(q);
     let (ink, threshold) = match region {
-        Some((points, tolerance)) => {
+        Some(regions) => {
             // The regions of all the points, together: a pixel is in when any region has it.
             let mut mask = vec![0.0; w * h];
-            for at in points {
-                let (px, py) = inv(at).ok_or_else(|| bad(cmd, "`at` is not on the canvas plane's image"))?;
-                let (x, y) = (px.floor(), py.floor());
-                if !(x >= 0.0 && y >= 0.0 && x < wf && y < hf) {
-                    return Err(bad(cmd, "`at` is outside the canvas image"));
-                }
-                for (m, f) in mask.iter_mut().zip(flood(&rgb, w, h, (x as usize, y as usize), tolerance)) {
+            for (at, tolerance) in regions {
+                let [x, y] = placement.pixel(at).ok_or_else(|| bad(cmd, "`at` is outside the canvas image"))?;
+                for (m, f) in mask.iter_mut().zip(flood(&rgb, w, h, (x, y), tolerance)) {
                     *m = f64::max(*m, f);
                 }
             }
@@ -141,12 +106,15 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             (ink, t)
         }
     };
-    let opts = Opts { threshold, ..Opts::default() };
+    let mut opts = Opts { threshold, ..Opts::default() };
+    if keep_small_contours {
+        opts.min_area = 0.0;
+    }
     let loops = trace(&ink, w, h, &opts);
     if loops.is_empty() {
         return Err(bad(
             cmd,
-            if p.get("at").is_some_and(|v| !v.is_null()) {
+            if p.get("at").is_some_and(|v| !v.is_null()) || p.get("regions").is_some_and(|v| !v.is_null()) {
                 "no outline found for that region (it is too small; raise the tolerance or pick a larger shape)"
             } else {
                 "no outline found in the image (it needs a drawing that stands out from its background)"
@@ -212,9 +180,32 @@ struct Loaded {
     rgb: Vec<[f64; 3]>,
 }
 
-/// `at` (a point, or a list of points) and `tolerance` as given: `None` without `at`; refused
-/// when either cannot be read.
-fn region_params(p: &Value, cmd: &str) -> Result<Option<(Vec<Vec2>, f64)>> {
+/// Independent `regions`, or legacy `at` points sharing `tolerance`: `None` without a pick.
+/// Refused when the forms are mixed or a region cannot be read.
+fn region_params(p: &Value, cmd: &str) -> Result<Option<Vec<(Vec2, f64)>>> {
+    if let Some(regions) = p.get("regions").filter(|v| !v.is_null()) {
+        if ["at", "tolerance"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "`regions` cannot be combined with `at` or `tolerance`"));
+        }
+        let list = regions
+            .as_array()
+            .filter(|list| !list.is_empty() && list.len() <= MAX_REGIONS)
+            .ok_or_else(|| bad(cmd, format!("`regions` takes 1 to {MAX_REGIONS} regions")))?;
+        return list
+            .iter()
+            .map(|region| {
+                let at =
+                    region.get("at").and_then(crate::params::vec2).ok_or_else(|| bad(cmd, "each region needs an `at` point [x, y] of numbers"))?;
+                let tolerance = region
+                    .get("tolerance")
+                    .and_then(Value::as_f64)
+                    .filter(|t| (0.0..=100.0).contains(t))
+                    .ok_or_else(|| bad(cmd, "each region needs a `tolerance` number from 0 to 100"))?;
+                Ok((at, tolerance))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some);
+    }
     let tolerance = match p.get("tolerance") {
         None | Some(Value::Null) => DEFAULT_TOLERANCE,
         Some(v) => v.as_f64().filter(|t| (0.0..=100.0).contains(t)).ok_or_else(|| bad(cmd, "`tolerance` must be a number from 0 to 100"))?,
@@ -234,7 +225,105 @@ fn region_params(p: &Value, cmd: &str) -> Result<Option<(Vec<Vec2>, f64)>> {
             }
         },
     };
-    Ok(Some((points, tolerance)))
+    Ok(Some(points.into_iter().map(|at| (at, tolerance)).collect()))
+}
+
+/// An image decoded once at the same working resolution used by `canvas.to_sketch`.
+/// Clones share the reduced pixels; preview updates only run the connected-region flood.
+#[derive(Clone, Debug)]
+pub struct PreparedTrace {
+    w: usize,
+    h: usize,
+    rgb: std::sync::Arc<[[f64; 3]]>,
+}
+
+impl PreparedTrace {
+    /// Read a PNG or JPEG using the command's existing 512-pixel working limit.
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        let (_, [w, h]) = image_info(bytes)?;
+        if u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return None;
+        }
+        let Loaded { w, h, rgb, .. } = load(bytes)?;
+        Some(Self { w, h, rgb: rgb.into() })
+    }
+
+    /// Width and height of the reduced image.
+    pub fn dimensions(&self) -> [usize; 2] {
+        [self.w, self.h]
+    }
+
+    /// A row-major mask using the command's colour and connectivity rules.
+    /// Invalid seeds or tolerances return an empty mask.
+    pub fn mask(&self, [x, y]: [usize; 2], tolerance: f64) -> Vec<f64> {
+        if x >= self.w || y >= self.h || !(0.0..=100.0).contains(&tolerance) {
+            return Vec::new();
+        }
+        flood(&self.rgb, self.w, self.h, (x, y), tolerance)
+    }
+}
+
+/// The shared mapping between reduced image pixels and points on a canvas plane.
+#[derive(Clone, Debug)]
+pub struct TracePlacement {
+    frame: Option<[Vec2; 4]>,
+    center: Vec2,
+    flip: bool,
+    sin: f64,
+    cos: f64,
+    scale: f64,
+    width: f64,
+    height: f64,
+}
+
+impl TracePlacement {
+    /// Anchored images use their displayed frame; other images use the canvas transform.
+    pub fn new(canvas: &Canvas, frame: Option<[Vec2; 4]>, [w, h]: [usize; 2]) -> Self {
+        let (sin, cos) = canvas.angle.sin_cos();
+        let width = w as f64;
+        Self { frame, center: canvas.center, flip: canvas.flip, sin, cos, scale: canvas.width / width, width, height: h as f64 }
+    }
+
+    /// The reduced pixel containing a plane point, or `None` outside the image.
+    pub fn pixel(&self, q: Vec2) -> Option<[usize; 2]> {
+        let (x, y) = if let Some([bl, br, _, tl]) = self.frame {
+            let (e1, e2, d) = (br - bl, tl - bl, q - bl);
+            let det = e1.x * e2.y - e1.y * e2.x;
+            if det.abs() < 1e-12 {
+                return None;
+            }
+            let (u, v) = ((d.x * e2.y - d.y * e2.x) / det, (e1.x * d.y - e1.y * d.x) / det);
+            (u * self.width, (1.0 - v) * self.height)
+        } else {
+            if self.scale <= 0.0 {
+                return None;
+            }
+            let d = q - self.center;
+            let (mut u, v) = (d.x * self.cos + d.y * self.sin, -d.x * self.sin + d.y * self.cos);
+            if self.flip {
+                u = -u;
+            }
+            ((u + self.width * self.scale / 2.0) / self.scale, (self.height * self.scale / 2.0 - v) / self.scale)
+        };
+        let (x, y) = (x.floor(), y.floor());
+        (x >= 0.0 && y >= 0.0 && x < self.width && y < self.height).then_some([x as usize, y as usize])
+    }
+
+    /// A reduced image pixel coordinate (including fractional outline points) on the plane.
+    pub fn point(&self, q: Vec2) -> Vec2 {
+        if let Some([bl, br, _, tl]) = self.frame {
+            let xyz = |p: Vec2| [p.x, p.y, 0.0];
+            let [x, y, _] =
+                solidcraft_kernel::affine::parallelogram_point(xyz(bl), xyz(br - bl), xyz(tl - bl), q.x / self.width, 1.0 - q.y / self.height);
+            return Vec2::new(x, y);
+        }
+        let mut u = q.x * self.scale - self.width * self.scale / 2.0;
+        let v = self.height * self.scale / 2.0 - q.y * self.scale;
+        if self.flip {
+            u = -u;
+        }
+        Vec2::new(self.center.x + u * self.cos - v * self.sin, self.center.y + u * self.sin + v * self.cos)
+    }
 }
 
 /// 1.0 for the pixels joined (4-way) to `seed` whose colour is within `tolerance` percent of the
@@ -855,6 +944,92 @@ mod tests {
     }
 
     #[test]
+    fn regions_keep_independent_tolerances_and_share_one_sketch() {
+        let mut s = placed();
+        let before = s.doc.features.len();
+        let r = s
+            .execute(
+                "canvas.to_sketch",
+                &json!({"regions": [
+                    {"at": at(75.0, 50.0), "tolerance": 0},
+                    {"at": at(150.0, 50.0), "tolerance": 20}
+                ]}),
+            )
+            .unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(2), Some(1)), "{r}");
+        assert_eq!(s.doc.features.len(), before + 1);
+        let r = s
+            .execute(
+                "canvas.to_sketch",
+                &json!({"regions": [
+                    {"at": at(75.0, 50.0), "tolerance": 20},
+                    {"at": at(150.0, 50.0), "tolerance": 0}
+                ]}),
+            )
+            .unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(2), Some(0)), "{r}");
+        let legacy = s.execute("canvas.to_sketch", &json!({"at": [at(75.0, 50.0), at(150.0, 50.0)], "tolerance": 20})).unwrap();
+        assert_eq!(areas(&s, &r), areas(&s, &legacy));
+    }
+
+    /// The new input form keeps the old tracing policy and does not rewrite saved sketches.
+    #[test]
+    fn equal_region_tolerances_keep_legacy_geometry_and_saved_sketches() {
+        let mut s = placed();
+        let legacy = s.execute("canvas.to_sketch", &json!({"at": [at(75.0, 50.0), at(150.0, 50.0)], "tolerance": 20})).unwrap();
+        let old_id = legacy["sketch"].as_u64().unwrap();
+        let old_kind = serde_json::to_value(&s.doc.feature(old_id).unwrap().kind).unwrap();
+        let old_areas = areas(&s, &legacy);
+        let independent = s
+            .execute(
+                "canvas.to_sketch",
+                &json!({"regions": [
+                    {"at": at(75.0, 50.0), "tolerance": 20},
+                    {"at": at(150.0, 50.0), "tolerance": 20}
+                ]}),
+            )
+            .unwrap();
+        for field in ["curves", "outlines", "holes"] {
+            assert_eq!(legacy[field], independent[field], "{field}");
+        }
+        assert_eq!(old_areas, areas(&s, &independent));
+        assert_eq!(old_kind, serde_json::to_value(&s.doc.feature(old_id).unwrap().kind).unwrap());
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(old_kind, serde_json::to_value(&reopened.doc.feature(old_id).unwrap().kind).unwrap());
+        assert_eq!(old_areas, areas(&reopened, &legacy));
+        assert_eq!(areas(&s, &independent), areas(&reopened, &independent));
+    }
+
+    #[test]
+    fn small_contour_retention_is_opt_in_for_explicit_regions() {
+        let mut img = image::RgbaImage::from_pixel(512, 256, image::Rgba([255, 255, 255, 255]));
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            if ((50..150).contains(&x) && (50..150).contains(&y) && !((90..95).contains(&x) && (90..95).contains(&y)))
+                || ((300..305).contains(&x) && (50..55).contains(&y))
+            {
+                *pixel = image::Rgba([0, 0, 0, 255]);
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let path = crate::tests::image_file(png.get_ref());
+        let regions = json!([{"at":[-176,48],"tolerance":0},{"at":[46,76],"tolerance":0}]);
+        let run = |params| {
+            let mut session = crate::Session::default();
+            session.execute("canvas.insert", &json!({"path":path,"width":512})).unwrap();
+            session.execute("canvas.to_sketch", &params).unwrap()
+        };
+        let legacy = run(json!({"at":[[-176,48],[46,76]],"tolerance":0}));
+        let omitted = run(json!({"regions":regions}));
+        let disabled = run(json!({"regions":regions,"keep_small_contours":false}));
+        let enabled = run(json!({"regions":regions,"keep_small_contours":true}));
+        assert_eq!((legacy["outlines"].as_u64(), legacy["holes"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(omitted, legacy);
+        assert_eq!(disabled, omitted);
+        assert_eq!((enabled["outlines"].as_u64(), enabled["holes"].as_u64()), (Some(2), Some(1)));
+    }
+
+    #[test]
     fn touching_picked_regions_make_one_outline() {
         let mut s = placed();
         // At tolerance 0 the bright ring and the darker centre are two regions that touch:
@@ -920,6 +1095,41 @@ mod tests {
     }
 
     #[test]
+    fn prepared_preview_uses_the_trace_pixels_and_colour_rule() {
+        let s = placed();
+        let canvas = &s.doc.canvases[0];
+        let preview = super::PreparedTrace::new(canvas.bytes()).unwrap();
+        assert_eq!(preview.dimensions(), [200, 100]);
+        let ring = preview.mask([75, 50], 0.0);
+        let disc = preview.mask([75, 50], 20.0);
+        assert_eq!((ring[50 * 200 + 50], disc[50 * 200 + 50]), (0.0, 1.0));
+        assert_eq!((ring[50 * 200 + 150], disc[50 * 200 + 150]), (0.0, 0.0));
+        assert!(preview.mask([usize::MAX, usize::MAX], 20.0).is_empty());
+        assert!(preview.mask([50, 50], f64::NAN).is_empty());
+        assert!(preview.mask([50, 50], 101.0).is_empty());
+        let mut canvas = canvas.clone();
+        canvas.flip = true;
+        canvas.angle = 0.7;
+        let frame = [super::Vec2::new(5.0, 7.0), super::Vec2::new(-5.0, 10.0), super::Vec2::new(-3.0, 30.0), super::Vec2::new(7.0, 27.0)];
+        for frame in [None, Some(frame)] {
+            let placement = super::TracePlacement::new(&canvas, frame, preview.dimensions());
+            for pixel in [[0, 0], [199, 99], [75, 50]] {
+                let q = super::Vec2::new(pixel[0] as f64 + 0.5, pixel[1] as f64 + 0.5);
+                assert_eq!(placement.pixel(placement.point(q)), Some(pixel));
+            }
+            assert!(placement.pixel(super::Vec2::new(f64::NAN, 0.0)).is_none());
+        }
+    }
+
+    #[test]
+    fn prepared_preview_keeps_the_512_pixel_limit() {
+        let img = image::RgbaImage::from_pixel(1024, 256, image::Rgba([20, 40, 60, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        assert_eq!(super::PreparedTrace::new(out.get_ref()).unwrap().dimensions(), [512, 128]);
+    }
+
+    #[test]
     fn hostile_region_params_never_panic() {
         let mut s = placed();
         let bad = [
@@ -948,6 +1158,30 @@ mod tests {
             let _ = s.execute("canvas.to_sketch", &p);
         }
         assert!(s.active_sketch.is_none());
+    }
+
+    #[test]
+    fn independent_regions_keep_legacy_defaults_and_refuse_mixed_forms() {
+        let cmd = "canvas.to_sketch";
+        let legacy = super::region_params(&json!({"at": [[1, 2], [3, 4]]}), cmd).unwrap().unwrap();
+        let independent =
+            super::region_params(&json!({"regions": [{"at": [1, 2], "tolerance": 20}, {"at": [3, 4], "tolerance": 20}]}), cmd).unwrap().unwrap();
+        assert_eq!(legacy, independent);
+        assert!(super::region_params(&json!({"regions": null}), cmd).unwrap().is_none());
+        for p in [
+            json!({"regions": []}),
+            json!({"regions": vec![json!({"at": [1, 2], "tolerance": 20}); 65]}),
+            json!({"regions": [{"at": [1, 2]}]}),
+            json!({"regions": [{"at": [1], "tolerance": 20}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": -1}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": 101}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": "high"}]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": 20}], "at": [1, 2]}),
+            json!({"regions": [{"at": [1, 2], "tolerance": 20}], "tolerance": 20}),
+        ] {
+            assert!(super::region_params(&p, cmd).is_err(), "{p}");
+        }
+        assert_eq!(super::WORK_RES, 512);
     }
 
     /// A PNG header declaring a 100 000 x 100 000 image (no pixel data) is refused from its

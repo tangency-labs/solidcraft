@@ -56,6 +56,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ui-text-macros", Class::Standalone),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
+    // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)
+    ("bookmarks", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
     // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
@@ -70,6 +72,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-fabrication", Class::Layer(1)),
     ("feature-frames", Class::Layer(1)),
     ("feature-holes", Class::Layer(1)),
+    ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),

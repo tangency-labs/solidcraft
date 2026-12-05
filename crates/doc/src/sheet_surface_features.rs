@@ -1944,6 +1944,14 @@ impl SurfaceSheet {
         Ok(if n.dot(f.across) > 0.0 { FoldSide::Left } else { FoldSide::Right })
     }
 
+    /// Where a fold along the line from `a` to `b` lies when the side `stays` stays (see
+    /// [`SurfaceSheet::add_fold`]): where the panel it folds lies in space, and the unit vector
+    /// across the line toward the side that moves, in that panel's chart.
+    pub(crate) fn fold_toward(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool, stays: FoldSide) -> Result<(Rigid3, Vec2)> {
+        let f = self.fold_setup(a, b, angle, radius, flip)?;
+        Ok((f.place, if stays == FoldSide::Left { f.across } else { -f.across }))
+    }
+
     /// What a fold works on, whichever side stays (see [`SurfaceSheet::add_fold`]).
     fn fold_setup(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool) -> Result<FoldSetup> {
         if !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6) {
@@ -5027,7 +5035,7 @@ fn cross_lines((p, u): (Vec2, Vec2), (q, w): (Vec2, Vec2)) -> Option<Vec2> {
 }
 
 /// Moves a bend's edge end `end` (0 or its length) to `at`, along its anchors.
-fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
+pub(crate) fn to_corner(a: &mut Anchor, b: &mut Anchor, bend: &mut Bend, at: f64, end: f64) {
     if end == 0.0 {
         a.origin += a.dir * at;
         b.origin += b.dir * at;

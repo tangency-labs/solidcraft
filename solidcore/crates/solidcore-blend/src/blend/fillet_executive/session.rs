@@ -459,6 +459,18 @@ struct SessionObjects<'target> {
     /// How a blend corner's Turn is made ([`FilletSession::set_turns`]; the fork's
     /// `m_bSweptTurns`, WR-697, is [`TurnChoice::Swept`]).
     turns: crate::blend::blend_corner::TurnChoice,
+    /// Not upstream: per-edge (and optionally per-vertex) turn overrides
+    /// `(edge, vertex, turn, order)` ([`FilletSession::set_edge_turns`]). When non-empty, each
+    /// `BlendCornerEvent::Turn` corner picks the [`TurnChoice`] of whichever matching blended
+    /// edge at the vertex has the highest `order` (so earlier rounds re-blended with a later
+    /// round keep their own turn choice at corners they already formed, even if cleanup merged
+    /// collinear picks with different turns into one edge).
+    edge_turns: Vec<(
+        EdgeId,
+        Option<VertexId>,
+        crate::blend::blend_corner::TurnChoice,
+        u32,
+    )>,
     /// Not upstream (#10876): note the blend corner's Roll-over corners the corners step
     /// refuses ([`FilletSession::set_roll_over_classify`]).
     roll_over_classify: bool,
@@ -468,6 +480,11 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
+    /// face at an open end of their edge meets, each with the largest radius that rolls no rail
+    /// (`tangent_rollover::rolled_end_unbuilt`); refused by
+    /// `FilletExecutive::refuse_rolled_ends_unbuilt`.
+    rolled_ends_unbuilt: Vec<(FilletSolverId, f64)>,
     /// Not upstream (#16404): the point of the first vertex where the corners step found a
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
@@ -770,7 +787,21 @@ impl SessionObjects<'_> {
         let mut note = ErrorInfo::default();
         let result = self.calc_solver_geometry_noting(k, id, executive, &mut note);
         replay_solver_error(&mut executive.error, &note);
-        result
+        let Err(error) = result else {
+            return result;
+        };
+        // not upstream (#18506): a round whose trace found no point, refused where its ball
+        // runs off a face it rolls on
+        let Some(Some(solver)) = self.solvers.get_mut(id.0 as usize) else {
+            return Err(error);
+        };
+        Err(edge_refusals::untraced_round_leaves_its_face(
+            k,
+            self.target,
+            solver,
+            executive,
+            error,
+        )?)
     }
 
     fn calc_solver_geometry_noting(
@@ -2150,9 +2181,11 @@ impl<'target> FilletSession<'target> {
                 self_intersection_handler: None,
                 curve_blend_self_intersection_handler: None,
                 turns: crate::blend::blend_corner::TurnChoice::Mitre,
+                edge_turns: Vec::new(),
                 roll_over_classify: false,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
@@ -2730,6 +2763,7 @@ impl<'target> FilletSession<'target> {
             solvers,
             corners,
             turns,
+            edge_turns,
             set_back_vertices,
             chamfer_corner,
             set_back_fills,
@@ -2740,6 +2774,7 @@ impl<'target> FilletSession<'target> {
             ..
         } = &mut self.objects;
         let turns = *turns;
+        let edge_turns = edge_turns.as_slice();
         let roll_over_classify = *roll_over_classify;
         let roll_over_ends = &*roll_over_ends;
         let chamfer_corner = *chamfer_corner;
@@ -3150,9 +3185,13 @@ impl<'target> FilletSession<'target> {
                 // The fork's (WR-697, e647dac): with GetSweptTurns() a blend corner's
                 // Turn is Swept, or refused with its reason (SmBlendCorner::Classify); with
                 // Auto (not upstream) it is Swept where that classification builds it and
-                // stays Mitred where it does not
+                // stays Mitred where it does not. With per-edge turn overrides
+                // (`set_edge_turns`), each Turn corner takes the choice of whichever blended
+                // edge at the vertex carries the highest order.
+                let corner_turn =
+                    resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
-                    turns != crate::blend::blend_corner::TurnChoice::Mitre
+                    corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
                 }) {
                     let lookup = SweptSessionSolvers {
@@ -3171,20 +3210,20 @@ impl<'target> FilletSession<'target> {
                     match refusal {
                         None => blend.turn = crate::blend::blend_corner::BlendTurn::Swept,
                         // Auto: the Turn the Swept construction does not build is Mitred
-                        Some(_) if turns == crate::blend::blend_corner::TurnChoice::Auto => {}
+                        Some(_) if corner_turn == crate::blend::blend_corner::TurnChoice::Auto => {}
                         Some(refusal) => {
-                        let location = crate::topology::vertex::point(target, vertex).ok();
-                        return Ok(CornerCreation::Refused {
-                            location,
-                            error: refusal.error,
-                            comment: refusal.comment,
-                            fit_edge: refusal.fit_edge.map(|e| {
-                                FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
-                            }),
-                            fit: None,
-                            refusal: refusal.refusal,
-                        });
-                    }
+                            let location = crate::topology::vertex::point(target, vertex).ok();
+                            return Ok(CornerCreation::Refused {
+                                location,
+                                error: refusal.error,
+                                comment: refusal.comment,
+                                fit_edge: refusal.fit_edge.map(|e| {
+                                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
+                                }),
+                                fit: None,
+                                refusal: refusal.refusal,
+                            });
+                        }
                     }
                 }
                 let id = FilletCornerId(
@@ -3591,6 +3630,25 @@ impl<'target> FilletSession<'target> {
     /// not. Set it before [`Self::do_fillet`] (the corners are made there).
     pub fn set_turns(&mut self, turns: crate::blend::blend_corner::TurnChoice) {
         self.objects.turns = turns;
+    }
+
+    /// Not upstream: per-edge (and optionally per-vertex) turn overrides
+    /// `(edge, vertex, turn, order)` read when corners are created. An entry with `vertex == None`
+    /// applies to both ends of `edge`; `Some(v)` applies only when resolving a `Turn` corner at
+    /// `v`. At a two-round `Turn` corner, the corner takes the [`TurnChoice`] of whichever
+    /// matching blended edge meeting at its vertex carries the highest `order` (ties broken
+    /// deterministically), falling back to [`Self::set_turns`] when none of the corner's edges
+    /// is listed. Set before [`Self::create_corners`] / [`Self::do_fillet`].
+    pub fn set_edge_turns(
+        &mut self,
+        edge_turns: Vec<(
+            EdgeId,
+            Option<VertexId>,
+            crate::blend::blend_corner::TurnChoice,
+            u32,
+        )>,
+    ) {
+        self.objects.edge_turns = edge_turns;
     }
 
     /// Not upstream (#10876): note the blend corner's Roll-over corners
@@ -5464,6 +5522,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         self.clear_tight_corner_bridges();
     }
 
+    fn creation_rolled_end_unbuilt(&self, solver: FilletObject) -> Result<Option<f64>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        Ok(self
+            .rolled_ends_unbuilt
+            .iter()
+            .filter(|(s, _)| *s == id)
+            .map(|&(_, limit)| limit)
+            .reduce(f64::min))
+    }
+
     fn creation_ball_past_an_end(
         &mut self,
         k: &mut Kernel,
@@ -7223,10 +7293,12 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     fn geometry_end_sections_fit(
         &mut self,
         k: &mut Kernel,
-        solver: FilletObject,
+        object: FilletObject,
         executive: &FilletExecutive<FilletObject>,
-    ) -> Result<bool> {
-        let FilletObject::Solver(id) = solver else {
+    ) -> Result<(bool, Option<FilletObject>)> {
+        use crate::topology::{edge, vertex};
+
+        let FilletObject::Solver(id) = object else {
             return Err(invalid("object is not a solver"));
         };
         let solver = self
@@ -7238,13 +7310,34 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             corners: &mut self.corners,
             executive,
         };
-        FilletSolver::end_sections_fit_their_faces_with_ops(
+        let (fit, past_corner) = FilletSolver::end_sections_fit_their_faces_with_ops(
             live_solver_ops(solver),
             k,
             self.target,
             &mut self.pseudo,
             &mut context,
-        )
+        )?;
+        let Some((at, support)) = past_corner.filter(|_| executive.overflow_first) else {
+            return Ok((fit, None));
+        };
+        let incident = vertex::edges(self.target, at, None)?;
+        let mut partner = None;
+        for &other in executive.solvers.iter().filter(|&&other| other != object) {
+            // a solver without a first edge use has no edge to pair, as in the overflow list
+            let Some(candidate) = self.geometry_overflow_edge(other)? else {
+                continue;
+            };
+            let FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)) = candidate else {
+                continue;
+            };
+            if incident.contains(&e)
+                && edge::faces(self.target, e, None)?.contains(&support)
+                && partner.replace(candidate).is_some()
+            {
+                return Ok((fit, None));
+            }
+        }
+        Ok((fit, partner))
     }
     fn geometry_blend_adds_material(
         &mut self,
@@ -9408,7 +9501,63 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
                 _ => return Err(invalid("edge is not in the target")),
             }
         }
-        Ok(runs_on_across_seams(k, self.target, &ids, ang_tol_deg)?
+        let run_ons = runs_on_across_seams(k, self.target, &ids, ang_tol_deg)?;
+        if !self.edge_turns.is_empty() {
+            let mut added = Vec::new();
+            let mut last_for_source: Option<(
+                usize,
+                EdgeId,
+                crate::blend::blend_corner::TurnChoice,
+                u32,
+            )> = None;
+            for run_on in &run_ons {
+                if self.edge_turns.iter().any(|&(e, _, _, _)| e == run_on.edge) {
+                    continue;
+                }
+                let Some(&src_edge) = ids.get(run_on.source) else {
+                    continue;
+                };
+                let run_ends =
+                    crate::topology::edge::start_end_vertices(self.target, run_on.edge).ok();
+                let mut inherited = None;
+                for &(_, at_v, choice, order) in self
+                    .edge_turns
+                    .iter()
+                    .filter(|&&(e, _, _, _)| e == src_edge)
+                {
+                    let matches =
+                        at_v.is_none() || run_ends.is_some_and(|(s, z)| s == at_v || z == at_v);
+                    if matches {
+                        inherited = Some((choice, order));
+                        break;
+                    }
+                    if inherited.is_none() {
+                        inherited = Some((choice, order));
+                    }
+                }
+                if let Some((prev_src, prev_edge, prev_choice, prev_order)) = last_for_source {
+                    if prev_src == run_on.source {
+                        let prev_ends =
+                            crate::topology::edge::start_end_vertices(self.target, prev_edge).ok();
+                        let touches_prev = matches!(
+                            (run_ends, prev_ends),
+                            (Some((rs, rz)), Some((ps, pz)))
+                                if (rs.is_some() && (rs == ps || rs == pz))
+                                    || (rz.is_some() && (rz == ps || rz == pz))
+                        );
+                        if touches_prev {
+                            inherited = Some((prev_choice, prev_order));
+                        }
+                    }
+                }
+                if let Some((choice, order)) = inherited {
+                    added.push((run_on.edge, None, choice, order));
+                    last_for_source = Some((run_on.source, run_on.edge, choice, order));
+                }
+            }
+            self.edge_turns.extend(added);
+        }
+        Ok(run_ons
             .into_iter()
             .map(|run_on| RunOn {
                 source: run_on.source,
@@ -10915,6 +11064,52 @@ fn unclassified_corner<O>(
     })
 }
 
+/// Resolves the [`crate::blend::blend_corner::TurnChoice`] for a single `BlendCornerEvent::Turn`
+/// corner at `vertex` from optional per-edge (and optionally per-vertex) overrides
+/// `(edge, at_vertex, choice, order)`, taking the choice with the highest `order` (ties broken
+/// deterministically by `Mitre < Auto < Swept`) and falling back to the session default
+/// `default_turns` when no edge at the corner is overridden.
+fn resolve_turn_choice(
+    target: &Brep,
+    vertex: VertexId,
+    edgeuses: &[EdgeuseId],
+    default_turns: crate::blend::blend_corner::TurnChoice,
+    edge_turns: &[(
+        EdgeId,
+        Option<VertexId>,
+        crate::blend::blend_corner::TurnChoice,
+        u32,
+    )],
+) -> crate::blend::blend_corner::TurnChoice {
+    use crate::blend::blend_corner::TurnChoice;
+    if edge_turns.is_empty() {
+        return default_turns;
+    }
+    let rank = |c: TurnChoice| -> u8 {
+        match c {
+            TurnChoice::Mitre => 0,
+            TurnChoice::Auto => 1,
+            TurnChoice::Swept => 2,
+        }
+    };
+    let mut best: Option<(u32, u8, TurnChoice)> = None;
+    for &eu in edgeuses {
+        let Some(edge) = target.edgeuse(eu).ok().and_then(|u| u.edge) else {
+            continue;
+        };
+        for &(_, _, choice, order) in edge_turns
+            .iter()
+            .filter(|&&(e, v, _, _)| e == edge && v.is_none_or(|v| v == vertex))
+        {
+            let key = (order, rank(choice));
+            if best.is_none_or(|(bo, br, _)| key > (bo, br)) {
+                best = Some((order, rank(choice), choice));
+            }
+        }
+    }
+    best.map_or(default_turns, |(_, _, choice)| choice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11252,7 +11447,8 @@ mod tests {
     /// a later failure of a fillet with no unsupported corner reports exactly the error
     /// info it reports without the stale note. The case's failure is not a no-room
     /// refusal, so the snapshot of the note (not the no-room guard) is what keeps the
-    /// stale note out.
+    /// stale note out: a constant-distance blend, which rolls no ball, so a trace with no
+    /// point to start from is not judged as a round off its faces (#18506).
     #[test]
     fn do_fillet_does_not_keep_a_stale_missing_corner_note() {
         let run = |stale: bool| {
@@ -11263,7 +11459,14 @@ mod tests {
             let edge = crate::topology::brep::p1::edges(&body, None).unwrap()[0];
             let mut session = FilletSession::new(&mut k, &mut body).unwrap();
             session
-                .prepare_constant_radius_edges(&mut k, &[edge], STALE_CASE_RADIUS, 1, 1, 1.0)
+                .prepare_per_edge_constant_distance(
+                    &mut k,
+                    &[edge],
+                    &[STALE_CASE_RADIUS],
+                    &[FilletSurfaceGeneratorType::Circular],
+                    1,
+                    1.0,
+                )
                 .unwrap();
             if stale {
                 session.executive.error.code = FilletErrorType::CornerUnsupported as i32;
@@ -11282,10 +11485,66 @@ mod tests {
         assert_eq!(run(true), baseline);
     }
 
-    /// The radius of [`do_fillet_does_not_keep_a_stale_missing_corner_note`]'s round on one
+    /// The distance of [`do_fillet_does_not_keep_a_stale_missing_corner_note`]'s blend on one
     /// edge of the unit cube: five times the faces, so the fillet surface fails (code 4,
     /// not a no-room refusal) and the edge has no corner to note.
     const STALE_CASE_RADIUS: f64 = 5.0;
+
+    /// A round on an edge of a box larger than both faces beside it: the edge along x at
+    /// y = z = 0 of a 4 x `w` x `h` box, between the face `w` wide and the face `h` tall. In
+    /// each section square to the edge the ball of radius r touches each face at distance r
+    /// from the edge, so at r 5 both contacts lie off both faces all along the edge, its trace
+    /// finds no point to start from, and the round is refused as larger than its faces. A ball
+    /// still touching a face at a point of its side edges touches it at most `w` (or `h`) from
+    /// the edge: r = 1 on the 1 wide face, r = 2 on the 2 tall one, so no size above the lesser,
+    /// less the fit margin (1000 x the edge's tolerance), may be named, whichever face is the
+    /// narrow one (#18506). (Here the side edges lie in the box's end faces, so each such ball
+    /// is centred at an end of the edge, which [`super::fit_size::ball_through`] does not count:
+    /// the refusal may name no size.)
+    #[test]
+    fn a_round_off_both_its_faces_names_no_more_than_the_narrower_face_allows() {
+        for (w, h) in [(1.0, 2.0), (2.0, 1.0)] {
+            let mut k = Kernel::default();
+            let mut body =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 4.0, w, h)
+                    .unwrap();
+            let on_x_axis = |v: Option<VertexId>| {
+                v.is_some_and(|v| {
+                    let p = crate::topology::vertex::point(&body, v).unwrap();
+                    p.y == 0.0 && p.z == 0.0
+                })
+            };
+            let edge = crate::topology::brep::p1::edges(&body, None)
+                .unwrap()
+                .into_iter()
+                .find(|e| {
+                    crate::topology::edge::vertices(&body, *e, None)
+                        .unwrap()
+                        .iter()
+                        .all(|&v| on_x_axis(v))
+                })
+                .unwrap();
+            let margin = 1000.0 * crate::topology::edge::tolerance(&body, edge).unwrap();
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &[edge], 5.0, 1, 1, 1.0)
+                .unwrap();
+            let result = session.do_fillet(&mut k);
+            assert!(result.is_err(), "{w} x {h}: {result:?}");
+            let e = session.error_info();
+            assert_eq!(e.code, FilletErrorType::NoRoom as i32, "{w} x {h}: {e:?}");
+            assert_eq!(
+                e.no_room,
+                Some(crate::blend::fillet_executive::NoRoomReason::RailLeavesFace),
+                "{w} x {h}"
+            );
+            let fit = session.fit_size().map(|f| f.size);
+            assert!(
+                fit.is_none_or(|f| f > 0.0 && f <= 1.0 - margin + 1e-9),
+                "{w} x {h}: {fit:?}, margin {margin}"
+            );
+        }
+    }
 
     /// What a fillet of the three edges at the unit cube's corner at the origin, rounded by
     /// 0.2, reports when `spoil` is done to its session once it is prepared: the returned

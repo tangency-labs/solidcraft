@@ -189,6 +189,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.links", "List Links", crate::checked!("component.links", list_links))
         .icon("chain")
         .noundo()
+        .read_only()
         .contract(&LINKS_CONTRACT)
         .output(output_schema_for::<LinksResult>)
         .params(
@@ -1386,6 +1387,9 @@ struct SourceProperties {
     threads: Vec<solidcraft_doc::ThreadInfo>,
     /// The design shows this body hidden: Insert Design places it hidden too (#25107).
     hidden: bool,
+    /// Names of the browser body groups from the top of the body's component folder down to the
+    /// group holding it (empty when ungrouped), carried into the linked component (#26207).
+    folder: Vec<String>,
 }
 
 /// What a linked file last gave, by the file: digests of its bytes, of the STEP text it gave and
@@ -2453,7 +2457,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 .collect();
             let faces = carried.iter().enumerate().filter_map(|(index, name)| authored.get(name).map(|look| (index, look.clone()))).collect();
             let hidden = !part.body_visible(&source.name);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden }
+            let folder = part.doc.model_body_group_path(source);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, folder }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -2476,7 +2481,17 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 .push(format!("cosmetic threads on {} are not linked because the source body was split into several bodies", source.name));
         }
     }
-    Ok(((name, feature, faces, part.doc.metadata.clone(), properties, meshes, Vec::new()), source))
+    // The root component's free properties are the linked design's, mirrored under
+    // `step.properties` so Insert Design and Update Links carry them beside the metadata.
+    let mut metadata = part.doc.metadata.clone();
+    if metadata.get("step.properties").is_none()
+        && let Some(root) = part.doc.components.iter().find(|c| c.parent == 0)
+        && !root.properties.is_empty()
+    {
+        let props: serde_json::Map<String, Value> = root.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+        metadata.0.insert("step.properties".to_string(), Value::Object(props));
+    }
+    Ok(((name, feature, faces, metadata, properties, meshes, Vec::new()), source))
 }
 
 fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
@@ -2758,8 +2773,13 @@ fn inherit_faces(
             local.remove(index);
             replaced.push(old);
         } else {
-            if let Some(name) = &old.name {
-                blocked.extend(solidcraft_doc::naming::faces_with_stem(body, name));
+            if let Some(face_name) = &old.name {
+                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_name(body, *i, face_name)).collect();
+                if solidcraft_doc::naming::is_split_piece_match(body, face_name, &named) {
+                    blocked.extend(named);
+                } else {
+                    blocked.extend(solidcraft_doc::naming::faces_with_stem(body, face_name));
+                }
             }
             // Remember an explicit local removal too, including after save/reopen.
             inherited.push(old);
@@ -2773,7 +2793,10 @@ fn inherit_faces(
         if blocked.contains(index) {
             // An appended local override can coexist with the old inherited entry.
             // Keep that baseline as a tombstone if the local override is later removed.
-            if let Some(old) = names.get(*index).and_then(|name| previous.iter().find(|old| old.name.as_ref() == Some(name))) {
+            if let Some(old) = previous.iter().find(|old| {
+                names.get(*index).is_some_and(|name| old.name.as_ref() == Some(name))
+                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_name(body, *index, old_name))
+            }) {
                 let mut old = old.clone();
                 old.body = name.into();
                 if !inherited.contains(&old) {
@@ -2918,6 +2941,7 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
             *snapshot = next;
         }
     }
+    changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
         && let Some(link) = s.doc_mut().links.get_mut(&component)
     {
@@ -2929,18 +2953,133 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     Ok(changed)
 }
 
+fn normalized_group_path(folder: &[String]) -> Vec<String> {
+    folder.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).take(solidcraft_doc::MAX_GROUP_NESTING).map(|p| p.chars().take(128).collect()).collect()
+}
+
+/// Place each newly linked or newly grouped source body into the browser body-group hierarchy its
+/// source design had, inside the host component that owns that body (`component` for a flat link,
+/// or the body's subcomponent when `structure: true`) (#26207). Existing bodies keep their local
+/// grouping (including bodies the user removed from an inherited group) across Update Links and
+/// relink, unless `link_mode` moved a still-grouped body between components of this linked subtree.
+fn inherit_body_groups(
+    s: &mut Session,
+    component: u64,
+    body_slots: &[(String, usize)],
+    sources: &[SourceProperties],
+    previous_inherited: &[LinkedBodyProperties],
+    next_inherited: &mut [LinkedBodyProperties],
+) -> Result<bool> {
+    let state = s.model.state();
+    let mut placed: Vec<(&str, usize, u64, Vec<String>)> = Vec::new();
+    for (name, slot) in body_slots {
+        let slot = *slot;
+        let Some(source) = sources.get(slot) else { continue };
+        let folder = normalized_group_path(&source.folder);
+        let body_comp = state.body(name).map_or(component, |body| s.doc.model_body_component(body));
+        let local_grouped = s.doc.group_of_item(body_comp, "bodies", name).is_some();
+        if folder.is_empty() {
+            // Source body is ungrouped; clear the recorded source group once the host body is
+            // ungrouped too, so later regrouping in the source will inherit cleanly.
+            if !local_grouped && let Some(snapshot) = next_inherited.get_mut(slot) {
+                snapshot.group_path.clear();
+            }
+            continue;
+        }
+        if local_grouped {
+            continue;
+        }
+        let was_grouped = previous_inherited.get(slot).is_some_and(|old| !old.group_path.is_empty());
+        let moved_in_subtree = was_grouped
+            && s.doc
+                .browser_groups
+                .iter()
+                .any(|g| g.folder == "bodies" && g.component != body_comp && s.doc.component_within(g.component, component) && g.has_item(name));
+        if was_grouped && !moved_in_subtree {
+            continue;
+        }
+        placed.push((name.as_str(), slot, body_comp, folder));
+    }
+    if placed.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for (name, slot, body_comp, folder) in placed {
+        let mut parent = None;
+        for part in &folder {
+            let found = s
+                .doc
+                .browser_groups
+                .iter()
+                .find(|g| g.component == body_comp && g.folder == "bodies" && g.parent == parent && g.name == *part)
+                .map(|g| g.id);
+            let id = match found {
+                Some(id) => id,
+                None => {
+                    let d = s.doc_mut();
+                    let id = d.allocate_id()?;
+                    d.browser_groups.push(solidcraft_doc::BrowserGroup {
+                        id,
+                        name: part.clone(),
+                        component: body_comp,
+                        folder: "bodies".into(),
+                        parent,
+                        items: Vec::new(),
+                    });
+                    changed = true;
+                    id
+                }
+            };
+            parent = Some(id);
+        }
+        if let Some(target_id) = parent {
+            // If `link_mode` moved a body from another component in this linked subtree into
+            // `body_comp`, drop the stale item reference from the previous component's group.
+            let stale_in_subtree = s
+                .doc
+                .browser_groups
+                .iter()
+                .any(|g| g.folder == "bodies" && g.component != body_comp && s.doc.component_within(g.component, component) && g.has_item(name));
+            if stale_in_subtree {
+                let d = s.doc_mut();
+                let owned: std::collections::BTreeSet<u64> =
+                    d.browser_groups.iter().map(|g| g.component).filter(|c| *c != body_comp && d.component_within(*c, component)).collect();
+                for g in &mut d.browser_groups {
+                    if g.folder == "bodies" && owned.contains(&g.component) {
+                        g.items.retain(|e| e.as_item() != Some(name));
+                    }
+                }
+                changed = true;
+            }
+            if let Some(g) = s.doc_mut().browser_groups.iter_mut().find(|g| g.id == target_id)
+                && !g.has_item(name)
+            {
+                g.items.push(solidcraft_doc::BrowserEntry::item(name));
+                changed = true;
+            }
+            if let Some(snapshot) = next_inherited.get_mut(slot) {
+                snapshot.group_path = folder;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
 /// component with) into `component`. A property that still has the value the link last took
 /// follows the design; one changed in this design stays, and the returned warnings name it when
 /// the design's value has moved. A link that took none (made before it kept them) adds only the
-/// properties the component lacks. Session::execute makes this part of the command's undo step.
+/// properties the component lacks. Free properties are only added: a value set in this design
+/// stays, and one the design no longer has is kept. Session::execute makes this part of the
+/// command's undo step.
 fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, Vec<String>) {
     let Some(taken) = s.doc.links.get(&component).map(|l| l.inherited_metadata.clone()) else { return (false, Vec::new()) };
     let Some(c) = s.doc.components.iter().find(|c| c.id == component) else { return (false, Vec::new()) };
-    let (name, before) = (c.name.clone(), c.metadata.clone());
+    let (name, before, before_props) = (c.name.clone(), c.metadata.clone(), c.properties.clone());
     let mut after = before.clone();
+    let mut after_props = before_props.clone();
     let mut warnings = Vec::new();
-    let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).collect();
+    let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).filter(|k| k.as_str() != "step.properties").collect();
     for key in keys {
         let (theirs, was) = (source.0.get(key), taken.0.get(key));
         let here = after.0.get(key);
@@ -2958,17 +3097,38 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
             ));
         }
     }
-    let changed = after != before;
+    // Free properties are mirrored under `step.properties`. Update Links only adds the ones the
+    // component lacks: a value set here stays, and a property the design no longer has is kept.
+    let source_props = free_properties(source);
+    if !source_props.is_empty() {
+        let mut mirror: serde_json::Map<String, Value> = after.get("step.properties").and_then(Value::as_object).cloned().unwrap_or_default();
+        for (key, value) in &source_props {
+            mirror.entry(key.clone()).or_insert_with(|| Value::String(value.clone()));
+            after_props.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        after.0.insert("step.properties".to_string(), Value::Object(mirror));
+    }
+    let changed = after != before || after_props != before_props;
     if changed || taken != *source {
         let d = s.doc_mut();
         if changed && let Some(c) = d.components.iter_mut().find(|c| c.id == component) {
             c.metadata = after;
+            c.properties = after_props;
         }
         if let Some(link) = d.links.get_mut(&component) {
             link.inherited_metadata = source.clone();
         }
     }
     (changed, warnings)
+}
+
+/// The free properties a linked design's root metadata mirrors under `step.properties`.
+fn free_properties(metadata: &solidcraft_doc::Metadata) -> std::collections::BTreeMap<String, String> {
+    metadata
+        .get("step.properties")
+        .and_then(Value::as_object)
+        .map(|object| object.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .unwrap_or_default()
 }
 
 fn component_key(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<u64> {
@@ -3050,7 +3210,7 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 
 /// `component.insert_design`: links a design file in as a new component, or with `reuse` as one
 /// more occurrence of a component already linked to that file, when there is one.
-fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.insert_design";
     let selection = configuration_key(p, None, cmd)?;
     // Refuse unsupported inputs even when optional session contract checking is off. Use the
@@ -3302,6 +3462,7 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // Seed only a new definition: reused links keep any locally edited part properties.
     if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) {
         c.metadata = metadata.clone();
+        c.properties = free_properties(&metadata);
     }
     let source_names = sf.body_names.clone();
     let id = s.doc_mut().add_feature(sf.kind, Some(&name))?;
@@ -4939,6 +5100,9 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));
+    for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
+        g.items.retain(|entry| entry.as_item().is_none_or(|name| !stale.contains(name)));
+    }
 }
 
 /// `component.relink`: a linked component shows the design at `path` instead, in all its
@@ -6264,6 +6428,188 @@ mod tests {
         run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
     }
 
+    fn measure(s: &mut Session) -> (f64, f64) {
+        let m = run(s, "inspect.measure", json!({}));
+        (m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["area_mm2"].as_f64().unwrap())
+    }
+
+    /// A 10 mm cube design, and a session with three placements of it at x = 0, 30 and 60 and a pin.
+    fn three_cubes(tag: &str, edge: f64) -> (Session, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("solidcraft-join-reused-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cube = dir.join("cube.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": edge, "width": edge, "height": edge, "body_name": "Cube"}));
+        run(&mut part, "file.save", json!({"path": cube}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": cube, "name": "P1"}));
+        for (name, x) in [("P2", 30), ("P3", 60)] {
+            run(&mut s, "component.insert_design", json!({"path": cube, "name": name, "matrix": [[1,0,0,x],[0,1,0,0],[0,0,1,0]], "reuse": true}));
+        }
+        (s, dir, cube)
+    }
+
+    fn placed_at(s: &Session) -> Vec<f64> {
+        let linked = s.doc.links.keys().next().copied().unwrap();
+        let mut xs: Vec<f64> = s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.transform[3][0]).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    }
+
+    /// joining the middle of three placements consumes that placement only, as joining a copy made on its own.
+    #[test]
+    fn joining_the_middle_of_three_placements_consumes_only_it() {
+        let (mut s, dir, cube) = three_cubes("mid", 10.0);
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [35, 5, -5], "body_name": "Pin"}));
+        let before = measure(&mut s);
+        run(&mut s, "solid.combine", json!({"target": "Pin", "tools": ["Cube (P1:2)"], "operation": "join"}));
+        // The same join of a cube made on its own, in the same place.
+        let mut r = Session::default();
+        run(&mut r, "component.insert_design", json!({"path": cube, "name": "P2", "matrix": [[1,0,0,30],[0,1,0,0],[0,0,1,0]]}));
+        run(&mut r, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [35, 5, -5], "body_name": "Pin"}));
+        run(&mut r, "solid.combine", json!({"target": "Pin", "tools": ["Cube"], "operation": "join"}));
+        let (joined_only_v, joined_only_a) = measure(&mut r);
+        let (all_v, all_a) = measure(&mut s);
+        let (others_v, others_a) = (2000.0, 1200.0);
+        assert!((all_v - others_v - joined_only_v).abs() <= 1e-12 * all_v, "{all_v} {joined_only_v}");
+        assert!((all_a - others_a - joined_only_a).abs() <= 1e-12 * all_a, "{all_a} {joined_only_a}");
+        assert!(all_v < before.0 + 1e-9, "the join cannot add material");
+        assert_eq!(placed_at(&s), vec![0.0, 60.0], "the other placements keep their places and link");
+        assert_eq!(s.doc.links.len(), 1, "the copy is not linked: only the part's link remains");
+        assert_eq!(s.doc.notes.len(), 1, "the user is told the placement was made independent");
+        assert!(s.doc.notes[0].text.contains("independent"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// two placements of one part joined into each other.
+    #[test]
+    fn joining_two_placements_of_one_part_into_each_other_keeps_the_third() {
+        let (mut s, dir, cube) = three_cubes("two", 10.0);
+        run(&mut s, "solid.combine", json!({"target": "Cube", "tools": ["Cube (P1:2)"], "operation": "join", "touching": "one_body"}));
+        assert_eq!(placed_at(&s), vec![60.0], "only the third placement is still the linked part");
+        // The same two cubes made on their own, joined.
+        let mut r = Session::default();
+        run(&mut r, "component.insert_design", json!({"path": cube, "name": "A"}));
+        run(&mut r, "component.insert_design", json!({"path": cube, "name": "B", "matrix": [[1,0,0,30],[0,1,0,0],[0,0,1,0]]}));
+        let names: Vec<String> = r.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        run(&mut r, "solid.combine", json!({"target": names[0], "tools": [names[1]], "operation": "join", "touching": "one_body"}));
+        let (rv, ra) = measure(&mut r);
+        let (v, a) = measure(&mut s);
+        assert!((v - 1000.0 - rv).abs() <= 1e-12 * v && (a - 600.0 - ra).abs() <= 1e-12 * a, "{v} {rv} {a} {ra}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// after the join the source is edited: the linked placements follow it, the joined one does not.
+    #[test]
+    fn editing_the_source_after_a_join_updates_linked_placements_only() {
+        let (mut s, dir, cube) = three_cubes("edit", 10.0);
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [35, 5, -5], "body_name": "Pin"}));
+        run(&mut s, "solid.combine", json!({"target": "Pin", "tools": ["Cube (P1:2)"], "operation": "join"}));
+        let (v0, _) = measure(&mut s);
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+        run(&mut part, "file.save", json!({"path": cube}));
+        run(&mut s, "component.update_links", json!({}));
+        let (v1, _) = measure(&mut s);
+        assert!((v1 - v0 - 2.0 * 7000.0).abs() < 1e-6, "two linked cubes grew from 1000 to 8000 each; the joined one stayed: {v0} {v1}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// the join through undo, redo, save and reload.
+    #[test]
+    fn a_join_of_one_placement_survives_undo_redo_and_reload() {
+        let (mut s, dir, _) = three_cubes("undo", 10.0);
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [35, 5, -5], "body_name": "Pin"}));
+        let before = measure(&mut s);
+        run(&mut s, "solid.combine", json!({"target": "Pin", "tools": ["Cube (P1:2)"], "operation": "join"}));
+        let joined = measure(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        let undone = measure(&mut s);
+        assert!((undone.0 - before.0).abs() < 1e-9 && placed_at(&s) == vec![0.0, 30.0, 60.0], "undo restores all three placements");
+        assert!(s.doc.notes.is_empty());
+        run(&mut s, "edit.redo", json!({}));
+        let redone = measure(&mut s);
+        assert!((redone.0 - joined.0).abs() < 1e-9 && placed_at(&s) == vec![0.0, 60.0]);
+        let saved = dir.join("out.sc");
+        run(&mut s, "file.save", json!({"path": saved}));
+        run(&mut s, "doc.open", json!({"path": saved}));
+        let reloaded = measure(&mut s);
+        assert!((reloaded.0 - joined.0).abs() < 1e-9 && (reloaded.1 - joined.1).abs() < 1e-9);
+        assert_eq!(placed_at(&s), vec![0.0, 60.0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A later placement as the combine's TARGET is made independent at its own placement.
+    #[test]
+    fn a_later_placement_as_the_target_is_cut_intersected_and_joined_at_its_place() {
+        for placement in ["Cube (P1:2)", "Cube (P1:3)"] {
+            let x = if placement.contains(":2") { 30.0 } else { 60.0 };
+            for operation in ["cut", "intersect", "join"] {
+                let (mut s, dir, cube) = three_cubes(&format!("target-{operation}-{x}"), 10.0);
+                let pin = json!({"radius": 3, "height": 20, "base": [x + 5.0, 5, -5], "body_name": "Pin"});
+                run(&mut s, "solid.cylinder", pin.clone());
+                run(&mut s, "solid.combine", json!({"target": placement, "tools": ["Pin"], "operation": operation}));
+                let mut r = Session::default();
+                run(&mut r, "component.insert_design", json!({"path": cube, "name": "P", "matrix": [[1,0,0,x],[0,1,0,0],[0,0,1,0]]}));
+                run(&mut r, "solid.cylinder", pin);
+                run(&mut r, "solid.combine", json!({"target": "Cube", "tools": ["Pin"], "operation": operation}));
+                let (rv, ra) = measure(&mut r);
+                let (v, a) = measure(&mut s);
+                assert!((v - 2000.0 - rv).abs() <= 1e-12 * v && (a - 1200.0 - ra).abs() <= 1e-12 * a, "{placement} {operation}: {v} {rv} {a} {ra}");
+                let linked = s.doc.links.keys().next().copied().unwrap();
+                assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).count(), 2, "{placement} {operation}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// The first placement joined into a later one, and the reverse, are joins of two placements.
+    #[test]
+    fn joining_the_first_placement_into_a_later_one_and_back() {
+        for (target, tool) in [("Cube (P1:3)", "Cube"), ("Cube", "Cube (P1:3)"), ("Cube (P1:3)", "Cube (P1:2)"), ("Cube (P1:2)", "Cube (P1:3)")] {
+            let (mut s, dir, cube) = three_cubes("both", 10.0);
+            run(&mut s, "solid.combine", json!({"target": target, "tools": [tool], "operation": "join", "touching": "one_body"}));
+            let mut r = Session::default();
+            run(&mut r, "component.insert_design", json!({"path": cube, "name": "A"}));
+            run(&mut r, "component.insert_design", json!({"path": cube, "name": "B", "matrix": [[1,0,0,60],[0,1,0,0],[0,0,1,0]]}));
+            let names: Vec<String> = r.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+            run(&mut r, "solid.combine", json!({"target": names[0], "tools": [names[1]], "operation": "join", "touching": "one_body"}));
+            let (rv, _) = measure(&mut r);
+            let (v, _) = measure(&mut s);
+            assert!((v - 1000.0 - rv).abs() <= 1e-12 * v, "{target} {tool}: {v} {rv}");
+            let linked = s.doc.links.keys().next().copied().unwrap();
+            assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).count(), 1, "{target} {tool}: one placement is left");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Every placement of one part as a tool of one combine, and as target and tools.
+    #[test]
+    fn one_combine_takes_several_placements_of_the_same_part() {
+        let (mut s, dir, cube) = three_cubes("several", 10.0);
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [5, 5, -5], "body_name": "Pin"}));
+        run(
+            &mut s,
+            "solid.combine",
+            json!({"target": "Pin", "tools": ["Cube", "Cube (P1:2)", "Cube (P1:3)"], "operation": "join", "touching": "one_body"}),
+        );
+        let mut r = Session::default();
+        run(&mut r, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [5, 5, -5], "body_name": "Pin"}));
+        for (name, x) in [("A", 0), ("B", 30), ("C", 60)] {
+            run(&mut r, "component.insert_design", json!({"path": cube, "name": name, "matrix": [[1,0,0,x],[0,1,0,0],[0,0,1,0]]}));
+        }
+        let tools: Vec<String> = r.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n != "Pin").collect();
+        run(&mut r, "solid.combine", json!({"target": "Pin", "tools": tools, "operation": "join", "touching": "one_body"}));
+        let ((v, a), (rv, ra)) = (measure(&mut s), measure(&mut r));
+        assert!((v - rv).abs() <= 1e-12 * v && (a - ra).abs() <= 1e-12 * a, "{v} {rv} {a} {ra}");
+        // Target and tools from the same part.
+        let (mut t, dir2, _) = three_cubes("several-target", 10.0);
+        run(&mut t, "solid.combine", json!({"target": "Cube (P1:2)", "tools": ["Cube", "Cube (P1:3)"], "operation": "join", "touching": "one_body"}));
+        assert!((measure(&mut t).0 - 3000.0).abs() <= 1e-9);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_as_through_directory_alias_keeps_links_after_reopening_and_moving() {
@@ -7195,7 +7541,7 @@ mod tests {
         let (check, read) = (fonts.find("FILE_CHECK.get()").unwrap(), fonts.find("read_font(&path)").unwrap());
         assert!(check < read, "a font file named by a design is checked before it is read");
         let io = std::fs::read_to_string(root.join("../io/src/vfs.rs")).unwrap();
-        assert!(io.contains("set_font_file_check(|p| check_design_path("), "the font check is the design-path rule");
+        assert!(io.contains("set_font_file_check(|p| check_font_path("), "the font check is the design-path rule");
     }
 
     /// A one-face sheet at z = 0.15 bounded by spline edges lying on the plane z = 0, written

@@ -1,7 +1,6 @@
 //! Horizontal/Vertical accepts either one line or two distinct sketch points.
 
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;

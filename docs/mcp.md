@@ -293,7 +293,11 @@ Tool calls read, write and delete files only inside the server's folders:
   server that decides paths itself (not bridged to the app with `--connect`), a refused path
   under it names that `--allow-path` in the error. A folder that does not exist yet is not
   accepted: create it, then name it. `--require-allow-path` makes the server refuse to start
-  when every `--allow-path` is unusable.
+  when every `--allow-path` is unusable. When bridged with `--connect` and at least one
+  `--allow-path`, commands targeting an active design whose saved file lies outside this session's
+  folders are refused instead of editing another session's design (use `document.list` /
+  `document.activate`, or `doc.open` / `file.new` with `new_tab: true`, to work on a design inside
+  your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
 after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.
@@ -382,7 +386,9 @@ SOLIDCRAFT_MCP_COMPACT=1 solidcraft-cli mcp --connect 127.0.0.1:7878
 
 `solidcraft-cli mcp` lists eight tools: `find_commands` and `call_command`, which reach every
 command, and `batch`, `measure`, `inspect_design`, `body_topology`, `skill_reference` and
-`pending`. Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
+`pending` (when connected to the running desktop app for an external client, the six `assistant_*`
+tools are listed alongside them as well; headless sessions and the in-app Assistant omit them).
+Every other tool (`execute`, `list_commands`, `save`, `screenshot`, ...) still answers
 when a client calls it by name, and `--all-tools` (or `SOLIDCRAFT_MCP_ALL_TOOLS=1`) lists them all,
 with the instructions that speak of them. An agent pays for the tool list and the instructions on
 every request, and most of the tools it never calls. Measured with Claude Sonnet 5.5 in Claude Code,
@@ -514,7 +520,7 @@ not read-only, `destructiveHint` and `openWorldHint` are true.
 
 ### Client configuration
 
-`solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run, and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
+`solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run (also the command SolidCraft and `mcp setup` put into your AI apps when they run from the AppImage; without that launcher they change nothing there), and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
 
 The quickest way: **Help > Connect AI assistants…** in the app, or
 
@@ -1181,3 +1187,25 @@ The tests in `crates/mcp/src/tests.rs` run sessions like this (box → fillet �
 batch rollback, hostile arguments) and check the results only through MCP.
 
 For a compact sheet-metal flat pattern, call `execute {command: "sheet.flat_pattern", params: {summary: true}}`. The result keeps the size, bends and `cutout_shapes`, returns `outline_shapes` (circles, lines and arcs (free-form outlines fitted within 0.001 mm)), and omits the duplicate outline and cut-out point lists. Pockets keep their depth and shape data. The default reply is unchanged.
+
+## Trace canvas regions with independent tolerances
+
+`canvas.to_sketch` accepts `regions` when selected regions need different colour
+tolerances. Each entry supplies a canvas-plane point in millimetres and a tolerance
+from 0 to 100. Supply one to 64 entries. The command creates one sketch from their
+union. For example:
+
+```json
+{"canvas": "Logo", "regions": [{"at": [10, 5], "tolerance": 12}, {"at": [25, 5], "tolerance": 30}]}
+```
+
+Do not combine `regions` with `at` or the top-level `tolerance`. Existing single-point
+and point-list `at` calls keep their global tolerance and existing behaviour. The
+working resolution remains 512 pixels on the longest side.
+For explicit `regions` calls, set `"keep_small_contours": true` to retain small
+contours. Omitting the option or setting it to false preserves existing filtering. Programmatic calls do
+not open the Trace Region card.
+
+The interactive Trace Region card keeps its shared slider: edits apply to all
+selected regions, and additional picks inherit the current tolerance. Independent
+tolerances in this version are supplied programmatically through `regions`.
