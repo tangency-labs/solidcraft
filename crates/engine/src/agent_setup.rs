@@ -110,6 +110,34 @@ pub fn current_exe() -> Result<String, String> {
     Ok(plain_path(&exe.canonicalize().unwrap_or(exe)))
 }
 
+/// The first line AppRun puts under `#!/bin/sh` in the `solidcraft-cli` wrapper it writes
+/// (packaging/linux/AppRun).
+const APPIMAGE_WRAPPER_MARKER: &str = "# solidcraft-cli wrapper written by the SolidCraft AppImage";
+
+/// What to tell the user when [`lasting_cli`] finds nothing to register.
+pub const NO_LASTING_CLI: &str = "no lasting solidcraft-cli: this AppImage has not written its launcher in ~/.local/bin (desktop \
+integration is off, or another file is there), so no assistant was changed; see docs/mcp.md";
+
+/// The command to write into a client's configuration for the CLI at `cli`. An AppImage runs from
+/// a mount (`$APPDIR`) that goes away with the window, so a CLI inside it is replaced by the
+/// wrapper AppRun keeps in `~/.local/bin`, which starts the AppImage file itself (#26432). `None`:
+/// there is no such wrapper, so there is no path worth registering.
+pub fn lasting_cli(cli: &str) -> Option<String> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let bin = var("XDG_BIN_HOME").or_else(|| var("HOME").map(|h| h.join(".local/bin")));
+    lasting_in(cli, var("APPDIR").as_deref(), bin.as_deref())
+}
+
+fn lasting_in(cli: &str, appdir: Option<&Path>, bin: Option<&Path>) -> Option<String> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if !appdir.is_some_and(|d| real(Path::new(cli)).starts_with(real(d))) {
+        return Some(cli.to_owned());
+    }
+    let wrapper = bin?.join("solidcraft-cli");
+    let ours = std::fs::read_to_string(&wrapper).is_ok_and(|t| t.lines().any(|l| l == APPIMAGE_WRAPPER_MARKER));
+    ours.then(|| plain_path(&wrapper))
+}
+
 /// A path as text, without the `\\?\` prefix of a canonicalized Windows path.
 pub fn plain_path(p: &Path) -> String {
     let s = p.to_string_lossy().into_owned();
@@ -119,8 +147,11 @@ pub fn plain_path(p: &Path) -> String {
     }
 }
 
-/// Claude Desktop's configuration folders: the regular one, and the Microsoft Store (MSIX)
-/// package's redirected copy on Windows.
+/// Claude Desktop's configuration folders: the regular one, and on Windows the Microsoft Store
+/// (MSIX) package's. That one has been in two places: the package's redirected copy of the regular
+/// folder, and `%LOCALAPPDATA%\Claude-Data\claude_<package-id>`, the folder a current package reads
+/// and its Edit config button opens (#20877). Every one that exists gets the entries, so whichever
+/// the installed version reads has them.
 fn claude_desktop_dirs(env: &Env) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(a) = &env.appdata {
@@ -146,6 +177,13 @@ fn claude_desktop_dirs(env: &Env) -> Vec<PathBuf> {
             .collect();
         pk.sort();
         dirs.extend(pk);
+    }
+    if let Some(l) = &env.local_appdata
+        && let Ok(rd) = std::fs::read_dir(l.join("Claude-Data"))
+    {
+        let mut data: Vec<PathBuf> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("claude_")).map(|e| e.path()).collect();
+        data.sort();
+        dirs.extend(data);
     }
     dirs
 }
@@ -236,7 +274,7 @@ enum Verdict {
 fn is_solidcraft_cli(command: &str) -> bool {
     let name = command.rsplit(['/', '\\']).next().unwrap_or(command).to_ascii_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "solidcraft-cli" || stem == "solvecraft-cli"
+    stem == "solidcraft-cli"
 }
 
 /// The command and arguments of an entry, whether it spells them as `command` + `args` or as
@@ -793,6 +831,28 @@ mod tests {
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!(v["mcp"]["solidcraft"]["command"], json!([EXE, "mcp"]));
         assert_eq!(v["mcp"]["solidcraft"]["enabled"], false);
+    }
+
+    #[test]
+    fn a_cli_inside_the_appimage_mount_is_registered_as_the_wrapper() {
+        let root = config_dir("appimage-cli");
+        let (appdir, bin) = (root.join(".mount_solidc"), root.join("bin"));
+        std::fs::create_dir_all(appdir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let inside = plain_path(&appdir.join("usr/bin/solidcraft-cli"));
+        // The file exists, as in a real mount: a missing one cannot be canonicalized.
+        std::fs::write(&inside, "").unwrap();
+        let lasting = |cli: &str| lasting_in(cli, Some(&appdir), Some(&bin));
+        assert_eq!(lasting(&inside), None, "no wrapper: nothing to register");
+        let wrapper = bin.join("solidcraft-cli");
+        std::fs::write(&wrapper, "#!/bin/sh\necho mine\n").unwrap();
+        assert_eq!(lasting(&inside), None, "a file the user put there is not ours");
+        std::fs::write(&wrapper, format!("#!/bin/sh\n{APPIMAGE_WRAPPER_MARKER}\n")).unwrap();
+        assert_eq!(lasting(&inside), Some(plain_path(&wrapper)));
+        assert_eq!(lasting(EXE), Some(EXE.to_owned()), "a CLI outside the mount stays");
+        assert_eq!(lasting_in(&inside, None, Some(&bin)), Some(inside.clone()), "not an AppImage");
+        assert!(include_str!("../../../packaging/linux/AppRun").contains(&format!("CLI_MARKER=\"{APPIMAGE_WRAPPER_MARKER}\"")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

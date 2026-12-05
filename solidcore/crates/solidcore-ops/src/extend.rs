@@ -1,13 +1,26 @@
 //! Extend: a sheet continued past the side of its surface's box that one of its edges runs
 //! along, by a distance measured across that side, as the kernel's exact extension
-//! ([`Surface::extended_by_distance`]) makes it: a sheet of one face, or of several faces that
-//! are the pieces of one surface (the kernel's [`one_surface`], extended once and cut again
-//! where the faces were, [`sheet_of`]). Ops chooses the side the edge is, checks each face is
-//! its surface's whole box, sequences the kernel's calls and carries the faces' and sides'
-//! attributes onto the new sheet; it computes nothing.
+//! ([`Surface::extended_by_distance`]) makes it. One entry takes any sheet and routes it to the
+//! one path that fits it:
+//! - a sheet of one face: that face;
+//! - several faces that are the pieces of one surface (the kernel's [`one_surface`]): that
+//!   surface, extended once and cut again where the faces were ([`sheet_of`]);
+//! - plane faces that merge into one plane face (the kernel's [`merged_faces`]): that face;
+//! - otherwise one side across a curved face and the plane faces beside it (the kernel's
+//!   [`extended_side`]), which refuses any other sheet with its reason.
+//!
+//! Ops chooses the route and the side the edge is, checks each face is its surface's whole box,
+//! sequences the kernel's calls and carries the faces' and sides' attributes onto the new sheet;
+//! it computes nothing.
+//!
+//! A face's extension comes back with its analytic kind where it has one
+//! ([`Surface::copy_and_add_analytics`]: a B-spline that is a plane is made a plane).
 //!
 //! A face on a surface that goes on past its trims (a plane: [`Surface::reaches_past_trims`])
-//! is extended by growing its trim within it instead, as the kernel's
+//! that is its surface's whole box grows its surface as any face does: the plane widened. Any
+//! other such face (one with holes, or trimmed within its plane), or one whose widening is
+//! refused (but for a distance below the side's resolution, which no route extends), is
+//! extended by growing its trim within the surface instead, as the kernel's
 //! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
 //!
@@ -20,7 +33,8 @@ use solidcore::surface::extend::{Continuity, ExtendRefusal, Extended};
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
-use solidcore::topology::brep::sheet::{one_surface, sheet_of, sheet_on, Pieces};
+use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, sheet_on, Pieces};
+use solidcore::topology::brep::side_extend::extended_side;
 use solidcore::topology::brep::trim_extend::extend_trim;
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
@@ -242,24 +256,35 @@ fn extension(
 /// the attributes of the faces and sides they continue, each face facing the way it did.
 ///
 /// - A sheet of one face: the edge all of one side of the face, its surface's whole box; the
-///   face continued on its surface extended. A face on a surface that goes on past its trims (a
-///   plane) is extended by growing its trim ([`extend_trim`]: the edge, on its outer loop, moved
-///   `distance` outward, its neighbours carried along their tangents), the same for every `how`.
+///   face continued on its surface extended, given back its analytic kind where it has one. A
+///   face on a surface that goes on past its trims (a plane) that is not its surface's whole box,
+///   or has holes, is extended by growing its trim ([`extend_trim`]: the edge, on its outer loop,
+///   moved `distance` outward, its neighbours carried along their tangents), the same for every
+///   `how`; so is a whole one whose surface's widening is refused.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two
 ///   faces): the edge all of one side of its face, that side on the side of the surface's whole
 ///   box. The surface is extended once, the distance met at the picked edge's face, and cut
 ///   again where the faces were ([`sheet_of`]): the whole side grows, every face along it with
 ///   it, and the faces stay as they were split, their seams one edge each.
+/// - A sheet of plane faces that merge into one plane face ([`merged_faces`]: a flat sheet the
+///   skin split into faces): that face, the edge the one it is now part of, extended as a
+///   one-face plane is.
+/// - Any other sheet: one side across a curved face and the plane faces beside it
+///   ([`extended_side`]: an arch on straight legs), the edge the curved face's or a plane's
+///   beside it; the seams stay one edge each.
 ///
 /// # Errors
 /// - [`Error::Argument`]: a distance not finite and positive, an edge past the record's list or
 ///   not the sheet's (on a plane, not on its face's outer loop);
-/// - [`Error::Unsupported`] (with what): a sheet of several faces that are not one surface's
-///   pieces, a face with holes or that is not its surface's whole box, the edge not all of one
+/// - [`Error::Unsupported`] (with what): a sheet with no faces, plane faces that do not merge
+///   into one, a face with holes or that is not its surface's whole box, the edge not all of one
 ///   side, or between two faces, a side whose collapse is undecided, a surface with no exact
 ///   extension; on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
-///   moved edge, neighbours that cross, a moved edge crossing the others);
+///   moved edge, neighbours that cross, a moved edge crossing the others); across a curved face
+///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
+///   that does not run on into a curved face, faces beyond the curved face and the planes beside
+///   it, a curved face that is not a B-spline);
 /// - [`Error::TooFar`]: a weight would vanish, a pole, the apex or a full turn be reached, or
 ///   the length not be measurable to the kernel's stop within the distance (with the longest
 ///   that works, when the kernel names one);
@@ -287,12 +312,22 @@ pub fn extend_sheet(
     // the sheet is only read: the result is a new body, and the record's edge is the sheet's own
     read_body("extend_sheet", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
-        if let [f] = faces.as_slice() {
-            return one_face(k, b, *f, picked, how, distance);
+        match faces.as_slice() {
+            [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
+            [f] => return one_face(k, b, *f, picked, how, distance),
+            _ => {}
         }
-        match one_surface(k, b)? {
-            Some(pieces) => pieces_extended(k, b, &pieces, picked, how, distance),
-            None => Ok(Err(Error::Unsupported("a sheet of more than one face"))),
+        if let Some(pieces) = one_surface(k, b)? {
+            return pieces_extended(k, b, &pieces, picked, how, distance);
+        }
+        let mut planes = true;
+        for &f in &faces {
+            planes = planes && face_p2::surface(b, f)?.is_some_and(Surface::reaches_past_trims);
+        }
+        if planes {
+            merged_extended(k, b, picked, how, distance)
+        } else {
+            side_extended(k, b, &faces, picked, how, distance)
         }
     })
     .and_then(|r| r.map(Body::new))
@@ -310,26 +345,70 @@ fn one_face(
     let Some(surf) = face_p2::surface(b, f)?.cloned() else {
         return Ok(Err(Error::Unsupported("a face with no surface")));
     };
-    // a surface that goes on past its trims (a plane) grows the trim within itself, the
-    // same for every continuation; its face's holes are kept
-    if surf.reaches_past_trims() {
-        // the trim grows past an edge of its outer loop, not of a hole
-        if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
-            return Ok(Err(Error::Argument));
-        }
-        let made = match extend_trim(k, b, f, picked, distance) {
-            Ok(made) => made,
-            Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Err(refused(e))),
-        };
-        let mut r = made.brep;
-        copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
-        for (from, to) in made.edges {
-            copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
-        }
-        return finish(k, r, Expect::FACES);
+    let holed = face_p2::loops(b, f, false, None)?.len() != 1;
+    let dom = face_p2::uv_domain(b, f)?;
+    if !surf.reaches_past_trims() {
+        return surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance);
     }
-    if face_p2::loops(b, f, false, None)?.len() != 1 {
+    // a face on a surface that goes on past its trims (a plane) grows the surface as any face
+    // does when it is the surface's whole box (the plane widened); otherwise, or where that is
+    // refused, it grows its trim within the surface, the same for every continuation, its holes
+    // kept
+    if !holed && surf.is_whole_box(k, &dom)? {
+        // a distance below the side's resolution is the answer whatever the route: there is no
+        // extension that short (the trim's route would only refuse it otherwise)
+        if let r @ (Ok(_) | Err(Error::NoEffect)) =
+            surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance)?
+        {
+            return Ok(r);
+        }
+    }
+    trim_grown(k, b, f, picked, distance)
+}
+
+/// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
+/// moved `distance` outward, its neighbours carried along their tangents.
+fn trim_grown(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    distance: f64,
+) -> solidcore::Result<Result<Brep>> {
+    // the trim grows past an edge of its outer loop, not of a hole
+    if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
+        return Ok(Err(Error::Argument));
+    }
+    let made = match extend_trim(k, b, f, picked, distance) {
+        Ok(made) => made,
+        Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+        Err(e) => return Ok(Err(refused(e))),
+    };
+    let mut r = made.brep;
+    copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
+    for (from, to) in made.edges {
+        copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
+    }
+    finish(k, r, Expect::FACES)
+}
+
+/// [`one_face`] by its surface `surf` (the face's box `dom`) extended past the side `picked`
+/// runs along: the face its surface's whole box, without holes; the extension given back its
+/// analytic kind where it has one ([`Surface::copy_and_add_analytics`]: a B-spline that is a
+/// plane, a plane).
+#[allow(clippy::too_many_arguments)]
+fn surface_grown(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    surf: &Surface,
+    dom: &Extent2d,
+    holed: bool,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<Result<Brep>> {
+    if holed {
         return Ok(Err(Error::Unsupported("a face with holes")));
     }
     let edges = face_p4::edges(b, f, None, false, None)?;
@@ -337,36 +416,36 @@ fn one_face(
         return Ok(Err(Error::Argument));
     }
     let on = near(b);
-    let dom = face_p2::uv_domain(b, f)?;
     // the face is its surface's whole box, as the kernel's extension decides it
-    if !surf.is_whole_box(k, &dom)? {
+    if !surf.is_whole_box(k, dom)? {
         return Ok(Err(Error::Unsupported(
             "a face that is not its surface's whole box",
         )));
     }
-    let grow = match grown_side(k, b, &surf, &dom, &edges, picked, on)? {
+    let grow = match grown_side(k, b, surf, dom, &edges, picked, on)? {
         Ok(s) => s,
         Err(e) => return Ok(Err(e)),
     };
-    let (grown, mapped) = match extension(surf.extended_by_distance(k, &dom, grow, how, distance))?
-    {
+    let (grown, mapped) = match extension(surf.extended_by_distance(k, dom, grow, how, distance))? {
         Ok(made) => made,
         Err(e) => return Ok(Err(e)),
     };
+    // the extension's sides are found on it as the kernel made it, whatever kind it is given
+    let grown_dom = grown.natural_uv_domain_with_nurb(k)?;
     let grown_eval = grown.copy(k)?;
+    let grown = grown.copy_and_add_analytics(k)?;
     let (mut r, nf) = sheet_on(k, grown, b.tolerance())?;
     // the face and each side stand for the face and side they continue
     copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(nf))?;
     let made = face_p4::edges(&r, nf, None, false, None)?;
-    let rdom = face_p2::uv_domain(&r, nf)?;
     let was = Sides {
         b,
-        surf: &surf,
-        dom: &dom,
+        surf,
+        dom,
         edges: &edges,
         on,
     };
-    carry_sides(k, &was, &mut r, (&grown_eval, &rdom, &made), mapped)?;
+    carry_sides(k, &was, &mut r, (&grown_eval, &grown_dom, &made), mapped)?;
     // the new face faces the way the old one did
     if let (Some(was), Some(now)) = (upward(b, f)?, upward(&r, nf)?) {
         if was != now {
@@ -452,6 +531,76 @@ fn pieces_extended(
     finish(k, r, Expect::FACES)
 }
 
+/// [`extend_sheet`] on a sheet of plane faces: merged where they are one face
+/// ([`merged_faces`]), and the one plane face they make extended as one face is, the picked edge
+/// the one it is now part of.
+fn merged_extended(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<Result<Brep>> {
+    let merged = merged_faces(k, b)?;
+    let faces = brep_p1::faces(&merged.brep, None)?;
+    let [f] = faces.as_slice() else {
+        return Ok(Err(Error::Unsupported(
+            "plane faces that do not merge into one",
+        )));
+    };
+    let edge = match merged.edges.iter().find(|&&(was, _)| was == picked) {
+        None => return Ok(Err(Error::Argument)),
+        // removed between two faces merged into one
+        Some(&(_, None)) => return Ok(Err(Error::Unsupported("an edge between two faces"))),
+        Some(&(_, Some(now))) => now,
+    };
+    one_face(k, &merged.brep, *f, edge, how, distance)
+}
+
+/// [`extend_sheet`] on any other sheet of `faces`: one side across a curved face and the plane
+/// faces beside it ([`extended_side`]), each new face and edge standing for the one it continues.
+fn side_extended(
+    k: &mut Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<Result<Brep>> {
+    // the face the picked edge bounds
+    let mut at = None;
+    for &f in faces {
+        if face_p4::edges(b, f, None, false, None)?.contains(&picked) {
+            at = Some(f);
+            break;
+        }
+    }
+    let Some(f) = at else {
+        return Ok(Err(Error::Argument));
+    };
+    let made = match extended_side(k, b, f, picked, how, distance) {
+        Ok(Some(made)) => made,
+        // a distance below the side's resolution is no extension
+        Ok(None) => return Ok(Err(Error::NoEffect)),
+        Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+        Err(e) => return Ok(Err(refused(e))),
+    };
+    let mut r = made.brep;
+    for &(old, new) in &made.faces {
+        copy_attributes(b, EntityRef::Face(old), &mut r, EntityRef::Face(new))?;
+        // each new face faces the way the old one did
+        if let (Some(was), Some(now)) = (upward(b, old)?, upward(&r, new)?) {
+            if was != now {
+                face_p1::flip_face_orientation(&mut r, new)?;
+            }
+        }
+    }
+    for (old, new) in made.edges.iter().filter_map(|&(o, n)| n.map(|n| (o, n))) {
+        copy_attributes(b, EntityRef::Edge(old), &mut r, EntityRef::Edge(new))?;
+    }
+    finish(k, r, Expect::FACES)
+}
+
 #[cfg(test)]
 // The tests build their sheets and closed forms (placements, pi); ops itself computes none.
 #[allow(clippy::disallowed_methods)]
@@ -472,6 +621,7 @@ mod tests {
             .unwrap();
         let (b, _) = sheet_on(&mut k, Surface::from(c), 1e-6).unwrap();
         let order = Order {
+            split_edges: 0,
             faces: b.face_list().to_vec(),
             edges: b.edge_list().to_vec(),
             vertices: b.vertex_list().to_vec(),
@@ -522,7 +672,16 @@ mod tests {
         // the straight side at angle 90, through (0, 10, 10)
         let side = edge_at(&sheet, &order, [0.0, 10.0, 10.0]);
         let out = extend_sheet(&sheet, &order, side, 3.0, Continuation::Tangent).unwrap();
-        assert!(matches!(step_box(&out).0, SurfaceKind::BSpline(_)));
+        // the kernel's Tangent run-off round the axis is the quarter's B-spline with its end
+        // span mirrored, straight along the axis; given back its analytic kind (as SolidCraft's
+        // Extend Sheet does) it is that spline section extruded along the axis, on the same
+        // parameters, not the cylinder: the mirrored arc turns about another axis
+        let kind = step_box(&out).0;
+        assert!(
+            matches!(kind, SurfaceKind::SurfOfExtrusion(_)),
+            "{:?}",
+            std::mem::discriminant(&kind)
+        );
     }
 
     /// A body whose edge list is not in id order (as an importer may leave it): the record's
@@ -539,6 +698,7 @@ mod tests {
         let order = {
             let b = sheet.lock();
             Order {
+                split_edges: 0,
                 faces: b.face_list().to_vec(),
                 edges: b.edge_list().to_vec(),
                 vertices: b.vertex_list().to_vec(),

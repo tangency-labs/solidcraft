@@ -16,6 +16,34 @@ use crate::params;
 pub const MAX_NEAREST: usize = 1000;
 /// Largest clearance (mm).
 pub const MAX_CLEARANCE: f64 = 1e6;
+/// Most pairs `pairs` lists.
+pub const MAX_PAIR_LIST: usize = 100_000;
+
+/// What `envelopes` says when it is neither true nor false, here and in `inspect.interference`.
+pub(crate) const ENVELOPES_MESSAGE: &str = "`envelopes` must be true (check each component envelope instead of the bodies inside it) or false";
+
+/// `envelopes`: true or false, `null` as left out, with the handlers' message for anything else.
+pub(super) fn envelopes_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(ENVELOPES_MESSAGE))),
+    }
+}
+
+/// What `ignore_thread_engagement` says when it is neither true nor false, here and in
+/// `inspect.interference`.
+pub(crate) const IGNORE_THREAD_ENGAGEMENT_MESSAGE: &str = "`ignore_thread_engagement` must be true or false";
+
+/// `ignore_thread_engagement`: true or false, `null` as left out, with the handlers' message for
+/// anything else.
+pub(super) fn ignore_thread_engagement_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(IGNORE_THREAD_ENGAGEMENT_MESSAGE))),
+    }
+}
 
 /// Find the solid bodies that overlap, and those closer than `clearance`, in world placement.
 /// Distances are measured on the exact faces and edges; the meshes only rule pairs out. Mesh
@@ -46,8 +74,65 @@ pub struct ClearanceParams {
     #[serde(default, deserialize_with = "nearest")]
     #[schemars(schema_with = "nearest_schema")]
     pub nearest: Option<f64>,
+    /// Exactly these pairs of bodies, each `[body_a, body_b]`, instead of every `bodies` ×
+    /// `against` pair: not together with `bodies` or `against`. A body paired with itself is
+    /// refused; a pair listed twice, or in both orders, is checked once.
+    #[serde(default)]
+    pub pairs: Option<PairList>,
     #[serde(default)]
     pub skip_within: Option<SkipWithin>,
+    /// Component envelopes (`solid.bounding_solid` with `component`) are left out unless named
+    /// (the default, false); true checks each one instead of the bodies inside it, and a body
+    /// named inside one means it. An envelope is never paired with a body inside it.
+    #[serde(default, deserialize_with = "envelopes_key")]
+    pub envelopes: Option<bool>,
+    /// True leaves out of `overlaps` and `near` a threaded part in a tapped hole of its own
+    /// thread (same designation, same axis, threads overlapping along it): the screw of the
+    /// library and its tapped hole share the thread's volume by design. They stay listed in
+    /// `thread_engagements`. `nearest` is not filtered. Default false: they are reported as any
+    /// other pair.
+    #[serde(default, deserialize_with = "ignore_thread_engagement_key")]
+    pub ignore_thread_engagement: Option<bool>,
+}
+
+/// `pairs`: a list of `[body_a, body_b]`, each two body names, at most [`MAX_PAIR_LIST`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PairList(pub Vec<[String; 2]>);
+
+impl<'de> Deserialize<'de> for PairList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fail = || D::Error::custom("must be a list of [body_a, body_b] pairs of body names");
+        match Value::deserialize(d)? {
+            Value::Array(a) if a.len() > MAX_PAIR_LIST => Err(D::Error::custom(format!("must have at most {MAX_PAIR_LIST} items"))),
+            Value::Array(a) => a
+                .into_iter()
+                .map(|v| match v {
+                    Value::Array(two) => match <[Value; 2]>::try_from(two) {
+                        Ok([Value::String(x), Value::String(y)]) => Some([x, y]),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(PairList)
+                .ok_or_else(fail),
+            _ => Err(fail()),
+        }
+    }
+}
+
+impl JsonSchema for PairList {
+    fn schema_name() -> Cow<'static, str> {
+        "PairList".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Pairs of bodies: a list of [body_a, body_b].",
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
+            "maxItems": MAX_PAIR_LIST
+        })
+    }
 }
 
 /// A number from 0 to `max`, read as the handler reads it (`params::num`: finite, under 1e9 in
@@ -117,11 +202,20 @@ pub struct Clearance {
     pub overlaps: Vec<Overlap>,
     /// Pairs closer than `clearance`, nearest first; a pair in contact is at 0.
     pub near: Vec<NearPair>,
-    /// With `nearest`: each body of `bodies`, with its nearest others.
+    /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
+    /// thread. Absent when there are none; left out of those two lists with
+    /// `ignore_thread_engagement`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_engagements: Vec<ThreadEngagement>,
+    /// With `nearest`: each body of `bodies`, with its nearest others (pairs in `unchecked` are
+    /// omitted).
     pub nearest: BTreeMap<String, Vec<Neighbour>>,
     /// Pairs whose overlap couldn't be worked out, and each mesh body, which isn't measured
     /// (`b` is then `null`).
     pub unchecked: Vec<Unchecked>,
+    /// Number of entries in `unchecked`: non-zero means the check is incomplete, so empty
+    /// `overlaps` must not be read as clean while this is greater than 0.
+    pub unchecked_count: usize,
     /// How many solid bodies were checked.
     pub bodies: usize,
     pub pairs_checked: usize,
@@ -129,13 +223,34 @@ pub struct Clearance {
     pub pairs_reused: usize,
     /// Pairs ruled out by their boxes.
     pub pairs_pruned: usize,
+    /// The pairs tested: measured now or taken from an earlier call, as `pairs_checked`.
+    pub pairs_tested: usize,
     /// Whether there were more pairs than one call measures.
     pub truncated: bool,
     /// How long it took (ms).
     pub ms: f64,
+    /// How long it took (ms): the same as `ms`.
+    pub elapsed_ms: f64,
+    /// Why nothing was compared, when the call's parameters make no pair. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A threaded part in a tapped hole of its own thread: the same designation, on the same axis.
+/// Shared by `inspect.clearance` and `inspect.interference`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ThreadEngagement {
+    /// The body with the external thread (the screw).
+    pub a: String,
+    /// The body with the internal thread (the tapped hole).
+    pub b: String,
+    /// The thread's designation, as the screw records it (`M6`).
+    pub designation: String,
+    /// How far the two threads overlap along their common axis (mm).
+    pub engagement_length_mm: f64,
 }
 
 /// Two bodies that overlap.
@@ -190,6 +305,15 @@ pub struct Unchecked {
     /// The other body; `null` for a mesh body.
     pub b: Option<String>,
     pub reason: String,
+    /// Non-boolean minimum distance between the pair (mm), when overlap could not be worked out
+    /// but the boundary distance was still computable; absent for mesh bodies or when distance
+    /// could not be computed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_mm: Option<f64>,
+    /// `false` when `distance_mm` was measured on the meshes; absent when measured on the exact
+    /// faces and edges or when `distance_mm` is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
 }
 
 #[cfg(test)]
