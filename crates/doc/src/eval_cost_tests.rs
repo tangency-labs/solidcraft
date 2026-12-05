@@ -663,6 +663,26 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
 }
 
+/// A sketch's own colour (#18115): a design saved without one reads and saves as before, and a
+/// colour given to one sketch is read back from the file on that sketch only.
+#[test]
+fn a_sketch_colour_is_saved_only_when_set() {
+    let mut doc = Document::new("Colours");
+    let first = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
+    let second = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(5.0, 2.0)), None).unwrap();
+    let plain = doc.to_json();
+    assert!(!plain.contains("\"color\""), "a design without sketch colours saves no colour key");
+    let old = Document::from_json(&plain).unwrap();
+    assert_eq!((old.sketch_color(first), old.sketch_color(second)), (None, None));
+    assert_eq!(old.to_json(), plain, "a file without colours saves unchanged");
+
+    let given = crate::component_color::PALETTE[4];
+    doc.sketch_mut(first).unwrap().view.color = Some(given);
+    let saved = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(saved.sketch_color(first), Some(given));
+    assert_eq!(saved.sketch_color(second), None, "only the sketch given a colour has one");
+}
+
 /// Construction geometry can follow another part in a sketch while the whole boundary extruded
 /// from it stays put. A shared point still moves the drawn curve, and a missing boundary fails.
 #[test]
@@ -1075,6 +1095,20 @@ fn updating_an_early_import_keeps_later_independent_imports() {
         assert_eq!(candidate.last_recomputed, 1, "{what}: only the updated import should recompute: {work:?}");
         assert_eq!(import_snapshot(&candidate), expected, "{what}: cached replay must match fresh evaluation");
     }
+}
+
+/// An Import replayed from the cache keeps every other record of the state before it, so a state whose Frame Member
+/// end records changed is not that Import's change: replaying it would bring back the old ends.
+#[test]
+fn an_import_change_needs_the_frame_member_end_records_unchanged() {
+    use crate::frame_corners::{EndCut, MemberEnds};
+    let before = ModelState::default();
+    let import = 7;
+    assert!(before.clone().import_change_from(&before, import).is_some(), "nothing else changed: the Import's own change");
+    let mut after = before.clone();
+    let ends = MemberEnds { body: "Member 1".into(), member: "L1".into(), ends: [EndCut::Square, EndCut::Coped] };
+    after.member_ends.insert(3, vec![ends]);
+    assert!(after.import_change_from(&before, import).is_none(), "another feature's end records changed");
 }
 
 /// Independent Import caching must stay exact when body-name collisions are unchanged, removed, or

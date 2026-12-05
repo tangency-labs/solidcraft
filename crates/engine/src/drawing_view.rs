@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
@@ -906,16 +906,50 @@ pub fn measured<'a>(
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &DrawnView,
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
+    measured_with_section(shown, view, None)
+}
+
+/// A section already cut from one world state and one selection of visible bodies.
+pub(crate) struct MeasuredSection {
+    source: Weak<ModelState>,
+    visible: Vec<Shown>,
+    cut: ShownSet,
+}
+
+/// Like [`measured`], reusing a cut when its source and filtered bodies still match.
+/// The caller keeps the entry only while the cut specification is unchanged.
+pub(crate) fn measured_with_section<'a>(
+    shown: &'a std::result::Result<ShownSet, Unmeasured>,
+    view: &DrawnView,
+    section: Option<&'a mut Option<MeasuredSection>>,
+) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
     let set = shown.as_ref().map_err(|why| *why)?.of_view(view);
     if set.bodies.is_empty() {
         return Err(Unmeasured::NothingChosen);
     }
     let set = match &view.cut {
-        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => Cow::Owned(sectioned(&set, cut)?),
+        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => match section {
+            Some(kept) => retained_section(&set, cut, kept)?,
+            None => Cow::Owned(sectioned(&set, cut)?),
+        },
         _ => set,
     };
     let extents = measure(&set, &view.drawn())?;
     Ok((set, extents))
+}
+
+fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<MeasuredSection>) -> std::result::Result<Cow<'a, ShownSet>, Unmeasured> {
+    let source = Arc::downgrade(&set.state);
+    if !kept.as_ref().is_some_and(|entry| Weak::ptr_eq(&entry.source, &source) && entry.visible == set.bodies) {
+        *kept = None;
+        let cut = sectioned(set, cut)?;
+        // Uncut parts can report an interrupted or failed cut, so measure them again next time.
+        if cut.uncut.is_some() {
+            return Ok(Cow::Owned(cut));
+        }
+        *kept = Some(MeasuredSection { source, visible: set.bodies.clone(), cut });
+    }
+    kept.as_ref().map(|entry| Cow::Borrowed(&entry.cut)).ok_or(Unmeasured::NothingChosen)
 }
 
 /// Outcome of cutting one model body along a section plane.
