@@ -172,7 +172,9 @@ fn document_kind(s: &mut Session, p: &Value) -> Result<Value> {
                 KindBreach::Component(_) => format!("it holds the component `{name}`"),
                 KindBreach::Feature(_) => format!("`{name}` makes a body"),
             };
-            return Err(bad(cmd, format!("this design can't be {}: {what}", article(kind))));
+            // The call is right; the design is what can't be that kind: said plainly, not as a
+            // parameter mistake.
+            return Err(EngineError::Other(format!("This design can't be {}: {what}.", article(kind))));
         }
         s.doc_mut().kind = kind;
     }

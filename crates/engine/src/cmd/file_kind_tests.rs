@@ -122,6 +122,7 @@ fn a_design_that_holds_what_a_kind_may_not_cant_take_that_kind() {
     assert!(err.contains("can't be a part") && err.contains("Bolt"), "{err}");
     let err = s.execute("document.kind", &json!({"kind": "assembly"})).unwrap_err().to_string();
     assert!(err.contains("can't be an assembly"), "{err}");
+    assert!(!err.contains("invalid parameters"), "the design refuses, not the call: {err}");
     assert_eq!(s.doc.kind, None);
 }
 
