@@ -1786,7 +1786,7 @@ impl SurfaceIntersector<'_> {
             .zip(leaving.iter_mut());
         for ((((s, domain), uv), (came, goes)), leaving) in per_surface {
             let along = last.uv_deriv(s);
-            let lines = KnotLines::of_trace(self.surface(s), domain)?;
+            let lines = KnotLines::of_trace(k, self.surface(s), domain)?;
             let Some(line) = lines.ahead_within_zero(*uv, along) else {
                 continue;
             };

@@ -2543,4 +2543,97 @@ mod tests {
         add_sing_dir(Vec3::new(det::cos(a), -det::sin(a), 0.0), &mut n, &mut dirs).unwrap();
         assert_eq!(n, 2);
     }
+
+    /// tangency-labs/solidcraft#18488: a degree-1 3x3 "tent" B-spline (knots at 0.5 both
+    /// ways, peak 1 at the centre) cut by the plane `z = 0.4` meets it in one closed loop
+    /// with a corner on each of the four knot lines. A trace that starts exactly on a knot
+    /// line at a corner, where the loop turns by more than 90 degrees, closes onto its
+    /// start like a trace from anywhere else on the loop: Ok, closed, the same length,
+    /// every point on the cutting plane. (A guard that refused a closure arriving against
+    /// the start's tangent after a corner made these traces lap until `TraceTooLong`.)
+    #[test]
+    fn a_loop_traced_from_a_corner_on_a_knot_line_closes() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        let k = &Kernel::default();
+        let trace = |sx: f64, uvt: Point2, tol: f64| {
+            let mut cp = Vec::new();
+            for i in 0..3 {
+                for j in 0..3 {
+                    let z = if i == 1 && j == 1 { 1.0 } else { 0.0 };
+                    cp.push(Vec3::new((f64::from(i) - 1.0) * sx, f64::from(j) - 1.0, z));
+                }
+            }
+            let tent = Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 1,
+                    v_degree: 1,
+                    control_points: &cp,
+                    form: BSplineSurfaceForm::default(),
+                    u_multiplicities: &[2, 1, 2],
+                    v_multiplicities: &[2, 1, 2],
+                    u_knots: &[0.0, 0.5, 1.0],
+                    v_knots: &[0.0, 0.5, 1.0],
+                    knot_type: KnotType::default(),
+                    weights: None,
+                    uv_domain: None,
+                })
+                .unwrap(),
+            );
+            let cut = Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Vec3::new(-2.0 * sx, -2.0, 0.4),
+                    Vec3::new(2.0 * sx, -2.0, 0.4),
+                    Vec3::new(-2.0 * sx, 2.0, 0.4),
+                    Vec3::new(2.0 * sx, 2.0, 0.4),
+                )
+                .unwrap(),
+            );
+            let d = tent.natural_uv_domain_with_nurb(k).unwrap();
+            let od = cut.natural_uv_domain_with_nurb(k).unwrap();
+            let mut si: AdvSurfaceIntersector<'_, '_, H> =
+                AdvSurfaceIntersector::new(k, &tent, &d, &cut, &od, false).unwrap();
+            si.base.this_approx_tol_3d = tol;
+            let at = tent.evaluate_point(k, uvt).unwrap();
+            // the cutter is bilinear in x and y over its domain
+            let uvp = Point2::new(
+                od.u_min() + (at.x + 2.0 * sx) / (4.0 * sx) * (od.u_max() - od.u_min()),
+                od.v_min() + (at.y + 2.0) / 4.0 * (od.v_max() - od.v_min()),
+            );
+            let start = si.base.alloc_point(TsectPnt::zeroed());
+            si.base.curve_trace_direction = 1.0;
+            compute_point_values(k, &mut si.base, [uvt, uvp], start).unwrap();
+            si.base.start_point = Some(start);
+            let r = trace_both_ways(k, &mut si.base, start, &[]);
+            assert!(r.is_ok(), "sx {sx} start {uvt:?} tol {tol}: {r:?}");
+            assert!(si.base.curve_is_closed, "sx {sx} start {uvt:?} tol {tol}");
+            let mut len = 0.0;
+            let mut prev: Option<Vec3> = None;
+            for &id in si.base.curve_points() {
+                let p = si.base.point(id).unwrap().crv_pos();
+                assert!((p.z - 0.4).abs() < tol, "sx {sx} tol {tol}: {p:?}");
+                if let Some(q) = prev {
+                    len += p.distance(q);
+                }
+                prev = Some(p);
+            }
+            len
+        };
+        // (u, v) = (0.8, 0.5) and (0.5, 0.2) are on a knot line at a tip of the loop
+        for (sx, corner, generic) in [
+            (6.0, Point2::new(0.8, 0.5), Point2::new(0.65, 5.0 / 7.0)),
+            (0.1, Point2::new(0.5, 0.2), Point2::new(0.65, 5.0 / 7.0)),
+        ] {
+            for tol in [1e-3, 1e-6] {
+                let want = trace(sx, generic, tol);
+                let got = trace(sx, corner, tol);
+                assert!(
+                    (got - want).abs() < 1e-3 * want,
+                    "sx {sx} tol {tol}: from the corner {got}, from a generic point {want}"
+                );
+            }
+        }
+    }
 }

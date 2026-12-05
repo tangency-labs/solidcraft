@@ -411,8 +411,9 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   ended at the line, the trace ends at the corner instead of tracing that curve again. A trace
   that stops right after the turn, for this or any other reason, ends on the line without the
   corner. Steps that cross a line are not touched. The lines are those `KnotLines::of_trace`
-  gives: a B-spline surface's own and an extrusion's profile's; other surfaces (a surface of
-  revolution's profile) have none yet, and their traces still stop there.
+  gives: a B-spline surface's own, and an extrusion's or a revolution's profile's (a
+  revolution's sweep-circle knots are smooth, so no corner is turned there); other surfaces have
+  none yet, and their traces still stop there.
 
   ![The extrusion's domain near a profile knot line. Before: curve 1 steps toward the line with shrinking steps and stops just before it; curve 2, from another start point, ends just past it. After: the last point of the trace is moved onto the line, the same point is evaluated from the other side, and the trace continues as one curve with a corner.](ssi/knot-corner.svg)
 
