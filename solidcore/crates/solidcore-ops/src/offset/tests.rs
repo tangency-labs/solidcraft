@@ -9024,7 +9024,9 @@ fn the_apps_spline_plate_with_touching_bosses_drafts_its_side() {
         .unwrap()
     };
     // measured and picked on a copy: the measures and the face's box read its faces' caches,
-    // which make their UV trim curves, so the body drafted is read untouched
+    // which make their UV trim curves face-level, the way the app's old pick did. Measured on
+    // the body it drafts, this test passed without the fix in `draft_with`; on a copy, the body
+    // drafted is the one the app hands over, and without the fix it is refused.
     let (probe, body) = (read(), read());
     let (h, r, hb) = (1.0, 0.24, 0.48);
     let bosses = 2.0 * PI * r * r * hb;
