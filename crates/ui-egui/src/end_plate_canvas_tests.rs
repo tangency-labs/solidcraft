@@ -833,6 +833,26 @@ fn end_plate_edit_plate_window_edits_the_same_plate() {
 
 /// A pick of an end the type can't take is refused with the reason, and Member Ends stays as
 /// it was.
+/// The axis view moves left of the Endplate Connector dialog, which takes the view's full
+/// height instead of starting below it, and left of the Edit Plate window too while it is open.
+#[test]
+fn end_plate_dialog_and_its_edit_plate_window_keep_the_axis_view_to_their_left() {
+    let mut h = editor();
+    h.frames(4);
+    let dialog = h.app.viewport.dialog_rect.expect("the dialog is drawn");
+    let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    assert!(axis.is_positive(), "the axis view is shown");
+    assert!(axis.right() <= dialog.left(), "the axis view is left of the dialog: {axis:?} {dialog:?}");
+    let top = crate::shell::tool_drag_rect(&h.app, h.app.viewport.rect.unwrap()).top();
+    assert!((dialog.top() - top).abs() <= 1.0, "the dialog starts at the top of the room below the ribbon, {top}: {dialog:?}");
+    open_window(&mut h);
+    h.frames(4);
+    let window = canvas(&h, "window").1.window_rect.unwrap();
+    let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    assert!(axis.is_positive(), "the axis view is still shown");
+    assert!(axis.right() <= window.left(), "the axis view is left of the Edit Plate window: {axis:?} {window:?}");
+}
+
 #[test]
 fn end_plate_pick_of_an_end_that_does_not_fit_is_not_added() {
     let mut h = editor();

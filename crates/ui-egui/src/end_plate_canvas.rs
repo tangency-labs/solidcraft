@@ -109,7 +109,7 @@ pub struct Canvas {
     preview: Option<Rect>,
     /// The Edit Plate window is open, and where it was drawn.
     pub window: bool,
-    window_rect: Option<Rect>,
+    pub(crate) window_rect: Option<Rect>,
     /// How high the window's caption, summary and edge profile were last frame, with the gap
     /// above them: the sketch takes the rest of the window's height.
     below: Option<f32>,

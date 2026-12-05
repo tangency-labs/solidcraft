@@ -148,6 +148,50 @@ fn a_floating_dialog_over_the_corner_covers_the_view_controls_instead_of_moving_
     assert!(!covered.drawable.intersect(dialog).is_positive(), "the room for the model is beside the dialog: {:?}", covered.drawable);
 }
 
+/// The axis view, the open dialog and the top of the room below the ribbon, after a few frames.
+fn axis_view_and_dialog(h: &mut Harness) -> (Rect, Rect, f32) {
+    h.frames(6);
+    let dialog = h.app.viewport.dialog_rect.expect("the dialog is drawn");
+    let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    assert!(axis.is_positive(), "the axis view is shown");
+    (axis, dialog, crate::shell::tool_drag_rect(&h.app, h.app.viewport.rect.unwrap()).top())
+}
+
+#[test]
+fn edit_frame_member_keeps_the_axis_view_to_its_left_and_takes_the_full_height() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (c, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Frame"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]})),
+        ("sketch.finish", json!({})),
+        ("frame.member", json!({"sketch": "Frame", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}})),
+    ] {
+        let r = h.call("engine.execute", json!({"command": c, "params": p}));
+        assert_eq!(r["ok"], true, "{c}: {r}");
+    }
+    let member = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(member);
+    h.frames_after_preview(10);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(_))), "Edit Frame Member is open");
+    let (axis, dialog, top) = axis_view_and_dialog(&mut h);
+    assert!(axis.right() <= dialog.left(), "the axis view is left of the dialog: {axis:?} {dialog:?}");
+    assert!((dialog.top() - top).abs() <= 1.0, "the dialog starts at the top of the room below the ribbon, {top}: {dialog:?}");
+}
+
+#[test]
+fn other_dialogs_stay_below_the_axis_view_in_the_corner() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.frames(4);
+    let corner = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    h.app.start("solid.extrude");
+    assert!(h.app.dialog.is_some(), "Extrude is open");
+    let (axis, dialog, _) = axis_view_and_dialog(&mut h);
+    assert_eq!(axis, corner, "the axis view keeps the corner");
+    assert!(dialog.top() >= axis.bottom() - 1.0, "the dialog starts below the axis view: {axis:?} {dialog:?}");
+}
+
 #[test]
 fn navigator_front_probe_shares_zoom_in_measured_and_unmeasured_hosts() {
     for measured in [false, true] {
