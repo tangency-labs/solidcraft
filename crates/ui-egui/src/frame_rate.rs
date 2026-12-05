@@ -46,6 +46,8 @@ pub struct FrameRate {
     scene_key: u64,
     /// The top of the readout (and its details) drawn this frame, for what stacks above it.
     pub(crate) top: Option<f32>,
+    /// The readout drawn this frame, for what keeps clear of it (the selection length, #6560).
+    pub(crate) rect: Option<Rect>,
 }
 
 impl FrameRate {
@@ -175,6 +177,7 @@ pub(crate) fn beside_panes(mut readout: Rect, view: Rect, panes: &[Rect]) -> Rec
 /// view idle.
 pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect) {
     app.frame_rate.top = None;
+    app.frame_rate.rect = None;
     // The renderer times its passes on the GPU only while the readout is shown.
     let on = app.preferences.show_frame_rate;
     if let Some(mut s) = app.viewport.draw_stats.as_ref().and_then(|s| s.lock().ok()) {
@@ -233,10 +236,12 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, 
     crate::scenario::publish_target("viewport:frame_rate", r);
     painter.galley(r.center() - galley.size() / 2.0, galley, t.text);
     app.frame_rate.top = Some(r.top());
+    app.frame_rate.rect = Some(r);
     if app.preferences.frame_rate_details
         && let Some(panel) = details(app, painter, rect, r, drawn, &font)
     {
         app.frame_rate.top = Some(panel.top());
+        app.frame_rate.rect = Some(r.union(panel));
     }
 }
 
