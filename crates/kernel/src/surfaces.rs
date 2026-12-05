@@ -3912,7 +3912,7 @@ mod tests {
         let hex_segs: Vec<Seg2> = (0..6).map(|i| Seg2::Line { a: hex_pts[i], b: hex_pts[(i + 1) % 6] }).collect();
         let hex_plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
         let path = [crate::PathSeg::Arc { a: Vec3::new(40.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::Z, angle: 2.0 * PI }];
-        let hex_torus = sweep_sheet(&hex_plane, &[hex_segs.clone()], &path).unwrap();
+        let hex_torus = sweep_sheet(&hex_plane, std::slice::from_ref(&hex_segs), &path).unwrap();
         assert_eq!(hex_torus.face_count(), 6);
         assert_eq!(hex_torus.open_edge_count().unwrap(), 0);
         let hex_vol = |r: f64| 160.0 * 3.0_f64.sqrt() * PI * r * r;
