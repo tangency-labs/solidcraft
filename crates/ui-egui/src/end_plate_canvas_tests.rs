@@ -1420,4 +1420,134 @@ fn end_plate_shift_click_on_a_plate_takes_its_end_out() {
     h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "shift": true})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, items[..1]);
+
+/// The open editor's state.
+fn editing(h: &crate::scenario::Harness) -> EndPlate {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::EndPlate(k)) => k.clone(),
+        k => panic!("{k:?} {:?}", h.app.status),
+    }
+}
+
+/// Click the dialog's widget `label` of `role` (a tick box and the segment beside it can show the
+/// same words).
+fn click(h: &mut crate::scenario::Harness, role: egui::accesskit::Role, label: &str) {
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let b = tree
+        .nodes
+        .iter()
+        .find_map(|(_, n)| (n.role() == role && n.label() == Some(label)).then(|| n.bounds()).flatten())
+        .unwrap_or_else(|| panic!("no {role:?} {label}"));
+    h.step(&json!({"click": [(b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0]})).unwrap();
+    h.frames_after_preview(5);
+}
+
+/// Click the dialog's tick box `label`.
+fn tick(h: &mut crate::scenario::Harness, label: &str) {
+    click(h, egui::accesskit::Role::CheckBox, label);
+}
+
+/// What OK sends.
+fn sent(h: &crate::scenario::Harness) -> Value {
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::EndPlate(k) = &d.kind else { panic!("not the Endplate Connector") };
+    crate::dialogs_end_plate::commands(&h.app, k, &d.inputs, &d.extra).unwrap()[0].1.clone()
+}
+
+/// Face Plate and Mating Surface: ticking one unticks the other and switches the segment to it;
+/// both may be off. OK sends the one ticked, and `mating: null` once it is unticked (an edited
+/// type's would stay otherwise).
+#[test]
+fn end_plate_face_plate_and_mating_surface_untick_each_other() {
+    let mut h = editor();
+    tick(&mut h, "Mating Surface");
+    let k = editing(&h);
+    assert!(k.mating && !k.face, "the segment shows the Mating Surface");
+    // Its holes start as the end plate's: M16's clearance, its slot, no chamfers.
+    assert_eq!(k.params["mating"], json!({"hole": "18 mm", "slot": "0 mm", "hole_top": "0 mm", "hole_bottom": "0 mm"}));
+    assert!(k.params.get("face_plate").is_none());
+    assert_eq!(sent(&h)["mating"], k.params["mating"]);
+    tick(&mut h, "Face Plate");
+    let k = editing(&h);
+    assert!(k.face && !k.mating, "the segment shows the Face Plate");
+    assert!(k.params["face_plate"].is_object() && k.params.get("mating").is_none(), "{}", k.params);
+    tick(&mut h, "Mating Surface");
+    let k = editing(&h);
+    assert!(k.mating && !k.face && k.params.get("face_plate").is_none(), "{}", k.params);
+    let p = sent(&h);
+    assert!(p["mating"].is_object() && p.get("face_plate").is_none(), "{p}");
+    // Unticked: neither, and OK takes the Mating Surface off.
+    tick(&mut h, "Mating Surface");
+    let k = editing(&h);
+    assert!(!k.mating && !k.face && k.params.get("face_plate").is_none(), "{}", k.params);
+    assert_eq!(sent(&h).get("mating"), Some(&Value::Null));
+}
+
+/// With the Mating Surface shown, the dialog has its hole fields (Hole Ø, Slot c-c, Slot
+/// Direction, the hole chamfers) and not the plate's; a value typed there is the Mating
+/// Surface's, not the end plate's. End Plate in the segment goes back to the plate's fields.
+#[test]
+fn end_plate_mating_segment_shows_mating_fields() {
+    let mut h = editor();
+    let plate = ["Thickness", "Corner Chamfer", "Top Chamfer", "Bottom Chamfer", "Bolts", "Hole Edge Limit"];
+    let holes = ["Hole Ø", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
+    assert!(h.widget("Hole Ø").is_none() && h.widget("Bolts").is_some());
+    tick(&mut h, "Mating Surface");
+    for label in holes {
+        assert!(h.widget(label).is_some(), "{label} is shown");
+    }
+    for label in plate {
+        assert!(h.widget(label).is_none(), "{label} is the plate's");
+    }
+    h.step(&json!({"widget": "18 mm", "near": "Hole Ø"})).unwrap();
+    h.step(&json!({"key": "A", "ctrl": true})).unwrap();
+    h.step(&json!({"text": "22 mm"})).unwrap();
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames_after_preview(3);
+    let k = editing(&h);
+    assert_eq!(k.params["mating"]["hole"], "22 mm", "{}", k.params);
+    assert!(k.params["plate"].get("hole").is_none(), "the end plate keeps its bolt's clearance: {}", k.params);
+    // The segment's End Plate side: the plate's fields, the Mating Surface still ticked.
+    // "End Plate | Mating Surface" is wider than its column: the segment is a dropdown there.
+    click(&mut h, egui::accesskit::Role::ComboBox, "Mating Surface");
+    h.step(&json!({"widget": "End Plate"})).unwrap();
+    h.frames(3);
+    let k = editing(&h);
+    assert!(!k.mating && crate::dialogs_end_plate::mating_on(&k.params));
+    assert!(h.widget("Bolts").is_some() && h.widget("Hole Ø").is_none());
+}
+
+/// The Mating Faces line counts the inspect reply's kinds, their ends and the kinds in conflict;
+/// Showing names the kind shown and its ends, and Thickness is its wall (both walls of a tube).
+#[test]
+fn end_plate_mating_faces_line_counts_conflicts() {
+    let mut h = editor();
+    tick(&mut h, "Mating Surface");
+    let kind = |label: &str, ends: Value, thickness: f64, tube: bool, conflicts: u64| {
+        json!({"label": label, "ends": ends, "thickness": thickness, "tube": tube, "taper": false, "gap": 0.0, "outline": [], "lines": [],
+               "holes": [], "plate": [], "conflicts": conflicts})
+    };
+    let mut report = h.app.preview.report.clone().expect("the preview's reply");
+    report["mating"] = json!([
+        kind("UC 203×203×46 flange", json!([1, 3]), 11.0, false, 0),
+        kind("SHS 250×250×10 face", json!([2]), 10.0, true, 2),
+        kind("UB 457×191×67 web", json!([4]), 8.5, false, 1),
+    ]);
+    h.app.preview.report = Some(report);
+    h.frames(2);
+    assert!(h.widget("3 kinds · 4 ends · 2 in conflict").is_some(), "the Mating Faces line");
+    assert!(h.widget("EP-1.1, EP-1.3 · UC 203×203×46 flange").is_some(), "Showing the first kind");
+    assert!(h.widget("11 mm (from the member)").is_some(), "its wall");
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating_kind = 1;
+    }
+    h.frames(2);
+    assert!(h.widget("EP-1.2 · SHS 250×250×10 face").is_some(), "Showing the tube");
+    assert!(h.widget("2 walls × 10 mm (from the member)").is_some(), "both its walls");
+    // None of it on the End Plate side.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating = false;
+    }
+    h.frames(2);
+    assert!(h.widget("3 kinds · 4 ends · 2 in conflict").is_none());
 }
