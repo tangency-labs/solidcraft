@@ -8580,7 +8580,7 @@ fn a_detail_view_draws_its_region_cut_to_its_window_and_its_mark_on_the_parent()
 }
 
 /// A section view's cutting line is drawn on its parent (#26386): the line through its points, an arrow
-/// at each end pointing the arrows' way, and its letter past the first arrow, all on the parent's paper;
+/// at each end pointing the arrows' way, and its letter past each arrow, all on the parent's paper;
 /// the section's own label reads its letter twice about a dash.
 #[test]
 fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() {
@@ -8630,8 +8630,20 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
         let near = |want: Vec2| fill.iter().any(|p| (*p - want).len() < 1e-9);
         assert!(near(tip) && near(end + Vec2::new(0.0, side)) && near(end - Vec2::new(0.0, side)), "the arrow at {end:?}: {fill:?}");
     }
-    // Its letter past the first arrow's tip, on the arrows' way.
-    assert!(cut.items.iter().any(|i| matches!(i, Item::Text(_))), "with the letter");
+    // Its letter past each arrow's tip, on the arrows' way: one run apiece, and the pair stands
+    // exactly the cut's length apart, one letter at each end.
+    let letters: Vec<_> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(letters.len(), 2, "the letter at each arrow");
+    assert!(letters.iter().all(|text| text.text == "A"), "each run reads the letter");
+    let (a, b) = (letters[0].origin, letters[1].origin);
+    assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the

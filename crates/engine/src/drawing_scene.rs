@@ -1770,7 +1770,7 @@ struct DetailMark {
 }
 
 /// What a section view draws on its parent: its cutting line through the parent's plane, an arrow
-/// at each end pointing the arrows' way, and its letter past the first arrow (ISO 128-30).
+/// at each end pointing the arrows' way, and its letter past each arrow (ISO 128-30).
 #[derive(Clone, Debug, PartialEq)]
 struct SectionCut {
     parent: u64,
@@ -1786,7 +1786,7 @@ struct SectionCut {
 const MARK_DIRECTION: f64 = std::f64::consts::FRAC_PI_4;
 /// The gap between a detail's outline and its letter, in paper millimetres.
 const MARK_GAP_MM: f64 = 2.0;
-/// The gap between a section's cutting line's first arrow and its letter, past the arrow's tip, in
+/// The gap between a section's cutting line's arrows and their letters, past the arrows' tips, in
 /// paper millimetres.
 const CUT_GAP_MM: f64 = 2.0;
 
@@ -2152,7 +2152,7 @@ impl Assembly {
 
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
     /// through its points, an arrow at each end pointing the arrows' way (the side the section keeps
-    /// and sees), and its letter past the first arrow. Nothing is drawn while the parent isn't on the
+    /// and sees), and its letter past each arrow. Nothing is drawn while the parent isn't on the
     /// sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
@@ -2183,10 +2183,14 @@ impl Assembly {
         };
         items.extend(arrow(*first));
         items.extend(arrow(*last));
-        // The letter past the first arrow's tip, its middle a half its size further on, so its
-        // nearest corner meets the gap.
-        let anchor = *first + way * (crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM);
-        items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+        // The letter past each arrow's tip, its middle a half its size further on, so its
+        // nearest corner meets the gap: the cutting line's arrows carry the section's letter at
+        // both ends, as its own label reads the letter twice about a dash.
+        let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
+        for end in [*first, *last] {
+            let anchor = end + way * gap;
+            items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+        }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
         let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
     }
