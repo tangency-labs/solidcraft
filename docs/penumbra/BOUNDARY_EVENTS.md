@@ -627,3 +627,34 @@ crossing checks, and 184 refusals without authority. Radeon and Vulkan
 llvmpipe kept both coincident candidates in all 368 GPU packet probes.
 Neither real pair changes the authored scene or grants permission to
 skip ordinary material, topology and region-level validation.
+
+### Native-predicate admission reference and full-inventory staging
+
+`check_native_contact_pair.rs` links the renderer's native adaptive
+contact and winding predicates. It requires two previously oriented
+outward closed triangle shells and an exact, matched, opposite-winding
+CAD patch. It allows coincidences only at paired facets or at the exact
+vertices and edges of that patch. For each exposed connected component,
+an unshared point must classify outside the opposite shell. The checker
+refuses a translated or misoriented mate, missing facet authority,
+an unrelated touch, and even a fully contained component that does not
+cross the outer triangles. `run_check_native_contact_pair.py` runs seven
+synthetic controls against the compiled reference. This is diagnostic
+admission, not a way to turn off general separation checks.
+
+In a private staged copy of the complete Opus V geometry inventory, the
+two real certified patches passed 3,880 and 1,096 conservative candidate
+pair checks, with 184 and 34 opposite facet pairs respectively and two
+exterior components on each check. All 701 occurrences remained; 697
+had byte-identical retained geometry, and the original source was not
+written. The four replacement shells changed the inventory from
+799,032 to 799,618 triangles. Independent checks of their eight nearby
+external occurrence pairs found no new contacts; the same unrelated
+opaque pair already met in the baseline.
+
+This staged copy is geometry, not a render job. The owning occurrences
+and uniform authored material fields can be retained, but per-facet
+normal and optical ordinal data must be rebuilt by scene preparation.
+The native engine still needs to consume the certified seam during
+traversal and BSDF evaluation. No tile or 8K image has been qualified
+by this staging.
