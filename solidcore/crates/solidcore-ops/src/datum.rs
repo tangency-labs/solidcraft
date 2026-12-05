@@ -723,6 +723,34 @@ pub fn plane_at_angle(p: &Plane, axis: &Line, angle: f64) -> Result<Plane> {
     })
 }
 
+/// The plane that lies along a path at `origin`, where the path runs along `tangent`: it holds
+/// the tangent (its x axis), stands square to the plane the path turns in and faces out of the
+/// path's turn, or the way the one of `walls` (outward face normals at `origin`) it lies against
+/// faces ([`kd::plane_along_path`]). `direction_at(s)` is the path's direction `s` (0 to 1) of
+/// the way along it, or `None` where it has none.
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite; the datum refusals of
+/// [`kd::plane_along_path`] (a straight path, a tangent square to the path's plane).
+pub fn plane_along_path(
+    origin: Point,
+    tangent: Point,
+    walls: &[Point],
+    mut direction_at: impl FnMut(f64) -> Option<Point>,
+) -> Result<Plane> {
+    finite(&[origin, tangent])?;
+    finite(walls)?;
+    let walls: Vec<solidcore::Vec3> = walls.iter().map(|w| v(*w)).collect();
+    run("datum::plane_along_path", |_| {
+        Ok(oplane(kd::plane_along_path(
+            v(origin),
+            v(tangent),
+            &walls,
+            |s| direction_at(s).map(v),
+        )?))
+    })
+}
+
 /// The centroid of two or more points.
 ///
 /// # Errors

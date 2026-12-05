@@ -485,3 +485,110 @@ fn a_plane_through_a_point_keeps_its_base_frame() -> Result<()> {
     );
     Ok(())
 }
+
+// ---- a plane along a path ----------------------------------------------------------------
+
+/// The direction `s` of the way round the unit circle in XY from (1, 0, 0): anticlockwise about
+/// +Z, or clockwise.
+fn round(s: f64, anticlockwise: bool) -> Option<Vec3> {
+    let a = std::f64::consts::TAU * s;
+    Some(if anticlockwise {
+        v(-a.sin(), a.cos(), 0.0)
+    } else {
+        v(-a.sin(), -a.cos(), 0.0)
+    })
+}
+
+#[test]
+fn a_plane_along_a_circle_faces_out_whichever_way_round() {
+    let ccw = plane_along_path(X, Y, &[], |s| round(s, true)).expect("anticlockwise");
+    assert_close(ccw.normal, X, 1e-12);
+    assert_close(ccw.x, Y, 1e-12);
+    let cw = plane_along_path(X, -Y, &[], |s| round(s, false)).expect("clockwise");
+    assert_close(cw.normal, X, 1e-12);
+    assert_close(cw.x, -Y, 1e-12);
+    // A quarter of the way round, at (0, 1, 0), running along -X.
+    let quarter = plane_along_path(Y, -X, &[], |s| round(s, true)).expect("a quarter round");
+    assert_close(quarter.normal, Y, 1e-12);
+}
+
+#[test]
+fn a_plane_along_an_s_stands_square_to_the_plane_it_bends_in() {
+    // y = sin 2πx for x from 0 to 1 bends one way and then the other as much: at its middle
+    // (an inflection) the plane holds the tangent and stands square to XY.
+    let along = |s: f64| {
+        Some(v(
+            1.0,
+            std::f64::consts::TAU * (std::f64::consts::TAU * s).cos(),
+            0.0,
+        ))
+    };
+    let tangent = v(1.0, -std::f64::consts::TAU, 0.0);
+    let p = plane_along_path(v(0.5, 0.0, 0.0), tangent, &[], along).expect("an S has a plane");
+    assert!(
+        p.normal.z.abs() < 1e-12 && p.normal.dot(tangent).abs() < 1e-12,
+        "{p:?}"
+    );
+}
+
+#[test]
+fn a_straight_path_has_no_plane_to_lie_in() {
+    assert_refuses(
+        plane_along_path(ORIGIN, X, &[], |_| Some(X)),
+        DatumFailure::NoDirection,
+    );
+    assert_refuses(
+        plane_along_path(X, ORIGIN, &[], |s| round(s, true)),
+        DatumFailure::NoDirection,
+    );
+}
+
+#[test]
+fn a_tangent_square_to_the_paths_plane_is_refused() {
+    assert_refuses(
+        plane_along_path(X, Z, &[], |s| round(s, true)),
+        DatumFailure::LineSquareToPlane,
+    );
+}
+
+#[test]
+fn a_plane_along_a_holes_rim_faces_out_of_the_material() {
+    // The circle as a hole's rim: the hole's wall faces in, towards the axis (-X at (1, 0, 0)),
+    // so the plane lying against it faces in too. A wall at more than 60° to the plane's normal
+    // (the part's top face, Z, or one 70° off) is not the one it lies against.
+    let hole = plane_along_path(X, Y, &[Z, -X], |s| round(s, true)).expect("a hole's rim");
+    assert_close(hole.normal, -X, 1e-12);
+    let (s70, c70) = 70f64.to_radians().sin_cos();
+    let steep =
+        plane_along_path(X, Y, &[v(-c70, 0.0, s70)], |s| round(s, true)).expect("a wall far off");
+    assert_close(steep.normal, X, 1e-12);
+}
+
+/// The direction `s` of the way round a stadium (a 100 × 2 slot: straight sides along X at
+/// y = ±1, half circles of radius 1 at x = ±50) from (-50, -1, 0), anticlockwise about +Z, by
+/// length.
+fn stadium(s: f64) -> Option<Vec3> {
+    let pi = std::f64::consts::PI;
+    let l = s.clamp(0.0, 1.0) * (200.0 + 2.0 * pi);
+    let arc = |a: f64| v(-a.sin(), a.cos(), 0.0);
+    Some(if l < 100.0 {
+        X
+    } else if l < 100.0 + pi {
+        arc(l - 100.0 - pi / 2.0)
+    } else if l < 200.0 + pi {
+        -X
+    } else {
+        arc(l - 200.0 - pi + pi / 2.0)
+    })
+}
+
+#[test]
+fn a_plane_along_a_slot_faces_out_though_an_end_turns_within_one_step() {
+    // Each half circle (π long of 200 + 2π) turns half a turn within one of the first even
+    // steps, which reads no way round until the step is halved.
+    let ccw = plane_along_path(v(0.0, -1.0, 0.0), X, &[], stadium).expect("anticlockwise");
+    assert_close(ccw.normal, -Y, 1e-12);
+    let cw = plane_along_path(v(0.0, -1.0, 0.0), -X, &[], |s| stadium(1.0 - s).map(|d| -d))
+        .expect("clockwise");
+    assert_close(cw.normal, -Y, 1e-12);
+}

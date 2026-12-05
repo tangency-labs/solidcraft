@@ -837,18 +837,59 @@ fn plane_along_a_path_can_lie_along_it_and_touch_the_wall() {
 
 #[test]
 fn plane_along_a_chain_lies_against_the_back_wall_halfway_round() {
-    // The rounded box's rim as a chain: halfway round it is on the back edge, so a plane lying
-    // along it there is the back wall's plane, facing +Y (#26900).
+    // The rounded box's rim as a chain, from an end of the front edge: the front edge (30), a
+    // quarter circle (2.5π), a side (20), another quarter circle and half the back edge (15) on,
+    // (65 + 5π) of its 100 + 10π, is the back edge's middle. A plane lying along the rim there
+    // is the back wall's plane, facing +Y, out of the part, with its x axis along the edge
+    // (#26900).
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
-    run(
-        &mut s,
-        "construct.plane.along_path",
-        json!({"path": {"edge": [20, 0, 20]}, "t": 0.5, "chain": true, "orientation": "along", "name": "Back"}),
-    );
+    let pi = std::f64::consts::PI;
+    let t = (65.0 + 5.0 * pi) / (100.0 + 10.0 * pi);
+    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": t, "chain": true, "orientation": "along", "name": "Back"}));
     let p = plane(&s, "Back");
-    assert!(parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0 && on_plane(&p, Vec3::new(20.0, 30.0, 0.0)), "{p:?}");
+    assert!(near(p.origin, Vec3::new(20.0, 30.0, 20.0)) && parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0, "{p:?}");
+    assert!(parallel(p.x, Vec3::X), "{p:?}");
+}
+
+#[test]
+fn plane_along_a_holes_rim_faces_out_of_the_material() {
+    // A hole of radius 5 through the box at (20, 15): its top rim is a loop like a post's, but
+    // the part is outside it, so a plane lying along the rim touches the hole's wall facing in,
+    // towards the axis (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "profiles": [0], "distance": 20, "operation": "cut", "targets": ["Box"]}));
+    for (name, t) in [("Quarter", 0.25), ("Half", 0.5)] {
+        run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [25, 15, 20]}, "t": t, "orientation": "along", "name": name}));
+        let p = plane(&s, name);
+        let axis = Vec3::new(20.0, 15.0, 20.0);
+        let n = p.normal();
+        assert!(n.z.abs() < 1e-6 && ((axis - p.origin).dot(n) - 5.0).abs() < 1e-3, "{name}: {p:?}");
+    }
+}
+
+#[test]
+fn plane_along_a_hollow_round_faces_out_of_the_material_alone_or_in_its_chain() {
+    // The U's notch corner at (40, 15), rounded (radius 4) about (36, 19) in the notch: picked
+    // alone, the round turns towards the notch, but the plane along it still lies against the
+    // round and faces out of the part, into the notch, as it does in the whole rim's chain.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40], [40, 40], [40, 15], [20, 15], [20, 40], [0, 40], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "U", "profiles": [0], "distance": 20, "body_name": "U"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 4}));
+    let h = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let middle = Vec3::new(36.0 + h, 19.0 - h, 20.0);
+    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [middle.x, middle.y, 20]}, "t": 0.5, "orientation": "along", "name": "Round"}));
+    let p = plane(&s, "Round");
+    let into_notch = Vec3::new(-1.0, 1.0, 0.0);
+    assert!(near(p.origin, middle) && parallel(p.normal(), into_notch) && p.normal().dot(into_notch) > 0.0, "{p:?}");
 }
 
 #[test]
@@ -871,9 +912,9 @@ fn plane_along_an_s_curve_lies_in_its_plane() {
 #[test]
 fn plane_along_a_loop_faces_out_on_a_hollow_stretch_too() {
     // A U, 60 × 40 with a notch 20 wide and 25 deep, all its upright edges rounded (radius 4), so
-    // its top rim is one closed chain. On the notch's floor the rim runs closer to the U's middle
-    // than its ends do, and the plane along it there still faces out of the U, into the notch
-    // (+Y), not into the part (#26900). The chain starts on the picked edge (the floor, 20 - 2 × 4
+    // its top rim is one closed chain. The notch's floor is a hollow stretch of the rim, closer
+    // to the U's middle than its ends, and the plane along it there faces out of the U, into the
+    // notch (+Y), not into the part (#26900). The chain starts on the picked edge (the floor, 20 - 2 × 4
     // long), so the floor's middle is at 6 of the rim's 186 + 16π.
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));

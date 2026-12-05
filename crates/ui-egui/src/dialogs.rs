@@ -430,7 +430,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 sketch: Option<u64>,
                 /// An edge path brings the edges that continue it tangentially (#26900).
                 chain: bool,
-                /// The plane lies along the path, facing out from it, instead of across it.
+                /// The plane lies along the path, against the wall at a body's edge, instead of
+                /// across it.
                 lie_along: bool,
             },
             /// Split a body by a plane, a sketch line or a face. With a face: what of the tool body
