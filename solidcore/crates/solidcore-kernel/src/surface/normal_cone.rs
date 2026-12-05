@@ -1266,6 +1266,67 @@ mod tests {
         assert!(torus.normal_cone_in_ball(Point3::ZERO, 0.1).is_none());
     }
 
+    /// A generator whose tangent has a part around the axis: the line `(1, s, s)`, `s` in
+    /// `[-1, 1]`, revolved about z is the hyperboloid of one sheet `x^2 + y^2 - z^2 = 1`, its
+    /// normal along `(x, y, -z)`. Its exact normal lines at points inside a ball lie in the
+    /// ball's cone, and the cone is no idle bound.
+    #[test]
+    fn a_skew_line_s_hyperboloid_has_the_normals_in_its_ball_in_its_cone() {
+        let k = Kernel::default();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1.0, -1.0, -1.0),
+            Point3::new(1.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let rev = {
+            use crate::surface::surf_of_revolution::SurfOfRevolution;
+            SurfOfRevolution::create_canonical(&k, Curve::from(line), Point3::ZERO, Vec3::Z, false)
+                .unwrap()
+        };
+        let hyperboloid = Surface::from(rev);
+        assert!(matches!(
+            hyperboloid.kind(),
+            SurfaceKind::SurfOfRevolution(_)
+        ));
+        // the line's point at `s` turned by `u` about z, and the normal there
+        let point = |u: f64, s: f64| {
+            let (c, n) = (det::cos(u), det::sin(u));
+            let p = Vec3::new(c - s * n, n + s * c, s);
+            (p, Vec3::new(p.x, p.y, -p.z))
+        };
+        let radius = 0.05;
+        for [u0, s0] in [[0.7, 0.4], [2.0, -0.6], [0.0, 0.0]] {
+            let (m, _) = point(u0, s0);
+            let held = hyperboloid
+                .normal_cone_in_ball(m, radius)
+                .unwrap_or_else(|| panic!("no cone at ({u0}, {s0})"));
+            let mut widest = 0.0_f64;
+            let mut inside = 0;
+            for i in -40..=40 {
+                for j in -40..=40 {
+                    let (p, n) = point(u0 + 0.002 * f64::from(i), s0 + 0.002 * f64::from(j));
+                    if (p - m).length() > radius {
+                        continue;
+                    }
+                    inside += 1;
+                    let off = line_angle(held.axis, n);
+                    assert!(
+                        off <= held.half_angle,
+                        "({u0}, {s0}): {off} > {}",
+                        held.half_angle
+                    );
+                    widest = widest.max(off);
+                }
+            }
+            assert!(inside > 100, "{inside}");
+            assert!(
+                widest > 0.2 * held.half_angle,
+                "({u0}, {s0}): {widest} {held:?}"
+            );
+        }
+    }
+
     /// A plane through a unit sphere at the height `h` crosses it at `acos h`: the
     /// circle's reach is the tolerance over `sqrt(1 - h^2)`, enclosed from above and
     /// within a few per cent. A plane 1e-9 inside the sphere's top is tangent to it as
