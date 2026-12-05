@@ -177,7 +177,7 @@ fn icon_colours(
 }
 
 #[test]
-fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
+fn a_sketchs_icon_shows_its_state_in_both_histories_and_the_browser() {
     let mut h = sketch_states_design();
     let st = h.app.session.model.state();
     let report = |name: &str| st.sketches.iter().find(|s| s.name == name).map(|s| s.report.clone()).unwrap();
@@ -186,21 +186,19 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
     assert!(!report("Reach").ok(), "{:?}", report("Reach"));
     let states = crate::sketch_state::SketchStates::of(&h.app);
     let t = solidcraft_theme::Tokens::get();
-    let want = [("Guide", t.sketch), ("Fixed", t.sketch_fixed), ("Reach", t.error)];
+    let want = [("Guide", None), ("Fixed", None), ("Reach", Some(t.error))];
     for (name, colour) in want {
         let id = h.app.session.doc.find_feature(name).unwrap().id;
-        assert_eq!(states.get(id).and_then(|s| s.ink(&t)), Some(colour), "{name}");
+        assert_eq!(states.get(id).and_then(|s| s.ink(&t)), colour, "{name}");
     }
     // Bottom History (20-point icons in 28-point chips) and the browser's Sketches folder
     // (16-point icons beside 15-point eyes).
     h.app.tree.expanded.insert("c0/sketches".into());
     let (shapes, textures) = fresh_frame(&mut h);
-    for (name, colour) in want {
-        let chip = crate::scenario::handle_at(&format!("timeline:{name}")).unwrap();
-        assert_eq!(icon_colours(&shapes, &textures, chip, 19.0..=21.0), vec![colour.to_array()], "{name}: History strip");
-        let row = crate::scenario::handle_at(&format!("row:{name}")).unwrap();
-        assert_eq!(icon_colours(&shapes, &textures, row, 15.5..=16.5), vec![colour.to_array()], "{name}: browser");
-    }
+    let chips = want.map(|(name, _)| icon_colours(&shapes, &textures, crate::scenario::handle_at(&format!("timeline:{name}")).unwrap(), 19.0..=21.0));
+    assert_states(&chips, t.error, "History strip");
+    let rows = want.map(|(name, _)| icon_colours(&shapes, &textures, crate::scenario::handle_at(&format!("row:{name}")).unwrap(), 15.5..=16.5));
+    assert_states(&rows, t.error, "browser");
     let extrude_free = icon_colours(&shapes, &textures, crate::scenario::handle_at("row:Origin").unwrap(), 15.5..=16.5);
     assert!(extrude_free.len() > 1, "other rows keep their artwork");
     // The left History, in either width.
@@ -208,10 +206,9 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
     for names in [false, true] {
         h.app.preferences.timeline_left_width = if names { 260.0 } else { 56.0 };
         let (shapes, textures) = fresh_frame(&mut h);
-        for (name, colour) in want {
-            let chip = crate::scenario::handle_at(&format!("timeline:{name}")).unwrap();
-            assert_eq!(icon_colours(&shapes, &textures, chip, 14.0..=20.0), vec![colour.to_array()], "{name}: left History, names {names}");
-        }
+        let chips =
+            want.map(|(name, _)| icon_colours(&shapes, &textures, crate::scenario::handle_at(&format!("timeline:{name}")).unwrap(), 14.0..=20.0));
+        assert_states(&chips, t.error, &format!("left History, names {names}"));
     }
     // Preference off: every sketch's icon is its artwork again, as before.
     h.app.preferences.sketch_state_icons = false;
@@ -231,22 +228,32 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
     }
 }
 
-/// With the History docked in the browser, a sketch's row in its History folder takes the state's
-/// colour and names the state in its tooltip, as the sketch's Sketches folder row does (#22185).
+/// The under constrained, fully constrained and conflicting sketch's icons, in that order: the
+/// first two keep different artwork, the conflict is inked whole.
+fn assert_states(icons: &[Vec<[u8; 4]>; 3], error: egui::Color32, place: &str) {
+    let [under, full, conflict] = icons;
+    assert!(under.len() > 1 && full.len() > 1, "{place}: the sketch artwork, not one ink: {icons:?}");
+    assert_ne!(under, full, "{place}: free and fixed points differ");
+    assert_eq!(conflict, &vec![error.to_array()], "{place}: a conflict is red");
+}
+
+/// With the History docked in the browser, a sketch's row in its History folder shows the state on
+/// its icon and names it in its tooltip, as the sketch's Sketches folder row does (#22185).
 #[test]
-fn a_sketchs_row_in_the_browsers_history_folder_takes_its_states_colour() {
+fn a_sketchs_row_in_the_browsers_history_folder_shows_its_state() {
     let mut h = sketch_states_design();
     h.app.run("view.history_layout", json!({"dock": "browser"})).unwrap();
     assert!(h.app.preferences.history_in_browser);
     h.app.tree.expanded.insert("c0/features".into());
     let t = solidcraft_theme::Tokens::get();
-    let want = [("Guide", t.sketch), ("Fixed", t.sketch_fixed), ("Reach", t.error)];
+    let want = ["Guide", "Fixed", "Reach"];
     let row = |h: &crate::scenario::Harness, name: &str| format!("row:browser-feature:c0:{}", h.app.session.doc.find_feature(name).unwrap().id);
     let (shapes, textures) = fresh_frame(&mut h);
-    for (name, colour) in want {
+    let shown = want.map(|name| {
         let at = crate::scenario::handle_at(&row(&h, name)).unwrap_or_else(|| panic!("{name}: no History folder row"));
-        assert_eq!(icon_colours(&shapes, &textures, at, 15.5..=16.5), vec![colour.to_array()], "{name}: History folder");
-    }
+        icon_colours(&shapes, &textures, at, 15.5..=16.5)
+    });
+    assert_states(&shown, t.error, "History folder");
     let fixed = row(&h, "Fixed");
     h.step(&json!({"move": {"handle": fixed}})).unwrap();
     h.frames(60);
@@ -256,7 +263,7 @@ fn a_sketchs_row_in_the_browsers_history_folder_takes_its_states_colour() {
     h.app.preferences.sketch_state_icons = false;
     let (shapes, textures) = fresh_frame(&mut h);
     let icons: Vec<_> =
-        want.iter().map(|(name, _)| icon_colours(&shapes, &textures, crate::scenario::handle_at(&row(&h, name)).unwrap(), 15.5..=16.5)).collect();
+        want.iter().map(|name| icon_colours(&shapes, &textures, crate::scenario::handle_at(&row(&h, name)).unwrap(), 15.5..=16.5)).collect();
     assert!(icons.iter().all(|colours| colours.len() > 1), "the sketch artwork, not one ink: {icons:?}");
     assert!(icons.windows(2).all(|w| w[0] == w[1]), "every sketch's icon alike");
 }

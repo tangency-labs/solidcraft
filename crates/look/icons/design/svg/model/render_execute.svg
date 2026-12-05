@@ -7,6 +7,6 @@
   </g>
   <path d="M9 12L45 12A5 5 0 0 1 50 17L50 43A5 5 0 0 1 45 48L9 48A5 5 0 0 1 4 43L4 17A5 5 0 0 1 9 12Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="47.5" cy="47.5" r="14" fill="#ffffff"/>
-  <circle cx="47.5" cy="47.5" r="12" fill="#236ead"/>
+  <circle cx="47.5" cy="47.5" r="12" fill="#13854f"/>
   <path d="M43.9 41.7L53.3 47.5L43.9 53.3Z" fill="#ffffff" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

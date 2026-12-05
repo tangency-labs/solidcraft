@@ -4,7 +4,7 @@
   <path d="M15 43L32.3 53L32.3 19L49.6 9" fill="none" stroke="#ffffff" stroke-width="8.4" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M15 43L32.3 53L32.3 19L49.6 9" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="15" cy="43" r="5.8" fill="#ffffff"/>
-  <circle cx="15" cy="43" r="3.4" fill="#236ead"/>
+  <circle cx="15" cy="43" r="3.4" fill="#c66a00"/>
   <circle cx="49.6" cy="9" r="5.8" fill="#ffffff"/>
-  <circle cx="49.6" cy="9" r="3.4" fill="#236ead"/>
+  <circle cx="49.6" cy="9" r="3.4" fill="#c66a00"/>
 </svg>

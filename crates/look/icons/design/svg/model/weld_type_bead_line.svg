@@ -2,6 +2,6 @@
   <title>Weld type: bead along a line</title>
   <path d="M6 36L58 36L58 50L6 50Z" fill="#b8c3cf"/>
   <path d="M6 36L58 36L58 50L6 50Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M14 36Q32 12 50 36Z" fill="#328bd3"/>
+  <path d="M14 36Q32 12 50 36Z" fill="#ee8b1a"/>
   <path d="M14 36Q32 12 50 36Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

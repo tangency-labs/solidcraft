@@ -11,6 +11,6 @@
   <path d="M26 20.28A6 3.46 0 1 0 38 20.28A6 3.46 0 1 0 26 20.28Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 7.28L32 22.28" fill="none" stroke="#ffffff" stroke-width="6.45" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 29.28L28 21.28L36 21.28Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 7.28L32 22.28" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 29.28L28 21.28L36 21.28Z" fill="#236ead"/>
+  <path d="M32 7.28L32 22.28" fill="none" stroke="#c66a00" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 29.28L28 21.28L36 21.28Z" fill="#c66a00"/>
 </svg>

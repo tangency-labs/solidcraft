@@ -15,6 +15,6 @@
   <path d="M20.81 15.02L35.47 23.49L35.47 40.42" fill="none" stroke="#ffffff" stroke-width="6.45" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M20.81 15.02L35.47 23.49L35.47 40.42" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="48.14" cy="47.72" r="11" fill="#ffffff"/>
-  <circle cx="48.14" cy="47.72" r="9.5" fill="#236ead"/>
+  <circle cx="48.14" cy="47.72" r="9.5" fill="#13854f"/>
   <path d="M43.64 47.72L52.64 47.72M48.14 43.22L48.14 52.22" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

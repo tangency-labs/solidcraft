@@ -11,10 +11,10 @@ old screenshots, proposals, authoring experiments or any remembered chat instruc
 | Category | Shape language | Finished references |
 | --- | --- | --- |
 | Solid / modelling feature | One substantial isometric volume; grey reference geometry, blue change/result | `model/box.svg`, `extrude.svg`, `hole.svg`, `rib.svg`, `contact_sets.svg` |
-| Construction / analysis | Sparse grey references and one blue result; guides explain the construction | `axis_two_planes.svg`, `axis_normal_to_face.svg`, `point_three_planes.svg`, `plane_midplane.svg` |
+| Construction / analysis | Sparse grey references and one violet (construction) or blue (analysis) result; guides explain the construction | `axis_two_planes.svg`, `axis_normal_to_face.svg`, `point_three_planes.svg`, `plane_midplane.svg` |
 | Sketch / constraints | Flat analytic geometry; green Sketch strokes, red constraints, grey guides and sparse round points | `rect.svg`, `circle.svg`, `polygon_circumscribed.svg`, `slot.svg`, `sketch_fillet.svg`, `c_parallel.svg` |
 | Documents / utilities | Compact, substantial objects; grey fill and dark outline, restrained blue cue | `delete.svg`, `copy.svg`, `paste.svg`, `library.svg`, `new.svg` |
-| Application bar / navigation | Simple monochrome `currentColor`, no filled modelling faces | `flat/save.svg`, `undo.svg`, `orbit.svg`, `fit.svg` |
+| Application bar / navigation | Simple `currentColor` line art with the decisive part in a function cue, no filled modelling faces | `flat/save.svg`, `undo.svg`, `orbit.svg`, `fit.svg` |
 | Workspace | A simple recognisable mark with the existing workspace weight | `workspace/ws_design.svg`, `ws_animate.svg` |
 
 Unqualified references in the table are in `design/svg/model/`. A folder name is a
@@ -111,12 +111,40 @@ A role with `use = "active-3"` follows that stroke automatically.
 | Mesh-specific actions | Yellow | Mesh aliases |
 | Future Form workspace | Purple | Form aliases |
 
-Passive faces, outlines, reference guides, knockouts and monochrome navigation stay
-in their original roles. Non-blue dotted or dashed reference lines use **Guides**.
+### Function cues
+
+Blue (or the workspace accent) is the result geometry. Colour the one part that tells
+the command apart from its neighbours with a cue role; the rest of the drawing stays.
+
+| Cue | Roles | Source 1 / 2 / 3 | Use |
+| --- | --- | --- | --- |
+| Orange | `cue-orange-1..3` | #ffdcae / #ee8b1a / #c66a00 | Movement and direction arrows, edge changes, welds, dimensions, Sketch defining points |
+| Green | `cue-green-1..3` | #b8ecd0 / #22a96b / #13854f | Added or new material, create/add badges, run |
+| Red | `cue-red-1..3` | #ffc6c0 / #df4b40 / #bb2f26 | Removed material, cuts, trims, clashes, stop |
+| Violet | `cue-violet-1..3` | #e4d0f8 / #9d5bd3 / #7c3db3 | Reference geometry: planes, axes, paths, mirror lines, construction points |
+
+Shades 1/2/3 follow the active ramp (pale face, medium face, stroke). Dashed and dotted
+cue strokes keep their colour. Red and green never carry a meaning alone: the shape must
+still tell the commands apart. An axis triad uses red, green and blue for X, Y and Z.
+
+The workspace colour stays primary: an accented icon keeps visible parts in its own
+ramp and cues only the rest. Surface keeps orange cue faces in its ramp and draws the
+orange cue stroke (arrow heads) blue; Mesh draws orange cues yellow; Sketch
+construction, whose strokes are orange, draws them blue; the constraint ramp (also the
+danger tint) draws orange, green and violet red.
+
+In flat controls, `currentColor` stays the line art. Painters that ink a flat control
+(application bar, navigation bar, hover) ink only that line art and keep the cue; a
+theme that sets its own cue colours keeps them one colour. Window chrome (chevrons,
+disclosure, close, plus, stop, send, window markers), brand marks and the assistant
+and shield badges carry no cue.
+
+Passive faces, outlines, reference guides, knockouts and line art stay
+in their original roles unless they are the decisive part. Non-blue dotted or dashed reference lines use **Guides**.
 Strokes using an active blue source role retain their semantic accent, including
 blue dotted result boundaries and their aliases. A wider knockout beneath such a
 line erases earlier artwork. Draw manual reference dashes and dots with GUIDE.
-Construct planes/axes/points remain blue. The active workspace never
+Construct planes/axes/points are violet reference cues. The active workspace never
 recolours shared tools. Accent ramp entries match the corresponding blue entry's
 perceptual lightness (OKLab L) in both themes; retain each accent's hue.
 Colour-vision variants may adjust that lightness to keep measured meanings apart;

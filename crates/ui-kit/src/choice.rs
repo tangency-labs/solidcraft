@@ -189,7 +189,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
             vec2(galley.size().x, segment.height()),
         );
         if let Some(icon) = icons.get(index) {
-            crate::icons::paint_ink(
+            crate::icons::paint_option(
                 ui.painter(),
                 egui::Rect::from_center_size(
                     egui::pos2(text_rect.left() - t.space_6 - t.space_14 / 2.0, segment.center().y),
@@ -338,7 +338,7 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
         let icon_rect = egui::Rect::from_center_size(segment.center(), vec2(side, side));
         if catalog {
             let icon_rect = egui::Rect::from_center_size(segment.center(), vec2(t.space_14, t.space_14));
-            crate::icons::paint_ink(ui.painter(), icon_rect, option.icon, if on { accent.ink } else { t.form_dim });
+            crate::icons::paint_option(ui.painter(), icon_rect, option.icon, if on { accent.ink } else { t.form_dim });
         } else {
             crate::icons::paint_icon(ui.painter(), icon_rect, option.icon, f32::from(t.icon.a()) / 255.0);
         }

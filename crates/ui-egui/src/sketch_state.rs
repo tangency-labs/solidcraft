@@ -1,8 +1,8 @@
 //! A sketch's solve state on its rows (#7245): the History strip, the left History and the
-//! browser's Sketches folder draw the sketch icon in the colour the sketch's own curves take in
-//! that state (under constrained: `sketch`; fully constrained: `sketch_fixed`; constraints
-//! conflict: `error`), and the row's tooltip names the state. An empty sketch keeps its icon as
-//! it is.
+//! browser's Sketches folder show the state on the sketch icon (under constrained: orange
+//! defining points; fully constrained: points in the line colour; constraints conflict: the whole
+//! icon in `error`), and the row's tooltip names the state. An empty sketch keeps its icon as it
+//! is.
 //!
 //! The states come from the solves the model already holds ([`SolvedSketch::report`]): the
 //! History reads them in one pass per frame, the browser when it re-indexes an evaluated model.
@@ -44,16 +44,18 @@ impl SketchState {
         }
     }
 
-    /// The icon's colour: the one the sketch's curves take in this state. The conflict colour is
-    /// the error red (the `sketch_conflict` token of #7244, once it lands, is the one to use).
-    /// None for an empty sketch: its icon is drawn as usual.
+    /// The one colour the whole icon is inked in: the error red for a conflict (the
+    /// `sketch_conflict` token of #7244, once it lands, is the one to use). None otherwise: the
+    /// icon keeps its artwork.
     pub(crate) fn ink(self, t: &Tokens) -> Option<Color32> {
-        match self {
-            SketchState::Empty => None,
-            SketchState::Under(_) => Some(t.sketch),
-            SketchState::Full => Some(t.sketch_fixed),
-            SketchState::Conflict => Some(t.error),
-        }
+        (self == SketchState::Conflict).then_some(t.error)
+    }
+
+    /// The artwork for a sketch drawn with `icon` in this state: a fully constrained sketch has
+    /// its defining points in the line colour (`sketch_full`) instead of the orange of points that
+    /// can still move.
+    pub(crate) fn icon(self, icon: &'static str) -> &'static str {
+        if self == SketchState::Full && icon == "sketch" { "sketch_full" } else { icon }
     }
 
     /// The state in words, for the row's tooltip.
@@ -97,10 +99,13 @@ mod tests {
     fn states_ink_their_icons_in_the_sketch_colours_and_name_themselves() {
         crate::i18n::install();
         for t in [Tokens::light(), Tokens::dark()] {
-            assert_eq!(SketchState::Under(3).ink(&t), Some(t.sketch));
-            assert_eq!(SketchState::Full.ink(&t), Some(t.sketch_fixed));
+            assert_eq!(SketchState::Under(3).ink(&t), None);
+            assert_eq!(SketchState::Full.ink(&t), None);
             assert_eq!(SketchState::Conflict.ink(&t), Some(t.error));
             assert_eq!(SketchState::Empty.ink(&t), None);
+            assert_eq!(SketchState::Full.icon("sketch"), "sketch_full");
+            assert_eq!(SketchState::Under(2).icon("sketch"), "sketch");
+            assert_eq!(SketchState::Full.icon("sketch3d"), "sketch3d");
         }
         assert_eq!(SketchState::Under(1).text(), "Under constrained (1 degree of freedom)");
         assert_eq!(SketchState::Under(4).text(), "Under constrained (4 degrees of freedom)");
