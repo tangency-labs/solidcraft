@@ -10729,11 +10729,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let notice = app.viewport.window.unwrap_or(rect);
     let overlay_rect = crate::shell::bottom_readout_rect(app, notice);
     let mut legends = Vec::new();
+    // The room the corner legends leave in the lower left, where a lower-left selection length goes.
+    let mut legend_free = overlay_rect;
     if !card {
         let (free, placed) = crate::viewport_details::legacy_legends(app, ui, overlay_rect);
         legends.extend(placed);
+        legend_free = free;
         placement_note(app, &painter, overlay_rect);
-        legends.extend(crate::selection_length::paint(app, &painter, free));
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
     }
 
@@ -11670,6 +11672,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::operations::show(app, ui, overlay_rect);
     }
     let readout = if card { None } else { quick_measure_readout(app, ui, overlay_rect) };
+    // The selected edges' length in its corner, clear of the quick measurement, the frame rate,
+    // the operations, the legends, the navigation bar and the panels (#6560).
+    if !card {
+        let mut taken = crate::shell::covered_rects(app);
+        if let Some(layout) = &app.viewport.layout {
+            taken.extend([layout.navigation, layout.axis_view]);
+        }
+        taken.extend(app.operations.rect);
+        taken.extend(readout);
+        taken.extend(app.frame_rate.rect);
+        taken.extend(legends.iter().copied());
+        let view = crate::shell::content_rect(app, overlay_rect);
+        legends.extend(crate::selection_length::show(app, ui, legend_free, view, &taken));
+    }
     let mut toasts = if card { Vec::new() } else { transient_messages(app, ui, notice, readout) };
     toasts.extend(app.operations.rect.filter(|_| !card));
     // The scale bar in the opposite corner, clear of all of the above (#375).

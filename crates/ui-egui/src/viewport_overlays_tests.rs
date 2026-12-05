@@ -3387,7 +3387,7 @@ fn edge_between(h: &Harness, a: Vec3, b: Vec3) -> Sel {
 }
 
 #[test]
-fn selected_edges_show_their_length_at_the_bottom_left() {
+fn selected_edges_show_their_length_and_total() {
     // #6560: an edge's length without opening Measure.
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -3419,7 +3419,8 @@ fn selected_edges_show_their_length_at_the_bottom_left() {
     h.app.session.selection = vec![x.clone(), face];
     assert_eq!(crate::selection_length::text(&h.app), None);
 
-    // With an analysis legend up in the corner, the readout sits above it.
+    // Placed in the lower left, with an analysis legend up in that corner, the readout sits above it.
+    h.call("ui.prefs", json!({"selection_length_corner":"bottom_left"}));
     h.call("ui.prefs", json!({"viewport_analysis_status":false}));
     h.app.run("inspect.draft", json!({})).unwrap();
     h.app.session.selection = vec![x];
@@ -3460,7 +3461,7 @@ fn the_selection_length_keeps_one_height_whatever_the_selection() {
     let x = edge_between(&h, Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0));
     let y = edge_between(&h, Vec3::ZERO, Vec3::new(0.0, 30.0, 0.0));
     let mut near = false;
-    for width in [1600.0, 1280.0, 1100.0, 900.0, 700.0] {
+    for width in (520..=1600).step_by(20).map(|w| w as f32) {
         h.call("ui.resize", json!({"width": width, "height": 720}));
         h.app.session.selection = vec![x.clone()];
         h.frame();
@@ -3471,9 +3472,98 @@ fn the_selection_length_keeps_one_height_whatever_the_selection() {
         let nav = h.app.viewport.layout.as_ref().unwrap().navigation;
         assert_eq!(one.top(), two.top(), "{width}: one edge {one:?}, two edges {two:?}, navigation bar {nav:?}");
         assert!(!one.intersects(nav) && !two.intersects(nav), "{width}: {one:?} or {two:?} on the navigation bar {nav:?}");
-        near |= nav.is_positive() && one.right() < nav.left() && nav.left() < two.right() + 4.0;
+        // A width where the bar is beside one edge's readout but under two edges' is where a readout
+        // placed by its own text would jump.
+        let columns = |r: egui::Rect| nav.is_positive() && nav.left() < r.right() + 4.0 && r.left() - 4.0 < nav.right();
+        near |= columns(two) && !columns(one);
     }
-    assert!(near, "no width put the navigation bar between the end of one edge's readout and two edges'");
+    assert!(near, "no width put the navigation bar beside one edge's readout and under two edges'");
+}
+
+#[test]
+fn the_selection_length_sits_lower_right_by_default_clear_of_its_neighbours() {
+    // #6560 review: lower right by default, only while edges are selected, stacked clear of the
+    // quick measurement, the frame rate and the navigation bar.
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    assert_eq!(h.app.preferences.selection_length_corner, crate::prefs::SelectionLengthCorner::BottomRight);
+    let x = edge_between(&h, Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0));
+    let y = edge_between(&h, Vec3::ZERO, Vec3::new(0.0, 30.0, 0.0));
+    h.app.session.selection = Vec::new();
+    h.frame();
+    assert!(crate::scenario::rect_of("viewport:selection_length").is_none(), "nothing selected, nothing shown");
+    h.app.session.selection = vec![x.clone(), y.clone()];
+    h.frame();
+    let view = h.app.viewport.layout.as_ref().unwrap().viewport;
+    let readout = crate::scenario::rect_of("viewport:selection_length").unwrap();
+    assert!(view.contains_rect(readout), "{readout:?} in {view:?}");
+    assert!(readout.center().x > view.center().x && readout.center().y > view.center().y, "lower right: {readout:?} in {view:?}");
+    // Quick measurement and the frame rate in the same corner: the readout stacks clear of both.
+    h.call("ui.prefs", json!({"quick_measure": true, "show_frame_rate": true}));
+    // The quick measurement is worked out off the window thread: wait for it to be drawn.
+    for _ in 0..300 {
+        h.frames(1);
+        if crate::scenario::rect_of("measure:quick").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.frames(1);
+    let readout = crate::scenario::rect_of("viewport:selection_length").unwrap();
+    let nav = h.app.viewport.layout.as_ref().unwrap().navigation;
+    let mut neighbours = vec![("the navigation bar", nav)];
+    neighbours.extend(crate::scenario::rect_of("measure:quick").map(|r| ("the quick measurement", r)));
+    neighbours.extend(crate::scenario::rect_of("viewport:frame_rate").map(|r| ("the frame rate", r)));
+    assert!(neighbours.len() == 3, "the quick measurement and the frame rate are shown: {neighbours:?}");
+    for (name, r) in neighbours {
+        assert!(!readout.intersects(r), "{readout:?} overlaps {name} {r:?}");
+    }
+    assert!(view.contains_rect(readout), "{readout:?} in {view:?}");
+    // A face shows nothing, whatever else is selected.
+    let body = h.app.session.world_state().unwrap().bodies.first().unwrap().name.clone();
+    h.app.session.selection = vec![x, Sel::Face { body, index: 0, point: Vec3::new(20.0, 15.0, 0.0) }];
+    h.frame();
+    assert!(crate::scenario::rect_of("viewport:selection_length").is_none(), "a face has no length to show");
+}
+
+#[test]
+fn the_selection_length_corner_is_a_preference() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.session.selection = vec![edge_between(&h, Vec3::ZERO, Vec3::new(40.0, 0.0, 0.0))];
+    for (corner, right, bottom) in
+        [("bottom_right", true, true), ("bottom_left", false, true), ("top_left", false, false), ("top_right", true, false)]
+    {
+        h.call("ui.prefs", json!({"selection_length_corner": corner}));
+        h.frames(2);
+        let view = h.app.viewport.layout.as_ref().unwrap().viewport;
+        let layout = h.app.viewport.layout.as_ref().unwrap();
+        let readout = crate::scenario::rect_of("viewport:selection_length").unwrap();
+        assert!(view.contains_rect(readout), "{corner}: {readout:?} in {view:?}");
+        assert_eq!(
+            (readout.center().x > view.center().x, readout.center().y > view.center().y),
+            (right, bottom),
+            "{corner}: {readout:?} in {view:?}"
+        );
+        for (name, r) in [("the navigation bar", layout.navigation), ("the view cube", layout.axis_view)] {
+            assert!(!readout.intersects(r), "{corner}: {readout:?} overlaps {name} {r:?}");
+        }
+    }
+    // Off: no readout, as before #6560.
+    h.call("ui.prefs", json!({"selection_length_corner": "off"}));
+    h.frames(2);
+    assert!(crate::scenario::rect_of("viewport:selection_length").is_none(), "Off shows no readout");
+    // A corner this version doesn't know reads as the default; Defaults on the Graphics page restores it.
+    let read = crate::prefs::lenient(&json!({ "selection_length_corner": "middle" }));
+    assert_eq!(read.selection_length_corner, crate::prefs::SelectionLengthCorner::BottomRight);
+    // The setting is on the Graphics page.
+    h.call("ui.prefs", json!({"open": "Graphics"}));
+    h.frames(2);
+    assert!(crate::scenario::rect_of("prefs:selection_length_corner").is_some(), "the corner setting is on the Graphics page");
 }
 
 #[test]

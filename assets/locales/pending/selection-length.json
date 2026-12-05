@@ -1,34 +1,58 @@
 {
   "en": {
     "selection.length": "Length {length}",
-    "selection.length_total": "Length {length} ({count} edges)"
+    "selection.length_total": "Length {length} ({count} edges)",
+    "prefs.selection_length_corner": "Selection length",
+    "prefs.selection_length_corner_help": "The corner of the 3D view where the length of the selected edges shows",
+    "prefs.selection_length_corner.off": "Off"
   },
   "ar": {
     "selection.length": "الطول {length}",
-    "selection.length_total": "الطول {length} ({count} حواف)"
+    "selection.length_total": "الطول {length} ({count} حواف)",
+    "prefs.selection_length_corner": "طول التحديد",
+    "prefs.selection_length_corner_help": "زاوية العرض ثلاثي الأبعاد التي يظهر فيها طول الحواف المحددة",
+    "prefs.selection_length_corner.off": "إيقاف"
   },
   "de": {
     "selection.length": "Länge {length}",
-    "selection.length_total": "Länge {length} ({count} Kanten)"
+    "selection.length_total": "Länge {length} ({count} Kanten)",
+    "prefs.selection_length_corner": "Auswahllänge",
+    "prefs.selection_length_corner_help": "Die Ecke der 3D-Ansicht, in der die Länge der ausgewählten Kanten angezeigt wird",
+    "prefs.selection_length_corner.off": "Aus"
   },
   "he": {
     "selection.length": "אורך {length}",
-    "selection.length_total": "אורך {length} ({count} מקצועות)"
+    "selection.length_total": "אורך {length} ({count} מקצועות)",
+    "prefs.selection_length_corner": "אורך הבחירה",
+    "prefs.selection_length_corner_help": "הפינה בתצוגת התלת־ממד שבה מוצג אורך המקצועות שנבחרו",
+    "prefs.selection_length_corner.off": "כבוי"
   },
   "ja": {
     "selection.length": "長さ {length}",
-    "selection.length_total": "長さ {length}（エッジ {count} 本）"
+    "selection.length_total": "長さ {length}（エッジ {count} 本）",
+    "prefs.selection_length_corner": "選択した長さ",
+    "prefs.selection_length_corner_help": "選択したエッジの長さを表示する 3D ビューの隅",
+    "prefs.selection_length_corner.off": "オフ"
   },
   "ko": {
     "selection.length": "길이 {length}",
-    "selection.length_total": "길이 {length} (모서리 {count}개)"
+    "selection.length_total": "길이 {length} (모서리 {count}개)",
+    "prefs.selection_length_corner": "선택 길이",
+    "prefs.selection_length_corner_help": "선택한 모서리의 길이를 표시할 3D 뷰의 모서리",
+    "prefs.selection_length_corner.off": "끄기"
   },
   "vi": {
     "selection.length": "Chiều dài {length}",
-    "selection.length_total": "Chiều dài {length} ({count} cạnh)"
+    "selection.length_total": "Chiều dài {length} ({count} cạnh)",
+    "prefs.selection_length_corner": "Độ dài vùng chọn",
+    "prefs.selection_length_corner_help": "Góc của khung nhìn 3D nơi hiển thị độ dài các cạnh đã chọn",
+    "prefs.selection_length_corner.off": "Tắt"
   },
   "zh": {
     "selection.length": "长度 {length}",
-    "selection.length_total": "长度 {length}（{count} 条边）"
+    "selection.length_total": "长度 {length}（{count} 条边）",
+    "prefs.selection_length_corner": "选择长度",
+    "prefs.selection_length_corner_help": "在 3D 视图的哪个角显示所选边的长度",
+    "prefs.selection_length_corner.off": "关闭"
   }
 }

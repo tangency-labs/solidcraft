@@ -90,6 +90,8 @@ macro_rules! graphics_preferences {
             /// A section hatches each cut body its own way (the default), or every one alike, in the cap
             /// colour at 45 degrees, as before.
             section_hatch: SectionHatch = SectionHatch::ByPart, PAGE_GRAPHICS;
+            /// The corner of the 3D view where the length of the selected edges shows (#6560).
+            selection_length_corner: SelectionLengthCorner = SelectionLengthCorner::BottomRight, PAGE_GRAPHICS;
             /// Show the frame rate in the view's corner (the view then redraws every frame).
             show_frame_rate: bool = false, PAGE_GRAPHICS;
             /// A selected whole body draws its hidden edges dimmed through the model, as hovering one did

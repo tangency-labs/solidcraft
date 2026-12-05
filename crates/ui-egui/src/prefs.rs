@@ -820,6 +820,44 @@ pub enum Timeline2dUnsuppressMode {
     UnsuppressAll,
 }
 
+/// Which corner of the 3D view the selected edges' length sits in (Preferences › Graphics:
+/// "Selection length", #6560).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionLengthCorner {
+    /// Also what a corner this version doesn't know reads as (`lenient`).
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopLeft,
+    TopRight,
+    /// No readout, and nothing measured: how the view was before #6560.
+    Off,
+}
+
+impl SelectionLengthCorner {
+    pub const ALL: [Self; 5] = [Self::BottomRight, Self::BottomLeft, Self::TopLeft, Self::TopRight, Self::Off];
+
+    /// The corner's name in the catalogs, shared with the navigation bar's corners.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::BottomRight => "navbar.custom.anchor.bottom_right",
+            Self::BottomLeft => "navbar.custom.anchor.bottom_left",
+            Self::TopLeft => "navbar.custom.anchor.top_left",
+            Self::TopRight => "navbar.custom.anchor.top_right",
+            Self::Off => "prefs.selection_length_corner.off",
+        }
+    }
+
+    pub fn right(self) -> bool {
+        matches!(self, Self::BottomRight | Self::TopRight)
+    }
+
+    pub fn bottom(self) -> bool {
+        matches!(self, Self::BottomRight | Self::BottomLeft)
+    }
+}
+
 /// How a section hatches the faces it cuts (Preferences: "Section hatch").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -329,12 +329,26 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            // The corner the selected edges' length sits in (#6560).
+            let corners = crate::prefs::SelectionLengthCorner::ALL;
+            let corner_names: Vec<String> = corners.iter().map(|corner| solidcraft_ui_text::tr_by_id(corner.label_id()).to_string()).collect();
+            let corner_names: Vec<&str> = corner_names.iter().map(String::as_str).collect();
+            let corner_help = tr!(app, "prefs.selection_length_corner_help");
             ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
                 ui_kit::row(ui, app.tr_label("Joint symbols"), |ui| {
                     let styles = crate::joint_symbols::STYLES;
                     let mut selected = usize::from(app.preferences.joint_symbols).min(styles.len() - 1);
                     ui_kit::dropdown(ui, "pref_joint_symbols", &mut selected, &styles);
                     app.preferences.joint_symbols = selected as u8;
+                });
+                ui_kit::row(ui, tr!(app, "prefs.selection_length_corner"), |ui| {
+                    let mut selected = corners.iter().position(|corner| *corner == app.preferences.selection_length_corner).unwrap_or(0);
+                    let response =
+                        ui_kit::dropdown(ui, "pref_selection_length_corner", &mut selected, &corner_names).backing_on_hover_text(corner_help);
+                    crate::scenario::publish_target("prefs:selection_length_corner", response.rect);
+                    if let Some(corner) = corners.get(selected) {
+                        app.preferences.selection_length_corner = *corner;
+                    }
                 });
             });
             // Only badges tell moving joints from the rest.

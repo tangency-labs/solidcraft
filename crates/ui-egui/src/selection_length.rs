@@ -1,11 +1,12 @@
-//! The length of the selected edges, at the bottom left of the viewport (#6560): select one or
-//! more model edges or sketch curves and their length shows without opening Measure. A circle
-//! picked as the two kernel halves of its rim counts once.
+//! The length of the selected edges, in a corner of the viewport (#6560): select one or more
+//! model edges or sketch curves and their length shows without opening Measure. A circle picked
+//! as the two kernel halves of its rim counts once. The corner is a preference, lower right by
+//! default (Preferences › Graphics, "Selection length").
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use egui::{FontId, Painter, Rect, pos2, vec2};
+use egui::{FontId, Rect, RichText, pos2, vec2};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ModelState;
@@ -85,48 +86,95 @@ fn format_readout(app: &SolveApp, length: f64, count: usize) -> String {
     }
 }
 
-/// Paints the readout in the bottom left corner of `free`, the area the corner legends leave
-/// (see `viewport_details::legacy_legends`), placed as the next legend up would be. Not while a
-/// command dialog is open: Measure and the commands that take edges show their own values.
-/// Returns where it is drawn, so the scale bar keeps clear of it.
-pub(crate) fn paint(app: &SolveApp, painter: &Painter, free: Rect) -> Option<Rect> {
-    if app.dialog.is_some() || app.session.selection.is_empty() || app.session.selection.len() > MAX_ITEMS {
+/// Shows the readout in the corner the preferences choose (none when it is Off), built from the UI kit's viewport status
+/// container and theme tokens, like the corner legends. Only while every selected item is an edge
+/// or a sketch curve: other selections show nothing and don't place the model (a face lit during a
+/// joint drag must not place the world again). Not while a command dialog is open: Measure and the
+/// commands that take edges show their own values.
+///
+/// `legends` is the area the corner legends leave free (`viewport_details::legacy_legends`), where
+/// the lower-left readout goes; `view` is the 3D view, for the other corners; `taken` is what the
+/// readout keeps clear of (the navigation bar, the view cube, panels, the quick measurement, the
+/// frame rate, operations). Where it goes is judged on room for a long total, not on this text,
+/// so the readout keeps one place as edges are added to the selection. Returns where it is drawn.
+pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, legends: Rect, view: Rect, taken: &[Rect]) -> Option<Rect> {
+    let corner = app.preferences.selection_length_corner;
+    if corner == crate::prefs::SelectionLengthCorner::Off
+        || app.dialog.is_some()
+        || app.session.selection.is_empty()
+        || app.session.selection.len() > MAX_ITEMS
+    {
         return None;
     }
-    // Only edges and sketch curves have a length; anything else shows nothing, and the model
-    // isn't placed for it (a face lit during a joint drag must not place the world again).
     if !app.session.selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. })) {
         return None;
     }
     let id = egui::Id::unique("sc_selection_length");
     // A model that cannot be placed has nothing to measure.
     let Ok(state) = app.session.world_state() else { return None };
-    let cached = painter.ctx().data(|d| d.get_temp::<Cached>(id));
+    let cached = ui.ctx().data(|d| d.get_temp::<Cached>(id));
     let measured = match cached {
         Some(c) if c.selection == app.session.selection && Arc::ptr_eq(&c.state, &state) => c.measured,
         _ => {
             let measured = measure(app, &state, &app.session.selection);
-            painter.ctx().data_mut(|d| d.insert_temp(id, Cached { selection: app.session.selection.clone(), state, measured }));
+            ui.ctx().data_mut(|d| d.insert_temp(id, Cached { selection: app.session.selection.clone(), state, measured }));
             measured
         }
     };
     let (length, count) = measured?;
     let text = format_readout(app, length, count);
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text, FontId::proportional(t.font_body), t.text);
-    let size = galley.size() + vec2(16.0, 8.0);
-    let r = Rect::from_min_size(pos2(free.left() + t.space_12, free.bottom() - t.space_12 - size.y), size);
-    // Above the navigation bar where they meet, as in a narrow window or beside a panel. Whether
-    // they meet is judged on room for a long total, not on this text, so the readout keeps one
-    // height as edges are added to the selection.
-    let room = painter.layout_no_wrap(format_readout(app, 9999.999, 99), FontId::proportional(t.font_body), t.text).size().x + 16.0;
-    let band = Rect::from_min_size(r.min, vec2(r.width().max(room), r.height()));
-    let r = match app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && n.intersects(band.expand(4.0))) {
-        Some(nav) => r.translate(vec2(0.0, nav.top() - 6.0 - r.bottom())),
-        None => r,
+    let font = FontId::proportional(t.font_body);
+    let margin = t.space_8;
+    let width_of = |text: String| ui.fonts_mut(|f| f.layout_no_wrap(text, font.clone(), t.text).size());
+    let size = width_of(text.clone()) + vec2(2.0 * margin, 2.0 * margin);
+    let room = width_of(format_readout(app, 9999.999, 99)).x + 2.0 * margin;
+    let area = if corner == crate::prefs::SelectionLengthCorner::BottomLeft { legends } else { view };
+    if !area.is_finite() || !area.is_positive() {
+        return None;
+    }
+    let x = if corner.right() { area.right() - t.space_12 - size.x } else { area.left() + t.space_12 };
+    let y = if corner.bottom() { area.bottom() - t.space_12 - size.y } else { area.top() + t.space_12 };
+    let mut r = Rect::from_min_size(pos2(x, y), size);
+    // The band a long total would take, from the side the readout is held to.
+    let band = |r: Rect| {
+        let w = room.max(r.width());
+        if corner.right() {
+            Rect::from_min_max(pos2(r.right() - w, r.top()), r.right_bottom())
+        } else {
+            Rect::from_min_max(r.left_top(), pos2(r.left() + w, r.bottom()))
+        }
     };
-    painter.rect(r, t.radius_sm, t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
-    crate::scenario::publish_target("viewport:selection_length", r);
-    painter.galley(r.left_center() + vec2(8.0, -galley.size().y / 2.0), galley, t.text);
-    Some(r)
+    // Each step clears one rectangle, moving away from the corner past it the shorter way: up past
+    // the navigation bar or the quick measurement, sideways past the browser or a side panel. So
+    // this ends after at most two moves per rectangle.
+    for _ in 0..=2 * taken.len() {
+        let b = band(r);
+        let Some(o) = taken.iter().find(|o| o.is_positive() && o.expand(t.space_4).intersects(b)) else { break };
+        let sideways = if corner.right() { o.left() - t.space_8 - b.right() } else { o.right() + t.space_8 - b.left() };
+        let up_down = if corner.bottom() { o.top() - t.space_8 - b.bottom() } else { o.bottom() + t.space_8 - b.top() };
+        r = r.translate(if sideways.abs() < up_down.abs() { vec2(sideways, 0.0) } else { vec2(0.0, up_down) });
+    }
+    if !area.contains_rect(r) {
+        return None;
+    }
+    let side = if corner.right() { crate::frame::Side::Right } else { crate::frame::Side::Left };
+    let container = crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::ViewportStatus);
+    let result = container
+        .area(egui::Id::unique("sc_selection_length_area"))
+        .movable(false)
+        // Its first frame is sized at this size, not egui's default, so it isn't moved to fit that.
+        .default_size(r.size())
+        .constrain(false)
+        .fixed_pos(r.min)
+        .show(ui.ctx(), |ui| {
+            let frame = container.frame(ui.ctx(), t.overlay, side).inner_margin(margin);
+            container.show_frame(ui, frame, area, |ui| {
+                // One line, as measured above: the place was worked out for this size.
+                ui.add(egui::Label::new(RichText::new(text).font(font.clone()).color(t.text)).extend());
+            });
+        });
+    let drawn = result.response.rect;
+    crate::scenario::publish_target("viewport:selection_length", drawn);
+    Some(drawn)
 }
