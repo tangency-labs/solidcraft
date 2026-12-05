@@ -3,9 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 
 from opus_release_gates import _read_json, need
 
@@ -18,9 +21,44 @@ WITNESS = re.compile(r"Some\(\[([0-9]+), ([0-9]+)\]\)")
 CLASS_NAMES = ("transverse", "coplanar_area", "coplanar_boundary", "boundary_or_unresolved")
 
 
-def digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+
+class MeshSnapshots:
+    """Bind the checksum and native launch to the same private input bytes."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.entries = {}
+        self.total = 0
+
+    def get(self, source, expected=None):
+        if source not in self.entries:
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+            need(not source.is_symlink(), "invalid staged mesh file type")
+            with os.fdopen(os.open(source, flags), "rb") as reader:
+                first = os.fstat(reader.fileno())
+                need(stat.S_ISREG(first.st_mode) and 0 < first.st_size <= WORLD_LIMIT,
+                     "invalid staged mesh length or file type")
+                need(self.total + first.st_size <= 2 << 30, "private mesh snapshot budget exceeded")
+                target = self.directory / source.name
+                h = hashlib.sha256()
+                remaining = first.st_size
+                with target.open("xb") as writer:
+                    while remaining:
+                        block = reader.read(min(remaining, 1 << 20))
+                        need(bool(block), "mesh snapshot truncated")
+                        writer.write(block)
+                        h.update(block)
+                        remaining -= len(block)
+                second = os.fstat(reader.fileno())
+                need(not reader.read(1) and (first.st_size, first.st_mtime_ns, first.st_ctime_ns)
+                     == (second.st_size, second.st_mtime_ns, second.st_ctime_ns),
+                     "staged mesh changed during snapshot")
+            self.entries[source] = target, h.hexdigest()
+            self.total += first.st_size
+        target, actual = self.entries[source]
+        need(expected is None or actual == expected,
+             "component audit requires identical non-contact input bytes")
+        return target, actual
 
 
 def read_pairs(directory):
@@ -69,34 +107,35 @@ def parse_report(text, bits, classify=False):
 
 
 def compare(binary, directory, classify=False):
+    with tempfile.TemporaryDirectory(prefix="penumbra-pair-") as private:
+        return _compare(Path(binary).resolve(strict=True), directory, classify, MeshSnapshots(Path(private)))
+
+
+def _compare(binary, directory, classify, snapshots):
     pairs = read_pairs(directory)
     counts = dict(contact_confirmed_both=0, no_surface_contact_both=0,
                   contact_F64_only=0, contact_F32_only=0)
     names = {(False, False): "no_surface_contact_both", (True, True): "contact_confirmed_both",
              (True, False): "contact_F64_only", (False, True): "contact_F32_only"}
-    details, paths = [], {}
+    details = []
     classes_changed = 0
     for a, b in pairs:
         statuses = []
         for bits in (64, 32):
             shell, subject = (directory / f"{label}.world{bits}" for label in (a, b))
-            for path in (shell, subject):
-                if path not in paths:
-                    need(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= WORLD_LIMIT,
-                         "invalid staged mesh length or file type")
-                    paths[path] = digest(path)
+            shell, shell_hash = snapshots.get(shell)
+            subject, subject_hash = snapshots.get(subject)
             flag = "classify-contact" if classify else "pair"
             process = subprocess.run([binary, f"--{flag}-f{bits}", shell, subject],
                                      capture_output=True, check=True, text=True, timeout=45)
             result = parse_report(process.stdout, bits, classify)
-            statuses.append(result | dict(shell_sha256=paths[shell], subject_sha256=paths[subject]))
+            statuses.append(result | dict(shell_sha256=shell_hash, subject_sha256=subject_hash))
         need(statuses[0]["triangles"] == statuses[1]["triangles"], "pair topology count changed with precision")
         key = names[tuple(s["indices_found"] for s in statuses)]
         counts[key] += 1
         if classify:
             classes_changed += statuses[0]["classes"] != statuses[1]["classes"]
         details.append(dict(private_labels=[a, b], classification=key, diagnostics=statuses))
-    need(all(value == digest(path) for path, value in paths.items()), "pair input changed during audit")
     report = {"scope": "surface contacts only; no opaque closure or containment certification",
               "tested": len(pairs), **counts}
     if classify:

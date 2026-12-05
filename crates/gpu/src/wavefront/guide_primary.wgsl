@@ -24,11 +24,14 @@ fn guide_primary(@builtin(global_invocation_id) id: vec3<u32>) {
         o=camera.eye.xyz;
         d=normalize(offset-camera.back.xyz);
     }
-    let h=trace(o,d,FAR,false,0.0,MISS);
+    let h=trace(o,d,FAR,false,0.0,MISS,vec3(0.0));
     if h.error!=0u { guide_pixels[i]=GuidePixel(vec4(-1.0),vec4(0u)); return; }
     // This bounded guide does not represent refracted surface endpoints.
     if h.index==MISS || h.index>=GLASS_SIDE_BASE {return;}
     let t=triangles[h.index];
+    // Mesh glass uses an ordinary triangle index, unlike analytic volumes.
+    // Neither creates a reliable opaque denoising guide through refraction.
+    if t.glass.w>0.0 {return;}
     let g=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
     let depth=dot(o+d*h.distance-camera.eye.xyz,-camera.back.xyz);
     if depth<=0.0 {return;}

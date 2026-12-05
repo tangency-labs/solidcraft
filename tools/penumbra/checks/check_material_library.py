@@ -1,17 +1,57 @@
 """Verify the single-scene Penumbra material-library rendering."""
 from pathlib import Path
 import argparse
+import hashlib
+import io
 import json
+import os
+import stat
+import tempfile
 import unittest
-import numpy as np
-import OpenEXR
 
-def read(p):
-    data=OpenEXR.File(str(p),separate_channels=True).channels()
-    if set(data)!=set("RGBA"):raise ValueError("unexpected EXR channels")
-    a=np.stack([data[k].pixels for k in "RGBA"],axis=2).astype(float)
-    if not np.isfinite(a).all():raise ValueError("invalid EXR scalars")
-    return a
+import numpy as np
+from PIL import Image
+
+from check_hires import Master
+
+
+def read(p, size=None, with_digest=False):
+    limits = size or (576, 384)
+    with Master(p, max_pixels=limits[0]*limits[1], max_side=max(limits)) as master:
+        if size is not None and (master.w, master.h) != size:
+            raise ValueError(f"{p.name}: unexpected native film dimensions")
+        master.require_linear_srgb()
+        a = np.stack(list(master.rows()))
+        if np.any(a[a[:, :, 3] == 0, :3] != 0):
+            raise ValueError(f"{p.name}: nonzero RGB outside covered surfaces")
+        digest = None
+        if with_digest:
+            master.f.seek(0)
+            data = master.f.read(master.info.st_size + 1)
+            if len(data) != master.info.st_size:
+                raise ValueError(f"{p.name}: native film length changed")
+            digest = hashlib.sha256(data).hexdigest()
+        master.assert_unchanged()
+    return a, digest
+
+
+def read_png_receipt(p):
+    limit = 8 << 20
+    with os.fdopen(os.open(p, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            raise ValueError(f"{p.name}: expected a bounded regular PNG")
+        data = source.read(before.st_size + 1)
+        after = os.fstat(source.fileno())
+        if (len(data), after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                before.st_size, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            raise ValueError(f"{p.name}: PNG changed while reading")
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        if image.size != (576, 384) or getattr(image, "n_frames", 1) != 1:
+            raise ValueError(f"{p.name}: unexpected material library PNG")
+        image.verify()
+    return hashlib.sha256(data).hexdigest()
+
 
 def directional(a,step):
     y,x=a.shape
@@ -53,12 +93,17 @@ def verify_wood_pitch(wood_x, wood_y, step):
 
 
 def check(p):
-    for suffix in ["png","exr"]:
-        if (p/f"all-finishes.{suffix}").read_bytes()!=(p/f"reopened.{suffix}").read_bytes():
-            raise ValueError(f"{suffix} changed after reopening")
+    original, digest = read(p/"all-finishes.exr", (576,384), with_digest=True)
+    _, reopened = read(p/"reopened.exr", (576,384), with_digest=True)
+    if reopened != digest:
+        raise ValueError("exr changed after reopening")
+    if read_png_receipt(p/"all-finishes.png") != read_png_receipt(p/"reopened.png"):
+        raise ValueError("png changed after reopening")
+    alpha = original[:, :, 3]
+    if not (alpha == 0).any() or not (alpha == 1).any():
+        raise ValueError("material library must include clear and fully covered pixels")
     def front(k):
-        a=read(p/f"{k}.exr")
-        if a.shape!=(192,192,4):raise ValueError("unexpected macro dimensions")
+        a, _ = read(p/f"{k}.exr", (192,192))
         a=a[32:160,32:160,:]
         if (a[:,:,3]!=1).any():raise ValueError("unexpected transparent crop")
         return a[:,:,:3]
@@ -105,6 +150,27 @@ class PitchTests(unittest.TestCase):
                 self.assertAlmostEqual(a[1], b[1])
                 with self.assertRaisesRegex(ValueError, "absolute wood world scale"):
                     verify_wood_pitch(x,y,step)
+
+    def test_native_film_rejects_bad_color_metadata_and_zero_alpha_leak(self):
+        from test_hires import fixture
+        with tempfile.TemporaryDirectory() as td:
+            p = fixture(Path(td)/"test.exr")
+            with self.assertRaisesRegex(ValueError, "declared linear sRGB"):
+                read(p, (2,2))
+            p = fixture(p, color=True, blue=[.125,.125])
+            with self.assertRaisesRegex(ValueError, "outside covered surfaces"):
+                read(p, (2,2))
+            p = fixture(p, color=True)
+            data, digest = read(p, (2,2), with_digest=True)
+            self.assertEqual(data.shape, (2,2,4))
+            self.assertEqual(digest, hashlib.sha256(p.read_bytes()).hexdigest())
+
+    def test_native_film_dimensions_refused_before_reading_scanlines(self):
+        from test_hires import fixture
+        with tempfile.TemporaryDirectory() as td:
+            p = fixture(Path(td)/"test.exr", w=8192, h=8192)
+            with self.assertRaisesRegex(ValueError, "film pixel budget"):
+                read(p, (192,192))
 
     def test_flat_signal_has_no_physical_period(self):
         with self.assertRaisesRegex(ValueError, "missing resolved directional period"):

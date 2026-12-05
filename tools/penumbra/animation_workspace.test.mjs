@@ -62,6 +62,20 @@ test("rejects ambiguous targets, malformed snapshot or out-of-range settings", (
   assert.throws(() => makeClip(source, { ...settings, width: 8192 }), /width/);
   assert.throws(() => makeClip(source, { ...settings, frames: 3601 }), /frame count/);
 });
+test("animation target lists reject holes and inherited entries in every track kind", () => {
+  for (const kind of ["camera", "light", "occurrence", "explodeView"]) {
+    const source = snapshot();
+    const settingsForKind = kind === "explodeView" ? { ...settings, explode: "open" } : settings;
+    const inherited = Array(1);
+    Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: "inherited-id" }));
+    for (const targets of [Array(1), [, "target"], inherited]) {
+      source.targets[kind] = targets;
+      assert.throws(() => makeClip(source, settingsForKind), /Invalid .* targets/);
+    }
+    source.targets[kind] = Object.freeze(["explicit-id"]);
+    assert.deepEqual(makeClip(source, settingsForKind).targets[kind], ["explicit-id"]);
+  }
+});
 test("final export refuses capabilities without exact clip and raw budget authorization", () => {
   const source = snapshot();
   const clip = makeClip(source, { ...settings, width: 3840, height: 2160 });

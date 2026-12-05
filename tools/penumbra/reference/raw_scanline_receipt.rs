@@ -205,3 +205,86 @@ fn completed_disk_receipt_retains_float32_and_does_not_overwrite() {
     );
     assert_eq!(fs::read(&other.final_path).unwrap(), b"existing");
 }
+// Explicitly ignored by the normal unit suite to avoid writing a 507 MiB
+// temporary file on every run. Run in a disk-backed TMPDIR, not a RAM mount.
+#[test]
+#[ignore = "writes one complete 8K FLOAT32 EXR to the test filesystem"]
+fn complete_8k_disk_receipt_uses_one_row_and_publishes_all_rows() {
+    let (width, height) = (7680_u32, 4320_u32);
+    let cancel = CancelToken::default();
+    let stage = PendingDisk::new().unwrap();
+    let mut writer =
+        linear_exr::ExrScanlineWriter::new(stage.open().unwrap(), width, height, cancel).unwrap();
+    let header = linear_exr::header(width, height).unwrap().len() as u64;
+    let first = header + u64::from(height) * 8;
+    let plane = u64::from(width) * 4;
+    let stride = 4 * plane + 8;
+    let mut row = vec![[1., 2., 3., 1.]; width as usize];
+    for y in 0..height {
+        row[0] = [y as f32 + 0.25, 2.5, 4000., 0.5];
+        row[(width - 1) as usize][0] = y as f32 + 0.75;
+        writer.write_row(y, &row).unwrap();
+    }
+    assert!(!stage.final_path.exists());
+    stage.publish_no_replace(writer.finish().unwrap()).unwrap();
+
+    let mut file = File::open(&stage.final_path).unwrap();
+    let bytes = file.metadata().unwrap().len();
+    assert_eq!(bytes, first + u64::from(height) * stride);
+    assert!(bytes <= linear_exr::encoded_limit(width, height).unwrap());
+    assert!(!stage.temporary.exists());
+
+    fn at<const N: usize>(file: &mut File, offset: u64) -> [u8; N] {
+        let mut bytes = [0; N];
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+    assert_eq!(at::<8>(&mut file, 0), [0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]);
+    for y in 0..height {
+        let absolute = u64::from_le_bytes(at(&mut file, header + u64::from(y) * 8));
+        assert_eq!(absolute, first + u64::from(y) * stride);
+        assert_eq!(u32::from_le_bytes(at(&mut file, absolute)), y);
+        assert_eq!(
+            u64::from(u32::from_le_bytes(at(&mut file, absolute + 4))),
+            stride - 8
+        );
+        assert_eq!(f32::from_le_bytes(at(&mut file, absolute + 8)), 0.5);
+        assert_eq!(
+            f32::from_le_bytes(at(&mut file, absolute + 8 + plane)),
+            4000.
+        );
+        assert_eq!(
+            f32::from_le_bytes(at(&mut file, absolute + 8 + 3 * plane)),
+            y as f32 + 0.25
+        );
+        assert_eq!(
+            f32::from_le_bytes(at(&mut file, absolute + 8 + 4 * plane - 4)),
+            y as f32 + 0.75
+        );
+    }
+    eprintln!(
+        "8K complete raw EXR: {bytes} bytes, {height} rows, {stride} bytes each; reading sampled fields only."
+    );
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        if let Some(line) = status.lines().find(|line| line.starts_with("VmHWM:")) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[test]
+fn incomplete_disk_receipt_never_produces_a_finished_file() {
+    let stage = PendingDisk::new().unwrap();
+    let mut writer =
+        linear_exr::ExrScanlineWriter::new(stage.open().unwrap(), 1, 2, CancelToken::default())
+            .unwrap();
+    assert_eq!(
+        writer.write_row(1, &[[1.; 4]]).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    writer.write_row(0, &[[1.; 4]]).unwrap();
+    assert_eq!(writer.finish().unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(!stage.final_path.exists());
+}

@@ -70,6 +70,38 @@ struct Picture {
     size: [u32; 2],
     texture: TextureHandle,
 }
+enum LivePixels<F, P> {
+    Complete(F),
+    Provisional(P),
+    Waiting,
+}
+
+/// A producer can intentionally omit its provisional route. That is not a
+/// failed render, and its status can still carry the notice after completion.
+fn pull_live_pixels<F, P>(
+    phase: Phase,
+    preview_unavailable: bool,
+    completed: impl FnOnce() -> Result<Option<F>, String>,
+    provisional: impl FnOnce() -> Result<Option<P>, String>,
+) -> Result<LivePixels<F, P>, String> {
+    if matches!(phase, Phase::Cancelled | Phase::Failed) {
+        return Err(tr!("render.live.stopped").into());
+    }
+    if phase == Phase::Cancelling {
+        return Ok(LivePixels::Waiting);
+    }
+    if let Some(frame) = completed()? {
+        return Ok(LivePixels::Complete(frame));
+    }
+    if phase == Phase::Completed || preview_unavailable {
+        return Ok(LivePixels::Waiting);
+    }
+    Ok(match provisional()? {
+        Some(frame) => LivePixels::Provisional(frame),
+        None => LivePixels::Waiting,
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     identity: Option<Identity>,
@@ -186,35 +218,35 @@ impl State {
                     texture: ctx.load_texture("sc_render_live", image, egui::TextureOptions::LINEAR),
                 })
             };
-            if let Some(frame) = job.handle.frame().map_err(|e| e.to_string())? {
-                if current.is_some_and(|picture| picture.complete) {
-                    return Ok(None);
+            match pull_live_pixels(
+                status.progress.phase,
+                status.preview_unavailable_reason.is_some(),
+                || job.handle.frame().map_err(|e| e.to_string()),
+                || job.handle.preview().map_err(|e| e.to_string()),
+            )? {
+                LivePixels::Complete(frame) => {
+                    if current.is_some_and(|picture| picture.complete) {
+                        return Ok(None);
+                    }
+                    let adaptive = super::captured_adaptive_preview(&status, job.target)?;
+                    load(&frame.info, frame.png(), current.map_or(1, |picture| picture.sequence), job.target, true, adaptive).map(Some)
                 }
-                let adaptive = super::captured_adaptive_preview(&status, job.target)?;
-                return load(&frame.info, frame.png(), current.map_or(1, |picture| picture.sequence), job.target, true, adaptive).map(Some);
-            }
-            if let Some(preview) = job.handle.preview().map_err(|e| e.to_string())? {
-                if current.is_some_and(|picture| picture.sequence >= preview.info.frame_sequence) {
-                    return Ok(None);
+                LivePixels::Provisional(preview) => {
+                    if current.is_some_and(|picture| picture.sequence >= preview.info.frame_sequence) {
+                        return Ok(None);
+                    }
+                    let adaptive = super::captured_adaptive_preview(&status, preview.info.samples_per_pixel)?;
+                    if preview.info.frame_sequence == 0
+                        || preview.info.samples_per_pixel == 0
+                        || preview.info.samples_per_pixel >= job.target
+                        || preview.info.adaptive != adaptive
+                    {
+                        return Err(tr!("render.error_provisional_identity").into());
+                    }
+                    load(&preview.info.frame, preview.png(), preview.info.frame_sequence, preview.info.samples_per_pixel, false, adaptive).map(Some)
                 }
-                let adaptive = super::captured_adaptive_preview(&status, preview.info.samples_per_pixel)?;
-                if preview.info.frame_sequence == 0
-                    || preview.info.samples_per_pixel == 0
-                    || preview.info.samples_per_pixel >= job.target
-                    || preview.info.adaptive != adaptive
-                {
-                    return Err(tr!("render.error_provisional_identity").into());
-                }
-                return load(&preview.info.frame, preview.png(), preview.info.frame_sequence, preview.info.samples_per_pixel, false, adaptive)
-                    .map(Some);
+                LivePixels::Waiting => Ok(None),
             }
-            if let Some(reason) = status.preview_unavailable_reason {
-                return Err(reason.into());
-            }
-            if matches!(status.progress.phase, Phase::Cancelled | Phase::Failed) {
-                return Err(tr!("render.live.stopped").into());
-            }
-            Ok(None)
         })();
         match result {
             Ok(Some(picture)) => {
@@ -673,4 +705,72 @@ pub(super) fn inspect(app: &SolveApp) -> Value {
 #[cfg(test)]
 pub(super) fn advance(app: &mut SolveApp, ctx: &Context, now: f64) {
     tick_at(app, ctx, now);
+}
+
+#[cfg(test)]
+mod pixel_source_tests {
+    use super::{LivePixels, Phase, pull_live_pixels};
+
+    #[test]
+    fn unavailable_provisional_route_waits_and_still_publishes_completed_pixels() {
+        for phase in [Phase::Queued, Phase::Preparing, Phase::Running, Phase::Encoding, Phase::Completed] {
+            let frame = pull_live_pixels(
+                phase,
+                true,
+                || Ok(None::<u32>),
+                || -> Result<Option<u32>, String> {
+                    panic!("this producer cannot publish provisional pixels");
+                },
+            );
+            assert!(matches!(frame, Ok(LivePixels::Waiting)));
+        }
+        let frame = pull_live_pixels(
+            Phase::Completed,
+            true,
+            || Ok(Some(12)),
+            || -> Result<Option<u32>, String> {
+                panic!("a completed picture owns publication");
+            },
+        );
+        assert!(matches!(frame, Ok(LivePixels::Complete(12))));
+    }
+
+    #[test]
+    fn completion_dominates_stale_provisional_and_never_uses_one_when_result_is_not_yet_visible() {
+        let frame = pull_live_pixels(
+            Phase::Encoding,
+            false,
+            || Ok(Some(12)),
+            || -> Result<Option<u32>, String> {
+                panic!("the owned handle already exposed completed pixels");
+            },
+        );
+        assert!(matches!(frame, Ok(LivePixels::Complete(12))));
+        let frame = pull_live_pixels(
+            Phase::Completed,
+            false,
+            || Ok(None::<u32>),
+            || -> Result<Option<u32>, String> {
+                panic!("a completed status must not fall back to provisional pixels");
+            },
+        );
+        assert!(matches!(frame, Ok(LivePixels::Waiting)));
+        let frame = pull_live_pixels(Phase::Running, false, || Ok(None::<u32>), || Ok(Some(3)));
+        assert!(matches!(frame, Ok(LivePixels::Provisional(3))));
+    }
+
+    #[test]
+    fn cancelling_and_stopped_jobs_cannot_publish_retained_pixels() {
+        let frame = |phase| {
+            pull_live_pixels(
+                phase,
+                true,
+                || -> Result<Option<u32>, String> { panic!("stopped job cannot publish final pixels") },
+                || -> Result<Option<u32>, String> { panic!("stopped job cannot publish provisional pixels") },
+            )
+        };
+        assert!(matches!(frame(Phase::Cancelling), Ok(LivePixels::Waiting)));
+        assert!(frame(Phase::Cancelled).is_err());
+        assert!(frame(Phase::Failed).is_err());
+    }
 }

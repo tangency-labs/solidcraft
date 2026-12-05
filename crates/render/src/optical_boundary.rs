@@ -358,6 +358,7 @@ impl ContactIndex {
         if !matches!(self.stage, Build::Ready) {
             return Err(invalid("optical contact index is incomplete"));
         }
+        predicate_domain(&triangle)?;
         Ok(ContactQuery { bounds: Box3::triangle(triangle), stack: [0; 32], length: 1 })
     }
     /// None means the traversal is complete. Some(None) consumed one branch;
@@ -389,4 +390,25 @@ pub struct ContactQuery {
     bounds: Box3,
     stack: [usize; 32],
     length: usize,
+}
+
+#[cfg(test)]
+mod contact_query_tests {
+    use super::*;
+
+    #[test]
+    fn both_sides_refuse_invalid_predicate_coordinates() {
+        let v = |x, y, z| Vec3 { x, y, z };
+        let face = [v(0., 0., 0.), v(0., 1., 0.), v(0., 0., 1.)];
+        let cancel = job::CancelToken::default();
+        let mut index = ContactIndex::new(1).unwrap();
+        while !index.step(|_| Some(face), &cancel).unwrap() {}
+        let mut query = index.query(face).unwrap();
+        assert_eq!(index.query_step(&mut query, &cancel).unwrap(), Some(Some(0)));
+        for x in [f64::NAN, f64::INFINITY, 1.0e13, f64::MIN_POSITIVE] {
+            let outside = face.map(|p| v(x, p.y, p.z));
+            assert!(ContactIndex::new(1).unwrap().step(|_| Some(outside), &cancel).is_err());
+            assert!(index.query(outside).is_err(), "accepted invalid query x={x}");
+        }
+    }
 }

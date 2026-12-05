@@ -1,9 +1,14 @@
+import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from run_opus_optical_pair_audit import parse_report, read_pairs
+from run_opus_component_audit import classify
+from run_opus_optical_pair_audit import compare, parse_report, read_pairs
 
 
 class PairAuditTests(unittest.TestCase):
@@ -41,3 +46,64 @@ class PairAuditTests(unittest.TestCase):
             p.write_text(json.dumps(rows))
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 read_pairs(d)
+
+    def inputs(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = directory / "unused-binary"
+        binary.touch()
+        pair = ["shell-00", "other-1000"]
+        (directory / "private-other-pairs.json").write_text(json.dumps([pair]))
+        for bits in (32, 64):
+            for label in pair:
+                (directory / f"{label}.world{bits}").write_bytes(label.encode())
+        receipt = directory / "receipt.json"
+        return directory, binary, pair, receipt
+
+    def test_native_reads_snapshots_not_reopened_sources(self):
+        directory, binary, pair, receipt = self.inputs()
+        paths = []
+
+        def contact(args, **_):
+            bits = int(args[1][-2:])
+            for path, label in zip(args[-2:], pair):
+                self.assertNotEqual(path.parent, directory)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                original = directory / path.name
+                original.write_bytes(b"replacement just before native read")
+                self.assertEqual(path.read_bytes(), label.encode())
+                original.write_bytes(label.encode())
+                paths.append(path)
+            return subprocess.CompletedProcess(args, 0, stdout=f"pair\tf{bits}\t2\t4\t18\t5\tNone\n")
+
+        with patch("run_opus_optical_pair_audit.subprocess.run", side_effect=contact):
+            summary, details = compare(binary, directory)
+        self.assertEqual(summary["no_surface_contact_both"], 1)
+        self.assertTrue(all(not path.exists() for path in paths))
+        self.assertEqual(details[0]["diagnostics"][0]["subject_sha256"], hashlib.sha256(pair[1].encode()).hexdigest())
+        receipt.write_text(json.dumps(details))
+
+        def component(args, **_):
+            path = args[-1]
+            if args[1] == "--certify-shell":
+                self.assertEqual(path.read_bytes(), pair[0].encode())
+                return subprocess.CompletedProcess(args, 0, stdout="certified\n")
+            original = directory / path.name
+            original.write_bytes(b"component replacement just before native read")
+            self.assertEqual(path.read_bytes(), pair[1].encode())
+            original.write_bytes(pair[1].encode())
+            bits = int(path.name[-2:])
+            return subprocess.CompletedProcess(args, 0, stdout=f"f{bits}\t1\t0\t0\t6\n")
+
+        with patch("run_opus_component_audit.subprocess.run", side_effect=component):
+            self.assertEqual(classify(binary, directory, receipt, set())[0]["outside_both"], 1)
+        # No executable is needed here: a mismatched pinned mesh must refuse before any launch.
+        (directory / f"{pair[1]}.world64").write_bytes(b"wrong mesh")
+        for flags in ([], ["-O"]):
+            with self.subTest(flags=flags):
+                output = directory / "bad-output.json"
+                result = subprocess.run([sys.executable, *flags, str(Path(__file__).with_name(
+                    "run_opus_component_audit.py")), str(binary), str(directory), str(receipt), str(output)],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("audit refused", result.stderr)
+                self.assertFalse(output.exists())
