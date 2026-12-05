@@ -6,6 +6,25 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 16:39 UTC review: matched native build and ten integration lanes
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. Authored optical contact | **CPU proof:** exact plane, opposite facing and positive overlap area between two named source facets with unchanged independent packed correspondence; rejects crossing, same-facing, edge/point and false Float32 contacts. | Authenticate facets from the actual mesh job, qualify whole-body crossing/bond and propagate owner/side in ordinary transport. A patch proof does not certify the whole scene. |
+| 2. Capacity and prepared geometry | **Started:** compileable one-reservation ownership model uses the same prepared input exactly once, checks executor/generation/descriptor, and tears down resources before releasing budget on completion and failed setup. Four Rust tests. | Integrate the typed capsule into native host and tiled Final with a measured memory and cancellation differential; then real acceleration reuse and sharding. |
+| 3. Finite-light sampling | **Started:** 500 deterministic replay rows from four packed Studio rigs specify source, exact selection mass and next two PCG draws. Independent integer calculation agreed for all rows; no production sampler swap. | Feed the actual WGSL chooser the same packed inputs, verify bits/RNG on both adapters and benchmark actual renders at matched time. |
+| 4. Layered PBR and aging | **Reviewed proposal:** a shared hit-local metallic scalar for direct light, sun and continuation, without an extra legacy mixed-lobe draw. It does not relax profile guards. | Compare rendered native controls, mapped finishes, aging ordering, coat/F0, multi-surface transport and cold reopen before extending admission. |
+| 5. HDRI light ownership | **Reviewed proposal:** make Lambert-only next-event ownership explicit, keeping glossy and layered escape separate. Eight texture/HDRI/aging shader combinations parsed and validated in Naga. | Real native image/energy comparisons and glossy/layered MIS. Neither an actual glossy HDRI implementation nor a production shader change. |
+| 6. Temporal denoise | **Fixed gate:** measure scene-linear moving-pixel error against the same reference for both raw and derivative. A previously passing motion-suppression case now fails. | Independently seeded high-sample references with actual native camera/light/object motion, matched exposure, thin geometry and silhouettes. |
+| 7. Animation and export | **Improved gate:** optional independently pinned pre-render order binds scene/timeline and each pose hash to the raw export ledger. Intent mismatch refuses before pixel decoding. | Native production pose/export identity through a real short shot; this contract alone proves neither evaluation on GPU nor temporal quality. |
+| 8. Desktop UX and saved settings | **Fixed headless contract:** a typed manual quality request preserves the named shot's options and bindings; a completed job cannot suppress a replacement preview. Native desktop patch checked for applicability only. | Compile and test the actual desktop bridge, true Quick/Final and installed project rollback. No engine default changes. |
+| 9. Opus renderer integration | **Native build recovered:** rebuilt document, IO, engine and GPU against the same aging-capable render library. The unchanged 701-body M2 diagnostic derivative refused the same glass/support contact across four isolated pose changes on both adapters (eight preflights). No image job started. | Continue on the actual optical pair without changing materials or bypassing admission; then qualify all nine historical regions and the full-fidelity 4K/8K scenes. |
+| 10. Review graph and release | **Rechecked:** all 12 draft heads and parent refs match the plan. GitHub lists clean merge mechanics for this capture, not build/merge authorization. | Full composed CI, independent review, real desktop adoption gates and rollback. No enqueue, merge or release. |
+
+**424 focused tests passed; two skipped:** 69 Node, 226 boundary Python,
+40 Opus Python, 70 quality Python, and 19 isolated Rust. The native
+preflight, replay vector comparison and eight Naga checks are separate.
+
 ## 16:20 UTC review: native checks and integration gates
 
 The draft remains experimental. No new full-fidelity Opus V still, desktop

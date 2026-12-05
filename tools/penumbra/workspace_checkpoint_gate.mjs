@@ -12,6 +12,10 @@ export function penumbraCheckpoint(status,{job,generation,width,height,samples},
       status.resolved.width!==width || status.resolved.height!==height ||
       status.request?.width!==width || status.request.height!==height || status.options?.samples!==samples ||
       !positive(samples)) return block('identity');
+  const capture=Object.freeze({job:Object.freeze({...job}),generation,width,height,samples});
+  const prior=previous?.capture;
+  const sameCapture=prior && sameJob(prior.job,job) && prior.generation===generation &&
+    prior.width===width && prior.height===height && prior.samples===samples;
   const phase=status.progress?.phase;
   if (status.error || ['failed','cancelling','cancelled'].includes(phase))
     return block('stopped');
@@ -20,7 +24,7 @@ export function penumbraCheckpoint(status,{job,generation,width,height,samples},
     typeof f.backend==='string' && f.width===width && f.height===height;
   if (phase==='completed') {
     if (!validFrame(status.frame)) return block('completed_frame');
-    return previous?.kind==='complete' ? {kind:'hold'} : {kind:'complete',samples};
+    return sameCapture && previous.kind==='complete' ? {kind:'hold'} : {kind:'complete',samples,capture};
   }
   if (!['queued','preparing','running','encoding'].includes(phase)) return block('phase');
   if (status.frame) return block('premature_completed_frame');
@@ -31,7 +35,7 @@ export function penumbraCheckpoint(status,{job,generation,width,height,samples},
   if (!Number.isInteger(p.frame_sequence) || p.frame_sequence < 1 ||
       p.samples_per_pixel!==passes[p.frame_sequence-1] || !passes[p.frame_sequence-1] || !validFrame(p.frame))
     return block('checkpoint');
-  if(previous?.kind==='complete' || previous?.kind==='preview' && p.frame_sequence<=previous.sequence)
+  if(sameCapture && (previous.kind==='complete' || previous.kind==='preview' && p.frame_sequence<=previous.sequence))
     return {kind:'hold'};
-  return {kind:'preview',samples:p.samples_per_pixel,sequence:p.frame_sequence};
+  return {kind:'preview',samples:p.samples_per_pixel,sequence:p.frame_sequence,capture};
 }

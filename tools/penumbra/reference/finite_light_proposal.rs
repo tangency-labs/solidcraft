@@ -144,6 +144,13 @@ impl PreparedSources {
     /// discrete ticket masses. Uniform support handles visibility extremes;
     /// this prototype intentionally excludes the legacy occlusion hint.
     pub fn proposal(&self, receiver: [f32; 3]) -> Option<LightTickets> {
+        let proxies = self.proxies(receiver)?;
+        LightTickets::from_binary_proxies(&proxies[..self.count])
+    }
+
+    /// The exact ordered inputs emitted to the standalone native ticket
+    /// builder. Exposing them separately localizes replay mismatches.
+    pub fn proxies(&self, receiver: [f32; 3]) -> Option<[f32; MAX_LIGHTS]> {
         if !receiver.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -176,7 +183,7 @@ impl PreparedSources {
         for (proxy, weight) in proxies.iter_mut().zip(weights) {
             *proxy = (weight / scale) as f32;
         }
-        LightTickets::from_binary_proxies(&proxies[..self.count])
+        Some(proxies)
     }
 }
 

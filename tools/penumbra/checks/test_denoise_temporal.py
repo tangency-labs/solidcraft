@@ -39,6 +39,9 @@ class TemporalTests(unittest.TestCase):
                 # Small grade offset is constant within this shot. If the
                 # hard cut is scored as motion, it skews the changed region.
                 filtered[:, 23:36] -= .16
+            if profile == "mild_motion_loss":
+                raw = ref + noise * .01
+                filtered[10:20, x:x+8] -= (.15 * (ref[10:20, x:x+8] - .13))
             if profile == "flicker":
                 filtered = filtered + (.12 if i % 2 else -.12)
             alpha = self.alpha.copy()
@@ -79,6 +82,18 @@ class TemporalTests(unittest.TestCase):
         self.assertTrue(r["accepted"])
         self.assertEqual(len(r["transitions"]), 4)
         self.assertTrue(all(x["candidate_flicker_rmse"] < .001 for x in r["transitions"]))
+
+    def test_in_range_motion_retention_can_still_regress_from_raw(self):
+        r = gate(self.sequence("mild_motion_loss"))
+        self.assertFalse(r["accepted"])
+        for x in r["transitions"]:
+            self.assertTrue(x["static_pass"])
+            self.assertGreaterEqual(x["motion_retention_p05"], .80)
+            self.assertLessEqual(x["motion_retention_p95"], 1.20)
+            self.assertEqual(x["orthogonal_motion_outlier_pixels"], 0)
+            self.assertGreater(x["candidate_motion_rmse"], .002 + x["raw_motion_rmse"])
+            self.assertFalse(x["motion_no_regression"])
+            self.assertFalse(x["motion_pass"])
 
     def test_motion_lag_fails_even_with_quiet_static_context(self):
         r = gate(self.sequence("lagging"))

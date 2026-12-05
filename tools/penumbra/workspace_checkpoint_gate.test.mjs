@@ -16,8 +16,9 @@ const checkpoint=(s,seq,spp)=>({...s,progress:{phase:'running'},frame:null,
 
 test('archived completed native Preview becomes a Quick picture, not a Final',()=>{
   const [s,c]=get();
-  assert.deepEqual(check(s,c),{kind:'complete',samples:48});
-  assert.deepEqual(check(s,c,{kind:'complete'}),{kind:'hold'});
+  const first=check(s,c);
+  assert.deepEqual(first,{kind:'complete',samples:48,capture:c});
+  assert.deepEqual(check(s,c,first),{kind:'hold'});
 });
 test('one to three SPP hold during native sparse preview unavailability, then publish completion',()=>{
   const [s,c]=get(3);
@@ -29,7 +30,7 @@ test('one to three SPP hold during native sparse preview unavailability, then pu
 test('native checkpoints model sparse sequence, skipped polls, and no display regression',()=>{
   const [s,c]=get();
   const second=check(checkpoint(s,2,12),c); // first checkpoint need not be observed
-  assert.deepEqual(second,{kind:'preview',samples:12,sequence:2});
+  assert.deepEqual(second,{kind:'preview',samples:12,sequence:2,capture:c});
   assert.deepEqual(check(checkpoint(s,1,3),c,second),{kind:'hold'});
   assert.equal(check(checkpoint(s,1,12),c).kind,'reject');
   const [short,cs]=get(12);
@@ -65,4 +66,19 @@ test('rejects mismatched resolver dimensions, format, route and native frame bac
   p.preview.frame={...s.frame,backend:'another-device'};
   assert.deepEqual(check(p,c),{kind:'reject',reason:'checkpoint'});
   assert.deepEqual(check({...s,frame:p.preview.frame},c),{kind:'reject',reason:'completed_frame'});
+});
+
+
+test('a replaced job can publish its first native checkpoint even after a prior job completed',()=>{
+  const [s,c]=get();
+  const prior=check(s,c);
+  const [next,n]=get();
+  next.job.serial++;
+  next.frame.job.serial++;
+  n.job=next.job;
+  assert.equal(check(checkpoint(next,1,3),n,prior).kind,'preview');
+  assert.equal(check(next,n,prior).kind,'complete');
+  assert.equal(check(s,c,{kind:'complete'}).kind,'complete');
+  assert(Object.isFrozen(prior.capture.job));
+  assert.equal(prior.capture.job.serial,c.job.serial);
 });

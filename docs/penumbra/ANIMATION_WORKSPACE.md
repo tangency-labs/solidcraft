@@ -225,3 +225,11 @@ extra masters, reordered or mismatched digests, and incorrect format.
 This standalone audit does not authenticate the pose producer, check
 temporal motion/denoise or encode a film. A native short clip must pass
 both integrity and image/motion quality gates before the full Opus run.
+
+For an independent pre-render check, also pass `--pose-plan PLAN
+--pose-plan-pin PLAN_SHA256`. Pin that plan before exports exist. Use the same
+schema, scene, resolution, rate and frame-count fields as the export ledger,
+with an ordered `poses` array of hashes instead of `frames`. The two
+independently pinned files must agree on every pose and its position in the
+timeline; matching a plan alone still does not prove that the GPU executed
+the poses it was given.

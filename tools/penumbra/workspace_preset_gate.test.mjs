@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {planPenumbraPreset as plan} from './workspace_preset_gate.mjs';
 
-const saved={name:'Hero',cleanPersisted:true,dirty:false,method:'gpu_path'};
+const saved={name:'Hero',cleanPersisted:true,dirty:false,method:'gpu_path',
+  settings:{name:'Hero',setup:{width:640,height:460,camera:{target:[0,0,0]},
+    job:{method:'gpu_path',transparent_background:true,options:{samples:27,max_depth:10,linear_exr:false,
+      hdr:{resource:'a'.repeat(64),rotation_rad:.125,intensity:2,assume_linear_srgb:true},denoise:true,clamp_indirect:2}},
+    coats:[{target:'panel'}],optics:[{target:'lens'}]}}};
 const preset={samples:144,max_depth:8};
 const draft={settings:{camera:{target:[0,0,0]},mode:'final',job:{method:'gpu_path'},
   surfaces:{finishes:['rubber']}}, lighting:{environment:[.1,.2,.3]},denoise:true};
@@ -11,8 +15,8 @@ test('clean saved GPU shot is authoritative without any preset or technical over
   assert.deepEqual(plan({saved,draft,preset}),{source:'saved',
     params:{setup:'Hero',experimental_executor:'penumbra'}});
 });
-test('dirty saved shot or explicit advanced override uses detached draft with PBR and lighting intact',()=>{
-  for(const [s,m,expected] of [[{...saved,dirty:true},null,144],[saved,{samples:256},256]]) {
+test('dirty saved shot uses detached draft with PBR and lighting intact, including advanced overrides',()=>{
+  for(const [s,m,expected] of [[{...saved,dirty:true},null,144],[{...saved,dirty:true},{samples:256},256]]) {
     const {source,params}=plan({saved:s,draft,preset,manual:m});
     assert.equal(source,'draft');
     assert.equal(params.samples,expected);
@@ -52,4 +56,27 @@ test('technical overrides cannot silently discard nested saved transport and fin
   assert.equal(authored.settings.job.options.samples,27);
   assert.throws(()=>plan({draft:{...witnessed,denoise:false},preset}),/changes saved option: denoise/);
   assert.throws(()=>plan({draft:{...draft,settings:{...draft.settings,job:{method:'cpu_raytrace'}}},preset}),/unverified saved job/);
+});
+
+test('advanced saved override changes only chosen quality controls in exact native typed request',()=>{
+  const {source,params}=plan({saved,draft,preset,manual:{samples:256}});
+  assert.equal(source,'saved_override');
+  assert.deepEqual(Object.keys(params).sort(),['experimental_executor','replace','settings']);
+  const expected=structuredClone(saved.settings.setup);
+  expected.job.options.samples=256;
+  assert.deepEqual(params.settings,expected);
+  params.settings.job.options.hdr.intensity++;
+  assert.equal(saved.settings.setup.job.options.hdr.intensity,2);
+  assert.equal(saved.settings.setup.job.options.samples,27);
+  for (const settings of [undefined,{...saved.settings,name:'Other'},{...saved.settings,param_warnings:['ignored']}])
+    assert.throws(()=>plan({saved:{...saved,settings},draft,preset,manual:{samples:256}}),/exact named setup snapshot/);
+});
+
+test('legacy detached draft preserves explicit transparency and refuses fake top-level HDR carriage',()=>{
+  const withSettings=job=>({...draft,settings:{...draft.settings,job:{method:'gpu_path',...job}}});
+  const alpha=withSettings({transparent_background:true});
+  assert.equal(plan({draft:alpha,preset}).params.transparent_background,true);
+  assert.throws(()=>plan({draft:{...alpha,transparent_background:false},preset}),/changes saved transparency/);
+  const hdr=saved.settings.setup.job.options.hdr;
+  assert.throws(()=>plan({draft:{...withSettings({options:{hdr}}),hdr},preset}),/cannot carry a saved HDR resource/);
 });

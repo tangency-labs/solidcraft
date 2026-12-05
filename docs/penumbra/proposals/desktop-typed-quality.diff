@@ -1,0 +1,76 @@
+--- a/crates/ui-egui/src/render_workspace_penumbra.rs
++++ b/crates/ui-egui/src/render_workspace_penumbra.rs
+@@ -1,5 +1,5 @@
+ //! Native opt-in Penumbra Studio entry, reusing the normal job and result owner.
+-use super::{ImageMethod, PathHost, RenderSetup, materials, prepare, ribbon, studio};
++use super::{ImageMethod, PathHost, prepare, ribbon, setups};
+ use crate::SolveApp;
+ use serde_json::{Value, json};
+ use solidcraft_engine::render_preparation::Kind;
+@@ -20,30 +20,43 @@
+ }
+
+ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
++    use solidcraft_engine::doc::render_settings::RenderJob;
+     let v = &app.render_workspace.view;
+-    // With no manual overrides, a clean saved GPU shot is authoritative for
+-    // camera, lighting, bindings and job options. Other launches retain the
+-    // existing transient draft path rather than silently discarding edits.
+-    use solidcraft_engine::doc::render_settings::RenderJob;
+-    if !manual
+-        && !v.dirty
+-        && v.clean_persisted
+-        && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))
+-    {
+-        return Ok(json!({"setup":v.name,"experimental_executor":solidcraft_engine::render::PENUMBRA_EXECUTOR_ID}));
++    let executor = solidcraft_engine::render::PENUMBRA_EXECUTOR_ID;
++    let clean_saved = (!v.dirty && v.clean_persisted && !setups::has_runtime_inputs(app))
++        .then(|| app.session.doc.render.setups.get(&v.name))
++        .flatten()
++        .filter(|setup| matches!(setup.job, Some(RenderJob::GpuPath { .. })));
++    if let Some(saved) = clean_saved {
++        if !manual {
++            // The named setup owns every authored setting.
++            return Ok(json!({"setup":v.name,"experimental_executor":executor}));
++        }
++        let mut settings = saved.clone();
++        if let Some(RenderJob::GpuPath { options, .. }) = &mut settings.job {
++            options.samples = v.samples;
++            options.max_depth = v.max_depth;
++        }
++        // Never translate an existing portable job through partial runtime
++        // controls. Preserve document HDR, transparency, seed and all bindings.
++        return Ok(json!({"settings":settings,"experimental_executor":executor,"replace":false}));
+     }
+-    // Keep saved/open shape, camera, bindings and feature intent; make only
+-    // this launch explicit. The host is the authority on unsupported effects.
+-    let mut setup = RenderSetup { camera: app.cam, job: None, ..v.draft.clone() };
+-    materials::overlay_coats(app, &mut setup)?;
+-    let mut request = json!({
+-        "settings":setup, "transparent_background":v.transparent, "progressive":true,
+-        "experimental_executor":solidcraft_engine::render::PENUMBRA_EXECUTOR_ID,"samples":if manual {v.samples} else {144},
+-        "max_depth":if manual {v.max_depth} else {8}, "seed":v.seed
+-    });
+-    studio::params(app, &mut request)?;
+-    materials::params(app, &mut request)?;
+-    // Always retain a scene-linear master in this opt-in path only.
+-    request["linear_exr"] = json!(true);
++
++    // Use the ordinary editor bridge: portable drafts are built as complete
++    // typed settings including their pending stable coating/optics edits;
++    // genuinely transient paths/ordinal bindings keep existing runtime checks.
++    let mut request = super::image_request(app)?;
++    let (samples, depth) = if manual { (v.samples, v.max_depth) } else { (144, 8) };
++    if let Some(options) = request.pointer_mut("/settings/job/options") {
++        options["samples"] = json!(samples);
++        options["max_depth"] = json!(depth);
++        options["linear_exr"] = json!(true);
++    } else {
++        request["samples"] = json!(samples);
++        request["max_depth"] = json!(depth);
++        request["linear_exr"] = json!(true);
++    }
++    request["experimental_executor"] = json!(executor);
++    request["replace"] = json!(false);
+     Ok(request)
+ }

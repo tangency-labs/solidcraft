@@ -852,8 +852,9 @@ original archive and the earlier M2 candidate were unchanged.
 On a rejected glass/opaque pair only, retained separation now checks
 whether the same packed geometry proves a unique, outward, opposite-sided
 support plane and a common patch of positive area. A successful geometry
-certificate returns an explicit **shared support face** refusal. A failed
-certificate leaves the original contact/clearance refusal unchanged.
+certificate keeps the contact/clearance refusal and appends a **shared
+support in packed traversal geometry** diagnostic, not a certificate of
+authored contact. A failed certificate leaves the refusal unchanged.
 Neither result admits the pair into ordinary shading. Resource errors
 and cancellation retain their codes.
 
@@ -1055,3 +1056,19 @@ emitters. The native maximum per-cell difference is 5.31e-10 W,
 the Radeon position discrepancy is at most 2.50e-5 mm, and reversing
 triangle input preserves each adapter's receiver bytes. This is still
 one isolated branch, not image transport enabled in the renderer.
+
+
+### Matched native preflight after the aging ABI change
+
+On Dec 5 at 16:39 UTC, rebuilt the native document, IO, engine, GPU and
+preflight harness with consistent dependencies, retaining the pinned
+aging-capable render library. This is a focused reconstruction rather
+than full upstream CI. In the unchanged private 701-body M2 connectivity
+diagnostic derivative, the light-only, camera-only, camera-target-only
+and camera-orbit-only cases all stopped at the same glass/support pair
+on Radeon and forced llvmpipe. Verified all eight refusals, the
+unchanged file bytes and a read-only session; no image job was started.
+This restores the reproducible baseline after a mismatched library
+prevented the prior harness from running. It does not repair the contact,
+qualify a 981-body scene, bypass the original Opus IV M2 issue or claim
+that any of the nine full-resolution regions passed.

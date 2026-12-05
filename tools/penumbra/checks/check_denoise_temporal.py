@@ -62,6 +62,7 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     sums = [0.0, 0.0]
     static_n = edge_n = reference_edge_n = color_outlier_n = 0
     edge_sums = [0.0, 0.0]
+    motion_sums = [0.0, 0.0]
     motion = []
     for y in range(0, len(current[0][0]), skip):
         sl = slice(y, y + skip)
@@ -87,8 +88,10 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
         for i in range(2):
             diff = delta[i] - dr
             static_error, edge_error = diff[still], diff[changing_edge]
+            motion_error = diff[active]
             sums[i] += float(np.sum(static_error * static_error))
             edge_sums[i] += float(np.sum(edge_error * edge_error))
+            motion_sums[i] += float(np.sum(motion_error * motion_error))
         d = delta[1][active]
         ref_change, strength2 = dr[active], norm2[active]
         projection = np.einsum("...i,...i->...", d, ref_change) / strength2
@@ -102,6 +105,8 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     return {
         "static_pixels": static_n,
         "moving_pixels": len(values),
+        "raw_motion_rmse": (motion_sums[0] / (3 * len(values)))**.5 if len(values) else None,
+        "candidate_motion_rmse": (motion_sums[1] / (3 * len(values)))**.5 if len(values) else None,
         "coverage_edge_pixels": edge_n,
         "reference_coverage_edge_pixels": reference_edge_n,
         "orthogonal_motion_outlier_pixels": color_outlier_n,
@@ -194,7 +199,15 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
                 m["candidate_flicker_rmse"] <= .001 + .8 * m["raw_flicker_rmse"]
             )
             p05, p95 = m["motion_retention_p05"], m["motion_retention_p95"]
+            # Signed and orthogonal shape gates alone let a derivative
+            # degrade an already precise raw motion signal. Compare both
+            # transitions to the same reference on the same active pixels.
+            m["motion_no_regression"] = (
+                m["candidate_motion_rmse"] <= .002 + m["raw_motion_rmse"]
+                if m["moving_pixels"] else None
+            )
             m["motion_pass"] = (m["moving_pixels"] >= minimum and p05 >= .80 and p95 <= 1.20
+                                and m["motion_no_regression"]
                                 and m["orthogonal_motion_outlier_pixels"] * 20 <= m["moving_pixels"]
                                 if m["moving_pixels"] else None)
             m["coverage_edge_pass"] = (
