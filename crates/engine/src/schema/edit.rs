@@ -900,6 +900,9 @@ pub struct FeatureInfo {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Typed object metadata attached to this feature, keyed by metadata key.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub metadata: serde_json::Map<String, Value>,
 }
 
 fn definition_schema(_: &mut SchemaGenerator) -> Schema {

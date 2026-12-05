@@ -265,6 +265,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
+mod object_metadata;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -842,6 +843,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(board_import::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
+    v.extend(object_metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
