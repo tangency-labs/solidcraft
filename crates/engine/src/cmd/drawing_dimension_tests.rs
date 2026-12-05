@@ -1224,6 +1224,27 @@ fn an_ordinate_sets_preview_keeps_off_the_view_beside_its_own_as_the_sheet_will(
     assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
 }
 
+/// A preview reads a view changed since the page last drew it as the sheet will draw it, not as it was. The
+/// block and its top view 15 mm above, as above, shown; then the top view goes to 1:4, 15 by 10 mm, well
+/// clear of a set 10 above the block. The preview draws the set there, as the sheet does, not below it as
+/// the top view's old box would put it.
+#[test]
+fn an_ordinate_sets_preview_reads_a_view_changed_since_the_page_drew_it_as_the_sheet_will() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0});
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(others[0]), "set": {"scale": "1:4"}}));
+    let preview = preview_scene(&s, &params).unwrap_or_else(|e| panic!("preview_scene: {e}"));
+    let set = run(&mut s, ADD, params);
+    let sheet = sheet_now(&s);
+    let (drawn, block) = (drawn_box(&sheet, &set), view_boundary(&sheet, front));
+    assert!(drawn.min.y > block.max.y, "the sheet draws the set {drawn:?} below the block {block:?}");
+    let previewed = crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts);
+    assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
+}
+
 /// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
 /// as it is: the drawing's standing, which reads every sheet's views at once, still has it current.
 #[test]
