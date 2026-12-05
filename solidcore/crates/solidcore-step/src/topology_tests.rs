@@ -2874,6 +2874,41 @@ fn a_full_circle_edge_between_two_vertices_at_one_point_closes_its_loop() {
     }
 }
 
+/// A disk's full circle starts a little to either side of the quarter grid. The disk is
+/// exact, but clipping a fifth quarter to the seam gives the curve a collapsed spline span.
+#[test]
+fn a_closed_circle_beside_a_quarter_line_keeps_one_edge_and_checks_cleanly() {
+    let radius = 0.05;
+    let center = [10_000.0, 0.0, 0.0];
+    for angle in [0.0, 1e-7, -1e-7, 1e-3] {
+        let mut w = W::default();
+        let point = [center[0] + radius * det::cos(angle), radius * det::sin(angle), 0.0];
+        let vertex = w.vertex(point);
+        let circle = w.circle(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+        let edge = w.add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.)"));
+        let use_ = w.oe(edge, true);
+        let bound = w.bound(&[use_], true, true);
+        let plane = w.plane(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let face = w.face(&[bound], plane, true);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('disk',(#{open}))"));
+        let disk = one_solid(&w.file_with_uncertainty(&[model], 1e-7));
+
+        assert!(disk.sheet);
+        assert_eq!(counts(&disk.brep), [1, 1, 1, 1, 1]);
+        assert_eq!(disk.brep.vertices[0].point, point);
+        let (body, _) = solidcore_ops::body::Body::from_record(&disk.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "start {angle:e}: {report}");
+        let mass = body.mass_properties(1e-10).unwrap();
+        assert!((mass.area - PI * radius * radius).abs() < 1e-10, "start {angle:e}: {}", mass.area);
+        if angle == 1e-3 {
+            let [start, _] = solidcore_ops::label::edge_curve_interval(&disk.brep.edges[0]).unwrap();
+            assert!((start - angle).abs() < 1e-9, "the seam away from the quarter line: {start}");
+        }
+    }
+}
+
 /// A unit square sheet bounded by one closed edge on a closed polygon spline round it (its seam
 /// at (1, 0.5)), from the vertex there to itself, or with `twin_ends` to a second VERTEX_POINT at
 /// the same point.
