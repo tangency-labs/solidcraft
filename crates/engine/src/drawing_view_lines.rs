@@ -275,7 +275,9 @@ fn meshed(
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
-    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
+    // Hidden pieces only when some are drawn: an assembly's are most of its pieces.
+    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis()), hidden || reference_hidden)
+        .map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {
@@ -665,12 +667,20 @@ fn chain(stretches: &[(Vec2, Vec2, bool)], join: f64) -> Vec<(bool, Vec<Vec2>)> 
 }
 
 const SIMPLIFY_VIEW: &str = "show fewer parts in the view or use a simpler model";
+/// What to do when a view's hidden lines are most of its pieces.
+const WITHOUT_HIDDEN: &str = "set the view's visual style to visible edges only, or show fewer parts in the view";
 
 /// What a refusal of a view's lines says on a drawing, with what to do about it there.
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
-        Refused::Work | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
+        Refused::Pieces { most, hidden } if hidden > most / 2 => format!("{e}: {WITHOUT_HIDDEN}"),
+        Refused::Work
+        | Refused::Pieces { .. }
+        | Refused::MeshBuffers(_)
+        | Refused::MeshTriangles(_)
+        | Refused::ViewNodes(_)
+        | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
         }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
@@ -693,6 +703,15 @@ mod tests {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
         }
         assert_eq!(refused(Refused::Cancelled), "drawing the view was cancelled");
+        // Too many pieces, most of them hidden: drawing the view without them is what helps.
+        assert_eq!(
+            refused(Refused::Pieces { most: 1_000_000, hidden: 997_301 }),
+            "the lines are cut into more than 1000000 pieces, 997301 of them hidden: set the view's visual style to visible edges only, or show fewer parts in the view"
+        );
+        assert_eq!(
+            refused(Refused::Pieces { most: 1_000_000, hidden: 2_700 }),
+            "the lines are cut into more than 1000000 pieces, 2700 of them hidden: show fewer parts in the view or use a simpler model"
+        );
         assert_eq!(refused(Refused::EyePlane), Refused::EyePlane.to_string());
         let invalid = Refused::Invalid("the model contains invalid coordinates");
         assert_eq!(refused(invalid), invalid.to_string());
