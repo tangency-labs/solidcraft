@@ -2834,6 +2834,11 @@ pub struct Model {
     fingerprinted: Option<(usize, u64)>,
     /// The document context the last `evaluate` ran in ([`context_digest`]).
     context: u64,
+    /// The Certify geometry digest of the results now held ([`certify_digest`]). A feature's
+    /// fingerprint does not include it. Other changes to [`context`] stay on the cache key and
+    /// on the features that read them; dropping every result when those change rebuilds bodies
+    /// whose inputs did not change.
+    certify_at: u64,
     /// The last active result of each feature hidden by the history marker, with its document
     /// context and reached-component digest. These share the existing states, so rolling back does
     /// not surrender them to the bounded cache. A result leaves this map when its feature is active
@@ -8134,8 +8139,11 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
+        let certify = certify_digest(rigor);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        // The context the results already on the model were built at, before this pass replaces it.
+        // A feature rolled behind the history marker keeps that context with its result.
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
@@ -8145,6 +8153,13 @@ impl Model {
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
         let mut kept_before: Option<std::collections::HashSet<usize>> = None;
         self.context = base_ctx;
+        // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
+        // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
+        // them when it is turned off. A model that has not been evaluated yet has nothing to reuse.
+        if !self.results.is_empty() && self.certify_at != certify {
+            reuse = false;
+        }
+        self.certify_at = certify;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
         let mut import_layouts: BTreeMap<_, _> =
@@ -27502,7 +27517,8 @@ fn eval_feature_kind(
                 let healed = heals.as_ref().and_then(|h| h.body(k));
                 let body = healed.map_or(&b.body, |h| &h.body);
                 let source = healed.map(|h| h.face_source.as_slice());
-                let b = crate::lineage::linked_tool_from(body.clone().with_import_certificate(&digest, f.id)?, f.id, carried, source);
+                let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
+                let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()
