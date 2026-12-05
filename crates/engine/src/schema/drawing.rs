@@ -60,7 +60,7 @@ pub struct DrawingCreateParams {
     #[schemars(with = "String")]
     pub font: Option<String>,
     /// Another design file to draw instead of this design, which may then be empty: a design
-    /// file's path, at most 4096 bytes.
+    /// file's path, at most 4096 bytes. A template with a parts list requires the current design.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub source: Option<String>,
@@ -103,6 +103,14 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub view_letters_reuse: Option<bool>,
+    /// How a dimension writes its length: `decimal`, or `fractional_inch` (where the unit is the inch).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub length_format: Option<String>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64, the fraction a length is rounded to.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
 }
 
 /// `units` as given: `follow_model`, or a length unit the drawing's rules check.

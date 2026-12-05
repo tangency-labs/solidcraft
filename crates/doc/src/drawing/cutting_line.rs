@@ -162,7 +162,7 @@ impl CuttingLine {
     }
 
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
-    fn first_way(&self) -> (Vec2, Vec2) {
+    pub fn first_way(&self) -> (Vec2, Vec2) {
         let (a, b) = match self.points.as_slice() {
             [a, b, ..] => (*a, *b),
             _ => (Vec2::ZERO, Vec2::X),
@@ -215,6 +215,25 @@ impl CuttingLine {
             (Projection::Third, ProjectedSide::Above) => ProjectedSide::Below,
             (Projection::Third, ProjectedSide::Below) => ProjectedSide::Above,
         }
+    }
+
+    /// The line a body is cut along when it cannot tell a step no longer than `tol` from none
+    /// (`ModelBody::section_closing`, scaled to the part): this one with each such step closed
+    /// (solidcore's [`solidcraft_feature_drawing::ops::section_reach::close_short_segments`]). The leg after it is
+    /// moved onto the line of the leg before (by `tol` at most) and the cut is made as if the
+    /// step were not there. A line closed to two points is one
+    /// straight cut, a full section's. A line whose closed points no longer make a cutting line
+    /// is refused, in those words.
+    pub fn closed_within(&self, tol: f64) -> Result<CuttingLine> {
+        let points: Vec<[f64; 2]> = self.points.iter().map(|p| [p.x, p.y]).collect();
+        let closed = solidcraft_feature_drawing::ops::section_reach::close_short_segments(&points, tol);
+        if closed == points {
+            return Ok(self.clone());
+        }
+        let kind = if closed.len() == 2 { SectionKind::Full } else { self.kind };
+        CuttingLine::new(kind, closed.into_iter().map(|[x, y]| Vec2::new(x, y)).collect(), self.arrows).map_err(|why| {
+            DocError::Invalid(format!("a cutting line with its steps no longer than {tol:.3e} mm closed is no longer a cutting line: {why}"))
+        })
     }
 
     /// Each segment's cutting plane in the model: through the segment and the parent's normal, its x

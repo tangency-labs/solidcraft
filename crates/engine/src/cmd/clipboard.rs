@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use solidcraft_doc::{FeatureKind, PlaneRef};
+use solidcraft_doc::construct::GeoRef;
+use solidcraft_doc::{AxisRef, FeatureKind, PlaneRef};
 
 use super::CommandSpec;
-use crate::params::{bad, name_or_id_values, vec3};
+use crate::params::{bad, move3, name_or_id_values};
 use crate::schema::timeline_clipboard::{CopyParams, CopyResult, PasteError, PasteParams, PasteResult, Pasted};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -138,7 +139,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "nothing copied (timeline.copy first)"));
     }
     let translate = match p.get("translate") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
+        Some(v) => Some(move3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
         None => None,
     };
     // A body transfer records which component bodies moved to, but the copies go into the
@@ -210,6 +211,19 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
+        if let FeatureKind::Coil { axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { body, .. } }), .. } = &f.kind
+            && let FeatureKind::Coil {
+                axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { path, author_path: author, at, name, .. } }), ..
+            } = &mut kind
+        {
+            if bodies.contains_key(body.as_ref()) {
+                let source_frame = s.model.state().body(body.as_ref()).and_then(|source| copied_frames.get(&source.feature)).unwrap_or(&m);
+                *at = solidcraft_doc::apply_point(source_frame, *at);
+                *name = solidcraft_doc::remap_topology(name, &sketches, &bodies);
+                path.clone_from(&author_path);
+            }
+            author.clone_from(&author_path);
+        }
         if let FeatureKind::Sketch { plane, sketch } = &mut kind {
             // Same-design pasted sketch links keep referring to their original definitions.
             solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
@@ -290,10 +304,30 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             for param in sketch.dimension_params_mut() {
                 if let Some(pn) = param.clone() {
                     let (e, u) = doc.param(&pn).map(|x| (x.expr.clone(), x.unit.clone())).unwrap_or_else(|| (pn.clone(), "mm".into()));
-                    *param = Some(doc.new_model_param(&e, &u));
+                    *param = Some(doc.new_model_param(&e, &u)?);
                 }
             }
-            super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift);
+            let mut taken_driven = std::collections::BTreeSet::new();
+            for param in sketch.driven_dimension_params_mut() {
+                if let Some(pn) = param.clone() {
+                    let mut n = 2usize;
+                    let fresh = loop {
+                        let cand = format!("{pn}_{n}");
+                        let taken = doc.param(&cand).is_some()
+                            || doc.text_param(&cand).is_some()
+                            || doc.is_driven_param(&cand)
+                            || doc.features.iter().any(|x| x.param_names.iter().any(|y| y == &cand))
+                            || taken_driven.contains(&cand);
+                        if !taken {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    taken_driven.insert(fresh.clone());
+                    *param = Some(fresh);
+                }
+            }
+            super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
         if moved {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
@@ -315,6 +349,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.component = comp;
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            nf.plain_face_names = false;
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
@@ -335,6 +370,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
+    solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
     for pasted in &made {
         let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
@@ -1041,6 +1078,26 @@ mod tests {
         // (one moved 50 mm), which the boolean and the measure each round in their own way:
         // a few 1e-6 mm³ on 5000.
         assert!((v("Plate") - v("Plate (2)")).abs() < 1e-8 * v("Plate"), "each plate carries one spring: {} vs {}", v("Plate"), v("Plate (2)"));
+    }
+
+    #[test]
+    fn a_pasted_coil_follows_the_pasted_edge_into_a_component() {
+        let mut s = Session::default();
+        let base = run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"name":"Base","body_name":"Block"}));
+        let name = format!("F{}:-x|F{}:-y", base["feature"], base["feature"]);
+        run(
+            &mut s,
+            "solid.coil",
+            json!({"axis":{"type":"placed_edge","body":"Block","path":[],"at":[0,0,5],"name":name},
+                   "diameter":20,"pitch":6,"revolutions":2,"section_size":2,"body_name":"Spring","name":"Wind"}),
+        );
+        let component = run(&mut s, "component.create", json!({"name":"Copy Part","activate":false}));
+        run(&mut s, "timeline.copy", json!({"features":["Base","Wind"]}));
+        let pasted = run(&mut s, "timeline.paste", json!({"translate":[50,0,0],"component":component["component"]}));
+        assert_eq!(pasted["errors"].as_array().map(Vec::len), Some(0), "{pasted}");
+        let state = s.world_state().unwrap();
+        let bounds = |name: &str| state.body(name).unwrap().body.exact_bounds().unwrap();
+        assert!((bounds("Spring (2)").min.x - bounds("Spring").min.x - 50.).abs() < 1e-6);
     }
 
     /// A copied body transfer is left out of a paste: the copies go into the component they are

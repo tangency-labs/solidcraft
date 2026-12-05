@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{Joint, JointKind, JointOrigin, Snap};
 use crate::{Document, apply_point, apply_vector};
@@ -94,6 +94,8 @@ impl Document {
                     exprs: Default::default(),
                     offset_xy: [0.0; 2],
                     captured: None,
+                    base_values: None,
+                    base_exprs: Vec::new(),
                     constraint: None,
                 });
                 next = next.saturating_sub(1);

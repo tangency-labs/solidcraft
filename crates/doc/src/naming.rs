@@ -16,6 +16,7 @@
 //! resolve through them say so. Names are worked out lazily, on first request.
 
 use solidcraft_geom::prelude::*;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use solidcore_record::{Vec2, Vec3};
@@ -35,6 +36,96 @@ pub struct NamingOrigin {
     pub mats: Vec<crate::Mat>,
 }
 
+/// Cached persistent edge names of a body, with an O(1) exact-name index.
+#[derive(Debug)]
+pub(crate) struct EdgeNameIndex {
+    pub(crate) names: Vec<String>,
+    pub(crate) by_name: HashMap<String, usize>,
+    /// Whether any cached edge name uses the older colon-nested form (`:blend:` / `:inner:`).
+    has_old_form: bool,
+}
+
+impl EdgeNameIndex {
+    fn from_names(names: Vec<String>) -> Self {
+        let mut by_name = HashMap::with_capacity(names.len());
+        let mut has_old_form = false;
+        for (i, n) in names.iter().enumerate() {
+            has_old_form |= crate::persistent_name::in_old_form(n);
+            by_name.entry(n.clone()).or_insert(i);
+        }
+        Self { names, by_name, has_old_form }
+    }
+
+    /// The first edge whose name matches `name` (in either text form), matching
+    /// `names.iter().position(|n| same_edge(n, name))` in O(1) for current names.
+    pub(crate) fn find_exact(&self, name: &str) -> Option<usize> {
+        if !self.has_old_form {
+            if let Some(&i) = self.by_name.get(name) {
+                return Some(i);
+            }
+            if crate::persistent_name::in_old_form(name)
+                && let Ok(parsed) = crate::persistent_name::EdgeName::parse(name)
+            {
+                return self.by_name.get(&parsed.to_string()).copied();
+            }
+            return None;
+        }
+        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name))
+    }
+}
+
+/// Cached persistent vertex names of a body, with incident face lists and an O(1) exact-name index.
+#[derive(Debug)]
+pub(crate) struct VertexNameIndex {
+    pub(crate) names: Vec<String>,
+    pub(crate) by_name: HashMap<String, usize>,
+    pub(crate) incident: Vec<Vec<u32>>,
+    /// Whether any cached vertex name uses the older colon-nested form (`:blend:` / `:inner:`).
+    has_old_form: bool,
+}
+
+impl VertexNameIndex {
+    fn empty() -> Self {
+        Self { names: Vec::new(), by_name: HashMap::new(), incident: Vec::new(), has_old_form: false }
+    }
+
+    fn from_parts(names: Vec<String>, incident: Vec<Vec<u32>>) -> Self {
+        let mut by_name = HashMap::with_capacity(names.len());
+        let mut has_old_form = false;
+        for (i, n) in names.iter().enumerate() {
+            if !n.is_empty() && incident.get(i).is_some_and(|fs| !fs.is_empty()) {
+                has_old_form |= crate::persistent_name::in_old_form(n);
+                by_name.entry(n.clone()).or_insert(i);
+            }
+        }
+        Self { names, by_name, incident, has_old_form }
+    }
+
+    /// The first non-orphan vertex whose name matches `name` (in either text form), matching
+    /// the linear `same_edge` scan in O(1) for current names.
+    pub(crate) fn find_exact(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        if !self.has_old_form {
+            if let Some(&v) = self.by_name.get(name) {
+                return Some(v);
+            }
+            if crate::persistent_name::in_old_form(name)
+                && let Ok(parsed) = crate::persistent_name::EdgeName::parse(name)
+            {
+                return self.by_name.get(&parsed.to_string()).copied();
+            }
+            return None;
+        }
+        self.names
+            .iter()
+            .enumerate()
+            .find(|(v, n)| !n.is_empty() && self.incident.get(*v).is_some_and(|fs| !fs.is_empty()) && crate::persistent_name::same_edge(n, name))
+            .map(|(v, _)| v)
+    }
+}
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -45,6 +136,10 @@ pub struct NameCell {
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
     names: Arc<OnceLock<Arc<Names>>>,
+    /// Cached edge names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
+    edge_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,
+    /// Cached vertex names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
+    vertex_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>>,
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
     /// How deep the chain of features that named it is, for names taken from a saved model
@@ -60,7 +155,17 @@ impl NameCell {
     }
     /// Names of a body made by `origin`'s feature, following `lineage` where it is known.
     pub(crate) fn traced(origin: Option<Arc<NamingOrigin>>, lineage: Option<Arc<Lineage>>) -> Self {
-        NameCell { origin, cached_construction: None, lineage, names: Arc::new(OnceLock::new()), copy_of: None, saved_depth: None, saved: false }
+        NameCell {
+            origin,
+            cached_construction: None,
+            lineage,
+            names: Arc::new(OnceLock::new()),
+            edge_names: Arc::new(OnceLock::new()),
+            vertex_names: Arc::new(OnceLock::new()),
+            copy_of: None,
+            saved_depth: None,
+            saved: false,
+        }
     }
     /// Names already known, taken as they are.
     pub fn known(names: Arc<Vec<String>>) -> Self {
@@ -95,6 +200,11 @@ impl NameCell {
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.names) as usize
     }
+    /// Weak reference to the lazy names cell, for O(1) cache identity checks without computing
+    /// or retaining names.
+    pub(crate) fn names_cell(&self) -> std::sync::Weak<OnceLock<Arc<Names>>> {
+        Arc::downgrade(&self.names)
+    }
     /// The same origin, lineage and depth with nothing worked out yet: for a body given a new
     /// name, whose faces' names may be made from it. Names with nothing to work them out from
     /// again (a saved model's) are kept, only those made from the old name following it (#21192).
@@ -118,7 +228,17 @@ impl NameCell {
     fn shared(names: Arc<Names>) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(names);
-        NameCell { origin: None, cached_construction: None, lineage: None, names: Arc::new(cell), copy_of: None, saved_depth: None, saved: false }
+        NameCell {
+            origin: None,
+            cached_construction: None,
+            lineage: None,
+            names: Arc::new(cell),
+            edge_names: Arc::new(OnceLock::new()),
+            vertex_names: Arc::new(OnceLock::new()),
+            copy_of: None,
+            saved_depth: None,
+            saved: false,
+        }
     }
 }
 
@@ -135,6 +255,22 @@ impl NameCell {
     /// Whether these are names a saved model kept ([`NameCell::saved`]), not worked out here.
     pub(crate) fn is_saved(&self) -> bool {
         self.saved
+    }
+    /// Already-computed face names, without forcing lazy naming or meshing.
+    pub(crate) fn cached_names(&self) -> Option<Arc<Names>> {
+        self.names.get().cloned()
+    }
+    /// Already-computed edge names for `body`, without meshing.
+    pub(crate) fn cached_edge_names(&self, body: &solidcraft_kernel::Body) -> Option<Arc<EdgeNameIndex>> {
+        self.edge_names.get().filter(|(cached, _)| cached.same_shape(body)).map(|(_, index)| index.clone())
+    }
+    /// Whether this cell retains an earlier `ModelState` or source `ModelBody`.
+    pub(crate) fn retains_ancestors(&self) -> bool {
+        self.origin.is_some() || self.copy_of.is_some()
+    }
+    /// The body this cell copies its names from, if any.
+    pub(crate) fn copy_source(&self) -> Option<&Arc<ModelBody>> {
+        self.copy_of.as_ref()
     }
     fn detach_ancestors(&mut self, pending: &mut Vec<NamingAncestor>) {
         if let Some(origin) = self.origin.take().and_then(Arc::into_inner) {
@@ -174,14 +310,15 @@ impl Drop for NameCell {
     }
 }
 
+pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one,
-    locate_vertex,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
+    locate_face_on_body, locate_one, locate_vertex,
 };
 pub use crate::piece_names::parent_piece;
 
 /// Deeper chains than this are named by position only (bounded work and stack).
-const MAX_DEPTH: usize = 400;
+pub(crate) const MAX_DEPTH: usize = 400;
 
 /// How deep the bodies a feature makes on `before` are in the chain of features that named them.
 pub(crate) fn depth_after(before: &ModelState) -> usize {
@@ -684,6 +821,70 @@ fn warm_chain(b: &ModelBody, ready: fn(&ModelBody) -> bool, name: fn(&ModelBody)
     }
 }
 
+/// Materializes `b`'s exact face names without meshing, caching them into `b.names.names`.
+fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
+    if let Some(known) = b.names.names.get() {
+        return Some(known.clone());
+    }
+    if limit == 0 {
+        return None;
+    }
+    if let Some(source) = b.names.copy_of.as_ref() {
+        let known = resolve_names_no_mesh(source, limit - 1)?;
+        let _ = b.names.names.set(known.clone());
+        return Some(known);
+    }
+    let o = b.names.origin.as_ref()?;
+    if o.depth >= MAX_DEPTH {
+        if b.body.is_mesh() {
+            return None;
+        }
+        let fallback = Arc::new(Names::unverified((0..b.body.face_count()).map(|k| format!("{}:face:{k}", b.name)).collect(), &[], None));
+        let _ = b.names.names.set(fallback.clone());
+        return Some(fallback);
+    }
+    let lineage = b.names.lineage.as_ref()?;
+    let derived = Arc::new(crate::history_names::derive_exact_no_mesh(b, o, lineage)?);
+    let _ = b.names.names.set(derived.clone());
+    Some(derived)
+}
+
+/// Returns a detached `NameCell` for storing `b` inside `EvalCache` without pinning
+/// `NamingOrigin::before` or `copy_of` chains, when `b`'s exact names can be materialized
+/// without meshing and no downstream compatibility path needs its live `origin`.
+pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
+    if !b.names.retains_ancestors() || b.frame_member_line.is_some() {
+        return None;
+    }
+    if let Some(o) = b.names.origin.as_ref()
+        && matches!(o.feature.kind, FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. })
+    {
+        return None;
+    }
+    resolve_names_no_mesh(b, 16)?;
+    let cached_construction = b.names.cached_construction.or_else(|| {
+        let o = b.names.origin.as_ref()?;
+        (o.feature.id == b.feature
+            && matches!(
+                &o.feature.kind,
+                FeatureKind::Box { operation: crate::Operation::NewBody, .. } | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            )
+            && o.before.body(&b.name).is_none())
+        .then_some(o.feature.id)
+    });
+    Some(NameCell {
+        origin: None,
+        cached_construction,
+        lineage: None,
+        names: b.names.names.clone(),
+        edge_names: b.names.edge_names.clone(),
+        vertex_names: b.names.vertex_names.clone(),
+        copy_of: None,
+        saved_depth: b.names.depth(),
+        saved: true,
+    })
+}
+
 /// A body's names, with what finding them again needs: from the history of the feature that
 /// made it where it reports one, else from geometry (unverified).
 pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
@@ -707,7 +908,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
             // Exact history needs no mesh; geometry does (its face count is the mesh's).
             let names = match b.names.origin.as_ref() {
                 Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
-                    let centres = || face_centres(b);
+                    let centres = || face_centres(b).unwrap_or_default();
                     Names::unverified(geometric_names(b, o, face_count(b)), &mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres))
                 }),
                 _ => Names::unverified((0..face_count(b)).map(|k| format!("{}:face:{k}", b.name)).collect(), &[], None),
@@ -719,16 +920,8 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
 
 /// Pairs of faces of a body that share an edge (from its exact B-rep edges).
 pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
-    crate::history_names::face_pairs(b.body.record().edges.iter().map(|e| {
-        let mut faces: Vec<usize> = Vec::with_capacity(e.uses.len());
-        for u in &e.uses {
-            let f = u.face as usize;
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-        faces.into_iter()
-    }))
+    let topology = b.body.topology();
+    crate::history_names::face_pairs((0..topology.edge_count()).map(|e| topology.edge_faces(e).into_iter()))
 }
 
 /// Work out a body's face names from the feature that made it and the model before it, by
@@ -939,28 +1132,60 @@ pub fn strip_edge_piece(n: &str) -> String {
     crate::piece_names::strip_edge_piece(n)
 }
 
-/// Edges sharing a name: number them along the longest axis of their spread.
-fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
+/// Items sharing a name: number them along the longest axis of their spread.
+fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, mark: char, skip_empty: bool) {
+    use std::collections::hash_map::Entry;
+    use std::fmt::Write as _;
+
     // The pieces of each name, gathered in one pass (a faceted body has thousands of names).
-    let mut groups: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
-    for (i, n) in names.iter().enumerate() {
-        groups.entry(n.clone()).or_default().push(i);
-    }
-    for (n, same) in groups {
-        if same.len() < 2 {
-            continue;
+    let duplicates: Vec<Vec<usize>> = {
+        let mut seen: HashMap<&str, Result<usize, usize>> = HashMap::with_capacity(names.len());
+        let mut dups: Vec<Vec<usize>> = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            if skip_empty && n.is_empty() {
+                continue;
+            }
+            match seen.entry(n.as_str()) {
+                Entry::Vacant(e) => {
+                    e.insert(Ok(i));
+                }
+                Entry::Occupied(mut e) => match *e.get() {
+                    Ok(first) => {
+                        let slot = dups.len();
+                        dups.push(vec![first, i]);
+                        let _ = e.insert(Err(slot));
+                    }
+                    Err(slot) => {
+                        if let Some(group) = dups.get_mut(slot) {
+                            group.push(i);
+                        }
+                    }
+                },
+            }
         }
-        let centre = |j: usize| {
-            let ps = pts.get(j).cloned().unwrap_or_default();
-            ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)
-        };
-        let order = along_spread(same.iter().map(|j| (*j, centre(*j))).collect());
-        for (k, j) in order.iter().enumerate() {
-            if let Some(slot) = names.get_mut(*j) {
-                *slot = format!("{n}{mark}{}", k + 1);
+        dups
+    };
+    for same in duplicates {
+        let order = along_spread(same.iter().map(|&j| (j, centre(j))).collect());
+        for (k, j) in order.into_iter().enumerate() {
+            if let Some(slot) = names.get_mut(j) {
+                let _ = write!(slot, "{mark}{}", k + 1);
             }
         }
     }
+}
+
+/// Edges sharing a name: number them along the longest axis of their spread.
+fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
+    number_pieces_by(
+        names,
+        |j| {
+            let ps = pts.get(j).map(Vec::as_slice).unwrap_or(&[]);
+            ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)
+        },
+        mark,
+        false,
+    );
 }
 
 /// The items of `cs` (index, centre) ordered along the longest axis of their centres' spread,
@@ -997,16 +1222,17 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     order.into_iter().map(|(j, _)| j).collect()
 }
 
-/// Each face's centre: the mean of the sampled centres of its triangles.
-pub(crate) fn face_centres(b: &ModelBody) -> Vec<Vec3> {
-    samples(&b.mesh(), face_count(b)).into_iter().map(|ps| ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)).collect()
+/// Each face's centre: the area-weighted centroid from the kernel.
+pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>> {
+    let fs = b.body.faces(0.01)?;
+    Ok(fs.into_iter().map(|f| f.centroid).collect())
 }
 
 /// The name of a face new to `f` (a feature that went through `eval::naming_feature`).
 fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usize, fid: u64, curves: &std::cell::OnceCell<Curves>) -> String {
     let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
     match &f.kind {
-        FeatureKind::Extrude { sketch, .. } => {
+        FeatureKind::Extrude { sketch, .. } | FeatureKind::SheetBase { sketch, .. } => {
             let Some(ss) = before.sketch(sketch.0) else { return format!("F{fid}:face:{fi}") };
             let n = ss.plane.normal();
             // A face across the extrusion is a cap; others sweep a sketch curve.
@@ -1185,24 +1411,39 @@ fn polyline_dist(pts: &[Vec2], q: Vec2) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
+/// Cached names and exact-lookup index of a body's edges (by mesh edge index).
+pub(crate) fn edge_name_index(b: &ModelBody) -> Arc<EdgeNameIndex> {
+    let build = || {
+        let faces = face_names(b);
+        Arc::new(EdgeNameIndex::from_names(edge_names_from(b, &faces)))
+    };
+    let (body, index) = b.names.edge_names.get_or_init(|| (b.body.clone(), build()));
+    if body.same_shape(&b.body) { index.clone() } else { build() }
+}
+
 /// Names of a body's edges (by mesh edge index): `<face A>|<face B>`, numbered when repeated.
 pub fn edge_names(b: &ModelBody) -> Vec<String> {
-    edge_names_from(b, &face_names(b))
+    edge_name_index(b).names.clone()
 }
 
 /// Names of a body's edges from its faces' names `faces`.
 fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
-    let m = b.mesh();
-    let mut names: Vec<String> = m
-        .edge_faces
-        .iter()
-        .map(|fs| {
-            let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
-            n.sort();
-            n.join("|")
-        })
-        .collect();
-    let pts: Vec<Vec<Vec3>> = m.edges.clone();
+    let name = |fs: &[u32]| {
+        let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
+        n.sort();
+        n.join("|")
+    };
+    if b.body.is_mesh() {
+        // An imported mesh body has no exact edges: its display mesh's edges keep the names its
+        // saved references use.
+        let m = b.mesh();
+        let mut names: Vec<String> = m.edge_faces.iter().map(|fs| name(fs)).collect();
+        number_pieces(&mut names, &m.edges, '~');
+        return names;
+    }
+    let edges = b.body.edge_faces_and_points();
+    let mut names: Vec<String> = edges.iter().map(|(fs, _)| name(fs)).collect();
+    let pts: Vec<Vec<Vec3>> = edges.into_iter().map(|(_, p)| p).collect();
     number_pieces(&mut names, &pts, '~');
     names
 }
@@ -1215,28 +1456,18 @@ pub fn find_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<Vec3, String> 
 
 /// Names of the edges nearest each point on a body (for storing references).
 pub fn edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
-    let m = b.mesh();
-    let names = edge_names(b);
-    pts.iter()
-        .map(|p| {
-            m.edges
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min), i))
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .and_then(|(_, i)| names.get(i).cloned())
-                .unwrap_or_default()
-        })
-        .collect()
+    let edges = edge_name_index(b);
+    let lines = b.edge_lines();
+    pts.iter().map(|p| lines.nearest(*p).and_then(|i| edges.names.get(i).cloned()).unwrap_or_default()).collect()
 }
 
 /// Incident face indices (sorted, deduplicated) for each B-rep vertex in `record`.
-pub(crate) fn vertex_incident_faces(record: &solidcore_record::brep::Brep) -> Vec<Vec<u32>> {
-    let mut per_vertex = vec![Vec::new(); record.vertices.len()];
-    for edge in &record.edges {
-        for &v in &edge.vertices {
+pub(crate) fn vertex_incident_faces(topology: solidcraft_kernel::topology::BodyTopology<'_>) -> Vec<Vec<u32>> {
+    let mut per_vertex = vec![Vec::new(); topology.vertex_count()];
+    for e in 0..topology.edge_count() {
+        for v in topology.edge_vertices(e).into_iter().flatten() {
             if let Some(fs) = per_vertex.get_mut(v as usize) {
-                fs.extend(edge.uses.iter().map(|u| u.face));
+                fs.extend(topology.edge_uses(e).into_iter().flatten().map(|u| u.face));
             }
         }
     }
@@ -1247,19 +1478,29 @@ pub(crate) fn vertex_incident_faces(record: &solidcore_record::brep::Brep) -> Ve
     per_vertex
 }
 
+/// Cached names, incident faces, and exact-lookup index of a body's vertices. Empty for a mesh body.
+pub(crate) fn vertex_name_index(b: &ModelBody) -> Arc<VertexNameIndex> {
+    let build = || {
+        if b.body.is_mesh() {
+            return Arc::new(VertexNameIndex::empty());
+        }
+        let incident = vertex_incident_faces(b.body.topology());
+        let faces = face_names(b);
+        let names = vertex_names_of(&b.body, &incident, &faces);
+        Arc::new(VertexNameIndex::from_parts(names, incident))
+    };
+    let (body, index) = b.names.vertex_names.get_or_init(|| (b.body.clone(), build()));
+    if body.same_shape(&b.body) { index.clone() } else { build() }
+}
+
 /// Names of a body's vertices (by B-rep record vertex index): `<face A>|<face B>|…`, numbered
 /// with `~k` when repeated along the longest axis of their spread. Empty for a mesh body.
 pub fn vertex_names(b: &ModelBody) -> Vec<String> {
-    if b.body.is_mesh() {
-        return Vec::new();
-    }
-    let record = b.body.record();
-    let incident = vertex_incident_faces(record);
-    vertex_names_from_record(record, &incident, &face_names(b))
+    vertex_name_index(b).names.clone()
 }
 
-/// Names of `record`'s vertices from `incident` face indices and face names `faces`.
-pub(crate) fn vertex_names_from_record(record: &solidcore_record::brep::Brep, incident: &[Vec<u32>], faces: &[String]) -> Vec<String> {
+/// Names of `body`'s vertices from `incident` face indices and face names `faces`.
+pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &[String]) -> Vec<String> {
     let mut names: Vec<String> = incident
         .iter()
         .map(|fs| {
@@ -1268,21 +1509,9 @@ pub(crate) fn vertex_names_from_record(record: &solidcore_record::brep::Brep, in
             n.join("|")
         })
         .collect();
-    let mut non_empty = Vec::new();
-    let mut indices = Vec::new();
-    let mut non_empty_pts = Vec::new();
-    for (i, (n, v)) in names.iter().zip(&record.vertices).enumerate() {
-        if !n.is_empty() {
-            non_empty.push(n.clone());
-            indices.push(i);
-            non_empty_pts.push(vec![Vec3::new(v.point[0], v.point[1], v.point[2])]);
-        }
-    }
-    number_pieces(&mut non_empty, &non_empty_pts, '~');
-    for (i, n) in indices.into_iter().zip(non_empty) {
-        if let Some(slot) = names.get_mut(i) {
-            *slot = n;
-        }
+    let limit = names.len().min(body.topology().vertex_count());
+    if let Some(prefix) = names.get_mut(..limit) {
+        number_pieces_by(prefix, |j| body.vertex_point(j).unwrap_or(Vec3::ZERO), '~', true);
     }
     names
 }
@@ -1293,15 +1522,11 @@ pub(crate) fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
-    let record = b.body.record();
-    let incident = vertex_incident_faces(record);
+    let incident = vertex_incident_faces(b.body.topology());
     let reach = (b.body.size() * 2e-3).max(1e-3);
-    record
-        .vertices
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| incident.get(*i).is_some_and(|fs| !fs.is_empty()))
-        .map(|(i, v)| (Vec3::new(v.point[0], v.point[1], v.point[2]).dist(at), i))
+    (0..b.body.topology().vertex_count())
+        .filter(|i| incident.get(*i).is_some_and(|fs| !fs.is_empty()))
+        .filter_map(|i| Some((b.body.vertex_point(i)?.dist(at), i)))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, i)| i)
@@ -1313,6 +1538,9 @@ pub(crate) fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
 pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
     pts.iter()
         .map(|p| {
+            // Exact distances of a point on two faces at once (walls touching along a line) differ
+            // only by rounding: within `ON` the first body's face is the one, as it is at 0.
+            const ON: f64 = 1e-9;
             let mut best: Option<(f64, String)> = None;
             for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
                 // A point on a body's face, found by exact geometry, names that face (#20260).
@@ -1321,13 +1549,12 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
                     break;
                 }
                 let tol = (b.body.size() * 1e-3).max(1e-3);
-                let idx = FaceIndex::new(&b.mesh(), face_count(b));
-                if let Some((d, f)) = idx.face_and_dist_at(*p, tol)
-                    && best.as_ref().is_none_or(|(bd, _)| d < *bd)
+                if let Some((d, f)) = b.body.face_and_dist_at(*p, tol)
+                    && best.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
                 {
                     let name = face_names(b).get(f).cloned().unwrap_or_default();
                     best = Some((d, name));
-                    if d == 0.0 {
+                    if d <= ON {
                         break;
                     }
                 }
@@ -1337,19 +1564,66 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         .collect()
 }
 
+/// [`face_names_at`] for the pick of a face to thread. A pick on a rim of a cylinder lies on the
+/// cylinder and on the face beside it (a boss's top, its chamfer, the body under it), each at a
+/// distance of a rounding error; which one [`face_names_at`] names comes down to the record's
+/// order. The cylinder is the face meant: a thread named after the face beside it moves its pick
+/// into that face, where no cylinder is (#24989). So of the faces that hold the point, each
+/// measured exactly as it is trimmed to within its body's modelling tolerance, the nearest
+/// cylinder over every body is named. A point that no cylinder holds is named as
+/// [`face_names_at`] names it.
+pub fn cylinder_face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
+    pts.iter()
+        .map(|p| {
+            let mut best: Option<(f64, &ModelBody, usize)> = None;
+            for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+                let Ok(faces) = b.body.faces_within(*p, b.body.tolerance()) else { continue };
+                for (f, d) in faces {
+                    if matches!(solidcraft_kernel::face_surface(&b.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. }))
+                        && best.is_none_or(|(bd, _, _)| d < bd)
+                    {
+                        best = Some((d, b, f));
+                    }
+                }
+            }
+            match best {
+                Some((_, b, f)) => face_names(b).get(f).cloned().unwrap_or_default(),
+                None => face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
 /// Capture a face name from the recorded projection body only.
 pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
     if body.body.is_mesh() || !point.is_finite() {
         return None;
     }
-    let mesh = body.mesh();
-    let count = face_count(body);
-    if mesh.triangles.len() > 2_000_000 || count > 50_000 {
+    if body.body.face_count() > 50_000 {
         return None;
     }
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
-    let index = FaceIndex::new(&mesh, count).face_at(point, tolerance)?;
+    let index = body.body.face_at(point, tolerance)?;
     face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
+}
+
+/// Whether `name` is a linked face of Import feature `feature` disambiguated by a positional tie
+/// number (`F<feature>:link:<digest>#<k>` or `F<feature>:link:<digest>#[…]#<k>`), which can shift
+/// onto a different sibling face when faces are added or removed.
+pub fn is_tie_numbered_link_face(name: &str, feature: u64) -> bool {
+    let clean = name.trim_start_matches(crate::name_lookup::LEGACY_MARK);
+    let prefix = format!("F{feature}:link:");
+    if !clean.starts_with(&prefix) {
+        return false;
+    }
+    clean.rsplit_once('#').is_some_and(|(_, digits)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `name` (a face name, or an edge/vertex name joining face names with `|`) references a
+/// positional tie-numbered linked face of Import feature `feature`.
+pub fn has_tie_numbered_link_face(name: &str, feature: u64) -> bool {
+    let clean = crate::piece_names::strip_edge_number(name.trim_start_matches(crate::name_lookup::LEGACY_MARK));
+    clean.split('|').any(|part| is_tie_numbered_link_face(part, feature))
 }
 
 /// The names the faces of `imported` have in `part`, by body, then face (empty where not known):
@@ -1361,37 +1635,46 @@ pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
 pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::ImportedBody]) -> Vec<Vec<String>> {
     let solids: Vec<&ModelBody> = part.bodies.iter().filter(|b| !b.body.is_mesh()).collect();
     let indices: Vec<OnceLock<Option<FaceIndex>>> = solids.iter().map(|_| OnceLock::new()).collect();
-    imported
-        .iter()
-        .map(|read| {
-            let probe = ModelBody::new(String::new(), read.body.clone(), 0);
-            let points: Vec<Option<Vec3>> = face_spots(&probe).into_iter().map(|s| s.map(|s| s.point)).collect();
-            let best = solids
-                .iter()
-                .zip(&indices)
-                .filter_map(|(b, index)| {
-                    let tol = (b.body.size() * 2e-3).max(1e-3);
-                    let near = b.outline_bounds().inflated(tol);
-                    if !points.iter().flatten().any(|p| near.contains(*p)) {
-                        return None;
-                    }
-                    // Like face_name_at_body, a body too large to index is left unnamed.
-                    let index = index
-                        .get_or_init(|| {
-                            let mesh = b.mesh();
-                            (mesh.triangles.len() <= 2_000_000 && face_count(b) <= 50_000).then(|| FaceIndex::new(&mesh, face_count(b)))
-                        })
-                        .as_ref()?;
-                    let hits: Vec<Option<usize>> = points.iter().map(|p| p.and_then(|p| index.face_at(p, tol))).collect();
-                    Some((hits.iter().flatten().count(), *b, hits))
-                })
-                .filter(|(n, ..)| *n > 0)
-                .max_by_key(|(n, b, _)| (*n, b.name == read.name));
-            let Some((_, b, hits)) = best else { return Vec::new() };
-            let names = face_names(b);
-            hits.into_iter().map(|h| h.and_then(|i| names.get(i).cloned()).unwrap_or_default()).collect()
-        })
-        .collect()
+    let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
+        // Exact B-rep match: when records were preserved directly without a STEP round-trip,
+        // face indices agree 1:1 with no tessellation or spatial lookup needed.
+        if let Some(exact) = solids.iter().filter(|b| b.body.record() == read.body.record()).max_by_key(|b| b.name == read.name) {
+            if exact.names.cached_names().is_none() && exact.names.origin.is_none() && exact.names.copy_of.is_none() {
+                return (0..exact.body.face_count()).map(|k| format!("{}:face:{k}", exact.name)).collect();
+            }
+            return face_names(exact).as_ref().clone();
+        }
+        let probe = ModelBody::new(String::new(), read.body.clone(), 0);
+        let points: Vec<Option<Vec3>> = face_spots(&probe).into_iter().map(|s| s.map(|s| s.point)).collect();
+        let best = solids
+            .iter()
+            .zip(&indices)
+            .filter_map(|(b, index)| {
+                let tol = (b.body.size() * 2e-3).max(1e-3);
+                let near = b.outline_bounds().inflated(tol);
+                if !points.iter().flatten().any(|p| near.contains(*p)) {
+                    return None;
+                }
+                // Like face_name_at_body, a body too large to index is left unnamed.
+                let index = index
+                    .get_or_init(|| {
+                        let mesh = b.mesh();
+                        (mesh.triangles.len() <= 2_000_000 && face_count(b) <= 50_000).then(|| FaceIndex::new(&mesh, face_count(b)))
+                    })
+                    .as_ref()?;
+                let hits: Vec<Option<usize>> = points.iter().map(|p| p.and_then(|p| index.face_at(p, tol))).collect();
+                Some((hits.iter().flatten().count(), *b, hits))
+            })
+            .filter(|(n, ..)| *n > 0)
+            .max_by_key(|(n, b, _)| (*n, b.name == read.name));
+        let Some((_, b, hits)) = best else { return Vec::new() };
+        let names = face_names(b);
+        hits.into_iter().map(|h| h.and_then(|i| names.get(i).cloned()).unwrap_or_default()).collect()
+    };
+    if imported.len() <= 1 {
+        return imported.iter().map(carry).collect();
+    }
+    solidcraft_kernel::map_on_threads(imported, 16, carry).into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// Where a face is, for a script: a point that lies on it and picks it, and the plane, cylinder,
@@ -1853,6 +2136,51 @@ mod tests {
         assert_eq!(pairs.len(), 12);
     }
 
+    /// #18013: saved edge references keep their names on a design with one solid body and one
+    /// imported mesh body. The solid's edges are named from its exact edges and each name still
+    /// finds its edge; the mesh body (no exact edges) is named from its display mesh, unchanged.
+    #[test]
+    fn saved_edge_names_stay_on_a_solid_and_an_imported_mesh_body() {
+        let solid = ModelBody::new("Block".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        // An imported mesh box: 12 triangles.
+        let c = |i: u32| Vec3::new(10. + (i & 1) as f64 * 3., ((i >> 1) & 1) as f64 * 2., ((i >> 2) & 1) as f64);
+        let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let (mut pos, mut tris) = (Vec::new(), Vec::new());
+        for q in quads {
+            for t in [[q[0], q[2], q[1]], [q[0], q[3], q[2]]] {
+                let n = pos.len() as u32;
+                pos.extend(t.iter().map(|i| c(*i)));
+                tris.push([n, n + 1, n + 2]);
+            }
+        }
+        let mesh = ModelBody::new("MeshPart".into(), solidcraft_kernel::mesh_body(&pos, &tris).unwrap(), 2);
+        assert!(mesh.body.is_mesh());
+        let st = ModelState::default().with_bodies(vec![solid, mesh]);
+        for b in &st.bodies {
+            let names = edge_names(b);
+            let mut before = naive_edge_names(b);
+            if b.body.is_mesh() {
+                // The display mesh of a mesh body carries no face pairs per edge, so the names
+                // are the same as before (empty) and there is no saved reference to find.
+                assert_eq!(names, before, "{}: edge names changed", b.name);
+                continue;
+            } else {
+                assert!(!before.is_empty(), "{}: no edges to name", b.name);
+                let mut now = names.clone();
+                now.sort();
+                before.sort();
+                assert_eq!(now, before, "{}: edge names changed", b.name);
+            }
+            for (i, ps) in b.mesh().edges.iter().enumerate() {
+                let mid = ps[ps.len() / 2];
+                let saved = edge_names_at(b, &[mid]);
+                assert_eq!(saved.len(), 1);
+                assert!(!saved[0].is_empty(), "{}: edge {i} has no name", b.name);
+                assert!(find_edge(b, &saved[0], mid).is_ok(), "{}: saved edge {} is lost", b.name, saved[0]);
+            }
+        }
+    }
+
     #[test]
     fn face_names_at_chooses_nearest_face_across_all_bodies() -> Result<(), Box<dyn std::error::Error>> {
         let body1 = solidcraft_kernel::box_solid(Vec3::new(-22.3, 0.0, 0.0), Vec3::new(-22.3 + 200.0, 100.0, 20.0))?;
@@ -1869,5 +2197,319 @@ mod tests {
         let body2_faces = face_names(&mb2);
         assert!(body2_faces.contains(&names[0]), "expected a face belonging to Body2, got '{}'", names[0]);
         Ok(())
+    }
+
+    #[test]
+    fn carried_face_names_matches_exact_brep_records_without_meshing() {
+        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
+        let b = solidcraft_kernel::cylinder(Vec3::new(30.0, 0.0, 0.0), Vec3::Z, 4.0, 12.0).unwrap();
+        let mut plate = ModelBody::new("Plate".into(), a.clone(), 1);
+        plate.names = NameCell::known(Arc::new((0..a.face_count()).map(|k| format!("F1:face:{k}")).collect()));
+        let mut pin = ModelBody::new("Pin".into(), b.clone(), 2);
+        pin.names = NameCell::known(Arc::new((0..b.face_count()).map(|k| format!("F2:face:{k}")).collect()));
+        let st = ModelState::default().with_bodies(vec![plate, pin]);
+        assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
+        let inputs = [
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+        ];
+        let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
+        let carried = carried_face_names(&st, &imp.bodies);
+        assert_eq!(carried.len(), 2);
+        assert_eq!(carried[0], *face_names(&st.bodies[0]));
+        assert_eq!(carried[1], *face_names(&st.bodies[1]));
+        assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()), "exact-record matching must not trigger reference meshing");
+    }
+
+    fn naive_edge_names(b: &ModelBody) -> Vec<String> {
+        let m = b.mesh();
+        let faces = face_names(b);
+        let mut out: Vec<String> = m
+            .edge_faces
+            .iter()
+            .map(|fs| {
+                let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
+                n.sort();
+                n.join("|")
+            })
+            .collect();
+        let mut groups: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+        for (i, n) in out.iter().enumerate() {
+            groups.entry(n.clone()).or_default().push(i);
+        }
+        for (n, same) in groups {
+            if same.len() < 2 {
+                continue;
+            }
+            let order = along_spread(
+                same.iter()
+                    .map(|&j| {
+                        let ps = m.edges.get(j).cloned().unwrap_or_default();
+                        let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
+                        (j, c)
+                    })
+                    .collect(),
+            );
+            for (k, j) in order.iter().enumerate() {
+                if let Some(slot) = out.get_mut(*j) {
+                    *slot = format!("{n}~{}", k + 1);
+                }
+            }
+        }
+        out
+    }
+
+    fn naive_vertex_names(b: &ModelBody) -> Vec<String> {
+        if b.body.is_mesh() {
+            return Vec::new();
+        }
+        let record = b.body.record();
+        let incident = vertex_incident_faces(b.body.topology());
+        let faces = face_names(b);
+        let mut out: Vec<String> = incident
+            .iter()
+            .map(|fs| {
+                let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).filter(|s| !s.is_empty()).collect();
+                n.sort();
+                n.join("|")
+            })
+            .collect();
+        let mut groups: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+        for (i, (n, _)) in out.iter().zip(&record.vertices).enumerate() {
+            if !n.is_empty() {
+                groups.entry(n.clone()).or_default().push(i);
+            }
+        }
+        for (n, same) in groups {
+            if same.len() < 2 {
+                continue;
+            }
+            let order = along_spread(
+                same.iter()
+                    .map(|&j| {
+                        let p = record.vertices[j].point;
+                        (j, Vec3::new(p[0], p[1], p[2]))
+                    })
+                    .collect(),
+            );
+            for (k, j) in order.iter().enumerate() {
+                if let Some(slot) = out.get_mut(*j) {
+                    *slot = format!("{n}~{}", k + 1);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cached_edge_and_vertex_names_match_uncached_across_fillets_cuts_renames_and_resets() {
+        let doc = crate::Document {
+            features: serde_json::from_value(serde_json::json!([
+                {
+                    "id": 1, "name": "Box1", "type": "box", "body_names": ["Block"],
+                    "corner": [0.0, 0.0, 0.0], "length": "20 mm", "width": "10 mm", "height": "10 mm", "operation": "new_body"
+                },
+                {
+                    "id": 2, "name": "Cut1", "type": "box",
+                    "corner": [5.0, -1.0, 4.0], "length": "10 mm", "width": "12 mm", "height": "10 mm", "operation": "cut"
+                },
+                {
+                    "id": 3, "name": "Fillet1", "type": "fillet",
+                    "edges": [[0.0, 5.0, 10.0], [20.0, 5.0, 10.0]], "radius": "1 mm", "body": "Block"
+                }
+            ]))
+            .unwrap(),
+            ..crate::Document::default()
+        };
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
+
+        let verify_body = |label: &str, body: &ModelBody| {
+            let expected_edges = naive_edge_names(body);
+            let expected_vertices = naive_vertex_names(body);
+            assert_eq!(edge_names(body), expected_edges, "{label}: cached edge_names mismatch");
+            assert_eq!(edge_names_from(body, &face_names(body)), expected_edges, "{label}: edge_names_from mismatch");
+            assert_eq!(vertex_names(body), expected_vertices, "{label}: cached vertex_names mismatch");
+
+            let m = body.mesh();
+            for (i, name) in expected_edges.iter().enumerate() {
+                if name.is_empty() {
+                    continue;
+                }
+                let near = m.edges.get(i).and_then(|pts| pts.first()).copied().unwrap_or(Vec3::ZERO);
+                let hit = locate_edge(body, name, near).unwrap_or_else(|e| panic!("{label}: edge `{name}` failed: {e}"));
+                assert_eq!(hit.edge, i, "{label}: edge `{name}` resolved to wrong index");
+            }
+            if !body.body.is_mesh() {
+                let rec = body.body.record();
+                for (v, name) in expected_vertices.iter().enumerate() {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let p = rec.vertices[v].point;
+                    let hit =
+                        locate_vertex(body, name, Vec3::new(p[0], p[1], p[2])).unwrap_or_else(|e| panic!("{label}: vertex `{name}` failed: {e}"));
+                    assert_eq!(hit.vertex, v, "{label}: vertex `{name}` resolved to wrong index");
+                }
+            }
+        };
+
+        for (label, st) in [("box", model.state_before(2)), ("cut", model.state_before(3)), ("fillet", model.state())] {
+            let body = st.body("Block").unwrap();
+            verify_body(label, body);
+        }
+
+        // Duplicate face names trigger `~1`/`~2` numbering on both edges and vertices.
+        let mut dup = ModelBody::new("Dup".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(8., 4., 2.)).unwrap(), 1);
+        let nf = face_count(&dup);
+        dup.names = NameCell::known(Arc::new(vec!["shared".into(); nf]));
+        assert!(edge_names(&dup).iter().any(|n| n.contains('~')), "duplicate edge names should be disambiguated");
+        assert!(vertex_names(&dup).iter().any(|n| n.contains('~')), "duplicate vertex names should be disambiguated");
+        verify_body("duplicate_known", &dup);
+
+        // `NameCell::same` on a rotated copy shares face names, but computes its own geometry-dependent edge/vertex caches.
+        let rot_z: crate::Mat = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let rotated = solidcraft_kernel::transform_matrix(&dup.body, rot_z).unwrap();
+        let mut moved = ModelBody::new("Moved".into(), rotated, 1);
+        moved.names = NameCell::same(&dup);
+        assert!(Arc::ptr_eq(&names(&moved), &names(&dup)));
+        assert!(!Arc::ptr_eq(&edge_name_index(&moved), &edge_name_index(&dup)));
+        assert!(!Arc::ptr_eq(&vertex_name_index(&moved), &vertex_name_index(&dup)));
+        verify_body("moved_same", &moved);
+
+        // Non-saved body rename invalidates cached edge and vertex names.
+        let mut plain = ModelBody::new("Plain".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(6., 3., 2.)).unwrap(), 1);
+        verify_body("plain_before_rename", &plain);
+        plain.name = "RenamedPlain".into();
+        plain.names = plain.names.renamed("Plain", "RenamedPlain");
+        assert!(edge_names(&plain).iter().all(|n| n.contains("RenamedPlain:face:")));
+        assert!(vertex_names(&plain).iter().all(|n| n.contains("RenamedPlain:face:")));
+        verify_body("plain_after_rename", &plain);
+
+        // Saved body rename rewrites face names and invalidates cached edge and vertex names.
+        let saved_faces = Arc::new(Names::given(face_names(&plain)));
+        plain.names = NameCell::saved(saved_faces, Some(1));
+        verify_body("saved_before_rename", &plain);
+        plain.name = "RenamedSaved".into();
+        plain.names = plain.names.renamed("RenamedPlain", "RenamedSaved");
+        assert!(edge_names(&plain).iter().all(|n| n.contains("RenamedSaved:face:")));
+        assert!(vertex_names(&plain).iter().all(|n| n.contains("RenamedSaved:face:")));
+        verify_body("saved_after_rename", &plain);
+
+        // NameCell resets (`traced`, `new`, `default`, `known`) each clear edge/vertex caches cleanly.
+        for (label, cell) in [
+            ("reset_traced", NameCell::traced(None, None)),
+            ("reset_new", NameCell::new(None)),
+            ("reset_default", NameCell::default()),
+            ("reset_known", NameCell::known(Arc::new((0..face_count(&plain)).map(|k| format!("F9:face:{k}")).collect()))),
+        ] {
+            plain.names = cell;
+            verify_body(label, &plain);
+        }
+    }
+
+    #[test]
+    fn edge_and_vertex_name_caches_reuse_arc_and_invalidate_on_mutation() {
+        let mut body = ModelBody::new("Part".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(5., 3., 2.)).unwrap(), 1);
+        let e1 = edge_name_index(&body);
+        let e2 = edge_name_index(&body);
+        assert!(Arc::ptr_eq(&e1, &e2), "repeated edge_name_index must hit OnceLock cache");
+
+        let v1 = vertex_name_index(&body);
+        let v2 = vertex_name_index(&body);
+        assert!(Arc::ptr_eq(&v1, &v2), "repeated vertex_name_index must hit OnceLock cache");
+
+        let first_edge = e1.names[0].clone();
+        let first_vertex = v1.names[0].clone();
+        assert_eq!(locate_edge(&body, &first_edge, Vec3::ZERO).unwrap().edge, 0);
+        assert_eq!(locate_vertex(&body, &first_vertex, Vec3::ZERO).unwrap().vertex, 0);
+        assert!(Arc::ptr_eq(&edge_name_index(&body), &e1), "locate_edge must reuse cached EdgeNameIndex");
+        assert!(Arc::ptr_eq(&vertex_name_index(&body), &v1), "locate_vertex must reuse cached VertexNameIndex");
+
+        // Cloned snapshots share the same populated caches.
+        let snapshot = body.clone();
+        assert!(Arc::ptr_eq(&edge_name_index(&snapshot), &e1));
+        assert!(Arc::ptr_eq(&vertex_name_index(&snapshot), &v1));
+
+        // Renaming invalidates this body's caches without disturbing the snapshot.
+        body.name = "Renamed".into();
+        body.names = body.names.renamed("Part", "Renamed");
+        let e3 = edge_name_index(&body);
+        let v3 = vertex_name_index(&body);
+        assert!(!Arc::ptr_eq(&e3, &e1), "rename must invalidate edge_names cache");
+        assert!(!Arc::ptr_eq(&v3, &v1), "rename must invalidate vertex_names cache");
+        assert!(locate_edge(&body, &first_edge, Vec3::ZERO).is_err());
+        assert_eq!(locate_edge(&body, &e3.names[0], Vec3::ZERO).unwrap().edge, 0);
+        assert!(Arc::ptr_eq(&edge_name_index(&snapshot), &e1), "snapshot edge cache must stay intact");
+        assert!(Arc::ptr_eq(&vertex_name_index(&snapshot), &v1), "snapshot vertex cache must stay intact");
+        assert_eq!(locate_edge(&snapshot, &first_edge, Vec3::ZERO).unwrap().edge, 0);
+
+        // Replacing face names via NameCell::known invalidates both caches.
+        body.names = NameCell::known(Arc::new((0..face_count(&body)).map(|k| format!("F7:face:{k}")).collect()));
+        let e4 = edge_name_index(&body);
+        let v4 = vertex_name_index(&body);
+        assert!(!Arc::ptr_eq(&e4, &e3));
+        assert!(!Arc::ptr_eq(&v4, &v3));
+        assert!(e4.names.iter().all(|n| n.contains("F7:face:")));
+        assert!(v4.names.iter().all(|n| n.contains("F7:face:")));
+
+        // Mesh bodies cache an empty VertexNameIndex and reuse the same Arc.
+        let mesh_body = ModelBody::new(
+            "Mesh".into(),
+            solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap(),
+            1,
+        );
+        let mv1 = vertex_name_index(&mesh_body);
+        let mv2 = vertex_name_index(&mesh_body);
+        assert!(mv1.names.is_empty());
+        assert!(Arc::ptr_eq(&mv1, &mv2));
+    }
+
+    #[test]
+    fn edge_and_vertex_name_caches_guard_in_place_body_replacement() {
+        let mut body = ModelBody::new("Part".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(8., 4., 2.)).unwrap(), 1);
+        let nf = face_count(&body);
+        body.names = NameCell::known(Arc::new(vec!["shared".into(); nf]));
+        let e1 = edge_name_index(&body);
+        let v1 = vertex_name_index(&body);
+        let snapshot = body.clone();
+
+        // Colour-only changes preserve the shape identity, so both caches stay warm.
+        body.body = body.body.clone().with_color(Some([0.2, 0.4, 0.6]));
+        assert!(Arc::ptr_eq(&edge_name_index(&body), &e1));
+        assert!(Arc::ptr_eq(&vertex_name_index(&body), &v1));
+
+        // Replacing `ModelBody.body` in place with a rotated shape bypasses the stale cache
+        // while keeping cloned snapshots intact.
+        let rot_z: crate::Mat = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        body.body = solidcraft_kernel::transform_matrix(&body.body, rot_z).unwrap();
+        let e2 = edge_name_index(&body);
+        let v2 = vertex_name_index(&body);
+        assert!(!Arc::ptr_eq(&e2, &e1));
+        assert!(!Arc::ptr_eq(&v2, &v1));
+        assert_eq!(v2.names, naive_vertex_names(&body));
+        assert_eq!(v2.incident.len(), body.body.record().vertices.len());
+        assert!(Arc::ptr_eq(&edge_name_index(&snapshot), &e1));
+        assert!(Arc::ptr_eq(&vertex_name_index(&snapshot), &v1));
+
+        // Replacing a B-rep body in place with a mesh body rebuilds an empty vertex index.
+        let mesh = solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap();
+        body.body = mesh.clone();
+        let v_mesh = vertex_name_index(&body);
+        assert!(v_mesh.names.is_empty());
+        assert!(v_mesh.incident.is_empty());
+        assert!(Arc::ptr_eq(&vertex_name_index(&snapshot), &v1));
+
+        // Replacing a mesh body in place with a B-rep body rebuilds full vertex names.
+        let mut from_mesh = ModelBody::new("FromMesh".into(), mesh, 1);
+        let mv1 = vertex_name_index(&from_mesh);
+        assert!(mv1.names.is_empty());
+        from_mesh.body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(5., 3., 2.)).unwrap();
+        let mv2 = vertex_name_index(&from_mesh);
+        assert!(!Arc::ptr_eq(&mv2, &mv1));
+        assert_eq!(mv2.names, naive_vertex_names(&from_mesh));
+        assert_eq!(mv2.incident.len(), from_mesh.body.record().vertices.len());
+        assert_eq!(locate_vertex(&from_mesh, &mv2.names[0], Vec3::ZERO).unwrap().vertex, 0);
     }
 }

@@ -11,9 +11,9 @@
 //! The cases: a box edge rounded r 5 (an exact cylinder, ending in two Ends), its Gⁿ round
 //! (continuity 2), its chamfer; three equal rounds at a box corner (the Ball) and three
 //! unequal ones (the Setback), and beside a cylinder (the curved Setback, #2343); a boss's base rounded r 1 with its Turns Mitred and Swept; a
-//! cut ball's rim (two Joins); #2256's tangent peg (the Mixed corner); and the offset of
+//! cut ball's rim (two Joins); #2256's tangent peg chamfered (the Mixed corner); and the offset of
 //! #2388's chamfered box (the offsets of a chamfer and two rounds); a cylinder's rim
-//! chamfered by its radius (a cone to its apex, #17875); and the two
+//! chamfered by its radius (a cone to its apex by its definition, #17875); and the two
 //! captured mirrored shell rims, using the geometry matrix's shared builder and rig fix set.
 #![allow(
     clippy::unwrap_used,
@@ -39,6 +39,10 @@ use solidcore::math::Point3;
 use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::surface::procedural_blend::chamfer::ChamferDefinition;
+use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
+use solidcore::surface::procedural_blend::exact::ExactClass;
+use solidcore::surface::procedural_blend::BlendRef;
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::EdgeId;
@@ -282,9 +286,10 @@ fn cases() -> Vec<Case> {
     let mut k = kernel();
     let mut b = peg(&mut k);
     let es = picks(&k, &b, &[[20.0, 0.0, 10.0], [32.0, 8.0, 10.0]]);
-    fillet_edges(&mut k, &mut b, &es, 2.0, 1, 1, 1.0).unwrap();
+    // chamfers: the Mixed corner of rounds is refused at the cusp (#22151)
+    fillet_edges(&mut k, &mut b, &es, 2.0, 0, 1, 1.0).unwrap();
     b.refresh_cached_topology();
-    out.push(checked("tangent peg's mixed corner r 2", &b, &made(&k)));
+    out.push(checked("tangent peg's mixed corner d 2", &b, &made(&k)));
 
     // #2388's own fix set: the offset of this body with every fix on is refused
     // (`offset_brep`, status 1001)
@@ -320,21 +325,21 @@ fn cases() -> Vec<Case> {
     ));
 
     // A cylinder's rim chamfered by its radius: the offsets meet on the axis, so the
-    // chamfer is a cone to its apex, its centre line and its rail on the top one point;
-    // `definition_surface` has no section to run along and the chamfer is built as
-    // before, a traced net (the chamfer ledger entry's second source, #17875)
+    // chamfer is the circle class's cone to its apex, the chord turned about the axis by
+    // its definition (#17875)
     let mut k = kernel();
     let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0).unwrap();
     let e = pick(&k, &b, [10.0, 0.0, 10.0]);
     fillet_edges(&mut k, &mut b, &[e], 10.0, 0, 1, 1.0).unwrap();
     let case = checked("cylinder rim chamfered by its radius", &b, &self::made(&k));
-    assert_eq!(case.bare.len(), 1, "the rim chamfer's one face is bare");
-    assert_eq!(case.bare[0].kind, BlendFaceKind::Chamfer);
-    assert_eq!(case.bare[0].surface, "cone");
+    assert!(
+        case.bare.is_empty(),
+        "the rim chamfer's one face is a definition"
+    );
     out.push(case);
 
     // The mirrored-rim matrix grades these same captures and builder at every seed.
-    // Keep the ledger's own evidence non-vacuous for its chamfer entry too.
+    // Their chamfer's cone strips keep their definition too (#17875).
     for edited in [false, true] {
         let (mut k, mut b) = if edited {
             mirrored_shell_rim::edited_input()
@@ -364,11 +369,10 @@ fn cases() -> Vec<Case> {
         )
         .unwrap();
         let case = checked(name, &b, &self::made(&k));
-        assert_eq!(case.bare.len(), 4, "{name}: four cone strips remain bare");
-        for bare in &case.bare {
-            assert_eq!(bare.kind, BlendFaceKind::Chamfer);
-            assert_eq!(bare.surface, "cone");
-        }
+        assert!(
+            case.bare.is_empty(),
+            "{name}: the cone strips are the chord turned about the axis (#17875)"
+        );
         out.push(case);
     }
 
@@ -477,4 +481,247 @@ fn the_log_changes_no_result() {
             .count()
     };
     assert_eq!(marks(&logged), 0);
+}
+
+/// #17875: a cylinder's rim chamfered keeps its definition, the chord turned about the
+/// axis (WR-421's cone). Chamfered by 5 its one face lies on the cone `rho = 15 - z`; by its
+/// radius 10 the offsets meet on the axis and the chamfer runs to its apex, the cone
+/// `rho = 10 - z` from the top's centre to the base's rim. Each is a chamfer face that
+/// carries its definition, a cone of half-angle 45 degrees about z with its apex at
+/// (0, 0, 5 + d), and the body is the cylinder less the ring the cone cuts off (the whole
+/// cone, `pi r^2 h / 3`, at the apex), with no failure of the whole-body check.
+#[test]
+fn a_cylinder_rim_chamfer_is_a_cone_by_its_definition_up_to_its_apex() {
+    use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+    use solidcore::math::Point2;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use std::f64::consts::PI;
+    // (chamfer, the cone's apex height, the body's volume: the cylinder less the ring the
+    // cone cuts off, pi (1000 - 10 d^2 + d^3 / 3); the whole cone for d = 10)
+    for (d, apex_z, expected) in [
+        (5.0, 15.0, PI * 2375.0 / 3.0),
+        (10.0, 10.0, PI * 1000.0 / 3.0),
+    ] {
+        let mut k = kernel();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0).unwrap();
+        let e = pick(&k, &b, [10.0, 0.0, 10.0]);
+        fillet_edges(&mut k, &mut b, &[e], d, 0, 1, 1.0).unwrap();
+        let chamfers: Vec<MadeBlendFace> = made(&k)
+            .into_iter()
+            .filter(|m| m.kind == BlendFaceKind::Chamfer)
+            .collect();
+        assert_eq!(
+            chamfers.len(),
+            1,
+            "chamfer {d}: one chamfer face: {chamfers:?}"
+        );
+        let s = b.face(chamfers[0].face).unwrap().surface.as_ref().unwrap();
+        assert!(
+            is_definition(s),
+            "chamfer {d}: the chamfer is a definition, not a bare net"
+        );
+        // the chord's definition: order 0, its sizes the chamfer's, proved on its net, and
+        // read back from its record as it was
+        let Some(BlendRef::Exact { round, .. }) = s.procedural_blend() else {
+            panic!("chamfer {d}: the definition is no exact round");
+        };
+        assert_eq!(round.class(), ExactClass::Chord, "chamfer {d}");
+        assert_eq!(round.order(), 0, "chamfer {d}");
+        let setbacks = round.chamfer().unwrap().setbacks();
+        assert!(
+            (setbacks[0] - d).abs() < 1e-12 && (setbacks[1] - d).abs() < 1e-12,
+            "chamfer {d}: setbacks {setbacks:?}"
+        );
+        round.recertify(&k, s).unwrap();
+        let rebuilt = exact_rebuild(&k, &exact_to_record(&k, s).unwrap()).unwrap();
+        let Some(BlendRef::Exact { round: again, .. }) = rebuilt.procedural_blend() else {
+            panic!("chamfer {d}: the record reads back no exact round");
+        };
+        assert_eq!(
+            (
+                again.class(),
+                again.order(),
+                again.chamfer().map(ChamferDefinition::setbacks)
+            ),
+            (ExactClass::Chord, 0, Some(setbacks)),
+            "chamfer {d}"
+        );
+        let SurfaceKind::Cone(cone) = s.kind() else {
+            panic!("chamfer {d}: the chamfer is a cone, not {:?}", s.kind());
+        };
+        let apex = cone.apex(&k).unwrap();
+        assert!(!apex.is_cylinder);
+        assert!(
+            apex.point.distance(Point3::new(0.0, 0.0, apex_z)) < 1e-9,
+            "chamfer {d}: apex {:?}",
+            apex.point
+        );
+        assert!(
+            (cone.semi_angle_deg().abs() - 45.0).abs() < 1e-9,
+            "chamfer {d}: half-angle {}",
+            cone.semi_angle_deg()
+        );
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let u = dom.u_min() + (dom.u_max() - dom.u_min()) * f64::from(i) / 8.0;
+                let v = dom.v_min() + (dom.v_max() - dom.v_min()) * f64::from(j) / 8.0;
+                let q = s.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                let rho = solidcore::math::det::hypot(q.x, q.y);
+                assert!(
+                    (rho - (apex_z - q.z)).abs() < 1e-9,
+                    "chamfer {d}: {q:?} is off the cone"
+                );
+            }
+        }
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let volume = brep_volume(&k, &mut b, 1e-9, &attrs).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-6 * expected,
+            "chamfer {d}: volume {volume}, expected {expected}"
+        );
+        let c = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let fails: Vec<String> = c.failures().map(|r| format!("{r:?}")).collect();
+        assert!(fails.is_empty(), "chamfer {d}: {fails:?}");
+    }
+}
+
+/// #17875: an equal chamfer 2 on the ridge of two coaxial cones meeting at 90 degrees keeps
+/// the chord's definition whether its chord runs along the axis or square to it. Two
+/// frustums mirrored about the ridge's plane (r 20 to 10 over 10 up and down) give feet at
+/// one radius, a cylinder; a frustum r 30 to 20 over 10 less the cone r 10 + z give feet at
+/// one height, an annulus. The body is the cones less the triangle of legs 2 turned about
+/// the axis, `2 pi rho_c 2` with its centroid's radius `rho_c` (20 - 2 sqrt 2 / 3, and 20),
+/// with no failure of the whole-body check. Each definition reads back from its record.
+#[test]
+fn a_ridge_chamfer_along_or_square_to_the_axis_keeps_its_definition() {
+    use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+    use solidcore::primitive::api_primitives::create_cone;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use std::f64::consts::PI;
+    for along in [true, false] {
+        let mut k = kernel();
+        let (mut b, at, expected) = if along {
+            let a = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 10.0, 10.0).unwrap();
+            let c = create_cone(&mut k, Point3::new(0.0, 0.0, -10.0), 10.0, 20.0, 10.0).unwrap();
+            let rho_c = 20.0 - 2.0 * 2.0_f64.sqrt() / 3.0;
+            (
+                boolean_union(&mut k, a, c).unwrap(),
+                [0.0, 20.0, 0.0],
+                14000.0 * PI / 3.0 - 2.0 * PI * rho_c * 2.0,
+            )
+        } else {
+            let a = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+            let c = create_cone(&mut k, Point3::new(0.0, 0.0, -1.0), 9.0, 21.0, 12.0).unwrap();
+            (
+                boolean_difference(&mut k, a, c).unwrap(),
+                [0.0, 20.0, 10.0],
+                4000.0 * PI - 2.0 * PI * 20.0 * 2.0,
+            )
+        };
+        let e = pick(&k, &b, at);
+        fillet_edges(&mut k, &mut b, &[e], 2.0, 0, 1, 1.0).unwrap();
+        let chamfers: Vec<MadeBlendFace> = made(&k)
+            .into_iter()
+            .filter(|m| m.kind == BlendFaceKind::Chamfer)
+            .collect();
+        assert_eq!(chamfers.len(), 1, "along {along}: {chamfers:?}");
+        let s = b.face(chamfers[0].face).unwrap().surface.as_ref().unwrap();
+        let Some(BlendRef::Exact { round, .. }) = s.procedural_blend() else {
+            panic!("along {along}: the chamfer keeps no definition");
+        };
+        assert_eq!((round.class(), round.order()), (ExactClass::Chord, 0));
+        // the net the class turned: a cylinder along the axis, an annulus square to it
+        if along {
+            assert!(
+                matches!(s.kind(), SurfaceKind::Cone(c) if c.is_cylinder()),
+                "{:?}",
+                s.kind()
+            );
+        } else {
+            assert!(
+                matches!(s.kind(), SurfaceKind::SurfOfRevolution(_)),
+                "{:?}",
+                s.kind()
+            );
+        }
+        round.recertify(&k, s).unwrap();
+        // read back from its record (re-certified there) as it was
+        let rebuilt = exact_rebuild(&k, &exact_to_record(&k, s).unwrap()).unwrap();
+        let Some(BlendRef::Exact { round: again, .. }) = rebuilt.procedural_blend() else {
+            panic!("along {along}: the record reads back no exact round");
+        };
+        assert_eq!((again.class(), again.order()), (ExactClass::Chord, 0));
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let volume = brep_volume(&k, &mut b, 1e-9, &attrs).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-6 * expected,
+            "along {along}: volume {volume}, expected {expected}"
+        );
+        let c = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let fails: Vec<String> = c.failures().map(|r| format!("{r:?}")).collect();
+        assert!(fails.is_empty(), "along {along}: {fails:?}");
+    }
+}
+
+/// #17875: rim chamfers of the circle class with the sizes asked keep them: unequal
+/// distances [1, 1.5] and a distance 1.2 at 60 degrees on a cylinder r 5's top rim, and
+/// equal distances 1 on the top rim of a cone r 10 to 5 over 10, whose wedge with its top is
+/// not square. Each builds, its one chamfer face keeping the chord's definition with
+/// exactly the sizes it was made with.
+#[test]
+fn a_rim_chamfer_of_the_circle_class_keeps_the_sizes_asked() {
+    use solidcore::primitive::api_primitives::create_cone;
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    let cases = [
+        (false, ChamferSize::Distances([1.0, 1.5])),
+        (
+            false,
+            ChamferSize::DistanceAngle {
+                distance: 1.2,
+                angle: std::f64::consts::PI / 3.0,
+            },
+        ),
+        (true, ChamferSize::Distances([1.0, 1.0])),
+    ];
+    for (on_cone, size) in cases {
+        let mut k = kernel();
+        let mut b = if on_cone {
+            create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 5.0, 10.0).unwrap()
+        } else {
+            create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 10.0).unwrap()
+        };
+        let e = pick(&k, &b, [0.0, 5.0, 10.0]);
+        {
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_chamfers(&k, &[e], &[size]).unwrap();
+            s.do_fillet(&mut k)
+                .unwrap_or_else(|e| panic!("{size:?} on the cone {on_cone}: {e:?}"));
+        }
+        b.refresh_cached_topology();
+        let chamfers: Vec<MadeBlendFace> = made(&k)
+            .into_iter()
+            .filter(|m| m.kind == BlendFaceKind::Chamfer)
+            .collect();
+        assert_eq!(chamfers.len(), 1, "{size:?}: {chamfers:?}");
+        let s = b.face(chamfers[0].face).unwrap().surface.as_ref().unwrap();
+        let Some(BlendRef::Exact { round, .. }) = s.procedural_blend() else {
+            panic!("{size:?} on the cone {on_cone}: the chamfer keeps no chord");
+        };
+        assert_eq!((round.class(), round.order()), (ExactClass::Chord, 0));
+        assert_eq!(round.chamfer().unwrap().size, size);
+        round.recertify(&k, s).unwrap();
+    }
 }

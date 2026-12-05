@@ -34,6 +34,5 @@ class LineEndingTest(unittest.TestCase):
             icon_palette.save_colours(path, icon_palette.revision(path), {'roles.ink': {'light': '#222222', 'dark': '#dddddd'}})
             self.assertIn('dark = "#dddddd"', path.read_text(encoding='utf-8'))
 
-
 if __name__ == '__main__':
     unittest.main()

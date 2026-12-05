@@ -39,69 +39,108 @@ impl Sym {
     }
 }
 
+/// A pivoted Cholesky factorisation of a symmetric positive semi-definite matrix, stopped at its
+/// numerical rank: `P A Pᵀ = L Lᵀ` on the first `rank` rows and columns. One factorisation solves
+/// any number of right-hand sides ([`PsdFactor::solve`]).
+pub(crate) struct PsdFactor {
+    /// `L` below the diagonal and on it (both triangles hold it).
+    l: Sym,
+    /// Row `k` of the factorisation is row `perm[k]` of `A`.
+    perm: Vec<usize>,
+    rank: usize,
+}
+
+impl PsdFactor {
+    /// Factorise `a`, dropping the directions whose pivot falls below `rel_tol` times the largest
+    /// diagonal. `None` when `a` is not finite or not square.
+    pub(crate) fn new(mut a: Sym, rel_tol: f64) -> Option<PsdFactor> {
+        let n = a.n;
+        if a.data.len() != n.checked_mul(n)? || !a.data.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let mut perm: Vec<usize> = (0..n).collect();
+        let max_diag = (0..n).map(|i| a.get(i, i)).fold(0.0_f64, f64::max);
+        let tol = (max_diag * rel_tol).max(f64::MIN_POSITIVE);
+        let mut rank = 0;
+        for k in 0..n {
+            // The largest remaining diagonal becomes the pivot.
+            let (best, best_val) = (k..n).map(|i| (i, a.get(i, i))).fold((k, f64::NEG_INFINITY), |acc, x| if x.1 > acc.1 { x } else { acc });
+            if !(best_val > tol) {
+                break;
+            }
+            a.swap(k, best);
+            perm.swap(k, best);
+            let l = best_val.sqrt();
+            a.set(k, k, l);
+            // Both triangles are kept, so a later pivot swap moves whole rows and columns.
+            for i in k + 1..n {
+                let v = a.get(i, k) / l;
+                a.set(i, k, v);
+                a.set(k, i, v);
+            }
+            for j in k + 1..n {
+                let ljk = a.get(j, k);
+                if ljk == 0.0 {
+                    continue;
+                }
+                for i in j..n {
+                    let v = a.get(i, j) - a.get(i, k) * ljk;
+                    a.set(i, j, v);
+                    a.set(j, i, v);
+                }
+            }
+            rank = k + 1;
+        }
+        Some(PsdFactor { l: a, perm, rank })
+    }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// `A x = b`, the dependent unknowns left at 0 (exact when `b` is in the range of `A`).
+    /// `None` when `b` is not finite or its size disagrees.
+    pub(crate) fn solve(&self, b: &[f64]) -> Option<Vec<f64>> {
+        let n = self.l.n;
+        if b.len() != n || !b.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let (a, rank) = (&self.l, self.rank);
+        // The right-hand side in the pivots' order.
+        let rhs: Vec<f64> = self.perm.iter().map(|&p| b.get(p).copied().unwrap_or(0.0)).collect();
+        // L y = rhs (first `rank` rows), then Lᵀ x = y; the dependent unknowns stay 0.
+        let mut y = vec![0.0; n];
+        for i in 0..rank {
+            let s = (0..i).fold(rhs.get(i).copied().unwrap_or(0.0), |s, j| s - a.get(i, j) * y.get(j).copied().unwrap_or(0.0));
+            if let Some(v) = y.get_mut(i) {
+                *v = s / a.get(i, i);
+            }
+        }
+        let mut x = vec![0.0; n];
+        for i in (0..rank).rev() {
+            let s = (i + 1..rank).fold(y.get(i).copied().unwrap_or(0.0), |s, j| s - a.get(j, i) * x.get(j).copied().unwrap_or(0.0));
+            if let Some(v) = x.get_mut(i) {
+                *v = s / a.get(i, i);
+            }
+        }
+        let mut out = vec![0.0; n];
+        for (k, p) in self.perm.iter().enumerate() {
+            if let (Some(o), Some(v)) = (out.get_mut(*p), x.get(k)) {
+                *o = *v;
+            }
+        }
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+}
+
 /// Solve `A x = b` for a symmetric positive semi-definite `A`, dropping the directions whose
 /// pivot falls below `rel_tol` times the largest diagonal. Returns the solution and the rank;
 /// `None` when the input is not finite or the sizes disagree.
-pub(crate) fn solve_psd(mut a: Sym, b: &[f64], rel_tol: f64) -> Option<(Vec<f64>, usize)> {
-    let n = a.n;
-    if b.len() != n || a.data.len() != n.checked_mul(n)? || !b.iter().chain(&a.data).all(|x| x.is_finite()) {
+pub(crate) fn solve_psd(a: Sym, b: &[f64], rel_tol: f64) -> Option<(Vec<f64>, usize)> {
+    if b.len() != a.n || !b.iter().all(|x| x.is_finite()) {
         return None;
     }
-    let mut perm: Vec<usize> = (0..n).collect();
-    let mut rhs = b.to_vec();
-    let max_diag = (0..n).map(|i| a.get(i, i)).fold(0.0_f64, f64::max);
-    let tol = (max_diag * rel_tol).max(f64::MIN_POSITIVE);
-    let mut rank = 0;
-    for k in 0..n {
-        // The largest remaining diagonal becomes the pivot.
-        let (best, best_val) = (k..n).map(|i| (i, a.get(i, i))).fold((k, f64::NEG_INFINITY), |acc, x| if x.1 > acc.1 { x } else { acc });
-        if !(best_val > tol) {
-            break;
-        }
-        a.swap(k, best);
-        perm.swap(k, best);
-        rhs.swap(k, best);
-        let l = best_val.sqrt();
-        a.set(k, k, l);
-        // Both triangles are kept, so a later pivot swap moves whole rows and columns.
-        for i in k + 1..n {
-            let v = a.get(i, k) / l;
-            a.set(i, k, v);
-            a.set(k, i, v);
-        }
-        for j in k + 1..n {
-            let ljk = a.get(j, k);
-            if ljk == 0.0 {
-                continue;
-            }
-            for i in j..n {
-                let v = a.get(i, j) - a.get(i, k) * ljk;
-                a.set(i, j, v);
-                a.set(j, i, v);
-            }
-        }
-        rank = k + 1;
-    }
-    // L y = rhs (first `rank` rows), then Lᵀ x = y; the dependent unknowns stay 0.
-    let mut y = vec![0.0; n];
-    for i in 0..rank {
-        let s = (0..i).fold(rhs.get(i).copied().unwrap_or(0.0), |s, j| s - a.get(i, j) * y.get(j).copied().unwrap_or(0.0));
-        if let Some(v) = y.get_mut(i) {
-            *v = s / a.get(i, i);
-        }
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..rank).rev() {
-        let s = (i + 1..rank).fold(y.get(i).copied().unwrap_or(0.0), |s, j| s - a.get(j, i) * x.get(j).copied().unwrap_or(0.0));
-        if let Some(v) = x.get_mut(i) {
-            *v = s / a.get(i, i);
-        }
-    }
-    let mut out = vec![0.0; n];
-    for (k, p) in perm.iter().enumerate() {
-        if let (Some(o), Some(v)) = (out.get_mut(*p), x.get(k)) {
-            *o = *v;
-        }
-    }
-    out.iter().all(|v| v.is_finite()).then_some((out, rank))
+    let factor = PsdFactor::new(a, rel_tol)?;
+    let x = factor.solve(b)?;
+    Some((x, factor.rank()))
 }

@@ -9,8 +9,9 @@
 //!
 //! [`Constraint::text`]: crate::Constraint::text
 
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb2, ArcMap};
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{ConstraintKind, CurveKind, MAX_COORD, Sketch, TwoCircles};
 use crate::union_find::{find, union};
@@ -131,7 +132,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             }
         }
         ArcSweep { c, .. } => match sk.segs(c).first()? {
-            solidcore_record::Seg2::Arc { center, start, sweep, .. } => {
+            solidcraft_kernel::api::record::Seg2::Arc { center, start, sweep, .. } => {
                 DimFrame::Angular { vertex: *center, d0: Vec2::from_angle(*start), sweep: *sweep }
             }
             _ => return None,
@@ -188,7 +189,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let (radius, arc) = match sk.curves.get(c)?.kind {
                 CurveKind::Ellipse { r, .. } => (r, None),
                 CurveKind::Arc { .. } => match sk.segs(c).first()? {
-                    solidcore_record::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
+                    solidcraft_kernel::api::record::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
                     _ => return None,
                 },
                 _ => (sk.radius(c)?, None),
@@ -196,7 +197,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             DimFrame::Radial { center: sk.center(c)?, radius, diameter: matches!(k, Diameter { .. }), arc }
         }
         ArcLength { c, .. } => match sk.segs(c).first()? {
-            solidcore_record::Seg2::Arc { center, radius, start, sweep } => {
+            solidcraft_kernel::api::record::Seg2::Arc { center, radius, start, sweep } => {
                 DimFrame::ArcLength { center: *center, radius: *radius, start: *start, sweep: *sweep }
             }
             _ => return None,
@@ -409,6 +410,71 @@ pub fn dim_reach(sk: &Sketch, k: &ConstraintKind) -> [Option<(Vec2, Vec2)>; 2] {
     [to_line.then_some((a, b)), parallel]
 }
 
+/// Where an extension line from what it measures at `p` out to `q` starts: `gap` along it, or at `q`
+/// when that is nearer. At `p` when they meet. A drawing's ordinate leaders start by this rule too.
+pub fn extension_start(p: Vec2, q: Vec2, gap: f64) -> Vec2 {
+    let v = q - p;
+    v.normalized().map_or(p, |u| p + u * gap.min(v.len()))
+}
+
+/// How close to a gap clear of its view's lines an ordinate leader's start counts as clear: rounding.
+const CLEAR_MM: f64 = 1e-6;
+/// How near a straight line of its view an ordinate leader runs along it: drawn over it.
+const ALONG_MM: f64 = 0.01;
+/// The fewest millimetres a leader's start moves on along it in each step of [`clear_start`]'s search,
+/// and the most steps: a leader across a whole sheet in its smallest steps.
+const CLEAR_STEP_MM: f64 = 1e-4;
+const CLEAR_STEPS: usize = 100_000;
+
+/// Where a leader from `p` running along `u` (a unit direction), `across` of it signed along `u`
+/// to where it ends or turns, starts, `gap` being the drawing's extension-line gap: as an extension
+/// line does, a gap along it ([`extension_start`]), and on past any of `lines` it runs along, until it is a gap clear of them all, so it is never drawn
+/// over an object line and leaves a visible gap from the outline (ASME Y14.5). A leader can cross a
+/// line further out. Where it ends when it is never clear before then; a gap along `u` when it ends
+/// before its point.
+pub fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2], gap: f64) -> Vec2 {
+    if across.is_nan() || across <= 0.0 {
+        return p + u * gap;
+    }
+    let (to, length) = (p + u * across, across);
+    let first = extension_start(p, to, gap);
+    let corridor: Aabb2 = [p, to].into_iter().collect::<Aabb2>().inflated(gap);
+    let near: Vec<&Seg2> = lines.iter().filter(|seg| seg.bounds().meets(&corridor)).collect();
+    if near.is_empty() {
+        return first;
+    }
+    // A straight line it runs along, from the leader's point: past its far end.
+    let side = u.perp();
+    let along = |seg: &&Seg2| match **seg {
+        Seg2::Line { a, b } => {
+            let parallel = (b - a).normalized().is_some_and(|v| v.perp().dot(u).abs() <= 1e-9);
+            (parallel && side.dot(a - p).abs() <= ALONG_MM && side.dot(b - p).abs() <= ALONG_MM).then(|| u.dot(a - p).max(u.dot(b - p)))
+        }
+        _ => None,
+    };
+    let mut t = near.iter().filter_map(along).fold(p.dist(first), f64::max);
+    // Then on until it is a gap clear of every line: no nearer start can be, as a point moved by `d`
+    // along the leader comes at most `d` nearer a line.
+    for _ in 0..CLEAR_STEPS {
+        if t >= length {
+            return to;
+        }
+        let clear = near.iter().map(|seg| seg.distance_to(p + u * t)).fold(f64::INFINITY, f64::min);
+        if !clear.is_finite() || clear >= gap - CLEAR_MM {
+            break;
+        }
+        t += (gap - clear).max(CLEAR_STEP_MM);
+    }
+    p + u * t.min(length)
+}
+
+/// `seg` turned back by the turn whose sine and cosine are `sin` and `cos`: a drawing view's piece of
+/// line on paper, on the view's own axes.
+pub fn turned_back(seg: &Seg2, sin: f64, cos: f64) -> Seg2 {
+    let back = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y);
+    seg.mapped(back, ArcMap::turn(-sin.atan2(cos), false))
+}
+
 /// The point of segment `s` nearest `q`.
 fn nearest_on(s: (Vec2, Vec2), q: Vec2) -> Vec2 {
     let d = s.1 - s.0;
@@ -521,9 +587,8 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let q1 = p1 + n * (h - (p1 - m).dot(n));
             for ((p, q), r) in [(p0, q0), (p1, q1)].into_iter().zip(reach) {
                 let p = r.map_or(p, |r| nearest_on(r, q));
-                let v = q - p;
-                if let Some(u) = v.normalized() {
-                    out.lines.push(vec![p + u * gap.min(v.len()), q + u * over]);
+                if let Some(u) = (q - p).normalized() {
+                    out.lines.push(vec![extension_start(p, q, gap), q + u * over]);
                 }
             }
             out.extensions = out.lines.len();

@@ -3,7 +3,8 @@
 //! component, metres as millimetres, Y up turned to Z up (unless `up: z`), and the materials as
 //! the bodies' appearances. Every file here is built by the test.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;

@@ -2,9 +2,9 @@
 //! piece. The remaining intervals of a spline each form one editable control spline.
 
 use serde_json::{Value, json};
-use solidcore_record::brep::{Curve as RecordCurve, Frame};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Frame};
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, Nurbs, Shape, Sketch};
 
 use super::sketch_modify::{Boundary, boundary_points, pin, support};
@@ -59,7 +59,7 @@ impl Geometry {
                 .min_by(|a, b| a.1.dist(at).total_cmp(&b.1.dist(at)))
                 .ok_or_else(|| bad(cmd, "the curve has no shape")),
             Self::Rational(curve) => {
-                let hit = solidcraft_kernel::services::curve::closest_point(curve, [at.x, at.y, 0.0], 1e-9)
+                let hit = solidcraft_kernel::curves::closest_point(curve, [at.x, at.y, 0.0], 1e-9)
                     .map_err(|e| bad(cmd, e.to_string()))?
                     .ok_or_else(|| bad(cmd, "cannot locate point on spline"))?;
                 Ok((hit.parameter, Vec2::new(hit.point[0], hit.point[1])))
@@ -84,10 +84,10 @@ impl Geometry {
 
 /// Crossings of exact free-form spans. The record keeps each Bézier or rational conic bounded
 /// to its own knot domain, so crossings on another span's continuation are excluded.
-fn recorded(seg: &Seg2, cmd: &str) -> Result<solidcore_record::brep::Curve> {
-    let curve =
-        solidcraft_kernel::services::sweep::Curve::from_seg2(seg, &solidcore_record::Plane::XY).ok_or_else(|| bad(cmd, "invalid curve span"))?;
-    curve.to_record().map(|record| record.curve).map_err(|error| bad(cmd, error.to_string()))
+fn recorded(seg: &Seg2, cmd: &str) -> Result<solidcraft_kernel::api::record::brep::Curve> {
+    solidcraft_kernel::curves::seg_curve(seg, &solidcraft_kernel::api::record::Plane::XY)
+        .map_err(|error| bad(cmd, error.to_string()))?
+        .ok_or_else(|| bad(cmd, "invalid curve span"))
 }
 
 /// Exact intersections of a free-form curve and an analytic sketch curve.
@@ -103,7 +103,7 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
             Shape::Line { a, b } => {
                 let d = (b - a).normalized().ok_or_else(|| bad(cmd, "zero-length cutting line"))?;
                 let plane = Plane { origin: Vec3::new(a.x, a.y, 0.0), x: Vec3::new(d.x, d.y, 0.0), y: Vec3::Z };
-                let hits = solidcraft_kernel::services::curve::plane_crossings(curve, [0.0, 1.0], &plane).map_err(|e| bad(cmd, e.to_string()))?;
+                let hits = solidcraft_kernel::curves::plane_crossings(curve, [0.0, 1.0], &plane).map_err(|e| bad(cmd, e.to_string()))?;
                 out.extend(hits.into_iter().map(|hit| a + d * hit.x));
             }
             Shape::Round { c, r, .. } => {
@@ -118,7 +118,7 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
 }
 
 fn record_crossings(a: &RecordCurve, b: &RecordCurve, cmd: &str) -> Result<Vec<Vec2>> {
-    let hits = solidcraft_kernel::services::curve::crossings(a, b, None, 1e-7).map_err(|e| bad(cmd, e.to_string()))?;
+    let hits = solidcraft_kernel::curves::crossings(a, b, None, 1e-7).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(hits.into_iter().map(|hit| Vec2::new(hit.on_a[0], hit.on_a[1])).collect())
 }
 
@@ -135,7 +135,7 @@ fn cuts(sk: &Sketch, ci: usize, geo: &Geometry, cmd: &str) -> Result<Vec<Boundar
         if oi == ci
             || (shape.is_some() && !curve.kind.is_freeform())
             || own_axes.contains(&Some(oi))
-            || curve.spline_handle_of.as_ref() == Some(&target.id)
+            || curve.spline_guide_owner() == Some(target.id.as_str())
         {
             continue;
         }
@@ -232,7 +232,7 @@ fn add_pieces(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
                 CurveKind::Conic { a: prev, b: to, apex: x, rho: w / (1.0 + w) }
             }
             Seg2::Bezier { n, p } => {
-                let k = (n as usize).clamp(1, solidcore_record::MAX_BEZIER_DEGREE);
+                let k = (n as usize).clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE);
                 let mut pts = vec![prev];
                 for q in p.iter().take(k).skip(1) {
                     pts.push(sk.add_point(*q, None)?);

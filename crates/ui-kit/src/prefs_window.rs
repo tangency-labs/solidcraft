@@ -1,8 +1,10 @@
 //! The Preferences window: the page list (icons, groups), a search over every page that keeps and
 //! outlines the settings that match, Restore Defaults for the page shown, and OK / Cancel / Apply
-//! over a snapshot of the host's settings. The pages and the settings are the host's: the window
-//! draws a page through its [`HostPage::draw`], resets it through [`HostPage::defaults`], and takes
-//! and puts back the snapshot through [`Host`].
+//! over a snapshot of the host's settings. The shared window frame owns the fold: its title-bar
+//! chevron collapses the window to its bar, keeping the page, the search and the snapshot, and
+//! any open of a page — `open_at`, a search result, the control channel — unfolds it again. The
+//! pages and the settings are the host's: the window draws a page through its [`HostPage::draw`],
+//! resets it through [`HostPage::defaults`], and takes and puts back the snapshot through [`Host`].
 use crate::{BackingTooltipExt as _, Icon, settings_search};
 use egui::Ui;
 use solidcraft_theme::Tokens;
@@ -112,6 +114,9 @@ pub struct State<H> {
     pub section: usize,
     /// The search text. Empty shows the selected page as it is.
     pub filter: String,
+    /// The window was asked to open (`open_at`, a search result): the next show unfolds it,
+    /// because the shared window frame owns the fold and remembers it per window.
+    pub opened: bool,
     /// The page on screen when the current search started. Clearing the field returns there.
     search_from: Option<usize>,
     /// The row to scroll to and outline after a result is chosen.
@@ -138,6 +143,7 @@ impl<H> Default for State<H> {
             open: false,
             section: 0,
             filter: String::new(),
+            opened: false,
             search_from: None,
             reveal: None,
             snapshot: None,
@@ -148,9 +154,11 @@ impl<H> Default for State<H> {
 }
 
 impl<H> State<H> {
-    /// Open the window at `page`, bounded by the `pages` there are.
+    /// Open the window at `page`, bounded by the `pages` there are, unfolded: the shared window
+    /// frame owns the fold, and this asks it to show the page.
     pub fn open_at(&mut self, page: usize, pages: usize) {
         self.open = true;
+        self.opened = true;
         self.section = page.min(pages.saturating_sub(1));
     }
 
@@ -249,8 +257,14 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
         let window = host.window();
         window.clear_search();
         window.snapshot = None;
+        // The frame owns the fold; a window that comes back comes back unfolded.
+        crate::Window::unfold(ctx, options.id);
         settings_search::set_reveal(ctx, None);
         return None;
+    }
+    if host.window_ref().opened {
+        host.window().opened = false;
+        crate::Window::unfold(ctx, options.id);
     }
     hold(host);
     // The window's copy carries the outline's time: it is set into the context every frame. The
@@ -310,7 +324,7 @@ pub fn show<S: Host>(ctx: &egui::Context, host: &mut S, pages: &[Page<S>], optio
     let mut selected = host.window_ref().section;
     let mut defaults = false;
     let (closed, action) = window.show_pages_with_header(ctx, &mut selected, &list, host, &hooks, |ui| {
-        let button = crate::button(ui, solidcraft_ui_text::tr("prefs.restore_page_defaults"), crate::Button::Normal)
+        let button = crate::button(ui, solidcraft_ui_text::tr_by_id("prefs.restore_page_defaults"), crate::Button::Normal)
             .backing_on_hover_text(labels.restore_defaults_hint);
         solidcraft_ui_registry::publish_target(&format!("{}:defaults", options.prefix), button.rect);
         defaults = button.clicked();
@@ -355,15 +369,15 @@ fn page_path<S>(pages: &[Page<S>], index: usize) -> String {
     let Some(page) = pages.get(index) else { return String::new() };
     let group = pages.get(..=index).and_then(|pages| pages.iter().rev().find_map(|page| page.host().group));
     match group {
-        Some(group) => format!("{} > {}", solidcraft_ui_text::tr(group), solidcraft_ui_text::tr(page.host().label)),
-        None => solidcraft_ui_text::tr(page.host().label).to_owned(),
+        Some(group) => format!("{} > {}", solidcraft_ui_text::tr_by_id(group), solidcraft_ui_text::tr_by_id(page.host().label)),
+        None => solidcraft_ui_text::tr_by_id(page.host().label).to_owned(),
     }
 }
 
 fn search_header<S: Host>(ui: &mut Ui, host: &mut S, options: &Options<'_, S>) {
     let id = search_id(options.id);
     let typed = drive_search(ui, host, id, options.prefix);
-    let field = crate::preferences_search_field(ui, id, &mut host.window().filter, solidcraft_ui_text::tr("prefs.search"), options.prefix);
+    let field = crate::preferences_search_field(ui, id, &mut host.window().filter, solidcraft_ui_text::tr_by_id("prefs.search"), options.prefix);
     if typed {
         place_search_cursor(ui.ctx(), id, host.window_ref().filter.chars().count());
     }
@@ -442,10 +456,13 @@ fn place_search_cursor(ctx: &egui::Context, id: egui::Id, chars: usize) {
     state.store(ctx, id);
 }
 
-/// Show the result's page with the matching row outlined, and leave search.
+/// Show the result's page with the matching row outlined, and leave search. The frame unfolds
+/// the window (`opened`), and the reveal's outline time starts when the row first draws, so the
+/// outline is still fresh on the page the window just unfolded to.
 fn open_result<S: Host>(host: &mut S, page: usize, label: &str, prefix: &str) {
     host.result_opened(page);
     let window = host.window();
+    window.opened = true;
     window.filter.clear();
     window.search_from = None;
     window.section = page;
@@ -499,7 +516,7 @@ fn page_body<S: Host>(ui: &mut Ui, host: &mut S, pages: &[Page<S>], options: &Op
         }
         if settings_search::hits(ui) == 0 {
             let t = Tokens::get();
-            ui.label(egui::RichText::new(solidcraft_ui_text::tr("prefs.search_empty")).size(t.font_body).color(t.form_dim));
+            ui.label(egui::RichText::new(solidcraft_ui_text::tr_by_id("prefs.search_empty")).size(t.font_body).color(t.form_dim));
         }
     } else {
         let section = host.window_ref().section;

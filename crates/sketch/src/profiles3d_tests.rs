@@ -1,8 +1,8 @@
 //! Tests for planar 3D loop detection (#741): the pyramid of the issue report, skew loops,
 //! nesting, tolerance, and the no-duplication rule against the 2D profiles.
 
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::model::{CurveKind, Sketch};
 use crate::profiles3d::find_planar_3d_profiles;
@@ -15,6 +15,8 @@ fn wire(id: &str, pts: &[Vec3]) -> crate::wire::Wire {
         space: WireSpace::Component,
         link: None,
         fit: Vec::new(),
+        ink_diameter: None,
+        ink_color: None,
         arc: None,
         control: None,
         exact: Vec::new(),

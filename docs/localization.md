@@ -1,7 +1,7 @@
 # UI localization
 
 SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Croatian, Italian,
-Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Serbian, Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
+Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
 
@@ -17,10 +17,41 @@ words on every PC.
 
 `assets/locales/en.json` defines stable message IDs and English fallback text.
 Keep IDs when changing wording. Other catalogs use the same IDs; missing messages fall back
-to English. Use `app.tr("ui.preferences")` for static messages and
-`Locale::format` for full sentences with named placeholders. Translate the entire sentence,
-including punctuation, so a translator can reorder its arguments. Placeholder values are
-inserted literally, even if a document name contains braces.
+to English. Translate the entire sentence, including punctuation, so a translator can reorder
+its arguments. Placeholder values are inserted literally, even if a document name contains braces.
+
+A message is read with `tr!`, which takes its id as written in the catalog:
+
+| | |
+|---|---|
+| `tr!("ui.preferences")` | the text, in the language of the thread that draws |
+| `tr!(app, "ui.preferences")` | the text, in the app's language (or a `Locale`'s) |
+| `tr!("recovery.days_ago", count = &days)` | the text with its placeholders filled; with `app` first, in the app's language |
+| `template!("prefs.export_name_hint")` | the text unfilled, for the few places that want the template itself |
+| `msg!("ui.visible")` | the message, to keep and read later with `tr(msg)` |
+
+The id is checked when the crate compiles, against the English catalog (`en.json`, the shared
+`crates/ui-text/locales/en.json` and the pending files). An id no catalog has, a placeholder
+left without a value and a name the message does not have all stop the build at the call, the
+first with the nearest id. Only English is read then: another language lacking the message is
+still found by `cargo xtask i18n` and the catalogs' tests.
+
+The UI kit (`crates/ui-kit`) is the exception: a shared crate cannot be checked against one
+app's catalog, so its few literal ids are read with `tr_by_id` and checked by the catalogs'
+tests.
+
+`tr` itself takes only what `msg!` made, so `app.tr("ui.preferences")` does not compile. An
+id that is built at run time (a command's label, a row of a table) is read with `tr_by_id`
+(`Locale::text`), and with `Locale::format` for its placeholders; nothing checks such an id
+until it runs, so keep it for ids that cannot be written out.
+
+What the macros put in the program is not the id but its place among the English catalog's
+sorted ids (`solidcraft_ui_text::numbered`). The build packs each catalog as a table of its
+texts in that order, and every catalog but English is embedded as its table alone, without its
+JSON: an id is in the program at most twice (the English catalog's, and the macro's beside its
+place), not once per language. The macro's copy names a message no catalog has, before any
+catalog is installed too, so it never reads as nothing. The tests read every catalog's JSON, and one compares each table with
+it, message by message.
 
 The English-label adapter (`app.tr_label`) supports existing engine and UI tables. It maps
 display text to a message ID, then uses the same catalog lookup. New UI messages should use
@@ -108,8 +139,12 @@ Sačuvaj/Spremi/Sačuvaj (Save). A timeline feature is Operacija in Bosnian and 
 Croatian; the Browser panel is Stablo modela, so it is never confused with a web browser
 (preglednik/pregledač); the undo history is Historija/Povijest/Istorija and the timeline Vremenska
 traka. In Serbian, brand and file names, acronyms, units, key names and placeholders stay in Latin
-script inside the Cyrillic text. Command IDs, shortcuts, file formats, units and user-provided
-names are not translated.
+script inside the Cyrillic text. Serbian in Latin script (`sr-Latn`, Srpski (latinica)) has no catalog file
+of its own: `crates/ui-egui/build.rs` transliterates `sr.json`, pending messages included, letter for
+letter (Љ, Њ and Џ become Lj, Nj and Dž, or LJ, NJ and DŽ inside capitals), so translate Serbian once,
+in Cyrillic, and both scripts follow. Latin script is used only when chosen in the preferences:
+every Serbian system language, `sr-Latn-RS` included, keeps Cyrillic. Command IDs, shortcuts, file
+formats, units and user-provided names are not translated.
 
 The Georgian catalog (`ka`, shown as ქართული) uses ესკიზი (Sketch), სხეული (Body), ოპერაცია (timeline Feature), შეზღუდვა (Constraint), ზომა (Dimension), ამოწევა (Extrude), ბრუნვით აგება (Revolve), მომრგვალება (Fillet), ფასკა (Chamfer), მასივი (Pattern), შეერთება (Joint), წახნაგი (Face), წიბო (Edge) and წვერო (Vertex); a design is a პროექტი. The Browser panel is მოდელის ხე (model tree) and the timeline ქრონოლოგია, apart from the undo history (ისტორია). Georgian has no letter case, so capitalised English labels are written in ordinary Mkhedruli, never in Mtavruli; a count stays singular after its number, so counted labels are written as `კომპონენტი: {count}`. The catalog is written in Mkhedruli; where no Georgian system font is found, egui's built-in Hack draws it in its monospace design. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged. Written with Claude Code from the meaning of each English string; terminology and doubtful strings decided by a native Georgian speaker (@devius).
 

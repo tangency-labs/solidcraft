@@ -113,6 +113,7 @@ mod box_w_slot {
     use solidcore::geom::extent1d::Extent1d;
     use solidcore::geom::extent3d::Extent3d;
     use solidcore::mass::integrator::properties::{brep_mass_properties_default, face_properties};
+    use solidcore::math::det;
     use solidcore::math::{Point2, Vec3};
     use solidcore::query::brep::calculate_tight_bounding_box;
     use solidcore::surface::surface::SurfaceKind;
@@ -164,7 +165,7 @@ mod box_w_slot {
         (1..=n)
             .map(|i| {
                 let nf = n as f64;
-                let mut x = (std::f64::consts::PI * (i as f64 - 0.25) / (nf + 0.5)).cos();
+                let mut x = det::cos(std::f64::consts::PI * (i as f64 - 0.25) / (nf + 0.5));
                 let mut dp = 1.0;
                 for _ in 0..100 {
                     let (mut p0, mut p1) = (1.0, x);
@@ -608,7 +609,10 @@ mod box_w_slot {
         // relative off it. With the WR-450 retirement (#18923) the faces whose recognised
         // analytic is not their B-spline's parameterisation keep an exact copy: area, cy,
         // Ix, Pyz, Pzx and Pxy moved by 1 to 6 ulps (at most 7.1e-16 relative), within the
-        // 1e-11 reference check above, which holds them as it held main's.
+        // 1e-11 reference check above, which holds them as it held main's. With the planar
+        // faces' straight trims integrated by one exact 3-point Gauss piece a level
+        // (tangency-labs/solidcore#3325) in place of adaptive rules that were exact on them
+        // too, Pyz moved by 1 ulp, the rounding of another sum of the same integral.
         assert_eq!(
             row,
             [
@@ -621,7 +625,7 @@ mod box_w_slot {
                 0.315824746803213,
                 2.796768143646739,
                 3.0415735197486984,
-                -0.02963089696277083,
+                -0.029630896962770825,
                 0.2699966591720852,
                 -0.2988359495457321,
             ]

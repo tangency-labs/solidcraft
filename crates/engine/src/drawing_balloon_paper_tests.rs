@@ -8,7 +8,14 @@ use super::*;
 const LINE_MM: f64 = 0.25;
 
 fn balloon(at: [f64; 2]) -> Balloon {
-    Balloon { id: 7, view: 8, edge: ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] }, at, parts_list: None }
+    Balloon {
+        id: 7,
+        view: 8,
+        edge: ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] },
+        at,
+        parts_list: None,
+        along: None,
+    }
 }
 
 /// `balloon` showing `item`, in the built-in font, in English.
@@ -40,7 +47,7 @@ fn parts(group: &Group) -> (Vec<&Item>, Vec<Vec2>, Option<Vec2>, Option<&TextRun
     (circles, line, tip, run)
 }
 
-fn circle_of(group: &Group) -> Vec<solidcore_record::Seg2> {
+fn circle_of(group: &Group) -> Vec<solidcraft_kernel::api::record::Seg2> {
     let (circles, ..) = parts(group);
     assert_eq!(circles.len(), 1, "one circle: {group:?}");
     let Item::Stroke { path, width_mm, .. } = circles[0] else { panic!("a circle") };
@@ -103,8 +110,8 @@ fn what_it_cant_draw_leaves_the_rest_and_says_why() {
         assert_eq!(circle_of(&near.group).len(), Loop2::circle(Vec2::ZERO, RADIUS_MM).segs.len());
     }
     assert!(parts(&drawn(&balloon([0.0, 0.0]), Some("3"), Some(Vec2::new(at_rim + 0.01, 0.0))).group).2.is_some());
-    // An unassigned code point: no font anywhere has a glyph for it.
-    let unset = drawn(&balloon([0.0, 0.0]), Some("\u{378}"), Some(Vec2::new(30.0, 0.0)));
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let unset = drawn(&balloon([0.0, 0.0]), Some("\u{FFFF}"), Some(Vec2::new(30.0, 0.0)));
     assert!(unset.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", unset.why);
     assert!(parts(&unset.group).3.is_none() && parts(&unset.group).2.is_some() && unset.fonts.is_empty());
 }

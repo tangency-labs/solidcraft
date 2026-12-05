@@ -55,9 +55,9 @@ impl SketchState {
 
     pub(crate) fn text(self) -> String {
         match self {
-            SketchState::Conflict => solidcraft_ui_text::tr("ui.constraints_conflict").to_string(),
-            SketchState::Empty => solidcraft_ui_text::tr("ui.no_geometry_yet").to_string(),
-            SketchState::Full => solidcraft_ui_text::tr("ui.fully_constrained").to_string(),
+            SketchState::Conflict => tr!("ui.constraints_conflict").to_string(),
+            SketchState::Empty => tr!("ui.no_geometry_yet").to_string(),
+            SketchState::Full => tr!("ui.fully_constrained").to_string(),
             SketchState::Under(dof) => solidcraft_ui_text::format(
                 if dof == 1 { "status.under_constrained_one" } else { "status.under_constrained" },
                 &[("count", &dof.to_string())],
@@ -103,7 +103,7 @@ pub(crate) fn contents(app: &SolveApp) -> Contents {
         .or(app.session.active_sketch)
         .and_then(|id| app.session.doc.feature(id).map(|f| f.name.clone()).or_else(|| st.sketch(id).map(|ss| ss.name.clone())));
     Contents {
-        editing: edited.map(|name| solidcraft_ui_text::format("status.editing", &[("name", &crate::i18n::tr_name(&name))])),
+        editing: edited.map(|name| tr!("status.editing", name = &crate::i18n::tr_name(&name))),
         sketch: sketch.map(SketchState::of),
         units: app.session.doc.units.clone(),
         navigation: crate::prefs::nav_preset(&app.preferences.nav).translated_label().to_string(),
@@ -139,10 +139,10 @@ fn paint(app: &mut SolveApp, ui: &mut egui::Ui, contents: &Contents) {
     let mut right = r.right() - t.space_6;
 
     // The units, then the mouse mapping: flat buttons that open their menus.
-    let units = solidcraft_ui_text::format("browser.units", &[("units", &contents.units)]);
-    let button = menu_button(app, ui, right, Target::Units, &contents.units, &units, solidcraft_ui_text::tr("status.units_tip"));
-    let navigation = solidcraft_ui_text::format("status.navigation", &[("mapping", &contents.navigation)]);
-    let tip = solidcraft_ui_text::tr("status.navigation_tip");
+    let units = tr!("browser.units", units = &contents.units);
+    let button = menu_button(app, ui, right, Target::Units, &contents.units, &units, tr!("status.units_tip"));
+    let navigation = tr!("status.navigation", mapping = &contents.navigation);
+    let tip = tr!("status.navigation_tip");
     let button = menu_button(app, ui, button.left() - t.space_4, Target::Navigation, &contents.navigation, &navigation, tip);
     right = button.left() - t.space_6;
 
@@ -169,7 +169,8 @@ fn paint(app: &mut SolveApp, ui: &mut egui::Ui, contents: &Contents) {
         if let Some(dot) = dot {
             painter.circle_filled(pos2(item.left() + t.space_4, item.center().y), t.space_3 + 0.5, dot);
         }
-        painter.galley(pos2(item.left() + dot_width, item.center().y - galley.size().y / 2.0), galley, colour);
+        let rise = egui::galley_cap_ink_rise(&painter, &galley);
+        painter.galley(pos2(item.left() + dot_width, item.center().y - galley.size().y / 2.0 - rise), galley, colour);
         ui.interact(item, egui::Id::unique(handle), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
         crate::scenario::publish_target(handle, item);
         right = item.left();
@@ -193,7 +194,7 @@ fn menu_button(app: &mut SolveApp, ui: &mut egui::Ui, right: f32, target: Target
         painter.rect_filled(button, t.control_radius, t.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let text_at = pos2(button.left() + t.space_6, button.center().y - galley.size().y / 2.0);
+    let text_at = pos2(button.left() + t.space_6, button.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(&painter, &galley));
     painter.galley(text_at, galley, t.text);
     let chevron_rect = Rect::from_center_size(pos2(button.right() - t.space_6 - chevron / 2.0, button.center().y), vec2(chevron, chevron));
     crate::ui_kit::dropdown_indicator(&painter, chevron_rect, t.text_dim);
@@ -227,6 +228,34 @@ mod tests {
                 let ratio = solidcraft_theme::contrast_ratio(state.colour(&t), t.toolbar);
                 assert!(ratio >= 3.0, "{state:?} on the bar: contrast {ratio:.2}");
             }
+        }
+    }
+
+    /// #23399: the status-bar items are painted by hand, so they lift themselves the way
+    /// #23381's shared rows do: a capital's ink sits in the middle of the bar, not low in it.
+    #[test]
+    fn status_items_read_centred_in_the_bar() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", serde_json::json!({"plane": "XY"})).unwrap();
+        h.call("ui.prefs", serde_json::json!({"status_bar": true}));
+        h.settle();
+        for handle in ["status:sketch", "status:editing"] {
+            let item = crate::scenario::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn"));
+            let text = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if item.contains(text.pos + text.galley.size() / 2.0) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{handle}'s text"));
+            // A capital in the label's font, laid out alone: where its ink sits in a row.
+            let font = text.galley.job.sections[0].format.font_id.clone();
+            let job = egui::text::LayoutJob::single_section("H".to_owned(), egui::TextFormat::simple(font, Color32::WHITE));
+            let probe = h.ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let ink = text.pos.y + probe.mesh_bounds.center().y;
+            assert!((ink - item.center().y).abs() <= 0.5, "{handle}: capital ink at {ink}, the bar's middle at {}", item.center().y);
         }
     }
 }

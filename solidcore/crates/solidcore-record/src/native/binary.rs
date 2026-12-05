@@ -225,6 +225,9 @@ impl Writer<'_> {
         self.fits()
     }
     fn text(&mut self, s: &str) -> Written {
+        if s.len() > 1 << 20 {
+            return Err(refuse("string budget"));
+        }
         self.length(s.len())?;
         self.out.extend_from_slice(s.as_bytes());
         self.fits()
@@ -332,6 +335,9 @@ pub(super) struct Object<'w, 'a> {
 
 impl Object<'_, '_> {
     fn key(&mut self, key: String) -> Written {
+        if self.entries.len() >= MAX_ITEMS {
+            return Err(refuse("object budget"));
+        }
         self.w.text(&key)?;
         self.key = Some(key);
         Ok(())
