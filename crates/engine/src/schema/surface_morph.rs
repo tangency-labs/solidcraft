@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{LengthExpr, NumberExpr, Point3, StringList};
+use super::types::{Direction3, LengthExpr, NumberExpr, Point3, StringList};
 
 /// Morph a solid or sheet body (or selected faces of it) by mapping a base reference surface onto
 /// a target reference surface.
@@ -38,7 +38,7 @@ pub struct MorphSurfaceParams {
     pub projection: Option<String>,
     /// Direction vector `[dx, dy, dz]` when `projection` is `"direction"`.
     #[serde(default)]
-    pub direction: Option<Point3>,
+    pub direction: Option<Direction3>,
     /// Offset mapping mode: `"normal_to_normal"` (default) or `"translate"`.
     #[serde(default)]
     pub map_mode: Option<String>,

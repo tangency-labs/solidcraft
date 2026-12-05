@@ -145,6 +145,7 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         groups: Default::default(),
         entries: vec![seat.clone()],
         ribbon_groups: Vec::new(),
+        panel_entries: Default::default(),
         images: Default::default(),
         declarations: Default::default(),
         swatches: Default::default(),
@@ -155,6 +156,9 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
+        screen_shader: None,
+        screen_frames: false,
     };
     assert_eq!(command_icon(&plugin, &seat), GENERIC, "no image read: the generic plugin icon");
     plugin.images = load(&dir, "inserts", &plugin.entries);

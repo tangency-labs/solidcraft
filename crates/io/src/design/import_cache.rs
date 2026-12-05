@@ -9,6 +9,8 @@ const MAX_BINDING: usize = 1 << 20;
 const MAX_ENTRIES: usize = 500;
 const IMPORT_CACHE_BYTES: u64 = 512 << 20;
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A converted STEP import's entry ([`ImportCache::step_store`]).
+const STORED_EXT: &str = "step-import";
 /// Writes still waiting for what they store to be complete ([`ImportCache::write_after`]), by
 /// entry path. Each stays listed until it is done, so every reader and [`ImportCache::clear`]
 /// that comes while it runs waits for it.
@@ -66,11 +68,7 @@ impl ImportCache {
     }
 
     /// Exact source bytes, file name (which affects component names and format detection),
-    /// and import options, plus the same producer identity as the saved-design cache.
-    ///
-    /// Known limitation: the key doesn't record the active kernel backend. That is fine for the
-    /// builds we ship, but the opt-in `backend-occt` build can share cached imports with a
-    /// normal build; see #23125 (https://github.com/tangency-labs/solidcraft/issues/23125).
+    /// and import options, plus the saved-design cache's producer and kernel identity.
     pub fn key(bytes: &[u8], file: &str, options: &Value) -> String {
         digest(
             json!([digest(bytes), Path::new(file).file_name().map(|f| f.to_string_lossy()), options, native_cache::identity()])
@@ -80,7 +78,59 @@ impl ImportCache {
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {
-        (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| self.directory.join(format!("{key}.sc")))
+        self.entry(key, "sc")
+    }
+
+    /// The entry `key` with extension `ext`, when `key` is one this cache makes (64 hex digits).
+    fn entry(&self, key: &str, ext: &str) -> Option<PathBuf> {
+        (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| self.directory.join(format!("{key}.{ext}")))
+    }
+
+    /// The converted STEP imports of designs this build opens, kept in this cache beside the
+    /// opened files and under its budget ([`solidcraft_kernel::ImportStore`]): `None` when this
+    /// build trusts no cache.
+    pub fn step_store(&self) -> Option<std::sync::Arc<dyn solidcraft_kernel::ImportStore>> {
+        let identity = native_cache::import_store_identity()?;
+        Some(std::sync::Arc::new(StepStore { cache: self.clone(), identity }))
+    }
+
+    /// The kept import `key` ([`STORED_EXT`]), decompressed; any absent, oversized or damaged
+    /// entry is a miss.
+    fn read_stored(&self, key: &str) -> Option<Vec<u8>> {
+        let path = self.entry(key, STORED_EXT)?;
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() || metadata.len() > self.budget {
+            return None;
+        }
+        let file = std::fs::File::open(&path).ok()?;
+        let limit = max_expanded().saturating_mul(4) as u64;
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(std::io::BufReader::new(file)).take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > limit {
+            return None;
+        }
+        // Read: it is the newest entry to keep when the cache is pruned.
+        let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        Some(bytes)
+    }
+
+    /// Keep `bytes` as import `key`, compressed, replacing the file atomically.
+    fn write_stored(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.entry(key, STORED_EXT).ok_or_else(|| invalid("import cache key"))?;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).map_err(invalid)?;
+        let packed = encoder.finish().map_err(invalid)?;
+        if packed.len() as u64 > self.budget {
+            return Err(invalid("import cache size"));
+        }
+        std::fs::create_dir_all(&self.directory).map_err(invalid)?;
+        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+            return Err(invalid("import cache entry is not a regular file"));
+        }
+        self.prune(packed.len() as u64, MAX_ENTRIES - 1)?;
+        crate::write_atomic(&path, &packed, false).map_err(invalid)?;
+        self.prune(0, MAX_ENTRIES)
     }
 
     /// Any absent, incompatible or damaged entry is a miss, before the caller changes a design.
@@ -220,7 +270,7 @@ impl ImportCache {
             let entry = entry.map_err(invalid)?;
             let path = entry.path();
             let managed = path.file_stem().and_then(|name| name.to_str()).and_then(|key| self.path(key)).is_some();
-            if managed && entry.file_type().map_err(invalid)?.is_file() && path.extension().is_some_and(|e| e == "sc") {
+            if managed && entry.file_type().map_err(invalid)?.is_file() && path.extension().is_some_and(|e| e == "sc" || e == STORED_EXT) {
                 let meta = entry.metadata().map_err(invalid)?;
                 entries.push((meta.modified().map_err(invalid)?, path, meta.len()));
             }
@@ -252,5 +302,27 @@ impl ImportCache {
             std::fs::remove_file(path).map_err(invalid)?;
         }
         Ok(entries.len())
+    }
+}
+
+/// [`ImportCache::step_store`]: the kernel's converted imports, in the cache's folder.
+struct StepStore {
+    cache: ImportCache,
+    identity: String,
+}
+
+impl solidcraft_kernel::ImportStore for StepStore {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn read(&self, key: &str) -> Option<Vec<u8>> {
+        self.cache.read_stored(key)
+    }
+
+    fn write(&self, key: &str, bytes: &[u8]) {
+        if let Err(e) = self.cache.write_stored(key, bytes) {
+            log::info!("a STEP import was not kept: {e}");
+        }
     }
 }

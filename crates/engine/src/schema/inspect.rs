@@ -249,13 +249,104 @@ pub struct ModelFace {
     pub area: f64,
     /// Its centroid, which isn't always on the face.
     pub centroid: [f64; 3],
-    /// Its outward unit normal if it is planar, else `null`.
+    /// Its outward unit normal if it is planar (measured on its display triangles; see
+    /// `surface_type`), else `null`.
     pub plane_normal: Option<[f64; 3]>,
     /// A point on the face that picks it; `null` when none was found.
     pub point: Option<[f64; 3]>,
     /// For a cylindrical face: its axis and radius.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cylinder: Option<FaceCylinder>,
+    /// The kind of surface the face lies on, as the kernel recognises it. The analytic kinds
+    /// carry their data in a field of their own: `cylinder` in `cylinder`, `cone` in `cone`,
+    /// `sphere` in `sphere`, `torus` in `torus`; each of these is always present on a face of
+    /// its kind and absent on every other face. A rounded edge or corner reports the surface it
+    /// is (a constant round between two planes is a `cylinder`, the corner where three equal
+    /// rounds meet a `sphere`, a round along a circular edge a `torus`). `surface_type` and
+    /// `plane_normal` come from different sources: `plane_normal` is measured on the face's
+    /// display triangles, so a flat face held as a B-spline (`spline`) or a flat mesh body
+    /// (`other`; a mesh body is listed as one face) can have one, and a `plane` face with no
+    /// display triangles has `null`.
+    /// To find flat faces, read `plane_normal`; to find what the kernel holds, read
+    /// `surface_type`.
+    pub surface_type: SurfaceType,
+    /// For a conical face: its apex, axis and half-angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cone: Option<FaceCone>,
+    /// For a spherical face (a whole sphere, a part of one, or the corner patch where three
+    /// equal rounds meet): its centre and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<FaceSphere>,
+    /// For a toroidal face (a torus, or a constant round along a circular edge): its centre,
+    /// axis and radii.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torus: Option<FaceTorus>,
+}
+
+/// The kind of surface a face lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceType {
+    /// A face on a plane; `plane_normal` is its outward normal (`null` when the face has no
+    /// display triangles).
+    Plane,
+    /// A face on a cylinder; `cylinder` gives its axis and radius.
+    Cylinder,
+    /// A face on a cone; `cone` gives its apex, axis and half-angle.
+    Cone,
+    /// A face on a sphere; `sphere` gives its centre and radius.
+    Sphere,
+    /// A face on a torus; `torus` gives its centre, axis and radii.
+    Torus,
+    /// A face the kernel holds as a B-spline or NURBS surface (a loft, a fitted or imported
+    /// surface) and does not recognise as one of the kinds above; no data of its own. The
+    /// kernel's label is read, not the face's shape: a flat face held as a B-spline is a
+    /// `spline` (its `plane_normal` says it is flat).
+    Spline,
+    /// Anything else, with no data of its own: a variable or curvature-continuous round or a
+    /// sweep held by its definition; a face held as a revolved profile, even one whose profile
+    /// is a line or an arc (such a face, as a STEP file's surface of revolution often is, is
+    /// not read as a cone, cylinder, sphere or torus); a plane, cylinder, cone, sphere or torus
+    /// face whose outward side or numbers the kernel could not read; a face of a mesh body.
+    Other,
+}
+
+/// A conical face's apex, axis and half-angle, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceCone {
+    /// The apex, where the cone narrows to a point (mm, world coordinates). It may lie off the
+    /// face, as a frustum's does.
+    pub apex: [f64; 3],
+    /// The axis direction, a unit vector from the apex into the cone (towards its wide end).
+    /// Its sign is defined: two cones that open the same way have the same axis.
+    pub axis: [f64; 3],
+    /// The half-angle between the axis and the cone's side (degrees, more than 0 and less
+    /// than 90).
+    pub half_angle_deg: f64,
+}
+
+/// A spherical face's centre and radius, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceSphere {
+    /// The sphere's centre (mm, world coordinates).
+    pub center: [f64; 3],
+    /// The radius (mm, more than 0).
+    pub radius: f64,
+}
+
+/// A toroidal face's centre, axis and radii, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceTorus {
+    /// The centre of the ring (mm, world coordinates).
+    pub center: [f64; 3],
+    /// The axis the ring turns about, a unit vector. Its sign is not defined: compare two
+    /// tori's axes up to sign (`|a · b|` near 1).
+    pub axis: [f64; 3],
+    /// The major radius: from the axis to the centre of the tube (mm, more than 0).
+    pub major: f64,
+    /// The minor radius: the tube's (mm, more than 0). Usually less than `major`; a face held
+    /// as a tube that reaches the axis can have it larger.
+    pub minor: f64,
 }
 
 /// A cylindrical face's axis and radius.
@@ -296,8 +387,12 @@ pub struct ModelThread {
     pub pitch: f64,
     /// Whether it is cut into a hole rather than on a shaft.
     pub internal: bool,
-    /// Its form.
-    pub form: ThreadForm,
+    /// Its series in the thread catalogue, by its key.
+    pub series: ThreadSeries,
+    /// Its tolerance class as written (a Thread's `class`, a tapped hole's `thread_class`), such as
+    /// `6g` or `2B`. Left out when none was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
     /// Which way it turns.
     pub hand: ThreadHand,
     /// How many starts it has.
@@ -322,29 +417,41 @@ pub enum ThreadHand {
     Both,
 }
 
-/// A thread form: ISO metric and Unified inch 60°, metric trapezoidal 30°, Acme 29°, metric buttress 3°/30°,
-/// buttress inch 7°/45°, square, the 55° and 60° pipe threads, and a custom profile (the ISO 68-1
-/// basic profile at the included angle its designation gives).
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreadForm {
-    Metric,
-    Unified,
-    Trapezoidal,
-    Acme,
-    Buttress,
-    ButtressAsme,
-    Square,
-    Bspp,
-    Rp,
-    Bspt,
-    Npt,
-    Custom,
+/// A series of the thread catalogue, by its key (`iso_metric_coarse`, `unc`): an item of the
+/// thread service's catalogue (`solidcraft_kernel::threads::ThreadItem`). Its schema is the
+/// service's own list ([`solidcraft_kernel::threads::items`]): every item's key, in the
+/// catalogue's order, under the catalogue's name for it, the last a custom thread off the
+/// standards' lists.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(transparent)]
+pub struct ThreadSeries(pub solidcraft_kernel::threads::ThreadItem);
+
+impl From<solidcraft_kernel::threads::ThreadItem> for ThreadSeries {
+    fn from(item: solidcraft_kernel::threads::ThreadItem) -> Self {
+        ThreadSeries(item)
+    }
+}
+
+impl JsonSchema for ThreadSeries {
+    fn schema_name() -> Cow<'static, str> {
+        "ThreadSeries".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        // Each item as its key, as a design saves it, and the catalogue's name for it.
+        let items: Vec<Value> = solidcraft_kernel::threads::items()
+            .into_iter()
+            .filter_map(|i| Some(json!({"type": "string", "const": serde_json::to_value(i.item).ok()?, "description": format!("{}.", i.name)})))
+            .collect();
+        json_schema!({
+            "description": "A series of the thread catalogue, by its key: the items of the thread service's catalogue, in its order, each under the catalogue's name for it; the last, custom, a thread off the standards' lists, made from its designation (`Custom 10x1.5x60` for a 60 degree V, `Custom Tr20x2.5`).",
+            "oneOf": items
+        })
+    }
 }
 
 impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
     fn from(t: &solidcraft_doc::ThreadInfo) -> Self {
-        use solidcraft_doc::thread_forms::{ThreadForm as Form, ThreadHand as Hand};
+        use solidcraft_doc::thread_forms::ThreadHand as Hand;
         ModelThread {
             feature: t.feature,
             body: t.body.clone(),
@@ -353,20 +460,8 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             radius: t.radius,
             pitch: t.pitch,
             internal: t.internal,
-            form: match t.form {
-                Form::Metric => ThreadForm::Metric,
-                Form::Unified => ThreadForm::Unified,
-                Form::Trapezoidal => ThreadForm::Trapezoidal,
-                Form::Acme => ThreadForm::Acme,
-                Form::Buttress => ThreadForm::Buttress,
-                Form::ButtressAsme => ThreadForm::ButtressAsme,
-                Form::Square => ThreadForm::Square,
-                Form::Bspp => ThreadForm::Bspp,
-                Form::Rp => ThreadForm::Rp,
-                Form::Bspt => ThreadForm::Bspt,
-                Form::Npt => ThreadForm::Npt,
-                Form::Custom => ThreadForm::Custom,
-            },
+            series: t.series.into(),
+            class: t.class.clone(),
             hand: match t.hand {
                 Hand::Right => ThreadHand::Right,
                 Hand::Left => ThreadHand::Left,
@@ -433,8 +528,8 @@ pub struct DocumentInspectParams {
     pub sketch_counts: Option<bool>,
     /// How much of the timeline to give: true (the default) each feature with its state and
     /// timing; `"summary"` each as its id, name and type, with `error`, `warning`, `suppressed`
-    /// and `rolled_back` only when it has them (a reply a large design keeps small); false leaves
-    /// `timeline` out.
+    /// and `rolled_back` only when it has them (a reply a large design keeps small). Both include
+    /// `timeline_folders`; false leaves out `timeline` and `timeline_folders`.
     #[serde(default)]
     pub timeline: Option<TimelineDetail>,
     /// How much of each body to give: true (the default) as `measure` says; `"names"` only their
@@ -550,6 +645,9 @@ pub struct DocumentInspectResult {
     /// `timeline: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<TimelineRow>>,
+    /// Its timeline folders, including empty folders. Left out with `timeline: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeline_folders: Option<Vec<TimelineFolder>>,
     /// Its bodies (only their names with `bodies: "names"`); left out with `bodies: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bodies: Option<DocumentBodies>,
@@ -571,6 +669,20 @@ pub struct DocumentInspectResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A folder in `document.inspect`'s timeline.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineFolder {
+    /// The folder id, as `timeline.inspect {group}` takes it.
+    pub id: u64,
+    pub name: String,
+    /// The parent folder id, or `null` at the top level.
+    pub parent: Option<u64>,
+    /// The feature ids directly in this folder.
+    pub features: Vec<u64>,
+    /// The joint ids directly in this folder.
+    pub joints: Vec<u64>,
 }
 
 /// What an import found wrong with a part's geometry: on the body made of the part, or, for a
@@ -649,6 +761,9 @@ pub struct TimelineEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCodeReply>,
     pub warning: Option<String>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// How long it took to evaluate (ms); `null` when it has no result.
     pub ms: Option<f64>,
 }
@@ -678,6 +793,9 @@ pub struct TimelineSummary {
     /// Present only when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Present, and true, only when it is suppressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<bool>,
@@ -1029,6 +1147,23 @@ pub struct MeasuredBodies {
     pub body_count: usize,
     pub bodies: Vec<MeasuredBody>,
     pub total: MeasureTotal,
+    /// The bodies that could not be measured at all, with why. They are in none of the totals
+    /// (not in `open_bodies_skipped` either, which counts bodies that enclose no volume).
+    /// Omitted when every body measured.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_bodies: Vec<UnmeasuredBody>,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// A body `inspect.measure` could not measure.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnmeasuredBody {
+    /// Its name.
+    pub body: String,
+    /// Why it has no measurement.
+    pub reason: String,
 }
 
 /// A body measured, with its material and mass.
@@ -1594,6 +1729,12 @@ pub struct SketchWire {
     pub points: usize,
     pub start: Option<[f64; 3]>,
     pub end: Option<[f64; 3]>,
+    /// Brush stroke diameter in millimetres, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_diameter: Option<f64>,
+    /// Custom brush stroke sRGB color, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_color: Option<[u8; 3]>,
     /// For a linked curve: the link that owns it; `null` otherwise.
     pub link: Option<String>,
     /// For an exact circular arc: its geometry; `null` otherwise.

@@ -39,6 +39,15 @@ pub enum StatusSetting {
         /// The stored Draft threshold is in degrees.
         angle_deg: f64,
     },
+    Overhang {
+        /// Normalised build direction.
+        direction: [f64; 3],
+        /// Overhang limit in degrees from vertical.
+        angle_deg: f64,
+        /// Additional degrees allowed above the overhang limit.
+        #[serde(default)]
+        angle_tolerance_deg: f64,
+    },
     Environment,
     Accessibility {
         /// Normalised direction from which the tool approaches.
@@ -46,6 +55,12 @@ pub enum StatusSetting {
     },
     Curvature {
         radius_mm: f64,
+    },
+    Thickness {
+        /// The thinnest wall wanted.
+        min_mm: f64,
+        /// The thickest wall wanted, if one is.
+        max_mm: Option<f64>,
     },
     Continuity {
         /// Number of persistent seam records currently shaded.
@@ -201,9 +216,13 @@ impl Session {
             .map(|a| match a {
                 SurfaceAnalysis::Zebra { stripes } => ("inspect.zebra", StatusSetting::Zebra { stripes }, false),
                 SurfaceAnalysis::Draft { pull, angle } => ("inspect.draft", StatusSetting::Draft { pull: pull.into(), angle_deg: angle }, true),
+                SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
+                    ("inspect.overhang", StatusSetting::Overhang { direction: direction.into(), angle_deg: angle, angle_tolerance_deg }, true)
+                }
                 SurfaceAnalysis::Environment => ("inspect.environment_map", StatusSetting::Environment, false),
                 SurfaceAnalysis::Access { dir } => ("inspect.accessibility", StatusSetting::Accessibility { direction: dir.into() }, true),
                 SurfaceAnalysis::Curvature { radius } => ("inspect.curvature_map", StatusSetting::Curvature { radius_mm: radius }, true),
+                SurfaceAnalysis::Thickness { min, max } => ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max }, true),
             })
             .or_else(|| {
                 (self.single_surface_analysis && !self.continuity.is_empty()).then_some((

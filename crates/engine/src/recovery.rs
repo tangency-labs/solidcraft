@@ -137,9 +137,54 @@ fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }
 
+/// Marker written into SolidCraft's own recovery lock files so startup cleanup never deletes
+/// unrelated `.lock` files in a shared or custom recovery folder (#25571).
+const LOCK_MARKER: &[u8] = b"solidcraft-recovery-lock\n";
+
+/// Whether `id` matches SolidCraft's own `<unix_secs>-<pid>-<seq>` recovery lock naming.
+fn is_recovery_lock_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    let Some(ts) = parts.next() else { return false };
+    let Some(pid) = parts.next() else { return false };
+    let Some(seq) = parts.next() else { return false };
+    parts.next().is_none() && [ts, pid, seq].into_iter().all(|part| !part.is_empty() && part.len() <= 20 && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Release a successful probe before returning, even if a starting child inherited the handle.
 fn lock_is_available(lock: File) -> bool {
     lock.try_lock().is_ok() && lock.unlock().is_ok()
+}
+
+/// Whether `p` is an unheld SolidCraft-owned recovery lock file with no matching `.json` entry.
+///
+/// Unrecognized `.lock` files (foreign names, unrecognized bytes, or symlinks) are left untouched
+/// so pointing `SOLIDCRAFT_RECOVERY_DIR` at a shared folder never deletes another tool's locks
+/// (#25571).
+fn is_stale_owned_lock(p: &Path) -> bool {
+    if p.extension().and_then(|x| x.to_str()) != Some("lock") {
+        return false;
+    }
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !is_recovery_lock_id(stem) || p.with_extension("json").exists() {
+        return false;
+    }
+    if !fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(lock) = File::open(p) else {
+        return false;
+    };
+    if lock.try_lock().is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(LOCK_MARKER.len() + 1);
+    let owned = lock.metadata().is_ok_and(|m| m.is_file() && m.len() == LOCK_MARKER.len() as u64)
+        && (&lock).take(LOCK_MARKER.len() as u64 + 1).read_to_end(&mut buf).is_ok()
+        && buf == LOCK_MARKER;
+    let unlocked = lock.unlock().is_ok();
+    owned && unlocked
 }
 
 /// Entries left by apps that are no longer running, newest first.
@@ -287,6 +332,113 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
         let _ = fs::remove_file(file(dir, id, ext));
     }
     Ok(())
+}
+
+/// One run of the app, as a crash restart names it (`apps/solidcraft/src/watchdog.rs`): its
+/// process id and when it started and ended (seconds since 1970). Process ids repeat (every
+/// Flatpak start may get the same one), so what a run left is told apart by both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub pid: u32,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl Run {
+    /// A moment (seconds since 1970) within the run: from the second it started (`from` is taken
+    /// before the start, rounded down) to the second after it ended, for the rounding.
+    pub fn covers(&self, secs: u64) -> bool {
+        secs >= self.from && secs <= self.to.saturating_add(1)
+    }
+
+    /// Whether entry `id` (`<time>-<pid>-<seq>`, [`Autosaver::new`]) was written by this run.
+    pub fn wrote(&self, id: &str) -> bool {
+        let mut parts = id.split('-');
+        let (Some(time), Some(pid), Some(_seq), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+        pid.parse() == Ok(self.pid) && time.parse().is_ok_and(|t| self.covers(t))
+    }
+}
+
+/// When this process started recording its open designs: part of its record's name, so two runs
+/// with the same process id never share one.
+fn record_stamp() -> u128 {
+    static STAMP: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *STAMP.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()))
+}
+
+/// What a running app records of its open designs ([`record_open_designs`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDesigns {
+    /// The design files open, in tab order.
+    pub files: Vec<String>,
+    /// Designs with unsaved changes their recovery copy doesn't hold yet (being written, or
+    /// failed): what a crash now would lose.
+    pub behind: usize,
+    /// Read back ([`open_designs_of`]): recorded files that are no longer there.
+    #[serde(skip)]
+    pub missing: usize,
+}
+
+/// The record of the design files a running app has open, which a restart after a crash reopens
+/// (`apps/solidcraft/src/watchdog.rs`). Unsaved changes are in that app's own entries.
+fn open_designs_file(dir: &Path) -> PathBuf {
+    dir.join(format!("open-designs-{}-{}.json", std::process::id(), record_stamp()))
+}
+
+/// Record the design files this app has open and how many copies are behind, replacing its last
+/// record. Small; the caller writes it only when it changes.
+pub fn record_open_designs(dir: &Path, open: &OpenDesigns) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(open).map_err(std::io::Error::other)?;
+    fs::create_dir_all(dir)?;
+    solidcraft_io::write_atomic(&open_designs_file(dir), &bytes, false)
+}
+
+/// The app is closing normally: its record goes.
+pub fn forget_open_designs(dir: &Path) {
+    let _ = fs::remove_file(open_designs_file(dir));
+}
+
+/// What `run` recorded of its open designs when it died, if it recorded anything: only files that
+/// still exist, at most 64. The record stays (a restart that dies too is restored from it again);
+/// [`prune_open_designs`] removes it in time.
+pub fn open_designs_of(dir: &Path, run: &Run) -> Option<OpenDesigns> {
+    let prefix = format!("open-designs-{}-", run.pid);
+    // Should more than one match, the newest is the run's.
+    let mut found: Option<(u128, OpenDesigns)> = None;
+    for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
+        let p = e.path();
+        let Some(stamp) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        let Ok(nanos) = stamp.parse::<u128>() else { continue };
+        if !run.covers(u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX)) || found.as_ref().is_some_and(|(n, _)| *n >= nanos) {
+            continue;
+        }
+        let read = fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64).and_then(|_| fs::read(&p).ok());
+        let Some(mut open) = read.and_then(|b| serde_json::from_slice::<OpenDesigns>(&b).ok()) else { continue };
+        let recorded = open.files.len();
+        open.files.retain(|f| f.len() <= 4096 && Path::new(f).is_file());
+        open.missing = recorded - open.files.len();
+        open.files.truncate(64);
+        found = Some((nanos, open));
+    }
+    found.map(|(_, open)| open)
+}
+
+/// Records of apps that ended without closing (killed, crashed) more than a week ago. A running
+/// app rewrites its record at least daily, so a live one is never this old.
+pub fn prune_open_designs(dir: &Path) {
+    let week = Duration::from_secs(7 * 86_400);
+    for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.starts_with("open-designs-")
+            && name.ends_with(".json")
+            && e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week)
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 /// #5064: marker file in the recovery folder listing the designs a launch is reopening.
@@ -479,10 +631,7 @@ impl Autosaver {
         // Locks of apps that ended with nothing to recover.
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("lock")
-                && !p.with_extension("json").exists()
-                && File::open(&p).is_ok_and(lock_is_available)
-            {
+            if is_stale_owned_lock(&p) {
                 let _ = fs::remove_file(&p);
             }
         }
@@ -491,8 +640,9 @@ impl Autosaver {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!("{}-{}-{seq}", unix_now(), std::process::id());
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(file(dir, &id, "lock")).map_err(io)?;
+        let mut lock = OpenOptions::new().create(true).truncate(false).write(true).open(file(dir, &id, "lock")).map_err(io)?;
         lock.lock().map_err(io)?;
+        lock.set_len(0).and_then(|()| lock.write_all(LOCK_MARKER)).and_then(|()| lock.flush()).map_err(io)?;
         Ok(Autosaver {
             dir: dir.to_path_buf(),
             id,
@@ -1315,6 +1465,64 @@ mod tests {
         fs::write(d.join(REOPEN_MARKER), b"not json").unwrap();
         assert!(stuck_reopen(&d).is_empty());
         reopen_finished(&d, "/d/one.solidcraft");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// #25571: startup recovery cleanup removes only unheld SolidCraft-owned lock files and
+    /// leaves unrelated `.lock` files (including empty files, foreign payloads, and symlinks)
+    /// untouched.
+    #[test]
+    fn startup_cleanup_leaves_unrecognized_lock_files_untouched() {
+        let d = dir("foreign-locks");
+        fs::create_dir_all(&d).unwrap();
+
+        let foreign_text = d.join("other-tool.lock");
+        fs::write(&foreign_text, b"other-tool pid=42\n").unwrap();
+        let foreign_empty = d.join("empty-tool.lock");
+        fs::write(&foreign_empty, b"").unwrap();
+        let foreign_numeric = d.join("1700000000-42-0.lock");
+        fs::write(&foreign_numeric, b"foreign numeric lock").unwrap();
+        let foreign_numeric_empty = d.join("1700000000-42-1.lock");
+        fs::write(&foreign_numeric_empty, b"").unwrap();
+        let foreign_marked_name = d.join("not-a-recovery-id.lock");
+        fs::write(&foreign_marked_name, LOCK_MARKER).unwrap();
+
+        #[cfg(unix)]
+        let (symlink_target, symlink_lock) = {
+            let target = d.join("target.txt");
+            fs::write(&target, LOCK_MARKER).unwrap();
+            let link = d.join("1700000000-42-2.lock");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (target, link)
+        };
+
+        // Keep one live session holding its lock, and simulate another session that exited
+        // without unsaved changes, leaving a stale owned lock behind.
+        let live = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let live_lock = file(&d, &live.id, "lock");
+
+        let stale = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let stale_lock = file(&d, &stale.id, "lock");
+        drop(stale);
+        assert!(stale_lock.is_file());
+
+        // Starting another Autosaver sweeps only the stale SolidCraft-owned lock.
+        let next = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(!stale_lock.exists(), "stale SolidCraft lock should be removed");
+        assert!(live_lock.is_file(), "live SolidCraft lock must remain");
+        assert_eq!(fs::read(&foreign_text).unwrap(), b"other-tool pid=42\n");
+        assert_eq!(fs::read(&foreign_empty).unwrap(), b"");
+        assert_eq!(fs::read(&foreign_numeric).unwrap(), b"foreign numeric lock");
+        assert_eq!(fs::read(&foreign_numeric_empty).unwrap(), b"");
+        assert_eq!(fs::read(&foreign_marked_name).unwrap(), LOCK_MARKER);
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&symlink_lock).is_ok(), "symlink lock must remain");
+            assert_eq!(fs::read(&symlink_target).unwrap(), LOCK_MARKER);
+        }
+
+        next.discard();
+        live.discard();
         fs::remove_dir_all(&d).unwrap();
     }
 }

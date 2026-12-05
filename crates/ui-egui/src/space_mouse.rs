@@ -240,16 +240,16 @@ pub fn button_name(device: &str, number: u8, long: bool) -> String {
     let printed = device_ids(device).and_then(|(vendor, product)| solidcraft_space_mouse::buttons::printed(vendor, product, number));
     let printed = printed.map(|printed| match printed {
         Printed::Text(text) => text.to_owned(),
-        Printed::Roll => solidcraft_ui_text::tr("ui.3d_mouse_view_roll").to_string(),
+        Printed::Roll => tr!("ui.3d_mouse_view_roll").to_string(),
         // Not "Rotation lock": that is the checkbox in the same section, which the key switches.
-        Printed::Lock => solidcraft_ui_text::tr("ui.3d_mouse_key_lock").to_string(),
+        Printed::Lock => tr!("ui.3d_mouse_key_lock").to_string(),
     });
     let number = number.to_string();
     match (printed, long) {
         (Some(key), false) => key,
-        (Some(key), true) => solidcraft_ui_text::format("ui.3d_mouse_key_held", &[("key", &key)]),
-        (None, false) => solidcraft_ui_text::format("ui.3d_mouse_button", &[("number", &number)]),
-        (None, true) => solidcraft_ui_text::format("ui.3d_mouse_button_long", &[("number", &number)]),
+        (Some(key), true) => tr!("ui.3d_mouse_key_held", key = &key),
+        (None, false) => tr!("ui.3d_mouse_button", number = &number),
+        (None, true) => tr!("ui.3d_mouse_button_long", number = &number),
     }
 }
 
@@ -303,8 +303,9 @@ pub fn default_long_button_jobs(device: &str) -> std::collections::BTreeMap<u8, 
 
 /// Whether a button may do anything now: only where navigation and the keyboard shortcuts would
 /// work (`navigate_frame`, `toolbar::shortcuts`), so a press in the background, with a picker open
-/// or while a field takes the keyboard doesn't move the view or run a command.
-fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
+/// or while a field takes the keyboard doesn't move the view or run a command. The display says
+/// "paused" while this is false for a window with the focus.
+pub fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
     app.preferences.space_mouse_enabled
         && focused
         && !app.prefs_window.shell.open
@@ -427,7 +428,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
 
 // `modifiers` are the keyboard's own; the Esc event pushed here still gets the modifiers other buttons hold
 // down, because `buttons_hook` adds them to every key event of the frame after all the jobs have run.
-fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifiers, raw: &mut egui::RawInput) {
+pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifiers, raw: &mut egui::RawInput) {
     match job {
         // Navigation, where the 3D mouse's section is.
         ButtonJob::Settings => crate::prefs::open_at(app, crate::prefs::PAGE_MOUSE3D),
@@ -752,12 +753,15 @@ pub const BRIDGE_VIEWS: [&str; 8] = ["front", "back", "left", "right", "top", "b
 /// What a device app (a homemade 3D input device's own program, read by the desktop app through
 /// its navigation bridge) moved the view by since the last frame. Unlike a 3D mouse's deflection,
 /// these are distances: orbit and pan as a pointer drag of that many points would move the view
-/// (the model follows), and zoom in steps (positive zooms in, as a wheel turned forward).
+/// (the model follows), and zoom in steps (positive zooms in, as a wheel turned forward). Roll
+/// turns the view about the line of sight, in points of a pointer drag round the middle of the
+/// view as orbit counts them; positive turns the model clockwise on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BridgeMotion {
     pub orbit: [f64; 2],
     pub pan: [f64; 2],
     pub zoom: f64,
+    pub roll: f64,
 }
 
 impl BridgeMotion {
@@ -774,6 +778,7 @@ impl BridgeMotion {
             orbit: [sum(self.orbit[0], other.orbit[0]), sum(self.orbit[1], other.orbit[1])],
             pan: [sum(self.pan[0], other.pan[0]), sum(self.pan[1], other.pan[1])],
             zoom: sum(self.zoom, other.zoom),
+            roll: sum(self.roll, other.roll),
         }
     }
 }
@@ -912,14 +917,14 @@ mod tests {
         assert_eq!(button_name("smed 256f:c633", 176, false), "Space");
         // Names that are not printed come from the text catalog, which a unit test does not load:
         // compare with the same lookup (the Preferences test checks the English text).
-        assert_eq!(button_name("smed 256f:c633", 3, true), solidcraft_ui_text::format("ui.3d_mouse_key_held", &[("key", "T")]));
+        assert_eq!(button_name("smed 256f:c633", 3, true), tr!("ui.3d_mouse_key_held", key = "T"));
         assert_eq!(button_name("hid 046d:c62b", 23, false), "Esc");
         // The keys that carry a symbol are named in the user's language.
-        assert_eq!(button_name("smed 256f:c633", 9, false), solidcraft_ui_text::tr("ui.3d_mouse_view_roll").to_string());
-        assert_eq!(button_name("hid 046d:c62b", 27, false), solidcraft_ui_text::tr("ui.3d_mouse_key_lock").to_string());
-        assert_eq!(button_name("smed 256f:c633", 4, false), solidcraft_ui_text::format("ui.3d_mouse_button", &[("number", "4")]));
-        assert_eq!(button_name("spacenavd", 3, false), solidcraft_ui_text::format("ui.3d_mouse_button", &[("number", "3")]));
-        assert_eq!(button_name("spacenavd", 3, true), solidcraft_ui_text::format("ui.3d_mouse_button_long", &[("number", "3")]));
+        assert_eq!(button_name("smed 256f:c633", 9, false), tr!("ui.3d_mouse_view_roll").to_string());
+        assert_eq!(button_name("hid 046d:c62b", 27, false), tr!("ui.3d_mouse_key_lock").to_string());
+        assert_eq!(button_name("smed 256f:c633", 4, false), tr!("ui.3d_mouse_button", number = "4"));
+        assert_eq!(button_name("spacenavd", 3, false), tr!("ui.3d_mouse_button", number = "3"));
+        assert_eq!(button_name("spacenavd", 3, true), tr!("ui.3d_mouse_button_long", number = "3"));
     }
 
     #[test]
@@ -2194,7 +2199,7 @@ mod tests {
         handed
     }
 
-    const ORBIT: BridgeMotion = BridgeMotion { orbit: [40.0, 10.0], pan: [0.0; 2], zoom: 0.0 };
+    const ORBIT: BridgeMotion = BridgeMotion { orbit: [40.0, 10.0], pan: [0.0; 2], zoom: 0.0, roll: 0.0 };
 
     #[test]
     fn a_device_app_moves_the_view_only_with_the_bridge_on_and_the_window_focused() {
@@ -2267,7 +2272,7 @@ mod tests {
         app.preferences.nav_bridge_enabled = true;
         let hostile = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX, 1e12];
         for value in hostile {
-            let motion = BridgeMotion { orbit: [value, -value], pan: [value, value], zoom: value };
+            let motion = BridgeMotion { orbit: [value, -value], pan: [value, value], zoom: value, roll: value };
             for _ in 0..3 {
                 bridge(&mut app, &ctx, motion, &[]);
                 assert!(app.cam.is_valid(), "{value}");

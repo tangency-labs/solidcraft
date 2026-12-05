@@ -4,7 +4,8 @@
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Mat, joints, mat_mul};
 use solidcraft_io::urdf::{CollisionGeom, Step, UrdfModel, UrdfOptions, UrdfPackage};
 
@@ -841,7 +842,7 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -961,7 +962,17 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
     );
     let id = s.doc.assembly.joints.iter().find(|j| j.name == "Closing").map_or(0, |j| j.id);
     let j1 = s.doc.assembly.joints.iter().find(|j| j.name == "J1").map_or(0, |j| j.id);
-    s.doc_mut().assembly.links.push(joints::MotionLink { a: id, ia: 0, b: j1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a: id,
+        ia: 0,
+        b: j1,
+        ib: 0,
+        ratio: 2.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
     assert!(p.warnings.iter().any(|w| w.contains("J1") && w.contains("free")), "{:?}", p.warnings);
@@ -1138,6 +1149,28 @@ fn a_frame_on_a_component_placed_twice_appears_once() {
 fn inertial_of(p: &UrdfPackage, link: &str) -> solidcraft_io::urdf::Inertial {
     let l = p.model.links.iter().find(|l| l.name == link).unwrap_or_else(|| panic!("{}", p.xml));
     l.inertial.unwrap_or_else(|| panic!("{} has no inertial", l.name))
+}
+
+#[test]
+fn curved_body_mass_is_independent_of_export_quality() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 90, "body_name": "Shaft"}));
+    let state = s.doc.painted(&s.model.state());
+    let want = std::f64::consts::PI * 16.0 * 90.0 * s.doc.density("Shaft") * 1e-6;
+    let mut first = None;
+    for quality in [solidcraft_io::MeshQuality::Chord(1.0), solidcraft_io::MeshQuality::Fine] {
+        let p = solidcraft_io::urdf(&s.doc, &state, "shaft", &UrdfOptions { quality, ..Default::default() }).unwrap();
+        let actual = inertial_of(&p, "base_link");
+        assert!((actual.mass - want).abs() < want * 1e-6, "{actual:?}, {want}");
+        assert!((actual.com.z - 45.0).abs() < 1e-6, "{actual:?}");
+        if let Some(previous) = first {
+            let previous: solidcraft_io::urdf::Inertial = previous;
+            assert_eq!(actual.mass, previous.mass);
+            assert_eq!(actual.com, previous.com);
+            assert_eq!(actual.inertia, previous.inertia);
+        }
+        first = Some(actual);
+    }
 }
 
 #[test]
@@ -1530,6 +1563,53 @@ fn a_folder_prefix_creates_the_folder_and_the_meshes_are_in_it() {
     assert!(dir.join("meshes/robot-B.stl").exists());
     assert!(!dir.join("robot-B.stl").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn urdf_export_refuses_a_file_only_grant_before_writing_any_files() {
+    let runtime = tempfile::tempdir().unwrap();
+    let grant = runtime.path().join("doc/test-grant");
+    std::fs::create_dir_all(&grant).unwrap();
+    let path = grant.join("robot.urdf");
+    let mut session = two_cubes();
+
+    let result = solidcraft_io::safe_write::with_test_document_portal_runtime_dir(runtime.path(), || {
+        session.execute("file.export", &json!({"path": path.to_string_lossy()}))
+    });
+    let files: Vec<_> = std::fs::read_dir(&grant).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(
+        matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == "file.export" && msg.contains("Save the URDF in Documents"))
+            && files.is_empty(),
+        "expected an export refusal and an empty folder, got {result:?} and {files:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn default_meshes_stay_in_relative_and_symlinked_export_folders() {
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::tempdir_in(&cwd).unwrap();
+    let relative = temp.path().join("relative");
+    let linked = temp.path().join("linked");
+    let physical = temp.path().join("physical");
+    std::fs::create_dir(&relative).unwrap();
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &linked).unwrap();
+
+    let mut session = two_cubes();
+    for (destination, folder) in [(relative.strip_prefix(&cwd).unwrap(), &relative), (linked.as_path(), &physical)] {
+        let path = destination.join("robot.urdf");
+        run(&mut session, "file.export", json!({"path": path.to_string_lossy()}));
+        let xml = std::fs::read_to_string(folder.join("robot.urdf")).unwrap();
+        assert!(xml.contains(r#"filename="robot-A.stl""#), "{xml}");
+        assert!(xml.contains(r#"filename="robot-B.stl""#), "{xml}");
+        let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["robot-A.stl", "robot-B.stl", "robot.urdf"]);
+    }
+    assert!(!temp.path().join("robot-A.stl").exists());
+    assert!(!temp.path().join("robot-B.stl").exists());
 }
 
 #[test]

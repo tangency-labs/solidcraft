@@ -76,7 +76,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = solidcraft_ui_text::tr_label("Sketch Report");
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_sketch_report"), "inspect", title)
         .fields()
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
+        .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| match &r.result {
             Err(e) => {
                 ui_kit::text(ui, e, ui_kit::Text::Error("error"));
@@ -101,7 +101,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let heading = format!("{} ({})", solidcraft_ui_text::tr_label("Not fully constrained"), curves.len() + points.len());
                     ui_kit::section(ui, "sc_sketch_report_loose", &heading, true, |ui| {
                         let columns = [
-                            ui_kit::Column::new(solidcraft_ui_text::tr("report.type"), 1.0).flex(),
+                            ui_kit::Column::new(tr!("report.type"), 1.0).flex(),
                             ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 2.0).flex(),
                         ];
                         ui_kit::report_list(ui, "sketch_loose", ui_kit::table_row_height() * LIST_ROWS, &columns, "", |ui, table| {

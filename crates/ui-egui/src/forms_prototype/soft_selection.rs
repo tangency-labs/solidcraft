@@ -25,22 +25,22 @@ pub(super) struct Targets {
     pub influence: BTreeMap<usize, f64>,
 }
 fn message(id: &str) -> String {
-    solidcraft_ui_text::tr(id).to_owned()
+    solidcraft_ui_text::tr_by_id(id).to_owned()
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let active = app.forms_prototype.drag.is_some() || app.forms_prototype.gizmo_drag.is_some();
     ui.add_enabled_ui(!active, |ui| {
-        let label = app.tr("forms.soft.enabled").to_owned();
-        let help = app.tr("forms.soft.help").to_owned();
+        let label = tr!(app, "forms.soft.enabled").to_owned();
+        let help = tr!(app, "forms.soft.help").to_owned();
         let r = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.soft.enabled).backing_on_hover_text(help);
         crate::scenario::publish_handle("forms_soft_selection", r.rect.center());
         if !app.forms_prototype.soft.enabled {
             return;
         }
-        let label = app.tr("forms.soft.radius").to_owned();
+        let label = tr!(app, "forms.soft.radius").to_owned();
         crate::ui_kit::expr_row(ui, &label, &mut app.forms_prototype.soft.radius);
-        let label = app.tr("forms.soft.falloff").to_owned();
-        let options = ["forms.soft.smooth", "forms.soft.linear", "forms.soft.sharp"].map(|key| app.tr(key).to_owned());
+        let label = tr!(app, "forms.soft.falloff").to_owned();
+        let options = [msg!("forms.soft.smooth"), msg!("forms.soft.linear"), msg!("forms.soft.sharp")].map(|key| app.tr(key).to_owned());
         crate::ui_kit::choice_row(
             ui,
             &label,

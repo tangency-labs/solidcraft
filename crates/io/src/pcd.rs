@@ -339,6 +339,10 @@ impl<'a> Source<'a> {
 
 /// Read a PCD file: every point when they fit in `max_points`, else every `stride`th point.
 pub(crate) fn read_pcd_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud> {
+    read_pcd_cloud_limited(bytes, max_points, crate::limits::Kind::PointCloud.limit())
+}
+
+fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result<PlyCloud> {
     let h = header(bytes)?;
     // The first `x`, `y` and `z` are the position and the first packed `rgb` or `rgba` the
     // colour; every other field with one value a point is a column.
@@ -378,7 +382,6 @@ pub(crate) fn read_pcd_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
                 return Err(invalid(format!("the compressed points do not expand to the file's {} points", h.points)));
             }
             // The expanded block is held in memory as a file's bytes are: under the same limit.
-            let limit = crate::limits::Kind::PointCloud.limit();
             if expanded as u64 > limit {
                 return Err(invalid(format!(
                     "the compressed points expand to {}, over the {} limit for point cloud files. {}",
@@ -398,8 +401,13 @@ pub(crate) fn read_pcd_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
     };
     // Points without a position (`nan`, as a depth camera writes where it saw nothing) are left
     // out before thinning, so they never take the place of points that have one.
+    // Count the decoded payload, not the file's narrow integer fields.
+    let point_bytes = (std::mem::size_of::<[f64; 3]>()
+        + usize::from(rgb.is_some()) * std::mem::size_of::<[u8; 3]>()
+        + others.len() * std::mem::size_of::<f32>()) as u64;
+    let max_retained = limit / point_bytes;
     let mut eligible = h.points;
-    if h.points > max {
+    if h.points > max || h.points > max_retained {
         let mut t = tokens();
         eligible = 0;
         // The checks above leave no more points than a slice can hold.
@@ -409,6 +417,14 @@ pub(crate) fn read_pcd_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
         }
     }
     let stride = eligible.div_ceil(max).max(1);
+    let retained = eligible.div_ceil(stride);
+    if retained > max_retained {
+        return Err(invalid(format!(
+            "the decoded point arrays exceed the {} limit for point cloud files; keep fewer points or raise the file limit",
+            crate::limits::describe(limit)
+        )));
+    }
+    let retained = usize::try_from(retained).map_err(|_| invalid("too many decoded points"))?;
     let mut out = PlyCloud {
         positions: Vec::new(),
         colors: rgb.map(|_| Vec::new()),
@@ -419,6 +435,15 @@ pub(crate) fn read_pcd_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
         skipped: 0,
     };
     let mut columns: Vec<Vec<f32>> = vec![Vec::new(); others.len()];
+    // Reserve once within the decoded budget instead of growing geometrically.
+    let allocation_failed = |_| invalid("not enough memory for decoded points");
+    out.positions.try_reserve_exact(retained).map_err(allocation_failed)?;
+    if let Some(colors) = &mut out.colors {
+        colors.try_reserve_exact(retained).map_err(allocation_failed)?;
+    }
+    for values in &mut columns {
+        values.try_reserve_exact(retained).map_err(allocation_failed)?;
+    }
     let (mut t, mut seen) = (tokens(), 0u64);
     for r in 0..h.points as usize {
         source.load(&mut t, h.values)?;
@@ -522,6 +547,20 @@ mod tests {
         // A header with Windows line ends and no `COUNT` or `POINTS` reads the same.
         let windows = String::from_utf8(text).unwrap().replace("COUNT 1 1 1 1 1 1\n", "").replace("POINTS 4\n", "").replace('\n', "\r\n");
         check(&read_pcd_cloud(windows.as_bytes(), 10).unwrap());
+    }
+
+    #[test]
+    fn compressed_points_charge_decoded_width_before_allocating() {
+        let mut file = head("x y z label", "1 1 1 1", "U U U U", "1 1 1 1", 3, "binary_compressed");
+        file.extend(stored(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]));
+        // Twelve expanded bytes become three 28-byte decoded points.
+        let err = read_pcd_cloud_limited(&file, 3, 83).err().expect("decoded budget refusal");
+        assert!(err.to_string().contains("decoded point arrays"));
+        let all = read_pcd_cloud_limited(&file, 3, 84).unwrap();
+        assert_eq!(all.positions, [[1.0, 4.0, 7.0], [2.0, 5.0, 8.0], [3.0, 6.0, 9.0]]);
+        let thin = read_pcd_cloud_limited(&file, 2, 56).unwrap();
+        assert_eq!(thin.positions, [[1.0, 4.0, 7.0], [3.0, 6.0, 9.0]]);
+        assert_eq!(&*thin.complex.column("label", On::Point).unwrap().values.0, &[10.0, 12.0]);
     }
 
     #[test]

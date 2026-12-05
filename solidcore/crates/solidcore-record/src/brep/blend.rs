@@ -28,6 +28,104 @@ pub enum BlendDefinition {
     Procedural(Box<BlendDefinitionRecord>),
     /// A round of an exact class: its net is S.
     ExactRound(Box<ExactRoundDefinition>),
+    /// A certified offset sheet's definition: its net within the definition's bound of
+    /// `S + d n` (record version 5).
+    Offset(Box<OffsetDefinitionRecord>),
+    /// An offset of a procedural blend by its definition, `S + d n_S` (record version 5): its
+    /// net within a bound the kernel computes on read.
+    BlendOffset(Box<BlendOffsetRecord>),
+}
+
+/// The definition a certified offset sheet keeps: `O = S + d n` of its base `S` (`n` the base's
+/// NURB normal `S_u x S_v / |S_u x S_v|`), the bound `bound` its net is certified within, and the
+/// map from the net's parameters to the base's. The face's `nurbs` is the net.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OffsetDefinitionRecord {
+    /// The base S, as stored.
+    pub base: NurbsSurfaceRecord,
+    /// The signed distance d along the base's normal.
+    pub distance: f64,
+    /// The certified bound of the net from `S + d n` at the same parameters.
+    pub bound: f64,
+    /// The map from the net's (u, v) to the base's.
+    pub map: ParameterMapRecord,
+}
+
+impl OffsetDefinitionRecord {
+    /// The structural check: the base as its own check, and the distance, bound and map
+    /// finite (the kernel's rebuild checks what they mean and certifies the net again).
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        self.base.validate("offset.base")?;
+        let numbers = [
+            self.distance,
+            self.bound,
+            self.map.a[0],
+            self.map.a[1],
+            self.map.b[0],
+            self.map.b[1],
+        ];
+        if !all_finite(&numbers) {
+            return Err(refuse("offset", "a definition's numbers are finite"));
+        }
+        Ok(())
+    }
+
+    /// How many numbers it holds, for the record's item budget.
+    pub fn items(&self) -> usize {
+        self.base.items()
+    }
+}
+
+/// An offset of a procedural blend by its definition: `O = S + d n_S` of the blend's definition
+/// S (`n_S` its unit normal), the blend kept whole (its definition and its net B), and the bound
+/// `net_bound` the face's net G is certified within of `B + d n_B`. The face's `nurbs` is G.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlendOffsetRecord {
+    /// The blend whose definition is offset: its definition S and its net B.
+    pub blend: ProceduralBlendRecord,
+    /// The signed distance d along S's normal.
+    pub distance: f64,
+    /// The bound G is certified within of `B + d n_B`, proved again on read.
+    pub net_bound: f64,
+}
+
+impl BlendOffsetRecord {
+    /// The structural check: the blend as a nested blend's (its supports nested at most
+    /// [`RECORD_MAX_DEPTH`] deep with it), the distance finite and not zero (the offset by zero
+    /// is the blend itself), and the bound finite and not negative.
+    ///
+    /// # Errors
+    ///
+    /// The first [`RecordError`] met.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        self.blend.validate()?;
+        if !(self.distance.is_finite() && self.distance != 0.0) {
+            return Err(refuse(
+                "blend_offset.distance",
+                "an offset's distance is finite and not zero",
+            ));
+        }
+        if !(self.net_bound.is_finite() && self.net_bound >= 0.0) {
+            return Err(refuse(
+                "blend_offset.net_bound",
+                "a bound is finite and not negative",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How many numbers it holds, the blend's definition and net included, for the record's
+    /// item budget.
+    pub fn items(&self) -> usize {
+        self.blend
+            .definition
+            .items()
+            .saturating_add(self.blend.net.items())
+    }
 }
 
 /// A NURBS curve of a definition (the leader, a seed, a radius law), as stored.
@@ -86,6 +184,21 @@ pub struct RevolutionRecord {
     pub semi_angle_deg: f64,
 }
 
+/// A plane the NURBS form was built from: its placement's origin and orthonormal axes,
+/// and the parameter scales along those axes. A reader uses it only where the form lies
+/// on that plane and reproduces its parametrisation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlaneSupportRecord {
+    /// The placement's origin, the point at `(u, v) = (0, 0)`.
+    pub origin: [f64; 3],
+    /// The placement's unit X axis.
+    pub x_axis: [f64; 3],
+    /// The placement's unit Y axis, square to [`Self::x_axis`].
+    pub y_axis: [f64; 3],
+    /// The parameter scales `[su, sv]` along `x_axis` and `y_axis`.
+    pub uv_scale: [f64; 2],
+}
+
 /// The analytic kind of a support, a label beside its NURBS form, which is the support's one
 /// geometric truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +231,9 @@ pub enum SupportRecord {
         /// The cone or cylinder the form was built from. None for any other surface.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revolution: Option<RevolutionRecord>,
+        /// The plane the form was built from. None for any other surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane: Option<PlaneSupportRecord>,
     },
     /// A procedural blend, definition and net (nested, at most [`RECORD_MAX_DEPTH`] deep in all).
     Blend(Box<ProceduralBlendRecord>),
@@ -374,14 +490,29 @@ fn revolution_finite(r: &RevolutionRecord) -> bool {
         && r.semi_angle_deg.is_finite()
 }
 
+fn plane_finite(p: &PlaneSupportRecord) -> bool {
+    points_finite(&[p.origin, p.x_axis, p.y_axis])
+        && p.uv_scale[0].is_finite()
+        && p.uv_scale[1].is_finite()
+        && p.uv_scale[0] != 0.0
+        && p.uv_scale[1] != 0.0
+}
+
 fn validate_support_form(
     form: &NurbsSurfaceRecord,
     revolution: Option<&RevolutionRecord>,
+    plane: Option<&PlaneSupportRecord>,
     field: &'static str,
 ) -> Result<(), RecordError> {
     form.validate(field)?;
     if revolution.is_some_and(|r| !revolution_finite(r)) {
         return Err(refuse(field, "a cone or cylinder's numbers are finite"));
+    }
+    if plane.is_some_and(|p| !plane_finite(p)) {
+        return Err(refuse(
+            field,
+            "a plane's numbers are finite with non-zero scales",
+        ));
     }
     Ok(())
 }
@@ -495,8 +626,11 @@ impl SupportRecord {
     fn validate_at(&self, depth: u32, field: &'static str) -> Result<(), RecordError> {
         match self {
             SupportRecord::Nurbs {
-                form, revolution, ..
-            } => validate_support_form(form, revolution.as_ref(), field),
+                form,
+                revolution,
+                plane,
+                ..
+            } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), field),
             SupportRecord::Blend(b) => b.validate_at(depth + 1),
         }
     }
@@ -669,8 +803,11 @@ impl ExactRoundDefinition {
         for support in &self.supports {
             match support {
                 SupportRecord::Nurbs {
-                    form, revolution, ..
-                } => validate_support_form(form, revolution.as_ref(), "supports")?,
+                    form,
+                    revolution,
+                    plane,
+                    ..
+                } => validate_support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
                 SupportRecord::Blend(_) => {
                     return Err(refuse("supports", "an exact round's supports are faces"));
                 }
@@ -755,6 +892,8 @@ impl BlendDefinition {
         match self {
             BlendDefinition::Procedural(d) => d.validate(),
             BlendDefinition::ExactRound(r) => r.validate(),
+            BlendDefinition::Offset(o) => o.validate(),
+            BlendDefinition::BlendOffset(o) => o.validate(),
         }
     }
 
@@ -763,6 +902,8 @@ impl BlendDefinition {
         match self {
             BlendDefinition::Procedural(d) => d.items(),
             BlendDefinition::ExactRound(r) => r.items(),
+            BlendDefinition::Offset(o) => o.items(),
+            BlendDefinition::BlendOffset(o) => o.items(),
         }
     }
 }

@@ -829,3 +829,256 @@ fn sloping_top_chamfers_do_not_depend_on_the_edges_orientation() {
     let (v, w) = (results[0].1, results[1].1);
     assert!((v - w).abs() <= 1e-9 * v, "{v} vs {w}");
 }
+
+/// SolidCraft #22797: a 60 x 40 x 25 block with a 4.8 x 4.8 notch 12.5 deep centred on its top's
+/// +Y edge, the top's whole outer loop chamfered `a` across the top and `b` down the walls. The
+/// notch's side edges on the top are 2.4 long, shorter than `a` here, and the chamfer builds
+/// past them: in plan each side edge's chamfer is a parallelogram between the parallel mitres
+/// from the notch's mouth and inner corners. At depth `d <= b` below the top every chamfer plane
+/// has moved in by `t = a (1 - d / b)`, so the section is the top's outline offset by `t` with
+/// sharp corners: the rectangle shrunk by `t` on each side, less the notch grown by `t` on its
+/// three sides (still 2.4 deep), `A(t) = (60 - 2t)(40 - 2t) - 2.4 (4.8 + 2t)`. The notch is
+/// deeper than `b`, so below the slab nothing changes: `V = 59856 - 2388.48 b + (b / a)
+/// int_0^a A = 59856 - b (102.4 a - 4 a^2 / 3)`. The result has the block's ten faces (the +Y
+/// side split by the notch) and eight chamfers.
+fn notched_block() -> Body {
+    built(|k| {
+        let block = create_box(k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0)?;
+        let cut = create_box(k, Point3::new(-2.4, 17.6, 12.5), 4.8, 4.8, 12.5)?;
+        boolean_difference(k, block, cut)
+    })
+}
+
+fn notched_loop(b: &Body) -> Vec<usize> {
+    [
+        [0.0, -20.0, 25.0],
+        [30.0, 0.0, 25.0],
+        [-30.0, 0.0, 25.0],
+        [-15.0, 20.0, 25.0],
+        [15.0, 20.0, 25.0],
+        [0.0, 17.6, 25.0],
+        [-2.4, 18.8, 25.0],
+        [2.4, 18.8, 25.0],
+    ]
+    .iter()
+    .map(|&p| edge_at(b, p))
+    .collect()
+}
+
+fn notched_volume(a: f64, b: f64) -> f64 {
+    59856.0 - b * (102.4 * a - 4.0 * a * a / 3.0)
+}
+
+#[test]
+fn a_notched_loop_s_chamfer_wider_than_the_notch_s_side_edges_builds() {
+    all_fixes();
+    // (across the top, down the walls): the first fits beside the 2.4-long side edges, the
+    // others are wider than them; 4 x 2 is the issue's repro (59079 + 7/15)
+    for (a, b) in [(2.0, 1.0), (4.0, 2.0), (3.0, 3.0), (2.8, 2.8), (4.0, 4.0)] {
+        let body = notched_block();
+        let e = notched_loop(&body);
+        let r = chamfer_sides_facing(&body, &e, a, ChamferSecond::Distance(b), [0.0, 0.0, 1.0]);
+        assert!(r.is_ok(), "{a} x {b}: {r:?}");
+        let v = body.volume(1e-10).unwrap();
+        let want = notched_volume(a, b);
+        assert!((v - want).abs() <= 1e-9 * want, "{a} x {b}: {v} vs {want}");
+        assert_eq!(body.counts().unwrap()[0], 18, "{a} x {b}");
+    }
+}
+
+/// solidcore#3496 (SolidCraft T-3700): a 7 x 7 x 29 block whose foot is bevelled 4 x 4 on its
+/// +X and +Y sides, the bevels' corner cut by the facet `x + y - 2 z = 14 - 2 (4 + 0.612)`
+/// (its apex 0.612 above the bevels, on the block's vertical +X+Y edge), held at `tolerance`:
+/// the piece of an imported part's foot the issue's chamfer runs onto (its STEP gave 0.01).
+fn bevelled_foot(tolerance: f64) -> Body {
+    let cut = |b: &Body, origin: [f64; 3], u_axis: [f64; 3], v_axis: [f64; 3]| {
+        let tool = solidcore_ops::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        // the part behind the plane: its normal u x v points out of what is kept
+        solidcore_ops::split::split_body(b, &tool)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let b = make_box([0.0; 3], [7.0, 7.0, 29.0]).unwrap();
+    let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]);
+    let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
+    let b = cut(&b, [7.0, 7.0, 4.612], [1.0, 1.0, 1.0], [1.0, -1.0, 0.0]);
+    let (mut record, _) = b.to_record().unwrap();
+    record.tolerance = tolerance;
+    for e in &mut record.edges {
+        e.tolerance = e.tolerance.max(tolerance);
+    }
+    for v in &mut record.vertices {
+        v.tolerance = v.tolerance.max(tolerance);
+    }
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// The block's vertical +X+Y edge chamfered `d = 2`, wider than the facet's 1.224 on each wall,
+/// so the chamfer's foot runs past the facet onto both bevels. The chamfer takes off what lies
+/// past the plane `x + y = 14 - d`; with `s = x + y`, its section at height z is the corner's
+/// triangle `d^2 / 2 = 2` where the corner is whole (z >= 4.612), less what the facet
+/// (`s <= 4.776 + 2 z`) and below z = 4 the bevels (`x, y <= 3 + z`) took first: `2 - (9.224 -
+/// 2 z)^2 / 2` on [4, 4.612] and `(2 z - 6)^2 / 2 - 1.224^2 / 2` on [3.612, 4]. In all
+/// `2 x 24.388 + (1.224 - 1.224^3 / 12) + ((8 - 1.224^3) / 12 - 0.388 x 1.224^2 / 2)`, about
+/// 50.0704, and one face more. 0.52.0 built it at the imported part's 0.01; #23101's exact chamfer
+/// plane refused it from 0.53.0 ("a blend past its faces lies on the body's boundary away from
+/// its creases") once the part's tolerance reached about 0.0075.
+#[test]
+fn a_chamfer_past_a_bevelled_foot_s_corner_facet_builds_at_an_imported_tolerance() {
+    all_fixes();
+    let e3: f64 = 1.224 * 1.224 * 1.224;
+    let want =
+        2.0 * 24.388 + (1.224 - e3 / 12.0) + ((8.0 - e3) / 12.0 - 0.388 * 1.224 * 1.224 / 2.0);
+    for tolerance in [1e-5, 0.01, 0.02] {
+        let b = bevelled_foot(tolerance);
+        let before = b.volume(1e-10).unwrap();
+        let faces = b.counts().unwrap()[0];
+        let e = edge_at(&b, [7.0, 7.0, 16.5]);
+        let r = blend(&b, Blend::Chamfer, &[e], &[2.0], &[], Corners::Filled);
+        assert!(r.is_ok(), "tolerance {tolerance}: {r:?}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "tolerance {tolerance}"
+        );
+        let removed = before - b.volume(1e-10).unwrap();
+        assert!(
+            (removed - want).abs() <= 1e-6 * want,
+            "tolerance {tolerance}: {removed} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], faces + 1, "tolerance {tolerance}");
+    }
+}
+
+/// #25628's notch: a 0.48 x 0.48 notch 0.5 deep cut down through a top rim rounded 0.2, its back
+/// wall 0.24 inside the rim's outline, which runs along x at `rim` (the outline's y at the
+/// notch's walls, x = +-0.24). The notch's top edges chamfered 0.4 along the face facing up most
+/// and 0.198 down the other, each side wall's edge with its tangent chain: the top face's 0.04
+/// stretch, the quarter round, the side's 0.3 down to the notch's floor. The picks in the order
+/// SolidCraft gave them (back, the two arcs, then the rest) and in the order of the chains.
+fn notch_picks(rim: f64) -> [Vec<[f64; 3]>; 2] {
+    let a = std::f64::consts::FRAC_PI_4;
+    let back = [0.0, 89.76, 1.0];
+    let top = |s: f64| [0.24 * s, 89.78, 1.0];
+    let arc = |s: f64| {
+        [
+            0.24 * s,
+            rim - 0.2 + 0.2 * det::sin(a),
+            0.8 + 0.2 * det::cos(a),
+        ]
+    };
+    let side = |s: f64| [0.24 * s, rim, 0.65];
+    [
+        vec![
+            back,
+            arc(-1.0),
+            arc(1.0),
+            top(-1.0),
+            side(-1.0),
+            top(1.0),
+            side(1.0),
+        ],
+        vec![
+            back,
+            top(-1.0),
+            arc(-1.0),
+            side(-1.0),
+            top(1.0),
+            arc(1.0),
+            side(1.0),
+        ],
+    ]
+}
+
+/// What the notch's chamfers take off a rim straight along x at `rim`, in closed form. The
+/// chamfer's section is the triangle `a = 0.4 x 0.198 / 2`. It runs 0.48 along the back wall,
+/// and along each side wall's chain the top stretch `rim - 0.2 - 89.76` and 0.3 down the side,
+/// both straight, and the quarter round between, which sweeps the triangle about the round's
+/// axis at its centroid's radius `0.2 - 0.198 / 3` (Pappus). At each of the notch's inner
+/// corners, a reflex corner of the top face, the back wall's and the side wall's chamfers run
+/// on past it and meet in their mitre: with `u` and `v` the distances back from the two walls,
+/// the part above both planes, `0.198 (1 - max(u, v) / 0.4)` deep on the 0.4 square, which is
+/// `0.198 x 0.4^2 / 3`.
+fn notch_chamfers_take(rim: f64) -> f64 {
+    let a = 0.4 * 0.198 / 2.0;
+    let mitre = 0.198 * 0.4 * 0.4 / 3.0;
+    let round = a * (0.2 - 0.198 / 3.0) * std::f64::consts::FRAC_PI_2;
+    let chain = a * (rim - 0.2 - 89.76) + round + a * 0.3;
+    a * 0.48 + 2.0 * mitre + 2.0 * chain
+}
+
+/// Chamfers the notch's edges at `picks` on `b`, checked; what they took off and the counts.
+fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
+    let before = b.volume(1e-12).unwrap();
+    let e = solidcore_ops::pick::edges(b, picks, 1e-3).unwrap().unwrap();
+    let r = chamfer_sides_facing(b, &e, 0.4, ChamferSecond::Distance(0.198), [0.0, 0.0, 1.0]);
+    assert!(r.is_ok(), "{e:?}: {r:?}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{e:?}");
+    (before - b.volume(1e-12).unwrap(), b.counts().unwrap())
+}
+
+/// #25628 (stress corpus S4162): a closed spline 1000 x 200 extruded 1, its top rim rounded 0.2,
+/// the notch cut through the round where the outline runs along x at its top, as SolidCraft
+/// 0.54.0 builds it (`issue_25628_notched_spline_rim.record.json.gz`, the chamfer's operand
+/// exported by the kernel rig). The chamfers ([`notch_picks`]) in SolidCraft's order failed:
+/// "Fillet Corner Error: Unable to Compute Geometry". Listed with an arc first, the side wall's
+/// chain was traced from it, so it left the inner corner by its 0.04 top stretch, a line on a
+/// B-spline curve whose curvature there evaluated to rounding noise (-2.3e-25 per mm). The
+/// guess of the corner's rail crossing (#17511) took that rail as a circle and its second
+/// crossing with the back wall's rail, 8.6e24 mm on, which drops onto no face. Both orders now
+/// build the same solid. The outline is `y = 90 + 111.5 t^2`, `x = -342.5 t` near its top (its
+/// Bezier span from (0, 90)), so it stands at 90.0000547 at the notch's walls, and the closed
+/// form for a straight rim there ([`notch_chamfers_take`]) holds to within what the outline's
+/// bulge beyond the walls moves: by x = +-0.64, where the chamfers' far rails run, it stands
+/// out `9.5e-4 (0.64^2 - 0.24^2) = 3.35e-4` more, and that turns each side's chamfer face
+/// (about 0.29 mm^2) about its near rail, sweeping at most `0.29 x 3.35e-4 / 2 = 4.9e-5`.
+#[test]
+fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
+    use std::io::Read as _;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    let rim = 90.000_054_7;
+    let want = notch_chamfers_take(rim);
+    let [app, chain] = notch_picks(rim).map(|picks| {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        chamfer_notch(&b, &picks)
+    });
+    assert_eq!(app.1, chain.1);
+    assert!((app.0 - chain.0).abs() <= 1e-6, "{} vs {}", app.0, chain.0);
+    assert!((app.0 - want).abs() <= 1e-4, "{} vs {want}", app.0);
+}
+
+/// [`chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order`]'s notch through
+/// the rounded rim of a block 1000 x 20 x 1, its rim straight along x at y = 90: in either
+/// order the chamfers take off the closed form ([`notch_chamfers_take`]).
+#[test]
+fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let want = notch_chamfers_take(90.0);
+    for picks in notch_picks(90.0) {
+        let b = make_box([-500.0, 70.0, 0.0], [1000.0, 20.0, 1.0]).unwrap();
+        let rim = edge_at(&b, [0.0, 90.0, 1.0]);
+        blend(&b, Blend::Round, &[rim], &[0.2], &[], Corners::Filled).unwrap();
+        let notch = make_box([-0.24, 89.76, 0.5], [0.48, 0.48, 0.5]).unwrap();
+        let b = boolean(b, notch, BooleanOp::Subtract).unwrap().unwrap();
+        let (removed, _) = chamfer_notch(&b, &picks);
+        assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
+    }
+}

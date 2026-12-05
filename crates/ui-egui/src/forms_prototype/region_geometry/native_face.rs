@@ -2,10 +2,6 @@
 //! Preparation belongs on the CAD worker; queries share a bounded work budget.
 use super::{curve_pieces, projected_curve};
 use crate::{selection::BoxSel, viewport::Proj};
-use solidcore_record::{
-    Vec3,
-    brep::{Curve2, Loop, Surface},
-};
 use solidcraft_engine::{
     doc::kernel::Body,
     geom::{
@@ -13,6 +9,10 @@ use solidcraft_engine::{
         bspline::{CurveN, Dir, HPoint, NurbsSurface, insert_knot},
         tess::{EvalSurface, from_kernel},
     },
+};
+use solidcraft_kernel::api::record::{
+    Vec3,
+    brep::{Curve2, Loop, Surface},
 };
 
 type Result<T> = std::result::Result<T, String>;

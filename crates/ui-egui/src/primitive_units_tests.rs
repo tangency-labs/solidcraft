@@ -46,7 +46,7 @@ fn fields(h: &Harness) -> Vec<(&'static str, String)> {
 /// ("Section size"), not the command's parameter name.
 fn assert_shown(h: &Harness, fields: &[(&str, String)]) {
     for (key, text) in fields {
-        let label = solidcraft_ui_text::tr(crate::dialogs::primitive_label(key));
+        let label = solidcraft_ui_text::tr_by_id(crate::dialogs::primitive_label(key));
         assert!(label.starts_with(char::is_uppercase) && !label.contains('_'), "the {key} row is labelled {label:?}");
         let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
         assert!(
@@ -643,7 +643,7 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", ""]),
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
         ("solid.emboss", &["1", "", ""]),
@@ -661,13 +661,14 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("surface.thicken", &["2"]),
         ("surface.extend", &["10"]),
         ("surface.stitch", &[""]),
-        ("sheet.flange", &["10", "", "20", "", ""]),
+        ("sheet.flange", &["10", "", "20", "", "", "", "", "", ""]),
         ("sheet.hem", &["5", ""]),
         ("sheet.fold", &[""]),
         ("plastic.boss", &["6", "10", "3", "", "", "1", "3", "1"]),
         ("plastic.lip", &["1.5", "2", ""]),
         ("plastic.snap_fit", &["10", "1.5", "5", "1", "2", ""]),
-        ("plastic.rest", &["10", "15", "2", ""]),
+        // Round diameter and rectangular width retain separate drafts across shape changes.
+        ("plastic.rest", &["10", "10", "15", "2", ""]),
         ("joint.create", &["0", "0", "0"]),
         ("joint.gear", &["10", "20"]),
         ("joint.rack_pinion", &["10", ""]),
@@ -675,7 +676,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("joint.cam", &["5"]),
         ("sketch.offset", &["2", "2"]),
         ("sketch.move", &["0", "0"]),
-        ("sketch.pattern.rectangular", &["20", "20"]),
+        // Spacing and Spacing 2, then the Extent of each direction (#23878).
+        ("sketch.pattern.rectangular", &["20", "20", "40", "40"]),
         ("sketch.fillet", &["2", "2"]),
         ("sketch.chamfer.two_distance", &["2", "2"]),
     ];
@@ -954,6 +956,14 @@ fn the_box_dialog_places_the_box_by_its_corner_or_its_centre() {
     type_into(&mut h, "Z", "2 * 5 mm");
     h.frames(2);
     assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["0 mm", "0 mm", "0 mm"]));
+    type_into(&mut h, "X", "50");
+    choose(&mut h, "Placement", "Corner");
+    assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["50", "0 mm", "0 mm"]));
+    choose(&mut h, "Placement", "Corner");
     ok(&mut h);
     let made = bounds(&mut h.app.session);
     assert_near(made[0].0, [10.0, -5.0, 10.0]);
@@ -1332,7 +1342,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
 /// Whether the open dialog's Body Name row can be typed in (#20776): it is always there for a
 /// feature that can make a body, greyed out unless the operation is New Body.
 fn shows_body_name(h: &Harness) -> bool {
-    let label = solidcraft_ui_text::tr("ui.body_name");
+    let label = tr!("ui.body_name");
     h.output
         .accesskit_update
         .as_ref()
@@ -1410,7 +1420,7 @@ fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
         cmds.into_iter().find(|(id, _)| id == "solid.coil").map(|(_, p)| p).unwrap()
     };
     let shows = |h: &Harness, label: &str| {
-        let label = solidcraft_ui_text::tr(label);
+        let label = solidcraft_ui_text::tr_by_id(label);
         h.output
             .accesskit_update
             .as_ref()

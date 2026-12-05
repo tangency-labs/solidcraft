@@ -76,15 +76,19 @@ and the preview follows each step. An expression such as `width / 2` is left as 
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using
 `+ - * / ^ %`, parentheses, `sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt
-abs sign min max floor ceil round trunc mod exp ln log log10 pow hypot` (`log` is base 10) and unit
-conversion. A number and the unit after it are one value: `10 mm / 2 mm` is 5
+abs sign min max floor ceil round trunc mod exp ln log log10 pow hypot if lt le gt ge eq ne` (`log` is base 10;
+`if(condition, then, else)` takes `then` when the condition is not 0, and evaluates both branches; `lt`, `le`,
+`gt`, `ge`, `eq` and `ne` compare two values with the same units and give 1 or 0, so `if(gt(width, 30 mm), 2 mm, 1 mm)`
+is 2 mm when `width` is over 30 mm) and unit conversion. A number and the unit after it are one value: `10 mm / 2 mm` is 5
 and `90 deg / 1 rad` is π/2, and a fraction of numbers before a unit is one value too (`1/2 in`
 is half an inch; after a `/` only written without spaces: `1 in / 1/2 in` is 2, while
 `width / 10 / 2 mm` divides by 10 and then by 2 mm). A decimal comma works too: `2,5 mm` is
 `2.5 mm`, and `-(width-0,5)/2` is `-(width-0.5)/2` (directly in a function's parentheses the
 comma separates its arguments, so write `max(2.5, 3)` there). A mixed number is one value, as imperial sizes are written: `2 1/8"` and
 `3 7/16 in` are 2.125 in and 3.4375 in (a whole number, a space, then a proper fraction of whole
-numbers). A length where an angle is expected, or a mass where a length is (any value of
+numbers). Full-width digits, `．`, `，`, operators and parentheses, as Japanese, Chinese and
+Korean input methods type them, count as their ASCII forms: `１２．５ mm` is `12.5 mm` (units and
+parameter names keep their spelling, so a unit such as `mm` is typed in ASCII letters). A length where an angle is expected, or a mass where a length is (any value of
 another kind), is an error, not a silent conversion. Cycles are reported with their path
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).
@@ -144,6 +148,24 @@ The table's Library picker selects material or appearance values. Choose **Follo
 to clear an appearance override. Custom looks retain their colour and opacity across
 activation, undo and save/reopen. See
 [configuration commands and examples](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md).
+
+## Using what a driven dimension measures
+
+A driven (reference) dimension only shows what the sketch measures. Give it a name
+(`sketch.toggle_driven` with `name`, or `name` when you place it with `sketch.dimension`) and that
+name is a read-only parameter: other expressions can use it, such as `width / 2`, and its value
+is what the dimension measures each time the sketch is solved. Nothing can set it.
+
+Later sketches and features can use it. So can the other dimensions of the same sketch, when
+they don't change what it measures: a slot's length set to half the measured span of the plate
+it sits in, for example. The sketch is solved again with the value it measures until that
+settles. A dimension that would change what it uses (the plate's own width set from its
+diagonal) would depend on itself, and is refused as a circular reference. Points placed by
+expressions, patterns, texts and equation curves of the sketch can't use its own driven
+dimensions.
+
+While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
+does for a driving one.
 
 ## Checking a design across a parameter's range
 

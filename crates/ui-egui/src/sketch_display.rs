@@ -54,6 +54,23 @@ fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Ve
         .collect()
 }
 
+/// The line type and dash phase for one displayed piece. A projected or fixed curve keeps its
+/// own line type even when the viewport colours it by its status.
+pub fn stroke_pattern(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> (u8, f64) {
+    let mode = sketch.curves.get(index).map_or(0, |curve| if curve.centerline { 2 } else { u8::from(curve.construction) });
+    (mode, dash_phase(sketch, index, plane, piece))
+}
+
+/// Where the dash pattern stands at the first point of `piece`, a drawn piece of curve `index`
+/// ([`solidcraft_engine::render::dash_phase`]): a straight curve cut to the view keeps its dashes
+/// in place on the line while the view pans.
+pub fn dash_phase(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> f64 {
+    match sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index)).as_slice() {
+        [segment] => solidcraft_engine::render::dash_phase(segment, plane, piece),
+        _ => 0.0,
+    }
+}
+
 pub fn curve_with_budget(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj, ppp: f32, budget: &mut SamplingBudget) -> SampledPath {
     curve_with_budget_placed(sketch, index, plane, proj, ppp, budget, None)
 }

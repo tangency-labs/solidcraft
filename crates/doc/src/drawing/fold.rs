@@ -13,10 +13,12 @@
 //! (2nd ed.), §27.8 (a length scaled by its largest component before squaring, so that it can't
 //! overflow).
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::validate_plane;
+use solidcraft_kernel::affine;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::{DocError, Result};
 
@@ -50,19 +52,86 @@ pub fn axonometric(frame: &Plane, corner: [f64; 3]) -> Result<Plane> {
     Ok(Plane { origin: frame.origin, x: across, y: across.cross(toward) })
 }
 
+/// Which axonometry a pictorial view is (ISO 5456-3 §5), by how long it shows its parent's paper x,
+/// its paper y and its depth: isometric (all three the same, the default), dimetric (the depth at
+/// half, ISO's §5.2: the parent is the view of main importance), or any three scales, such as a
+/// trimetric view's, for which ISO gives no standard values. Read and written as `"isometric"`,
+/// `"dimetric"` or `{"scales": [x, y, depth]}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Axonometry {
+    /// All three at the same scale, the default.
+    #[default]
+    Isometric,
+    /// The depth at half the other two (ISO 5456-3 §5.2).
+    Dimetric,
+    /// Any three, along the parent's paper x, its paper y and its depth, such as a trimetric view's.
+    Scales([f64; 3]),
+}
+
+impl Axonometry {
+    /// Whether it is the default, isometric, which a view doesn't save.
+    pub fn is_isometric(&self) -> bool {
+        *self == Axonometry::Isometric
+    }
+
+    /// The size of each component of the corner it looks from, along the parent's paper x, paper y
+    /// and normal ([`axonometric`]): `(1, 1, 1)`, `(1, 1, √7)`, or from scales `r`, `k_i = √(r_j² +
+    /// r_k² - r_i²)`. An orthographic view shows an axis at the cosine of its angle to the paper, so
+    /// the three scales `u` square to 2 and `k_i = √(1 - u_i²)`; with the ratios `r = u / c`, that is
+    /// the root above up to a common factor, which [`axonometric`] drops. The ratios are scaled by the
+    /// largest first, the module's rule, so none overflows. Each `k_i²` is the larger of the other two
+    /// squares less `r_i²`, then the smaller added: when the first two are close their difference is
+    /// exact (Sterbenz's lemma), so a square far smaller than the others is kept, not lost in a sum.
+    ///
+    /// # Errors
+    ///
+    /// [`DocError::Invalid`] for a scale that isn't a number above 0, or one more than the other two
+    /// allow (its square past theirs together: no view shows it), with the most it may be.
+    pub fn corner(self) -> Result<[f64; 3]> {
+        let scales = match self {
+            Axonometry::Isometric => return Ok([1.0; 3]),
+            Axonometry::Dimetric => return Ok([1.0, 1.0, 7f64.sqrt()]),
+            Axonometry::Scales(scales) => scales,
+        };
+        let [x, y, depth] = scales;
+        let refuse = |reason: String| DocError::Invalid(format!("no axonometry of scales {x} : {y} : {depth}: {reason}"));
+        if !scales.iter().all(|r| r.is_finite() && *r > 0.0) {
+            return Err(refuse("each scale is a number above 0".into()));
+        }
+        let largest = x.max(y).max(depth);
+        let squares = scales.map(|r| (r / largest) * (r / largest));
+        let mut corner = [0.0; 3];
+        for (i, (k, name)) in corner.iter_mut().zip(["x", "y", "depth"]).enumerate() {
+            let (a, b) = (squares[(i + 1) % 3], squares[(i + 2) % 3]);
+            let (big, small) = (a.max(b), a.min(b));
+            let square = (big - squares[i]) + small;
+            if square < 0.0 {
+                return Err(refuse(format!("its {name} scale is more than the other two allow: at most {:.3}", largest * (big + small).sqrt())));
+            }
+            *k = square.sqrt();
+        }
+        Ok(corner)
+    }
+}
+
 /// The basis of the pictorial view on `parent`'s diagonal `(right, up)` (each ±1: which way along
-/// the parent's paper x and y it sits), in `projection`: an isometric view through the parent's
-/// origin, its paper x horizontal in the parent. As a projected view does
+/// the parent's paper x and y it sits), in `projection` and `axonometry`: a view through the
+/// parent's origin, its paper x horizontal in the parent. As a projected view does
 /// (`solidcraft_geom::drawing_view::projected_basis`), it looks from the corner it sits by in third
-/// angle and from the opposite one in first: the corner `(right, up, 1)` along the parent's paper
-/// x, paper y and normal, each paper sign times 1 in third angle and -1 in first.
+/// angle and from the opposite one in first: the axonometry's corner `(k_x, k_y, k_n)`
+/// ([`Axonometry::corner`]) along the parent's paper x, paper y and normal, each paper component
+/// signed by the diagonal, times 1 in third angle and -1 in first.
 ///
 /// # Errors
 ///
-/// [`DocError::Invalid`] for a parent basis [`validate_plane`] refuses.
-pub fn pictorial_basis(parent: &Plane, (right, up): (f64, f64), projection: Projection) -> Result<Plane> {
+/// [`DocError::Invalid`] for a parent basis [`validate_plane`] refuses, an axonometry
+/// [`Axonometry::corner`] refuses, or a corner [`axonometric`] refuses (scales that leave it on the
+/// parent's paper y).
+pub fn pictorial_basis(parent: &Plane, (right, up): (f64, f64), projection: Projection, axonometry: Axonometry) -> Result<Plane> {
     let from = facing(projection);
-    let view = axonometric(parent, [right * from, up * from, 1.0])?;
+    let [kx, ky, kn] = axonometry.corner()?;
+    let view = axonometric(parent, [right * from * kx, up * from * ky, kn])?;
     Ok(Plane { origin: view.origin, x: positive_zeros(view.x), y: positive_zeros(view.y) })
 }
 
@@ -135,6 +204,26 @@ pub fn auxiliary_basis(parent: &Plane, toward: Vec2, projection: Projection) -> 
     let across = fold_line * f.x - n * w.x;
     let up = fold_line * f.y - n * w.y;
     Ok(Plane { origin: parent.origin, x: positive_zeros(across), y: positive_zeros(up) })
+}
+
+/// The basis of a view of `parent` that looks along `look` (a direction in the design's frame): the
+/// viewer on the side `-look` of the model, its paper y the parent's paper y squared to `look` (so
+/// paper x stays horizontal as the parent's does), through the parent's origin. Where `look` runs
+/// along the parent's y, "up" is the way the parent looks, as a top view stands on a front view.
+/// The frame is the kernel's ([`affine::frame_axes`]).
+///
+/// # Errors
+///
+/// [`DocError::Invalid`] for a parent [`validate_plane`] refuses, or a `look` not finite or of no length.
+pub fn looking_basis(parent: &Plane, look: [f64; 3]) -> Result<Plane> {
+    let refuse = |reason: &str| DocError::Invalid(format!("no view along a reference: {reason}"));
+    validate_plane(parent).map_err(|_| refuse("a parent basis not finite or not orthonormal within 1e-8"))?;
+    let (_, y, n) = axes(parent);
+    let toward_viewer = [-look[0], -look[1], -look[2]];
+    let [across, up] = affine::frame_axes(toward_viewer, [y.x, y.y, y.z])
+        .or_else(|_| affine::frame_axes(toward_viewer, [-n.x, -n.y, -n.z]))
+        .map_err(|_| refuse("a direction not finite or of no length"))?;
+    Ok(Plane { origin: parent.origin, x: positive_zeros(Vec3::from(across)), y: positive_zeros(Vec3::from(up)) })
 }
 
 /// The side of `parent` (a unit on its paper) an auxiliary view of `what` sits on to see it square

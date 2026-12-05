@@ -179,11 +179,11 @@ impl Strip {
         let position = (index + 1).to_string();
         let blocked = slot.window != drag.window && drag.window == 0 && app.docs.views.len() == 1;
         let label = if blocked {
-            app.tr("multi_window.last_view").to_owned()
+            tr!(app, "multi_window.last_view").to_owned()
         } else if slot.window == drag.window {
-            solidcraft_ui_text::format("multi_window.drag_reorder", &[("n", &position)])
+            tr!("multi_window.drag_reorder", n = &position)
         } else {
-            solidcraft_ui_text::format("multi_window.drag_move", &[("window", &self.name), ("n", &position)])
+            tr!("multi_window.drag_move", window = &self.name, n = &position)
         };
         Target::Strip { slot, label, blocked }
     }
@@ -441,7 +441,7 @@ pub(crate) fn record_canvas(app: &mut SolveApp, ctx: &Context) {
         if drag.source_is_last && drag.viewport != viewport {
             for target in &mut targets {
                 target.blocked = true;
-                target.label = app.tr("multi_window.last_view").to_owned();
+                target.label = tr!(app, "multi_window.last_view").to_owned();
             }
         }
         (drag.view.id, targets)
@@ -521,7 +521,7 @@ fn take_target(app: &SolveApp, ctx: &Context, drag: &Drag, pointer: Pos2) -> Opt
         .find(|(window, rect)| *window != drag.window && rect.contains(pointer))
         && let Some(choice) = crate::view_windows::window_choices(app).iter().find(|choice| choice.id == window)
     {
-        let label = if drag.source_is_last { app.tr("multi_window.last_view").to_owned() } else { choice.label.clone() };
+        let label = if drag.source_is_last { tr!(app, "multi_window.last_view").to_owned() } else { choice.label.clone() };
         return Some(Target::Elsewhere { window, rect, label, blocked: drag.source_is_last });
     }
     let strip_at = |local: bool| {
@@ -568,11 +568,11 @@ fn take_target(app: &SolveApp, ctx: &Context, drag: &Drag, pointer: Pos2) -> Opt
 
 fn window_target(app: &SolveApp, drag: &Drag, point: Option<Pos2>, display: Option<usize>, snap: bool) -> Option<Target> {
     let mut window = crate::view_windows::drag_window(app, drag.source, point, display, snap)?;
-    window.label = solidcraft_ui_text::format("multi_window.drag_new", &[("display", &window.label)]);
+    window.label = tr!("multi_window.drag_new", display = &window.label);
     let refusal = if drag.window == 0 && app.docs.views.len() == 1 {
-        Some(app.tr("multi_window.last_view"))
+        Some(tr!(app, "multi_window.last_view"))
     } else if !crate::view_windows::can_create(app) {
-        Some(app.tr("multi_window.too_many"))
+        Some(tr!(app, "multi_window.too_many"))
     } else {
         None
     };
@@ -1301,12 +1301,13 @@ mod tests {
         let ctx = Context::default();
         ctx.set_embed_viewports(true);
         let title = Rect::from_min_size(pos2(8.0, 44.0), vec2(80.0, 24.0));
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             start_header(&mut app, ui.ctx(), view, title);
             record(&mut app, ui.ctx(), vec![], false);
             assert!(unanchored(&app, ui.ctx(), view));
             assert_eq!(app.docs.views.active().id, view);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1323,7 +1324,7 @@ mod tests {
         ctx.set_embed_viewports(true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 740.0));
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             app.shell.content = Some(Rect::from_min_max(pos2(0.0, 40.0), screen.max));
             let origin = Rect::from_min_size(pos2(160.0, 4.0), vec2(90.0, 24.0));
@@ -1348,7 +1349,8 @@ mod tests {
             let committed = app.docs.views.tiles().unwrap().rects(bounds, 12.0);
             let actual = committed.iter().find(|(id, _)| *id == view).unwrap().1;
             assert_eq!(Rect::from_min_size(pos2(actual.x, actual.y), vec2(actual.w, actual.h)), expected);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1359,10 +1361,11 @@ mod tests {
         let tile = Rect::from_min_max(pos2(400.0, 44.0), pos2(795.0, 540.0));
         let ctx = Context::default();
         ctx.global_style_mut(|style| style.animation_time = 0.0);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(morph(ui.ctx(), 2, held, tile, Form::Card, tile.center()).rect, tile);
             assert_eq!(morph(ui.ctx(), 2, held, held, Form::Tab, held.center()).rect, held);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1377,7 +1380,7 @@ mod tests {
                 .into_iter()
                 .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
                 .collect();
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 record(
                     &mut app,
                     ui.ctx(),
@@ -1401,7 +1404,8 @@ mod tests {
                     lift(&mut app, ui.ctx(), first, origin);
                 }
                 keyboard(&mut app, ui.ctx());
-            });
+            })
+            .drop_without_applying_deltas();
         };
         frame(None, true);
         frame(Some(egui::Key::ArrowRight), false);
@@ -1438,7 +1442,7 @@ mod tests {
         let source = Screen { origin: pos2(40.0, 60.0), pixels_per_point: 1.0 };
         let origin = Rect::from_min_size(pos2(200.0, 4.0), vec2(70.0, 24.0));
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             let mut drag = begin(&app, ctx, view, origin, false).unwrap();
             drag.screen = Some(source);
@@ -1447,7 +1451,8 @@ mod tests {
             let target = take_target(&app, ctx, &drag, pointer).unwrap();
             assert_eq!(target.viewport(drag.viewport), viewport);
             assert!(matches!(target, Target::Strip { slot: Slot { window: 1, index: 1, .. }, blocked: false, .. }));
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1473,10 +1478,10 @@ mod tests {
             count: 2,
         });
         let ctx = Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let drag = begin(&app, ui.ctx(), dragged, Rect::from_min_size(pos2(170.0, 4.0), vec2(70.0, 26.0)), false).unwrap();
             assert!(matches!(take_target(&app, ui.ctx(), &drag, badge.center()), Some(Target::Elsewhere { window: target, blocked: false, .. }) if target == window));
-        });
+        }).drop_without_applying_deltas();
     }
 
     #[test]

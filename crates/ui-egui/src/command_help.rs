@@ -90,11 +90,13 @@ pub const DOCUMENTED: &[&str] = &[
     "form.repair",
     "form.surface",
     "frame.end_cap",
+    "frame.end_plate",
     "frame.gusset",
     "frame.member",
     "frame.plate",
     "frame.rotate_member",
     "frame.trim",
+    "generator.insert",
     "inspect.accessibility",
     "inspect.center_of_mass",
     "inspect.colored_components",
@@ -108,7 +110,10 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.isocurve",
     "inspect.measure",
     "inspect.minimum_radius",
+    "inspect.overhang",
     "inspect.section",
+    "inspect.socket_reach",
+    "inspect.thickness",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",
@@ -183,6 +188,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.fold",
     "sheet.hardware",
     "sheet.hem",
+    "sheet.jog",
     "sheet.manage_rules",
     "sheet.path_flange",
     "sheet.perforate",
@@ -197,7 +203,9 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.auto_constrain",
     "sketch.auto_constrain_from_datum",
     "sketch.blend_curve",
+    "sketch.blend_curve3d",
     "sketch.break",
+    "sketch.brush_3d",
     "sketch.cancel",
     "sketch.centerline",
     "sketch.chamfer.distance_angle",
@@ -221,6 +229,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.constraint.midpoint",
     "sketch.constraint.parallel",
     "sketch.constraint.perpendicular",
+    "sketch.constraint.pierce",
     "sketch.constraint.polygon",
     "sketch.constraint.symmetry",
     "sketch.constraint.tangent",
@@ -250,6 +259,11 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.finish",
     "sketch.finish_auto_constrain",
     "sketch.fit_curves_to_section",
+    "sketch.group.close",
+    "sketch.group.make",
+    "sketch.group.open",
+    "sketch.group.properties",
+    "sketch.group.ungroup",
     "sketch.include_3d",
     "sketch.infinite",
     "sketch.insert_airfoil",
@@ -283,6 +297,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.rectangle.three_point",
     "sketch.rectangle.two_point",
     "sketch.scale",
+    "sketch.scale_ink",
     "sketch.slot.arc_center",
     "sketch.slot.arc_three_point",
     "sketch.slot.center_point",
@@ -336,9 +351,11 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.split_body",
     "solid.split_face",
     "solid.sweep",
+    "solid.tab_slot",
     "solid.thread",
     "solid.torus",
     "solid.transform_face",
+    "solid.vertex_chamfer",
     "solid.web",
     "surface.blend",
     "surface.boundary",
@@ -353,6 +370,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.midsurface_analyze",
     "surface.morph",
     "surface.offset",
+    "surface.offset_curve",
     "surface.patch",
     "surface.reverse_normal",
     "surface.revolve",
@@ -382,6 +400,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.ribbon_tabs_only",
     "view.save",
     "view.spin",
+    "view.timeline",
     "view.tool",
     "view.visual_style",
     "weld.create",
@@ -391,12 +410,15 @@ pub const DOCUMENTED: &[&str] = &[
 /// `assets/icons/ui/design/svg/help`, drawn by [`icon_svg`] in the palette of the current theme. A
 /// documented command without an entry shows its text only. Nothing is saved in a design.
 const ILLUSTRATIONS: &[(&str, &str)] = &[
-    ("solid.combine", include_str!("../../../assets/icons/ui/design/svg/help/help_combine.svg")),
-    ("solid.loft", include_str!("../../../assets/icons/ui/design/svg/help/help_loft.svg")),
-    ("solid.mirror", include_str!("../../../assets/icons/ui/design/svg/help/help_mirror.svg")),
-    ("solid.pattern.circular", include_str!("../../../assets/icons/ui/design/svg/help/help_pattern_circular.svg")),
-    ("solid.pattern.rectangular", include_str!("../../../assets/icons/ui/design/svg/help/help_pattern_rectangular.svg")),
-    ("solid.sweep", include_str!("../../../assets/icons/ui/design/svg/help/help_sweep.svg")),
+    ("solid.combine", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_combine.svg"))),
+    ("solid.loft", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_loft.svg"))),
+    ("solid.mirror", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_mirror.svg"))),
+    ("solid.pattern.circular", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_pattern_circular.svg"))),
+    (
+        "solid.pattern.rectangular",
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_pattern_rectangular.svg")),
+    ),
+    ("solid.sweep", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_sweep.svg"))),
 ];
 
 /// The picture is shown 240 x 180 points: the band y 8 to 56 (4:3) of the 64 x 64 grid.
@@ -415,7 +437,7 @@ pub fn help(command: &str) -> Option<String> {
         return None;
     }
     let key = format!("help.{command}");
-    let text = solidcraft_ui_text::tr(&key);
+    let text = solidcraft_ui_text::tr_by_id(&key);
     (text != key).then(|| text.to_owned())
 }
 

@@ -38,6 +38,7 @@ impl Default for Editor {
                 name: "New rule".into(),
                 enabled: true,
                 length_unit: None,
+                enforce_on_edit: false,
                 condition: RuleCondition::Always,
                 effect: RuleEffect::DriveParameter { parameter: String::new(), expression: "10".into() },
             },
@@ -118,7 +119,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
             .icon_only()
             .min_content_width(ui_kit::ContentWidth::button(ui, "Edit") + 3.0 * t.control_height + 3.0 * ui.spacing().item_spacing.x),
     ];
-    ui_kit::table_custom(ui, "configuration_rules", &columns, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+    ui_kit::table_custom(ui, "configuration_rules", &columns, tr!("manage.empty"), |ui, table| {
         table.headers(ui, |_, _| false);
         for (index, rule) in rules.iter().enumerate() {
             let mut enabled = rule.enabled;
@@ -276,7 +277,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
             editor.preview = None;
         }
         if let Some(preview) = &editor.preview {
-            let title = solidcraft_ui_text::format("config.rules.preview", &[("row", preview["active"].as_str().unwrap_or_default())]);
+            let title = tr!("config.rules.preview", row = preview["active"].as_str().unwrap_or_default());
             ui_kit::section(ui, "rule_preview", &title, false, |ui| {
                 ui_kit::text(ui, solidcraft_ui_text::tr_label("Preview leaves the current design unchanged."), ui_kit::Text::Note("rule_report"));
                 let columns = [
@@ -284,12 +285,12 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                     ui_kit::Column::new("Status", 0.6).flex().min_content_width(t.form_close_size * 3.0),
                     ui_kit::Column::new("Result", 1.4).flex().min_content_width(t.form_label_width),
                 ];
-                ui_kit::table_custom(ui, "configuration_preview", &columns, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+                ui_kit::table_custom(ui, "configuration_preview", &columns, tr!("manage.empty"), |ui, table| {
                     table.headers(ui, |_, _| false);
                     for ((key, label), open) in [
-                        ("styles", solidcraft_ui_text::tr("render.appearances")),
+                        ("styles", tr!("render.appearances")),
                         ("trace", solidcraft_ui_text::tr_label("Rules")),
-                        ("parameters", solidcraft_ui_text::tr("ui.parameters")),
+                        ("parameters", tr!("ui.parameters")),
                     ]
                     .into_iter()
                     .zip(&mut editor.preview_bands)
@@ -314,11 +315,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                                 "styles" => (
                                     entry["target"].as_str().unwrap_or_else(|| solidcraft_ui_text::tr_label("Appearance")),
                                     solidcraft_ui_text::tr(if entry["dormant"].as_bool() == Some(true) {
-                                        "config.rules.dormant"
+                                        msg!("config.rules.dormant")
                                     } else {
-                                        "config.rules.resolved"
+                                        msg!("config.rules.resolved")
                                     }),
-                                    solidcraft_ui_text::tr("config.rules.shared_definition").to_owned(),
+                                    tr!("config.rules.shared_definition").to_owned(),
                                 ),
                                 "trace" => {
                                     let matched = entry["matched"].as_bool() == Some(true);
@@ -332,7 +333,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                                     };
                                     (
                                         entry["name"].as_str().unwrap_or_else(|| solidcraft_ui_text::tr_label("Rule")),
-                                        solidcraft_ui_text::tr(if matched { "config.rules.matched" } else { "config.rules.skipped" }),
+                                        (if matched { tr!("config.rules.matched") } else { tr!("config.rules.skipped") }),
                                         result,
                                     )
                                 }
@@ -360,28 +361,24 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
 /// how to add one.
 fn columns_note(ui: &mut Ui, unlisted: bool, message: &'static str) {
     if unlisted {
-        ui_kit::text(ui, solidcraft_ui_text::tr(message), ui_kit::Text::Note(message));
+        ui_kit::text(ui, solidcraft_ui_text::tr_by_id(message), ui_kit::Text::Note(message));
     }
 }
 fn effect_summary(effect: &RuleEffect, features: &[(u64, String)]) -> String {
-    use solidcraft_ui_text::format;
     match effect {
-        RuleEffect::DriveParameter { parameter, expression } => format("config.rules.drive", &[("parameter", parameter), ("expression", expression)]),
-        RuleEffect::DriveSuppression { feature, value } => format(
-            "config.rules.suppression",
-            &[
-                (
-                    "feature",
-                    features.iter().find(|f| f.0 == *feature).map(|f| f.1.as_str()).unwrap_or_else(|| solidcraft_ui_text::tr_label("Feature")),
-                ),
-                ("value", &value.to_string()),
-            ],
-        ),
+        RuleEffect::DriveParameter { parameter, expression } => tr!("config.rules.drive", parameter = parameter, expression = expression),
+        RuleEffect::DriveSuppression { feature, value } => {
+            tr!(
+                "config.rules.suppression",
+                feature = features.iter().find(|f| f.0 == *feature).map(|f| f.1.as_str()).unwrap_or_else(|| solidcraft_ui_text::tr_label("Feature")),
+                value = &value.to_string()
+            )
+        }
         RuleEffect::ParameterRange { parameter, minimum, maximum } => {
-            format("config.rules.range", &[("parameter", parameter), ("minimum", minimum), ("maximum", maximum)])
+            tr!("config.rules.range", parameter = parameter, minimum = minimum, maximum = maximum)
         }
         RuleEffect::AllowParameterValues { parameter, expressions } => {
-            format("config.rules.allowed", &[("parameter", parameter), ("values", &expressions.join(", "))])
+            tr!("config.rules.allowed", parameter = parameter, values = &expressions.join(", "))
         }
     }
 }

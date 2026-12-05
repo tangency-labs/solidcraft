@@ -1,11 +1,16 @@
 //! The band's room through ops (SolidCraft's taper cases): a wedge whose top face closes to a
-//! point, from either end; the kernel's refusals as [`Error`]s; a radius law refused where it
-//! runs out of room.
+//! point, from either end; the kernel's refusals as [`Error`]s; a radius law wider than its
+//! band's room built over the face's far edge, and one whose balls fold refused, alike by each
+//! variable-round call; rounds on a slot's walls in a revolved body refused where they would run
+//! off the wall (#18506).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
+#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
+mod solidcraft_fixes;
 
 use solidcore::curve::curve::Curve;
+use solidcore::math::det;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_taper_extrude;
 use solidcore::Vec3;
@@ -103,53 +108,289 @@ fn rooms_the_kernel_refuses() {
     }
 }
 
-/// A variable round of 12 all along the wedge's top front edge runs out of room past x = 16
-/// (20 (1 - x / 40) < 12): among the stations i / 32 from x = 0 it is refused at the first
-/// past it, x = 16.25, the body untouched; one from 9 down to 0 at the point fits the room and
-/// builds.
-#[test]
-fn a_variable_round_is_refused_where_its_room_runs_out() {
-    all_fixes();
-    let b = wedge();
-    let e = edge_at(&b, [20.0, 0.0, 15.0]);
-    let origin = vertex_at(&b, [0.0, 0.0, 15.0]);
-    let before = b.volume(1e-8).unwrap();
-    let r = fillet_variable(&b, e, origin, 1, &[0.0, 0.0, 1.0, 1.0], &[12.0, 12.0]);
-    match r {
-        Err(Error::RoomRunsOut { at, largest }) => {
-            // stations i / 32: the first past x = 16 is i = 13, x = 16.25
-            assert_eq!(at, 13.0 / 32.0);
-            let room = 20.0 * (1.0 - 16.25 / 40.0);
-            assert!(largest <= room && room - largest < 1e-11, "{largest}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(b.volume(1e-8).unwrap(), before);
-    fillet_variable(&b, e, origin, 1, &[0.0, 0.0, 1.0, 1.0], &[9.0, 0.0]).unwrap();
-    assert!(b.volume(1e-8).unwrap() < before);
+/// The wedge's top front edge, from (0, 0, 15) to (40, 0, 15), as an index of the record's order,
+/// with that order.
+fn record_top_front(b: &Body) -> (Order, usize) {
+    let (record, order) = b.to_record().unwrap();
+    let at = |i: u32, x: f64| {
+        let p = record.vertices[i as usize].point;
+        (p[0] - x).abs() + p[1].abs() + (p[2] - 15.0).abs() < 1e-9
+    };
+    let e = record
+        .edges
+        .iter()
+        .position(|e| {
+            let [s, t] = e.vertices;
+            (at(s, 0.0) && at(t, 40.0)) || (at(s, 40.0) && at(t, 0.0))
+        })
+        .unwrap();
+    (order, e)
 }
 
-/// [`fillet_variable_from`] does not refuse a law for its band's room: a round wider than a
-/// face is built over that face's far edge, as the kernel builds any round that overflows
-/// across a cliff. The round of 12 all along the wedge's top front edge, which
-/// [`fillet_variable`] refuses past x = 16 (the test above): where the top is at least 12 wide
-/// (x up to 16) it takes the spandrel (1 - pi/4) r^2 per unit length; past it, where the top
-/// is w = 20 (1 - x / 40) wide, it takes what lies of the spandrel within w: the strip of
-/// width w and height r less the part of the ball's disc over it,
+/// The three variable-round calls on the wedge's top front edge, the law running from its end at
+/// (0, 0, 15): from that vertex, through the record's order, and from the end nearest a point.
+fn each_call(degree: usize, knots: &[f64], radii: &[f64]) -> [(&'static str, Body, Result<()>); 3] {
+    let origin = [0.0, 0.0, 15.0];
+    let middle = [20.0, 0.0, 15.0];
+    let by_vertex = wedge();
+    let (e, start) = (edge_at(&by_vertex, middle), vertex_at(&by_vertex, origin));
+    let r = fillet_variable(&by_vertex, e, start, degree, knots, radii);
+    let ordered = wedge();
+    let (order, i) = record_top_front(&ordered);
+    let o = fillet_variable_ordered(&ordered, &order, i, origin, degree, knots, radii);
+    let from = wedge();
+    let e = edge_at(&from, middle);
+    let f = fillet_variable_from(&from, e, origin, degree, knots, radii);
+    [
+        ("fillet_variable", by_vertex, r),
+        ("fillet_variable_ordered", ordered, o),
+        ("fillet_variable_from", from, f),
+    ]
+}
+
+/// A round of 12 all along the wedge's top front edge is wider than the top face past x = 16
+/// (20 (1 - x / 40) < 12). Each of the three variable-round calls builds it, the same body: it
+/// is carried over the top face's far edge, as the kernel builds any round that overflows
+/// across a cliff (none checks the law against its band's room first). Where the top is at
+/// least 12 wide (x up to 16) it takes the spandrel (1 - pi/4) r^2 per unit length; past it,
+/// where the top is w = 20 (1 - x / 40) wide, it takes what lies of the spandrel within w: the
+/// strip of width w and height r less the part of the ball's disc over it,
 /// `A(w) = r w - integral over u in [0, w] of sqrt(r^2 - (u - r)^2)`, whose integral over w in
 /// [0, r] is r^3 / 6. With dx = 2 dw: 16 (1 - pi/4) r^2 + r^3 / 3 = 1070.4426315 removed, and
-/// the result is a valid solid facing out.
+/// the result is a valid solid facing out. Its topology: the wedge's 5 faces, 9 edges and 6
+/// vertices; the round's face added; the top front edge gone and its two vertices with it; the
+/// front rail, the end curve on x = 0, the top rail up to the far edge at x = 16 and the crease
+/// with the far face from there down to the tip's vertical edge added, with their vertices
+/// (0, 0, 3), (0, 12, 15), (16, 12, 15) and (40, 0, 3): 6 faces, 12 edges, 8 vertices. A law
+/// from 9 down to 0 at the tip, inside the room all along (9 (1 - x / 40) < 20 (1 - x / 40)),
+/// builds alike by each call too.
 #[test]
-fn a_variable_round_from_a_point_is_built_over_the_far_edge_of_a_face_it_is_wider_than() {
+fn a_variable_round_wider_than_its_face_is_built_over_the_far_edge_by_each_call() {
     all_fixes();
-    let b = wedge();
-    let e = edge_at(&b, [20.0, 0.0, 15.0]);
-    let before = b.volume(1e-10).unwrap();
     let r = 12.0_f64;
-    fillet_variable_from(&b, e, [0.0, 0.0, 15.0], 1, &[0.0, 0.0, 1.0, 1.0], &[r, r]).unwrap();
-    let removed = before - b.volume(1e-10).unwrap();
+    let before = wedge().volume(1e-10).unwrap();
     let want = 16.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r + r * r * r / 3.0;
+    let [first, rest @ ..] = each_call(1, &[0.0, 0.0, 1.0, 1.0], &[r, r]);
+    let (_, b, built) = first;
+    built.unwrap();
+    let removed = before - b.volume(1e-10).unwrap();
     assert!(rel(removed, want) < 1e-8, "{removed} vs {want}");
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert_eq!(b.check_solid(), Ok(()));
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let (_, made) = kernel_copy(&b);
+    let rounds = made
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            let s = made.face(f).unwrap().surface.as_ref().unwrap();
+            s.procedural_blend().is_some()
+        })
+        .count();
+    assert_eq!(rounds, 1);
+    let want = b.to_record().unwrap().0;
+    for (call, b, built) in rest {
+        built.unwrap();
+        assert_eq!(b.to_record().unwrap().0, want, "{call}");
+    }
+    let before = wedge().to_record().unwrap().0;
+    let [first, rest @ ..] = each_call(1, &[0.0, 0.0, 1.0, 1.0], &[9.0, 0.0]);
+    let (_, b, built) = first;
+    built.unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = b.to_record().unwrap().0;
+    assert_ne!(want, before);
+    for (call, b, built) in rest {
+        built.unwrap();
+        assert_eq!(b.to_record().unwrap().0, want, "{call}");
+    }
+}
+
+/// A law the construction itself refuses: a cubic from 1 to 4 within the first 4 % of the
+/// wedge's top front edge (x up to 1.6), which then stops climbing at once and stays 4 to the
+/// tip. Where it climbs, the room (15, the front's height, up to x = 10) holds its balls; past
+/// x = 32 it is wider than the top, as the round of 12 is past x = 16. The construction's fold
+/// checks (docs/generic-blend.md §3.3) refuse it as balls that
+/// fold, alike for each of the three calls, the body untouched.
+#[test]
+fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
+    all_fixes();
+    let before = wedge().to_record().unwrap().0;
+    let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
+    for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
+        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert_eq!(b.to_record().unwrap().0, before, "{call}");
+    }
+}
+
+/// tangency-labs/solidcraft#3462's part: a 16 x 5 x 8 box with a 3 x 5 x 2.5 riser on its top,
+/// the riser's foot facing -x rounded 2 (concave, from x = -10), then a slot cut open to the
+/// front face (y = 48) whose wall x = -10.4505 leaves a flat strip of top 0.4505 wide before
+/// that round. With `square_foot` the foot is left sharp, so the strip runs on flat to x = -8.
+fn slot_beside_a_rounded_riser(square_foot: bool) -> Body {
+    let b = make_box([-16.0, 43.0, 0.0], [16.0, 5.0, 8.0]).unwrap();
+    let riser = make_box([-8.0, 43.0, 8.0], [3.0, 5.0, 2.5]).unwrap();
+    let b = boolean::boolean(b, riser, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    if !square_foot {
+        let foot = edge_at(&b, [-8.0, 45.5, 8.0]);
+        blend(&b, Blend::Round, &[foot], &[2.0], &[], Corners::Filled).unwrap();
+    }
+    let slot = make_box([-12.4505, 45.5, -1.0], [2.0, 3.5, 10.0]).unwrap();
+    boolean::boolean(b, slot, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The slot wall's front edge (x = -10.4505, y = 48, z 0 to 8) rounded `r`.
+fn round_slot_front_edge(b: &Body, r: f64) -> Result<Blended> {
+    let e = edge_at(b, [-10.4505, 48.0, 4.0]);
+    blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+}
+
+/// tangency-labs/solidcraft#3462: the round's top End sits on the strip of flat top, whose
+/// edge on the front face is 0.4505 long and ends where the strip runs on smoothly into the
+/// concave round rising over it. Past a radius of 0.4505 the front rail passes that end and
+/// stops on the edge's line continued, inside the front face, short of the round's arc; the
+/// global merge used to leave the front face uncut (status 1001, `trim_leaks`), so the round
+/// was refused by size. The End now ends that rail on the edge between the front face and the
+/// rising round (#23834), so 0.5 and 1 build with or without the app's fixes, to the same body.
+///
+/// Removed volume, closed form: the round's section (1 - pi/4) r^2 along the edge's height 8,
+/// plus the sliver of the foot's round of 2 (centre x = -10, z = 10) above the top z = 8 that
+/// the round's cylinder (axis x = -10.4505 + r, y = 48 - r) cuts off where it overlaps it,
+/// for x from -10 to -10.4505 + r: the round's depth into the front face at x,
+/// d(x) = r - sqrt(r^2 - (r - (x + 10.4505))^2), times the foot round's height there,
+/// h(x) = 2 - sqrt(4 - (x + 10)^2). Both factors are smooth on that span (d and h vanish to
+/// second order at its ends), so a midpoint sum is exact to far below the 1e-9 asked.
+/// 0.45 stays short of the rising round (no sliver), and with the riser's foot left square
+/// (no rising face) 0.5 and 1 build to the convex round's volume alone.
+#[test]
+fn a_round_whose_end_rail_stops_short_of_its_face_cuts_the_rising_round() {
+    let removed = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 8.0;
+    let sliver = |r: f64| {
+        let (x0, lo) = (-10.4505_f64, -10.0_f64);
+        let hi = x0 + r;
+        if hi <= lo {
+            return 0.0;
+        }
+        let n = 200_000;
+        let step = (hi - lo) / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let x = lo + (f64::from(i) + 0.5) * step;
+                let t = r - (x - x0);
+                let d = r - det::sqrt((r * r - t * t).max(0.0));
+                let u = x + 10.0;
+                let h = 2.0 - det::sqrt((4.0 - u * u).max(0.0));
+                d * h * step
+            })
+            .sum::<f64>()
+    };
+    for rig in [false, true] {
+        if rig {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+        } else {
+            session::set_thread_fixes([]).unwrap();
+        }
+        for (square_foot, rs) in [(false, &[0.45, 0.5, 1.0][..]), (true, &[0.5, 1.0][..])] {
+            for &r in rs {
+                let b = slot_beside_a_rounded_riser(square_foot);
+                let before = b.volume(1e-12).unwrap();
+                round_slot_front_edge(&b, r).unwrap();
+                let at = format!("rig {rig} square foot {square_foot} r {r}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+                let cut = removed(r) + if square_foot { 0.0 } else { sliver(r) };
+                let v = b.volume(1e-12).unwrap();
+                assert!(rel(v, before - cut) < 1e-9, "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// #18506's design, the body as the app hands it to the kernel (`tests/data`): a body revolved
+/// about z from an arc through (0, 0), (t, 12.5) and (0, 25) in xz (t = 13.312991699359163),
+/// so its circle is centred at (m, 12.5) with m = (t^2 - 12.5^2) / (2 t) and radius R = t - m,
+/// with a slot |x| <= 7, z <= 4.5 cut through it along y. The rounds are on the three edges
+/// where the slot's walls meet the revolved face: the x = -7 wall's in one piece, the x = 7
+/// wall's in two halves (split at the revolve's seam). In the section y = 0, square to the
+/// edges, the ball of radius r touches the wall x = 7 and the circle from inside: its centre
+/// (7 + r, zc) with (7 + r - m)^2 + (zc - 12.5)^2 = (R - r)^2, and its contact on the wall at
+/// height zc. That contact reaches the slot's ceiling z = 4.5 at
+/// r = (R^2 - 8^2 - (7 - m)^2) / (2 (R + 7 - m)) = (43.25 + 14 m) / (2 (R + 7 - m)) = 1.44861369;
+/// zc is 4.4799 at r = 1.44, 4.5032 at 1.45 and 5.9169 at 2 (the report's size).
+/// A round of 1.44 builds. One of 1.45 or 2 would run off the wall over the ceiling all along
+/// the edge: it is refused as too large, naming the largest size that builds, that limit less
+/// the kernel's fit margin (a thousand of the edge's tolerance, 1e-5: 0.01), with the body
+/// untouched, and a round of that size builds. Before, the one-piece edge's trace found no point to start from
+/// (status 1001), its ends' sections both off the wall.
+#[test]
+fn rounds_on_a_slots_walls_in_a_revolved_body_stop_at_its_ceiling() {
+    all_fixes();
+    let load = || {
+        Body::from_smb(
+            include_bytes!("data/issue_18506_slot_in_revolved_body_from_the_app.smb").to_vec(),
+            false,
+        )
+        .unwrap()
+    };
+    let t: f64 = 13.312_991_699_359_163;
+    let m = (t * t - 12.5 * 12.5) / (2.0 * t);
+    let big_r = t - m;
+    let limit = (43.25 + 14.0 * m) / (2.0 * (big_r + 7.0 - m));
+    assert!((limit - 1.448_613_690_711_697).abs() < 1e-12, "{limit}");
+    // the three edges at points on them: the x = -7 wall's at y = 0, the x = 7 wall's halves
+    // at y = -+4.13
+    let picks = [
+        [-7.0, 0.0, 1.624_141_863_614_358_5],
+        [7.0, -4.129_249_983_479_100_5, 2.350_600_328_901_952],
+        [7.0, 4.129_249_983_479_099, 2.350_600_328_901_951],
+    ];
+    let round = |b: &Body, picked: &[[f64; 3]], r: f64| {
+        let edges = pick::edges(b, picked, 1e-3).unwrap().unwrap();
+        assert_eq!(edges.len(), picked.len(), "r {r}");
+        blend_with(
+            b,
+            Blend::Round,
+            &edges,
+            &vec![r; edges.len()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+    };
+    let builds = |picked: &[[f64; 3]], r: f64| {
+        let b = load();
+        let before = b.volume(1e-12).unwrap();
+        round(&b, picked, r).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        assert!(b.volume(1e-12).unwrap() < before, "r {r}");
+    };
+    builds(&picks, 1.44);
+    let mut named = Vec::new();
+    // the three edges, and the one-piece edge alone at the report's size
+    for (picked, r) in [(&picks[..], 1.45), (&picks[..], 2.0), (&picks[..1], 2.0)] {
+        let b = load();
+        let before = b.volume(1e-12).unwrap();
+        let size = match round(&b, picked, r) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            }) => size,
+            other => panic!("r {r}: not the sized refusal: {other:?}"),
+        };
+        assert!((size - (limit - 0.01)).abs() < 1e-9, "r {r}: {size}");
+        assert_eq!(
+            b.volume(1e-12).unwrap().to_bits(),
+            before.to_bits(),
+            "r {r}"
+        );
+        named.push(size);
+    }
+    builds(&picks, named[0]);
 }

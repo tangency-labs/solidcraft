@@ -209,7 +209,7 @@ fn sag_refinement_across_an_inflection_ends_without_slivers() {
     let tol = 0.5;
     let start = uv.len();
     let face = poles::Face::new(s.clone(), 0.0);
-    sag::refine(&face, tol, &sag::Poles::new(&face, 1e-9), &fixed, &mut uv, &mut tris, 20_000);
+    sag::refine(&face, tol, &sag::Poles::new(&face, 1e-9), &fixed, &mut uv, &mut tris, sag::RefineLimits { points: 20_000, seam_periods: [None; 2] });
     assert!(uv.len() - start < 1_000, "{} points added: refinement ran to its budget", uv.len() - start);
     for t in &tris {
         let [p, q, r] = t.map(|i| uv[i as usize]);
@@ -231,7 +231,7 @@ fn sag_refinement_keeps_a_displaced_flat_boundary_without_splitting() {
     let mut triangles = vec![[0, 1, 2], [0, 2, 3]];
     let face = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y }, offset);
     let poles = sag::Poles::new(&face, 1e-9);
-    let refinement = sag::refine(&face, tol, &poles, &fixed, &mut uv, &mut triangles, 64);
+    let refinement = sag::refine(&face, tol, &poles, &fixed, &mut uv, &mut triangles, sag::RefineLimits { points: 64, seam_periods: [None; 2] });
     assert!(!refinement.capped && refinement.boundary_has_residual(&face, tol, &poles, &fixed, &uv, &triangles));
     assert_eq!(uv.len(), corners.len(), "added {} points to a flat support", uv.len() - corners.len());
     assert_eq!(triangles, [[0, 1, 2], [0, 2, 3]]);

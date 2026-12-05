@@ -495,12 +495,14 @@ fn optional_scale(p: Option<&Param>, what: &str) -> R<Option<f64>> {
 /// The attributes of a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` (or `_NON_UNIFORM`) from `axis1`
 /// on: `axis1, axis2, local_origin, scale, axis3` (then `scale2, scale3`).
 ///
-/// Writers put one or two labels before them. The operator inherits a name from
+/// Writers put one, two or three labels before them. The operator inherits a name from
 /// `representation_item` and a name and an optional description from
 /// `functionally_defined_transformation` (ISO 10303-43). Most files write a name and the
-/// description (`'','',#1,...`); some write the name only (`'',#1,...`). The second parameter
-/// says which: a reference is `axis1`, anything else the description. When it is unset (`$` or
-/// `*`), the count says: the form without the description has one parameter fewer.
+/// description (`'','',#1,...`); some write the name only (`'',#1,...`), and some all three
+/// (`'','','',#1,...`, as cadmpeg writes them). The second parameter says which: a reference is
+/// `axis1`, anything else the description. When it is unset (`$` or `*`), the count says: the
+/// form without the description has one parameter fewer. A form one parameter longer whose third
+/// parameter is not a reference either has all three labels.
 pub fn operator_attributes(e: &Entity) -> &[Param] {
     let p = e.params();
     let with_description = if e.name().ends_with("NON_UNIFORM") {
@@ -511,6 +513,7 @@ pub fn operator_attributes(e: &Entity) -> &[Param] {
     let labels = match p.get(1) {
         Some(Param::Ref(_)) => 1,
         Some(Param::Null | Param::Derived) if p.len() + 1 == with_description => 1,
+        _ if p.len() == with_description + 1 && !matches!(p.get(2), Some(Param::Ref(_))) => 3,
         _ => 2,
     };
     p.get(labels..).unwrap_or_default()

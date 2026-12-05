@@ -6,6 +6,8 @@
 //! it (through `assembly.constraint.edit`), suppressed or deleted. Center adds a face pair
 //! in place of a single reference. A line says how free the moving part is with the previewed rule.
 
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
@@ -15,7 +17,6 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_assembly::{Asm, Hover, SNAPS, SnapKind, SnapPt, between_face_picks, picked_snap, side_pick, snap_in};
 use crate::selection::{PLANAR_FACES, SelInput, same_item};
-use crate::ui_kit::{StatusTone, choice_row, expr_row, status_line};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConstrainForm {
@@ -26,6 +27,8 @@ pub struct ConstrainForm {
     pub center: bool,
     /// Pick the moving reference from two faces, rather than a plane or axis.
     center_pair: bool,
+    /// References retained separately for ordinary, center-by-snap, and center-by-face modes.
+    mode_inputs: [Option<Vec<SelInput>>; 3],
     /// A mate's or flush's gap, a distance (a length or an expression).
     pub offset: String,
     /// An angle rule's angle.
@@ -59,7 +62,7 @@ pub fn start(_app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
 /// plane is a plane, a round edge or face its axis, a datum axis an axis (it is drawn as an edge's
 /// middle, and its origin names the `axis`), any other edge (its middle, or a body's corner
 /// between two edges) an edge, and a sketch or construction point a point.
-fn shape(s: &SnapPt) -> RefShape {
+pub(crate) fn shape(s: &SnapPt) -> RefShape {
     match s.kind {
         SnapKind::FaceCenter => RefShape::Plane,
         SnapKind::CircleCenter => RefShape::Round,
@@ -72,17 +75,17 @@ fn shape(s: &SnapPt) -> RefShape {
 /// A rule's name in the user's language.
 pub(crate) fn label(c: Constraint) -> &'static str {
     solidcraft_ui_text::tr(match c {
-        Constraint::Mate => "constrain.rule_mate",
-        Constraint::Flush => "constrain.rule_flush",
-        Constraint::Distance => "constrain.rule_distance",
-        Constraint::Concentric => "constrain.rule_concentric",
-        Constraint::Insert => "constrain.rule_insert",
-        Constraint::Parallel => "constrain.rule_parallel",
-        Constraint::Perpendicular => "constrain.rule_perpendicular",
-        Constraint::Angle => "constrain.rule_angle",
-        Constraint::Tangent => "constrain.rule_tangent",
-        Constraint::PointOnAxis => "constrain.rule_point_on_axis",
-        Constraint::Center => "constrain.rule_center",
+        Constraint::Mate => msg!("constrain.rule_mate"),
+        Constraint::Flush => msg!("constrain.rule_flush"),
+        Constraint::Distance => msg!("constrain.rule_distance"),
+        Constraint::Concentric => msg!("constrain.rule_concentric"),
+        Constraint::Insert => msg!("constrain.rule_insert"),
+        Constraint::Parallel => msg!("constrain.rule_parallel"),
+        Constraint::Perpendicular => msg!("constrain.rule_perpendicular"),
+        Constraint::Angle => msg!("constrain.rule_angle"),
+        Constraint::Tangent => msg!("constrain.rule_tangent"),
+        Constraint::PointOnAxis => msg!("constrain.rule_point_on_axis"),
+        Constraint::Center => msg!("constrain.rule_center"),
     })
 }
 
@@ -178,13 +181,13 @@ fn freedom(doc: &Document, reply: &Value, occ: u64) -> (String, bool) {
     let conflict = reply["conflicts"].as_array().into_iter().flatten().find(|c| c["joint"].as_u64().is_some_and(mine));
     if let Some(c) = conflict {
         let other = c["name"].as_str().unwrap_or_default();
-        return (solidcraft_ui_text::format("constrain.conflicts", &[("part", &part), ("other", other)]), true);
+        return (tr!("constrain.conflicts", part = &part, other = other), true);
     }
     let dof = reply["dof"].as_array().into_iter().flatten().find(|d| d["occurrence"].as_u64() == Some(occ)).and_then(|d| d["dof"].as_u64());
     let text = match dof.unwrap_or(6) {
-        0 => solidcraft_ui_text::format("constrain.fixed", &[("part", &part)]),
-        1 => solidcraft_ui_text::format("constrain.dof_one", &[("part", &part)]),
-        n => solidcraft_ui_text::format("constrain.dof", &[("part", &part), ("count", &n.to_string())]),
+        0 => tr!("constrain.fixed", part = &part),
+        1 => tr!("constrain.dof_one", part = &part),
+        n => tr!("constrain.dof", part = &part, count = &n.to_string()),
     };
     (text, false)
 }
@@ -246,10 +249,27 @@ fn sync_inputs(app: &SolveApp, f: &ConstrainForm, inputs: &mut Vec<SelInput>, ac
     *active = next.min(inputs.len().saturating_sub(1));
 }
 
+fn switch_inputs(app: &SolveApp, form: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, before: (bool, bool)) {
+    let slot = |(center, pair)| if center { 1 + usize::from(pair) } else { 0 };
+    let next = slot((form.center, form.center_pair));
+    let before = slot(before);
+    if before == next {
+        return;
+    }
+    let previous = form.mode_inputs[next].take();
+    if let Some(previous) = previous {
+        form.mode_inputs[before] = Some(std::mem::replace(inputs, previous));
+    } else {
+        form.mode_inputs[before] = Some(inputs.clone());
+    }
+    sync_inputs(app, form, inputs, active);
+}
+
 /// Load the stored origins as picks for highlighting; keep the saved references when unchanged.
 fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, id: u64) {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     f.rule = j.constraint;
+    f.mode_inputs = Default::default();
     f.center = j.constraint == Some(Constraint::Center);
     f.center_pair = false;
     let sides = if f.center {
@@ -285,7 +305,7 @@ fn editing(f: &ConstrainForm, inputs: &[SelInput]) -> Option<u64> {
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
@@ -293,38 +313,36 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
     if !fit.is_empty() {
         let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
-        choice_row(ui, solidcraft_ui_text::tr("constrain.type"), "constrain_type", &mut pos, &labels);
+        host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
         f.rule = fit.get(pos).copied();
         match f.rule {
-            Some(Constraint::Angle) => enter |= expr_row(ui, solidcraft_ui_text::tr("constrain.angle"), &mut f.angle),
+            Some(Constraint::Angle) => enter |= host.show([Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
             Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
-                enter |= expr_row(ui, solidcraft_ui_text::tr("constrain.offset"), &mut f.offset)
+                enter |= host.show([Field::expr("f_offset", tr!("constrain.offset"), &mut f.offset, "")])
             }
             _ => {}
         }
     }
-    crate::ui_kit::section(ui, "constrain_options", "Options", true, |ui| {
-        let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("constrain.center"), &mut f.center);
-        crate::scenario::publish_handle("dialog:center_mode", r.rect.center());
-        if f.center {
-            let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("constrain.center_pair"), &mut f.center_pair);
-            crate::scenario::publish_handle("dialog:center_pair", r.rect.center());
-        } else if !fit.is_empty() {
-            crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("constrain.flip"), &mut f.flip);
-        }
-    });
+    let center = f.center;
+    let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode").reveals(&[PART, PART_FACE_1])];
+    if center {
+        options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
+    } else if !fit.is_empty() {
+        options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+    }
+    host.show([Field::section("constrain_options", "Options", true, options)]);
     if was != (f.center, f.center_pair) {
-        sync_inputs(app, f, inputs, active);
+        switch_inputs(app, f, inputs, active, was);
         f.editing = None;
         f.error = None;
     }
     let (cmds, parts) = command_and_parts(app, f, inputs);
     match cmds {
         Ok(cmds) => {
-            let apply_label = solidcraft_ui_text::tr(if editing(f, inputs).is_some() { "constrain.change" } else { "constrain.apply" });
-            let r = crate::ui_kit::button(ui, apply_label, crate::ui_kit::Button::Normal);
-            crate::scenario::publish_handle("dialog:Apply", r.rect.center());
-            if r.clicked() {
+            let apply_label = if editing(f, inputs).is_some() { tr!("constrain.change") } else { tr!("constrain.apply") };
+            let mut apply = false;
+            host.show([Field::action("apply", apply_label, true, &mut apply).target("dialog:Apply")]);
+            if apply {
                 let (id, params) = cmds;
                 f.error = app.run(&id, params).err();
                 if f.error.is_none() {
@@ -341,42 +359,44 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
         Err(message) => {
             let waiting = ["constrain.pick_hint", "constrain.center_hint", "constrain.center_part_hint"]
                 .into_iter()
-                .any(|id| message == solidcraft_ui_text::tr(id));
-            status_line(ui, &message, if waiting { StatusTone::Dim } else { StatusTone::Error });
+                .any(|id| message == solidcraft_ui_text::tr_by_id(id));
+            host.show([if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
         }
     }
     // The rules already between the two parts, and how free the moving one is.
     if let Some((a, b)) = parts.or(f.pair) {
         let rules = between(&app.session.doc, (a, b));
         if !rules.is_empty() {
-            ui.label(egui::RichText::new(solidcraft_ui_text::tr("constrain.between")).strong());
+            host.show([Field::hint("between", tr!("constrain.between"))]);
         }
         let mut load_id = None;
         for (id, name, rule, suppressed) in rules {
             // The name on its own line, its buttons under it: a long name keeps them in the panel.
             let text = format!("{name} ({})", label(rule));
-            ui.label(if suppressed { egui::RichText::new(text).weak() } else { egui::RichText::new(text) });
-            ui.horizontal(|ui| {
-                let edit = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit"), crate::ui_kit::Button::Normal);
-                crate::scenario::publish_handle(&format!("dialog:edit:{name}"), edit.rect.center());
-                if edit.clicked() {
-                    load_id = Some(id);
-                }
-                let s = crate::ui_kit::button(
-                    ui,
-                    solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }),
-                    crate::ui_kit::Button::Normal,
-                );
-                crate::scenario::publish_handle(&format!("dialog:suppress:{name}"), s.rect.center());
-                if s.clicked() {
-                    f.error = app.run("assembly.constraint.edit", json!({"constraint": id, "suppressed": !suppressed})).err();
-                }
-                let d = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Delete"), crate::ui_kit::Button::Normal);
-                crate::scenario::publish_handle(&format!("dialog:delete:{name}"), d.rect.center());
-                if d.clicked() {
-                    f.error = app.run("joint.delete", json!({"joint": id})).err();
-                }
-            });
+            let (mut edit, mut toggle, mut delete) = (false, false, false);
+            let targets = ["edit", "suppress", "delete"].map(|action| format!("dialog:{action}:{name}"));
+            host.show([
+                Field::hint(&format!("constraint_{id}_label"), &text),
+                Field::control(
+                    &format!("constraint_{id}_actions"),
+                    Control::Actions {
+                        buttons: vec![
+                            (&targets[0], solidcraft_ui_text::tr_label("Edit"), true, &mut edit),
+                            (&targets[1], solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), true, &mut toggle),
+                            (&targets[2], solidcraft_ui_text::tr_label("Delete"), true, &mut delete),
+                        ],
+                    },
+                ),
+            ]);
+            if edit {
+                load_id = Some(id);
+            }
+            if toggle {
+                f.error = app.run("assembly.constraint.edit", json!({"constraint":id,"suppressed":!suppressed})).err();
+            }
+            if delete {
+                f.error = app.run("joint.delete", json!({"joint":id})).err();
+            }
         }
         if let Some(id) = load_id {
             load(app, f, inputs, active, id);
@@ -387,11 +407,10 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             Some(reply) => freedom(&app.session.doc, reply, moving),
             None => saved_freedom(app, f, moving),
         };
-        let r = status_line(ui, &text, if warn { StatusTone::Warning } else { StatusTone::Dim });
-        crate::scenario::publish_handle("dialog:constrain_status", r.rect.center());
+        host.show([if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
     }
     if let Some(e) = &f.error {
-        status_line(ui, e, StatusTone::Error);
+        host.show([Field::error_status("constraint_error", e)]);
     }
     enter
 }
@@ -416,11 +435,11 @@ fn command_and_parts(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> 
 }
 
 fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs: Option<Refs>) -> Result<RuleCommand, String> {
-    let r = refs.ok_or_else(|| solidcraft_ui_text::tr("constrain.pick_hint").to_string())?;
+    let r = refs.ok_or_else(|| tr!("constrain.pick_hint").to_string())?;
     // The rule chosen, or the likeliest the picks fit (as the Type row shows before it is drawn).
     let fit = Constraint::fitting(r.shapes[0], r.shapes[1]);
     let rule = f.rule.filter(|c| fit.contains(c)).or(fit.first().copied());
-    let rule = rule.ok_or_else(|| solidcraft_ui_text::tr("constrain.none_fit").to_string())?;
+    let rule = rule.ok_or_else(|| tr!("constrain.none_fit").to_string())?;
     let mut p = match (editing(f, inputs), r.params) {
         // A changed rule names its type; an unchanged one doesn't, as a new type sets the facing
         // again from the rule (a flipped mate whose gap is edited stays flipped).
@@ -429,7 +448,7 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
             if was == Some(rule) { json!({"constraint": id}) } else { json!({"constraint": id, "type": rule.name()}) }
         }
         (None, Some([a, b])) => json!({"type": rule.name(), "a": a, "b": b}),
-        (None, None) => return Err(solidcraft_ui_text::tr("constrain.pick_hint").to_string()),
+        (None, None) => return Err(tr!("constrain.pick_hint").to_string()),
     };
     if f.flip {
         p["flip"] = json!(true);
@@ -446,7 +465,7 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
 /// The Center mode builds two joint origins. The wall pair and optional part pair share
 /// the same format and validation; a plane or axis on its own uses the ordinary snap.
 fn center_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Result<(RuleCommand, (u64, u64)), String> {
-    let text = |id: &str| solidcraft_ui_text::tr(id).to_string();
+    let text = |id: &str| solidcraft_ui_text::tr_by_id(id).to_string();
     if let Some(id) = editing(f, inputs)
         && let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id)
     {

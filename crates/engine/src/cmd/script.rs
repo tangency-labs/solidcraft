@@ -51,22 +51,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         .get("feature")
         .and_then(Value::as_object)
         .ok_or_else(|| bad(cmd, "`feature` must be a feature object, as a design file or timeline.inspect has it"))?;
-    let mut raw = raw.clone();
-    if let Some(Value::Object(def)) = raw.remove("definition") {
-        for (k, v) in def {
-            raw.entry(k).or_insert(v);
-        }
-    }
-    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
-        raw.remove(meta);
-    }
-    if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
-        && let Some(canonical) = FeatureKind::type_name_to_kind_key(kind_str)
-    {
-        raw.insert("type".into(), json!(canonical));
-    }
-    resolve_legacy_names(&mut raw, &s.doc);
-    let feature = recorded_feature(cmd, &raw)?;
+    // A `timeline.inspect` result holds the feature's fields under `definition`. A Form holds its
+    // cage in a field of its own named `definition`, beside its other fields, as the design file and
+    // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
+    // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
+    let feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
+        Ok(f) => f,
+        Err(e) => match recorded_feature(cmd, &step_feature(raw, false, &s.doc)) {
+            Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => f,
+            _ => return Err(e),
+        },
+    };
     let params = step_params(cmd, p.get("params"))?;
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
@@ -80,6 +75,28 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A `timeline.add` step's feature, with what `timeline.inspect` reports beside it dropped, its type
+/// as the design file names it, and legacy name references resolved. With `unwrap`, the fields of
+/// a `definition` object join the feature's own; a field the feature already has keeps its value.
+fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<String, Value> {
+    let mut raw = raw.clone();
+    if unwrap && let Some(Value::Object(def)) = raw.remove("definition") {
+        for (k, v) in def {
+            raw.entry(k).or_insert(v);
+        }
+    }
+    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
+        raw.remove(meta);
+    }
+    if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
+        && let Some(canonical) = FeatureKind::type_name_to_kind_key(kind_str)
+    {
+        raw.insert("type".into(), json!(canonical));
+    }
+    resolve_legacy_names(&mut raw, doc);
+    raw
 }
 
 /// timeline.add keeps accepting legacy name-keyed pattern and mirror seeds and construction
@@ -251,7 +268,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
-        (doc.visibility.is_empty(), "hidden items"),
+        (doc.visibility.is_empty(), "hidden items and display opacity"),
     ] {
         if !empty {
             omitted.push(what.to_string());
@@ -261,6 +278,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     let mut out = Vec::new();
     if doc.units != "mm" {
         out.push(step("document.units", json!({"units": doc.units})));
+    }
+    if doc.certify_geometry {
+        out.push(step("document.certify_geometry", json!({"on": true})));
     }
     // Design properties, in one step. Keys `document.metadata.set` would refuse (a well-known
     // key holding something other than text, a key another tool wrote outside the rules) are
@@ -813,6 +833,15 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 // `config.column` finds the feature by name, so the name has to pick out this one.
                 let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
+            }
+            Column::SuppressJoint(id) => {
+                let name = doc.joint(*id).map(|j| j.name.as_str()).filter(|n| {
+                    !n.is_empty() && n.parse::<u64>().is_err() && {
+                        let mut matches = doc.assembly.joints.iter().filter(|j| j.id.to_string() == *n || j.name == *n);
+                        matches.next().is_some_and(|j| j.id == *id) && matches.next().is_none()
+                    }
+                });
+                json!({"joint": name.ok_or("a joint suppression column whose joint a name does not pick out")?})
             }
             // `config.column` finds the body in the design as the replay has built it by then. A
             // body that is not there now (its feature is suppressed) is not there then either.

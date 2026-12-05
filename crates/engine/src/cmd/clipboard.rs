@@ -9,7 +9,7 @@ use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::{AxisRef, FeatureKind, PlaneRef};
 
 use super::CommandSpec;
-use crate::params::{bad, name_or_id_values, vec3};
+use crate::params::{bad, move3, name_or_id_values};
 use crate::schema::timeline_clipboard::{CopyParams, CopyResult, PasteError, PasteParams, PasteResult, Pasted};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -139,7 +139,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "nothing copied (timeline.copy first)"));
     }
     let translate = match p.get("translate") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
+        Some(v) => Some(move3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
         None => None,
     };
     // A body transfer records which component bodies moved to, but the copies go into the
@@ -349,6 +349,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.component = comp;
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            nf.plain_face_names = false;
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
@@ -369,6 +370,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
+    solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
     for pasted in &made {
         let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {

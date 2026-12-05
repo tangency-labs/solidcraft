@@ -36,6 +36,7 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::boolean::api_brep::boolean_union;
+use solidcore::curve::arc::ArcDefinition;
 use solidcore::curve::curve::Curve;
 use solidcore::curve::ellipse::Ellipse;
 use solidcore::curve::line::Line;
@@ -48,6 +49,7 @@ use solidcore::math::{Point2, Point3, Vec3};
 use solidcore::nurbs::b_spline_surface::p1::SurfParamType;
 use solidcore::query::api_queries::{get_edges, get_faces};
 use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::sweep::api_brep::TaperCornerRefusal;
 use solidcore::sweep::api_brep::{
     create_taper_extrude_with_corner, OffsetCornerType, TaperExtrude,
 };
@@ -720,4 +722,48 @@ fn a_large_crescent_drafted_from_its_touching_tip_is_refused() {
         OffsetCornerType::CurveExtension,
     );
     assert!(matches!(out, Ok(TaperExtrude::Refused(_))), "{out:?}");
+}
+
+/// A horn drafted outward from the tip where its line touches its arc is refused at that
+/// tip (tangency-labs/solidcraft#16003).
+///
+/// The horn outside the circle of radius 10 about the origin and left of the line x = 10,
+/// which touches it at t = (10, 0): the arc clockwise from (5, 5 sqrt 3) to t, the line up
+/// to (10, 5 sqrt 3) and back. Drafted outward by d = 10 f tan(deg) at the fraction f of the
+/// height, the section of the arc is the circle of radius 10 - d and that of the line the line
+/// x = 10 + d, 2 d apart: past the tip the continued curves do not meet, at any angle. The
+/// refusal names the tip, where they part, not the corner the arc starts from.
+#[test]
+fn a_horn_drafted_outward_from_its_touching_tip_is_refused_there() {
+    let p = Point3::new;
+    let h = 5.0 * 3.0_f64.sqrt();
+    let tip = p(10.0, 0.0, 0.0);
+    for deg in [-15.0, -1.0] {
+        let mut k = Kernel::default();
+        // as the app builds an arc: about -Z from x, here from -60 to 0 degrees
+        let arc = ArcDefinition {
+            centre: p(0.0, 0.0, 0.0),
+            axis: -Vec3::Z,
+            reference: Vec3::X,
+            radius: 10.0,
+            start: -PI / 3.0,
+            end: 0.0,
+        };
+        let cs = [
+            Curve::from(Ellipse::arc(&k, &arc).unwrap()),
+            line(tip, p(10.0, h, 0.0)),
+            line(p(10.0, h, 0.0), p(5.0, h, 0.0)),
+        ];
+        match draft(&mut k, &cs, deg) {
+            TaperExtrude::Refused(r) => {
+                assert_eq!(r.reason, TaperCornerRefusal::Apart, "{deg}");
+                assert!(
+                    r.corner.distance(tip) <= 1e-9,
+                    "{deg}: refused at {:?}, not at the tip",
+                    r.corner
+                );
+            }
+            TaperExtrude::Solid(_) => panic!("{deg}: the horn drafted outward builds"),
+        }
+    }
 }

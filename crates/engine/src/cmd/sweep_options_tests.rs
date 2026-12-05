@@ -5,7 +5,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -349,6 +350,70 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
     }
 }
 
+/// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
+/// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's
+/// rim (r60 at z30) is four quarter turns from (60, 0); a 12 x 24 rectangle on its rim at 90°,
+/// 180° and 270°, square to it, swept round once; then the same model ten times larger, where the
+/// crossing's error (about 2e-6 mm) is past the 1e-6 mm the edge's ends were tested at. Before,
+/// the split left a piece of 2e-7 mm at the joint and SMLib's check refused the ring (9 failed
+/// tests). Pappus: the rectangle's area 288 s² times the path of its centre, r 54 s,
+/// V = 2π·54·288·s³, integrated on the exact faces to `solidcraft_smlib::MEASURE_ACCURACY` (1e-8);
+/// the ring is two cylinders and two flat rings. Its corners are where the profile stands (the
+/// path begun there, not at the rim's own start at 0°), within the joint test's distance.
+#[test]
+fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
+    for scale in [1.0f64, 10.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60.0 * scale}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 30.0 * scale, "operation": "new", "body_name": "Can"}));
+        let want = 2.0 * PI * 54.0 * 288.0 * scale.powi(3);
+        let near = 2.0 * PI * 60.0 * scale * 1e-6;
+        // The issue's profile on YZ (at 90°, its side as the issue draws it), then the same
+        // rectangle at 180° and 270°: the plane's direction from the axis, and whether its side
+        // is checked.
+        let cases = [
+            (json!("YZ"), [0.0, 1.0], false),
+            (json!({"origin": [0, 0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}), [-1.0, 0.0], true),
+            (json!({"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}), [0.0, -1.0], true),
+        ];
+        for (i, (plane, [dx, dy], sided)) in cases.into_iter().enumerate() {
+            let (sketch, ring) = (format!("Prof{i}"), format!("Ring{i}"));
+            let (p0, p1) = if i == 0 {
+                ([-60.0 * scale, 30.0 * scale], [-48.0 * scale, 54.0 * scale])
+            } else {
+                ([48.0 * scale, 30.0 * scale], [60.0 * scale, 54.0 * scale])
+            };
+            let mut params = json!({"plane": plane, "name": sketch});
+            if i == 0 {
+                params["flip"] = json!("y");
+            }
+            run(&mut s, "sketch.create", params);
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.sweep",
+                json!({"sketch": sketch, "path_body": "Can", "path_edges": [[-60.0 * scale, 0, 30.0 * scale]], "operation": "new", "body_name": ring}),
+            );
+            let what = format!("x{scale} {ring}");
+            let m = measure(&s, &ring);
+            assert!((m.volume - want).abs() <= want * 1e-8, "{what}: {} vs {want}", m.volume);
+            assert_eq!((m.faces, m.edges, m.vertices, m.shells), (4, 8, 4, 1), "{what}");
+            let state = s.world_state().unwrap();
+            let body = &state.body(&ring).unwrap().body;
+            let corner = body.record().vertices.iter().any(|v| {
+                let [x, y, z] = v.point;
+                let on_plane = (x * dy - y * dx).abs() <= near;
+                let on_side = !sided || x * dx + y * dy > 0.0;
+                on_plane && on_side && ((x * x + y * y).sqrt() - 60.0 * scale).abs() <= near && (z - 30.0 * scale).abs() <= near
+            });
+            assert!(corner, "{what}: no corner where the profile stands");
+        }
+    }
+}
+
 /// #3604: a path whose first curve is a spline of several exact pieces, the next curve meeting
 /// it at its start, follows the spline back from its end: a curve is turned round whole, not
 /// piece by piece. A 2 x 2 profile at the spline's end (20, 0), swept along the spline through
@@ -602,4 +667,176 @@ fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
     let want = 4.0 * (36.0 + 16.0 + 36.0 + 2.0 * PI);
     let got = only_volume(&s);
     assert!((got - want).abs() <= 1e-6 * want, "volume {got} vs {want}");
+}
+
+/// A round hole tangent to the floor of a swept round groove is cut from the block, one
+/// shell, at the closed-form volume. Saved and reopened, the volume and the area are unchanged.
+///
+/// The block is the rectangle (-20, 0)–(20, 40) extruded 20 the negative way: 40 × 40 × 20 = 32000.
+/// The profile is the lower semicircle of radius R = 4 centred at (0, 16.8) (clockwise from
+/// (4, 16.8) to (-4, 16.8), closed on the diameter). Its bottom point is the path's start. The
+/// path runs straight for L = 6 along -Z, then a quarter circle of radius R about the semicircle's
+/// centre, so the profile turns 90° about its diameter. One circular copy about the Z axis through
+/// that centre puts the other semicircle opposite the first.
+///
+/// On the straight run the two semicylinders are one cylinder, π R² L. On the quarter turn each
+/// semicircular disk spins 90° about its diameter: area π R² / 2, centroid 4R/(3π) from the
+/// diameter, so the centroid's quarter circle is 2R/3 long and the volume is π R³ / 3. The pair is
+/// the hemisphere (2/3) π R³. They meet on the diameter's plane and on z = -L, so the union removes
+/// each point once.
+///
+/// The hole is a cylinder of radius r = 3.1 and length H - L = 14, from the bottom face up to the
+/// hemisphere's equator. Its axis is d = R - r from the sphere's centre, so the cylinder sits
+/// inside the sphere and touches it at the groove's floor. The straight run is z ≥ -L and the hole
+/// is z ≤ -L, so they share no volume. The overlap is the half-ball inside the cylinder: the ball
+/// and the cylinder are symmetric in z, and the ball meets the cylinder only for |z| ≤ R, inside
+/// the hole's length, so the half is half of ∬_D 2 sqrt(R² - x² - y²) dA over the cylinder's
+/// section D (that disk lies inside the equator, tangent at one point). With b = asin(√(r/R)),
+/// so sin² b = r/R and cos² b = d/R, the half-integral is (32/3) R³ K,
+/// K = b/8 - sin(4b)/32 - sin³(2b)/24. It was subtracted with both solids, so it is added back:
+/// V = 32000 - π R² L - (2/3) π R³ - π r² (H - L) + (32/3) R³ K = 31236.592990994.
+///
+/// `measure` integrates at `solidcraft_smlib::MEASURE_ACCURACY` (1e-8 relative), about 3e-4 mm³
+/// on this volume, which is coarser than 1e-6 absolute, so the bound is 1e-3.
+#[test]
+fn hole_touches_the_floor_of_a_swept_groove() {
+    let (big_r, radius, straight, height) = (4.0_f64, 3.1_f64, 6.0_f64, 20.0_f64);
+    let b = (radius / big_r).sqrt().asin();
+    let k = b / 8.0 - (4.0 * b).sin() / 32.0 - (2.0 * b).sin().powi(3) / 24.0;
+    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.powi(3) - PI * radius * radius * (height - straight)
+        + (32.0 / 3.0) * big_r.powi(3) * k;
+    // The expression above, not a measured volume.
+    assert!((want - 31_236.592_990_994).abs() < 1e-9, "closed form {want}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Block"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20.0, 0.0], "p1": [20.0, 40.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 20, "direction": "negative", "operation": "new", "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 16.8], "start": [4.0, 16.8], "end": [-4.0, 16.8], "clockwise": true, "id": "cap"}));
+    run(&mut s, "sketch.line", json!({"points": [[-4.0, 16.8], [4.0, 16.8]], "infer": false, "ids": ["dia"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Sketch x is world -Z, sketch y is world Y: the path's (u, v) is world (0, v, -u).
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [0.0, 0.0, -1.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 12.8], [6.0, 12.8]], "infer": false, "ids": ["leg"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [6.0, 16.8], "start": [6.0, 12.8], "end": [10.0, 16.8], "id": "bend"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({
+            "sketch": "Prof",
+            "path_sketch": "Path",
+            "path": ["leg", "bend"],
+            "operation": "cut",
+            "targets": ["B"],
+            "name": "Groove"
+        }),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Groove"], "axis": {"origin": [0.0, 16.8, 0.0], "dir": [0.0, 0.0, 1.0]}, "count": 2}));
+    let drilled = s.execute(
+        "solid.cylinder",
+        &json!({
+            "radius": radius,
+            "height": height - straight,
+            "base": [0.0, 15.9, -20.0],
+            "axis": "Z",
+            "operation": "cut",
+            "targets": ["B"]
+        }),
+    );
+    assert!(drilled.is_ok(), "hole tangent to the groove floor: {drilled:?}");
+    let m = measure(&s, "B");
+    assert!((m.volume - want).abs() < 1e-3, "volume {} vs {want}", m.volume);
+    assert_eq!(m.shells, 1, "shells {}", m.shells);
+    assert!(m.area.is_finite(), "area {}", m.area);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let again = measure(&reopened, "B");
+    assert!((again.volume - m.volume).abs() < 1e-9 * m.volume, "reopened volume {} vs {}", again.volume, m.volume);
+    assert!(again.area.is_finite(), "reopened area {}", again.area);
+    assert!((again.area - m.area).abs() < 1e-9 * m.area, "reopened area {} vs {}", again.area, m.area);
+}
+
+/// #26077: a stacking lip with a 0.5 mm arc swept round a 40x40 rounded-square block must keep
+/// exact analytic/low-span walls (no 162–240 control-point degree-2 splines on the pocket face's
+/// projected sketch) so later pocket extrudes and fillets stay fast.
+#[test]
+fn swept_lip_with_arc_keeps_exact_edges_and_fast_pocket_fillet() {
+    let mut s = Session::default();
+    let r = 4.0_f64;
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[r, 0.0], [40.0 - r, 0.0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40.0 - r, r], "start": [40.0 - r, 0.0], "end": [40.0, r]}));
+    run(&mut s, "sketch.line", json!({"points": [[40.0, r], [40.0, 40.0 - r]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40.0 - r, 40.0 - r], "start": [40.0, 40.0 - r], "end": [40.0 - r, 40.0]}));
+    run(&mut s, "sketch.line", json!({"points": [[40.0 - r, 40.0], [r, 40.0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [r, 40.0 - r], "start": [r, 40.0], "end": [0.0, 40.0 - r]}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 40.0 - r], [0.0, r]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [r, r], "start": [0.0, r], "end": [r, 0.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "profiles": [0], "operation": "new", "body_name": "Bin", "distance": "28 mm"}));
+
+    let a = [0.25, -28.0];
+    let b = [2.85, -28.0];
+    let c = [2.15, -28.7];
+    let d = [2.15, -30.5];
+    let e = [1.103_553_390_593_274_2, -31.546_446_609_406_708];
+    let f = [0.25, -31.192_893_218_813_445];
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [r, 0.0, 0.0], "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, -1.0]}, "name": "Lip"}));
+    run(&mut s, "sketch.line", json!({"points": [a, b, c, d, e]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.75, -31.192_893_218_813_435], "start": e, "end": f}));
+    run(&mut s, "sketch.line", json!({"points": [f, a]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Lip", "profiles": [0], "path_sketch": "P", "path": ["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "operation": "join", "targets": ["Bin"]}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"face": [20.0, 20.0, 28.0], "face_body": "Bin", "operation": "cut", "targets": ["Bin"], "distance": "21 mm", "direction": "negative", "name": "Pocket"}),
+    );
+
+    // Inspect the auto-projected face sketch (`Sketch1`) created by `Pocket`: no dense spline.
+    let pocket_sketch = s
+        .doc
+        .features
+        .iter()
+        .find_map(|feat| match &feat.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } if feat.name == "Sketch1" => Some(sketch),
+            _ => None,
+        })
+        .expect("Pocket's projected sketch");
+    let mut arcs = 0usize;
+    let mut lines = 0usize;
+    let mut splines = 0usize;
+    let mut max_spline_pts = 0usize;
+    for curve in &pocket_sketch.curves {
+        match &curve.kind {
+            solidcraft_sketch::CurveKind::Arc { .. } => arcs += 1,
+            solidcraft_sketch::CurveKind::Line { .. } => lines += 1,
+            solidcraft_sketch::CurveKind::Spline { pts, .. } => {
+                splines += 1;
+                max_spline_pts = max_spline_pts.max(pts.len());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lines, 12, "expected 12 straight lines on Pocket's projected face sketch");
+    assert_eq!(arcs, 12, "expected 12 exact arcs (no dense splines) on Pocket's projected face sketch");
+    assert_eq!(splines, 0, "expected zero splines on Pocket's projected face sketch (max_spline_pts={max_spline_pts})");
+
+    // Pocket floor fillets at both 10 mm and 2 mm now succeed cleanly on the exact geometry.
+    let before_vol = measure(&s, "Bin").volume;
+    run(&mut s, "solid.fillet", json!({"edges": [[20.0, 0.25, 7.0]], "radius": "10 mm", "body": "Bin"}));
+    let after_10 = measure(&s, "Bin");
+    assert_eq!(after_10.shells, 1);
+    assert!(after_10.volume > before_vol, "internal pocket floor fillet adds material: {} > {before_vol}", after_10.volume);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20.0, 0.25, 7.0]], "radius": "2 mm", "body": "Bin"}));
+    let after_2 = measure(&s, "Bin");
+    assert_eq!(after_2.shells, 1);
+    assert!(after_2.volume > before_vol, "internal pocket floor fillet adds material: {} > {before_vol}", after_2.volume);
 }

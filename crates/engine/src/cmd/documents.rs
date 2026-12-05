@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<DocumentListResult>)
-        .params("no parameters → documents: [{document_id, name, path, active, dirty}] of the open designs in tab order; active_document_id: the design every other command acts on. The command line and headless servers have one design; read-only"),
+        .params("no parameters → documents: [{document_id, name, path, active, dirty}] of the open designs in tab order; active_document_id: the design every other command acts on; start_page: true while the window's File / Start page covers the designs, so the active design is not on screen (document.activate with its id shows it). The command line and headless servers have one design and no Start page; read-only"),
     CommandSpec::new("document.activate", "Show Design", crate::checked!("document.activate", activate))
         .any_part()
         .icon("list")
@@ -34,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&ACTIVATE_CONTRACT)
         .output(output_schema_for::<DocumentActivateResult>)
-        .params("document_id: an open design's id, from document.list, document.revision or file.new with new_tab → document_id, name, path; shows that design's tab, and every command after this one acts on it. Never edits a design or opens a dialog; an id that no open design has is an error"),
+        .params("document_id: an open design's id, from document.list, document.revision or file.new with new_tab → document_id, name, path; shows that design's tab, closing the window's File / Start page when it covers the designs (also for the design already active), and every command after this one acts on it. Never edits a design or opens a dialog; an id that no open design has is an error"),
     CommandSpec::new("document.close", "Close design", crate::checked!("document.close", close))
         .any_part()
         .icon("close")
@@ -67,7 +67,15 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let DocumentListParams {} = parse(cmd, p)?;
     let document =
         OpenDocument { document_id: s.document_id.clone(), name: s.doc.name.clone(), path: s.path.clone(), active: true, dirty: s.is_dirty() };
-    reply(cmd, DocumentListResult { active_document_id: document.document_id.clone(), documents: vec![document], param_warnings: Vec::new() })
+    reply(
+        cmd,
+        DocumentListResult {
+            active_document_id: document.document_id.clone(),
+            documents: vec![document],
+            start_page: false,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -118,6 +126,7 @@ mod tests {
         let revision = s.execute("document.revision", &json!({})).unwrap();
         let listed = s.execute("document.list", &json!({})).unwrap();
         assert_eq!(listed["active_document_id"], revision["document_id"], "{listed}");
+        assert_eq!(listed["start_page"], false, "a host without a window has no Start page: {listed}");
         assert_eq!(
             listed["documents"],
             json!([{"document_id": revision["document_id"], "name": "Sheet 1", "path": null, "active": true, "dirty": false}])

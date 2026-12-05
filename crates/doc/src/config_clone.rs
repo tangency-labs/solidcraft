@@ -62,6 +62,7 @@ impl ConfigTable {
             let mapped = match column {
                 Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
                 Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
+                Column::SuppressJoint(_) => None,
                 Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
                 Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
                 Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
@@ -158,6 +159,7 @@ mod tests {
                 name: "Rule1".into(),
                 enabled: true,
                 length_unit: Some("mm".into()),
+                enforce_on_edit: false,
                 condition: RuleCondition::Suppression { feature: 3, value: false },
                 effect: RuleEffect::DriveParameter { parameter: "d1".into(), expression: "d2 * 2 + d1".into() },
             }],

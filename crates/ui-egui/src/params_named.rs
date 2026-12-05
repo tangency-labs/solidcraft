@@ -35,7 +35,7 @@ pub(super) struct State {
 }
 
 fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 fn view_id() -> egui::Id {
     egui::Id::unique("sc_parameters_view")
@@ -46,7 +46,7 @@ pub(super) fn remembered_view(ctx: &egui::Context) -> View {
 }
 
 pub(super) fn named(r: &Row) -> bool {
-    r.source == "user" || !auto_name(&r.name)
+    r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
 }
 
 fn auto_name(name: &str) -> bool {
@@ -125,11 +125,7 @@ pub(super) fn measure(sketch: &solidcraft_engine::sketch::Sketch, kind: &solidcr
         }
         _ => ("parameters.redesign.dimension", String::new()),
     };
-    if entities.is_empty() {
-        tr(label).to_owned()
-    } else {
-        solidcraft_ui_text::format("parameters.redesign.measure", &[("kind", tr(label)), ("entities", &entities)])
-    }
+    if entities.is_empty() { tr(label).to_owned() } else { tr!("parameters.redesign.measure", kind = tr(label), entities = &entities) }
 }
 
 pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
@@ -151,8 +147,8 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize]) -> Vec<
             .icon_only()
             .min_content_width(solidcraft_theme::Tokens::get().form_label_width * 1.5);
     }
-    all.push(ui_kit::GridColumn::new("used_by", tr("parameters.redesign.used_by"), 0.5, ui_kit::CellKind::Custom));
-    all.push(ui_kit::GridColumn::new("measures", tr("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
+    all.push(ui_kit::GridColumn::new("used_by", tr!("parameters.redesign.used_by"), 0.5, ui_kit::CellKind::Custom));
+    all.push(ui_kit::GridColumn::new("measures", tr!("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()
 }
 
@@ -199,17 +195,17 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     crate::scenario::publish_count("params:named:count", counts[0] as f64);
     crate::scenario::publish_count("params:dimensions:count", counts[1] as f64);
     if d.redesign.view == View::Dimensions {
-        ui_kit::text(ui, tr("parameters.redesign.dimensions_hint"), ui_kit::Text::Hint("dimensions_hint"));
+        ui_kit::text(ui, tr!("parameters.redesign.dimensions_hint"), ui_kit::Text::Hint("dimensions_hint"));
     } else if !d.redesign.nudge_dismissed {
         let candidates: Vec<_> = all.iter().filter(|r| !named(r) && r.reader_features > 1).map(|r| r.name.as_str()).take(2).collect();
         if !candidates.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                let text = solidcraft_ui_text::format("parameters.redesign.nudge", &[("names", &candidates.join(", "))]);
+                let text = tr!("parameters.redesign.nudge", names = &candidates.join(", "));
                 ui_kit::text(ui, &text, ui_kit::Text::Hint("naming_nudge"));
-                if ui_kit::button(ui, tr("parameters.redesign.review"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("parameters.redesign.review"), ui_kit::Button::Normal).clicked() {
                     d.redesign.view = View::Dimensions;
                 }
-                if ui_kit::button(ui, tr("parameters.redesign.dismiss"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("parameters.redesign.dismiss"), ui_kit::Button::Normal).clicked() {
                     d.redesign.nudge_dismissed = true;
                 }
             });
@@ -218,7 +214,7 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
 }
 
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
-    let labels = [tr("parameters.redesign.named"), tr("parameters.redesign.dimensions")];
+    let labels = [tr!("parameters.redesign.named"), tr!("parameters.redesign.dimensions")];
     ui.horizontal(|ui| {
         let t = solidcraft_theme::Tokens::get();
         ui.spacing_mut().item_spacing.x = t.space_6;
@@ -242,11 +238,11 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
         let actions_width = if icons_only { t.control_height * actions.len() as f32 } else { labelled_width };
         let page_width = natural_page_width.min((ui.available_width() - search_width - actions_width - gaps).max(t.space_24 * 3.0));
         let changed = ui.allocate_ui(egui::vec2(page_width, t.control_height + t.space_2), |ui| pages.show(ui, selected)).inner;
-        let more = ui_kit::compact_button(ui, "…", tr("parameters.redesign.actions"), true, false);
+        let more = ui_kit::compact_button(ui, "…", tr!("parameters.redesign.actions"), true, false);
         crate::scenario::publish_target("params:header:actions", more.rect);
         ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
             |ui| {
-                let ranges = ui_kit::checkbox(ui, tr("parameters.redesign.cell_ranges"), &mut d.redesign.ranges);
+                let ranges = ui_kit::checkbox(ui, tr!("parameters.redesign.cell_ranges"), &mut d.redesign.ranges);
                 crate::scenario::publish_target("params:cell_ranges", ranges.rect);
                 if ranges.changed() {
                     d.forget_grids(ui.ctx());
@@ -362,14 +358,14 @@ pub(super) fn follow_selection(app: &SolveApp, d: &mut ParamsDialog, sections: &
 pub(super) fn validate_name(app: &SolveApp, old: &str, new: &str, promoting: bool) -> Result<(), String> {
     let new = new.trim();
     if solidcraft_engine::doc::Document::param_name_problem(new).is_some() || (promoting && auto_name(new)) {
-        return Err(tr("parameters.redesign.invalid_name").to_owned());
+        return Err(tr!("parameters.redesign.invalid_name").to_owned());
     }
     let taken = app.session.doc.param(new).is_some()
         || app.session.doc.text_param(new).is_some()
         || app.session.doc.is_driven_param(new)
         || app.session.doc.features.iter().any(|f| f.param_names.iter().any(|n| n == new));
     if new != old && taken {
-        return Err(solidcraft_ui_text::format("parameters.redesign.taken_name", &[("name", new)]));
+        return Err(tr!("parameters.redesign.taken_name", name = new));
     }
     Ok(())
 }
@@ -389,7 +385,7 @@ pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::
     let response = ui_kit::cell_editor(ui, id, text, "Name", problem.is_some());
     if !named(r) && response.has_focus() {
         let suggestions = suggestions(r);
-        let kind = tr("parameters.redesign.suggestions");
+        let kind = tr!("parameters.redesign.suggestions");
         let color = solidcraft_theme::Tokens::get().form_ink;
         let options: Vec<_> = suggestions.iter().map(|text| ui_kit::PopupOption { text, detail: "", kind, color }).collect();
         if let Some(index) = ui_kit::popup_list(
@@ -398,7 +394,7 @@ pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::
             response.rect,
             None,
             &options,
-            problem.as_deref().unwrap_or(tr("parameters.redesign.name_hint")),
+            problem.as_deref().unwrap_or(tr!("parameters.redesign.name_hint")),
         ) && let Some(suggestion) = suggestions.get(index)
         {
             *text = suggestion.clone();
@@ -438,7 +434,8 @@ pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str
     d.redesign.selected.insert(new.to_owned());
     d.redesign.naming = None;
     d.redesign.view = View::Named;
-    d.redesign.toast = Some((app.session.revision, solidcraft_ui_text::format("parameters.redesign.promoted", &[("old", old), ("name", new)])));
+    let old = if is_unnamed_key(old) { tr!("parameters.redesign.unnamed_driven") } else { old };
+    d.redesign.toast = Some((app.session.revision, tr!("parameters.redesign.promoted", old = old, name = new)));
 }
 
 /// The feature a reader stands for: the feature itself (`Feature:<name>`), or the feature or sketch
@@ -499,7 +496,7 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
 /// uses the list cannot select are named under Other uses (#20879).
 pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) -> egui::Response {
     let response = ui_kit::text(ui, &r.readers.len().to_string(), ui_kit::Text::Cell).interact(egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr("parameters.redesign.used_by")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("parameters.redesign.used_by")));
     let key = response.id.with(("readers", app.session.revision));
     if response.clicked()
         && let Ok(users) = app.session.execute("parameters.users", &json!({"name":r.name}))
@@ -511,18 +508,14 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         return response;
     }
     let users = ui.ctx().data(|data| data.get_temp::<Value>(key)).unwrap_or_default();
-    let title = solidcraft_ui_text::format("parameters.redesign.used_title", &[("name", &r.name), ("count", &r.readers.len().to_string())]);
+    let title = tr!("parameters.redesign.used_title", name = &r.name, count = &r.readers.len().to_string());
     let mut items = vec![ui_kit::Item::heading(&title)];
     for (index, reader) in r.readers.iter().enumerate() {
         let label = reader.strip_prefix("Feature:").unwrap_or(reader);
         let detail =
             users.get("users").and_then(Value::as_array).into_iter().flatten().find(|user| user.get("name").and_then(Value::as_str) == Some(label));
         let detail = detail.and_then(|user| user.get("input").or_else(|| user.get("constraint"))).and_then(Value::as_str).unwrap_or_default();
-        let shown = if detail.is_empty() {
-            label.to_owned()
-        } else {
-            solidcraft_ui_text::format("parameters.redesign.reader_detail", &[("name", label), ("detail", detail)])
-        };
+        let shown = if detail.is_empty() { label.to_owned() } else { tr!("parameters.redesign.reader_detail", name = label, detail = detail) };
         let mut item = ui_kit::Item::action(&format!("reader:{index}"), &shown, "");
         item.aliases.push(format!("param:reader:{}:{reader}", r.name));
         items.push(item);
@@ -540,11 +533,11 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     }
     let others = other_uses(&users);
     if !others.is_empty() {
-        items.push(ui_kit::Item::heading(tr("parameters.redesign.other_uses")));
+        items.push(ui_kit::Item::heading(tr!("parameters.redesign.other_uses")));
         items.extend(others.iter().map(|other| ui_kit::Item::heading(other)));
     }
     if r.readers.is_empty() && others.is_empty() {
-        items.push(ui_kit::Item::heading(tr("parameters.redesign.no_readers")));
+        items.push(ui_kit::Item::heading(tr!("parameters.redesign.no_readers")));
     }
     let picked = {
         // User names and already resolved captions must remain literal.
@@ -572,26 +565,26 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     if !named(r) {
         return ui
             .horizontal(|ui| {
-                let response = ui_kit::button(ui, tr("parameters.redesign.name_it"), ui_kit::Button::Normal);
+                let response = ui_kit::button(ui, tr!("parameters.redesign.name_it"), ui_kit::Button::Normal);
                 crate::scenario::publish_handle(&format!("param:name_it:{}", r.name), response.rect.center());
                 if response.clicked() {
                     d.redesign.start_name(r, false);
                 }
-                if ui_kit::icon_label_button(ui, "", "select", true, false).backing_on_hover_text(tr("parameters.redesign.show_model")).clicked() {
+                if ui_kit::icon_label_button(ui, "", "select", true, false).backing_on_hover_text(tr!("parameters.redesign.show_model")).clicked() {
                     show_feature(app, &r.group);
                 }
                 response
             })
             .inner;
     }
-    let response = ui_kit::compact_button(ui, "…", tr("parameters.redesign.actions"), true, false);
+    let response = ui_kit::compact_button(ui, "…", tr!("parameters.redesign.actions"), true, false);
     crate::scenario::publish_handle(&format!("param:menu:{}", r.name), response.rect.center());
     let mut items = Vec::new();
     if !r.group.is_empty() {
-        items.push(ui_kit::Item::action("show_model", tr("parameters.redesign.show_model"), "select"));
+        items.push(ui_kit::Item::action("show_model", tr!("parameters.redesign.show_model"), "select"));
     }
     if r.source != "user" {
-        items.push(ui_kit::Item::action("demote", tr("parameters.redesign.demote"), "rename"));
+        items.push(ui_kit::Item::action("demote", tr!("parameters.redesign.demote"), "rename"));
     } else {
         items.push(ui_kit::Item::action("delete", solidcraft_ui_text::tr_label("Delete"), "delete"));
         let users = members.iter().copied().filter(|row| row.source == "user").collect::<Vec<_>>();
@@ -676,9 +669,9 @@ fn free_dimension(all: &[Row]) -> Option<String> {
 
 pub(super) fn demote(app: &mut SolveApp, d: &mut ParamsDialog, r: &Row, all: &[Row]) -> Result<(), String> {
     if r.source == "user" {
-        return Err(tr("parameters.redesign.user_demote").to_owned());
+        return Err(tr!("parameters.redesign.user_demote").to_owned());
     }
-    let new = free_dimension(all).ok_or_else(|| tr("parameters.redesign.invalid_name").to_owned())?;
+    let new = free_dimension(all).ok_or_else(|| tr!("parameters.redesign.invalid_name").to_owned())?;
     run_as_one(
         app,
         &[("parameters.favorite", json!({"name":r.name,"favorite":false})), ("parameters.rename", json!({"name":r.name,"new_name":new}))],
@@ -696,11 +689,11 @@ pub(super) fn confirm_demote(app: &mut SolveApp, ctx: &egui::Context, d: &mut Pa
         d.redesign.demote = None;
         return;
     };
-    let title = tr("parameters.redesign.demote");
+    let title = tr!("parameters.redesign.demote");
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_parameter_demote"), "rename", title)
-        .actions(title, tr("parameters.redesign.keep_name"), None)
+        .actions(title, tr!("parameters.redesign.keep_name"), None)
         .show(ctx, true, |ui| {
-            let text = solidcraft_ui_text::format("parameters.redesign.demote_detail", &[("name", &name), ("readers", &r.readers.join(", "))]);
+            let text = tr!("parameters.redesign.demote_detail", name = &name, readers = &r.readers.join(", "));
             ui_kit::text(ui, &text, ui_kit::Text::Hint("demote_readers"));
         });
     if action == ui_kit::Action::Ok {
@@ -772,14 +765,14 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     if selected.len() < 2 {
         return;
     }
-    let label = solidcraft_ui_text::format("parameters.redesign.selected_count", &[("count", &selected.len().to_string())]);
+    let label = tr!("parameters.redesign.selected_count", count = &selected.len().to_string());
     let named = selected.iter().all(|r| named(r));
-    let bar = ui_kit::SelectionBar { id: "params:bulk", label: &label, clear_label: tr("parameters.redesign.clear_selection") }.show(
+    let bar = ui_kit::SelectionBar { id: "params:bulk", label: &label, clear_label: tr!("parameters.redesign.clear_selection") }.show(
         ui,
         &[
-            ui_kit::SelectionAction { label: tr("parameters.redesign.pin"), icon: "star", enabled: named },
-            ui_kit::SelectionAction { label: tr("parameters.redesign.unpin"), icon: "star", enabled: named },
-            ui_kit::SelectionAction { label: tr("parameters.redesign.copy"), icon: "copy", enabled: true },
+            ui_kit::SelectionAction { label: tr!("parameters.redesign.pin"), icon: "star", enabled: named },
+            ui_kit::SelectionAction { label: tr!("parameters.redesign.unpin"), icon: "star", enabled: named },
+            ui_kit::SelectionAction { label: tr!("parameters.redesign.copy"), icon: "copy", enabled: true },
             ui_kit::SelectionAction {
                 label: solidcraft_ui_text::tr_label("Delete"),
                 icon: "delete",
@@ -808,16 +801,17 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
 
 fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, selected: &[&Row]) {
     let id = ui.make_persistent_id("name_prefix");
-    let field = ui_kit::cell_editor(ui, id, &mut d.redesign.prefix, tr("parameters.redesign.prefix"), false);
+    let field = ui_kit::cell_editor(ui, id, &mut d.redesign.prefix, tr!("parameters.redesign.prefix"), false);
     crate::scenario::publish_target("params:name_prefix", field.rect);
-    let apply = ui_kit::button(ui, tr("parameters.redesign.prefix"), ui_kit::Button::Enabled(!d.redesign.prefix.is_empty()));
+    let apply = ui_kit::button(ui, tr!("parameters.redesign.prefix"), ui_kit::Button::Enabled(!d.redesign.prefix.is_empty()));
     crate::scenario::publish_target("params:apply_prefix", apply.rect);
     if apply.clicked() {
         if d.redesign.prefix.len() > 64 {
-            d.error = Some(tr("parameters.redesign.invalid_name").to_owned());
+            d.error = Some(tr!("parameters.redesign.invalid_name").to_owned());
             return;
         }
-        let targets: Vec<_> = selected.iter().map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
+        let targets: Vec<_> =
+            selected.iter().filter(|r| r.unnamed.is_none()).map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
         let validation = targets.iter().try_for_each(|(old, new)| validate_name(app, old, new, false));
         d.error = validation.err();
         if d.error.is_none() {
@@ -842,13 +836,12 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
             _ => "parameters.redesign.no_matches",
         };
         ui_kit::text(ui, tr(key), ui_kit::Text::Hint("empty_parameters"));
-        if d.redesign.view == View::Named && ui_kit::button(ui, tr("parameters.redesign.browse"), ui_kit::Button::Normal).clicked() {
+        if d.redesign.view == View::Named && ui_kit::button(ui, tr!("parameters.redesign.browse"), ui_kit::Button::Normal).clicked() {
             d.redesign.view = View::Dimensions;
         }
     }
     for r in all.iter().filter(|r| r.error.is_some()) {
-        let message =
-            solidcraft_ui_text::format("parameters.redesign.row_error", &[("name", &r.name), ("error", r.error.as_deref().unwrap_or_default())]);
+        let message = tr!("parameters.redesign.row_error", name = &r.name, error = r.error.as_deref().unwrap_or_default());
         ui_kit::text(ui, &message, ui_kit::Text::Error(&r.name));
     }
     // Stored errors disable OK. A held batch must still be able to repair a cycle together.
@@ -873,7 +866,7 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
         }
     }
     if d.redesign.view == View::Named {
-        let toggle = ui_kit::button(ui, tr("parameters.redesign.compact"), ui_kit::Button::Normal);
+        let toggle = ui_kit::button(ui, tr!("parameters.redesign.compact"), ui_kit::Button::Normal);
         crate::scenario::publish_target("params:key:toggle", toggle.rect);
         if toggle.clicked() {
             d.redesign.compact = if d.redesign.compact.is_some() {
@@ -893,13 +886,13 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
     for r in all.iter().filter(|r| named(r) && r.favorite) {
         ui.push_id(("key_field", &r.name), |ui| {
             let changed = !r.read_only && originals.get(&r.name).is_some_and(|original| d.editing.get(&r.name).unwrap_or(&r.expression) != original);
-            let label = if changed { solidcraft_ui_text::format("parameters.redesign.changed_key", &[("name", &r.name)]) } else { r.name.clone() };
+            let label = if changed { tr!("parameters.redesign.changed_key", name = &r.name) } else { r.name.clone() };
             ui_kit::text(ui, &label, ui_kit::Text::MonoCell);
             ui_kit::text(ui, &r.comment, ui_kit::Text::Hint("key_comment"));
             if r.read_only {
                 let shown = show_value(r);
-                let response = ui_kit::text(ui, &shown, ui_kit::Text::Value(&format!("key_value:{}", r.name), r.error.is_some()))
-                    .backing_on_hover_text(&r.expression);
+                let tip = if r.expression.is_empty() || r.expression == shown { shown.clone() } else { format!("{shown}\n{}", r.expression) };
+                let response = ui_kit::value_cell_with_tooltip(ui, &shown, &format!("key_value:{}", r.name), r.error.is_some(), &tip);
                 crate::scenario::publish_target(&format!("params:key:{}", r.name), response.rect);
                 return;
             }

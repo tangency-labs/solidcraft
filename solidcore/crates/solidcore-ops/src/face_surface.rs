@@ -232,7 +232,7 @@ impl FaceSurface {
                                 minor: t.minor,
                             },
                             None => Exact::Blend {
-                                bound: made.surface.procedural_blend().map_or(0.0, |b| b.bound()),
+                                bound: made.surface.certified_bound(),
                             },
                         }
                     }
@@ -294,6 +294,23 @@ impl FaceSurface {
         let p = solidcore::Vec3::new(p[0], p[1], p[2]);
         run("face_surface::closest_point", |k| {
             fe::nearest(k, &self.face, p, guess).map(|n| Closest {
+                uv: n.uv,
+                point: triple(n.point),
+                distance: n.distance,
+            })
+        })
+    }
+
+    /// The point of the face's surface nearest `p`, searched from the middle of the face's
+    /// parameter box (the kernel's seed): [`Self::closest_point`] without a guess.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::closest_point`].
+    pub fn closest_point_from_middle(&self, p: [f64; 3]) -> Result<Closest> {
+        let p = solidcore::Vec3::new(p[0], p[1], p[2]);
+        run("face_surface::closest_point_from_middle", |k| {
+            fe::nearest_from_middle(k, &self.face, p).map(|n| Closest {
                 uv: n.uv,
                 point: triple(n.point),
                 distance: n.distance,
@@ -423,4 +440,46 @@ pub fn same_surface(
     );
     solidcore::query::same_surface::same_surface(&a.kernel(), &b.kernel(), tol, &region)
         .map_err(crate::error::status)
+}
+
+/// Whether two revolved face surfaces (`PlacedRevolution` or `RationalSpline` recognised as a
+/// revolution, adjusting outward-normal parity when recognition reverses the natural normal) lie
+/// on the same surface of revolution with the same outward side (`a_out`, `b_out`) within `tol`
+/// (`solidcore::query::same_surface::same_revolution`).
+///
+/// # Errors
+///
+/// [`Error::Argument`] if either surface cannot convert; [`Error::Refused`] for a negative or
+/// non-finite tolerance.
+pub fn same_revolution(
+    a: &Surface,
+    a_out: bool,
+    b: &Surface,
+    b_out: bool,
+    tol: f64,
+) -> Result<bool> {
+    let a = solidcore_convert::surface(a).map_err(|_| Error::Argument)?;
+    let b = solidcore_convert::surface(b).map_err(|_| Error::Argument)?;
+    solidcore::query::same_surface::same_revolution(&a, a_out, &b, b_out, tol)
+        .map_err(crate::error::status)
+}
+
+/// The analytic surface `found` (a plane, cylinder, cone, sphere or torus a reader recognised in a
+/// face's NURBS) rebuilt on `form`, that NURBS as written, so a written face reads back to the same
+/// numbers (#24663): the kernel's `AnalyticSupport::build`, which proves that `form` lies on `found`
+/// and evaluates as it at its own parameters, keeps `found`'s placement, radii and semi-angle, and
+/// takes `form` as its NURB. `None` where `found` has no analytic support.
+///
+/// # Errors
+/// The kernel's: `form` off `found` or not its parametrisation, those of the recognisers and
+/// evaluations, a cancellation.
+pub fn analytic_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    match solidcore::surface::implicit::AnalyticSupport::of(found) {
+        Some(support) => support.build(k, form).map(Some),
+        None => Ok(None),
+    }
 }

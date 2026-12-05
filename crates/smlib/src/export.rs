@@ -639,6 +639,14 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
         if o < 2 || n < o {
             return Err(invalid("UV trim order"));
         }
+        if n > long_spline::MAX_POINTS {
+            // Longer than the record holds: the trim is left to be computed from its edge on the
+            // face's surface (as an analytic face's is), which the export then checks against it.
+            cv += n;
+            kn += n + o;
+            out.push(None);
+            continue;
+        }
         let pts = cvs.get(2 * cv..2 * (cv + n)).ok_or_else(|| invalid("UV trim points"))?;
         let k = knots.get(kn..kn + n + o).ok_or_else(|| invalid("UV trim knots"))?.to_vec();
         let w = match weights {
@@ -662,7 +670,7 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
 
 /// A trim along its edge, its parameter moved onto the edge record's ([`TrimMap`]): one whose
 /// edgeuse runs against the edge (`same` false) reversed exactly (points reversed, knots
-/// t ↦ a + b − t on its domain [a, b], whose ends swap exactly), then the knots mapped. SMLib
+/// t ↦ −t, the inverse of how the arrays reverse it), then the knots mapped. SMLib
 /// keeps a trim on its edge's interval; where the ends differ by the rounding of SMLib's own or
 /// this remap (10⁻⁹ of the interval's magnitude, no floor: a micro edge on knots spanning 10⁻⁷
 /// lies on [0, 6e-12]), or by more but at one point of the edge within its tolerance (`on_edge`:
@@ -682,22 +690,10 @@ fn mapped(
         if same {
             return (knots.to_vec(), points.to_vec());
         }
-        // About the domain [a, b], whose ends swap exactly (as SMLib's `reverse_knots` swaps
-        // them): (a + b) − b is a only to the precision of b, so a start at 4.3e-12 on a domain
-        // ending at 3e-4 came back 1e-20 lower, off the edge's curve where it starts on the
-        // curve's first knot, and the whole solid was refused.
-        let degree = knots.len().saturating_sub(points.len() + 1);
-        let (a, b) = (knots.get(degree).copied().unwrap_or(0.0), knots.get(points.len()).copied().unwrap_or(0.0));
-        let reversed = |t: f64| {
-            if t == a {
-                b
-            } else if t == b {
-                a
-            } else {
-                a + b - t
-            }
-        };
-        (knots.iter().rev().map(|t| reversed(*t)).collect(), points.iter().rev().cloned().collect())
+        // By negation, exact: about the domain [a, b] (a + b − t) moved interior knots by an ulp
+        // and, unless its ends were kept apart, a start at 4.3e-12 on a domain ending at 3e-4
+        // came back 1e-20 lower, off the edge's curve, and the whole solid was refused.
+        (knots.iter().rev().map(|t| -t).collect(), points.iter().rev().cloned().collect())
     }
     // The knots mapped, and the points with them: a knot within the slack of an end of the edge's
     // interval, inside or past it, is that end, and the end spans that leaves without length are
@@ -813,7 +809,8 @@ fn mapped(
 /// parameters, evenly spaced, the face's `surface` at the trim's point is the edge `curve`'s point
 /// at the same parameter, within `reach` (the edge's tolerance). False where any of them cannot be
 /// evaluated.
-fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: &b::Curve, [t0, t1]: [f64; 2], reach: f64) -> bool {
+fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&solidcore_ops::pcurve::EdgePointEval>, [t0, t1]: [f64; 2], reach: f64) -> bool {
+    let Some(curve) = curve else { return false };
     const STEPS: u8 = 5;
     let ts: Vec<f64> = (0..=STEPS).map(|i| if i == STEPS { t1 } else { t0 + (t1 - t0) * f64::from(i) / f64::from(STEPS) }).collect();
     let Some(uvs) = ts.iter().map(|t| solidcore_ops::pcurve::eval(trim, *t)).collect::<Option<Vec<_>>>() else {
@@ -822,7 +819,7 @@ fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: &b::Curve, [t0, t1]
     let Some(on_face) = solidcore_ops::pcurve::surface_points(surface, &uvs) else {
         return false;
     };
-    ts.iter().zip(&on_face).all(|(t, p)| match point3(curve, *t) {
+    ts.iter().zip(&on_face).all(|(t, p)| match curve.point(*t) {
         Some(q) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
         None => false,
     })
@@ -887,6 +884,9 @@ struct Edge {
     reversed: bool,
     /// How SMLib's UV trims of this edge map onto the record's parameter.
     trim_map: TrimMap,
+    /// How far the curve was moved to bring it within the record's size limit, proved by
+    /// [`long_spline`]: added to the edge's tolerance.
+    grown: f64,
 }
 
 /// The schema 4 B-rep of SMLib's flat arrays: mapped, renumbered canonically and validated.
@@ -967,7 +967,16 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         let start = index(idx(at(flat.i(EDGE_VERTICES), 2 * e, "edge vertices")?, n_vertices, "edge vertex")?)?;
         let end = index(idx(at(flat.i(EDGE_VERTICES), 2 * e + 1, "edge vertices")?, n_vertices, "edge vertex")?)?;
         let reversed = a > z;
+        // A trace with more control points than the record holds is reduced by knot removal, to
+        // within half the edge's tolerance, which its tolerance then grows by. Its ends, at the
+        // edge's interval, are kept where they are.
+        // Half is a chosen share, not a derived bound: the edge's tolerance (`reach`) is grown by the
+        // proved deviation (`grown`, at most `reach / 2`), so it ends at most 1.5 times what SMLib
+        // reported and the reduction can never double it.
+        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
+        let long_spline::Reduced { curve, nurbs, bound: grown } = long_spline::within_cap(curve, nurbs, [a, z], reach / 2.0)?;
         edges.push(Edge {
+            grown,
             curve,
             nurbs,
             interval: if reversed { [z, a] } else { [a, z] },
@@ -1019,12 +1028,14 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                     (true, Some(map), Some(trim)) => {
                         // The edge's points at two of its parameters lie within its tolerance.
                         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
-                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
-                        let on_edge = |s: f64, t: f64| match (point3(curve, s), point3(curve, t)) {
-                            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+                        // The curve is the reduced one: within the edge's tolerance grown by the reduction.
+                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance) + edge.grown;
+                        let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
+                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
+                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
                             _ => false,
                         };
-                        let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, curve, edge.interval, reach);
+                        let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);
                         Some(mapped(trim, same, map, edge.interval, &on_edge, &carried_along_edge)?)
                     }
                     _ => None,
@@ -1516,7 +1527,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             curve: edge.curve.clone(),
             interval: edge.interval,
             vertices,
-            tolerance: tolerances.edge(source),
+            tolerance: tolerances.edge(source) + edge.grown,
             uses,
         });
     }
@@ -1597,24 +1608,31 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             .collect()
     };
     let edge_new = placed_edges(&edge_new)?;
-    // SMLib's edges split where solids touch: every piece, with the faces it bounds.
+    // SMLib's edges split where solids touch: every piece, with the faces it bounds. How many
+    // pieces each edge became, counted once rather than by a search of every edge for each.
+    let mut copies: HashMap<usize, usize> = HashMap::new();
+    for &s in &edge_source {
+        *copies.entry(s).or_default() += 1;
+    }
     let mut pieces = Vec::new();
     for (e, &canonical) in edge_new.iter().enumerate() {
         if canonical == usize::MAX {
             continue;
         }
         let edge = edge_source.get(e).copied().ok_or_else(|| invalid("edge"))?;
-        if edge_source.iter().filter(|s| **s == edge).count() > 1 {
+        if copies.get(&edge).is_some_and(|n| *n > 1) {
             let record = brep.edges.get(canonical).ok_or_else(|| invalid("edge"))?;
             let faces: std::collections::BTreeSet<usize> = record.uses.iter().map(|u| u.face as usize).collect();
             pieces.push(Piece { edge, canonical, faces: faces.into_iter().collect() });
         }
     }
     pieces.sort_by_key(|p| (p.edge, p.canonical));
+    // Each split edge's first piece, as the sorted list has it (later ones collected first).
+    let first: HashMap<usize, usize> = pieces.iter().rev().map(|p| (p.edge, p.canonical)).collect();
     let mut edges_out = Vec::with_capacity(n_edges);
     for e in 0..n_edges {
-        let canonical_edge = match pieces.iter().find(|p| p.edge == e) {
-            Some(p) => p.canonical,
+        let canonical_edge = match first.get(&e) {
+            Some(&canonical) => canonical,
             None => match edge_new.get(e).copied() {
                 Some(idx) => idx,
                 None => return Err(invalid("edge")),
@@ -1906,7 +1924,7 @@ fn pcurves<'a>(
 fn outer_pcurves(face: &Face, outer: &[(u32, bool)], edges: &[Edge], tolerance: f64) -> Res<Vec<b::Curve2>> {
     let geometry = |e: u32| {
         let edge = edges.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance })
+        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: tolerance + edge.grown })
     };
     let given = face.given.first().map(std::slice::from_ref).unwrap_or(&[]);
     let curves = pcurves(face.nurbs.as_ref().unwrap_or(&face.surface), face.domain, &[Loop::Edges(outer.to_vec())], given, geometry, tolerance)?;
@@ -1932,7 +1950,15 @@ fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
     for (pc, &(e, forward)) in curves.iter().zip(outer) {
         let edge = edges.get(e as usize).ok_or_else(|| invalid("edge"))?;
         let [a, z] = edge.interval;
-        let mut run: Vec<[f64; 2]> = (0..=32).filter_map(|i| point2(pc, a + (z - a) * f64::from(i) / 32.0)).collect();
+        let (knots, count) = match pc {
+            b::Curve2::Spline { knots, points } => (knots, points.len()),
+            b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
+        };
+        let Some(degree) = knots.len().checked_sub(count + 1) else { continue };
+        let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(count)) else { continue };
+        let mut run: Vec<[f64; 2]> = (0..=32)
+            .filter_map(|i| solidcore_ops::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
+            .collect();
         if !forward {
             run.reverse();
         }
@@ -1940,91 +1966,6 @@ fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
     }
     let n = pts.len();
     Ok(0.5 * (0..n).filter_map(|k| Some((pts.get(k)?, pts.get((k + 1) % n)?))).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum::<f64>())
-}
-
-/// An edge curve's point at `t` within its domain: a line's, or a spline's (de Boor on the
-/// homogeneous coefficients); none for other kinds, or outside the domain.
-fn point3(c: &b::Curve, t: f64) -> Option<[f64; 3]> {
-    // the homogeneous control point `i`, read in place: a copy of all of them per point was
-    // most of an export's cost on a long curve
-    let (knots, n, at): (&[f64], usize, &dyn Fn(usize) -> Option<[f64; 4]>) = match c {
-        b::Curve::Line { start, end } => return Some([0, 1, 2].map(|k| start[k] + t * (end[k] - start[k]))),
-        b::Curve::Spline { knots, points } => (knots, points.len(), &|i| points.get(i).map(|p| [p[0], p[1], p[2], 1.0])),
-        b::Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.len(), &|i| homogeneous.get(i).copied()),
-        _ => return None,
-    };
-    let p = knots.len().checked_sub(n + 1)?;
-    if !(*knots.get(p)? <= t && t <= *knots.get(n)?) {
-        return None;
-    }
-    let mut s = p;
-    while s + 1 < n && *knots.get(s + 1)? <= t {
-        s += 1;
-    }
-    // de Boor's points, on the stack for the degrees records hold
-    let mut stack = [[0.0; 4]; 16];
-    let mut heap: Vec<[f64; 4]>;
-    let d: &mut [[f64; 4]] = if p < stack.len() {
-        let d = stack.get_mut(..=p)?;
-        for (j, x) in d.iter_mut().enumerate() {
-            *x = at(s + j - p)?;
-        }
-        d
-    } else {
-        heap = (0..=p).map(|j| at(s + j - p)).collect::<Option<Vec<_>>>()?;
-        &mut heap
-    };
-    for r in 1..=p {
-        for j in (r..=p).rev() {
-            let i = s + j - p;
-            let den = knots.get(i + p + 1 - r)? - knots.get(i)?;
-            let a = if den == 0.0 { 0.0 } else { (t - knots.get(i)?) / den };
-            let (lo, hi) = (*d.get(j - 1)?, *d.get(j)?);
-            *d.get_mut(j)? = [0, 1, 2, 3].map(|c| (1.0 - a) * lo[c] + a * hi[c]);
-        }
-    }
-    let q = d.get(p)?;
-    (q[3] != 0.0).then(|| [q[0] / q[3], q[1] / q[3], q[2] / q[3]])
-}
-
-/// A pcurve's point at `t` (de Boor on the homogeneous coefficients).
-#[cfg(test)]
-fn point2(c: &b::Curve2, t: f64) -> Option<[f64; 2]> {
-    // the homogeneous control point `i`, read in place (see [`point3`])
-    let (knots, n, at): (&[f64], usize, &dyn Fn(usize) -> Option<[f64; 3]>) = match c {
-        b::Curve2::Spline { knots, points } => (knots, points.len(), &|i| points.get(i).map(|p| [p[0], p[1], 1.0])),
-        b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len(), &|i| homogeneous.get(i).copied()),
-    };
-    let p = knots.len().checked_sub(n + 1)?;
-    let t = t.clamp(*knots.get(p)?, *knots.get(n)?);
-    let mut s = p;
-    while s + 1 < n && *knots.get(s + 1)? <= t {
-        s += 1;
-    }
-    // de Boor's points, on the stack for the degrees records hold
-    let mut stack = [[0.0; 3]; 16];
-    let mut heap: Vec<[f64; 3]>;
-    let d: &mut [[f64; 3]] = if p < stack.len() {
-        let d = stack.get_mut(..=p)?;
-        for (j, x) in d.iter_mut().enumerate() {
-            *x = at(s + j - p)?;
-        }
-        d
-    } else {
-        heap = (0..=p).map(|j| at(s + j - p)).collect::<Option<Vec<_>>>()?;
-        &mut heap
-    };
-    for r in 1..=p {
-        for j in (r..=p).rev() {
-            let i = s + j - p;
-            let den = knots.get(i + p + 1 - r)? - knots.get(i)?;
-            let a = if den == 0.0 { 0.0 } else { (t - knots.get(i)?) / den };
-            let (lo, hi) = (*d.get(j - 1)?, *d.get(j)?);
-            *d.get_mut(j)? = [0, 1, 2].map(|c| (1.0 - a) * lo[c] + a * hi[c]);
-        }
-    }
-    let q = d.get(p)?;
-    (q[2] != 0.0).then(|| [q[0] / q[2], q[1] / q[2]])
 }
 
 /// Moves each loop's pcurves by whole periods so the loop's middle is nearest the domain's.
@@ -2073,6 +2014,8 @@ fn shift(c: &mut b::Curve2, d: usize, by: f64) {
         }),
     }
 }
+
+mod long_spline;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,10 @@
+{
+  "en": { "cmd.motion_load_case": "Part Load Case" },
+  "ar": { "cmd.motion_load_case": "حالة حمل الجزء" },
+  "he": { "cmd.motion_load_case": "מקרה עומס לחלק" },
+  "ja": { "cmd.motion_load_case": "部品の荷重ケース" },
+  "vi": { "cmd.motion_load_case": "Trường hợp tải của chi tiết" },
+  "zh": { "cmd.motion_load_case": "零件载荷工况" },
+  "de": { "cmd.motion_load_case": "Lastfall des Bauteils" },
+  "ko": { "cmd.motion_load_case": "부품 하중 케이스" }
+}
