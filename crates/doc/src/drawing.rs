@@ -559,10 +559,13 @@ impl Drawing {
     pub fn drafting_profile(&self) -> &DraftingProfile {
         self.drafting_profile.as_ref().unwrap_or_else(|| {
             use solidcraft_geom::gdt::Standard;
-            let [default, _, asme] = DraftingProfile::built_ins();
+            let [point, iso, asme] = DraftingProfile::built_ins();
             match self.gdt_standard_in_use() {
                 Standard::AsmeY14_5_2018 => asme,
-                Standard::Iso1101_2017Iso5459_2024 => default,
+                // ISO 129-1:2018 4.1.1. A first-angle ISO sheet or an explicit ISO standard
+                // uses its decimal comma. The built-in third-angle templates use decimal points.
+                Standard::Iso1101_2017Iso5459_2024 if self.gdt_standard.is_some() || self.projection == Projection::First => iso,
+                Standard::Iso1101_2017Iso5459_2024 => point,
             }
         })
     }
