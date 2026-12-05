@@ -15,6 +15,27 @@ mod planar_sources;
 #[path = "shell_groups.rs"]
 pub(crate) mod shell_groups;
 
+struct TrimmedFace<'a, 'kernel>(&'a mut solidcore_ops::measure::TrimmedFace<'kernel>);
+
+impl solidcraft_kernel_api::TrimmedFace for TrimmedFace<'_, '_> {
+    fn uv_bounds(&self) -> [[f64; 2]; 2] {
+        self.0.uv_bounds()
+    }
+
+    fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>> {
+        self.0.v_spans(u)
+    }
+
+    fn sample(&self, uv: [f64; 2]) -> Option<solidcraft_kernel_api::FaceSurfaceSample> {
+        let sample = self.0.sample(uv)?;
+        Some(solidcraft_kernel_api::FaceSurfaceSample { point: sample.point, normal: sample.normal, jacobian: sample.jacobian })
+    }
+
+    fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>> {
+        self.0.boundary_samples(samples_per_curve)
+    }
+}
+
 /// A body's record ([`Body::record`]): its own, or another body's record moved by a rigid motion,
 /// moved the first time it is read ([`crate::ops::transform_matrix`]). A part placed many times
 /// keeps one record until a placement's own geometry is needed (an operation on it, a measure,
@@ -1710,24 +1731,25 @@ impl Body {
     }
 
     /// This body as the rounds of `edges` (each an edge of `before`, in its edge order, with its
-    /// radius) made it from `before` ([`crate::blend_corner::Rounds`]).
-    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>) -> Self {
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges }));
+    /// radius), turning at sharp side edges as `turn` says, made it from `before`
+    /// ([`crate::blend_corner::Rounds`]).
+    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
         self
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
-    /// on, and each edge they rounded (its index in that body's edge order) with its radius. A
-    /// later round at a corner where they meet blends them again with it, so a saved model
-    /// keeps this with the body ([`Body::with_rounds_of`]).
-    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)])> {
-        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice()))
+    /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
+    /// they turn at sharp side edges. A later round at a corner where they meet blends them again
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
+    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
+        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
-    /// This body as the rounds of `edges` made it from `before`, as [`Body::rounds`] gave them
-    /// (read back from a saved model). Refused unless every edge is one of `before`'s, every
-    /// radius a fillet's, and this body's history is over `before`.
-    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>) -> Result<Body> {
+    /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
+    /// [`Body::rounds`] gave them (read back from a saved model). Refused unless every edge is
+    /// one of `before`'s, every radius a fillet's, and this body's history is over `before`.
+    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Result<Body> {
         let bad = |what: &str| KernelError::Invalid(format!("rounds: {what}"));
         if edges.is_empty() || edges.len() > before.edge_count() {
             return Err(bad("no edges, or more than the body has"));
@@ -1737,7 +1759,7 @@ impl Body {
         }
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
         history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
-        Ok(self.with_rounds(before, edges))
+        Ok(self.with_rounds(before, edges, turn))
     }
 
     /// This body with no history: an operation whose history is not known.
@@ -2372,7 +2394,7 @@ impl Body {
         let movable = *self.placing.movable.get_or_init(|| {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
-            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved(&source, &id)).is_some();
+            let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved_record(&source, &id)).is_some();
             let blended = source
                 .faces
                 .iter()
@@ -3689,6 +3711,20 @@ impl Body {
         }
     }
 
+    /// Read the surface and trims of one B-rep face while holding the body once. Inside the
+    /// callback, use the supplied face for queries without reentering the kernel.
+    /// Returns `None` for mesh bodies, missing faces, and faces without an outward use.
+    pub fn with_trimmed_face<R>(&self, face: usize, measure: impl FnOnce(&mut dyn solidcraft_kernel_api::TrimmedFace) -> R) -> Result<Option<R>> {
+        if self.is_mesh() || face >= self.face_count() {
+            return Ok(None);
+        }
+        let form = self.exact_form("trimmed face")?;
+        let (body, order) = &*form;
+        guard("trimmed face", || {
+            body.with_trimmed_face(order, face, |trimmed| measure(&mut TrimmedFace(trimmed))).map_err(|e| ops_failure("trimmed face", e))
+        })
+    }
+
     /// The body's exact form for `what`, which a mesh body and a record the kernel refuses have
     /// none of.
     fn exact_form(&self, what: &str) -> Result<OpsForm> {
@@ -4689,7 +4725,7 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
     solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
 }
 
-fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: {e}")),
         solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("{what}: {message}")),

@@ -104,6 +104,9 @@ pub struct ParamsDialog {
     pub checks: u32,
     /// Each section band starts open and remembers its state while the dialog is open.
     bands: std::collections::HashMap<String, bool>,
+    /// Closed from outside the window (its ribbon button clicked again): the next frame closes it
+    /// as its close button does.
+    closing: bool,
 }
 
 impl ParamsDialog {
@@ -155,6 +158,9 @@ struct Row {
     text: Option<String>,
     /// Read-only evaluated parameter (e.g. driven sketch dimension, #14426).
     read_only: bool,
+    /// A driven dimension placed without a name (#25214): its sketch feature's id and its
+    /// constraint id. It has no parameter yet, so `name` holds a key no parameter can have.
+    unnamed: Option<(u64, String)>,
 }
 
 impl Row {
@@ -198,6 +204,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     for f in &doc.features {
         component_of.insert(f.name.as_str(), shown_component(&doc.components, f.component));
     }
+    let unnamed = unnamed_driven_rows(&app.session.doc, &component_of);
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     list["parameters"]
         .as_array()
@@ -227,12 +234,57 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
                 favorite: r.get("favorite").and_then(Value::as_bool).unwrap_or(false),
                 text: r.get("text").and_then(Value::as_str).map(str::to_string),
                 read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
+                unnamed: None,
                 source,
                 group,
                 name,
             }
         })
+        .chain(unnamed)
         .collect()
+}
+
+/// The key of the row for driven dimension `constraint` of sketch feature `feature`, which has
+/// no parameter name (#25214). A parameter name cannot hold a colon, so no parameter shares it.
+pub(super) fn unnamed_key(feature: u64, constraint: &str) -> String {
+    format!("unnamed:{feature}:{constraint}")
+}
+
+/// Whether `key` is an `unnamed_key`.
+pub(super) fn is_unnamed_key(key: &str) -> bool {
+    key.starts_with("unnamed:")
+}
+
+/// One read-only row for each driven dimension that has no name yet, so it can be found in the
+/// window and given one (#25214). Their measure and group read as a named one's do.
+fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &std::collections::HashMap<&str, u64>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for f in &doc.features {
+        let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+        for c in sketch.constraints.iter().filter(|c| c.driven && c.driven_param.is_none() && c.kind.is_dimension()) {
+            let Some(measured) = c.kind.value().filter(|v| v.is_finite()) else { continue };
+            let (unit, expression) = if c.kind.is_angle() {
+                ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
+            } else {
+                doc.design_length(measured)
+            };
+            let value = expression.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
+            rows.push(Row {
+                name: unnamed_key(f.id, &c.id),
+                expression,
+                unit,
+                value,
+                source: "driven".into(),
+                group: f.name.clone(),
+                component: component_of.get(f.name.as_str()).copied().unwrap_or(0),
+                measures: redesign::measure(sketch, &c.kind),
+                read_only: true,
+                unnamed: Some((f.id, c.id.clone())),
+                ..Row::default()
+            });
+        }
+    }
+    rows
 }
 
 /// The component to list a feature under: its own when it is in the design tree, else the top
@@ -388,6 +440,20 @@ pub fn open(app: &mut SolveApp) {
     app.params = Some(dialog);
 }
 
+/// Whether the window is open and not about to close.
+pub(crate) fn is_open(app: &SolveApp) -> bool {
+    app.params.as_ref().is_some_and(|d| !d.closing)
+}
+
+/// Close the window as its close button does, from outside it (its ribbon button or key pressed
+/// again): held edits go, what was applied live stays. The window closes as it draws next, where
+/// the grids it leaves are forgotten.
+pub(crate) fn close(app: &mut SolveApp) {
+    if let Some(d) = app.params.as_mut() {
+        d.closing = true;
+    }
+}
+
 /// Cancel before drawing the editors: egui has already blurred the focused TextEdit on Esc,
 /// and drawing it would apply its pending value through `lost_focus`.
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
@@ -428,10 +494,11 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
 
 /// Draw the dialog when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    // Completions are offered only under a focused text box; gathering them evaluates every
-    // parameter, so a design changing command after command (an agent building over MCP)
-    // does not pay for it on every change while nobody is typing.
-    if app.params.is_some() || ctx.memory(|m| m.focused().is_some()) {
+    // Completions are offered only when the Parameters dialog is open or a focused expression
+    // box actually wants suggestions (not when a viewport pick focuses a numeric+unit box like
+    // `2 mm`, #24011), so picking or agent commands do not evaluate every parameter unnecessarily.
+    let requested = ctx.data(|d| d.get_temp::<u64>(needs_completions_id())).is_some_and(|frame| frame == ctx.cumulative_frame_nr());
+    if app.params.is_some() || requested {
         publish(app, ctx);
     }
     let Some(mut d) = app.params.take() else { return };
@@ -528,7 +595,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
     // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
     // put back what was applied live (#15377); the close button keeps it, as closing the window
-    // the usual way never loses an edit.
+    // the usual way never loses an edit. Its ribbon button clicked again (`close`) closes it as
+    // the close button does.
     let (closed, action) = outcome;
     let deferred_settled = d.close_after_apply && d.applying.is_empty() && app.computing_since().is_none() && app.deferred_queue.is_empty();
     if deferred_settled {
@@ -537,7 +605,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let commit_action = if action == ui_kit::Action::None && deferred_settled && d.error.is_none() { ui_kit::Action::Ok } else { action };
     let applied = commit_pending(app, &mut d, &all, live_choice, commit_action);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
-    let close = closed || cancelled || (commit_action == ui_kit::Action::Ok && applied);
+    let close = closed || d.closing || cancelled || (commit_action == ui_kit::Action::Ok && applied);
     // Each cell owns fresh Enter from raw events. The panel itself must not submit on
     // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
     // the filter, rename and comment fields still see Enter first to give up focus.
@@ -740,6 +808,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         }
         match col {
             STAR => Cow::Borrowed(if r.favorite { "★" } else { "" }),
+            NAME if r.unnamed.is_some() => Cow::Borrowed(""),
             NAME => Cow::Borrowed(&r.name),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
@@ -770,6 +839,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let col = self.column(col);
         let Some(r) = self.row(row) else { return Err(String::new()) };
         match col {
+            // A blank name leaves a driven dimension unnamed (#25214).
+            NAME if r.unnamed.is_some() && text.trim().is_empty() => Err(String::new()),
+            COMMENT if r.unnamed.is_some() => Err(String::new()),
             NAME if !redesign::named(r) => redesign::validate_name(self.app, &r.name, text, true),
             NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
@@ -812,7 +884,13 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             ),
             NAME => {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
-                let response = ui_kit::name_cell_with_hint(ui, &r.name, false, solidcraft_ui_text::tr_label("Double-click to rename"));
+                let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
+                // The comment says what the parameter is for, so it comes before the rename hint (#26577).
+                let rename = solidcraft_ui_text::tr_label("Double-click to rename");
+                let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
+                let hint =
+                    if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
+                let response = ui_kit::name_cell_with_hint(ui, shown, false, &hint);
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
             }
@@ -1153,7 +1231,12 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                     NAME => {
                         let new = text.trim();
                         if !new.is_empty() && new != r.name {
-                            renames.push(("parameters.rename", json!({"name": r.name, "new_name": new})));
+                            if let Some((feature, constraint)) = &r.unnamed {
+                                // No parameter exists yet: name the driven dimension itself (#25214).
+                                renames.push(("parameters.name_driven", json!({"sketch": feature, "constraint": constraint, "name": new})));
+                            } else {
+                                renames.push(("parameters.rename", json!({"name": r.name, "new_name": new})));
+                            }
                             if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &r.name && *star) {
                                 renames.push(("parameters.favorite", json!({"name":new,"favorite":true})));
                             }
@@ -1688,7 +1771,9 @@ pub struct Suggestion {
 
 #[derive(Clone, Default)]
 struct Cache {
-    revision: u64,
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    doc_revision: u64,
+    state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
@@ -1698,15 +1783,113 @@ fn cache_id() -> egui::Id {
     egui::Id::unique("sc_param_completions")
 }
 
+fn needs_completions_id() -> egui::Id {
+    egui::Id::unique("sc_param_completions_needed")
+}
+
+/// Ask [`show`] to publish completions at the end of this frame for a focused expression box
+/// that actually wants suggestions (#24011). Requests a repaint when the cache is not yet built.
+pub(crate) fn request_completions(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(needs_completions_id(), frame));
+    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_none() {
+        ctx.request_repaint();
+    }
+}
+
+fn cache_current(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| {
+        c.doc_revision == doc_revision
+            && c.every == every
+            && std::sync::Weak::ptr_eq(&c.doc, &doc_weak)
+            && std::sync::Weak::ptr_eq(&c.state, &state_weak)
+    })
+}
+
+/// Evict any stale completion cache before dialogs run, and populate it early when a focused text
+/// box receives identifier-editing or caret-moving input (`Text`, `ImeEvent::Commit`, `Paste`,
+/// `Ctrl+Space`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`),
+/// so a cold cache still opens its popup on that very frame and never misses a next-frame `Tab`
+/// or `Enter` completion (#24011).
+pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
+    let (popup_open, popup_accepting) = crate::expression_complete::open_state(ctx);
+    if !cache_current(app, ctx) {
+        if popup_accepting {
+            // Keep the displayed list through this frame so an accepted Tab/Enter applies the
+            // exact row the user saw; `publish_if_requested` refreshes it after the editor runs.
+            return;
+        } else if popup_open {
+            publish(app, ctx);
+        } else {
+            ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        }
+    }
+    if ctx.memory(|m| m.focused().is_none()) {
+        return;
+    }
+    let typing = crate::expression_complete::explicit_open(ctx)
+        || ctx.input(|i| {
+            i.raw.events.iter().any(|e| match e {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
+                egui::Event::Paste(_) => true,
+                egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
+                egui::Event::Key {
+                    key:
+                        egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::Home
+                        | egui::Key::End
+                        | egui::Key::Backspace
+                        | egui::Key::Delete,
+                    pressed: true,
+                    ..
+                } => true,
+                _ => false,
+            })
+        });
+    if typing {
+        publish(app, ctx);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod publish_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// Keep the completion list (parameters, functions, constants, units) for this revision of the
 /// design where expression boxes can reach it. Called once per frame.
 pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
-    let rev = app.session.revision;
-    let every =
-        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
-    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| c.revision == rev && c.every == every) {
+    if cache_current(app, ctx) {
         return;
     }
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    #[cfg(test)]
+    publish_count::record();
     let mut all: Vec<Suggestion> = Vec::new();
     // Every name (no prefix), then the units, which are offered only after a letter is typed:
     // once for each letter a unit starts with.
@@ -1731,7 +1914,9 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
-    ctx.data_mut(|d| d.insert_temp(cache_id(), Cache { revision: rev, all: Arc::new(all), every }));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+    });
 }
 
 /// The identifier being typed before `cursor` (chars) and where it starts.
@@ -1795,10 +1980,10 @@ pub(crate) fn exact_token(ctx: &egui::Context, word: &str) -> bool {
     all.iter().any(|s| s.text == word)
 }
 
-/// Is `word` a unit (`mm`, `in`, `deg`, ...)?
-pub(crate) fn unit_token(ctx: &egui::Context, word: &str) -> bool {
-    let all = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.all).unwrap_or_default();
-    all.iter().any(|s| s.kind == "unit" && s.text == word)
+/// Is `word` a unit (`mm`, `in`, `deg`, ...)? Checked directly against the static unit table so
+/// numeric+unit boxes (`2 mm`) never need the parameter completion cache to recognise their unit.
+pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
+    !word.is_empty() && expr::UNITS.iter().any(|(u, _, _)| *u == word)
 }
 
 /// Offer keyboard and pointer completions under a focused expression box, and step a plain
@@ -1835,6 +2020,10 @@ impl ui_kit::Expressions for DocExpressions {
 
     fn complete(&self, ui: &mut egui::Ui, response: &egui::Response, text: &mut String) -> bool {
         complete(ui, response, text)
+    }
+
+    fn wheel_steps(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+        crate::value_step::drag_notches(ui, id, hovered)
     }
 
     fn unit_scale(&self, units: &str) -> (f64, &'static str) {
@@ -2341,6 +2530,41 @@ mod tests {
         }
     }
 
+    /// #26577: resting on a name shows the parameter's comment above the rename hint.
+    #[test]
+    fn a_parameter_name_tooltip_shows_the_comment() {
+        fn text_in(shape: &egui::Shape, within: egui::Rect, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if within.contains(text.pos) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text_in(shape, within, texts)),
+                _ => {}
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"rip","expression":"140 mm","comment":"Height of the rip"})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let at = crate::scenario::handle_at("param:name:rip").unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.frames(90);
+        let tooltips: Vec<_> = h.ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Tooltip)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .collect()
+        });
+        assert_eq!(tooltips.len(), 1);
+        let mut texts = Vec::new();
+        for shape in &h.shapes {
+            text_in(&shape.shape, tooltips[0], &mut texts);
+        }
+        let hint = solidcraft_ui_text::tr_label("Double-click to rename");
+        assert_eq!(texts.last(), Some(&format!("Height of the rip\n{hint}")));
+    }
+
     /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
     /// row) must show one tooltip box containing the formatted value, never stacked duplicate boxes.
     #[test]
@@ -2706,6 +2930,29 @@ mod tests {
         h.step(&json!({"click":{"handle":"params:close"}})).unwrap();
         assert!(h.app.params.is_none());
         assert_eq!(expression(&h, "w"), "40 mm", "the close button only closes, keeping live edits");
+    }
+
+    /// Parameters' ribbon button clicked again closes the window as its close button does: a
+    /// held edit goes, what was applied live stays (nothing is put back as by Cancel).
+    #[test]
+    fn its_ribbon_button_clicked_again_closes_parameters_as_the_close_button_does() {
+        let mut h = held_dialog();
+        assert!(crate::toolbar::shows_pressed(&h.app, "parameters.change"), "lit while open");
+        hold(&mut h, "w", "30 mm");
+        h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.is_none(), "the second click closes the window");
+        assert!(!crate::toolbar::shows_pressed(&h.app, "parameters.change"));
+        assert_eq!(expression(&h, "w"), "10 mm", "the held edit is dropped");
+
+        let mut h = live_dialog();
+        let undo = h.app.session.undo.len();
+        hold(&mut h, "w", "40 mm");
+        h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.is_none());
+        assert_eq!(expression(&h, "w"), "40 mm", "the live edit stays");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "nothing is put back");
     }
 
     #[test]
@@ -4286,6 +4533,62 @@ mod tests {
         assert!(short.width() <= cell.width() + 0.5, "a formula that fits stays in its cell: {short:?} vs {cell:?}");
     }
 
+    /// #25214: a driven dimension placed without a name is listed in the Dimensions view, and
+    /// naming it there gives it a read-only parameter in one undo step. A blank, invalid or
+    /// taken name leaves it unnamed, and listing it changes nothing in the design.
+    #[test]
+    fn unnamed_driven_dimension_is_listed_and_can_be_named() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]})).unwrap();
+        h.app.run("sketch.constraint.coincident", json!({"a": "p1", "b": "origin"})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 30})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l2"], "value": 40})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        let all = rows(&mut h.app);
+        let row = all.iter().find(|r| r.unnamed.is_some()).expect("the unnamed driven dimension is listed").clone();
+        assert!(is_unnamed_key(&row.name) && row.read_only && !redesign::named(&row), "{row:?}");
+        assert_eq!(row.group, "Sketch1");
+        assert_eq!(row.unit, "mm");
+        assert!((row.value.unwrap() - 50.0).abs() < 1e-6, "the 30 by 40 rectangle's diagonal: {:?}", row.value);
+        assert!(row.measures.contains("Distance"), "{}", row.measures);
+        assert_eq!(all.iter().filter(|r| r.unnamed.is_some()).count(), 1, "the driving dimensions are not listed as unnamed");
+
+        for refused in ["", "  ", "1bad", "d99"] {
+            assert!(redesign::validate_name(&h.app, &row.name, refused, true).is_err(), "{refused:?}");
+        }
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        let mut d = h.app.params.take().unwrap();
+        d.redesign.start_name(&row, false);
+        apply_grid(
+            &mut h.app,
+            &h.ctx,
+            &mut d,
+            &[&row],
+            &row.group,
+            ui_kit::GridOutput {
+                edits: vec![ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(row.name.clone()), col: NAME, text: "diag".into() }],
+                ..Default::default()
+            },
+        );
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(h.app.session.doc.is_driven_param("diag"));
+        let named = rows(&mut h.app);
+        assert!(named.iter().all(|r| r.unnamed.is_none()), "nothing is left unnamed");
+        let diag = named.iter().find(|r| r.name == "diag").expect("the name is listed");
+        assert!(diag.read_only && diag.source == "driven" && redesign::named(diag));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert!(rows(&mut h.app).iter().any(|r| r.unnamed.is_some()), "undo leaves it unnamed and listed again");
+    }
+
     /// #14426 + #21892: a named driven sketch dimension appears in Named (and moves to Dimensions
     /// if demoted to `dN`), keeps its Expression and Unit cells read-only under every column
     /// layout, reserves its name against renames/promotions, and renders read-only in Key view.
@@ -4384,5 +4687,91 @@ mod tests {
         let after_visible: Vec<&Row> = after.iter().collect();
         let after_sections = sections(&after_visible, ui_kit::Sort::Listed);
         assert!(after_sections.groups.iter().any(|(g, m)| *g == "Sketch1" && m.iter().any(|r| r.name == demoted.name)));
+    }
+
+    /// #24011: opening Fillet and focusing its default `2 mm` Radius box after a viewport click,
+    /// and changing selection/visibility/active component without changing the document, must not
+    /// rebuild the full parameter completion list.
+    #[test]
+    fn fillet_pick_and_view_changes_do_not_rebuild_parameter_completions() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "wall", "expression": "3 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+        h.app.run("component.create", json!({"name": "Sub"})).unwrap();
+        h.settle();
+        let _ = publish_count::take();
+
+        // Open Fillet (whose Radius box holds `2 mm`) and pick an edge via a real viewport click.
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        h.settle();
+        h.step(&json!({"click": {"world": [20.0, 0.0, 20.0]}})).unwrap();
+        h.frames(3);
+        let picked = h.app.dialog.as_ref().map_or(0, |d| d.inputs.first().map_or(0, |i| i.items.len()));
+        assert_eq!(picked, 1, "viewport click must pick the top-front edge for Fillet");
+        assert_eq!(
+            publish_count::take(),
+            0,
+            "picking an edge for Fillet and focusing its default `2 mm` Radius box must not rebuild parameter completions"
+        );
+
+        // Moving the caret inside an existing expression (`2 * i |` -> Left exposes `i`, which is
+        // not a registered unit) on a cold cache must populate completions before dialogs run so
+        // next-frame Tab accepts `inner` and produces the valid expression `2 * inner `.
+        h.app.run("parameters.add", json!({"name": "inner", "expression": "4 mm"})).unwrap();
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                *radius = "2 * i ".to_string();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        h.step(&json!({"key": "End"})).unwrap();
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        let _ = publish_count::take();
+        h.step(&json!({"key": "ArrowLeft"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "caret movement inside a focused expression builds completions on a cold cache");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let after_caret = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.clone()),
+            _ => None,
+        });
+        assert_eq!(after_caret.as_deref(), Some("2 * inner "), "next-frame Tab after ArrowLeft on a cold cache must accept `inner`");
+
+        // Reset the cache and verify typing a prefix into a cold-cache Radius box and pressing Tab
+        // on the very next frame completes `wall` (no dropped first completion on cold cache, #24011).
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                radius.clear();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        let _ = publish_count::take();
+        h.step(&json!({"text": "wa"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "typing an identifier builds completions once");
+        assert!(suggestions(&h.ctx, "wa").iter().any(|s| s.text == "wall"));
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let radius = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.as_str()),
+            _ => None,
+        });
+        assert_eq!(radius, Some("wall"), "next-frame Tab must accept the first completion even from a cold cache");
+
+        // Bumping session.revision via active component / visibility changes must keep the cached list.
+        h.app.run("component.activate", json!({"component": "Sub"})).unwrap();
+        h.frames(3);
+        h.app.run("browser.visibility", json!({"items": ["Block"], "visible": false})).unwrap();
+        h.frames(3);
+        assert_eq!(publish_count::take(), 0, "activation and visibility changes must not invalidate the parameter completion cache");
+
+        // Changing the document's parameters must invalidate the cache on the next completion request.
+        h.app.run("parameters.add", json!({"name": "width_new", "expression": "5 mm"})).unwrap();
+        h.frames(3);
+        assert_eq!(publish_count::take(), 1, "document edit invalidates completion cache for an active query");
+        assert!(suggestions(&h.ctx, "width_n").iter().any(|s| s.text == "width_new"));
     }
 }

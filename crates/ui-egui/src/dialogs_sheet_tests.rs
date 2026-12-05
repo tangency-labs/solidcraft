@@ -1832,8 +1832,8 @@ fn convert_takes_the_faces_picked_and_the_bend_edges() {
 }
 
 /// Convert (#6748) fixes no face: it takes the body, the edges that bend and the faces it skips,
-/// and the material's side; a solid tray converts with its top skipped. Edit Feature brings all
-/// of it back.
+/// the material's side and whether the body is kept; a solid tray converts with its top skipped,
+/// beside the block it was made from. Edit Feature brings all of it back.
 #[test]
 fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let mut s = Session::default();
@@ -1865,7 +1865,16 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     }
     let c = apply_commands(&app, &d).unwrap();
     assert!(c[0].1.get("direction").is_none());
+    // Replacing the body is the default, and goes unsaid; Keep Original Body sends it.
+    assert!(c[0].1.get("keep_body").is_none(), "{}", c[0].1);
+    if let Kind::Sheet(Sm::Convert { keep_body, .. }) = &mut d.kind {
+        *keep_body = true;
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["keep_body"], json!(true), "{}", c[0].1);
     run_all(&mut app, c);
+    let names: Vec<String> = app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block (2)", "Block"], "the block stays beside its sheet");
     let flat = app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
     assert_eq!(flat["bends"].as_array().map(Vec::len), Some(4), "{flat}");
     // Edit Feature as the app opens it: rolled back to before the conversion, where the skipped
@@ -1873,7 +1882,7 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let f = app.session.doc.features.last().unwrap().clone();
     app.edit_feature(f.id);
     let e = app.dialog.clone().unwrap();
-    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, .. })));
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, keep_body: true, .. })));
     assert_eq!(e.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 4, 1, 0, 0]);
 }
 
@@ -2224,6 +2233,28 @@ fn design_camera_is_unchanged_while_the_flat_pattern_has_focus() {
     }
 }
 
+/// A plain drag in the flat pattern that ends over a panel draws no selection box and selects
+/// nothing of the design hidden under the flat pattern (#25872).
+#[test]
+fn a_flat_pattern_drag_into_a_panel_selects_nothing_underneath() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = crate::fonts::test_context();
+    let mut app = flat_app("fusion", crate::ui_kit::LayoutMode::Floating);
+    app.shell.workspace_panels.insert("test:panel", Rect::from_min_size(pos2(20.0, 60.0), vec2(160.0, 200.0)));
+    let (mut t, none) = (0.0, Modifiers::NONE);
+    let (a, b) = (pos2(760.0, 560.0), pos2(100.0, 160.0));
+    frame(&mut app, &ctx, &mut t, none, vec![]);
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(a)]);
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: none }]);
+    for k in 1..=8 {
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(a + (b - a) * (k as f32 / 8.0))]);
+    }
+    assert!(app.viewport.boxsel.is_none(), "no selection box in the flat pattern");
+    frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: none }]);
+    frame(&mut app, &ctx, &mut t, none, vec![]);
+    assert!(app.session.selection.is_empty(), "nothing underneath is selected");
+}
+
 /// Fit and Home frame the flat pattern (not the model), and leave the Design camera alone.
 #[test]
 fn fit_and_home_frame_the_flat_pattern() {
@@ -2335,6 +2366,76 @@ fn flat_perforations_cull_offscreen_and_subpixel_holes() {
     app.flat_view.cam.target.x = 50.0;
     app.flat_view.cam.distance = fitted_distance * 1000.0;
     assert!(flat_circles(&mut app, &dialog, rect).is_empty());
+}
+
+/// The Jog dialog builds `sheet.jog` from the picked sketch line and its rows; Edit Feature brings
+/// the line, the offset, what it is measured between and the line's position back.
+#[test]
+fn jog_dialog_builds_the_command_and_edit_feature_restores_it() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut app = plate(mode);
+        let sk = app.session.doc.features[0].id;
+        app.session.selection = vec![Sel::Profile { sketch: sk, index: 0 }];
+        app.start("sheet.flange");
+        let c = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        run_all(&mut app, c);
+        app.dialog = None;
+        let t = app.session.model.state().surface_sheets[0].thickness;
+        app.session.execute("sketch.create", &json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
+        app.session.execute("sketch.line", &json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.session.selection = vec![Sel::SketchCurve { id: "jl".into(), sketch: None }];
+        app.start("sheet.jog");
+        let mut d = app.dialog.clone().unwrap();
+        assert_eq!(d.primary().map(|p| p.0), Some("Offset"));
+        if let Kind::Sheet(Sm::Jog { offset, measure, position, flip, .. }) = &mut d.kind {
+            *offset = "15 mm".into();
+            *measure = 1;
+            *position = 2;
+            *flip = true;
+        } else {
+            panic!("the Jog dialog");
+        }
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!(c[0].0, "sheet.jog");
+        assert_eq!(c[0].1["offset"], "15 mm");
+        assert_eq!(c[0].1["measure"], "inside");
+        assert_eq!(c[0].1["position"], "end");
+        assert_eq!(c[0].1["flip"], true);
+        assert_eq!(c[0].1["curve"], "jl");
+        run_all(&mut app, c);
+        assert_eq!(app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["bends"].as_array().map(Vec::len), Some(2));
+        let f = app.session.doc.features.last().unwrap().clone();
+        let e = edit_dialog(&app, f.id, None).unwrap();
+        assert!(matches!(&e.kind, Kind::Sheet(Sm::Jog { measure: 1, position: 2, flip: true, .. })));
+        assert!(matches!(e.inputs[0].items.first(), Some(Sel::SketchCurve { id, .. }) if id == "jl"));
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].0, "timeline.redefine");
+        assert_eq!(c[0].1["params"]["offset"], "15 mm");
+        assert_eq!(c[0].1["params"]["measure"], "inside");
+    }
+}
+
+/// An edited jog made from two points, given a sketch line instead, follows the line: the points
+/// it kept are not sent with it (the engine reads `points` before `sketch` and `curve`).
+#[test]
+fn an_edited_jog_from_points_follows_a_sketch_line_picked_instead() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let t = app.session.model.state().surface_sheets[0].thickness;
+    app.session.execute("sketch.create", &json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
+    app.session.execute("sketch.line", &json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
+    app.session.execute("sketch.finish", &json!({})).unwrap();
+    app.run("sheet.jog", json!({"points": [[60, 0, t], [60, 60, t]], "offset": 15})).unwrap();
+    let f = app.session.doc.features.last().unwrap().clone();
+    let mut e = edit_dialog(&app, f.id, None).unwrap();
+    let kept = apply_commands(&app, &e).unwrap();
+    assert!(kept[0].1["params"].get("points").is_some(), "{}", kept[0].1);
+    e.inputs[0].items = vec![Sel::SketchCurve { id: "jl".into(), sketch: None }];
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"]["curve"], "jl");
+    assert!(c[0].1["params"].get("points").is_none(), "{}", c[0].1);
 }
 
 /// The hem's handle sits on the centre line of the hem layer, at the outer face of its fold, and

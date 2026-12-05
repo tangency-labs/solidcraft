@@ -422,6 +422,79 @@ fn model_parameters_respect_the_document_limit() {
     }
 }
 
+/// A design at the parameter limit whose parameters each read the next one: a change to the last
+/// reaches a feature that reads the first. Walking the whole list once per link took minutes
+/// here (#23823), so the limit could not be raised.
+#[test]
+fn a_chain_of_parameters_at_the_document_limit_finds_its_feature() {
+    let mut doc = Document::new("Chain");
+    doc.params = (0..MAX_PARAMS)
+        .map(|i| {
+            let expr = if i + 1 < MAX_PARAMS { format!("p{}", i + 1) } else { "1 mm".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    let kind = serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some("Plate")).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(doc.features_using_param(&format!("p{}", MAX_PARAMS - 1)), [id]);
+    assert_eq!(doc.features_using_param("p0"), [id]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// A design whose first feature reads `late_dim` (a driven dimension of a later sketch) through
+/// `links` parameters, each reading the next.
+fn forward_reference_through_a_chain(links: usize, readers: usize) -> Document {
+    let mut doc = Document::new("Forward");
+    for _ in 0..readers {
+        let kind =
+            serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+    }
+    let mut sketch = Sketch::new();
+    let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sketch.add_point(Vec2::new(25.0, 0.0), None).unwrap();
+    let l = sketch.add_line_pts(a, b, None).unwrap();
+    let length = sketch.add_constraint(ConstraintKind::Length { l, value: 25.0 }, None).unwrap();
+    sketch.constraints.iter_mut().find(|c| c.id == length).unwrap().driven = true;
+    let late = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.set_driven_dimension_param(late, &length, Some("late_dim")).unwrap();
+    doc.params = (0..links)
+        .map(|i| {
+            let expr = if i + 1 < links { format!("p{}", i + 1) } else { "late_dim".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    doc
+}
+
+/// A feature that reads a later sketch's driven dimension through more than 10,000 parameters
+/// is still refused: the walk used to stop looking after 10,000 names, which no design could
+/// hold before the limit rose (#23823).
+#[test]
+fn a_forward_reference_through_a_long_chain_of_parameters_is_still_found() {
+    let doc = forward_reference_through_a_chain(10_050, 1);
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+}
+
+/// The checks that walk the parameters' references stay fast at the limit: the forward-reference
+/// check for 1,000 features took 96 s here, and the search for loops 740 s (#23823).
+#[test]
+fn the_reference_walks_stay_fast_for_a_chain_at_the_document_limit() {
+    let mut doc = forward_reference_through_a_chain(MAX_PARAMS, 1000);
+    let started = std::time::Instant::now();
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+    assert!(crate::cycles(&doc.all_param_exprs()).is_empty());
+    // Closing the chain makes every parameter part of one loop.
+    doc.params[MAX_PARAMS - 1].expr = "p0".into();
+    let looped = crate::cycles(&doc.all_param_exprs());
+    assert_eq!(looped.len(), MAX_PARAMS);
+    assert!(looped.contains("p0") && looped.contains(&format!("p{}", MAX_PARAMS - 1)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
 /// 40 x 30 rectangle with its width and height driven by `width` / d2.
 fn plate_doc() -> (Document, u64) {
     let mut doc = Document::new("plate");
@@ -2255,6 +2328,7 @@ fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
             radius: "3".into(),
             body: None,
@@ -2350,6 +2424,7 @@ fn errors_are_reported_not_fatal() {
     .unwrap();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(500.0, 0.0, 0.0))],
             radius: "1".into(),
             body: None,
@@ -3644,6 +3719,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
     assert!(setbacks.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("setbacks").is_none());
     let set = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(30.0, 40.0, 20.0))],
         radius: "5".into(),
         body: None,
@@ -3711,6 +3787,23 @@ fn fillet_turn_defaults_to_mitre_round_trips_and_refuses_unknown_turns() {
     assert!(e.contains("unknown variant `round`") && e.contains("mitre") && e.contains("swept"), "{e}");
 }
 
+/// A fillet saved with `fit: keep_edge`, which an earlier release wrote, reads as the default exact
+/// fit (the exact round builds the same edge-contact round) and saves back without `fit`
+/// (`format/pending/fillet-keep-edge-reads-exact.rs`); the other fits keep their names.
+#[test]
+fn fillet_fit_keep_edge_reads_as_exact_and_saves_without_fit() {
+    let saved = serde_json::json!({"type": "fillet", "edges": [[20.0, 0.0, 10.0]], "radius": "1", "fit": "keep_edge"});
+    let kind: FeatureKind = serde_json::from_value(saved).unwrap();
+    let FeatureKind::Fillet { fit, .. } = &kind else { panic!("{kind:?}") };
+    assert_eq!(*fit, crate::FilletFit::Exact);
+    assert!(serde_json::to_value(&kind).unwrap().get("fit").is_none(), "{kind:?}");
+    for (word, want) in [("exact", crate::FilletFit::Exact), ("reduce", crate::FilletFit::Reduce), ("taper", crate::FilletFit::Taper)] {
+        let read: crate::FilletFit = serde_json::from_value(serde_json::json!(word)).unwrap();
+        assert_eq!(read, want, "{word}");
+    }
+    assert_eq!(serde_json::to_value(crate::FilletFit::Taper).unwrap(), serde_json::json!("taper"));
+}
+
 /// A fillet saved before per-edge radii reads with none and writes no `edge_radii`; one with them
 /// keeps them through a save and an open, each an expression, and evaluates each picked edge at its
 /// own radius. A file whose radii do not match its edges, or that asks for them with another
@@ -3723,6 +3816,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
     assert!(edge_radii.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("edge_radii").is_none());
     let fillet = |radii: &[&str], tangent_chain: bool, fit: crate::FilletFit| FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(20.0, 0.0, 10.0)), Position(Vec3::new(20.0, 30.0, 10.0))],
         radius: "1".into(),
         body: None,
@@ -4198,7 +4292,9 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
         None,
     )
     .unwrap();
-    let conversion = doc.add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), repair: false }, None).unwrap();
+    let conversion = doc
+        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .unwrap();
     let mut expected = None;
     for obsolete in [
         serde_json::json!({}),
@@ -7087,9 +7183,9 @@ fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
     assert!(e.contains("circular reference"), "{e}");
 }
 
-/// #18815: a design with a failing feature still keeps a partial model cache for all valid
-/// upstream and independent features; reopening adopts those cached states, re-evaluates only
-/// the failing feature (`last_recomputed == 1`), and reproduces the exact error and final state.
+/// #18815: a design with a failing feature still keeps a model cache for all valid upstream and
+/// independent features. The failing feature is kept with its error and the state it left:
+/// reopening evaluates nothing (`last_recomputed == 0`) and shows the exact error and final state.
 #[test]
 fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() {
     // Case 1: valid upstream -> failing middle feature -> valid independent downstream feature.
@@ -7121,7 +7217,8 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let saved = model.saved(&doc).expect("valid features keep a partial model cache");
     let features = saved.records["features"].as_array().unwrap();
     assert!(features[0].get("state").is_some() && features[0].get("errored").is_none());
-    assert!(features[1].get("state").is_none() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert!(features[1].get("state").is_some() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert_eq!(features[1].get("error").and_then(|e| e.as_str()), model.result(broken).unwrap().error.as_deref());
     assert!(features[2].get("state").is_some() && features[2].get("errored").is_none());
     assert_eq!(saved.final_state().unwrap().bodies.len(), 2);
 
@@ -7131,11 +7228,24 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     assert_eq!(thinned.final_state().unwrap().bodies.len(), 2);
 
     let adopted = Model::adopt(&doc, &saved).expect("partial cache adopts cleanly");
-    assert_eq!(adopted.last_recomputed, 1, "only the failing feature is re-evaluated on open");
+    assert_eq!(adopted.last_recomputed, 0, "the failing feature is taken as it failed, not run again");
     assert_eq!(adopted.result(upstream).unwrap().ms, model.result(upstream).unwrap().ms);
     assert_eq!(adopted.result(downstream).unwrap().ms, model.result(downstream).unwrap().ms);
     assert_eq!(adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
     same_as_opened(&adopted, &doc, "partial cache around a failing middle feature");
+    // A thinned cache that left the failing feature's state out evaluates it again, as before.
+    let thin_adopted = Model::adopt(&doc, &thinned).expect("a thinned cache adopts cleanly");
+    assert_eq!(thin_adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
+    same_as_opened(&thin_adopted, &doc, "thinned cache around a failing middle feature");
+    // Its inputs changed: the feature taken as it failed is evaluated again, and now succeeds.
+    let mut fixed = doc.clone();
+    if let Some(FeatureKind::Box { length, .. }) = fixed.feature_mut(broken).map(|f| &mut f.kind) {
+        *length = Expr::new("10");
+    }
+    let mut adopted = adopted;
+    adopted.evaluate(&fixed);
+    assert!(adopted.result(broken).unwrap().error.is_none(), "{:?}", adopted.result(broken));
+    same_as_opened(&adopted, &fixed, "a failing feature taken from the cache, then fixed");
 
     // Case 2: failing feature is the last feature in the timeline.
     let mut tail_doc = Document::new("Tail error");
@@ -7162,7 +7272,7 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let (tail_thin, _, _) = tail_saved.thinned(&tail_pieces, 0).expect("thinning a tail-error partial cache succeeds");
     assert_eq!(tail_thin.final_state().unwrap().bodies.len(), 1);
     let tail_adopted = Model::adopt(&tail_doc, &tail_saved).expect("tail-error partial cache adopts cleanly");
-    assert_eq!(tail_adopted.last_recomputed, 1, "only the failing tail feature is re-evaluated");
+    assert_eq!(tail_adopted.last_recomputed, 0, "the failing tail feature is taken as it failed");
     assert_eq!(tail_adopted.result(base).unwrap().ms, tail_model.result(base).unwrap().ms);
     assert_eq!(tail_adopted.result(tail_broken).unwrap().error, tail_model.result(tail_broken).unwrap().error);
     same_as_opened(&tail_adopted, &tail_doc, "partial cache before a failing tail feature");

@@ -388,10 +388,13 @@ impl eframe::App for App {
         self.dialog_folder.design(self.solve.session.path.as_deref());
         self.dialog_folder.settings(&self.solve.preferences.designs_folder, &self.solve.preferences.exports_folder);
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if !self.solve.file_picker_busy()
-            && let Some(space_mouse) = &mut self.space_mouse
-        {
-            space_mouse.tick(&mut self.solve, ctx);
+        if let Some(space_mouse) = &mut self.space_mouse {
+            // A file picker holds the 3D mouse, but smed's display still learns that the focus left.
+            if self.solve.file_picker_busy() {
+                space_mouse.show_display(&self.solve, ctx);
+            } else {
+                space_mouse.tick(&mut self.solve, ctx);
+            }
         }
         // Every frame, so switching the bridge off reaches the reader while a picker is open too.
         self.nav_bridge.tick(&mut self.solve, ctx);
@@ -455,7 +458,7 @@ impl eframe::App for App {
             // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
         }
-        self.solve.raw_input_hook_with_pointers(raw, self.pointers.take());
+        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -628,7 +631,8 @@ impl eframe::App for App {
             log::error!("recovery: unsaved changes not kept: {design}");
             solidcraft_engine::note!("SolidCraft: unsaved changes not kept for recovery: {design}");
         }
-        // A GPU path tracer setup still running did not stop the app (#9236).
+        // A GPU path tracer setup still running did not stop the app (#9236), and a GPU path
+        // render ends before the GPU is torn down (#26384).
         solidcraft_ui_egui::render_workspace::close(&mut self.solve);
         solidcraft_ui_egui::open_elsewhere::close(&mut self.solve);
         // Before a restart (`Drop for App`) starts the next instance, which would otherwise get
@@ -990,6 +994,7 @@ impl DialogFolder {
     fn answer(&self, kind: DialogKind, picked: Option<rfd::FileHandle>) -> Option<String> {
         let picked = picked?;
         self.picked(kind, picked.path());
+        solidcraft_bookmarks::remember(picked.path());
         Some(picked.path().to_string_lossy().into_owned())
     }
 
@@ -999,6 +1004,7 @@ impl DialogFolder {
         if let Some(first) = picked.first() {
             self.chosen(first.path());
         }
+        picked.iter().for_each(|p| solidcraft_bookmarks::remember(p.path()));
         picked.iter().map(|p| p.path().to_string_lossy().into_owned()).collect()
     }
 
@@ -1018,6 +1024,7 @@ impl DialogFolder {
     fn answer_folder(&self, picked: Option<rfd::FileHandle>) -> Option<String> {
         let picked = picked?;
         self.chosen_folder(picked.path());
+        solidcraft_bookmarks::remember(picked.path());
         Some(picked.path().to_string_lossy().into_owned())
     }
 
@@ -1247,6 +1254,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 } else {
                     dialog.add_filter("SolidCraft container", &[io::DESIGN_EXT]).add_filter("Plain JSON design", &["json"])
                 }
+            } else if exts.is_empty() {
+                // A folder named by the user (an SDF model): no filter, so nothing is appended.
+                dialog
             } else {
                 dialog.add_filter("File", exts)
             };
@@ -1310,7 +1320,10 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 command.creation_flags(0x08000000);
             }
             if let Ok(mut child) = command.spawn() {
-                std::thread::spawn(move || child.wait());
+                // The folder is open either way; a reaper thread the system refuses must not crash the app.
+                let _ = std::thread::Builder::new().name("show in folder reaper".into()).spawn(move || {
+                    let _ = child.wait();
+                });
             }
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
@@ -1838,6 +1851,8 @@ fn main() -> eframe::Result {
     solidcraft_engine::timing::profile_from_env();
     // Validate before legacy adoption, crash markers or any user preference read.
     let settings = settings_dir().map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    // The Mac App Store build reopens files through bookmarks kept here; elsewhere a no-op.
+    solidcraft_bookmarks::init(settings.as_ref().map(|d| d.join("bookmarks")));
     if std::env::var_os("SOLIDCRAFT_SETTINGS_DIR").is_none() {
         adopt_legacy_settings();
     }
@@ -2314,6 +2329,7 @@ fn main() -> eframe::Result {
         created_in_app.store(true, std::sync::atomic::Ordering::SeqCst);
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
+        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::add_system_font_fallback(&cc.egui_ctx);
@@ -2785,7 +2801,8 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 /// pick the adapter (a high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default
 /// limits, flags and present mode. The backends are wgpu's (`WGPU_BACKEND`, else every one it
 /// was built with), except on Windows, where Automatic starts D3D12 alone, as Firefox's WebGPU
-/// does there (`startup::window_backends`). Otherwise only two things are ours, both the user's
+/// does there (`startup::window_backends`). The D3D12 compiler uses viewport-gpu's shared
+/// bundle policy, including for software recovery. Otherwise only two things are ours, both the user's
 /// choice:
 /// - `preference` (`graphics.json`'s `backend`, Preferences › Graphics › Graphics API: `dx12`,
 ///   `vulkan`, `gl` or a comma list) starts those backends, unless `WGPU_BACKEND` names others;
@@ -2797,6 +2814,10 @@ fn software_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuConfiguration {
     let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        // egui-wgpu reads BackendOptions straight from the environment. Override only the
+        // compiler so the main window and software recovery share the headless/probe policy:
+        // Windows must never load an unrelated DXC from PATH.
+        setup.instance_descriptor.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
         let env_set = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
         if let Some(backends) = startup::window_backends(cfg!(target_os = "windows"), env_set, cpu, preference) {
             solidcraft_engine::note!("SolidCraft graphics: starting {backends:?}");
@@ -3716,6 +3737,19 @@ mod msaa_tests {
         if std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_none() {
             let eframe::egui_wgpu::WgpuSetup::CreateNew(chosen) = super::wgpu_options(false, Some("vulkan")).wgpu_setup else { panic!() };
             assert_eq!(chosen.instance_descriptor.backends, eframe::wgpu::Backends::VULKAN, "Preferences › Graphics › Graphics API");
+        }
+    }
+
+    /// Both initial window creation and recovery must override egui-wgpu's environment-only
+    /// compiler selection with the same bundle policy used by headless instances.
+    #[test]
+    fn window_and_recovery_use_the_shared_dx12_compiler() {
+        let expected = format!("{:?}", solidcraft_viewport_gpu::dx12_compiler());
+        let headless = solidcraft_viewport_gpu::instance_descriptor_from_env();
+        assert_eq!(format!("{:?}", headless.backend_options.dx12.shader_compiler), expected);
+        for options in [super::wgpu_options(false, None), super::wgpu_options(true, None), super::software_wgpu_options()] {
+            let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = options.wgpu_setup else { panic!("the window creates its instance") };
+            assert_eq!(format!("{:?}", setup.instance_descriptor.backend_options.dx12.shader_compiler), expected);
         }
     }
 
