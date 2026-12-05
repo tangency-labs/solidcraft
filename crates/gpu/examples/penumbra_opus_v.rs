@@ -805,6 +805,88 @@ fn story_spot_power(frame: usize, first: usize, last: usize) -> f64 {
     0.9 + 7.0 * (-0.5 * distance * distance).exp()
 }
 
+fn story_digest(bytes: &[u8]) -> String {
+    solidcraft_engine::doc::render_resources::HdrId::of(bytes).to_string()
+}
+
+fn bind_story_plan(mut plan: Value, design: &[u8], timeline: &Value) -> R<Value> {
+    plan["schema"] = "opus-v-story-v1".into();
+    plan["design_sha256"] = story_digest(design).into();
+    plan["vehicle_sha256"] = story_digest(&serde_json::to_vec(timeline)?).into();
+    Ok(plan)
+}
+
+fn check_story_plan<'a>(plan: &'a Value, design: &[u8], timeline: &Value) -> R<&'a [Value]> {
+    if plan["schema"] != "opus-v-story-v1"
+        || plan["design_sha256"] != story_digest(design)
+        || plan["vehicle_sha256"] != story_digest(&serde_json::to_vec(timeline)?)
+    {
+        return Err(
+            "story camera plan does not match these exact design and vehicle inputs; recompose"
+                .into(),
+        );
+    }
+    let frames = timeline["frames"]
+        .as_array()
+        .ok_or("missing vehicle timeline")?;
+    let ids: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (f["phase"] == "optical_chicane").then_some(i))
+        .collect();
+    let path = plan["path"].as_array().ok_or("missing story camera path")?;
+    if ids.len() < 3
+        || path.len() != ids.len()
+        || ids.windows(2).any(|p| p[1] != p[0] + 1)
+        || plan["floor_mm"].as_f64().is_none()
+    {
+        return Err("invalid story camera path or ground plane".into());
+    }
+    let (a, b) = (ids[0], ids[ids.len() - 1]);
+    for (row, i) in path.iter().zip(ids) {
+        if row["frame"].as_u64() != Some(i as u64)
+            || row["lens_spot_power"]
+                .as_f64()
+                .is_none_or(|x| (x - story_spot_power(i, a, b)).abs() > 1e-10)
+        {
+            return Err("story frame order or lens timing changed since compose".into());
+        }
+        let c: Camera = serde_json::from_value(row["camera"].clone())?;
+        if c.distance <= 0.
+            || ![c.eye().x, c.eye().y, c.eye().z]
+                .into_iter()
+                .all(f64::is_finite)
+        {
+            return Err("invalid story camera geometry".into());
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod story_tests {
+    use super::*;
+    #[test]
+    fn exact_story_sources_and_complete_track_are_required() {
+        let v = json!({"frames":[{"phase":"jump"},{"phase":"optical_chicane"},{"phase":"optical_chicane"},{"phase":"optical_chicane"}]});
+        let path = (1..=3)
+            .map(|i| {
+                json!({"frame":i,"camera":Camera::default(),
+                "lens_spot_power":story_spot_power(i,1,3)})
+            })
+            .collect::<Vec<_>>();
+        let mut p = bind_story_plan(json!({"floor_mm":-47.,"path":path}), b"design", &v).unwrap();
+        assert_eq!(check_story_plan(&p, b"design", &v).unwrap().len(), 3);
+        assert!(check_story_plan(&p, b"another design", &v).is_err());
+        assert!(check_story_plan(&p, b"design", &json!({"frames":[]})).is_err());
+        p["path"][1]["lens_spot_power"] = 0.0.into();
+        assert!(check_story_plan(&p, b"design", &v).is_err());
+        p["path"][1]["lens_spot_power"] = story_spot_power(2, 1, 3).into();
+        p["path"].as_array_mut().unwrap().remove(1);
+        assert!(check_story_plan(&p, b"design", &v).is_err());
+    }
+}
+
 /// Near-track placements are compact; outer stations are larger. Neither
 /// class can occupy the sampled track corridor or another saved body.
 fn perimeter_gallery(
@@ -1239,6 +1321,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         low["camera"]=serde_json::to_value(cam)?;
         derivative.execute("render.settings.set",&json!({"name":"Opus V Trackside","set":low}))?;
     }
+    let mut story_plan = None;
     if ground_route(v) {
         let scene=solidcraft_engine::product_scene::extract(&derivative)?;
         let chase=gallery_chase::chase(v,race_translation(v,floor_z),floor_z,&scene)?;
@@ -1248,6 +1331,8 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         let mut lit=setup.clone();
         let base=&setup["job"]["options"]["lighting"];
         lit["job"]["options"]["lighting"]=story_lighting(v,&gallery_audit,floor_z,base,spot((*first+*last)/2))?;
+        let lens_spot=lit["job"]["options"]["lighting"]["punctual_lights"].as_array()
+            .and_then(|a|a.last()).ok_or("missing authored lens spotlight")?.clone();
         derivative.execute("render.settings.set",&json!({"name":"Opus V Story","set":lit}))?;
         let mut low=lit.clone();
         low["camera"]=serde_json::to_value(chase[chase.len()/2].1)?;
@@ -1262,9 +1347,10 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         let pit=story_camera(PIT_STORY_NAME,295.,-0.30,10.)?;
         let guitar=story_camera("Solo robot",343.,0.22,-8.)?;
         let path=chase.iter().map(|(frame,cam)| json!({"frame":frame,"camera":cam,"lens_spot_power":spot(*frame)})).collect::<Vec<_>>();
-        fs::write(out.join("story-cameras.json"),serde_json::to_vec_pretty(&json!({
-            "floor_mm":floor_z,"path":path,"cutaways":{"pit":pit,"guitarist":guitar},"composition_note":"The recorded camera and spotlight match authored vehicle frame indices."
-        }))?)?;
+        story_plan=Some(json!({
+            "floor_mm":floor_z,"path":path,"cutaways":{"pit":pit,"guitarist":guitar},"lens_spot":lens_spot,
+            "composition_note":"The recorded camera and spotlight match authored vehicle frame indices."
+        }));
     }
     derivative.execute("render.settings.set", &json!({"name":"Opus V","set":setup}))?;
     let bytes = solidcraft_io::write_design_container(&derivative.doc)?;
@@ -1281,6 +1367,9 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         .write(true)
         .open(&artifact)?
         .write_all(&bytes)?;
+    if let Some(plan)=story_plan {
+        fs::write(out.join("story-cameras.json"),serde_json::to_vec_pretty(&bind_story_plan(plan,&bytes,v)?)?)?;
+    }
     assert_eq!(
         fs::read(input)?,
         original_bytes,
@@ -1322,24 +1411,104 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     )?;
     Ok(())
 }
-/// Render a small storyboard from the saved scene. An explicit diagnostic
-/// mode uses opaque stand-ins and never writes a replacement project.
-fn render_story(v: &Value, input: &Path, out: &Path, motion: bool) -> R<()> {
+struct StoryInput {
+    design: Vec<u8>,
+    visual: ProductScene,
+    plan: Value,
+    trial: Value,
+    lens_slot: usize,
+}
+
+fn load_story(v: &Value, input: &Path) -> R<StoryInput> {
     let source = fs::read(input)?;
     let mut saved = Session::new(solidcraft_io::read_design(&source)?);
-    let mut visual = solidcraft_engine::product_scene::extract(&saved)?;
+    let visual = solidcraft_engine::product_scene::extract(&saved)?;
     let camera_path = input
         .parent()
         .ok_or("story design has no parent")?
         .join("story-cameras.json");
     let plan: Value = serde_json::from_slice(&fs::read(camera_path)?)?;
-    let path = plan["path"]
-        .as_array()
-        .filter(|v| v.len() >= 3)
-        .ok_or("invalid story camera path")?;
+    let path = check_story_plan(&plan, &source, v)?;
     let floor = plan["floor_mm"]
         .as_f64()
         .ok_or("missing story ground plane")?;
+    let canonical = gallery_chase::chase(v, race_translation(v, floor), floor, &visual)?;
+    if canonical.len() != path.len() {
+        return Err("chase geometry path length changed".into());
+    }
+    for (row, (index, c)) in path.iter().zip(canonical) {
+        let saved: Camera = serde_json::from_value(row["camera"].clone())?;
+        // Camera serialization can round by one ULP; compare visible pose.
+        if row["frame"].as_u64() != Some(index as u64)
+            || (saved.eye() - c.eye()).len() > 1e-8
+            || (saved.target - c.target).len() > 1e-8
+            || (saved.fov - c.fov).abs() > 1e-10
+            || (saved.roll - c.roll).abs() > 1e-10
+            || saved.up != c.up
+        {
+            return Err("saved chase camera differs from the geometry-checked pose".into());
+        }
+    }
+
+    let trial =
+        saved.execute("render.settings.get", &json!({"name":"Opus V Story"}))?["setup"].clone();
+    let settings = trial["job"]["options"].clone();
+    let lamps = settings["lighting"]["punctual_lights"]
+        .as_array()
+        .ok_or("missing story spotlights")?;
+    let mut lens_slots = lamps
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l == plan["lens_spot"]);
+    let (lens_slot, _) = lens_slots
+        .next()
+        .ok_or("saved story no longer contains its lens spotlight")?;
+    if lens_slots.next().is_some() {
+        return Err("ambiguous saved lens spotlight".into());
+    }
+
+    Ok(StoryInput {
+        design: source,
+        visual,
+        plan,
+        trial,
+        lens_slot,
+    })
+}
+
+fn verify_story(v: &Value, input: &Path, out: &Path) -> R<()> {
+    let checked = load_story(v, input)?;
+    let path = checked.plan["path"]
+        .as_array()
+        .ok_or("missing checked chase path")?;
+    fs::write(
+        out.join("story-input-check.json"),
+        serde_json::to_vec_pretty(&json!({
+            "design_sha256":checked.plan["design_sha256"],"vehicle_sha256":checked.plan["vehicle_sha256"],
+            "camera_frames":path.len(),"verified_lens_slot":checked.lens_slot,
+            "bodies":checked.visual.meshes.len(),"no_gpu_render":true
+        }))?,
+    )?;
+    Ok(())
+}
+
+/// Render a small storyboard from the saved scene. An explicit diagnostic
+/// mode uses opaque stand-ins and never writes a replacement project.
+fn render_story(v: &Value, input: &Path, out: &Path, motion: bool) -> R<()> {
+    let StoryInput {
+        design: source,
+        mut visual,
+        plan,
+        trial,
+        lens_slot,
+    } = load_story(v, input)?;
+    let path = plan["path"]
+        .as_array()
+        .ok_or("missing checked story path")?;
+    let floor = plan["floor_mm"]
+        .as_f64()
+        .ok_or("missing checked story floor")?;
+    let mut settings = trial["job"]["options"].clone();
     let mut proxy_count = 0;
     for m in &mut visual.meshes {
         if m.transmission.take().is_some() || m.opacity != 1. {
@@ -1351,9 +1520,6 @@ fn render_story(v: &Value, input: &Path, out: &Path, motion: bool) -> R<()> {
             f.opacity = 1.;
         }
     }
-    let trial =
-        saved.execute("render.settings.get", &json!({"name":"Opus V Story"}))?["setup"].clone();
-    let mut settings = trial["job"]["options"].clone();
     settings
         .as_object_mut()
         .ok_or("missing story job")?
@@ -1437,7 +1603,7 @@ fn render_story(v: &Value, input: &Path, out: &Path, motion: bool) -> R<()> {
             let spots = controls["lighting"]["punctual_lights"]
                 .as_array_mut()
                 .ok_or("missing spot list")?;
-            spots.last_mut().ok_or("missing lens spotlight")?["intensity"] =
+            spots.get_mut(lens_slot).ok_or("missing lens spotlight")?["intensity"] =
                 row["lens_spot_power"].clone();
             let mut options: JobOptions = serde_json::from_value(controls)?;
             options.samples = if motion { 2 } else { 6 };
@@ -1484,7 +1650,7 @@ fn main() -> R<()> {
         return render_gallery_detail(kind,out);
     }
     if !(a.len() == 4 || a.len() == 5) {
-        return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc | render-story VEHICLE_JSON NEW_DIR OPUS_V.sc | render-chase VEHICLE_JSON NEW_DIR OPUS_V.sc | render-gallery KIND NEW_DIR".into());
+        return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc | render-story VEHICLE_JSON NEW_DIR OPUS_V.sc | render-chase VEHICLE_JSON NEW_DIR OPUS_V.sc | check-story VEHICLE_JSON NEW_DIR OPUS_V.sc | render-gallery KIND NEW_DIR".into());
     }
     let v: Value = serde_json::from_slice(&fs::read(&a[2])?)?;
     let output = Path::new(&a[3]);
@@ -1494,6 +1660,9 @@ fn main() -> R<()> {
     }
     if a[1] == "compose" && a.len() == 5 {
         return add_extension(Path::new(&a[4]), &v, output);
+    }
+    if a[1] == "check-story" && a.len() == 5 {
+        return verify_story(&v,Path::new(&a[4]),output);
     }
     if (a[1] == "render-story" || a[1] == "render-chase") && a.len() == 5 {
         return render_story(&v,Path::new(&a[4]),output,a[1]=="render-chase");
