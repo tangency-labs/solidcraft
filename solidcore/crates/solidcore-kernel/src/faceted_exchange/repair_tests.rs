@@ -2440,14 +2440,12 @@ fn a_side_that_cannot_be_decided_reads_unknown_not_on() {
 }
 
 #[test]
-fn a_facet_snapped_into_a_line_adds_nothing() {
-    // CodeRabbit's case: the facet (1e-90, 0, 0), (4e-90, 1, 0), (2e-90, 2, 0) is a line once
-    // its x is snapped to 0. A point on that line, in the facet's plane, is on no area of it: it
-    // reads 0 there, not Unknown, so a probe there is still read.
-    let points: Vec<V3> = [[1e-90, 0.0, 0.0], [4e-90, 1.0, 0.0], [2e-90, 2.0, 0.0]]
-        .into_iter()
-        .map(snap)
-        .collect();
+fn a_facet_on_a_line_adds_nothing() {
+    // CodeRabbit's case: the facet (0, 0, 0), (0, 1, 0), (0, 2, 0) is a line (as the facet
+    // (1e-90, 0, 0), (4e-90, 1, 0), (2e-90, 2, 0) became when its x was snapped to 0). A point on
+    // that line, in the facet's plane, is on no area of it: it reads 0 there, not Unknown, so a
+    // probe there is still read.
+    let points: Vec<V3> = vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 2.0, 0.0]];
     assert!(matches!(
         winding(&points, &[[0, 1, 2]], [0.0, 0.5, 0.0], &mut 0, NEVER),
         Ok(Reading::Number(w)) if w == 0.0
@@ -2846,12 +2844,14 @@ fn shells_nested_round_one_centre_are_looked_up_without_a_full_scan() {
 
 #[test]
 fn copies_of_one_facet_split_into_many_pieces_are_followed_once() {
-    // CodeRabbit's case, smaller: a box and a tetrahedron beside it whose facet A-B-C was split
+    // CodeRabbit's case, smaller: a box and a tetrahedron inside it whose facet A-B-C was split
     // at 5,000 corners along A-B (its neighbour B-A-D with it), given 5,000 times over, all one
-    // way round, and once the other way. The copies are followed through the 5,001 pieces once,
-    // not once each (25 million units), and their sum (4,999 one way) still counts for the
-    // facet: the tetrahedron, given that way, stays as it was given.
-    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    // way round, and once the other way; its two other facets given the other way. The copies
+    // are followed through the 5,001 pieces once, not once each (25 million units), and their
+    // sum (4,999 one way) still counts for the facet: 4,999 votes against 2, so the
+    // tetrahedron stays as it was given, a solid in the box (counted once, the copies would be
+    // outvoted 1 to 2, and it would be made a cavity).
+    let (mut points, mut triangles) = cuboid([0.0, -10.0, -10.0], [6000.0, 20.0, 20.0]);
     let base = points.len() as u32;
     let (a, b, c, d) = (base, base + 1, base + 2, base + 3);
     points.extend([
@@ -2881,7 +2881,7 @@ fn copies_of_one_facet_split_into_many_pieces_are_followed_once() {
     let mut given = triangles.clone();
     given.extend(std::iter::repeat_n(abc, 5000));
     given.push([abc[0], abc[2], abc[1]]);
-    given.extend([tetra[2], tetra[3]]);
+    given.extend([tetra[2], tetra[3]].map(|x| [x[0], x[2], x[1]]));
     triangles.extend(pieces.iter().map(|(_, piece)| *piece));
     triangles.extend([tetra[2], tetra[3]]);
     let mut tris = triangles.clone();
@@ -2889,6 +2889,157 @@ fn copies_of_one_facet_split_into_many_pieces_are_followed_once() {
     assert!(tris == triangles, "the tetrahedron was turned");
     assert!(work < 1_000_000, "{work}");
     eprintln!("work for 5,001 copies of a facet split in 5,001 pieces: {work}");
+}
+
+#[test]
+fn a_facet_reached_both_ways_round_by_its_pieces_has_no_vote() {
+    // CodeRabbit's case, by its records: a facet G split into two pieces, which a merge of
+    // crowded corners then moved onto one facet X of a tetrahedron, one piece each way round (a
+    // third facet over X's corners outvoted the pair the merge made, so one copy survived, and
+    // both pieces lead to it). G's pieces disagree, so G has no vote. The tetrahedron, in a box,
+    // has two other facets given its way and one the other: with no vote from G, two to one,
+    // it stays a solid. Followed only the first way met (against X), G would tie the votes, and
+    // parity would make it a cavity of the box.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [20.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d) = (base, base + 1, base + 2, base + 3);
+    points.extend([
+        [5.0, 5.0, 5.0],
+        [15.0, 5.0, 5.0],
+        [5.0, 15.0, 5.0],
+        [5.0, 5.0, 15.0],
+    ]);
+    let mut tetra = vec![[a, c, b], [a, b, d], [b, c, d], [c, a, d]];
+    if volume(&points, &tetra) < 0.0 {
+        for x in &mut tetra {
+            x.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &tetra);
+    // G and its pieces, over corners of their own (as they were named before the merge).
+    let (g, p, q) = (base + 4, base + 7, base + 10);
+    points.extend([[1.0, 1.0, 1.0]; 9]);
+    let whole = [g, g + 1, g + 2];
+    let (first, second) = ([p, p + 1, p + 2], [q, q + 1, q + 2]);
+    let x = tetra[0];
+    let splits = vec![
+        (whole, first),
+        (whole, second),
+        (first, x),
+        (second, [x[0], x[2], x[1]]),
+    ];
+    let mut given = triangles.clone();
+    given.extend([
+        whole,
+        tetra[1],
+        tetra[2],
+        [tetra[3][0], tetra[3][2], tetra[3][1]],
+    ]);
+    triangles.extend(&tetra);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
+    let v = volume(&points, &tris);
+    assert!(
+        (v - (8000.0 + solid)).abs() < 1e-9,
+        "{v} vs {}",
+        8000.0 + solid
+    );
+}
+
+#[test]
+fn shells_nested_with_tied_votes_take_their_count_from_the_shell_round_them() {
+    // CodeRabbit's case: 15,000 cubes nested round one centre, half-widths 1 to 15,000 mm, each
+    // given with six facets looking out and six looking in, so every vote ties and each cube's
+    // way is the parity of the cubes round it. Each cube reads the cube right round it (the
+    // smallest round it) and counts one more than it, not every cube round it (each probe at
+    // least 8 facets: 899 million units, past the limit). The outermost is a solid, the next a
+    // cavity, and so on.
+    let n = 15_000u32;
+    let (mut points, mut triangles, mut given, mut expected) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for i in 0..n {
+        let r = f64::from(i) + 1.0;
+        let (p, cube) = cuboid([-r; 3], [r; 3]);
+        let base = points.len() as u32;
+        points.extend(p);
+        // Cubes round this one: n - 1 - i; inside an odd number, it is a cavity.
+        let cavity = (n - 1 - i) % 2 == 1;
+        for (k, x) in cube.iter().enumerate() {
+            let x = x.map(|c| c + base);
+            let turned = [x[0], x[2], x[1]];
+            triangles.push(x);
+            given.push(if k % 2 == 0 { x } else { turned });
+            expected.push(if cavity { turned } else { x });
+        }
+    }
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert!(tris == expected, "a cube was placed wrong");
+    assert!(work < 20_000_000, "{work}");
+    eprintln!("work for 15,000 nested cubes with tied votes: {work}");
+}
+
+#[test]
+fn a_side_a_move_would_change_is_not_read_moved() {
+    // CodeRabbit's case, h = 2^-266 mm: a wedge over y = 1..9, its floor at z = -1 and its roof
+    // through (x, z) = (1e-310, 0), (4, 2h), (16, 2), and two boxes given looking in: one at
+    // x = 0.25..0.5, y = 2..4, z = h/2..1, strictly over the roof (but within the wedge's
+    // bounds), its bottom facets first; one at x = 8..10, z = -0.5..0, strictly under it. Which
+    // side of the roof the first box's bottom lies on cannot be told exactly (a product with a
+    // subnormal factor), so that probe goes unread (snapped, it read inside), and a probe that
+    // can be told places the box: over the roof, it is turned out; the box under the roof is a
+    // cavity, and stays.
+    let h = f64::from_bits((1023 - 266) << 52);
+    let section = [
+        [1e-310, -1.0],
+        [16.0, -1.0],
+        [16.0, 2.0],
+        [4.0, 2.0 * h],
+        [1e-310, 0.0],
+    ];
+    let mut points: Vec<V3> = Vec::new();
+    for y in [1.0, 9.0] {
+        points.extend(section.map(|[x, z]| [x, y, z]));
+    }
+    let mut wedge: Vec<Tri> = Vec::new();
+    for k in 0..5u32 {
+        let next = (k + 1) % 5;
+        wedge.extend([[k, next, next + 5], [k, next + 5, k + 5]]);
+    }
+    wedge.extend([
+        [0, 2, 1],
+        [0, 3, 2],
+        [0, 4, 3],
+        [5, 6, 7],
+        [5, 7, 8],
+        [5, 8, 9],
+    ]);
+    if volume(&points, &wedge) < 0.0 {
+        for x in &mut wedge {
+            x.swap(1, 2);
+        }
+    }
+    let mut triangles = wedge.clone();
+    let mut expected = wedge.clone();
+    for (low, high, cavity) in [
+        ([0.25, 2.0, h / 2.0], [0.5, 4.0, 1.0], false),
+        ([8.0, 2.0, -0.5], [10.0, 4.0, 0.0], true),
+    ] {
+        let (p, mut cube) = cuboid(low, high);
+        let base = points.len() as u32;
+        points.extend(p);
+        // The bottom facets first.
+        cube.sort_by_key(|x| x.iter().any(|c| points[(*c + base) as usize][2] != low[2]));
+        for x in cube {
+            let x = x.map(|c| c + base);
+            let turned = [x[0], x[2], x[1]];
+            triangles.push(turned);
+            expected.push(if cavity { turned } else { x });
+        }
+    }
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == expected, "a box was placed wrong");
 }
 
 #[test]
