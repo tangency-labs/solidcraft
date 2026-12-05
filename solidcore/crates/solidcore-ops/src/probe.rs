@@ -218,6 +218,12 @@ impl SurfaceEvaluator {
         self.0.project(p3(p), None, accept)
     }
 
+    /// The surface's periods in u and v (`None` where it does not turn round in that parameter).
+    #[must_use]
+    pub fn periods(&self) -> [Option<f64>; 2] {
+        self.0.domain().period
+    }
+
     /// The control net when the surface evaluates as a B-spline, else `None`.
     #[must_use]
     pub fn net(&self) -> Option<SplineNet> {

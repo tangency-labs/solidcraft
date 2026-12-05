@@ -71,6 +71,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
+        Kind::FacePattern(_) => Some("solid.pattern.face"),
         Kind::Combine { .. } => Some("solid.combine"),
         Kind::FingerJoint { .. } => Some("solid.finger_joint"),
         Kind::Rib { web, .. } => Some(if *web { "solid.web" } else { "solid.rib" }),
@@ -334,7 +335,7 @@ const MAX_PATTERN_INSTANCES: i64 = 1000;
 /// count with an extent), else any length (a spacing may run backwards).
 /// A solid pattern's quantity row, with step arrows from 1 to `MAX_PATTERN_INSTANCES`. The
 /// count goes to the command as typed, so it is evaluated as the document evaluates it.
-fn quantity_row(host: &mut impl ToolBody, doc: &solidcraft_engine::doc::Document, id: &str, label: &str, value: &mut String) -> bool {
+pub(crate) fn quantity_row(host: &mut impl ToolBody, doc: &solidcraft_engine::doc::Document, id: &str, label: &str, value: &mut String) -> bool {
     count_row_to(host, doc, id, label, value, MAX_PATTERN_INSTANCES)
 }
 
@@ -786,6 +787,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // The group switcher determines which path the pick row edits.
         crate::dialogs_frame::group_rows(host, d);
         picks_range(host, d, &app.session, 0..2, PickLayout::Inline);
+    } else if matches!(d.kind, Kind::FacePattern(_)) {
+        // Measure from and Blend to show in Pattern on Face's Blend section.
+        picks_range(host, d, &app.session, crate::dialogs_face_pattern::TOP_INPUTS, PickLayout::Group);
+        crate::command_sketch::offer_row(app, d, host);
     } else if matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }))
         && super::targets::own_inputs_end(&d.inputs) > 5
     {
@@ -1779,6 +1784,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             render(host, [Field::choice("bf_op", "Operation", operation, &OP_LABELS)]);
             extra_options(host, "boundary_options", &mut d.extra, &[("Remove Tools", "remove_tools")]);
+        }
+        Kind::FacePattern(_) => {
+            enter |= crate::dialogs_face_pattern::draw(app, d, host);
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);

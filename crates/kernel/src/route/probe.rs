@@ -58,3 +58,11 @@ pub fn surface_net(surface: &SurfaceEval) -> Option<SplineNet> {
         Which::Solidcore => Solidcore.surface_net(surface),
     }
 }
+
+/// The surface's periods in u and v, `None` in a parameter it does not turn round in.
+#[must_use]
+pub fn surface_periods(surface: &SurfaceEval) -> [Option<f64>; 2] {
+    match which(OpKind::Query) {
+        Which::Solidcore => Solidcore.surface_periods(surface),
+    }
+}

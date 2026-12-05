@@ -82,4 +82,6 @@ pub trait Probes: Backend {
     fn surface_project(&self, surface: &Self::SurfaceEval, p: [f64; 3], accept: f64) -> Option<[f64; 2]>;
     /// The surface's control net when it evaluates as a B-spline, else `None`.
     fn surface_net(&self, surface: &Self::SurfaceEval) -> Option<SplineNet>;
+    /// The surface's periods in u and v, `None` in a parameter it does not turn round in.
+    fn surface_periods(&self, surface: &Self::SurfaceEval) -> [Option<f64>; 2];
 }
