@@ -94,6 +94,7 @@ struct Contact {
     device: egui::TouchDeviceId,
     id: egui::TouchId,
     start: Pos2,
+    starts_in_view: bool,
     at: Pos2,
     since: f64,
     moved: bool,
@@ -233,7 +234,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                     fingers.several = true;
                 }
                 if pos.is_finite() && fingers.contacts.len() < MAX_CONTACTS && !fingers.contacts.iter().any(|c| c.device == device && c.id == id) {
-                    fingers.contacts.push(Contact { device, id, start: pos, at: pos, since: now, moved: false });
+                    fingers.contacts.push(Contact { device, id, start: pos, starts_in_view, at: pos, since: now, moved: false });
                 }
             }
             TouchPhase::Move => {
@@ -254,6 +255,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let end = if pos.is_finite() { pos } else { c.at };
                 let tap = !taps.lost
                     && phase == TouchPhase::End
+                    && c.starts_in_view
                     && ends_in_view
                     && fingers.holding
                     && !fingers.several
@@ -382,7 +384,7 @@ fn palm(
             fingers.promoted.push(t);
         }
         if fingers.contacts.len() < MAX_CONTACTS && !fingers.contacts.iter().any(|c| c.device == d && c.id == t) {
-            fingers.contacts.push(Contact { device: d, id: t, start: at, at, since: now, moved: true });
+            fingers.contacts.push(Contact { device: d, id: t, start: at, starts_in_view: landed_in_view, at, since: now, moved: true });
         }
     }
     if fingers.promoted.len() < MAX_CONTACTS {
