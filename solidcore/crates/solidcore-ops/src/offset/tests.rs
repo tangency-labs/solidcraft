@@ -9910,9 +9910,10 @@ fn trim_neighbours_batch_defeature_translates_pending_feature_ids() {
 /// 1e-5 mm`) is refused as a typed crossing/touch refusal rather than failing post-stitch
 /// `SmFace` test #38.
 #[test]
+#[allow(clippy::disallowed_methods, clippy::approx_constant)] // closed-form oracle and exact -0.7071 mm pinch input
 fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
-    all_fixes();
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+    all_fixes();
 
     // Exact analytical volume of the 30x30x10 box ([-15,15]^2 x [0,10]) minus a Ø6 through-hole
     // at (10,10) and its 45° chamfer cone offset by d < 0 (top rim radius R = 4 - d*sqrt(2)):
@@ -9921,7 +9922,7 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
         let a = 5.0_f64;
         let big_r = 4.0 - d * 2.0_f64.sqrt();
         let area = |r: f64| -> f64 {
-            let full = core::f64::consts::PI * r * r;
+            let full = PI * r * r;
             if r <= a {
                 return full;
             }
@@ -9946,7 +9947,7 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
         let simpson = |lo: f64, hi: f64| -> f64 {
             let n = 4096_usize;
             let h = (hi - lo) / n as f64;
-            let f = |r: f64| area(r) - 9.0 * core::f64::consts::PI;
+            let f = |r: f64| area(r) - 9.0 * PI;
             let mut sum = f(lo) + f(hi);
             for i in 1..n {
                 let w = if i % 2 == 1 { 4.0 } else { 2.0 };
@@ -9961,7 +9962,7 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
                 _ => 0.0,
             })
             .sum();
-        9000.0 - 90.0 * core::f64::consts::PI - removed
+        9000.0 - 90.0 * PI - removed
     };
 
     let make = |use_extrude: bool| -> (Body, Vec<usize>) {
@@ -10021,17 +10022,23 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
             );
             assert!(b.is_manifold_solid().unwrap());
             let report = b.check(crate::CheckLevel::All).unwrap();
-            assert_eq!(report.failures, 0, "use_extrude={use_extrude} d={d}: {}", report.text);
+            assert_eq!(
+                report.failures, 0,
+                "use_extrude={use_extrude} d={d}: {}",
+                report.text
+            );
         }
     }
 
     // Pinch narrower than input B-rep tolerance (gap 9.56e-6 mm < 1e-5 mm): typed refusal,
     // never an untyped post-stitch SmFace test #38 failure.
-    let (b, faces) = make(true);
-    let o = order(&b);
-    let err = offset_faces(&b, &o, &faces, -0.7071).unwrap_err();
-    assert!(
-        matches!(err, Error::WallsTouch),
-        "expected typed WallsTouch refusal at -0.7071, got {err:?}"
-    );
+    for use_extrude in [false, true] {
+        let (b, faces) = make(use_extrude);
+        let o = order(&b);
+        let err = offset_faces(&b, &o, &faces, -0.7071).unwrap_err();
+        assert!(
+            matches!(err, Error::WallsTouch),
+            "use_extrude={use_extrude}: expected typed WallsTouch refusal at -0.7071, got {err:?}"
+        );
+    }
 }

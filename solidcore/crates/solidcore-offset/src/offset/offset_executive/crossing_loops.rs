@@ -1188,18 +1188,20 @@ impl OffsetExecutive {
         if self.is_kept_extension_restored(f) {
             return Ok(());
         }
-        // (the face's tolerance model: SmTol::GetZoneTol3d reads the surface's face; in a
-        // local operation the offset faces move back into `original`, whose check tests loops
-        // at `original`'s tolerance, so a pinch narrower than `original.tolerance()` is caught
-        // here instead of failing `SmFace` test #38 after the stitch)
-        let (zone_tol, uv_tol) = {
+        // (the face's tolerance model: SmTol::GetZoneTol3d reads the surface's face)
+        let (zone_tol, uv_tol, orig_uv_tol) = {
             let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?;
-            let mut zone_tol = zone_tol_3d(kernel, surface)?;
-            if self.operation() == OffsetOperation::LocalOperation {
-                zone_tol = zone_tol.max(original.tolerance());
-            }
+            let zone_tol = zone_tol_3d(kernel, surface)?;
             let uv_mid = surface.natural_uv_domain_with_nurb(kernel)?.mid();
-            (zone_tol, map_to_2d(kernel, zone_tol, uv_mid, surface)?)
+            let uv_tol = map_to_2d(kernel, zone_tol, uv_mid, surface)?;
+            let orig_uv_tol = if self.operation() == OffsetOperation::LocalOperation
+                && original.tolerance() > zone_tol
+            {
+                Some(map_to_2d(kernel, original.tolerance(), uv_mid, surface)?)
+            } else {
+                None
+            };
+            (zone_tol, uv_tol, orig_uv_tol)
         };
         let mut fu = present(face::upward_faceuse(b, f)?, FACE_NO_FACEUSE)?;
         if eu::faceuse_orientation(b, fu)? != OrientType::Same {
@@ -1295,6 +1297,37 @@ impl OffsetExecutive {
             &mut cuts,
         )?;
         if num_crossings == 0 {
+            // (not upstream, solidcraft#25317) in a local operation the offset face moves
+            // back into `original`, whose check tests loops at `original.tolerance()`. Two
+            // loops that do not cross at `zone_tol` but still approach within
+            // `original.tolerance()` form a sub-tolerance pinch that would fail `SmFace`
+            // test #38 after the stitch, so refuse it here as a typed wall touch.
+            if !one_loop {
+                if let Some(orig_uv_tol) = orig_uv_tol {
+                    let mut orig_cuts: Vec<Vec<(f64, i64)>> = vec![Vec::new(); edgeuses.len()];
+                    let orig_crossings = cut_at_crossings_refusing_touch(
+                        kernel,
+                        b,
+                        f,
+                        &CrossingInputs {
+                            one_loop,
+                            loop_edgeuses: &loop_edgeuses,
+                            loop_of: &loop_of,
+                            edgeuses: &edgeuses,
+                            uvs: &uvs,
+                            first_of_loop: &first_of_loop,
+                            tol_3d,
+                            shallow_crossings: false,
+                            only_clear_crossings: false,
+                            uv_tol: orig_uv_tol,
+                        },
+                        &mut orig_cuts,
+                    )?;
+                    if orig_crossings != 0 {
+                        return Err(walls_touch(WallContact::Touch));
+                    }
+                }
+            }
             // (not upstream) a loop crossing nowhere bounds the face unless it winds round
             // the other way: the whole face turned inside out
             let inverted = one_loop
@@ -2527,9 +2560,9 @@ impl OffsetExecutive {
                 let next: Vec<usize> = (0..pool.len())
                     .filter(|&i| {
                         !used.get(i).copied().unwrap_or(true)
-                            && pool
-                                .get(i)
-                                .is_some_and(|(m, _, _)| m.ends.iter().any(|p| p.distance(here) <= fit))
+                            && pool.get(i).is_some_and(|(m, _, _)| {
+                                m.ends.iter().any(|p| p.distance(here) <= fit)
+                            })
                     })
                     .collect();
                 let [i] = next.as_slice() else {
@@ -2544,7 +2577,9 @@ impl OffsetExecutive {
                 };
                 path.push(*i);
             }
-            let contiguous_for = |want_s: Option<usize>, want_t: Option<usize>| -> Result<Vec<usize>> {
+            let contiguous_for = |want_s: Option<usize>,
+                                  want_t: Option<usize>|
+             -> Result<Vec<usize>> {
                 let mut indices = Vec::new();
                 let mut started = false;
                 let mut ended = false;
@@ -2583,7 +2618,16 @@ impl OffsetExecutive {
                         ends: m.ends,
                     });
                 }
-                self.cut_wall(kernel, original, b, wall, &meeting, beyond, tol_3d, notifications)?;
+                self.cut_wall(
+                    kernel,
+                    original,
+                    b,
+                    wall,
+                    &meeting,
+                    beyond,
+                    tol_3d,
+                    notifications,
+                )?;
             }
         }
         Ok(())
@@ -2853,7 +2897,7 @@ impl OffsetExecutive {
             for e in face_edges(b, g)? {
                 let all_gone = !edge::faces(b, e, None)?.iter().any(|h| !gone.contains(h));
                 for u in b.edge(e)?.edgeuses.clone() {
-                    if !all_gone && !gone.contains(&eu::face(b, u)?) {
+                    if !all_gone && !eu::face(b, u)?.is_some_and(|h| gone.contains(&h)) {
                         continue;
                     }
                     for original_use in self.edgeuse_to_edgeuses.firsts(u) {
