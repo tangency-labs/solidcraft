@@ -540,6 +540,25 @@ fn body_feature(app: &SolveApp, body: &str) -> Option<u64> {
     crate::open_meshing::session_world(&app.session).body(body).map(|b| b.feature)
 }
 
+/// The features that built the bodies a body transfer moves (#26732), in timeline order and
+/// without the transfers themselves: where those bodies are changed, which is in the history of
+/// the component they came from. Empty when the feature is not a transfer.
+fn transfer_sources(app: &SolveApp, transfer: u64) -> Vec<u64> {
+    let doc = &app.session.doc;
+    let Some(FeatureKind::BodyTransfer { bodies, .. }) = doc.feature(transfer).map(|f| &f.kind) else { return Vec::new() };
+    let built = app.session.body_features();
+    let mut out: Vec<u64> = bodies
+        .iter()
+        .filter_map(|b| built.get(&b.0))
+        .flatten()
+        .copied()
+        .filter(|id| !matches!(doc.feature(*id).map(|f| &f.kind), Some(FeatureKind::BodyTransfer { .. })))
+        .collect();
+    out.sort_by_key(|id| doc.feature_index(*id));
+    out.dedup();
+    out
+}
+
 /// Remove Tube ("Remove N Tubes") when every one of `bodies` is a member of one Frame Member; off
 /// while any of them is locked (`frame.remove_member` doesn't look at locks).
 fn remove_tube_item(app: &SolveApp, bodies: &[String]) -> Option<Item> {
@@ -1070,6 +1089,10 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
     ]);
+    // A body transfer leads back to where its bodies came from (#26732).
+    if let Some(f) = feature.filter(|_| !rule.many) {
+        items.extend(crate::timeline::transfer_items(&f.kind, id));
+    }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
     if app.preferences.history_in_browser {
@@ -2962,6 +2985,14 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 // Selected first: the rows above the body stay marked until the selection changes.
                 let _ = app.run("select.set", json!({"items": [{"type": "body", "name": b}]}));
                 crate::browser::reveal_body(app, b);
+            } else if let Some(component) = id_of(&p, "component") {
+                // A component, at its first placement (a body transfer's source, #26732):
+                // selected, so its row stands out also when it was already in view.
+                let path = app.session.doc.first_path(component);
+                if !path.is_empty() {
+                    let _ = app.run("select.set", json!({"items": [{"type": "occurrence", "path": &path}]}));
+                    crate::browser::reveal_occurrence(app, &path);
+                }
             } else if let Some(id) = id_of(&p, "construction") {
                 crate::browser::reveal_construction(app, id);
             } else if let Some(features) = ids_of(&p, "features") {
@@ -2989,12 +3020,18 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.findTimeline" => {
             let body = p.get("body").and_then(Value::as_str);
-            let f = id_of(&p, "feature").or_else(|| body.and_then(|b| body_feature(app, b)));
+            // A body transfer's bodies: the features that built them, the first one shown. Worked
+            // out on the click, not while the menu is drawn: it walks the whole history.
+            let built = id_of(&p, "transfer").map(|t| transfer_sources(app, t));
+            let f = match &built {
+                Some(built) => built.first().copied(),
+                None => id_of(&p, "feature").or_else(|| body.and_then(|b| body_feature(app, b))),
+            };
             if let Some(f) = f.filter(|f| app.session.doc.feature(*f).is_some()) {
                 // Every selected feature stays selected and has its folders opened. An id that
                 // names no feature is left out. `f`, the row the menu was opened on, is revealed
                 // last: the Browser has one reveal slot, and the timeline scrolls to `f`.
-                let listed = ids_of(&p, "features").unwrap_or_default();
+                let listed = built.unwrap_or_else(|| ids_of(&p, "features").unwrap_or_default());
                 let others: Vec<u64> = listed.into_iter().filter(|id| *id != f && app.session.doc.feature(*id).is_some()).collect();
                 let mut all = others.clone();
                 all.push(f);

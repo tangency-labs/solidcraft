@@ -771,8 +771,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     v.push(rule.one(Item::action("timeline.roll_to", "Roll History Marker Here", "rollback").with(json!({ "feature": id }))));
     // What every selected feature made, under the rule.
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
+    v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
+    if !rule.many {
+        v.extend(transfer_items(&feature.kind, id));
+    }
     v.extend([
-        Item::action("ui.findBrowser", "Find in Browser", "list").with(find),
         Item::sep(),
         Item::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),
         Item::action("timeline.paste", "Paste", "paste").with(json!({})).on_if(!app.session.clipboard.is_empty()),
@@ -834,15 +837,47 @@ pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Opt
     }
 }
 
+/// What a body transfer does, in words (#26732): the bodies it moves and the components it moves
+/// them from and to, by name, as `timeline.inspect` gives only their ids. `None` for any other
+/// feature.
+pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String> {
+    let FeatureKind::BodyTransfer { bodies, from, to, .. } = kind else { return None };
+    let component = |id: u64| {
+        if id == 0 {
+            return tr!("timeline.body_transfer_design").to_string();
+        }
+        doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| crate::i18n::tr_name(&c.name))
+    };
+    let bodies = bodies.iter().map(|b| crate::i18n::tr_name(&b.0)).collect::<Vec<_>>().join(", ");
+    let (from, to) = (component(*from), component(*to));
+    Some(solidcraft_ui_text::format("timeline.body_transfer_moves", &[("bodies", &bodies), ("from", &from), ("to", &to)]))
+}
+
+/// A body transfer's menu items, in the History and in the Browser (#26732): Find in Browser for
+/// the component it took its bodies from (none for the design itself, whose row is always open),
+/// and Find in Timeline for the features that built them, which sit in that component's history.
+/// None for any other feature.
+pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+    let FeatureKind::BodyTransfer { from, .. } = kind else { return Vec::new() };
+    let mut v = Vec::new();
+    if *from != 0 {
+        v.push(Item::action("ui.findBrowser", "Find Source Component in Browser", "list").with(json!({ "component": from })));
+    }
+    v.push(Item::action("ui.findTimeline", "Find Body Features in Timeline", "rollback").with(json!({ "transfer": id })));
+    v
+}
+
 /// A feature's tooltip in the bottom and the left History: its name and type, its error and
-/// warning, then why a rolled-back feature isn't shown, a sketch's state, the time it took and
-/// the edit hint. Both Histories show this one, so the two stay identical (#14027).
+/// warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
+/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
+/// identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
     result: Option<&FeatureResult>,
     rolled: bool,
     sketch_state: Option<crate::sketch_state::SketchState>,
+    transfer: Option<String>,
 ) -> StatusTip {
     // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
     // user sees "Fillet", not "FilletFeature".
@@ -856,6 +891,7 @@ pub(crate) fn feature_tooltip(
     if rolled {
         lines.push(tr!("timeline.feature_rolled_back").to_string());
     }
+    lines.extend(transfer);
     lines.extend(sketch_state.map(|state| state.text()));
     if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
         let distance = format!("{distance:.6}");
@@ -1698,7 +1734,8 @@ impl history_bar::Contents for BarSteps<'_> {
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state);
+            let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
+            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
@@ -2264,12 +2301,12 @@ mod tests {
         assert!(!crate::icon_svg::resolve(icon).placeholder);
 
         let _en = solidcraft_ui_text::scope("en");
-        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
         assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
 
         let _ja = solidcraft_ui_text::scope("ja");
-        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
     }
