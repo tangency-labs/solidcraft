@@ -1083,7 +1083,7 @@ pub struct PointerState {
     press_click_count: u32,
 
     /// Where did the last click originate?
-    /// `None` at the start of a click sequence.
+    /// `None` if no mouse click occurred.
     last_click_pos: Option<Pos2>,
 
     /// When did the pointer get click last?
@@ -1206,12 +1206,7 @@ impl PointerState {
                         let click = if clicked {
                             let count = self.click_count(time, pos);
 
-                            // SolidCraft: only a click in the same sequence can count toward a triple-click.
-                            self.last_last_click_time = if self.last_click_pos.is_some() {
-                                self.last_click_time
-                            } else {
-                                f64::NEG_INFINITY
-                            };
+                            self.last_last_click_time = self.last_click_time;
                             self.last_click_time = time;
                             self.last_click_pos = Some(pos);
 
@@ -1232,12 +1227,6 @@ impl PointerState {
                     }
 
                     self.down[button as usize] = pressed; // must be done after the above call to `could_any_button_be_click`
-                }
-                #[cfg(target_os = "macos")]
-                Event::WindowFocused(false) => {
-                    // SolidCraft: the click that activates a Mac window starts a new sequence.
-                    // Clicks made in another app never reach this window.
-                    self.last_click_pos = None;
                 }
                 Event::PointerGone => {
                     self.latest_pos = None;
@@ -1406,10 +1395,9 @@ impl PointerState {
     /// Used both when a button is pressed (for [`Self::press_click_count`])
     /// and when it is released (for [`Click::count`]), so that the two always agree.
     fn click_count(&self, time: f64, pos: Pos2) -> u32 {
-        let Some(last_pos) = self.last_click_pos else {
-            return 1;
-        };
-        let click_dist_sq = last_pos.distance_sq(pos);
+        let click_dist_sq = self
+            .last_click_pos
+            .map_or(0.0, |last_pos| last_pos.distance_sq(pos));
 
         let double_click = (time - self.last_click_time) < self.options.max_double_click_delay
             && click_dist_sq < self.options.max_click_dist * self.options.max_click_dist;
