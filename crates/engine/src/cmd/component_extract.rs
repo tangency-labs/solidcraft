@@ -373,6 +373,48 @@ fn history_from_outside(
     Ok(pulled)
 }
 
+/// The feature after which no result here has body `body` any more: what used it up.
+fn user_of<'a>(s: &'a Session, body: &str) -> Option<&'a solidcraft_doc::Feature> {
+    let mut had = false;
+    for f in &s.doc.features {
+        let Some(r) = s.model.result(f.id) else { continue };
+        let has = r.state.body(body).is_some();
+        if had && !has {
+            return Some(f);
+        }
+        had = has;
+    }
+    None
+}
+
+/// Whether a feature outside `sc` used up body `body` here: the new design keeps it, and that
+/// feature takes it from the link.
+fn used_up_outside(s: &Session, sc: &Scope, body: &str) -> bool {
+    user_of(s, body).is_some_and(|f| !sc.inside.contains(&f.id))
+}
+
+/// Where the link of `sc` goes, as an index into this design's features: where the component's
+/// last feature is, or at the first feature outside that uses up a body of its new design `part`
+/// when that comes first (it takes the body from the link). The swap's check finds whether a
+/// feature outside between the two read one of its bodies as it was before then.
+fn link_end(s: &Session, sc: &Scope, part: &Session) -> usize {
+    let features = &s.doc.features;
+    let last = features.iter().rposition(|f| sc.inside.contains(&f.id)).unwrap_or(features.len());
+    let state = s.model.state();
+    let first_use = part
+        .model
+        .state()
+        .bodies
+        .iter()
+        // Only a body this design no longer has was used up here
+        .filter(|b| state.body(&b.name).is_none())
+        .filter_map(|b| user_of(s, &b.name))
+        .filter(|f| !sc.inside.contains(&f.id))
+        .filter_map(|f| s.doc.feature_index(f.id))
+        .min();
+    first_use.map_or(last, |u| u.min(last))
+}
+
 /// The last feature that put body `body` in another component.
 fn mover(s: &Session, body: &str) -> Option<String> {
     let mut found = None;
@@ -617,8 +659,11 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         return Err(bad(cmd, format!("{name} does not build on its own: {}", failing.join("; "))));
     }
     let (state, built) = (s.model.state(), part.model.state());
-    if built.bodies.len() != bodies.len() {
-        return Err(bad(cmd, format!("{name} builds {} bodies on its own instead of {}", built.bodies.len(), bodies.len())));
+    // The bodies it builds that a feature outside it uses up here go along: the swap's check finds
+    // whether that feature still does, from the link
+    let used_up = built.bodies.iter().filter(|b| !bodies.contains(&b.name) && used_up_outside(s, sc, &b.name)).count();
+    if built.bodies.len() != bodies.len() + used_up {
+        return Err(bad(cmd, format!("{name} builds {} bodies on its own instead of {}", built.bodies.len(), bodies.len() + used_up)));
     }
     let identity = solidcraft_doc::IDENTITY;
     for b in bodies {
@@ -881,7 +926,8 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let state = s.model.state();
     let before = Before::take(s)?;
-    let last = s.doc.features.iter().rposition(|f| sc.inside.contains(&f.id)).unwrap_or(s.doc.features.len());
+    // Where the component's last feature was, or before a feature outside that uses up its body
+    let last = link_end(s, &sc, &part);
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, &sc);
     let d = s.doc_mut();
@@ -2057,6 +2103,96 @@ mod tests {
         run(&mut part, "doc.open", json!({"path": file}));
         assert!(part.model.results.iter().all(|r| r.error.is_none()));
         assert_eq!(volumes(&part).keys().collect::<Vec<_>>(), ["Block", "Own"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Holder, with bodies Kept and Spare, and RemoveSpare at the design's root removing Spare.
+    fn holder_with_a_spare() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Holder"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Kept"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "operation": "new", "body_name": "Spare"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Spare"], "name": "RemoveSpare"}));
+        s
+    }
+
+    /// A body a feature outside the component uses up (a reference body removed later) is one its
+    /// design builds on its own and this design has not: the new design keeps it, and the feature
+    /// here takes it from the link.
+    #[test]
+    fn extract_keeps_a_body_a_feature_outside_uses_up() {
+        let dir = folder("used-up");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        let world = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert_eq!(out["bodies"], json!(["Kept"]), "{out}");
+        assert_eq!(shapes(&s), world, "the design looks as it did");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").map(|c| c.id).unwrap();
+        let link = s.doc.links[&holder].feature;
+        let at = |id: u64| s.doc.features.iter().position(|f| f.id == id).unwrap();
+        let remove = s.doc.features.iter().find(|f| f.name == "RemoveSpare").map(|f| f.id).unwrap();
+        assert!(at(link) < at(remove), "the link comes before what uses its Spare up");
+        let mut linked: Vec<String> =
+            s.model.result(link).unwrap().state.bodies.iter().filter(|b| b.feature == link).map(|b| b.name.clone()).collect();
+        linked.sort_unstable();
+        assert_eq!(linked, ["Kept", "Spare"]);
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert!(part.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(volumes(&part).keys().collect::<Vec<_>>(), ["Kept", "Spare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A feature outside that uses up a body of the component before the component's last
+    /// feature takes it from the link all the same: the link comes just before that feature.
+    #[test]
+    fn extract_puts_the_link_before_a_feature_outside_that_uses_up_a_body_of_it() {
+        let dir = folder("used-up-early");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").map(|c| c.id).unwrap();
+        run(&mut s, "component.activate", json!({"component": holder}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 20, 0], "operation": "new", "body_name": "Late"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let world = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component": "Holder", "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert_eq!(shapes(&s), world, "the design looks as it did");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let link = s.doc.links[&holder].feature;
+        let at = |id: u64| s.doc.features.iter().position(|f| f.id == id).unwrap();
+        let remove = s.doc.features.iter().find(|f| f.name == "RemoveSpare").map(|f| f.id).unwrap();
+        assert!(at(link) < at(remove), "the link comes before what uses its Spare up");
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!(volumes(&part).keys().collect::<Vec<_>>(), ["Kept", "Late", "Spare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Coming before such a feature, the link would also come before a feature outside that read
+    /// a body of the component as it was then, before the component changed it: refused.
+    #[test]
+    fn extract_refuses_to_come_before_a_feature_that_read_a_body_as_it_was() {
+        let dir = folder("used-up-read");
+        let file = dir.join("holder.sc");
+        let mut s = holder_with_a_spare();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [-10, -10, 8], "operation": "new", "body_name": "Lid"}));
+        run(&mut s, "solid.combine", json!({"target": "Lid", "tools": ["Kept"], "operation": "cut", "keep_tools": true}));
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").map(|c| c.id).unwrap();
+        run(&mut s, "component.activate", json!({"component": holder}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 10], "operation": "new", "body_name": "Grow"}));
+        run(&mut s, "solid.combine", json!({"target": "Kept", "tools": ["Grow"], "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let err = s.execute("component.extract", &json!({"component": "Holder", "path": file})).unwrap_err().to_string();
+        assert!(err.contains("would look different without the history of Holder"), "{err}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
