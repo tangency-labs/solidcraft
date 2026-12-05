@@ -3117,20 +3117,40 @@ mod tests {
         assert!(ticket::evidence(&app, None, None, None).design.is_some());
     }
 
+    /// One ticket frame, appending any browser address it opened.
+    fn pump_frame(app: &mut SolveApp, ctx: &egui::Context, opened: &mut Vec<String>) {
+        let mut out = ctx.run_ui(Default::default(), |ui| tickets::tick(app, ui.ctx()));
+        // No painter takes the font atlas: drop it on purpose (egui asserts otherwise).
+        out.textures_delta.clear();
+        opened.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
+            egui::OutputCommand::OpenUrl(u) => Some(u.url),
+            _ => None,
+        }));
+    }
+
+    /// A fixed count of frames. Does not sleep, and does not fail if nothing finishes.
+    fn pump_frames(app: &mut SolveApp, ctx: &egui::Context, count: usize) -> Vec<String> {
+        let mut opened = Vec::new();
+        for _ in 0..count {
+            pump_frame(app, ctx, &mut opened);
+        }
+        opened
+    }
+
     /// Frames until `done` says stop, collecting the addresses opened in the browser.
+    /// A condition that is still false after 15 seconds fails in the open.
     fn frames_until(app: &mut SolveApp, ctx: &egui::Context, mut done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
         let mut opened = Vec::new();
-        for _ in 0..400 {
-            let mut out = ctx.run_ui(Default::default(), |ui| tickets::tick(app, ui.ctx()));
-            // No painter takes the font atlas: drop it on purpose (egui asserts otherwise).
-            out.textures_delta.clear();
-            opened.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
-                egui::OutputCommand::OpenUrl(u) => Some(u.url),
-                _ => None,
-            }));
+        let started = std::time::Instant::now();
+        loop {
+            pump_frame(app, ctx, &mut opened);
             if done(app) {
                 break;
             }
+            if started.elapsed() >= std::time::Duration::from_secs(15) {
+                panic!("the frame condition never became true");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         opened
     }
@@ -3229,7 +3249,7 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 2, "the draft is asked for twice, then the report waits");
         assert_eq!(tickets::queue::list(&dir).len(), 1, "one report kept");
         let sent = requests.lock().unwrap().len();
-        frames_until(&mut app, &ctx, |_| false);
+        pump_frames(&mut app, &ctx, 400);
         assert_eq!(requests.lock().unwrap().len(), sent, "nothing goes by itself");
 
         online.store(true, std::sync::atomic::Ordering::SeqCst);
