@@ -160,11 +160,18 @@ impl<'a> FaceMap<'a> {
     /// [`FaceMap::accept`] of the face's surface; `None` for one farther off or where the flat
     /// has no point.
     pub(crate) fn image_xy(&self, p: Vec3) -> Option<[f64; 2]> {
-        let uv = probe::surface_project(&self.eval, [p.x, p.y, p.z], self.accept)?;
+        self.image_xy_within(p, self.accept)
+    }
+
+    /// [`FaceMap::image_xy`] for a point within `reach` of the face's surface: the mesher asks
+    /// for sizes at the middles of chords too, which lie inside a curved face by their sag.
+    pub(crate) fn image_xy_within(&self, p: Vec3, reach: f64) -> Option<[f64; 2]> {
+        let reach = reach.max(self.accept);
+        let uv = probe::surface_project(&self.eval, [p.x, p.y, p.z], reach)?;
         // The projection finds the nearest point of the surface however far off `p` is (the
         // bottom of a plate under an image on its top): only a point on the surface is the face's.
         let (q, _, _) = probe::surface_derivs(&self.eval, uv[0], uv[1])?;
-        if !(dot(p - v3(q), p - v3(q)).sqrt() <= self.accept) {
+        if !(dot(p - v3(q), p - v3(q)).sqrt() <= reach) {
             return None;
         }
         let uv = [self.uv0[0] + near(uv[0] - self.uv0[0], self.periods[0]), self.uv0[1] + near(uv[1] - self.uv0[1], self.periods[1])];

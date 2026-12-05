@@ -310,3 +310,67 @@ fn the_fine_triangles_stay_on_the_picked_face() {
     assert!(sides <= 1000, "{sides} triangles on the sides");
     assert!(top > 10 * (bottom + sides), "{top} on top");
 }
+
+/// A disc 2 mm high, its wall steep: the wall's triangles come out finer than with the size the
+/// resolution asks (0.29 mm against 0.45 mm across the plate, on average), and its sides are
+/// turned along it, so at least a tenth fewer pairs meet at more than 15° than with the sides as
+/// they were meshed (about a fifth fewer here). Closed either way, with about the same volume.
+#[test]
+fn a_steep_wall_takes_finer_triangles_turned_along_it() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 40.0, 8.0)).unwrap();
+    let n = 64;
+    let image =
+        Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 31.5).hypot((k / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect()).unwrap();
+    let r =
+        Relief { face: face_at(&body, v(20.0, 20.0, 8.0)), anchor: v(20.0, 20.0, 8.0), width: 32.0, height: 2.0, resolution: 0.5, ..top_relief() };
+    let (turned, kept) = (relief(&body, &image, &r).unwrap(), relief_with(&body, &image, &r, false, FINER).unwrap());
+    let sharp = |m: &ReliefMesh, deg: f64| {
+        let p = |i: u32| m.positions[i as usize];
+        let normal = |t: &[u32; 3]| {
+            let c = map_cross(p(t[1]) - p(t[0]), p(t[2]) - p(t[0]));
+            c * (1.0 / map_dot(c, c).sqrt())
+        };
+        let mut pairs = std::collections::HashMap::new();
+        for (k, t) in m.triangles.iter().enumerate() {
+            for s in 0..3 {
+                let (a, b) = (t[s], t[(s + 1) % 3]);
+                pairs.entry((a.min(b), a.max(b))).or_insert_with(Vec::new).push(k);
+            }
+        }
+        // Sharper than the angle and above the plate (its own box edges are not counted).
+        pairs
+            .iter()
+            .filter(|((a, b), ts)| p(*a).z > 8.0 + 1e-9 && p(*b).z > 8.0 + 1e-9 && ts.len() == 2)
+            .filter(|(_, ts)| map_dot(normal(&m.triangles[ts[0]]), normal(&m.triangles[ts[1]])) < deg.to_radians().cos())
+            .count()
+    };
+    let (sharp_turned, sharp_kept) = (sharp(&turned, 15.0), sharp(&kept, 15.0));
+    assert!(closed(&turned) && closed(&kept));
+    // Turning a diagonal of a pair not in one plane moves the surface a little: well within 1 %
+    // of the volume the disc adds (π × 10² mm² × 2 mm, less its sloped rim).
+    let added = volume(&kept) - 40.0 * 40.0 * 8.0;
+    assert!(added > 500.0 && added < 640.0, "{added}");
+    assert!((volume(&turned) - volume(&kept)).abs() < 0.01 * added, "{} {}", volume(&turned), volume(&kept));
+    assert!(sharp_turned * 10 < sharp_kept * 9, "{sharp_turned} sharp pairs turned, {sharp_kept} as meshed");
+    // The wall: triangles steeper than 45°, their sides measured across the plate.
+    let wall = |m: &ReliefMesh| {
+        let p = |i: u32| m.positions[i as usize];
+        let sides: Vec<f64> = m
+            .triangles
+            .iter()
+            .filter(|t| t.iter().all(|&i| p(i).z > 8.0 - 1e-9) && t.iter().any(|&i| p(i).z > 8.0 + 1e-9))
+            .filter(|t| {
+                let c = map_cross(p(t[1]) - p(t[0]), p(t[2]) - p(t[0]));
+                c.z.abs() < 45f64.to_radians().cos() * map_dot(c, c).sqrt()
+            })
+            .flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3])))
+            .map(|(a, b)| (p(a).x - p(b).x).hypot(p(a).y - p(b).y))
+            .collect();
+        (sides.len(), sides.iter().sum::<f64>() / sides.len().max(1) as f64, sides.iter().copied().fold(0.0, f64::max))
+    };
+    // As fine as the resolution, the wall's sides run about half a millimetre; at most `FINER`
+    // times finer, the steeper part of the wall asks less, and the sides shrink on average.
+    let coarse = relief_with(&body, &image, &r, true, 1.0).unwrap();
+    let ((n_fine, fine, _), (n_coarse, plain, _)) = (wall(&turned), wall(&coarse));
+    assert!(n_fine > n_coarse && fine < 0.75 * plain, "{fine} mm against {plain} mm");
+}

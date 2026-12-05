@@ -3,13 +3,15 @@
 //! The image is first smoothed to what triangles of the resolution can follow ([`Grey::smoothed`]):
 //! a step sharper than a triangle would otherwise come out as spikes wherever the triangles'
 //! corners fall. The body is meshed by the kernel's mesh path with a size field that asks for fine
-//! triangles only where the image has a slope ([`Grey::detail_distance`]), and coarser ones farther
-//! from it. Each
-//! point inside the face then moves along the face's normal there by the image's level under it;
-//! the face's border points stay, so the face still meets its neighbours and the mesh stays closed.
+//! triangles only where the image has a slope ([`Grey::detail_distance`]), finer still on a wall
+//! steeper than it is wide, and coarser ones farther from it. Each point inside the face then
+//! moves along the face's normal there by the image's level under it; the face's border points
+//! stay, so the face still meets its neighbours and the mesh stays closed. The face's sides are
+//! last turned to run along the walls rather than across them (`align`).
 //! A relief that would fold into itself (taller than a concave face's curvature allows) is
 //! refused with the height that fits.
 
+mod align;
 mod grey;
 mod map;
 
@@ -24,6 +26,9 @@ use map::FaceMap;
 
 /// The most triangles a relief may have unless the caller asks for another limit.
 pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
+
+/// The most times finer than the resolution a steep wall's triangles are.
+const FINER: f64 = 4.0;
 
 /// How fast the asked triangle side grows with the distance from the image's slopes: half a
 /// millimetre more side for each two millimetres farther.
@@ -97,6 +102,12 @@ fn positive(x: f64) -> bool {
 /// [`ReliefError`]: numbers out of range, a mesh body, a face or centre not on the body, a mesh
 /// the kernel refuses, too many triangles, or a relief that folds.
 pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, ReliefError> {
+    relief_with(body, image, r, true, FINER)
+}
+
+/// [`relief`], its face's sides turned to follow the image ([`align::align_edges`]) or not, and
+/// its steep walls' triangles at most `finer` times finer than the resolution (1: as fine).
+pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, finer: f64) -> Result<ReliefMesh, ReliefError> {
     if body.is_mesh() {
         return Err(ReliefError::Input("a mesh body has no faces to raise an image from; pick a face of a solid".into()));
     }
@@ -118,11 +129,21 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
     let (image, side) = (smooth.as_ref(), side as f64);
     let pixel_mm = iw / w * side;
     let detail = image.detail_distance();
+    // How steep the relief rises at each pixel (height over width): a wall steeper than its
+    // run takes triangles finer by as much (at most `FINER` times), so it is cut into enough
+    // triangles to follow it rather than across it.
+    let steepness: Vec<f64> = (0..image.height())
+        .flat_map(|j| (0..image.width()).map(move |i| (i as f64 + 0.5, j as f64 + 0.5)))
+        .map(|(x, y)| {
+            let (gx, gy) = ((image.at(x + 1.0, y) - image.at(x - 1.0, y)) / 2.0, (image.at(x, y + 1.0) - image.at(x, y - 1.0)) / 2.0);
+            r.height * (gx * gx + gy * gy).sqrt() / pixel_mm
+        })
+        .collect();
     let size_at = |p: Vec3| -> f64 {
         let Some(distances) = detail.as_ref() else {
             return f64::NAN;
         };
-        let Some(xy) = map.image_xy(p) else {
+        let Some(xy) = map.image_xy_within(p, r.resolution) else {
             return f64::NAN;
         };
         let [px, py] = to_pixels(xy);
@@ -133,7 +154,8 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
         let cy = py.clamp(0.0, sh - 1e-9);
         let outside = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
         let at = distances.get(cy as usize * image.width() + cx as usize).copied().map_or(f64::INFINITY, f64::from);
-        r.resolution + GRADE * (outside + at) * pixel_mm
+        let steep = steepness.get(cy as usize * image.width() + cx as usize).copied().unwrap_or(0.0);
+        r.resolution / steep.clamp(1.0, finer.max(1.0)) + GRADE * (outside + at) * pixel_mm
     };
     let spec = MeshSpec { chord: (r.resolution * 0.05).max(body.size() * 1e-6), size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if detail.is_some() { Some(&size_at) } else { None };
@@ -201,7 +223,17 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
     if fits < 1.0 {
         return Err(ReliefError::Folds { max_height: r.height * fits * 0.99 });
     }
-    Ok(ReliefMesh { positions, triangles: mesh.triangles, moved })
+    // Sides turned along the walls; kept only if no triangle turns over on the way up.
+    let mut triangles = mesh.triangles;
+    if align {
+        let mut turned = triangles.clone();
+        if align::align_edges(&mesh.positions, &positions, &mut turned, &mesh.tri_face, r.face) > 0
+            && fold_limit(&mesh.positions, &positions, &turned, &mesh.tri_face, r.face) >= 1.0
+        {
+            triangles = turned;
+        }
+    }
+    Ok(ReliefMesh { positions, triangles, moved })
 }
 
 /// [`relief`] made into a mesh body (coincident points merged, a closed mesh wound outward).
