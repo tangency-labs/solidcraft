@@ -1981,6 +1981,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
             part: None,
+            numbers: Vec::new(),
             section,
             evaluated: None,
         });

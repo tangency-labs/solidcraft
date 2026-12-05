@@ -7,11 +7,14 @@
 //! Placing a parts list saves the item numbers its view shows, once for each view, so what is
 //! printed doesn't move. Numbers are the design's, not the drawing's: undoing the placing puts back
 //! only the drawing, as every drawing step does, and the numbers stay, which are the ones the view
-//! showed anyway.
+//! showed anyway. `drawing.parts_list.renumber` numbers a list's view again, as
+//! `assembly.bom.renumber` does, in a step of the drawing: its undo puts back the numbers it changed
+//! ([`crate::Snapshot::numbers`]), and every list of that view and every balloon follow.
 
 use std::sync::Arc;
 
 use serde_json::Value;
+use solidcraft_doc::bom::Order;
 use solidcraft_doc::drawing::table::{Kind, MassFormat, PartsList, SheetTable};
 use solidcraft_doc::drawing::{Drawing, OnSheet, SheetComponent};
 use solidcraft_doc::ids;
@@ -26,7 +29,7 @@ use crate::drawing_table_paper::{Unplaced, drawing_space, place};
 use crate::params::bad;
 use crate::schema::drawing_table::{
     AddParams, DeleteParams, DeleteResult, EditParams, InspectOverride, InspectParams, InspectResult, InspectRow, InspectWarning, KindParam, ListSet,
-    TableResult, TableSet,
+    RenumberParams, RenumberResult, TableResult, TableSet,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -39,6 +42,10 @@ const DELETE: &str = "drawing.table.delete";
 const DELETE_CONTRACT: TypedContract<DeleteParams> = TypedContract::new();
 const INSPECT: &str = "drawing.table.inspect";
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
+const RENUMBER: &str = "drawing.parts_list.renumber";
+const RENUMBER_CONTRACT: TypedContract<RenumberParams> = TypedContract::new();
+/// Why Renumber can't run on a drawing with no parts list: the ribbon's tooltip and the command's refusal.
+const NO_PARTS_LIST: &str = "the drawing has no parts list: place one first";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Table", crate::checked!("drawing.table.add", add)).begins_edit()
@@ -85,6 +92,23 @@ pub static COMMANDS: &[CommandSpec] = &[
              rect_mm, balloons?: how many point at it}] those it shows, listed: how many before its filter, overrides?: [{row, column, text, replaced}], warnings?: \
              [{row?, column, warning: width|height|chars}]}, laid out in the drawing's font as the sheet draws it. Read-only; a parts \
              list showing a mass weighs the design.",
+        ),
+    CommandSpec::new(RENUMBER, "Renumber", crate::checked!("drawing.parts_list.renumber", renumber))
+        .icon("bom")
+        .in_drawing()
+        .enabled(has_parts_list)
+        .doc_only()
+        .contract(&RENUMBER_CONTRACT)
+        .output(output_schema_for::<RenumberResult>)
+        .params(
+            "table?: a parts list's id (default: the sheet's only parts list when `sheet` is given, else the drawing's only \
+             one; with several, give one); sheet?: id or name; start?: 1; step?: 1 (whole numbers, 1 to 999999); order?: \
+             item (default: the order the list shows, closing the gaps) | list (by part number). Numbers the rows of the \
+             list's view as assembly.bom.renumber does: each level on its own (in all levels, within its parent); locked \
+             rows keep their numbers and the others skip them; rows that are gone are forgotten. The numbers are the \
+             design's, so every parts list of that view and every balloon that reads one shows them, on every sheet. A \
+             list of a linked design is refused. One undo step of the drawing, none when nothing changes; no model is \
+             evaluated → {table, component, levels, numbered, rows: as assembly.bom gives them, total_occurrences}",
         ),
 ];
 
@@ -135,6 +159,52 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(named)
     })?;
     serde_json::to_value(DeleteResult { table: ids::encode(id), balloons }).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Renumber is offered while the open drawing has a parts list on any sheet (`in_drawing` refuses
+/// first when no drawing is open).
+fn has_parts_list(s: &Session) -> std::result::Result<(), String> {
+    match s.drawing(RENUMBER).map(|d| d.only_parts_list(None)) {
+        Ok(Err(lists)) if lists.is_empty() => Err(NO_PARTS_LIST.into()),
+        _ => Ok(()),
+    }
+}
+
+fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: RenumberParams = crate::schema::read(RENUMBER, p)?;
+    let how = super::bom::renumbering(p, Order::Item, RENUMBER)?;
+    let record = s.drawing(RENUMBER)?.clone();
+    let sheet = request.sheet.as_deref().map(|named| sheet_id(&record, named, RENUMBER)).transpose()?;
+    let (id, list) = match request.table {
+        Some(table) => {
+            let list = record.tables.by_id(table.0).and_then(listed);
+            (table.0, list.ok_or_else(|| bad(RENUMBER, format!("`table` {} is no parts list of the drawing", ids::encode(table.0))))?)
+        }
+        None => record.only_parts_list(sheet).map_err(|lists| {
+            let named: Vec<String> = lists.iter().map(|id| ids::encode(*id)).collect();
+            match named.as_slice() {
+                [] => bad(RENUMBER, NO_PARTS_LIST),
+                _ => bad(RENUMBER, format!("give `table`: the drawing has parts lists {}", named.join(", "))),
+            }
+        })?,
+    };
+    // Never this design's view in place of a linked design's.
+    s.drawn(&record, list.of.source).map_err(|why| bad(RENUMBER, why.to_string()))?;
+    let request = list.request();
+    let (mut reply, bom) = super::bom::renumber_view(s, &request, how, RENUMBER)?;
+    let rows = match reply.get_mut("rows").map(Value::take) {
+        Some(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    };
+    let reply = RenumberResult {
+        table: ids::encode(id),
+        component: request.source,
+        levels: request.view.as_str().to_string(),
+        numbered: bom.numbered,
+        rows,
+        total_occurrences: bom.total.occurrences,
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {

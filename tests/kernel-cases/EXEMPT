@@ -157,6 +157,7 @@ drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/
 drawing.note.inspect              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.object.move               a drawing: its tests in crates/engine/src/cmd/drawing_object_tests.rs
 drawing.open                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.parts_list.renumber       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.pattern.delete            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
 drawing.pattern.import            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs and crates/io/src/pat_tests.rs
 drawing.pattern.inspect           paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs

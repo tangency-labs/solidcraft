@@ -682,6 +682,46 @@ fn a_view_numbered_twice_keeps_its_first_numbering() {
     assert!(!recorded(&mut doc));
 }
 
+/// The views a step renumbered (#3874) are those numbered before and after it with other numbers:
+/// a view numbered for the first time isn't one, nor a view left as it was.
+#[test]
+fn renumbered_views_are_those_numbered_before_and_after_that_changed() {
+    let (mut doc, _) = three_parts();
+    let top = Request { view: View::FirstLevel, ..Request::default() };
+    let unnumbered = doc.clone();
+    assert!(numbered(&mut doc, Request::default(), RENUMBER));
+    assert_eq!(renumbered_views(&unnumbered, &doc), [], "numbered for the first time");
+    let flat = doc.clone();
+    assert!(numbered(&mut doc, top, RENUMBER));
+    assert_eq!(renumbered_views(&flat, &doc), [], "flat as it was, top new");
+    let both = doc.clone();
+    assert!(numbered(&mut doc, Request::default(), Numbering::Renumber { start: 10, step: 1, order: Order::List }));
+    assert_eq!(renumbered_views(&both, &doc), [(0, View::PartsOnly)]);
+    assert_eq!(renumbered_views(&doc, &doc), []);
+}
+
+/// Putting back the views a step renumbered gives each the numbers the step's document has, or
+/// none, and leaves every other view as it is.
+#[test]
+fn put_back_restores_only_the_views_named() {
+    let (mut doc, _) = three_parts();
+    let top = Request { view: View::FirstLevel, ..Request::default() };
+    let ten = Numbering::Renumber { start: 10, step: 1, order: Order::List };
+    assert!(numbered(&mut doc, Request::default(), RENUMBER));
+    assert!(numbered(&mut doc, top, RENUMBER));
+    let before = doc.clone();
+    assert!(numbered(&mut doc, Request::default(), ten.clone()));
+    assert!(numbered(&mut doc, top, ten));
+    let after = doc.clone();
+    put_back(&mut doc, &before, &[(0, View::PartsOnly)]);
+    let shown = |doc: &Document, request| items(&listed(doc, request).unwrap());
+    assert_eq!(shown(&doc, Request::default()), shown(&before, Request::default()), "flat put back");
+    assert_eq!(shown(&doc, top), shown(&after, top), "top left as it is");
+    put_back(&mut doc, &Document::default(), &[(0, View::FirstLevel)]);
+    assert!(!listed(&doc, top).unwrap().numbered, "a view the step had no numbers for has none");
+    assert_eq!(shown(&doc, Request::default()), shown(&before, Request::default()));
+}
+
 #[test]
 fn a_row_keeps_its_number_through_a_part_number_edit() {
     let (mut doc, [(a, _), _, _]) = three_parts();

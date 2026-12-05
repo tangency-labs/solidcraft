@@ -2,6 +2,7 @@ use solidcore_record::Vec2;
 use solidcraft_derive::json;
 
 use super::*;
+use crate::drawing_scene::tests::{reopened, with_the_model};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -555,6 +556,299 @@ fn a_saved_numbering_stays_as_it_is() {
     s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
     run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
     assert_eq!(s.doc.assembly.item_numbers, numbers);
+}
+
+const RENUMBER: &str = "drawing.parts_list.renumber";
+
+/// `drawing.parts_list.renumber` with `p`: its reply, which conforms to the output schema the command declares.
+fn renumber(s: &mut Session, p: Value) -> Value {
+    let reply = s.execute(RENUMBER, &p).unwrap_or_else(|e| panic!("{RENUMBER} {p}: {e}"));
+    let output = crate::find_command(RENUMBER).and_then(|c| c.output).unwrap_or_else(|| panic!("{RENUMBER} declares its output"));
+    let schema = output();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+fn item(item: &str, part_number: &str) -> (String, String) {
+    (item.into(), part_number.into())
+}
+
+/// A reply's rows as (item, part number), in its order: "1.2" for a row under row 1.
+fn replied(reply: &Value) -> Vec<(String, String)> {
+    let rows = reply["rows"].as_array().unwrap();
+    rows.iter().map(|r| (r["item"].to_string().trim_matches('"').to_string(), r["part_number"].as_str().unwrap().to_string())).collect()
+}
+
+/// What parts list `id` prints, row by row, as (item, part number).
+fn shown(s: &Session, id: u64) -> Vec<(String, String)> {
+    let d = s.drawing("test").unwrap().clone();
+    let table = d.tables.by_id(id).unwrap();
+    let sheet = d.sheets.iter().find(|sheet| sheet.id == table.sheet).unwrap();
+    let placed = place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)).ok().unwrap();
+    let field = |fields: &std::collections::BTreeMap<String, String>, name: &str| fields.get(name).cloned().unwrap_or_default();
+    placed.rows.iter().map(|row| (field(&row.fields, "item"), field(&row.fields, "part_number"))).collect()
+}
+
+/// [`gapped`]'s list renumbered with the defaults: its gaps closed in the order it shows.
+fn closed() -> Vec<(String, String)> {
+    vec![item("1", "B-200"), item("2", "A-050"), item("3", "G-400")]
+}
+
+/// `assembly`'s parts list, placed when it lists B-200 1 and P-100 2; then, in the model, a Bracket
+/// (A-050, a 10 mm box at x = 100) takes 3, a virtual Grease (G-400) 4, and the Plate deleted leaves
+/// the list at 1, 3, 4 (@sshwarts on #3874). By part number A-050 comes first, so a renumber in list
+/// order moves the rows. The session, the list's id and the Bracket's occurrence.
+fn gapped() -> (Session, u64, u64) {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let bracket = with_the_model(&mut s, |s| {
+        let made = s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Bracket"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": "Bracket", "part_number": "A-050"})).unwrap();
+        s.execute("component.create", &json!({"name": "Grease", "virtual": true})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": "Grease", "part_number": "G-400"})).unwrap();
+        s.execute("component.delete", &json!({"component": "Plate"})).unwrap();
+        made["occurrence"].as_u64().unwrap()
+    });
+    assert_eq!(shown(&s, list), [item("1", "B-200"), item("3", "A-050"), item("4", "G-400")]);
+    (s, list, bracket)
+}
+
+/// A front view at 1:1 on `sheet`, and a balloon in it on the Bracket's bottom front edge: the balloon's id.
+fn ballooned(s: &mut Session, sheet: &str, bracket: u64) -> String {
+    let view = s.execute("drawing.view.base", &json!({"sheet": sheet, "scale": "1:1"})).unwrap()["view"].clone();
+    let edge = json!({"point": [105, 0, 0], "path": [bracket]});
+    let added = s.execute("drawing.balloon.add", &json!({"view": view, "edge": edge, "at": [60, 40]})).unwrap();
+    added["balloon"].as_str().unwrap().to_string()
+}
+
+/// The item balloon `id` shows.
+fn balloon_item(s: &mut Session, id: &str) -> Value {
+    s.execute("drawing.balloon.inspect", &json!({"balloon": id})).unwrap()["item"].clone()
+}
+
+/// A renumber with its defaults (start 1, step 1, order item) closes the gaps in the order the sheet
+/// shows; balloons on every sheet follow, and nothing is evaluated.
+#[test]
+fn a_parts_list_renumber_closes_its_gaps_and_balloons_follow() {
+    let (mut s, list, bracket) = gapped();
+    let first = sheet_of(&s);
+    let second = s.execute("drawing.sheet.add", &json!({"name": "Sheet 2"})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let balloons = [ballooned(&mut s, &first, bracket), ballooned(&mut s, &second, bracket)];
+    for balloon in &balloons {
+        assert_eq!(balloon_item(&mut s, balloon), json!("3"), "{balloon}");
+    }
+    let (evaluations, model) = (s.evaluations, s.model.state());
+    let reply = renumber(&mut s, json!({}));
+    assert_eq!(replied(&reply), closed(), "{reply}");
+    assert_eq!((&reply["table"], &reply["levels"], &reply["numbered"]), (&json!(ids::encode(list)), &json!("flat"), &json!(true)), "{reply}");
+    assert_eq!(shown(&s, list), closed(), "what the sheet prints");
+    for balloon in &balloons {
+        assert_eq!(balloon_item(&mut s, balloon), json!("2"), "{balloon}: every sheet's balloon reads the new number");
+    }
+    assert_eq!(s.evaluations, evaluations, "item numbers change no geometry");
+    assert!(Arc::ptr_eq(&model, &s.model.state()), "the model isn't evaluated");
+}
+
+/// A renumber is one undo step of the drawing that Ctrl+Z in Drawing takes back and redo puts back;
+/// Design's undo leaves it, a save keeps it, and a renumber changing nothing adds no step.
+#[test]
+fn a_parts_list_renumber_is_one_undo_step_of_the_drawing() {
+    let (mut s, list, _) = gapped();
+    let gaps = shown(&s, list);
+    let (steps, evaluations, model) = (s.undo.len(), s.evaluations, s.model.state());
+    renumber(&mut s, json!({}));
+    assert_eq!(s.undo.len(), steps + 1, "one step");
+    assert_eq!(s.undo.last().map(|step| step.part), Some(s.open_drawing), "a step of the drawing");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), gaps, "Ctrl+Z in Drawing puts the numbers back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), closed(), "redo renumbers again");
+    assert_eq!(s.evaluations, evaluations, "neither evaluates the model");
+    assert!(Arc::ptr_eq(&model, &s.model.state()));
+
+    // A model step after it, undone in Design, takes only that step.
+    s.model_focus = true;
+    s.execute("component.metadata.set", &json!({"component": "Bolt", "description": "Bolt M6"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let bolt = s.doc.components.iter().find(|c| c.name == "Bolt").unwrap();
+    assert_eq!(bolt.metadata.description(), None, "Design's undo took its own step");
+    assert_eq!(shown(&s, list), closed(), "and left the drawing's renumber");
+    s.model_focus = false;
+
+    let drawing = s.open_drawing.unwrap();
+    let opened = reopened(&mut s, drawing, "renumbered.solidcraft");
+    assert_eq!(shown(&opened, list), closed(), "saved with the design");
+    let steps = s.undo.len();
+    assert_eq!(replied(&renumber(&mut s, json!({}))), closed());
+    assert_eq!(s.undo.len(), steps, "nothing changed, no step");
+}
+
+/// A drawing undo puts back only the view its renumber changed: a view renumbered in Design since
+/// keeps its numbers, and a part added in between keeps a number of its own.
+#[test]
+fn a_drawing_undo_puts_back_only_the_views_it_renumbered() {
+    let (mut s, flat, _) = gapped();
+    let gaps = shown(&s, flat);
+    let sheet = sheet_of(&s);
+    let top = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"levels": "top"}}})));
+    assert_eq!(replied(&renumber(&mut s, json!({"table": ids::encode(flat)}))), closed());
+    s.model_focus = true;
+    s.execute("assembly.bom.renumber", &json!({"levels": "top", "start": 10})).unwrap();
+    s.execute("component.create", &json!({"name": "Washer", "activate": false})).unwrap();
+    s.execute("component.metadata.set", &json!({"component": "Washer", "part_number": "W-500"})).unwrap();
+    s.model_focus = false;
+    let renumbered = shown(&s, top);
+    assert_eq!(renumbered, [item("10", "A-050"), item("11", "B-200"), item("12", "G-400"), item("13", "W-500")]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, top), renumbered, "the top view keeps the numbers Design gave it");
+    let back = shown(&s, flat);
+    assert_eq!(back[..3], gaps[..], "the flat view's numbers from before the renumber: {back:?}");
+    let mut numbers: Vec<&str> = back.iter().map(|(n, _)| n.as_str()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(numbers.len(), back.len(), "no two rows share a number: {back:?}");
+    assert!(back.iter().any(|(_, part_number)| part_number == "W-500"), "the new part keeps a row: {back:?}");
+}
+
+/// A renumber takes a start and a step, the list's order by part number and the list's own view (in
+/// all levels, within each parent), keeps locked rows, and finds its list.
+#[test]
+fn a_parts_list_renumber_takes_start_step_order_and_the_lists_view() {
+    let (mut s, list, _) = gapped();
+    let table = ids::encode(list);
+    let r = renumber(&mut s, json!({"table": table, "start": 10, "step": 5}));
+    assert_eq!(replied(&r), [item("10", "B-200"), item("15", "A-050"), item("20", "G-400")], "{r}");
+    let r = renumber(&mut s, json!({"table": table, "order": "list"}));
+    assert_eq!(replied(&r), [item("1", "A-050"), item("2", "B-200"), item("3", "G-400")], "by part number: {r}");
+    assert_eq!(shown(&s, list), replied(&r));
+    // A locked row keeps its number, and the others skip it.
+    s.execute("assembly.bom.item.set", &json!({"levels": "flat", "row": "2", "locked": true})).unwrap();
+    let r = renumber(&mut s, json!({"table": table, "start": 2}));
+    assert_eq!(replied(&r), [item("2", "B-200"), item("3", "A-050"), item("4", "G-400")], "{r}");
+    let flat = shown(&s, list);
+
+    // A list of all levels: each level numbered on its own, within its parent; the flat view is left alone.
+    with_the_model(&mut s, |s| {
+        s.execute("component.create", &json!({"name": "Frame", "activate": false})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": "Frame", "part_number": "F-600"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Bolt", "parent": "Frame", "translate": [0, 0, 50]})).unwrap();
+    });
+    let sheet = sheet_of(&s);
+    let all = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"levels": "all"}}})));
+    let r = renumber(&mut s, json!({"table": ids::encode(all), "start": 2, "step": 2}));
+    assert_eq!(r["levels"], json!("all"), "{r}");
+    assert_eq!(replied(&r), [item("2", "A-050"), item("4", "B-200"), item("6", "F-600"), item("6.2", "B-200"), item("8", "G-400")], "{r}");
+    assert_eq!(shown(&s, list), flat, "another view's numbers stay");
+
+    // With several lists it needs one named; a sheet with one list gives it.
+    let e = s.execute(RENUMBER, &json!({})).unwrap_err().to_string();
+    assert!(e.contains(&ids::encode(list)) && e.contains(&ids::encode(all)), "names the lists: {e}");
+    let e = s.execute(RENUMBER, &json!({"sheet": sheet})).unwrap_err().to_string();
+    assert!(e.contains(&ids::encode(list)) && e.contains(&ids::encode(all)), "names the sheet's lists: {e}");
+    let second = s.execute("drawing.sheet.add", &json!({"name": "Sheet 2"})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let top = id_of(&run(&mut s, ADD, json!({"sheet": second, "kind": "parts_list", "set": {"list": {"levels": "top"}}})));
+    let r = renumber(&mut s, json!({"sheet": "Sheet 2"}));
+    assert_eq!((&r["table"], &r["levels"]), (&json!(ids::encode(top)), &json!("top")), "the sheet's only list: {r}");
+}
+
+/// What a renumber can't do is refused, with the drawing, the item numbers and the undo steps as
+/// they were. A refusal of one parameter names it; the rest of the wording is the command's own.
+#[test]
+fn hostile_renumbers_are_refused_with_nothing_changed() {
+    assert!(crate::find_command(RENUMBER).is_some_and(|c| c.planned.is_none()), "{RENUMBER} runs, as a command and not a planned entry");
+    let (mut s, list, _) = gapped();
+    let sheet = sheet_of(&s);
+    let table = ids::encode(list);
+    let revisions = ids::encode(id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"}))));
+    let gone = ids::encode(id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}))));
+    run(&mut s, DELETE, json!({"table": gone}));
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let long = "x".repeat(10_000);
+    for (p, named) in [
+        (json!({"table": table, "start": 0}), Some("start")),
+        (json!({"table": table, "start": -1}), Some("start")),
+        (json!({"table": table, "start": 1.5}), Some("start")),
+        (json!({"table": table, "start": "1"}), Some("start")),
+        (json!({"table": table, "start": 1_000_000}), Some("start")),
+        (json!({"table": table, "start": {}}), Some("start")),
+        (json!({"table": table, "step": 0}), Some("step")),
+        (json!({"table": table, "step": [1]}), Some("step")),
+        // Three rows from 999999, or by 999999, pass the highest number.
+        (json!({"table": table, "start": 999_999}), None),
+        (json!({"table": table, "step": 999_999}), None),
+        (json!({"table": table, "order": "up"}), Some("order")),
+        (json!({"table": table, "order": 1}), Some("order")),
+        (json!({"table": table, "colour": "red"}), None),
+        (json!({"table": revisions}), Some("table")),
+        (json!({"table": gone}), Some("table")),
+        (json!({"table": "0000000000000"}), Some("table")),
+        (json!({"table": 5}), Some("table")),
+        (json!({"table": long}), Some("table")),
+        (json!({"sheet": "no such"}), Some("sheet")),
+    ] {
+        let e = refused(&mut s, RENUMBER, p.clone());
+        assert!(named.is_none_or(|key| e.contains(key)), "{p}: {e}");
+        assert_eq!(s.doc.assembly.item_numbers, numbers, "{p}");
+    }
+
+    // A list of a linked design is never numbered from this one.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let linked = d.sources.iter().map(|source| source.id).max().unwrap() + 1;
+    d.sources.push(solidcraft_doc::drawing::Source { id: linked, path: Some("plate.solidcraft".into()) });
+    s.doc_mut().put_drawing(Arc::new(d));
+    let other = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    put_table(&mut s, other, |table| {
+        if let Kind::PartsList(list) = &mut table.kind {
+            list.of.source = linked;
+        }
+    });
+    refused(&mut s, RENUMBER, json!({"table": ids::encode(other)}));
+    assert_eq!(s.doc.assembly.item_numbers, numbers);
+
+    // With no drawing open there is no list to renumber: refused as every drawing command is then.
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    let drawings = s.doc.drawings.clone();
+    let e = refused(&mut s, RENUMBER, json!({"table": table}));
+    assert!(e.contains("open a drawing first"), "{e}");
+    assert_eq!((&s.doc.drawings, &s.doc.assembly.item_numbers), (&drawings, &numbers));
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    assert_eq!(replied(&renumber(&mut s, json!({"table": table}))), closed(), "a good call still runs");
+    s.drawing("test").unwrap().validate().unwrap();
+}
+
+/// Renumber is greyed, saying why, while the drawing has no parts list, and a call is refused with
+/// the same words and nothing changed; a parts list on a sheet turns it on again.
+#[test]
+fn renumber_is_greyed_while_the_drawing_has_no_parts_list() {
+    let (mut s, list, _) = gapped();
+    let spec = crate::find_command(RENUMBER).unwrap();
+    assert_eq!(spec.allowed(&s), Ok(()), "a drawing with a parts list");
+    run(&mut s, DELETE, json!({"table": ids::encode(list)}));
+    let why = spec.allowed(&s).unwrap_err();
+    assert!(why.contains("no parts list"), "{why}");
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let e = refused(&mut s, RENUMBER, json!({}));
+    assert!(e.contains(&why), "{e}");
+    assert_eq!(s.doc.assembly.item_numbers, numbers);
+    let sheet = sheet_of(&s);
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(spec.allowed(&s), Ok(()), "a parts list placed again");
+}
+
+/// A programmatic renumber does its work in the call and opens nothing: no sketch, sheet sketch or edit waits for input after it.
+#[test]
+fn a_programmatic_renumber_opens_no_dialog() {
+    let (mut s, list, _) = gapped();
+    let selection = s.selection.clone();
+    let reply = renumber(&mut s, json!({"table": ids::encode(list)}));
+    assert_eq!(replied(&reply), closed());
+    assert!(s.active_sketch.is_none() && s.active_sheet_sketch.is_none() && s.feature_edit_sketch.is_none(), "nothing waits for input");
+    assert_eq!(s.selection, selection);
 }
 
 /// An edit changes what it names and nothing else, one step, none when nothing changes. A table moves

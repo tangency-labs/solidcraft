@@ -223,6 +223,49 @@ pub struct InspectResult {
     pub warnings: Vec<InspectWarning>,
 }
 
+/// What `drawing.parts_list.renumber` takes: the list, and the renumber as `assembly.bom.renumber`
+/// takes it, but in item-number order unless `order` says otherwise.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RenumberParams {
+    /// The parts list. Default: `sheet`'s only one, else the drawing's only one.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableIdParam>,
+    /// The sheet, by id or name, whose only parts list is meant.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    /// The first number, 1 to 999999 (default 1).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    pub start: Option<Value>,
+    /// The step between numbers, 1 to 999999 (default 1).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    pub step: Option<Value>,
+    /// `item` (the order the list shows, closing the gaps; the default) or `list` (by part number).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub order: Option<Value>,
+}
+
+/// What `drawing.parts_list.renumber` returns: the list's view as `assembly.bom` lists it, renumbered.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenumberResult {
+    /// The parts list renumbered.
+    pub table: String,
+    /// The component it lists, by id (0: the design).
+    pub component: u64,
+    /// `flat`, `top` or `all`.
+    pub levels: String,
+    /// Whether the view's item numbers are saved.
+    pub numbered: bool,
+    /// The rows in item-number order; in all levels each is followed by the rows under it.
+    #[schemars(with = "Vec<super::bom::BomRow>")]
+    pub rows: Vec<Value>,
+    pub total_occurrences: u64,
+}
+
 #[cfg(test)]
 #[path = "drawing_table_tests.rs"]
 mod tests;

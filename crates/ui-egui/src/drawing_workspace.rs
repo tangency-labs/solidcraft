@@ -458,6 +458,17 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         print::start(app);
         return true;
     }
+    // Renumber goes by the sheet shown: its only parts list, else the drawing's only one (#3874).
+    if id == "drawing.parts_list.renumber" && active(app) && app.session.open_drawing.is_some() {
+        let params = match active_sheet(app) {
+            Some(sheet) => serde_json::json!({"sheet": solidcraft_engine::doc::ids::encode(sheet)}),
+            None => serde_json::json!({}),
+        };
+        if let Err(error) = app.run(id, params) {
+            app.set_status(error, true);
+        }
+        return true;
+    }
     // The File menu's current-view DXF entry exports the sheet when a drawing is open.
     let sheet_dxf = id == "file.export_view_dxf" && app.session.open_drawing.is_some();
     let id = if sheet_dxf { "drawing.export" } else { id };
@@ -1569,6 +1580,38 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    /// The ribbon's Renumber numbers the sheet's parts list again in the order it shows, closing
+    /// its gaps, as one step of the drawing (#3874).
+    #[test]
+    fn the_ribbons_renumber_renumbers_the_sheets_only_parts_list() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.preferences.workspace_follows_view = false;
+        h.app.home.open = false;
+        for (name, x) in [("Alpha", 0), ("Beta", 20), ("Gamma", 40)] {
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+        h.app.session.model_focus = true;
+        h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+        h.app.session.model_focus = false;
+        let items = |h: &mut Harness| -> Vec<serde_json::Value> {
+            let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+            bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+        };
+        assert_eq!(items(&mut h), [json!(1), json!(3), json!(7)], "a gap to close");
+        let steps = h.app.session.undo.len();
+
+        assert!(start(&mut h.app, "drawing.parts_list.renumber"));
+        assert_eq!(items(&mut h), [json!(1), json!(2), json!(3)], "closed in the order shown");
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        assert_eq!(h.app.session.undo.last().map(|step| step.part), Some(h.app.session.open_drawing), "a step of the drawing");
     }
 
     /// A placed dimension that reads the view's foreshortened length can be switched to the

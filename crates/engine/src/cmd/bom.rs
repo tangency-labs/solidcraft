@@ -595,7 +595,15 @@ pub(super) fn keep_shown_numbers(s: &mut Session, request: &Request) -> solidcra
 }
 
 fn renumbered(s: &mut Session, p: &Value, how: Numbering, cmd: &str) -> Result<(Value, Bom)> {
-    let request = Request { mass: false, ..request(s, p, cmd)? };
+    let request = request(s, p, cmd)?;
+    renumber_view(s, &request, how, cmd)
+}
+
+/// The view `request` lists numbered as `how` says, its numbers saved (only a real change touches
+/// the design), and the view as `assembly.bom` lists it: what `assembly.bom.renumber`,
+/// `assembly.bom.item.set` and `drawing.parts_list.renumber` do.
+pub(super) fn renumber_view(s: &mut Session, request: &Request, how: Numbering, cmd: &str) -> Result<(Value, Bom)> {
+    let request = Request { mass: false, ..*request };
     let state = s.model.state();
     let numbers = bom::number(&mut Tree::new(&s.doc, &state), &request, how).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(numbers) = numbers {
@@ -607,17 +615,24 @@ fn renumbered(s: &mut Session, p: &Value, how: Numbering, cmd: &str) -> Result<(
     Ok((reply, list))
 }
 
-fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "assembly.bom.renumber";
+/// A renumber as `p`'s `start`, `step` and `order` ask for it, `order` being `default` when not
+/// given: the parameters `assembly.bom.renumber` and `drawing.parts_list.renumber` share.
+pub(super) fn renumbering(p: &Value, default: Order, cmd: &str) -> Result<Numbering> {
     let start = item_number(p, "start", Some(1), cmd)?.unwrap_or(1);
     let step = item_number(p, "step", Some(1), cmd)?.unwrap_or(1);
     let order = match p.get("order") {
-        None | Some(Value::Null) => Order::List,
+        None | Some(Value::Null) => default,
         Some(Value::String(o)) if o == "list" => Order::List,
         Some(Value::String(o)) if o == "item" => Order::Item,
         Some(_) => return Err(bad(cmd, "`order` is list or item")),
     };
-    Ok(renumbered(s, p, Numbering::Renumber { start, step, order }, cmd)?.0)
+    Ok(Numbering::Renumber { start, step, order })
+}
+
+fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "assembly.bom.renumber";
+    let how = renumbering(p, Order::List, cmd)?;
+    Ok(renumbered(s, p, how, cmd)?.0)
 }
 
 fn item_set(s: &mut Session, p: &Value) -> Result<Value> {

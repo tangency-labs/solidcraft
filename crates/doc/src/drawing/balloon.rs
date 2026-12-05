@@ -36,7 +36,7 @@ use solidcraft_geom::table::Ballooned;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, Status, check_edge};
-use super::table::{Kind, PartsList, SheetTable};
+use super::table::{Kind, PartsList};
 use super::{Drawing, require};
 use crate::bom::{self, Bom, Tree, Unlisted, item_text};
 use crate::{DocError, Document, Model, ModelState, Result, ids};
@@ -83,23 +83,32 @@ impl Drawing {
     /// The parts list balloon `b` reads, by its id: the one it names, else its sheet's only one, else
     /// the drawing's only one. With none to go by, the lists it could name, by id.
     pub fn parts_list_for(&self, b: &Balloon) -> std::result::Result<(u64, PartsList), Vec<u64>> {
-        let list = |t: &SheetTable| match t.kind {
-            Kind::PartsList(list) => Some((t.id, list)),
-            Kind::Revision => None,
-        };
-        let lists: Vec<(u64, u64, PartsList)> = self.tables.iter().filter_map(|t| list(t).map(|(id, l)| (id, t.sheet, l))).collect();
-        if let Some(named) = lists.iter().find(|(id, ..)| Some(*id) == b.parts_list) {
+        if let Some(named) = b.parts_list.and_then(|id| self.parts_lists().find(|(list, ..)| *list == id)) {
             return Ok((named.0, named.2));
         }
-        let sheet = self.view(b.view).map(|v| v.sheet);
-        let mut on_sheet = lists.iter().filter(|(_, on, _)| Some(*on) == sheet);
+        self.only_parts_list(self.view(b.view).map(|v| v.sheet))
+    }
+
+    /// The parts list to go by when none is named, by its id: `sheet`'s only one, else the drawing's
+    /// only one. With neither, the lists there are, by id. A balloon and a renumber both use it.
+    pub fn only_parts_list(&self, sheet: Option<u64>) -> std::result::Result<(u64, PartsList), Vec<u64>> {
+        let mut on_sheet = self.parts_lists().filter(|(_, on, _)| Some(*on) == sheet);
         if let (Some(only), None) = (on_sheet.next(), on_sheet.next()) {
             return Ok((only.0, only.2));
         }
-        match lists.as_slice() {
-            [only] => Ok((only.0, only.2)),
-            _ => Err(lists.iter().map(|(id, ..)| *id).collect()),
+        let mut lists = self.parts_lists();
+        match (lists.next(), lists.next()) {
+            (Some(only), None) => Ok((only.0, only.2)),
+            _ => Err(self.parts_lists().map(|(id, ..)| id).collect()),
         }
+    }
+
+    /// Each parts list of the drawing: its id, its sheet and what it lists.
+    fn parts_lists(&self) -> impl Iterator<Item = (u64, u64, PartsList)> + '_ {
+        self.tables.iter().filter_map(|t| match t.kind {
+            Kind::PartsList(list) => Some((t.id, t.sheet, list)),
+            Kind::Revision => None,
+        })
     }
 
     /// The balloons each parts list counts ([`Self::parts_list_for`]), by the list's id: each balloon's
