@@ -450,7 +450,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # shortcut: universal only so 0.55-and-older apps, which update from
+        # shortcut: universal only so 0.56-and-older apps, which update from
         # solidcraft-macos-universal.dmg, still update in one click; drop it a release or two on.
         arch: [aarch64, x86_64, universal]
     env:

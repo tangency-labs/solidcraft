@@ -145,7 +145,7 @@ and SolidCraft picks the one matching how it was installed:
 | Windows `.exe` | anywhere else on Windows | `solidcraft-windows-<arch>-portable.zip` (its `solidcraft.exe`; `SolidCraft-<version>-windows-x64.exe` for releases without the zip) | Replace the old `.exe` with the zip's `solidcraft.exe` |
 | macOS | inside `SolidCraft.app` | `solidcraft-macos-<arch>.dmg` | Quit SolidCraft, then drag the new app to Applications |
 
-On macOS, SolidCraft 0.55 and older update from `solidcraft-macos-universal.dmg`, which runs on
+On macOS, SolidCraft 0.56 and older update from `solidcraft-macos-universal.dmg`, which runs on
 both kinds of Mac. Releases still publish it beside the two new disk images for now, so those
 versions keep updating in one click.
 
