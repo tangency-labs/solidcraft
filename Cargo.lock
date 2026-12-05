@@ -6119,10 +6119,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
  "serde",
+ "solidcore-failure",
  "spade",
  "thiserror 2.0.21",
 ]

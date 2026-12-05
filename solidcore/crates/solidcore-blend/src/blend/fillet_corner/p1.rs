@@ -3981,11 +3981,7 @@ mod tests {
         );
         assert_eq!(e.sm_status(), Some(SM_ERR), "{e:?}");
         assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
-        assert_eq!(
-            e.kind(),
-            crate::error::kind_of_status(SM_ERR),
-            "{e:?}"
-        );
+        assert_eq!(e.kind(), crate::error::kind_of_status(SM_ERR), "{e:?}");
         assert_eq!(e.cause(), Some(cause), "{e:?}");
         let source = std::error::Error::source(e.failure().unwrap()).map(ToString::to_string);
         assert_eq!(source, Some(cause.to_string()));

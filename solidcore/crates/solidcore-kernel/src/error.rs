@@ -1753,9 +1753,7 @@ impl SolidError {
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
             // an error that carries only a status, and a blend refusal, whose status varies
             // with the site for one refusal (#21871)
-            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => {
-                kind_of_status(*code)
-            }
+            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => kind_of_status(*code),
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,

@@ -722,7 +722,9 @@ mod tests {
             .map(|l| l.split_whitespace().collect::<Vec<_>>());
         assert_eq!(
             lines.next(),
-            Some(vec!["code", "name", "response", "allotter", "since", "status"])
+            Some(vec![
+                "code", "name", "response", "allotter", "since", "status"
+            ])
         );
         let mut last = None;
         let mut in_use = 0;
