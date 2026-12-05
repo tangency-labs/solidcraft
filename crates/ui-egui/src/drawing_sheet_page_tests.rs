@@ -2340,7 +2340,7 @@ fn revision_tag_tool_says_when_the_drawing_has_no_revision() {
     let (mut h, _) = plate_sheet();
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.revision.tag.add.planned"));
     h.frames(4);
-    assert!(h.widget(solidcraft_ui_text::tr("ui.drawing_revision_tag.no_revision")).is_some());
+    assert!(h.widget(tr!("ui.drawing_revision_tag.no_revision")).is_some());
     let (doc, steps) = (h.app.session.doc.to_json(), h.app.session.undo.len());
     h.step(&json!({"click": on_screen(300.0, 200.0)})).unwrap();
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, steps));
@@ -2358,7 +2358,7 @@ fn double_clicking_a_revision_tag_opens_its_panel_and_ok_edits_it() {
         h.frames(60);
         h.step(&json!({"click": at, "double": true})).unwrap();
         h.frames(3);
-        assert_eq!(crate::drawing_workspace::inspector_title(&h.app), solidcraft_ui_text::tr("ui.drawing_panel.revision_tag"));
+        assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"));
     };
     let field = |h: &mut Harness, name: &str, keys: usize, text: &str| {
         let centre = crate::scenario::rect_of(&format!("drawing:revision_tag:{name}")).unwrap().center();
@@ -2369,7 +2369,7 @@ fn double_clicking_a_revision_tag_opens_its_panel_and_ok_edits_it() {
         if !text.is_empty() {
             h.step(&json!({"text": text})).unwrap();
         }
-        h.step(&json!({"widget": solidcraft_ui_text::tr("ui.heading_ok")})).unwrap();
+        h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
         h.frames(2);
     };
     let steps = h.app.session.undo.len();
@@ -2423,7 +2423,7 @@ fn the_revision_tag_browser_row_opens_its_panel() {
     assert!(crate::scenario::handle_at(&row).is_some(), "the Browser shows {row}");
     h.step(&json!({"click": {"handle": row}, "double": true})).unwrap();
     h.frames(3);
-    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), solidcraft_ui_text::tr("ui.drawing_panel.revision_tag"));
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"));
 }
 
 /// A revision tag takes the sheet's shared controls, as a view or a note does: a click selects it
@@ -2440,7 +2440,7 @@ fn a_revision_tag_takes_the_shared_selection_delete_and_undo() {
     h.step(&json!({"click": on_screen(300.0, 200.0)})).unwrap();
     h.frames(4);
     assert_eq!(picked(&h), [tag], "a click selects the tag");
-    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), solidcraft_ui_text::tr("ui.drawing_panel.revision_tag"), "and shows its options");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"), "and shows its options");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(4);
     assert!(!h.app.session.has_selection(), "Esc clears the selection");

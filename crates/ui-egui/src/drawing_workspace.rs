@@ -398,14 +398,13 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
         return;
     }
     let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
-        app.set_status(app.tr("ui.drawing_ribbon.select_view_first").to_string(), true);
+        app.set_status(tr!(app, "ui.drawing_ribbon.select_view_first").to_string(), true);
         return;
     };
     match app.run("drawing.dimension.from_model", serde_json::json!({"view": encode(view)})) {
         Ok(reply) => {
             let count = |list: &str| reply[list].as_array().map_or(0, Vec::len).to_string();
-            let text = app.tr("ui.drawing_ribbon.model_dimensions_added");
-            let text = text.replace("{added}", &count("added")).replace("{skipped}", &count("skipped"));
+            let text = tr!(app, "ui.drawing_ribbon.model_dimensions_added", added = &count("added"), skipped = &count("skipped"));
             app.set_status(text, false);
         }
         Err(why) => app.set_status(why, true),
@@ -2221,13 +2220,13 @@ mod tests {
         let dimensions = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
 
         crate::test_support::click(&mut h, "button:drawing.dimension.from_model.planned");
-        assert_eq!(status(&h), Some((h.app.tr("ui.drawing_ribbon.select_view_first").to_string(), true)), "nothing selected");
+        assert_eq!(status(&h), Some((tr!(h.app, "ui.drawing_ribbon.select_view_first").to_string(), true)), "nothing selected");
         assert_eq!(dimensions(&h), 0);
         let drawing = h.app.session.open_drawing.unwrap();
         h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: top }]})).unwrap();
         crate::test_support::click(&mut h, "button:drawing.dimension.from_model.planned");
         assert_eq!(dimensions(&h), 2, "the top view shows the box's length and width: {:?}", h.app.status);
-        let said = h.app.tr("ui.drawing_ribbon.model_dimensions_added").replace("{added}", "2").replace("{skipped}", "1");
+        let said = tr!(h.app, "ui.drawing_ribbon.model_dimensions_added", added = "2", skipped = "1");
         assert_eq!(status(&h), Some((said, false)), "its height is left out");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(dimensions(&h), 0, "in one undo step");
