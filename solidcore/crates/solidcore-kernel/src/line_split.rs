@@ -23,6 +23,15 @@ pub fn points_along_segment(a: [f64; 2], b: [f64; 2], points: &[[f64; 2]], tol: 
     ts
 }
 
+/// The endpoints of an opposing segment projected onto its support.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpposedSegmentSplits {
+    /// The projected mate for each endpoint.
+    pub feet: [[f64; 2]; 2],
+    /// The parameter of each cut, when it belongs to the support's interior.
+    pub cuts: [Option<f64>; 2],
+}
+
 /// Where both ends of an oppositely directed segment meet a support segment within `tol`.
 /// Returns the two projected points and the parameters of cuts at least `tol` from either
 /// support endpoint and each existing cut. A pair that does not call for a split returns `None`.
@@ -32,7 +41,7 @@ pub fn opposed_segment_splits(
     mate: [[f64; 2]; 2],
     existing: &[f64],
     tol: f64,
-) -> Option<([[f64; 2]; 2], [Option<f64>; 2])> {
+) -> Option<OpposedSegmentSplits> {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = crate::math::det::hypot(dx, dy);
     let len2 = dx * dx + dy * dy;
@@ -62,7 +71,7 @@ pub fn opposed_segment_splits(
             None
         }
     });
-    (meets && cuts.iter().any(Option::is_some)).then_some((feet, cuts))
+    (meets && cuts.iter().any(Option::is_some)).then_some(OpposedSegmentSplits { feet, cuts })
 }
 
 #[cfg(test)]
@@ -91,7 +100,10 @@ mod tests {
         let mate = [[10.0, 0.5e-6], [4.0, 0.5e-6]];
         assert_eq!(
             opposed_segment_splits(support, mate, &[], tolerance),
-            Some(([[10.0, 0.0], [4.0, 0.0]], [None, Some(0.4)]))
+            Some(OpposedSegmentSplits {
+                feet: [[10.0, 0.0], [4.0, 0.0]],
+                cuts: [None, Some(0.4)],
+            })
         );
         assert!(opposed_segment_splits(support, mate, &[0.4], tolerance).is_none());
         assert!(opposed_segment_splits(support, [mate[1], mate[0]], &[], tolerance).is_none());

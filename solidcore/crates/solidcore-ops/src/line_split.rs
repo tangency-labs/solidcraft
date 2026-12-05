@@ -20,11 +20,11 @@ pub fn opposed_segment_splits(
     existing: &[f64],
     tol: f64,
 ) -> Option<([Vec2; 2], [Option<f64>; 2])> {
-    let (feet, cuts) = solidcore::line_split::opposed_segment_splits(
+    let splits = solidcore::line_split::opposed_segment_splits(
         support.map(|p| [p.x, p.y]),
         mate.map(|p| [p.x, p.y]),
         existing,
         tol,
     )?;
-    Some((feet.map(|[x, y]| Vec2::new(x, y)), cuts))
+    Some((splits.feet.map(|[x, y]| Vec2::new(x, y)), splits.cuts))
 }
