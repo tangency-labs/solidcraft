@@ -456,7 +456,7 @@ fn one_arc_of_the_rim_rounds_and_ends_square_at_its_joints() {
                 .any(|&(a, z)| rel(p.x.abs(), a) + rel(p.y.abs(), a) + (p.z - z).abs() < 1e-9)
         };
         let mut sides = [0, 0];
-        for &id in made.vertex_list().iter() {
+        for &id in made.vertex_list() {
             let vx = made.vertex(id).unwrap();
             let p = vx.point;
             if old(p) {
