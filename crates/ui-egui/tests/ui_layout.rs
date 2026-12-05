@@ -429,12 +429,28 @@ mod ipad {
             let param = ipad.h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find_map(|constraint| constraint.param.clone()).unwrap();
             ipad.h.call("ui.view", json!({"view":"top"}));
             ipad.frames(40);
+            // A real finger action makes the value editor use the same number pad as iPad.
+            ipad.tap("nav:slot:fit");
+            assert!(matches!(ipad.h.app.pointers.latest(), Some((Source::Touch, _))), "the native tap retains its touch source between frames");
             let ribbon_height = rect_of("toolbar").unwrap().height();
             let original = ipad.h.app.session.doc.param(&param).unwrap().expr.clone();
             for commit in [false, true] {
                 solidcraft_ui_egui::dim_view::edit_param(&ipad.h.app, &param);
                 ipad.frames(5);
                 assert!(solidcraft_ui_egui::dim_view::editing());
+                // Touch editing starts with SolidCraft's number pad. Only its Keyboard key
+                // asks UIKit for the system keyboard whose insets are simulated below.
+                // The app's language scope ends with the frame; resolve its saved language here.
+                let locale = solidcraft_ui_text::Locale::for_language(&ipad.h.app.preferences.language);
+                let keyboard_handle = format!("dialog:button::{}", locale.text("ui.number_pad_keyboard"));
+                let keyboard = rect_of(&keyboard_handle).expect("the inline number pad offers the system keyboard");
+                assert!(ipad.h.ctx.content_rect().contains_rect(keyboard), "the number pad's Keyboard key is reachable");
+                assert!(keyboard.width() >= 44.0 && keyboard.height() >= 44.0, "the pad key is a native-size touch target: {keyboard:?}");
+                assert!(ipad.h.output.ime.is_none(), "the number pad must not request the system keyboard");
+                ipad.tap_at(keyboard.center());
+                assert!(solidcraft_ui_egui::dim_view::editing(), "switching keyboards does not answer the value editor");
+                assert!(rect_of(&keyboard_handle).is_none(), "the system keyboard replaces the number pad");
+                assert!(ipad.h.output.ime.is_some(), "the explicit Keyboard tap requests native text input");
                 // The mini landscape keyboard includes its 56 pt native Paste accessory.
                 // It leaves only 301 pt above the keyboard, including the status/app bars.
                 ipad.bottom = if width > height { 443.0 } else { 340.0 };

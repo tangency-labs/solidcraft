@@ -88,10 +88,10 @@
   "start": "solid.pattern.rectangular"
  },
  {
-  "widget": "Bodies"
+  "click": {"handle": "dialog:Object Type"}
  },
  {
-  "widget": "Features"
+  "click": {"handle": "dialog:Object Type:Features"}
  },
  {
   "click": {
