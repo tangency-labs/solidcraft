@@ -78,6 +78,10 @@ pub enum TackRefusal {
     /// Tack `tack` lies wholly inside the parts.
     #[error("tack {tack} lies wholly inside the parts")]
     Buried { tack: usize },
+    /// The found joint's parts stand `gap` apart (negative: one reaches into the other), more than
+    /// the zone tolerance: tacks across a gap are not built yet.
+    #[error("the parts stand {gap} apart at the joint (negative: overlapping); tacks across a gap are not built yet: close it")]
+    Gap { gap: f64 },
     /// The kernel refused a profile's body, in its words.
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
@@ -126,11 +130,19 @@ pub struct TackJoint<'a> {
 impl<'a> TackJoint<'a> {
     /// The joint [`find_joints`](crate::weld_joints::find_joints) found between `parts` (given in
     /// the same order): its straight run, and its two faces (an inside corner's face the edge lies
-    /// on and the face rising from it; a flush joint's two faces beside it).
+    /// on and the face rising from it; a flush joint's two faces beside it). The tacks are laid on
+    /// the run, which lies on both faces only where the parts meet.
     ///
     /// # Errors
-    /// [`TackRefusal::Invalid`] for a joint naming a part other than 0 or 1.
+    /// [`TackRefusal::Invalid`] for a joint naming a part other than 0 or 1;
+    /// [`TackRefusal::Gap`] for parts standing apart, or into each other, by more than the zone
+    /// tolerance at either end of the run.
     pub fn found(parts: [&'a Body; 2], joint: &FoundJoint) -> Result<Self> {
+        let tol = profiles::zone_tolerance()?;
+        let gap = if joint.gap[0].abs() >= joint.gap[1].abs() { joint.gap[0] } else { joint.gap[1] };
+        if !(gap.abs() <= tol) {
+            return Err(TackRefusal::Gap { gap });
+        }
         let [a, b] = joint.faces;
         let (Some(&pa), Some(&pb)) = (parts.get(a.part), parts.get(b.part)) else {
             return bad("a found joint names a part other than the two given");
