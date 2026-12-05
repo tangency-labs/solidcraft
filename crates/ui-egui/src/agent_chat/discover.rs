@@ -894,7 +894,7 @@ mod tests {
         let installed = detect();
         let found = installed.found.iter().find(|agent| agent.id == "vibe").unwrap();
         assert_eq!(found.argv, [program.to_string_lossy().into_owned()]);
-        assert_eq!(found.version.as_deref(), Some("3.0.4"));
+        assert_eq!(found.version.as_deref(), Some("3.0.4"), "{found:?}");
         assert_eq!(found.problem, None);
         assert!(!installed.missing.iter().any(|agent| agent.id == "vibe"));
         std::fs::remove_dir_all(root).unwrap();
