@@ -210,3 +210,14 @@ one binding, partition immutable geometry/BVHs without dropping
 geometry and compare a global nearest event against independent CPU
 and single-buffer references. Then qualify the bounded host leases and
 memory peak for larger films and animation.
+
+The separate sample-count-independent `check_hires.py --audit-master`
+mode streams native planar Float32 4K or 8K masters row by row. It checks
+a contiguous scanline layout, declared linear sRGB and square pixels,
+finite values, coverage and zero RGB behind transparent pixels, with an
+optional independently supplied SHA-256. It accepts genuine fractional
+alpha without assuming the synthetic four-sample 2x lattice.
+Under optimized Python, it audited all 33,177,600 pixels in the pinned
+native synthetic 8K master and 8,294,400 in the archived synthetic 4K
+master. This confirms file integrity and metadata, not sample quality,
+denoising or full Opus certification.

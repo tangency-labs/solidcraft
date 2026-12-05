@@ -51,7 +51,7 @@ class Master:
 
     def _read_header(self):
         require(self._read_exact(8) == _MAGIC, "not a supported EXR signature")
-        attributes = {}
+        attributes, types = {}, {}
         while name := self._string():
             kind = self._string()
             n, = struct.unpack("<I", self._read_exact(4))
@@ -60,6 +60,8 @@ class Master:
             if name in _REQUIRED:
                 require(kind == _REQUIRED[name], "incorrect EXR attribute type")
             attributes[name] = self._read_exact(n)
+            types[name] = kind
+        self.attributes = {name: (types[name], value) for name, value in attributes.items()}
         require(attributes.get(b"compression") == b"\0", "EXR must be uncompressed")
         require(attributes.get(b"channels") == _CHANNELS, "EXR must use planar Float32 ABGR")
         window = attributes.get(b"dataWindow")
@@ -145,6 +147,43 @@ def large(path, size):
                 "bytes": m.info.st_size, "sha256": digest}
 
 
+def audit_master(path, size, trusted_sha256=None):
+    """Stream a native linear master without assuming a particular sample count."""
+    declarations = {
+        b"lineOrder": (b"lineOrder", b"\0"),
+        b"pixelAspectRatio": (b"float", struct.pack("<f", 1.)),
+        b"chromaticities": (b"chromaticities", struct.pack(
+            "<8f", .64, .33, .30, .60, .15, .06, .3127, .3290)),
+    }
+    if trusted_sha256 is not None:
+        require(len(trusted_sha256) == 64 and
+                all(x in "0123456789abcdef" for x in trusted_sha256),
+                "invalid trusted EXR SHA-256")
+    with Master(path) as master:
+        require((master.w, master.h) == size, "EXR is not the requested size")
+        require(all(master.attributes.get(k) == v for k, v in declarations.items()),
+                "EXR requires increasing scanlines and declared linear sRGB with square pixels")
+        clear = full = partial = 0
+        maximum = 0.
+        for row in master.rows():
+            alpha = row[:, 3]
+            blank = alpha == 0
+            require(np.all(row[blank, :3] == 0), "zero-coverage EXR pixels contain RGB")
+            clear += int(blank.sum())
+            full += int((alpha == 1).sum())
+            partial += int(((alpha > 0) & (alpha < 1)).sum())
+            maximum = max(maximum, float(row[:, :3].max()))
+        master.f.seek(0)
+        sha256 = hashlib.file_digest(master.f, "sha256").hexdigest()
+        master.assert_unchanged()
+        if trusted_sha256 is not None:
+            require(sha256 == trusted_sha256, "EXR does not match the trusted SHA-256")
+        return {"output": size, "pixels_checked": master.w * master.h,
+                "clear": clear, "full": full, "fractional_coverage": partial,
+                "max_rgb": maximum, "bytes": master.info.st_size, "sha256": sha256,
+                "declared_color": "linear sRGB", "trusted_sha256_checked": trusted_sha256 is not None}
+
+
 def fixed_origin(directory):
     """Compare two native camera poses, each with and without a frozen origin."""
     views = {}
@@ -172,7 +211,18 @@ if __name__ == "__main__":
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--large", choices=["4k", "8k"])
     mode.add_argument("--fixed-origin", action="store_true")
+    mode.add_argument("--audit-master", choices=["4k", "8k"],
+                      help="stream a native raw master, regardless of its sample count")
+    p.add_argument("--trusted-sha256", help="optional capture pin for --audit-master")
     a = p.parse_args()
     size = {"4k": (3840, 2160), "8k": (7680, 4320)}
-    result = large(a.path, size[a.large]) if a.large else fixed_origin(a.path) if a.fixed_origin else small(a.path)
-    print(json.dumps(result, indent=2))
+    if a.trusted_sha256 is not None and not a.audit_master:
+        p.error("--trusted-sha256 requires --audit-master")
+    try:
+        if a.audit_master:
+            result = audit_master(a.path, size[a.audit_master], a.trusted_sha256)
+        else:
+            result = large(a.path, size[a.large]) if a.large else fixed_origin(a.path) if a.fixed_origin else small(a.path)
+    except (OSError, ValueError) as error:
+        p.exit(2, f"{error}\n")
+    print(json.dumps(result, indent=2, allow_nan=False))

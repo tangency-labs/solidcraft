@@ -1,10 +1,11 @@
+import hashlib
 import shutil
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 
-from check_hires import Master, _CHANNELS, _MAGIC, large, small
+from check_hires import Master, _CHANNELS, _MAGIC, audit_master, large, small
 
 
 def fixture(p, w=2, h=2, **changes):
@@ -12,6 +13,11 @@ def fixture(p, w=2, h=2, **changes):
              (b"channels", b"chlist", _CHANNELS),
              (b"dataWindow", b"box2i", struct.pack("<iiii", 0, 0, w - 1, h - 1)),
              (b"displayWindow", b"box2i", struct.pack("<iiii", 0, 0, w - 1, h - 1)))
+    if changes.get("color"):
+        attrs += ((b"lineOrder", b"lineOrder", b"\0"),
+                  (b"pixelAspectRatio", b"float", struct.pack("<f", changes.get("aspect", 1.))),
+                  (b"chromaticities", b"chromaticities",
+                   struct.pack("<8f", .64, .33, .30, .60, .15, .06, .3127, .3290)))
     data = b"".join(n+b"\0"+t+b"\0"+struct.pack("<I", len(v))+v for n,t,v in attrs)
     head = changes.get("magic", _MAGIC) + data + b"\0"
     offsets = b"".join(struct.pack("<Q", len(head) + 8*h + y*(8+w*16) + changes.get("shift",0)) for y in range(h))
@@ -46,6 +52,25 @@ class FilmCheck(unittest.TestCase):
         fixture(self.path, blue=[.1,.1])
         with self.assertRaisesRegex(ValueError, "zero-coverage"):
             large(self.path, (2,2))
+
+    def test_raw_master_accepts_fractional_alpha_and_checks_digest(self):
+        fixture(self.path, color=True, alpha=[0., .375], blue=[0., 4.])
+        sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        report = audit_master(self.path, (2, 2), sha)
+        self.assertEqual(report["fractional_coverage"], 2)
+        self.assertEqual(report["max_rgb"], 4.)
+        self.assertTrue(report["trusted_sha256_checked"])
+        with self.assertRaisesRegex(ValueError, "trusted SHA"):
+            audit_master(self.path, (2, 2), "0" * 64)
+
+    def test_raw_master_refuses_missing_color_wrong_aspect_and_hidden_rgb(self):
+        for kwargs, error in (
+            ({}, "declared linear sRGB"),
+            ({"color": True, "aspect": 2.}, "square pixels"),
+            ({"color": True, "blue": [.1, .1]}, "zero-coverage"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, error):
+                audit_master(fixture(self.path, **kwargs), (2, 2))
 
     def test_fractional_coverage_and_exact_pair(self):
         # Pretend tiled passes were staged independently; one changed 1x file
