@@ -3295,7 +3295,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (text, _) = block_text(record, &lettering, &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
-    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, *id, view)));
+    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, None, *id, view)));
     let mut assembly = assemble(record, d.projection, &text, &[], &[], drawn).unwrap();
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
@@ -4185,6 +4185,149 @@ fn a_read_of_a_sheet_takes_the_views_the_window_drew() {
     // what drawing it says besides is not in what was kept.
     s.drawing_scenes.views.get_mut(&front).unwrap().retold = true;
     assert_eq!(read(&mut s, &d), (scaled, 1));
+}
+
+fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
+    let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
+    let made = run(s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}}));
+    ids::decode(made["view"].as_str().unwrap()).unwrap()
+}
+
+/// Reading a sheet directly (`drawing.scene` / `drawing.check`, without the window provider)
+/// reuses prepared bodies and scale-independent HLR drawings across scale changes for both regular
+/// views and section views, and stays byte-identical to a fresh build.
+#[test]
+fn as_shown_reuses_prepared_and_projected_lines_across_scale_changes() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let sections = [30.0, 40.0, 50.0].map(|x| add_full_section(&mut s, front, x));
+    let [section, ..] = sections;
+
+    let read = |s: &mut Session| -> (String, usize, std::collections::BTreeMap<u64, (usize, usize)>) {
+        let d = s.drawing("test").unwrap().clone();
+        super::built_views::take();
+        let shown = as_shown(s, &d, sheet).unwrap();
+        let drawn = super::built_views::take();
+        assert!(
+            s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()),
+            "regular prepared meshes are released after as_shown"
+        );
+        for (_, sp) in &s.drawing_scenes.section_prepared.recent {
+            assert!(!sp.prepared.holds_meshes(), "section prepared meshes are released after as_shown");
+        }
+        let stats = shown.views.iter().filter_map(|view| view.stats.map(|st| (view.view, (st.prepared, st.scenes)))).collect();
+        (bytes(&shown.scene), drawn, stats)
+    };
+
+    // First read prepares the block once for front and top, and separately for each section.
+    let (first, drawn, stats) = read(&mut s);
+    assert_eq!(drawn, 5);
+    for id in sections {
+        assert_eq!(stats.get(&id), Some(&(1, 1)));
+    }
+    assert_eq!(stats[&front].0 + stats[&top].0, 1, "regular views share one prepared block: {stats:?}");
+    assert_eq!((stats[&front].1, stats[&top].1), (1, 1));
+    assert_eq!(first, bytes(&built(&s, sheet).scene));
+
+    // Second read at the same scale reuses cached views completely.
+    let (again, drawn, _) = read(&mut s);
+    assert_eq!(drawn, 0);
+    assert_eq!(again, first);
+
+    // All sections reuse their cuts even after the body evicts earlier cuts from its two-entry cache.
+    for scale in ["1:1", "1:3"] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": scale}}));
+        let (scaled, drawn, stats) = read(&mut s);
+        assert_eq!(drawn, 5, "scale {scale} redraws every view");
+        for id in [front, top].into_iter().chain(sections) {
+            assert_eq!(stats[&id], (0, 0), "scale {scale} must reuse preparations and HLR for view {id}");
+        }
+        assert_eq!(scaled, bytes(&built(&s, sheet).scene), "scale {scale} must stay byte-identical to a fresh build");
+    }
+
+    // Moving the section cutting line invalidates that section's cached cut without disturbing regular views.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let rec = d.views.iter_mut().find(|v| v.id == section).unwrap();
+    let ViewKind::Section { line, .. } = &mut Arc::make_mut(rec).kind else { panic!("section view") };
+    *line = solidcraft_doc::drawing::cutting_line::CuttingLine::new(
+        solidcraft_doc::drawing::cutting_line::SectionKind::Full,
+        vec![Vec2::new(25.0, -10.0), Vec2::new(25.0, 30.0)],
+        solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
+    )
+    .unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let (recut, drawn, stats) = read(&mut s);
+    assert_eq!(drawn, 1, "only the section view redraws when its cutting line moves");
+    assert_eq!(stats[&section], (1, 1), "moved cut re-prepares and re-projects the section body");
+    assert_eq!(recut, bytes(&built(&s, sheet).scene));
+
+    // A new scale edit after moving the cutting line reuses the new cut's HLR drawing.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
+    let (rescaled, drawn, stats) = read(&mut s);
+    assert_eq!(drawn, 5);
+    for id in [front, top].into_iter().chain(sections) {
+        assert_eq!(stats[&id], (0, 0), "rescaled view {id}");
+    }
+    assert_eq!(rescaled, bytes(&built(&s, sheet).scene));
+
+    // Deleting the section view prunes its section_prepared entry.
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let view_item = json!({"type": "drawing", "drawing": drawing, "object": ids::encode(section)});
+    run(&mut s, "selection.delete", json!({"items": [view_item], "contents": "delete"}));
+    let (after_delete, _, _) = read(&mut s);
+    assert!(!s.drawing_scenes.section_prepared.recent.iter().any(|(id, _)| *id == section));
+    assert_eq!(after_delete, bytes(&built(&s, sheet).scene));
+}
+
+/// The window provider also reuses a section view's prepared cut body and HLR drawing across scale
+/// changes without disturbing the sheet's uncut `PreparedBodies`.
+#[test]
+fn window_section_view_reuses_prepared_and_projected_lines_across_scale_changes() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let sections = [30.0, 40.0, 50.0].map(|x| add_full_section(&mut s, front, x));
+
+    let drawn = |s: &mut Session| -> (String, std::collections::BTreeMap<u64, (usize, usize)>) {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        assert!(s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()));
+        for id in sections {
+            assert!(s.drawing_scenes.section_prepared.recent.iter().any(|(kept, sp)| *kept == id && !sp.prepared.holds_meshes()));
+        }
+        let shown = extract(s, sheet).unwrap();
+        let stats = shown.views.iter().filter_map(|view| view.stats.map(|st| (view.view, (st.prepared, st.scenes)))).collect();
+        (bytes(&shown.scene), stats)
+    };
+
+    let (first, stats) = drawn(&mut s);
+    for id in sections {
+        assert_eq!(stats.get(&id), Some(&(1, 1)));
+    }
+    assert_eq!(stats[&front].0 + stats[&top].0, 1, "regular views share one prepared block: {stats:?}");
+    assert_eq!((stats[&front].1, stats[&top].1), (1, 1));
+    assert_eq!(first, bytes(&built(&s, sheet).scene));
+
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:1"}}));
+    let (scaled, stats) = drawn(&mut s);
+    for id in [front, top].into_iter().chain(sections) {
+        assert_eq!(stats[&id], (0, 0), "rescaled view {id}");
+    }
+    assert_eq!(scaled, bytes(&built(&s, sheet).scene));
+}
+
+#[test]
+fn a_sheet_read_bounds_retained_section_caches() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let mut sections = Vec::new();
+    for offset in 0..=super::MAX_CACHED_SECTIONS {
+        sections.push(add_full_section(&mut s, front, 30.0 + offset as f64));
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let shown = as_shown(&mut s, &d, sheet).unwrap();
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    let kept: Vec<_> = s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect();
+    sections.sort_unstable();
+    assert_eq!(kept, sections[1..].iter().rev().copied().collect::<Vec<_>>());
 }
 
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
