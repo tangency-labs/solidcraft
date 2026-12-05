@@ -5638,21 +5638,36 @@ impl Session {
     /// A `timeline.redefine` is shown even while the timeline is rolled back to the feature
     /// being edited.
     pub fn preview(&self, commands: &[(String, Value)]) -> Result<Preview> {
-        self.scratch()
+        self.preview_scratch()
             .preview_in_place(commands, None)
             .map(|(after, replies)| Preview::new(self.model.state(), after.model.state(), self, &after, replies))
     }
 
     /// The same evaluated preview in occurrence coordinates, including uncaptured moves.
     pub fn preview_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
-        let (after, replies) = self.scratch().preview_in_place(commands, None)?;
+        let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
         Ok(Preview::new(self.world_state()?, after.world_state()?, self, &after, replies))
     }
 
     /// World preview with each session's visibility applied, including new body placements.
     pub fn preview_visible_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
-        let (after, replies) = self.scratch().preview_in_place(commands, None)?;
+        let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
         Preview::visible_world(self, &after, replies)
+    }
+
+    /// The scratch copy a live preview runs on (T-4536), so each pick and typed value shows the
+    /// feature's own kernel work and nothing more:
+    /// - The bodies it builds are not checked ([`solidcraft_kernel::Validation::Off`]): the check
+    ///   took one to three times as long as the fillet it followed, on every preview. OK runs the
+    ///   commands on the session, where the features are checked as before; the cache keeps
+    ///   results apart by check mode, so OK never takes up an unchecked preview.
+    /// - A feature that fails with "Certify geometry" off shows the fast run's refusal instead of
+    ///   being run again certified ([`solidcraft_doc::Model::set_preview`]); OK runs it certified.
+    fn preview_scratch(&self) -> Session {
+        let mut scratch = self.scratch();
+        scratch.model.set_preview(true);
+        scratch.model.set_validation(solidcraft_kernel::Validation::Off);
+        scratch
     }
 
     /// Run `commands` on a [`Session::scratch`] copy that keeps the undo and redo stacks: what
