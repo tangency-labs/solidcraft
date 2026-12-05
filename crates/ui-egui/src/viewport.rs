@@ -1232,8 +1232,8 @@ fn scene_key_base(app: &SolveApp) -> u64 {
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
-    let world = std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize;
-    scene_key_for(app, doc, world, base_scene_key(app))
+    let world = crate::open_meshing::shown_world(app);
+    scene_key_for(app, doc, std::sync::Arc::as_ptr(&world) as usize, base_scene_key(app, &world))
 }
 
 fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
@@ -1245,13 +1245,16 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     h.finish()
 }
 
-/// Everything the model scene shows but the world, the session's revision and the display
-/// refinement (a drag drawn as a layer keeps the refinement it began with).
-fn base_scene_key(app: &SolveApp) -> u64 {
-    base_scene_key_with_names(app, None)
+/// The view's inputs to the model scene, including the edge mask for the supplied world.
+fn base_scene_key(app: &SolveApp, world: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> u64 {
+    base_scene_key_with_names(app, world, None)
 }
 
-fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collections::BTreeMap<&str, &str>>) -> u64 {
+fn base_scene_key_with_names(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    previous_names: Option<&std::collections::BTreeMap<&str, &str>>,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
@@ -1270,7 +1273,7 @@ fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collec
     // What an Isolate hid may be drawn see-through or as edges.
     let hidden = &app.session.visibility.hidden_bodies;
     let isolated = app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies);
-    let (thin_key, thin_bodies) = thin_edges(app);
+    let (thin_key, thin_bodies) = thin_edges(app, world);
     if let Some(previous) = previous_names {
         let name_before = |name: &str| previous.get(name).copied();
         // Compare the cached scene using the names it was built with.
@@ -3253,7 +3256,7 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
         app,
         std::sync::Arc::as_ptr(&before) as usize,
         before_world.as_ptr() as usize,
-        base_scene_key_with_names(app, Some(&previous_names)),
+        base_scene_key_with_names(app, &world, Some(&previous_names)),
     );
     let lod = lod_generation(app);
     let after = &app.session.doc;
@@ -3659,7 +3662,10 @@ fn thin_mask_key<T: Hash>(bodies: &std::collections::BTreeSet<T>) -> u64 {
 
 /// Compute the ordinary shaded edge mask only when the projection or its bodies
 /// change. The scene key changes only when a body crosses the display threshold.
-fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
+fn thin_edges(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
     let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && app.ui.visual_style == 0 && !crate::render_workspace::active(app)) else {
         return (0, Default::default());
     };
@@ -3668,10 +3674,9 @@ fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet
     let vp = cam.view_proj(f64::from(rect.width()) / f64::from(rect.height().max(1.0)), 1.0);
     let proj = Proj { cam, vp, rect, bounds: None };
     let pixels_per_point = app.viewport.pixels_per_point().max(1e-3);
-    let world = crate::open_meshing::shown_world(app);
     let key = crate::sketch_display::projection_key(&proj, pixels_per_point);
     let Ok(mut cache) = app.viewport.thin_edges.lock() else { return (0, Default::default()) };
-    if !cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, &world)) {
+    if !cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, world)) {
         cache.bounds = world
             .bodies
             .iter()
@@ -3698,7 +3703,7 @@ fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet
                 (body.name.clone(), bounds, Mat4(frame))
             })
             .collect();
-        cache.world = Some(world);
+        cache.world = Some(world.clone());
         cache.view = None;
     }
     if cache.view != Some(key) {
@@ -3727,7 +3732,7 @@ fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet
 /// it holds by key. `whole`: all of the shown bodies (see [`Instances::new`]).
 fn body_scene(
     app: &SolveApp,
-    st: &solidcraft_engine::doc::ModelState,
+    st: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
     takes: impl Fn(usize) -> bool,
     whole: bool,
     kept: &mut std::collections::HashMap<u64, CachedBlock>,
@@ -3735,7 +3740,7 @@ fn body_scene(
     let tk = Tokens::get();
     let s = &app.session;
     let active_bodies = active_body_names(app);
-    let (_, thin_bodies) = thin_edges(app);
+    let (_, thin_bodies) = thin_edges(app, st);
     let (shaded, edges) = match app.ui.visual_style {
         1 => (true, false),
         2 => (false, true),

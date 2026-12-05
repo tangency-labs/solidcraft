@@ -1437,13 +1437,15 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
         }),
     )
     .unwrap();
-    let (_, masked) = super::thin_edges(&app);
+    let world = crate::open_meshing::shown_world(&app);
+    let (_, masked) = super::thin_edges(&app, &world);
     assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
     assert!(!masked.contains("Board"), "the board keeps its edges");
 
-    let before_rename = super::base_scene_key(&app);
+    let before_rename = super::base_scene_key(&app, &world);
     app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
     let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
-    assert!(super::thin_edges(&app).1.contains("Lettering"));
-    assert_eq!(super::base_scene_key_with_names(&app, Some(&previous_names)), before_rename);
+    let renamed = crate::open_meshing::shown_world(&app);
+    assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
 }
