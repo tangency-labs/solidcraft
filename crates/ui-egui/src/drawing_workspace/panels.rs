@@ -5,7 +5,6 @@ use solidcraft_engine::doc::drawing::{
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
-    table::{Kind, MassFormat, PartsList},
 };
 use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
 use solidcraft_engine::drawing_view::Filter;
@@ -15,7 +14,6 @@ use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
     drawing_view::Scale,
-    table::Heading,
     title_block::{self, TitleBlock},
 };
 use solidcraft_engine::render::VisualStyle;
@@ -111,6 +109,15 @@ fn caption(ui: &mut egui::Ui, id: &'static str) {
     ui_kit::text(ui, tr(id), ui_kit::Text::Note(id));
 }
 
+/// A text field with its `unit` written at its right end, inside it: true on Enter.
+pub(super) fn unit_field(ui: &mut egui::Ui, value: &mut String, hint: &str, unit: &str) -> (bool, egui::Response) {
+    let t = Tokens::get();
+    let (enter, response) = ui_kit::text_field_reserving(ui, value, hint, t.space_24);
+    let at = response.rect.right_center() - egui::vec2(t.space_8, 0.0);
+    ui.painter().text(at, egui::Align2::RIGHT_CENTER, unit, egui::FontId::monospace(t.font_small), t.form_dim);
+    (enter, response)
+}
+
 pub(super) fn finish_placement(ui: &mut egui::Ui) -> bool {
     ui.separator();
     ui.horizontal(|ui| {
@@ -141,7 +148,7 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
 
 /// The tool's panel. A control that already works returns its command, which the caller runs
 /// (the panel only reads the app).
-pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option<(&'static str, serde_json::Value)> {
+pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
     let drawing = app.session.drawing("drawing.inspect").ok().map(|drawing| drawing.as_ref());
     let sheet = active_sheet(app);
     caption(ui, "ui.drawing_panel.planned");
@@ -150,10 +157,8 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail => {}
-        Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail => {}
     }
-    None
 }
 
 fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
@@ -734,81 +739,6 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
     }
 }
 
-/// A saved list's Press-in hardware box works now: ticking it returns `drawing.table.edit`.
-fn parts_list(
-    ui: &mut egui::Ui,
-    drawing: Option<&Drawing>,
-    sheet: Option<u64>,
-    selected: Option<u64>,
-    source: &str,
-) -> Option<(&'static str, serde_json::Value)> {
-    let stored = drawing.and_then(|drawing| {
-        drawing
-            .tables
-            .iter()
-            .find(|table| matches!(table.kind, Kind::PartsList(_)) && selected.map_or_else(|| Some(table.sheet) == sheet, |id| table.id == id))
-    });
-    let fallback = drawing.and_then(|drawing| {
-        let of =
-            drawing.sheets.iter().find(|candidate| Some(candidate.id) == sheet).and_then(|sheet| sheet.documents).or_else(|| {
-                drawing.sources.first().map(|source| solidcraft_engine::doc::drawing::SheetComponent { source: source.id, component: 0 })
-            })?;
-        Some(
-            Kind::PartsList(PartsList {
-                of,
-                view: Default::default(),
-                group: Default::default(),
-                fold: false,
-                purchased_contents: false,
-                mass: MassFormat::default(),
-                hardware: true,
-            })
-            .default_table(),
-        )
-    });
-    let table = stored.map(|stored| &stored.table).or(fallback.as_ref());
-    // A list not drawn yet starts with its hardware rows; one saved says what it has.
-    let was = stored.is_none_or(|stored| matches!(&stored.kind, Kind::PartsList(list) if list.hardware));
-    let mut hardware = was;
-    let mut command = None;
-    ui.add_enabled_ui(false, |ui| {
-        choice(ui, tr!("ui.drawing_panel.model"), 0, &[source]);
-        segments(
-            ui,
-            tr!("ui.drawing_panel.heading"),
-            usize::from(table.is_some_and(|table| table.heading == Heading::Bottom)),
-            &[tr!("ui.top"), tr!("ui.bottom")],
-        );
-        text(ui, tr!("ui.drawing_panel.row_height"), &format!("{} mm", table.map_or(7.0, |table| table.row_height_mm)));
-        ui_kit::section_heading(ui, tr!("ui.drawing_panel.columns"));
-        if let Some(table) = table {
-            for column in &table.columns {
-                let mut width = column.width_mm.map_or_else(|| tr!("ui.drawing_panel.auto").to_owned(), |value| format!("{value} mm"));
-                ui_kit::row(ui, &column.heading, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut printed = column.printed;
-                        ui_kit::checkbox(ui, "", &mut printed);
-                        ui_kit::text_field(ui, &mut width, "");
-                    });
-                });
-            }
-        }
-    });
-    // Only a list that is drawn has a record to change; a new one starts with the rows.
-    ui.add_enabled_ui(stored.is_some(), |ui| {
-        ui_kit::checkbox(ui, tr!("ui.drawing_panel.press_in_hardware"), &mut hardware);
-    });
-    if let Some(stored) = stored.filter(|_| hardware != was) {
-        command = Some((
-            "drawing.table.edit",
-            serde_json::json!({"table": solidcraft_engine::doc::ids::encode(stored.id), "set": {"list": {"press_in_hardware": hardware}}}),
-        ));
-    }
-    ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
-    pending(ui, tr!("ui.drawing_panel.renumber"));
-    command
-}
-
 #[derive(Clone)]
 pub(super) struct AddSheet {
     pub(super) document: u64,
@@ -1288,18 +1218,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let dpi_id = ui.make_persistent_id(("sheet_settings_dpi", app.session.uid, sheet.id));
     let mut dpi = context.data(|data| data.get_temp::<String>(dpi_id)).unwrap_or_else(|| sheet.dpi.to_string());
     let picture = tr!("ui.drawing_settings.picture");
-    let (enter, response) = ui_kit::row(ui, picture, |ui| {
-        let t = Tokens::get();
-        let (enter, response) = ui_kit::text_field_reserving(ui, &mut dpi, "", t.space_24);
-        ui.painter().text(
-            response.rect.right_center() - egui::vec2(t.space_8, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            "dpi",
-            egui::FontId::monospace(t.font_small),
-            t.form_dim,
-        );
-        (enter, response)
-    });
+    let (enter, response) = ui_kit::row(ui, picture, |ui| unit_field(ui, &mut dpi, "", "dpi"));
     ui_kit::below_row_control(ui, picture, ui.available_width(), |ui| {
         settings_note(ui, "ui.drawing_settings.picture_help");
     });
