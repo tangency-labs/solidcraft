@@ -3846,10 +3846,10 @@ fn other_rail_end(
 /// Placed only where the traced rail comes to P within the bound the roll-over proves a rail
 /// on the edge it rolled onto by (the solver's tolerance and twice R's zone, as its
 /// `rail_on_edge` does): a rail ending short of P is left to the tests that follow. Returns
-/// whether it was placed; not where no rail of the solver rolled onto an edge or this one did
-/// not, the rail's end was not looked for on its side edge, F is not bounded by both R and the
-/// side edge, R does not end at the side edge's end away from the corner's vertex, or the rail
-/// does not come to it.
+/// whether it was placed; not without [`Kernel::lone_edge_contact`], where no rail of the
+/// solver rolled onto an edge or this one did not, the rail's end was not looked for on its
+/// side edge, F is not bounded by both R and the side edge, R does not end at the side edge's
+/// end away from the corner's vertex, or the rail does not come to it.
 ///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` without the solver, its edge use, the rail's edge or curve or the side
@@ -3867,6 +3867,9 @@ fn end_rail_on_rolled_edge_end(
 ) -> Result<bool> {
     use crate::blend::fillet_geom::p4::set_vertex_point;
 
+    if !k.lone_edge_contact {
+        return Ok(false);
+    }
     let fs = solvers.solver_of_edgeuse(fil_eu)?;
     if fs.rolled_edges.iter().all(Option::is_none)
         || pseudo.fillet_vertex(miss_fv)?.fillet_vertex_type() != FilletVertexType::RailXEdgeuse

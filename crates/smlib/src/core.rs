@@ -247,6 +247,7 @@ fn call_on<T: dump::Answer>(
     k.cancel = stop.clone();
     // "Certify geometry" as this thread's work names it (`crate::certifying`)
     k.certify_geometry = solidcore_ops::session::certifies();
+    k.lone_edge_contact = solidcore_ops::session::lone_edge_contact();
     // A profiler span per call: where the kernel's time goes.
     let _span = solidcraft_profile::span("solidcore", call);
     let in_flight = dump::in_flight(call);

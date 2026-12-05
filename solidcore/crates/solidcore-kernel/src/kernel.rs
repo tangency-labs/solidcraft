@@ -1699,6 +1699,13 @@ pub struct Kernel {
     /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
     /// call; the kernel never changes it.
     pub certify_geometry: bool,
+    /// Not upstream (#24374): whether a concave round rolled onto a sharp edge is built as
+    /// #24374 builds it (`true` by default): a lone round's fan margin is the kernel's angle
+    /// tolerance, its rail ends where that edge ends on its end face, and the solver's rolled
+    /// rails take #24374's domain, end and fan checks. Off, all are as before #24374, for a caller
+    /// that builds that round another way (docs/generic-blend.md, edge contact). A caller sets
+    /// it per call.
+    pub lone_edge_contact: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -1954,6 +1961,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
+            lone_edge_contact: k.lone_edge_contact,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -2036,6 +2044,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
             certify_geometry: true,
+            lone_edge_contact: true,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

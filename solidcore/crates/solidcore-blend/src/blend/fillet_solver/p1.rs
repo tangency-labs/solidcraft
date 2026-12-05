@@ -1476,7 +1476,7 @@ impl FilletSolver {
         // the pipe onto the edge spine so the offset itself reports a singularity along the
         // fan parameter across the whole domain; check the underlying pipe's singularity so
         // extension along the spine is not suppressed.
-        let sing_surface = if self.rolled_edges.iter().any(Option::is_some) {
+        let sing_surface = if k.lone_edge_contact && self.rolled_edges.iter().any(Option::is_some) {
             match surface.kind() {
                 SurfaceKind::OffsetSurface(o) => o.base_surface(),
                 _ => surface,
