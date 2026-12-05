@@ -276,3 +276,32 @@ The tests do not reauthor the Opus models or claim native Penumbra
 contact support for arbitrary cuts. Imported faceted shells, conforming
 tessellation of coincident trimmed surfaces, stable material/face
 provenance and revision invalidation still require qualification.
+
+### Enclosed-origin triangle predicate and actual incident-ray replay
+
+`enclosed_triangle.wgsl` extends the determinant filter to take a primitive
+anchor, two local position words and three independently enclosed residuals.
+It applies the residuals before testing triangle and travel signs. Closed
+zero/edge intervals and unsupported word ranges defer. The source primitive
+needing consumption is not silently discarded in this kernel. The input
+bits are checked before subnormal values can be mistaken for exact zeros.
+
+Run `PEN_NATIVE=1 python3 run_anchor.py` with the rebuilt native harness,
+or omit that variable for the llvmpipe Python harness. AMD Radeon RX 9070 XT
+and software Vulkan returned the same 1,662 misses, 352 hits and 588 deferrals
+over 2,602 inputs. An independent exact rational center-and-corner check
+made 12,408 comparisons with zero contradictions. The positive-near-hit
+control keeps its certified depth; expanding the residual across zero
+explicitly defers.
+
+A separate private instrument retained both adjacent bounces at the original
+camera ordinal for two real failure cases. Using the **recorded incoming**
+ray, an interior point on the preceding facet, and the recorded outgoing
+direction, the exact reference avoided a false glass re-hit in one case
+and recovered a previously skipped positive glass entry after reflecting at
+metal in the other. The Radeon interval probe rejected the false glass
+candidate with the anchored origin and certified the recovered entry. It
+properly deferred zero-travel source faces. A farther genuine exit can still
+be certified; traversal must choose the earlier entry rather than suppress
+the farther exit by identity. This is a local retained-geometry replay, not
+an integrated continuation, camera render, or fix for overlapping materials.
