@@ -208,15 +208,23 @@ fn compatible_face_surface(old: &ModelBody, old_face: usize, new: &ModelBody, ne
     }
 }
 
-/// What the bodies `new` call the face or edge that `old` calls `name`, found where it is.
+/// What the bodies `new` call the face or edge that `old` calls `name`, found where it is: on the
+/// body of the same name first. Where two bodies meet, a point of one body's face or edge lies on a
+/// face of the other body too (a post whose end butts against a rail). When the other body came
+/// first in `new`, it took the name, and the joint then looked for its face on the wrong body.
 fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Option<String> {
     use solidcraft_doc::{
         appearance::{face_index_at, faces_within},
         naming,
     };
+    // `new` with the bodies called `body` first, each group in its order.
+    let same_first = |body: &str| -> Vec<&ModelBody> {
+        let (same, rest): (Vec<&ModelBody>, Vec<&ModelBody>) = new.iter().copied().partition(|b| b.name == body);
+        same.into_iter().chain(rest).collect()
+    };
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
-        return new.iter().find_map(|b| {
+        return same_first(old_body.map_or("", |b| b.name.as_str())).into_iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
             if old_body.is_none_or(|ob| compatible_face_surface(ob, hit.face, b, i)) {
                 return naming::face_names(b).get(i).cloned();
@@ -229,8 +237,8 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
             naming::face_names(b).get(matched).cloned()
         });
     }
-    let p = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok())?;
-    new.iter().find(|b| face_index_at(b, p).is_some()).and_then(|b| naming::edge_names_at(b, &[p]).pop())
+    let (from, p) = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok().map(|p| (b, p)))?;
+    same_first(&from.name).into_iter().find(|b| face_index_at(b, p).is_some()).and_then(|b| naming::edge_names_at(b, &[p]).pop())
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
