@@ -19,7 +19,7 @@ copes with printable DXF templates. Welds and the cut list follow.
    line or arc. Enable **One Continuous Member** to make a connected tangent line–arc–line run
    into one tube. Select its segments in path order. Repeat for another physical member.
 4. **Trim them**: **Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) butts members against the
-   members they meet, or trims or extends them to a plane or face (below).
+   members they meet, or trims or extends them to a plane, face, line or point (below).
 
 ```json
 {"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}}
@@ -700,13 +700,9 @@ when both are given, `parallel_to` wins. **Edit Feature** reopens the step with 
 
 ## Trim/Extend
 
-General Trim/Extend currently accepts unjointed Frame Members: **None**, without corner overrides,
-**Fit Ends** or **Coped**. It refuses members made with Auto, Mitre, Butt, overrides, fitted ends
-or copes, both as members to trim and as member targets. Rebuilding their original stock would
-discard their existing cuts. Their ordinary Frame Member and Multi-Trim Corner operations stay
-available. A planar face on such a member can still be used as a plane target.
-
-**Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) moves the ends of members to what they meet:
+**Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) moves the ends of members to what they meet.
+It takes jointed, fitted, coped and split members as well as plain ones, both to trim and as
+targets: the end it moves is rebuilt, and the member's other end keeps its corner cut, fit or cope.
 
 - **Another member** (a butt joint): the end stops flat against that member's side. The side is
   worked out from the other member's line and profile, not from a face of its body, so the joint
@@ -715,6 +711,14 @@ available. A planar face on such a member can still be used as a plane target.
   face that slants across the member cuts its end at that slant. A face is attached as a sketch on
   it is, so the trim follows the face: make the plate under a post thicker and the post stands on
   its new top.
+- **A straight line**: a straight model edge (a member's too), a sketch line or an axis. The end is
+  cut in the plane through the line that comes nearest square to the member: square to it when
+  the line is, otherwise slanted through it. Trim a tube that meets an I-beam at an angle to the
+  edge along the beam's web and its whole end lies on the web.
+- **A point**: a vertex (a member's corner too), a sketch point, a construction point or the
+  origin. The end is cut square to the member through the point.
+- **A curved face or a body**: the end is run on past it and cut by the face's surface, or
+  coped to the body's real shape.
 
 A member trims or extends alike: an end short of its target grows to it. Each member keeps its
 body and its name, and later trims see it as it now is (trim the cross members to rails that were
@@ -753,11 +757,17 @@ are not supported yet.
 ### The Trim/Extend dialog
 
 - **Members**: pick the members to trim (their bodies or faces of them).
-- **To**: pick members, planar faces or planes. A face of an unmodified member selects that
-  member; a face on a modified member is kept as a planar-face target.
+- **To**: what each pick means:
+  - a member's body, or a face of an unmodified member: butt that member;
+  - a face on a modified member or on any other body: that face's plane, or its surface when it
+    is curved;
+  - a body that isn't a member: coped to it;
+  - an edge, of a member or any other body (clicked or caught in a window): that edge's line;
+  - a corner (vertex), of a member or any other body: that point;
+  - a plane, a sketch line or axis, a sketch or construction point: the plane, line or point.
 - **End** (Nearer End, Start, End) and **Gap** as above.
 - **Edit Feature** reopens the dialog with the trim's picks and values. Targets a pick can't show
-  (a member's chosen side, a face, a plane given by its origin and normal) are listed as **Keep:
+  (a member's chosen side, a face, a line, a plane given by its origin and normal) are listed as **Keep:
   n more targets**, kept while ticked; untick it to drop them all and pick again.
 
 ## Built-in profiles

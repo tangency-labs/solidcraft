@@ -3149,18 +3149,88 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
 }
 
-/// An edge or corner of a member, clicked near or caught in a window, butts the member as its
-/// body or a face does; an edge of any other body is a line.
+/// A member's body or a face of it butts the member; an edge of it is that edge's line and a
+/// corner that point, as on any other body, however they were picked.
 #[test]
-fn an_edge_of_a_member_is_the_member() {
+fn an_edge_of_a_member_is_its_line_and_a_corner_its_point() {
     let mut app = post_and_rail();
     app.session.selection = vec![Sel::Body { name: "Rail".into() }];
     app.start("frame.trim");
     let mut d = app.dialog.clone().unwrap();
-    let at = solidcore_record::Vec3::new(22.5, 0.0, 22.5);
-    d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: at }, Sel::Vertex { body: "Post".into(), point: at }];
+    let edge = Sel::Edge { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(22.5, 0.0, 22.5) };
+    d.inputs[1].items = vec![edge.clone(), Sel::Vertex { body: "Post".into(), point: solidcore_record::Vec3::new(22.5, 100.0, 22.5) }];
     let c = apply_commands(&app, &d).unwrap();
-    assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+    assert_eq!(c[0].1["to"], json!([{"line": {"edge": [22.5, 0.0, 22.5]}}, {"point": {"vertex": [22.5, 100.0, 22.5]}}]), "{}", c[0].1);
+
+    let st = app.session.world_state().unwrap();
+    let face = st.body("Post").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.x > 0.99)).unwrap();
+    for pick in [Sel::Body { name: "Post".into() }, Sel::Face { body: "Post".into(), index: face.index, point: face.centroid }] {
+        d.inputs[1].items = vec![pick];
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!(c[0].1["to"], json!(["Post"]), "{}", c[0].1);
+    }
+
+    // Trimmed to the edge's line, the rail runs on to the post's side, x = 22.5.
+    d.inputs[1].items = vec![edge];
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let b = app.session.world_state().unwrap().body("Rail").unwrap().body.exact_bounds().unwrap();
+    assert!((b.min.x - 22.5).abs() < 1e-6, "{b:?}");
+}
+
+/// Paul's frame: a 40x40 tube meeting an I-beam's line at 50°, trimmed to the beam's edge in the
+/// web face on its side, ends on the web: its whole end lies in the web's plane, not in the plane
+/// of the flange tips that butting the member gives.
+#[test]
+fn a_tube_trimmed_to_an_edge_in_an_i_beams_web_ends_on_the_web() {
+    let (c, s) = (50f64.to_radians().cos(), 50f64.to_radians().sin());
+    let mut app = app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Beams"})),
+        ("sketch.line", json!({"points": [[-100, 0], [900, 0]]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"plane": "XY", "name": "Tubes"})),
+        ("sketch.line", json!({"points": [[500.0, 0.0], [500.0 + 400.0 * c, 400.0 * s]]})),
+        ("sketch.finish", json!({})),
+        (
+            "frame.member",
+            json!({"sketch": "Beams", "profile": {"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}, "body_name": "Beam"}),
+        ),
+        (
+            "frame.member",
+            json!({"sketch": "Tubes", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}, "fit_ends": true, "body_name": "Tube"}),
+        ),
+    ]);
+    // The beam's straight edge along X in the web face on the tube's side, y = 2.25.
+    let (index, on) = {
+        let st = app.session.world_state().unwrap();
+        let beam = st.body("Beam").unwrap().mesh();
+        beam.edges
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| {
+                let (a, b) = (e.first()?, e.last()?);
+                ((a.y - 2.25).abs() < 1e-6 && (b.y - 2.25).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6 && (a.x - b.x).abs() > 500.0).then_some((i, *a))
+            })
+            .unwrap()
+    };
+    app.session.selection = vec![Sel::Body { name: "Tube".into() }];
+    app.start("frame.trim");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![Sel::Edge { body: "Beam".into(), index, point: solidcore_record::Vec3::new(400.0, on.y, on.z) }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert!(cmds[0].1["to"][0]["line"]["edge"].is_array(), "{}", cmds[0].1);
+    run_all(&mut app, cmds);
+
+    let st = app.session.world_state().unwrap();
+    let faces = st.body("Tube").unwrap().body.faces(0.01).unwrap();
+    let toward = |n: [f64; 2]| {
+        faces.iter().filter(move |f| f.plane_normal.is_some_and(|p| (p.x - n[0]).abs() < 1e-6 && (p.y - n[1]).abs() < 1e-6)).collect::<Vec<_>>()
+    };
+    let (ends, far, square) = (toward([0.0, -1.0]), toward([c, s]), toward([-c, -s]));
+    assert!(ends.len() == 1 && far.len() == 1 && square.is_empty(), "{faces:?}");
+    // The whole section, slanted across the web at 50°.
+    assert!((ends[0].centroid.y - 2.25).abs() < 1e-6, "{:?}", ends[0]);
+    assert!((ends[0].area * s - far[0].area).abs() < 1e-2 * far[0].area, "{} against {}", ends[0].area, far[0].area / s);
 }
 
 /// A curved face picked as a target is `{surface}`, a body that isn't a member `{body}`; a flat

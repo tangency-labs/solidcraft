@@ -2028,7 +2028,7 @@ pub fn trim_rows(host: &mut impl ToolBody, t: &mut Trim) -> bool {
 }
 
 /// The body a pick names, when it is a member's: the member, a face of it, or an edge or corner
-/// of it (a click near its edge, or a window over it, still butts the member).
+/// of it (a click near its edge, or a window over it, still names the member to trim).
 fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
     let body = match pick {
         Sel::Body { name } => name,
@@ -2052,14 +2052,18 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
     }
     let mut to: Vec<Value> = Vec::new();
     for pick in crate::selection::items(inputs, 1) {
-        let member = member_body(app, pick).filter(|name| {
+        // A member's body or a face of it butts the member; an edge of it is that edge's line and
+        // a corner that point, as on any other body.
+        let member = member_body(app, pick).filter(|name| match pick {
+            // Picking the whole body of a changed member still gives the refusal.
+            Sel::Body { .. } => true,
             // A face picked on a changed member follows that actual face, rather than using
-            // a stale sketch/profile side. Picking the whole body still gives the refusal.
-            if !matches!(pick, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
-                return true;
+            // a stale sketch/profile side.
+            Sel::Face { .. } => {
+                let st = app.session.model.state();
+                st.frame_member(name).zip(st.body(name)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
             }
-            let st = app.session.model.state();
-            st.frame_member(name).zip(st.body(name)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
+            _ => false,
         });
         let target = match (member, pick) {
             // A member, or a face of one: a butt joint against it.
