@@ -1050,7 +1050,7 @@ impl SurfaceIntersector<'_> {
                 // not the one the merge makes, which can leave the 3D curve and a UV curve
                 // further apart than the tolerance
                 // (not the second point of a corner, #18488, which ends no span)
-                if t_delta_final > 0.0
+                if !fin.corner
                     && t_delta_final / t_delta < 0.1
                     && self.span_keeps_accuracy(k, prev, fin)?
                 {
@@ -1063,7 +1063,7 @@ impl SurfaceIntersector<'_> {
             // Not upstream (#18488): the two points of a corner on a C0 knot line share
             // their curve parameter; the span after it starts at the second, with the
             // tangents of the line's other side
-            if curr.curve_parameter == prev.curve_parameter {
+            if curr.corner {
                 prev = curr;
                 continue;
             }

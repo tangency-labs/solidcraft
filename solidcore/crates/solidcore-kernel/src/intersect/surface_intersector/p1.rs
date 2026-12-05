@@ -298,6 +298,11 @@ pub struct TsectPnt {
     /// `SmFilletNx2Corner::AdjustTangentCorner`, went with the fork's smlib#113 (34288e5,
     /// #2400).
     pub user_pointer: [Option<UserSurface>; 2],
+    /// Not upstream (#18488): the second point of a corner the trace turns on a `C0` knot
+    /// line (`SurfaceIntersector::corner_at_stall`): the point before it in the curve,
+    /// at the same curve parameter, seen from the line's other side.
+    /// [`SurfaceIntersector::flush_curve`] starts the next span at it.
+    pub corner: bool,
 }
 
 /// A surface held by an intersection point's user pointer (`(void*)pSrf`). Copies of
@@ -342,6 +347,7 @@ impl TsectPnt {
             deviation: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
+            corner: false,
         }
     }
 
@@ -367,6 +373,7 @@ impl TsectPnt {
         self.deviation = other.deviation;
         self.user_doubles = other.user_doubles;
         self.user_pointer.clone_from(&other.user_pointer);
+        self.corner = other.corner;
     }
 
     /// True when either UV point is classified on a natural domain boundary or

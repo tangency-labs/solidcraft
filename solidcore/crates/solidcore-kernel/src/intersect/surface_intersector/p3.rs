@@ -225,6 +225,7 @@ impl TsectPnt {
             deviation: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
+            corner: false,
         }
     }
 }
@@ -1401,7 +1402,7 @@ impl SurfaceIntersector<'_> {
     /// longer moves the point, or every shorter one is refused)
     /// beside a `C0` knot line of a surface across which a first derivative jumps, `at` is
     /// put on that line and the point the trace goes on from is returned: `at` again,
-    /// evaluated from the line's other side.
+    /// evaluated from the line's other side and marked [`TsectPnt::corner`].
     ///
     /// Across such a line the surface's derivatives, and with them the curve's direction in
     /// that surface's parameters, jump: a degree-1 profile's corner, or a degree-1 surface's
@@ -1489,6 +1490,7 @@ impl SurfaceIntersector<'_> {
                     .distance(p.srf_pos(SrfIndex::Second));
                 p.curve_parameter = last.curve_parameter;
                 p.deviation = last.deviation;
+                p.corner = false;
                 Ok(
                     (kept && gap <= tol && p.point_type == IntersectionPointType::Crossing)
                         .then_some(p),
@@ -1497,7 +1499,7 @@ impl SurfaceIntersector<'_> {
         let Some(on) = evaluate(&last, came)? else {
             return Ok(None);
         };
-        let Some(corner) = evaluate(&on, goes)? else {
+        let Some(mut corner) = evaluate(&on, goes)? else {
             return Ok(None);
         };
         let into = |x: f64, sign: Option<f64>| sign.is_none_or(|sign| x * sign > 0.0);
@@ -1530,6 +1532,7 @@ impl SurfaceIntersector<'_> {
                 self.point_mut(at)?.deviation = d;
             }
         }
+        corner.corner = true;
         Ok(Some(corner))
     }
 
