@@ -286,7 +286,8 @@ fn a_drafted_ellipse_keeps_its_quarters_on_the_profile_plane() {
                 let p = curve
                     .evaluate_point(&k, interval.evaluate(f64::from(i) / 16.0))
                     .unwrap();
-                let on = ((p.x - cx) / a).powi(2) + (p.y / b).powi(2) - 1.0;
+                let (u, v) = ((p.x - cx) / a, p.y / b);
+                let on = u * u + v * v - 1.0;
                 assert!(on.abs() < 1e-12, "{label}: {p:?} off the ellipse by {on}");
             }
         }
