@@ -452,3 +452,27 @@ It is not the final authored 8K or evidence for curved caustics.
    contact and lens contours before enabling denoise. Keep thin edges,
    glints and moving coverage in the review, and do not infer missing
    authored optical transport from this compatibility image.
+
+## December 5: prioritized verification and implementation status
+
+This is a release-readiness ledger, not a feature-completeness percentage.
+The feature gates below distinguish the implementation under test from
+the shipping desktop path. The source Opus IV archive was not modified.
+
+| Priority | Verified in this pass | Status / next acceptance |
+| --- | --- | --- |
+| 1. First-hit and ray ownership | Exact CPU replies cannot be relabelled to a different request sharing the same packed scene. The real S2 native probe executes rough conductor reflection only on the certified positive-area event. | **In progress:** gate production shade on exact replies and carry source and incident medium across later bounces. Still needs real toroid/cradle interpenetration. |
+| 2. Finite light and caustics | CPU endpoint is exclusive; an opaque first event in glass may block light, not authorize its BRDF. Glass or a miss inside a medium needs a transport step. | **In progress:** actual mixed sources, curved glass and the rotor must share native transport. Straight shadows do not qualify caustics. |
+| 3. Calibrated noise and animation stability | Denoising must be validated independently of color transfer and preserve the raw master. Previously measured static/temporal holdouts are not permission to enable it. | **Pending:** independent sample seeds, motion/cut controls and optical 4K holdouts before promoting temporal denoise or sampling changes. |
+| 4. Linear film and file evidence | Native raw 8K at 2× was demonstrated on a synthetic scene. That probe does not qualify whole-scene memory, optics or postprocessing. | **In progress:** validate dense allocation lifetimes and every native scanline before a separate derivative, with cancellation and sufficient disk. |
+| 5. Material fidelity | Absolute 20 mm physical wood fixture now detects both directions being wrong by the same scale; PLA pitch checked independently on both existing native backends. | **Improve:** photo-derived matched wood face/end grain, filtering, new finishes and reopened catalog visuals. |
+| 6. Environment and aging | Decoded HDRI presentation now verifies background, opaque foreground and partially covered edges against linear composition, without changing EXR. | **Improve:** actual HDRI/aging UI roundtrip and camera panorama, texture + HDR memory combined and coverage regressions. |
+| 7. Opus V integrity | Latest story preserves all 511 original stable occurrences. Independent comparison shows 510 unchanged mesh blobs, one M2 connectivity-only derivative; the original master is untouched. | **Pending:** full native original authoring and Opus V optical still, with measured medium, aging and original finite-source flags. No proxies count as qualification. |
+| 8. 4K/8K resource headroom | Current lower-bound host projection at optical raw 8K needs at least 86.51 MiB more at 1× or 112.76 MiB at 2× with current film estimator. 128 MiB binding needs another 37.37 MiB separately. | **In progress:** route bounded raw streaming to the application, then measure live VRAM/binding peaks of the exact candidate. Neither estimate is a successful job. |
+| 9. Desktop Quick and Final | The earlier migration/live contracts show cancellation, manual opt-in and saved state invariants; no shipping default was changed. | **In progress:** finish backend registration and actual keyboard/mouse scene preset and restart/fallback verification. |
+| 10. Animation and migration/delivery | The [Opus-first animation contract](ANIMATION_WORKSPACE.md) from RFC #8330 defines a shared frame clock, named explode view and raw export provenance. | **Pending:** desktop play, timeline, explode and export wiring, same frozen design for camera/light/object poses, practical short segment, then qualified 60-second 4K film. Keep previous engines until the complete migration gate passes. |
+
+The most valuable next refactor is not raising thresholds: separate exact
+event authorization from the surface response and require both before
+mutating a live ray. This fixes a repeated failure class without replacing
+glass, flattening materials or suppressing a geometry error.
