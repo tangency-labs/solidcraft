@@ -124,12 +124,12 @@ struct FoundOf {
 }
 
 /// The lines `hlr` drew that are kept at most, over all the scenes kept: the oldest scene goes first.
-const KEPT_LINES: usize = 400_000;
+pub(super) const KEPT_LINES: usize = 400_000;
 /// The heap the bodies kept prepared may hold at most once no view waits, as
 /// [`hlr::Prepared::heap_bytes`] estimates it ([`PreparedBodies::rest`]). A face's trim is sampled
 /// whatever the face's size, so the faces alone don't say: a 2,244-body assembly whose faces were
 /// well under a count of 200,000 kept about 7.5 GB.
-const KEPT_BYTES: usize = 256 << 20;
+pub(super) const KEPT_BYTES: usize = 256 << 20;
 
 /// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
 /// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
@@ -183,6 +183,13 @@ impl PreparedBodies {
             self.defs = Vec::new();
             self.bodies.retain(|_, def| def.is_err());
         }
+    }
+
+    /// Retained HLR work, counted across the section caches as well as within each one.
+    pub(super) fn retained_hlr(&self) -> (usize, usize) {
+        let bytes = self.defs.iter().map(hlr::Prepared::heap_bytes).fold(0, usize::saturating_add);
+        let lines = self.found.iter().map(|(_, drawing)| drawing.lines.len()).fold(0, usize::saturating_add);
+        (bytes, lines)
     }
 
     /// Keeps `drawing` as what `hlr` drew for `of`, within [`KEPT_LINES`].

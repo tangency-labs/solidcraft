@@ -75,7 +75,7 @@
 //! [`title_block_paper`]: solidcraft_doc::drawing::projection_symbol::title_block_paper
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -601,7 +601,7 @@ pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb
 /// provider cache: [`as_shown`] records an automatic drawing's views ([`record_built`]).
 pub fn build(s: &Session, drawing: &Drawing, sheet: u64) -> Result<SheetScene> {
     let mut prepared = None;
-    let mut sections = BTreeMap::new();
+    let mut sections = SectionCaches::default();
     Ok(built_sheet(s, drawing, sheet, false, &mut prepared, &mut sections)?.scene)
 }
 
@@ -637,7 +637,7 @@ fn built_sheet(
     sheet: u64,
     kept: bool,
     lent_prepared: &mut Option<Box<PreparedBodies>>,
-    lent_sections: &mut BTreeMap<u64, SectionPrepared>,
+    lent_sections: &mut SectionCaches,
 ) -> Result<BuiltSheet> {
     let record = sheet_of(drawing, sheet)?;
     let on = views_on(s, drawing, sheet)?;
@@ -678,15 +678,15 @@ fn built_sheet(
                         let use_placed = choice.is_placed() && !from_copy;
                         let drawn = if use_placed {
                             if let Some(cut) = &view.cut {
-                                let sp = match lent_sections.get_mut(id) {
-                                    Some(existing) if existing.cut == *cut => existing,
-                                    _ => {
-                                        lent_sections.insert(*id, SectionPrepared { cut: cut.clone(), prepared: Box::default() });
-                                        lent_sections.entry(*id).or_insert_with(|| SectionPrepared { cut: cut.clone(), prepared: Box::default() })
-                                    }
-                                };
-                                let mut unused = PreparedBodies::default();
-                                draw(from, failing, shown, &mut unused, Some(sp.prepared.as_mut()), *id, view)
+                                let mut scratch = PreparedBodies::default();
+                                if kept {
+                                    let mut section = lent_sections.take(*id, cut);
+                                    let drawn = draw(from, failing, shown, &mut scratch, Some(section.prepared.as_mut()), *id, view);
+                                    lent_sections.keep(*id, section);
+                                    drawn
+                                } else {
+                                    draw(from, failing, shown, &mut scratch, None, *id, view)
+                                }
                             } else {
                                 let placed_prepared = lent_prepared.get_or_insert_with(Box::default);
                                 draw(from, failing, shown, placed_prepared.as_mut(), None, *id, view)
@@ -860,7 +860,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         // cut caches) so scale or style edits reuse them instead of re-preparing and re-projecting.
         let reuse = s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id);
         let mut lent_prepared = if reuse { s.drawing_scenes.prepared.take() } else { None };
-        let mut lent_sections = if reuse { std::mem::take(&mut s.drawing_scenes.section_prepared) } else { BTreeMap::new() };
+        let mut lent_sections = if reuse { std::mem::take(&mut s.drawing_scenes.section_prepared) } else { SectionCaches::default() };
         if let (Some(prepared), Ok(state)) = (lent_prepared.as_mut(), s.world_state()) {
             prepared.carry(&state);
         }
@@ -870,10 +870,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
                 prepared.rest();
                 s.drawing_scenes.prepared = Some(prepared);
             }
-            lent_sections.retain(|id, _| d.views.iter().any(|v| v.id == *id));
-            for sp in lent_sections.values_mut() {
-                sp.prepared.rest();
-            }
+            lent_sections.prune(d);
             s.drawing_scenes.section_prepared = lent_sections;
         }
         let built = result?;
@@ -2583,9 +2580,8 @@ pub struct Cache {
     /// ([`PreparedBodies::rest`]); the rest serves a view drawn again from the same model state, at
     /// another scale or in another style, until the model changes.
     prepared: Option<Box<PreparedBodies>>,
-    /// Per-section-view prepared cut bodies and scale-independent HLR drawings, keyed by view id
-    /// with the [`Cut`] they were built for.
-    section_prepared: BTreeMap<u64, SectionPrepared>,
+    /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
+    section_prepared: SectionCaches,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -2620,6 +2616,58 @@ pub struct Cache {
 struct SectionPrepared {
     cut: Cut,
     prepared: Box<PreparedBodies>,
+    retained: (usize, usize),
+}
+
+// Each entry also holds its cut model state, even if it prepared no exact lines.
+const MAX_CACHED_SECTIONS: usize = 16;
+
+#[derive(Default)]
+struct SectionCaches {
+    recent: VecDeque<(u64, SectionPrepared)>,
+}
+
+impl SectionCaches {
+    fn take(&mut self, id: u64, cut: &Cut) -> SectionPrepared {
+        self.remove(id)
+            .filter(|section| section.cut == *cut)
+            .unwrap_or_else(|| SectionPrepared { cut: cut.clone(), prepared: Box::default(), retained: (0, 0) })
+    }
+
+    fn remove(&mut self, id: u64) -> Option<SectionPrepared> {
+        let index = self.recent.iter().position(|(view, _)| *view == id)?;
+        self.recent.remove(index).map(|(_, section)| section)
+    }
+
+    fn keep(&mut self, id: u64, mut section: SectionPrepared) {
+        use crate::drawing_view_exact::{KEPT_BYTES, KEPT_LINES};
+
+        let _ = self.remove(id);
+        section.prepared.rest();
+        let (bytes, lines) = section.prepared.retained_hlr();
+        if bytes > KEPT_BYTES || lines > KEPT_LINES {
+            return;
+        }
+        section.retained = (bytes, lines);
+        self.recent.push_front((id, section));
+        let (mut bytes, mut lines) = (0usize, 0usize);
+        let count = self
+            .recent
+            .iter()
+            .take(MAX_CACHED_SECTIONS)
+            .take_while(|(_, section)| {
+                let (next_bytes, next_lines) = section.retained;
+                bytes = bytes.saturating_add(next_bytes);
+                lines = lines.saturating_add(next_lines);
+                bytes <= KEPT_BYTES && lines <= KEPT_LINES
+            })
+            .count();
+        self.recent.truncate(count);
+    }
+
+    fn prune(&mut self, drawing: &Drawing) {
+        self.recent.retain(|(id, _)| drawing.views.iter().any(|view| view.id == *id));
+    }
 }
 
 #[derive(PartialEq)]
@@ -2949,7 +2997,7 @@ impl Cache {
     /// `view_serial`, from before the close, never matches its view's new one either). A held drawing
     /// draws neither, so it shows them as they were.
     fn take_kept(&mut self, drawing: u64) {
-        self.section_prepared.clear();
+        self.section_prepared = SectionCaches::default();
         let Kept { views, dimensions, sketches, fills } = self.kept.take(drawing);
         for (id, mut entry) in views {
             self.serial += 1;
@@ -3618,10 +3666,7 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some(prepared) = &mut s.drawing_scenes.prepared {
         prepared.rest();
     }
-    s.drawing_scenes.section_prepared.retain(|id, _| d.views.iter().any(|v| v.id == *id));
-    for sp in s.drawing_scenes.section_prepared.values_mut() {
-        sp.prepared.rest();
-    }
+    s.drawing_scenes.section_prepared.prune(d);
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -3863,12 +3908,7 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     // none.
     let (prepared, section_prepared) = if placed {
         if let Some(cut) = &view.cut {
-            let sp = s
-                .drawing_scenes
-                .section_prepared
-                .remove(&id)
-                .filter(|sp| sp.cut == *cut)
-                .unwrap_or_else(|| SectionPrepared { cut: cut.clone(), prepared: Box::default() });
+            let sp = s.drawing_scenes.section_prepared.take(id, cut);
             (None, Some(Box::new(sp)))
         } else {
             let mut prepared = s.drawing_scenes.prepared.take().unwrap_or_default();
@@ -3933,7 +3973,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
         cache.prepared = prepared;
     }
     if let Some(sp) = section_prepared {
-        cache.section_prepared.insert(ticket.view, *sp);
+        cache.section_prepared.keep(ticket.view, *sp);
     }
     cache.serial = cache.serial.wrapping_add(1);
     let serial = cache.serial;

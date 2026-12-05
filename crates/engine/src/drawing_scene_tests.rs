@@ -4204,7 +4204,7 @@ fn as_shown_reuses_prepared_and_projected_lines_across_scale_changes() {
             s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()),
             "regular prepared meshes are released after as_shown"
         );
-        for sp in s.drawing_scenes.section_prepared.values() {
+        for (_, sp) in &s.drawing_scenes.section_prepared.recent {
             assert!(!sp.prepared.holds_meshes(), "section prepared meshes are released after as_shown");
         }
         let stats = shown.views.iter().filter_map(|view| view.stats.map(|st| (view.view, (st.prepared, st.scenes)))).collect();
@@ -4265,7 +4265,7 @@ fn as_shown_reuses_prepared_and_projected_lines_across_scale_changes() {
     let view_item = json!({"type": "drawing", "drawing": drawing, "object": ids::encode(section)});
     run(&mut s, "selection.delete", json!({"items": [view_item], "contents": "delete"}));
     let (after_delete, _, _) = read(&mut s);
-    assert!(!s.drawing_scenes.section_prepared.contains_key(&section));
+    assert!(!s.drawing_scenes.section_prepared.recent.iter().any(|(id, _)| *id == section));
     assert_eq!(after_delete, bytes(&built(&s, sheet).scene));
 }
 
@@ -4284,7 +4284,7 @@ fn window_section_view_reuses_prepared_and_projected_lines_across_scale_changes(
             assert!(finish(s, job.run()));
         }
         assert!(s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()));
-        assert!(s.drawing_scenes.section_prepared.get(&section).is_some_and(|sp| !sp.prepared.holds_meshes()));
+        assert!(s.drawing_scenes.section_prepared.recent.iter().any(|(id, sp)| *id == section && !sp.prepared.holds_meshes()));
         let shown = extract(s, sheet).unwrap();
         let stats = shown.views.iter().filter_map(|view| view.stats.map(|st| (view.view, (st.prepared, st.scenes)))).collect();
         (bytes(&shown.scene), stats)
@@ -4300,6 +4300,24 @@ fn window_section_view_reuses_prepared_and_projected_lines_across_scale_changes(
     let (scaled, stats) = drawn(&mut s);
     assert_eq!((stats[&front], stats[&top], stats[&section]), ((0, 0), (0, 0), (0, 0)));
     assert_eq!(scaled, bytes(&built(&s, sheet).scene));
+}
+
+#[test]
+fn a_sheet_read_bounds_retained_section_caches() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let mut sections = Vec::new();
+    for offset in 0..=super::MAX_CACHED_SECTIONS {
+        let x = 30.0 + offset as f64;
+        let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}}));
+        sections.push(ids::decode(made["view"].as_str().unwrap()).unwrap());
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let shown = as_shown(&mut s, &d, sheet).unwrap();
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    let kept: Vec<_> = s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect();
+    sections.sort_unstable();
+    assert_eq!(kept, sections[1..].iter().rev().copied().collect::<Vec<_>>());
 }
 
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
