@@ -240,9 +240,13 @@ mod tests {
     }
 
     fn fixture(files: &[(&str, &str)]) -> Vec<String> {
+        // A counter, not only the clock: tests run in parallel threads of one process, and two
+        // fixtures made in the same clock tick shared a directory, so each saw the other's files.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "package-includes-{}-{}",
+            "package-includes-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();

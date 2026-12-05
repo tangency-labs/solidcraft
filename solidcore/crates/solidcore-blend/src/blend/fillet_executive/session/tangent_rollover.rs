@@ -51,6 +51,7 @@ use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
@@ -282,11 +283,11 @@ impl FilletSession<'_> {
             } else {
                 None
             };
-            // a lone round main leaves unrolled (its closed form rolls no side, or a straight
+            // a round main leaves unrolled (its closed form rolls no side, or a straight
             // edge it does not decide) goes to its sections only by a sharp far edge
-            let sharp = lone
+            let sharp = !self.executive.classify_only
                 && !inputs.chamfer
-                && !self.executive.classify_only
+                && (lone || apart != Apart::No)
                 && match &closed {
                     Some(r) => r.iter().all(Option::is_none),
                     None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
@@ -704,7 +705,7 @@ fn sections(
 /// # Errors
 /// Those of the evaluations.
 #[allow(clippy::too_many_arguments)]
-fn is_ball_at(
+pub(super) fn is_ball_at(
     k: &Kernel,
     target: &Brep,
     solver: &mut SolverObject,
@@ -766,7 +767,7 @@ fn is_ball_at(
 ///
 /// # Errors
 /// Those of the domain and the evaluation.
-fn contact_at(
+pub(super) fn contact_at(
     k: &Kernel,
     offset: &crate::surface::offset_surface::OffsetSurface,
     uv: Point2,
@@ -788,7 +789,7 @@ fn contact_at(
 
 /// How `uv` on `face`'s surface classifies against the face, within `tolerance`: in it, on its
 /// boundary, or off it (`Unknown` or `Nothing`).
-fn classify(
+pub(super) fn classify(
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,
@@ -813,7 +814,7 @@ fn classify(
 }
 
 /// The section side of rail `rail` (0 the first).
-fn side_of(rail: usize) -> SrfIndex {
+pub(super) fn side_of(rail: usize) -> SrfIndex {
     if rail == 0 {
         SrfIndex::First
     } else {
@@ -822,7 +823,7 @@ fn side_of(rail: usize) -> SrfIndex {
 }
 
 /// Whether a point classified `class` lies off the face.
-fn off(class: PointClassType) -> bool {
+pub(super) fn off(class: PointClassType) -> bool {
     matches!(class, PointClassType::Unknown | PointClassType::Nothing)
 }
 
@@ -916,6 +917,9 @@ struct Sides {
     candidates: [Vec<Rollover>; 2],
     /// Whether each side's contact lies off its face at every section.
     wholly_off: [bool; 2],
+    /// Whether only rolls onto an edge were looked for: a lone round the closed form leaves
+    /// unrolled, with a sharp far edge ([`sharp_far_edge`]).
+    onto_edge_only: bool,
     /// Whether each side may roll onto a sharp far edge, so its contact is read past its
     /// base's domain ([`is_ball_at`]).
     onto: [bool; 2],
@@ -1074,6 +1078,14 @@ fn sides_wholly_off(
         .each_ref()
         .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
+    if onto_edge_only && k.fixes.fillet_trace_reaches_rails {
+        let on: &mut Brep = if over_smooth {
+            &mut *target
+        } else {
+            copy_of(&mut copy, target)?
+        };
+        super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
+    }
     // the ball's own sections, solved one at a time while a side with candidates may still
     // have its contact off its face at every one
     let mut wholly_off = candidates.each_ref().map(|found| !found.is_empty());
@@ -1127,6 +1139,7 @@ fn sides_wholly_off(
         ts,
         candidates,
         wholly_off,
+        onto_edge_only,
         onto,
     }))
 }
@@ -1327,6 +1340,19 @@ fn carried_rolled(
         return Ok(false);
     };
     let tolerance = target.tolerance();
+    // How far inside the fan the ball must lie (#24374). For a round the closed form leaves
+    // unrolled, one side rolled onto a sharp edge and the other on its own face, that side's
+    // contact lies off its face at every section: the ball rolls on the edge at any direction
+    // of the fan. The tangency tolerance (10 degrees by default) as the margin only refused a
+    // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
+    // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
+    // 0.5 degrees), as the solver's angle tests take. A ball rolled onto two edges at once keeps
+    // the tangency tolerance, as before.
+    let fan_margin = if sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
+        inputs.tangency.min(ANG_TOL_RAD)
+    } else {
+        inputs.tangency
+    };
     for section in &rolled {
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
@@ -1335,14 +1361,33 @@ fn carried_rolled(
             let uv = section.uv_pos(side_of(rail));
             if rollover.onto_edge {
                 // the ball lies in the fan: its direction from the contact is between the
-                // fan's end normals, each at least the tangency tolerance from it
+                // fan's end normals, each at least `fan_margin` from it
                 let Some((fan_surface, axis, lo, hi)) = fans.get(rail).and_then(Option::as_ref)
                 else {
                     return Ok(false);
                 };
                 // the fan's end directions: the support's normals at the ends of its fan
-                // parameter, at this section's other parameter
-                let (mut at_lo, mut at_hi) = (uv, uv);
+                // parameter, at this section's other parameter. Evaluate the underlying pipe
+                // clamped to its domain so an infinitesimal solver overshoot past an end
+                // (when setup_offset_extension extends along the spine) does not fall onto
+                // OffsetSurface's zero-derivative fallback.
+                let pipe = match fan_surface.kind() {
+                    SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                    _ => fan_surface,
+                };
+                let pipe_dom = pipe.natural_uv_domain_with_nurb(k)?;
+                let clamp_coord = |v: f64, lo_v: f64, hi_v: f64| {
+                    if lo_v <= hi_v {
+                        v.min(hi_v).max(lo_v)
+                    } else {
+                        v
+                    }
+                };
+                let clamped = Point2::new(
+                    clamp_coord(uv.x, pipe_dom.min.x, pipe_dom.max.x),
+                    clamp_coord(uv.y, pipe_dom.min.y, pipe_dom.max.y),
+                );
+                let (mut at_lo, mut at_hi) = (clamped, clamped);
                 match axis {
                     FanParameter::U => {
                         at_lo.x = *lo;
@@ -1353,15 +1398,15 @@ fn carried_rolled(
                         at_hi.y = *hi;
                     }
                 }
-                let n0 = fan_surface.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
-                let n1 = fan_surface.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
+                let n0 = pipe.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
+                let n1 = pipe.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
                 let Some(slot) = solver.base().surface(rail)? else {
                     return Ok(false);
                 };
                 let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
                 let centre =
                     crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
-                if !in_fan(centre - contact, n0, n1, inputs.tangency)? {
+                if !in_fan(centre - contact, n0, n1, fan_margin)? {
                     return Ok(false);
                 }
                 continue;
@@ -1924,6 +1969,9 @@ fn rail_within_face(
     for other in others {
         let bound_box = trimmed_box(k, target, other)?;
         if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
+            continue;
+        }
+        if rail_clear_of_shared_edges(target, face, other, &curve, gap)? {
             continue;
         }
         if !rail_clear_with_end_touches(k, target, pseudo, &ctx, other)? {
@@ -2551,6 +2599,139 @@ fn rail_clear_of_within(
     Ok(true)
 }
 
+/// Whether `curve` is certified farther than `gap` from every boundary edge shared by `face` and
+/// `other`: used when [`rail_clear_of_within`] cannot prove clearance from `other`'s untrimmed UV
+/// box (for example an annular plane whose UV box covers its inner hole beneath a tangent torus,
+/// or a full-circle rail whose 3D ball subdivision would exceed `RAIL_PIECES`). Since `curve` is
+/// connected on `face` and starts strictly inside `face`, staying farther than `gap` from every
+/// boundary edge between `face` and `other` proves it never crosses into `other`.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn rail_clear_of_shared_edges(
+    target: &Brep,
+    face: FaceId,
+    other: FaceId,
+    curve: &Curve,
+    gap: f64,
+) -> Result<bool> {
+    if !gap.is_finite() || gap < 0.0 {
+        return Ok(false);
+    }
+    let mut found = false;
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if !edge::faces(target, e, None)?.contains(&other) {
+            continue;
+        }
+        found = true;
+        let Some(edge_curve) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        let Some(lower) = coaxial_ellipse_distance_lower_bound(curve, edge_curve) else {
+            return Ok(false);
+        };
+        if lower.is_nan() || lower <= gap {
+            return Ok(false);
+        }
+    }
+    Ok(found)
+}
+
+/// A 3D ellipse's certified geometric frame for [`coaxial_ellipse_distance_lower_bound`].
+struct EllipseFrame {
+    origin: Point3,
+    axis: Vec3,
+    mid_radius: f64,
+    half_eccentricity: f64,
+}
+
+impl EllipseFrame {
+    /// Extracts an orthonormal frame and radial band `[mid_radius - half_eccentricity,
+    /// mid_radius + half_eccentricity]` for a 3D analytic [`CurveKind::Ellipse`].
+    fn of(curve: &Curve) -> Option<Self> {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::math::gamma;
+        let CurveKind::Ellipse(ellipse) = curve.kind() else {
+            return None;
+        };
+        if curve.dim() != 3 {
+            return None;
+        }
+        let pos = ellipse.position();
+        let (x, y) = (pos.x_axis(), pos.y_axis());
+        if ![x.dot(x) - 1.0, y.dot(y) - 1.0, x.dot(y)]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= gamma(4))
+        {
+            return None;
+        }
+        let axis = x.cross(y).unitize().ok()?;
+        let (rx, ry) = (ellipse.x_radius().abs(), ellipse.y_radius().abs());
+        let origin = pos.origin();
+        if ![origin.x, origin.y, origin.z, axis.x, axis.y, axis.z, rx, ry]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let (lo, hi) = (rx.min(ry), rx.max(ry));
+        Some(Self {
+            origin,
+            axis,
+            mid_radius: 0.5 * (lo + hi),
+            half_eccentricity: 0.5 * (hi - lo),
+        })
+    }
+}
+
+/// A certified lower bound on `inf_{p in a, q in b} ||p - q||` for two 3D analytic ellipses (or
+/// arcs thereof, since an arc is a subset of its full ellipse) whose axes are nearly coaxial.
+///
+/// Decomposing `b`'s centre relative to `a`'s axis as `dz * axis_a + d_perp` and tilting `b`'s
+/// circle of radius `R_b` onto `axis_a` shifts every point by at most
+/// `||d_perp|| + sqrt(2) * R_b * ||axis_a - s * axis_b||` (since for any unit vector `u` orthogonal
+/// to `axis_b` with `c = |u . axis_a| <= tilt <= 1`, the distance to its unit projection orthogonal
+/// to `axis_a` is `sqrt(2 (1 - sqrt(1 - c^2))) <= sqrt(2) c`). For the resulting coaxial circles,
+/// Pythagoras and the reverse triangle inequality give `sqrt(dz^2 + (R_a - R_b)^2)`, minus both
+/// eccentricity half-widths and conservative rounding (`gamma(32)` at the coordinates' scale).
+fn coaxial_ellipse_distance_lower_bound(a: &Curve, b: &Curve) -> Option<f64> {
+    use crate::nurbs::math::gamma;
+    let fa = EllipseFrame::of(a)?;
+    let fb = EllipseFrame::of(b)?;
+    // Tilt the smaller circle onto the larger circle's axis for the tighter perturbation bound.
+    let (primary, secondary) = if fa.mid_radius >= fb.mid_radius {
+        (fa, fb)
+    } else {
+        (fb, fa)
+    };
+    let sign = if primary.axis.dot(secondary.axis) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let tilt = (primary.axis - secondary.axis * sign).length();
+    if !tilt.is_finite() || tilt > 1.0 {
+        return None;
+    }
+    let delta = secondary.origin - primary.origin;
+    let dz = delta.dot(primary.axis);
+    let d_perp = (delta - primary.axis * dz).length();
+    let dr = (primary.mid_radius - secondary.mid_radius).abs();
+    let ideal = crate::math::det::hypot(dz, dr);
+    let scale = primary.origin.length()
+        + secondary.origin.length()
+        + primary.mid_radius
+        + secondary.mid_radius;
+    let rounding = gamma(32) * (1.0 + scale);
+    let slack = primary.half_eccentricity
+        + secondary.half_eccentricity
+        + d_perp
+        + std::f64::consts::SQRT_2 * secondary.mid_radius * tilt
+        + rounding;
+    let lower = ideal - slack;
+    lower.is_finite().then_some(lower.max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2703,5 +2884,43 @@ mod tests {
             depth: 0,
         };
         assert!(piece.ball().is_none());
+    }
+
+    /// Certified lower bound between coaxial analytic circles: proves separation for the #26081
+    /// rollover circle (r = 3.8948125, z = 9.77e-9) against the tangent seam circle (r = 3.895,
+    /// z = 0) and refuses non-coaxial or tilted circles when their slack exceeds separation.
+    #[test]
+    fn coaxial_ellipse_distance_lower_bound_certifies_separation() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let circle = |origin: Point3, x_dir: Vec3, y_dir: Vec3, radius: f64| -> Curve {
+            let frame = Axis2Placement::new(origin, x_dir, y_dir);
+            Ellipse::create_canonical_circle(&k, &frame, radius, None, None)
+                .unwrap()
+                .into()
+        };
+        let seam = circle(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y, 3.895);
+        let rail = circle(
+            Point3::new(0.0, 0.0, 9.7656e-9),
+            Vec3::X,
+            Vec3::Y,
+            3.8948125,
+        );
+        let lower = coaxial_ellipse_distance_lower_bound(&rail, &seam).unwrap();
+        assert!(
+            (lower - 0.0001875).abs() < 1e-10,
+            "coaxial separation {lower}"
+        );
+        // Perpendicular circles are not coaxial: no bound returned.
+        let perp = circle(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Z, 3.8948125);
+        assert!(coaxial_ellipse_distance_lower_bound(&perp, &seam).is_none());
+        // A lateral centre shift larger than radial separation reduces the bound to 0.
+        let shifted = circle(Point3::new(0.001, 0.0, 0.0), Vec3::X, Vec3::Y, 3.8948125);
+        assert_eq!(
+            coaxial_ellipse_distance_lower_bound(&shifted, &seam).unwrap(),
+            0.0
+        );
     }
 }

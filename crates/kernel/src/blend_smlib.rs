@@ -96,6 +96,10 @@ pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: cr
     imp::sides_along(body, edges, d1, side, first)
 }
 
+pub(crate) fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    imp::two_distances(body, edges, distances, flip)
+}
+
 /// One edge rounded with the radius `spline` (checked by the caller) along it from the end
 /// nearest `start` ([`crate::fillet_variable_spline`]).
 pub(crate) fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -108,6 +112,10 @@ pub(crate) fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     imp::variable_chain(body, edges, start, spline)
 }
+
+/// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
+/// that takes that miss as "not on this body" ([`crate::bead::edge_near`]).
+pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
 
 /// The edges `picks` select, in the body's edge order, as a blend resolves them, and per edge
 /// whether a pick passes it over (a seam or a smooth join: never a blend's edge), for a caller
@@ -197,7 +205,7 @@ mod imp {
                 (a, _) => a,
             };
             let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
-                return Err(KernelError::Invalid(format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
+                return Err(KernelError::Invalid(format!("{} at ({:.3}, {:.3}, {:.3})", super::NO_EDGE_NEAR, p.x, p.y, p.z)));
             };
             let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
             out.edges.push(i);
@@ -451,6 +459,12 @@ mod imp {
         let tol = pick_tolerance(body);
         run(body, "chamfer", &picked.edges, |b| b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]))
             .map_err(|e| crate::blend::with_continuation(e, next))
+    }
+
+    pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+        let picked = resolve(body, edges)?;
+        let tol = pick_tolerance(body);
+        run(body, "two-distance fillet", &picked.edges, |b| b.fillet_two_distances(&picked.points, tol, distances, flip))
     }
 
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {

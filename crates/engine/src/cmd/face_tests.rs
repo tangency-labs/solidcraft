@@ -538,6 +538,28 @@ fn cylinder_primitive_caps_take_attachments_that_follow_edits_and_reopen() {
 }
 
 #[test]
+fn emboss_on_a_cylinder_wall_keeps_the_cap_attachable() {
+    use solidcraft_doc::config::FaceCertificate;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":20,"name":"Post","body_name":"Post"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"Mark"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-2,5],"p1":[2,8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch":"Mark","depth":1,"face":[0,-10,6.5],"targets":["Post"]}));
+
+    let cap = run(&mut s, "sketch.create", json!({"plane":{"face":[0,0,20]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(matches!(certificate_of(&s, cap), Some(FaceCertificate::CylinderCap { high: true } | FaceCertificate::Lineage)));
+
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"24"}}));
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|result| result.error.is_none()), "{:?}", reopened.model.results);
+    assert!((reopened.model.state().sketch(cap).unwrap().plane.origin.z - 24.).abs() < 1e-9);
+}
+
+#[test]
 fn crossed_cylinder_primitives_keep_their_caps_attachable() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius":10,"height":40}));
@@ -1079,6 +1101,29 @@ fn offset_face_parts_a_face_from_a_coplanar_face_it_touches_at_one_corner() {
         assert_eq!(state.bodies.len(), 1, "{face:?}");
         let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
         assert!((v - want).abs() < want * 1e-9, "{face:?}: {v} vs {want}");
+    }
+}
+
+/// Offset Face on a wall of a boss whose corner meets the corner of a notch, so that the face both
+/// stand on passes through that corner twice. A 20 x 20 x 2 plate on z 0..2 with its x > 0, y < 0
+/// quarter cut away, and a 5 x 5 x 2 boss under it (x -5..0, y 0..5, z -2..0): the boss's corner
+/// is the notch's at (0, 0, 0). Moving either of the boss's walls there (x = 0 or y = 0) in 0.2
+/// takes the boss's corner off the notch's, whose walls stay; it was refused (an edge of the
+/// notch ending off its vertex). The volume: 300 + 300 + 50 = 650 less 5 x 2 x 0.2 = 2.
+#[test]
+fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
+    for face in [[0.0, 2.5, -1.0], [-2.5, 0.0, -1.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 20, "width": 10, "height": 2, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 10, "width": 10, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"corner": [-5, 0, -2], "length": 5, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": -0.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{face:?}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{face:?}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - 648.0).abs() < 648.0 * 1e-9, "{face:?}: {v} vs 648");
     }
 }
 
