@@ -242,7 +242,8 @@ fn figure_state_redraws_contour_blend_side_sizes_penetration_and_tack_mode() {
         }
         format!("{:?}", output.shapes)
     };
-    let baseline = WeldPanelState::default();
+    // Convex, so the flat variant and the toe blend (convex only) both change the drawing.
+    let baseline = WeldPanelState { face: Face::Convex, ..Default::default() };
     let first = draw(SizeFigure::Fillet, &baseline);
     let mut variants = Vec::new();
     let mut p = baseline.clone();

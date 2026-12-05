@@ -171,7 +171,8 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         if typ == "butt" {
             assert_eq!(keys, ["h"]);
             assert!(p["symbol"]["arrow_side"]["size"].is_null());
-            assert_eq!(p["symbol"]["arrow_side"]["contour"], "flush");
+            // Standard face (the default): no contour on the symbol.
+            assert!(p["symbol"]["arrow_side"]["contour"].is_null());
         }
         s.execute("weld.create", &p).unwrap();
         assert_eq!(s.doc.welds.last().unwrap().symbol.is_some(), supported);

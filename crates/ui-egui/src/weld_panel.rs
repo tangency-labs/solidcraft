@@ -46,12 +46,12 @@ macro_rules! types {
 }
 types! {
     Butt, "butt", "weld_type_groove", Line, true, false, false, 0;
-    Edge, "edge", "weld_type_edge", Line, true, false, false, 0;
-    Plug, "plug", "weld_type_plug_slot", Hole, true, false, false, 1;
+    Edge, "edge", "weld_type_edge", Line, false, false, false, 0;
+    Plug, "plug", "weld_type_plug_slot", Hole, false, false, false, 1;
     Spot, "spot", "weld_type_spot", Point, true, false, false, 2;
-    Seam, "seam", "weld_type_resistance_seam", Line, true, false, false, 0;
-    Stud, "stud", "weld_type_stud", Ring, true, false, false, 3;
-    Surfacing, "surfacing", "weld_type_overlay", Area, true, false, false, 4;
+    Seam, "seam", "weld_type_resistance_seam", Line, false, false, false, 0;
+    Stud, "stud", "weld_type_stud", Ring, false, false, false, 3;
+    Surfacing, "surfacing", "weld_type_overlay", Area, false, false, false, 4;
     Tack, "tack", "weld_flag_tack", Line, true, false, false, 0;
 }
 

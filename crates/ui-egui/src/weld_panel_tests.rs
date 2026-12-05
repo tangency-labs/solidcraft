@@ -664,15 +664,15 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
     crate::i18n::install();
     use sections::look::numbers;
     let expected = [
-        (WeldType::Fillet, Face::Convex, "135", vec!["111", "121", "131", "135", "136", "138", "141", "311", "51", "52"]),
-        (WeldType::Butt, Face::Flat, "135", vec!["111", "121", "131", "135", "136", "138", "141", "311", "51", "52", "42", "43", "185"]),
-        (WeldType::Edge, Face::Convex, "141", vec!["141", "131", "135", "311", "15", "52"]),
-        (WeldType::Plug, Face::Flat, "135", vec!["111", "131", "135", "141"]),
-        (WeldType::Spot, Face::Convex, "21", vec!["21", "52", "51", "41", "135", "141"]),
-        (WeldType::Seam, Face::Convex, "22", vec!["22", "52", "51", "41", "43"]),
-        (WeldType::Stud, Face::Convex, "78", vec!["78"]),
-        (WeldType::Surfacing, Face::Convex, "135", vec!["111", "121", "131", "135", "136", "138", "141", "15", "52", "441"]),
-        (WeldType::Tack, Face::Convex, "135", vec!["111", "131", "135", "141"]),
+        (WeldType::Fillet, Face::Standard, "135", vec!["111", "121", "131", "135", "136", "138", "141", "311", "51", "52"]),
+        (WeldType::Butt, Face::Standard, "135", vec!["111", "121", "131", "135", "136", "138", "141", "311", "51", "52", "42", "43", "185"]),
+        (WeldType::Edge, Face::Standard, "141", vec!["141", "131", "135", "311", "15", "52"]),
+        (WeldType::Plug, Face::Standard, "135", vec!["111", "131", "135", "141"]),
+        (WeldType::Spot, Face::Standard, "21", vec!["21", "23", "52", "51", "41", "135", "141"]),
+        (WeldType::Seam, Face::Standard, "22", vec!["22", "23", "52", "51", "41", "43", "135", "141"]),
+        (WeldType::Stud, Face::Standard, "78", vec!["78"]),
+        (WeldType::Surfacing, Face::Standard, "135", vec!["111", "121", "131", "135", "136", "138", "141", "15", "52", "441"]),
+        (WeldType::Tack, Face::Standard, "135", vec!["111", "131", "135", "141"]),
     ];
     let mut state = WeldPanelState::default();
     for (typ, face, process, offered) in expected {
@@ -705,7 +705,10 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     let side = record.other_side.unwrap();
     assert_eq!(side.kind, Kind::SingleVButt);
     assert_eq!(side.size, None);
-    assert_eq!(side.contour, Some(Contour::Flush));
+    // Standard (no surface finish given) is the default face: no contour on the symbol.
+    assert_eq!(side.contour, None);
+    state.face = Face::Flat;
+    assert_eq!(symbol::record(&state).unwrap().other_side.unwrap().contour, Some(Contour::Flush));
     assert_eq!(record.tail.as_deref(), Some("135"));
     state.pick_type(WeldType::Tack);
     // A tack weld is the ISO 2553 basic symbol: no elementary symbol on either side, "tack" in the tail.
