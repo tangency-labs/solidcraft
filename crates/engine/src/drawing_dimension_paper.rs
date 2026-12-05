@@ -10,10 +10,12 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use solidcore_record::{Seg2, Vec2};
+use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
@@ -21,8 +23,34 @@ use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text};
 
-/// A dimension's sizes on paper, with its text above an unbroken line (ISO 129-1).
+/// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
+
+/// How a linear dimension's text sits on paper: aligned with and above an unbroken dimension line
+/// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDirection {
+    /// Aligned with, and above, an unbroken dimension line (ISO 129-1).
+    Aligned,
+    /// Horizontal, reading from the bottom of the sheet, inside a broken dimension line
+    /// (ASME Y14.5-2018 §1.7.1).
+    Unidirectional,
+}
+
+impl TextDirection {
+    /// The dimension text direction for `drawing`: unidirectional under ASME Y14.5-2018 §1.7.1,
+    /// aligned above an unbroken line under ISO 129-1.
+    pub fn of(drawing: &Drawing) -> TextDirection {
+        match drawing.gdt_standard_in_use() {
+            Standard::AsmeY14_5_2018 => TextDirection::Unidirectional,
+            Standard::Iso1101_2017Iso5459_2024 => TextDirection::Aligned,
+        }
+    }
+
+    fn sizes(self) -> DimSizes {
+        DimSizes { above: matches!(self, TextDirection::Aligned), ..SIZES }
+    }
+}
 /// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: a note's leader ends in it too.
 pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: SIZES.arrow, angle: PI / 9.0 };
 /// [`ARROW`]'s length from tip to base, in paper millimetres.
@@ -191,18 +219,24 @@ pub fn paper_group(
     frame: &ViewFrame,
     rotation: f64,
     group: LineGroup,
+    text_direction: TextDirection,
     lettering: &PaperFonts,
 ) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
     let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
     let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
-    let mut drawn = Drawn { turn, ..Drawn::default() };
+    let sizes = text_direction.sizes();
+    // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
+    // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
+    let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
+    let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, ..Drawn::default() };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         ordinate(&on, *direction, dimension.offset_mm, resolved, &set, &mut drawn)?;
     } else {
         for piece in pieces(dimension, resolved, &on, &set)? {
-            let layout = dim_layout_sized(&piece.frame, piece.at, &SIZES, piece.text.half, [None, None]);
+            let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
+            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, [None, None]);
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
@@ -320,9 +354,11 @@ pub(crate) fn dragged(
     resolved: &Resolved,
     frame: &ViewFrame,
     rotation: f64,
+    text_direction: TextDirection,
     lettering: &PaperFonts,
     drag: Drag,
 ) -> Result<(f64, TextPlace), NotDragged> {
+    let sizes = text_direction.sizes();
     let turn = Turn::of(rotation);
     let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
     let drag = match drag {
@@ -338,11 +374,13 @@ pub(crate) fn dragged(
     match (&dimension.kind, on.as_slice(), drag) {
         (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
-            linear_dragged(a, b, coords, place, drag, &half)
+            linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
-        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, drag, &half),
+        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => {
+            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, &sizes, drag, &half)
+        }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], *direction, place, drag, &half)
+            across_dragged([a0, a1], [b0, b1], *direction, place, &sizes, drag, &half)
         }
         (DimensionKind::Chain { .. }, _, Drag::Text(_)) => Err(NotDragged::ChainText),
         // Its members share the line `offset` from the middle of its two ends.
@@ -376,6 +414,7 @@ fn linear_dragged(
     b: Vec2,
     coords: LineCoords,
     place: TextPlace,
+    sizes: &DimSizes,
     drag: Drag,
     half: &dyn Fn() -> Result<Vec2, NotDragged>,
 ) -> Result<(f64, TextPlace), NotDragged> {
@@ -384,7 +423,7 @@ fn linear_dragged(
         Drag::Line(p) => (encode_text(&frame, p).y, place),
         Drag::Text(p) => {
             // The layout's own lift ([`dim_layout_sized`]), read from a text placed on the line's middle.
-            let lift = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), &SIZES, half()?, [None, None]).text - (a + b) * 0.5;
+            let lift = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), sizes, half()?, [None, None]).text - (a + b) * 0.5;
             (encode_text(&frame, p - lift).y, TextPlace::At([p.x, p.y]))
         }
     })
@@ -397,17 +436,42 @@ fn across_dragged(
     b: [Vec2; 2],
     direction: LinearDirection,
     place: TextPlace,
+    sizes: &DimSizes,
     drag: Drag,
     half: &dyn Fn() -> Result<Vec2, NotDragged>,
 ) -> Result<(f64, TextPlace), NotDragged> {
     for positive in [true, false] {
         let (p, q, coords) = across_ends(a, b, direction, positive).ok_or(NotDragged::NoPlace)?;
-        let (offset, place) = linear_dragged(p, q, coords, place, drag, half)?;
+        let (offset, place) = linear_dragged(p, q, coords, place, sizes, drag, half)?;
         if (offset >= 0.0) == positive {
             return Ok((offset, place));
         }
     }
     Err(NotDragged::BetweenEnds)
+}
+
+/// `piece` rotated by `turn` (`rotation` degrees) onto paper axes, so unidirectional text stays
+/// horizontal on the sheet and its dimension-line break matches the horizontal box even on a turned view.
+fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
+    if turn.sin == 0.0 && turn.cos == 1.0 {
+        return piece;
+    }
+    let delta = if rotation.is_finite() { rotation.to_radians() } else { 0.0 };
+    let frame = match piece.frame {
+        DimFrame::Linear { p0, p1, dir } => DimFrame::Linear { p0: turn.on(p0), p1: turn.on(p1), dir: turn.on(dir) },
+        DimFrame::Angular { vertex, d0, sweep } => DimFrame::Angular { vertex: turn.on(vertex), d0: turn.on(d0), sweep },
+        DimFrame::Radial { center, radius, diameter, arc } => {
+            DimFrame::Radial { center: turn.on(center), radius, diameter, arc: arc.map(|(from, sweep)| (from + delta, sweep)) }
+        }
+        DimFrame::ArcLength { center, radius, start, sweep } => DimFrame::ArcLength { center: turn.on(center), radius, start: start + delta, sweep },
+        DimFrame::HalfAxis { center, dir, len } => DimFrame::HalfAxis { center: turn.on(center), dir: turn.on(dir), len },
+    };
+    let at = match (piece.frame, piece.at) {
+        (DimFrame::Linear { .. }, at) => at,
+        (_, DimText::At(v)) => DimText::At(turn.on(v)),
+        (_, at) => at,
+    };
+    Piece { frame, at, text: piece.text }
 }
 
 /// A view's turn on paper about its centre, as its picture is turned

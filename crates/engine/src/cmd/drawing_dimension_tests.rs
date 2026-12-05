@@ -3885,3 +3885,121 @@ fn dimensions_follow_greek_mu_drawing_units_across_templates_undo_and_reopen() {
     assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": "\u{3bc}m"}}));
     assert_texts(&mut opened, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
 }
+
+/// On an ASME drawing (ANSI B by default, or ISO A3 switched via `drawing.gdt.standard`), linear
+/// dimensions place horizontal unidirectional text inside a broken dimension line
+/// (ASME Y14.5-2018 §1.7.1), including when dragged or on a rotated view; switching to ISO
+/// immediately invalidates the sheet cache back to aligned text above an unbroken line (ISO 129-1).
+#[test]
+fn asme_dimensions_use_unidirectional_horizontal_text_in_a_broken_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 30, "body_name": "Box"}));
+    run(
+        &mut s,
+        "drawing.create",
+        json!({
+            "projection": "third",
+            "units": "mm",
+            "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+            "line_group": "0.7",
+        }),
+    );
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = d.allocate_id(&mut ids::IdSource::seeded(4896)).unwrap();
+    let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
+    d.add_views([Arc::new(View {
+        id: view,
+        sheet,
+        kind: ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) },
+        place: ViewPlace::At([200.0, 150.0]),
+        settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+
+    let horiz = add(&mut s, view, json!({"length": {"edge": [25, 0, 30]}}))["dimension"].clone();
+    let vert = add(&mut s, view, json!({"length": {"edge": [0, 0, 15]}}))["dimension"].clone();
+    let diag = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [50, 0, 30], "direction": "aligned"}}))["dimension"].clone();
+
+    let scene_text_angle = |s: &mut Session, dim: &Value| -> f64 {
+        let dim_id = ids::decode(dim.as_str().unwrap()).unwrap();
+        let scene = run(s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+        let group = scene["scene"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["kind"] == "dimension" && g["object"].as_u64() == Some(dim_id))
+            .unwrap_or_else(|| panic!("no dimension group for {dim}: {scene}"));
+        let text = group["items"].as_array().unwrap().iter().find(|item| item["kind"] == "text").unwrap_or_else(|| panic!("no text item in {group}"));
+        text["angle"].as_f64().unwrap()
+    };
+
+    for dim in [&horiz, &vert, &diag] {
+        let angle = scene_text_angle(&mut s, dim);
+        assert!(angle.abs() < 1e-9, "ASME dimension {dim} text angle should be 0, got {angle}");
+        let inspected = run(&mut s, INSPECT, json!({"dimension": dim}));
+        let lines = layout_lines(&inspected, "dimension_lines");
+        assert_eq!(lines.len(), 2, "ASME dimension {dim} line should be broken in two: {inspected}");
+        let corners = &layout_boxes(&inspected)[0];
+        let dir = (corners[1] - corners[0]).normalized().unwrap();
+        assert!((dir - Vec2::X).len() < 1e-9, "ASME text box {dim} should run horizontally: {corners:?}");
+    }
+
+    // Vertical dimension text centre sits directly on the vertical dimension line (not shifted left).
+    let vert_inspect = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    let vert_lines = layout_lines(&vert_inspect, "dimension_lines");
+    let vert_box = &layout_boxes(&vert_inspect)[0];
+    let vert_centre = (vert_box[0] + vert_box[1] + vert_box[2] + vert_box[3]) * 0.25;
+    assert!((vert_centre.x - vert_lines[0][0].x).abs() < 1e-9, "text centred on vertical line: {vert_centre:?} {vert_lines:?}");
+
+    // Dragging the vertical dimension's text lands its box centre exactly on the target point.
+    let target = Vec2::new(155.0, 155.0);
+    edit(&mut s, &vert, json!({"text_to_mm": [target.x, target.y]}));
+    let dragged_inspect = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    let dragged_box = &layout_boxes(&dragged_inspect)[0];
+    let dragged_centre = (dragged_box[0] + dragged_box[1] + dragged_box[2] + dragged_box[3]) * 0.25;
+    assert!(dragged_centre.dist(target) < 1e-9, "dragged ASME text centre {dragged_centre:?} != {target:?}");
+
+    // Turning the view 90° keeps ASME text horizontal on the sheet with a broken dimension line.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 90.0}}));
+    assert!(scene_text_angle(&mut s, &horiz).abs() < 1e-9, "rotated view ASME text stays horizontal");
+    let rotated_horiz = run(&mut s, INSPECT, json!({"dimension": &horiz}));
+    assert_eq!(layout_lines(&rotated_horiz, "dimension_lines").len(), 2, "rotated ASME line stays broken: {rotated_horiz}");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 0.0}}));
+
+    // Switching the drawing's standard to ISO invalidates the scene cache and switches to aligned text above an unbroken line.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    let iso_angle = scene_text_angle(&mut s, &vert);
+    assert!((iso_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "ISO vertical text angle should be pi/2, got {iso_angle}");
+    let iso_vert = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    assert_eq!(layout_lines(&iso_vert, "dimension_lines").len(), 1, "ISO line should be unbroken: {iso_vert}");
+
+    // Switching back to ASME restores unidirectional horizontal text.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert!(scene_text_angle(&mut s, &vert).abs() < 1e-9, "restored ASME text angle should be 0");
+    let asme_again = run(&mut s, INSPECT, json!({"dimension": &vert}));
+    assert_eq!(layout_lines(&asme_again, "dimension_lines").len(), 2, "restored ASME line should be broken: {asme_again}");
+
+    // On a default ISO A3 drawing, dimensions start aligned and switch to unidirectional when ASME is chosen.
+    let (mut iso_s, iso_view) = front_view();
+    let iso_sheet = iso_s.drawing("test").unwrap().sheets[0].id;
+    let iso_dim = add(&mut iso_s, iso_view, json!({"length": {"edge": [0, 0, 15]}}))["dimension"].clone();
+    let iso_dim_id = ids::decode(iso_dim.as_str().unwrap()).unwrap();
+    let iso_scene_angle = |s: &mut Session| -> f64 {
+        let scene = run(s, "drawing.scene", json!({"sheet": ids::encode(iso_sheet)}));
+        let group = scene["scene"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["kind"] == "dimension" && g["object"].as_u64() == Some(iso_dim_id))
+            .unwrap();
+        group["items"].as_array().unwrap().iter().find(|item| item["kind"] == "text").unwrap()["angle"].as_f64().unwrap()
+    };
+    assert!((iso_scene_angle(&mut iso_s) - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "A3 default is ISO aligned");
+    run(&mut iso_s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert!(iso_scene_angle(&mut iso_s).abs() < 1e-9, "A3 switched to ASME is unidirectional");
+}
