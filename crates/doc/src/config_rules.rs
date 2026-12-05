@@ -299,6 +299,10 @@ impl Document {
                 switched.push((feature, value));
             }
         }
+        if !switched.is_empty() {
+            let switched_ids: BTreeSet<u64> = switched.iter().map(|(id, _)| *id).collect();
+            self.restore_active_configuration_body_names(Some(&switched_ids));
+        }
         switched
     }
 

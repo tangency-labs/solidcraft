@@ -402,7 +402,15 @@ impl Product {
                 // The view options have no header button, so they are rows of the panel's ⋯ menu,
                 // under a View heading.
                 presentation.menu_heading = Some(tr!("ui.tab_view").into());
+                let folds = crate::browser::MENU_FOLDS.map(|(id, label, _)| RuntimeAction {
+                    id: ControlId(id.into()),
+                    label: solidcraft_ui_text::tr_by_id(label).into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: None,
+                });
                 std::iter::once(search)
+                    .chain(folds)
                     .chain(crate::browser::menu_toggles(app).into_iter().map(|(id, label, on)| RuntimeAction {
                         id: ControlId(id.into()),
                         label: solidcraft_ui_text::tr_by_id(label).into(),

@@ -9,12 +9,12 @@ use cad_values::Vec2;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
-const LIMIT: f64 = 100_000.0;
-const MAX_MARGIN: f64 = 5_000.0;
+pub(super) const LIMIT: f64 = 100_000.0;
+pub(super) const MAX_MARGIN: f64 = 5_000.0;
 const EPS: f64 = 1e-9;
 // Cross products carry two lengths; use a dimensionless angular tolerance.
 const ANGLE_EPS: f64 = 16.0 * f64::EPSILON;
-const MAX_OBSTACLES: usize = 100_000;
+pub(super) const MAX_OBSTACLES: usize = 100_000;
 
 /// One remaining straight segment and its distance from the uncut stroke's start.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +61,37 @@ pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[
     Some([Vec2::new(half, 0.0), Vec2::new(0.0, half)].map(|delta| [(centre - delta).into(), (centre + delta).into()]))
 }
 
+pub(super) fn line_edge(p: [f64; 2], q: [f64; 2]) -> Result<(Vec2, Vec2, Vec2)> {
+    if !valid(p) || !valid(q) {
+        return Err(bad());
+    }
+    let (p, q) = (Vec2::from(p), Vec2::from(q));
+    let edge = q - p;
+    if edge.length() <= EPS {
+        return Err(bad());
+    }
+    Ok((p, q, edge))
+}
+
+pub(super) fn box_edges(corners: [[f64; 2]; 4]) -> Result<([Vec2; 4], [Vec2; 4], f64)> {
+    if !corners.into_iter().all(valid) {
+        return Err(bad());
+    }
+    let points = corners.map(Vec2::from);
+    let [p0, p1, p2, p3] = points;
+    let edges = [p1 - p0, p2 - p1, p3 - p2, p0 - p3];
+    if edges.iter().any(|edge| edge.length() <= EPS) {
+        return Err(bad());
+    }
+    let [e0, e1, e2, e3] = edges;
+    let sign = e0.cross(e1).signum();
+    let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
+    if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * first.cross(second) <= ANGLE_EPS * first.length() * second.length()) {
+        return Err(bad());
+    }
+    Ok((points, edges, sign))
+}
+
 /// Cut a line around intersections and ordered convex quadrilaterals, expanding by `margin`.
 /// Inputs are bounded in paper units; output distances are measured along the original line.
 ///
@@ -83,14 +114,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     }
     let mut cuts = Vec::<(f64, f64)>::new();
     for &(p, q) in lines {
-        if !valid(p) || !valid(q) {
-            return Err(bad());
-        }
-        let (p, q) = (Vec2::from(p), Vec2::from(q));
-        let e = q - p;
-        if e.length() <= EPS {
-            return Err(bad());
-        }
+        let (p, q, e) = line_edge(p, q)?;
         let denominator = d.cross(e);
         if denominator.abs() <= ANGLE_EPS * length * e.length() {
             if (p - a).cross(d).abs() <= EPS * length {
@@ -111,21 +135,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         }
     }
     for corners in boxes {
-        if !corners.iter().copied().all(valid) {
-            return Err(bad());
-        }
-        let points = corners.map(Vec2::from);
-        let [p0, p1, p2, p3] = points;
-        let edges = [p1 - p0, p2 - p1, p3 - p2, p0 - p3];
-        if edges.iter().any(|edge| edge.length() <= EPS) {
-            return Err(bad());
-        }
-        let [e0, e1, e2, e3] = edges;
-        let sign = e0.cross(e1).signum();
-        let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
-        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * first.cross(second) <= ANGLE_EPS * first.length() * second.length()) {
-            return Err(bad());
-        }
+        let (points, edges, sign) = box_edges(*corners)?;
         let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
         for (&p, &edge) in points.iter().zip(edges.iter()) {
             let c = sign * edge.cross(a - p) + margin * edge.length();

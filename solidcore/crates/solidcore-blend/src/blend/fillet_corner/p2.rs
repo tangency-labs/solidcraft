@@ -1624,7 +1624,7 @@ impl FilletCorner {
                     thumbweight,
                 )))
             }
-            FilletSurfaceGeneratorType::Unknown => None,
+            FilletSurfaceGeneratorType::Unknown | FilletSurfaceGeneratorType::Conic => None,
         };
         if fsg.is_some() {
             new_fs.curve_based.solver.set_fillet_surface_generator(fsg);
