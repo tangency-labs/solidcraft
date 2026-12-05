@@ -1024,6 +1024,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         draw_angle_plane(app, ui, painter, proj, d, bs, focus);
         return;
     }
+    // Plane Along Path: a handle on the path slides the plane along it, and the position box
+    // stays beside it for typing an exact value (#26900).
+    if matches!(d.kind, Kind::PathPlane { .. }) {
+        draw_path_plane(app, ui, painter, proj, d, bs, focus);
+        return;
+    }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
     handles.extend(crate::dialogs::section_triad(app, d).and_then(|t| crate::gizmo::handles_region(proj, &t)));
@@ -3584,6 +3590,124 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
     }
     let dragging = *angle != before;
     value_box(ui, "Angle", angle, box_at, focus || dragging, place);
+}
+
+/// How many even steps of position a Plane Along Path's handle samples its path in.
+const PATH_PLANE_STEPS: u32 = 64;
+
+/// Where a Plane Along Path's handle can stand: the point on its path at each of
+/// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane reads the
+/// path (Tangent chain included). Each sample resolves the path, so they are kept in the
+/// context's memory for the picked path and chain and found again on the next frame.
+fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Vec<(f64, Vec3)>> {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let Kind::PathPlane { sketch, chain, .. } = &d.kind else { return None };
+    let path = match d.inputs.first()?.items.first()? {
+        Sel::Edge { point, .. } => GeoRef::Edge { at: *point, name: None },
+        Sel::SketchCurve { id, sketch: named } => GeoRef::SketchCurve { sketch: named.or(*sketch)?, curve: id.clone() },
+        _ => return None,
+    };
+    let key = egui::Id::new(("sc_path_plane_samples", format!("{path:?}"), *chain, app.session.model_revision()));
+    if let Some(kept) = ctx.data(|m| m.get_temp::<std::sync::Arc<Vec<(f64, Vec3)>>>(key)) {
+        return Some(kept.as_ref().clone());
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    let samples: Vec<(f64, Vec3)> = (0..=PATH_PLANE_STEPS)
+        .filter_map(|k| {
+            let t = f64::from(k) / f64::from(PATH_PLANE_STEPS);
+            let at = solidcraft_engine::doc::PlaneRef::AlongPath { path: Box::new(path.clone()), t: format!("{t}").into(), chain: *chain };
+            app.session.doc.resolve_plane_in(&Default::default(), &at, 0, 0, Some(&st)).ok().map(|p| (t, p.origin))
+        })
+        .collect();
+    if samples.len() < 2 {
+        return None;
+    }
+    ctx.data_mut(|m| m.insert_temp(key, std::sync::Arc::new(samples.clone())));
+    Some(samples)
+}
+
+/// The point on the screen path `screen` (position, point) at position `t`, between the two
+/// samples either side of it.
+fn path_point_at(screen: &[(f64, Pos2)], t: f64) -> Option<Pos2> {
+    let (first, last) = (screen.first()?, screen.last()?);
+    if t <= first.0 {
+        return Some(first.1);
+    }
+    screen
+        .windows(2)
+        .find_map(|w| {
+            let [(a, pa), (b, pb)] = w else { return None };
+            (t <= *b && b > a).then(|| *pa + (*pb - *pa) * (((t - a) / (b - a)) as f32))
+        })
+        .or(Some(last.1))
+}
+
+/// The position on the screen path `screen` nearest `pointer`: the nearest point of the
+/// nearest of its segments, as a position between that segment's two samples.
+fn path_position_near(screen: &[(f64, Pos2)], pointer: Pos2) -> Option<f64> {
+    let mut best: Option<(f32, f64)> = None;
+    for w in screen.windows(2) {
+        let [(a, pa), (b, pb)] = w else { continue };
+        let seg = *pb - *pa;
+        let len2 = seg.length_sq();
+        let u = if len2 > f32::EPSILON { ((pointer - *pa).dot(seg) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let gap = (*pa + seg * u).distance_sq(pointer);
+        if best.is_none_or(|(old, _)| gap < old) {
+            best = Some((gap, a + (b - a) * f64::from(u)));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Plane Along Path: the handle that slides the plane along its path (#26900). The path is drawn
+/// faintly so its run is seen; dragging the handle moves it to the point of the path nearest
+/// the pointer, in steps of 0.01 unless the manipulators run free. The position box stays
+/// beside the path for typing an exact value.
+fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Pos2, focus: bool) {
+    let samples = path_plane_samples(app, ui.ctx(), d);
+    let Kind::PathPlane { t, .. } = &mut d.kind else { return };
+    let before = t.clone();
+    let box_at = bs + vec2(16.0, -30.0);
+    let mut handle = None;
+    let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+    if let (Some(samples), Some(now)) = (samples, now) {
+        let screen: Vec<(f64, Pos2)> = samples.iter().filter_map(|(s, p)| proj.to_screen(*p).map(|q| (*s, q))).collect();
+        if screen.len() > 1
+            && let Some(at) = path_point_at(&screen, now)
+        {
+            let tokens = Tokens::get();
+            painter.add(egui::Shape::line(screen.iter().map(|(_, q)| *q).collect(), Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
+            crate::scenario::publish_handle("path_plane", at);
+            let response = crate::motion::handle(ui, egui::Rect::from_center_size(at, vec2(20.0, 20.0)), egui::Id::new("sc_path_plane_handle"), egui::Sense::DRAG);
+            let hot = response.hovered() || response.dragged();
+            let color = if hot { tokens.accent } else { tokens.manipulator };
+            painter.circle(at, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
+            if hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if response.dragged()
+                && let Some(pointer) = response.interact_pointer_pos()
+                && let Some(mut moved) = path_position_near(&screen, pointer)
+            {
+                if !crate::tool_modifiers::manipulator_free() {
+                    moved = (moved * 100.0).round() / 100.0;
+                }
+                let text = format!("{:.3}", moved.clamp(0.0, 1.0));
+                *t = text.trim_end_matches('0').trim_end_matches('.').to_string();
+                if t.is_empty() {
+                    *t = "0".into();
+                }
+            }
+            handle = Some(at);
+        }
+    }
+    // A box over a handle takes the press meant for the handle (#6608): the box moves aside.
+    let mut place = box_place(app, proj);
+    if let Some(end) = handle {
+        place.handles = Some(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
+    }
+    let dragging = *t != before;
+    value_box(ui, "Position (0 to 1)", t, box_at, focus || dragging, place);
 }
 
 fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
