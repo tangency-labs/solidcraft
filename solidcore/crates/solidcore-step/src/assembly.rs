@@ -42,12 +42,14 @@ use crate::topology::swept::Extent;
 use solidcore::math::det;
 
 mod extend;
+mod exterior_voids;
 mod frames;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
 mod touching;
 mod tracked;
+mod walls;
 mod wound;
 
 /// Most control points in one direction of a schema spline.
@@ -1066,6 +1068,14 @@ impl<'t> Assembly<'t> {
         let paired = self.pair_slit_edges()?;
         if paired > 0 {
             notes.push(format!("{paired} loops of no area written on two coincident edges rewritten to run out and back on one"));
+        }
+        // A shallow step's floor bounded straight by the edges of the face above it (its walls
+        // left out) gets those walls back, before anything is measured on its edges.
+        let (walls, highest) = self.rebuild_missing_walls(&mut shells)?;
+        if walls > 0 {
+            notes.push(format!(
+                "{walls} walls of steps up to {highest:.3} mm deep built again (the file bounds each step's floor by the edges of the face above it)"
+            ));
         }
         // A face bounded by a slit alone is the whole of its closed surface, closed by its seams
         // (a sphere's frame put on the slit), before anything is measured on the frame or split
