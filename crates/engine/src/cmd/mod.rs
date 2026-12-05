@@ -73,7 +73,7 @@ mod envelopes;
 mod export_stamp;
 mod face;
 mod fastener_rationalize;
-mod features;
+pub(crate) mod features;
 mod features_more;
 mod hole_stacks;
 mod holes;
@@ -780,6 +780,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
+    v.extend(crate::features::lighten::COMMANDS.iter());
     v.extend(cam::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());

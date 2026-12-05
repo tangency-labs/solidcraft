@@ -1,0 +1,19 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-lighten"
+description = "SolidCraft lighten / auto-pocket geometry solver and B-rep pocketing pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcraft-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+solidcraft-math = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
