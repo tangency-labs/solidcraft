@@ -62,9 +62,9 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
 }
 
-/// Is the body face at `p` planar (`None`: no face there)?
-pub(super) fn face_is_planar(s: &Session, p: Vec3) -> Option<bool> {
-    let (m, f, d, _) = face_at(s, p)?;
+/// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)?
+pub(super) fn face_is_planar(s: &Session, p: Vec3, body: Option<&str>) -> Option<bool> {
+    let (m, f, d, _) = face_at_in(s, p, body).ok().flatten()?;
     if !near_face(&m, d) {
         return None;
     }
@@ -256,11 +256,6 @@ pub(crate) fn face_ref_form(v: &Value) -> std::result::Result<FaceRefForm<'_>, &
         return Ok(FaceRefForm::Name(name));
     }
     vec3(v).or_else(|| v.get("point").and_then(vec3)).map(FaceRefForm::Point).ok_or("a face is a point [x, y, z] on it, or its name from model.faces")
-}
-
-/// The body face under a point: (mesh, face index, distance, body).
-fn face_at(s: &Session, p: Vec3) -> Option<(std::sync::Arc<Mesh>, u32, f64, String)> {
-    face_at_in(s, p, None).ok().flatten()
 }
 
 type FacePick = (std::sync::Arc<Mesh>, u32, f64, String);
