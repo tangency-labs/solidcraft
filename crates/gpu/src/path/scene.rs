@@ -179,9 +179,14 @@ struct MeshFacts {
 #[derive(Default)]
 pub(super) struct MeshMemo {
     entries: std::sync::Mutex<HashMap<usize, MeshFacts>>,
+    /// Entries left after the last purge of dead meshes: the next purge waits until the table
+    /// has doubled, so inserting n meshes costs O(n) amortized instead of a full scan each.
+    swept: std::sync::atomic::AtomicUsize,
 }
 
 const MESH_MEMO_LIMIT: usize = 1 << 16;
+/// Below this many entries a purge of dead meshes is not worth a scan.
+const MESH_MEMO_SWEEP_FLOOR: usize = 64;
 
 impl MeshMemo {
     fn facts(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<([u8; 32], Extent)> {
@@ -201,8 +206,12 @@ impl MeshMemo {
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if entries.len() >= MESH_MEMO_LIMIT {
             entries.clear();
+            self.swept.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        entries.retain(|_, facts| facts.mesh.strong_count() > 0);
+        if entries.len() >= self.swept.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(2).max(MESH_MEMO_SWEEP_FLOOR) {
+            entries.retain(|_, facts| facts.mesh.strong_count() > 0);
+            self.swept.store(entries.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         entries.insert(id, MeshFacts { mesh: Arc::downgrade(mesh), digest, extent });
         Ok((digest, extent))
     }
