@@ -136,3 +136,41 @@ test('camera/light-only clip uses independent verified static CAD capture withou
   saved.staticScene.sceneGeneration++;
   assert.throws(()=>assembleNativeFinalBatch(p,r,saved),/staged CAD/);
 });
+
+test('frame samples are captured once before being checked and handed off',()=>{
+  const [p,r,saved]=nativeInputs();
+  const ok=r.camera[1].sample;
+  let reads=0;
+  Object.defineProperty(r.camera[1], 'sample', {enumerable:true, get() {
+    return ++reads<=2 ? ok : {...ok, yaw:999};
+  }});
+  const result=assembleNativeFinalBatch(p,r,saved);
+  assert.equal(result[1].params.settings.camera.yaw,ok.yaw);
+  assert.equal(reads,1);
+});
+
+test('a changing shot getter cannot bypass frozen clip settings validation',()=>{
+  const [p,r,saved]=nativeInputs();
+  const ok=saved.settings.width;
+  let reads=0;
+  Object.defineProperty(saved.settings,'width',{enumerable:true,get(){return ++reads===1 ? ok+1 : ok+2;}});
+  assert.throws(()=>assembleNativeFinalBatch(p,r,saved),/frozen animation clip/);
+  const controlled=nativeInputs();
+  const setting=controlled[2].settings;
+  const width=setting.width;
+  reads=0;
+  Object.defineProperty(setting,'width',{enumerable:true,get(){return ++reads===1 ? width : width+2;}});
+  const valid=assembleNativeFinalBatch(...controlled);
+  assert.deepEqual(valid.map(f=>f.params.settings.width),[width,width]);
+  assert.equal(reads,1);
+});
+
+test('an unpopulated saved light slot cannot acquire a fabricated emitter',()=>{
+  const args=nativeInputs(), [,r,saved]=args;
+  delete saved.settings.job.options.lighting.punctual_lights[1];
+  assert.throws(()=>assembleNativeFinalBatch(...args),/rig/);
+  const other=nativeInputs();
+  delete other[1].light[1].sample.punctual_lights[1];
+  assert.throws(()=>assembleNativeFinalBatch(...other),/rig/);
+  assert.ok(r.light[1].sample.punctual_lights[1]);
+});

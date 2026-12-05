@@ -19,7 +19,7 @@ fn ready(app: &SolveApp) -> bool {
         && matches!(&app.render_workspace.penumbra_host, PathHost::Ready(host) if host.is_available())
 }
 
-fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
+pub(super) fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     use solidcraft_engine::doc::render_settings::RenderJob;
     let v = &app.render_workspace.view;
     let executor = solidcraft_engine::render::PENUMBRA_EXECUTOR_ID;
@@ -45,7 +45,10 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // Use the ordinary editor bridge: portable drafts are built as complete
     // typed settings including their pending stable coating/optics edits;
     // genuinely transient paths/ordinal bindings keep existing runtime checks.
-    let mut request = super::image_request(app)?;
+    // The native preparation owner applies the transient light visibility.
+    // Keep this draft unfiltered here, just like clean named/typed launches,
+    // so the check can preserve the original authored request separately.
+    let mut request = super::raw_image_request(app)?;
     let (samples, depth) = if manual { (v.samples, v.max_depth) } else { (144, 8) };
     if let Some(options) = request.pointer_mut("/settings/job/options") {
         options["samples"] = json!(samples);

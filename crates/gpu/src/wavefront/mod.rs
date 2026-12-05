@@ -1750,12 +1750,21 @@ impl Executor {
                 "Penumbra optical-array fixture requires at most 64 total bodies, 131072 pixels, 48 samples, 12 bounces and no maps or HDRI"));
         }
         if self.workload == Workload::FiniteSlabTransmission {
-            if pixels>BENCHMARK_MAX_PIXELS || o.samples>BENCHMARK_MAX_SAMPLES || o.max_depth>BENCHMARK_MAX_DEPTH
-                || scene.meshes.len()!=2 || request.textures.is_some() || request.environment.is_some() || o.aging.active()
-                || o.lighting.is_none_or(|l| l.sun.is_some() || l.directional_lights.iter().next().is_some()
-                    || l.environment!=[0.;3]
-                    || !(1..=core::LIGHT_CAP).contains(&(l.area_lights.iter().count()+l.punctual_lights.iter().count()))) {
-                return Err(invalid("Penumbra finite slab fixture allows a single finite source and no other illumination"));
+            if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH {
+                return Err(JobError::new(ErrorCode::LimitExceeded,
+                    "Penumbra finite slab fixture exceeded its pixel, sample or bounce budget"));
+            }
+            if scene.meshes.len() != 2 || request.textures.is_some() || request.environment.is_some() || o.aging.active() {
+                return Err(invalid("Penumbra finite slab fixture requires two bodies and no maps, HDRI or aging"));
+            }
+            if o.lighting.is_none_or(|l| {
+                l.sun.is_some() || l.directional_lights.iter().next().is_some() || l.environment != [0.; 3]
+                    || !(1..=core::LIGHT_CAP).contains(&(l.area_lights.iter().count() + l.punctual_lights.iter().count()))
+            }) {
+                return Err(invalid(format!(
+                    "Penumbra finite slab fixture requires 1..={} finite sources and no other illumination",
+                    core::LIGHT_CAP
+                )));
             }
             if scene.meshes.iter().filter(|b|b.transmission.is_some()).count()!=1
                 || scene.meshes.iter().any(|b|b.opacity!=1.0 || !b.faces.is_empty() || if let Some(t)=b.transmission {

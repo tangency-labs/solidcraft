@@ -37,29 +37,36 @@ export function checkedFrameJoin(plan, receipts) {
       Object.keys(receipts).some(k=>!Object.hasOwn(plan.channels,k)))
     throw new RangeError('Unexpected animation channel');
   const [first,end] = plan.output;
-  const channels = Object.entries(plan.channels).filter(([,targets])=>targets.length);
+  const frames = Array.from({length: end-first}, (_, i) => ({
+    index: first+i, time: [first+i, plan.fps], channels: {},
+  }));
   for (const [channel,targets] of Object.entries(plan.channels)) {
-    const rows = receipts[channel] ?? [];
-    if (!Array.isArray(rows) || rows.length !== (targets.length ? end-first : 0))
+    const rows = Object.hasOwn(receipts, channel) ? receipts[channel] : [];
+    if (!Array.isArray(rows) || rows.length !== (targets.length ? frames.length : 0))
       throw new RangeError(`Incomplete animation channel: ${channel}`);
-    for (let i=0;i<rows.length;i++) {
-      const row = rows[i], index = first+i;
+    for (let i=0;i<frames.length && targets.length;i++) {
+      const {index,time,channels} = frames[i];
+      // Validate and return the same snapshot. In-process providers can use
+      // accessors; checking then cloning would read their value twice.
+      const source = Object.hasOwn(rows,i) ? rows[i] : null;
+      const row = clonedRecord(source);
       if (!row || row.clip!==plan.clip || row.generation!==plan.generation ||
           row.nativeFrames!==plan.nativeFrames || row.index!==index ||
-          !isDeepStrictEqual(row.time,[index,plan.fps]) ||
+          !isDeepStrictEqual(row.time,time) ||
           !isDeepStrictEqual(row.targets, targets) || !Object.hasOwn(row,'sample') || row.sample==null)
         throw new RangeError(`Animation channel ${channel} does not match frame ${index}`);
+      channels[channel] = row.sample;
     }
   }
-  // Release no partially checked frame. Copy nested records so a later
-  // provider update cannot overwrite a checked frame during preflight.
-  return Array.from({length:end-first},(_,i)=>({
-    index:first+i, time:[first+i,plan.fps],
-    channels:Object.fromEntries(channels.map(([k])=>[k, structuredClone(receipts[k][i].sample)])),
-  }));
+  return frames;
 }
 
 const record = value => value && Object.getPrototypeOf(value)===Object.prototype;
+function clonedRecord(source) {
+  if (!record(source)) return null;
+  try { return structuredClone(source); }
+  catch { return null; }
+}
 const uint = value => Number.isSafeInteger(value) && value>=0;
 const bounded = (x,lo,hi) => Number.isFinite(x) && x>=lo && x<=hi;
 const vector = (v,lo,hi) => Array.isArray(v) && v.length===3 &&
@@ -86,10 +93,15 @@ function authoredRig(sample,base,revision,targets,bindings) {
   ];
   return families.every(([name,dynamic,valid])=>{
     const fixed=base[name]??[], rig=sample[name];
-    return Array.isArray(fixed) && Array.isArray(rig) && fixed.length===rig.length &&
-      fixed.every((source,i)=>record(source) && record(rig[i]) && valid(rig[i]) &&
-        (slots.has(`${name}:${i}`) ? isDeepStrictEqual(fixedFields(source,dynamic),fixedFields(rig[i],dynamic)) :
-          isDeepStrictEqual(source,rig[i])));
+    if (!Array.isArray(fixed) || !Array.isArray(rig) || fixed.length!==rig.length) return false;
+    for (let i=0;i<fixed.length;i++) {
+      if (!Object.hasOwn(fixed,i) || !Object.hasOwn(rig,i)) return false;
+      const source=fixed[i], current=rig[i];
+      if (!record(source) || !record(current) || !valid(current)) return false;
+      if (!(slots.has(`${name}:${i}`) ? isDeepStrictEqual(fixedFields(source,dynamic),fixedFields(current,dynamic)) :
+        isDeepStrictEqual(source,current))) return false;
+    }
+    return true;
   });
 }
 
@@ -105,13 +117,14 @@ function cameraValid(c) {
 // field. Dispatch must resolve the handle and compare the resulting generation
 // instead of rendering the live editor's in-place scene.
 export function assembleNativeFinalBatch(plan, receipts, shot) {
-  if (!record(shot) || shot.clip!==plan.clip || shot.document!==plan.document ||
-      shot.renderRevision!==plan.renderRevision || shot.generation!==plan.generation ||
-      !record(shot.settings) || shot.settings.mode!=='final' || shot.settings.format!=='png' ||
-      shot.settings.width!==plan.width || shot.settings.height!==plan.height ||
-      shot.settings.job?.method!=='gpu_path' || shot.settings.job.options?.linear_exr!==true)
+  const snapshot=clonedRecord(shot);
+  const settingsForClip=snapshot?.settings;
+  if (!snapshot || snapshot.clip!==plan.clip || snapshot.document!==plan.document ||
+      snapshot.renderRevision!==plan.renderRevision || snapshot.generation!==plan.generation ||
+      !record(settingsForClip) || settingsForClip.mode!=='final' || settingsForClip.format!=='png' ||
+      settingsForClip.width!==plan.width || settingsForClip.height!==plan.height ||
+      settingsForClip.job?.method!=='gpu_path' || settingsForClip.job.options?.linear_exr!==true)
     throw new RangeError('Final shot does not match the frozen animation clip');
-  const snapshot=structuredClone(shot);
   const frames=checkedFrameJoin(plan,receipts);
   const handles=new Set();
   return frames.map(({index,time,channels:{camera,light,pose}})=>{

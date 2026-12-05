@@ -42,6 +42,47 @@ def group_mean(img, region):
     return img[region, :3].mean(axis=0, dtype=np.float64)
 
 
+def glossy_response(original, rotated, uniform, region):
+    # The adjacent white sphere and grazing rim can contain multiple-surface
+    # paths. Use a fixed 3-pixel erosion of fully covered steel, determined
+    # only from geometry/alpha, not from radiance or error thresholds.
+    h, w = region.shape
+    expanded = np.pad(region, 3)
+    core = np.logical_and.reduce(
+        [expanded[y:y+h, x:x+w] for y in range(7) for x in range(7)]
+    )
+    count = int(core.sum())
+    if count < 30:
+        raise ValueError("too few fully covered glossy interior pixels")
+    before, after, unit = (a[core, :3].astype(np.float64) for a in (original, rotated, uniform))
+    if np.min(unit) < .05 or np.max(unit) > .3501:
+        raise ValueError("glossy uniform-sky control is dark or exceeds incident radiance")
+    # Normalize each channel/pixel with the white-sky witness so that the
+    # intentionally different RGB steel reflectances do not mimic a mapping
+    # change. Under a quarter-turn, red exchanges with blue and the new blue
+    # complements the old red. Green in the source is constant.
+    before *= .35 / unit
+    after *= .35 / unit
+    errors = np.maximum.reduce([
+        np.abs(after[:, 0] - before[:, 2]),
+        np.abs(after[:, 2] + before[:, 0] - 1.),
+        np.abs(before[:, 1] - 88/256),
+        np.abs(after[:, 1] - 88/256),
+    ])
+    tail = float(np.quantile(errors, .95))
+    if tail > .025:
+        raise ValueError(f"glossy direction/rotation exchange changed (P95 {tail:.6f})")
+    def contrast(x):
+        return float(np.max(np.quantile(x[:, [0,2]], .95, axis=0)
+                            - np.quantile(x[:, [0,2]], .05, axis=0)))
+    reflected_contrast = min(contrast(before), contrast(after))
+    if reflected_contrast < .15:
+        raise ValueError("glossy directional reflection lost contrast")
+    return {"pixels": count, "max_exchange_error_p95": tail,
+            "reflected_directional_contrast": reflected_contrast,
+            "scope": "polished steel reflection, not glossy HDRI MIS"}
+
+
 def audit_arrays(original, rotated, double, solid, uniform):
     imgs = original, rotated, double, solid, uniform
     if not all(x.shape == original.shape and x.ndim == 3 and x.shape[2] == 4 for x in imgs):
@@ -90,9 +131,13 @@ def audit_arrays(original, rotated, double, solid, uniform):
     rot_a, rot_b = means("left", "rotated_rgb"), means("right", "rotated_rgb")
     if max(abs(a[0] - b[0]), abs(a[2] - b[2])) < .05 or max(abs(rot_a[0] - rot_b[0]), abs(rot_a[2] - rot_b[2])) < .05:
         raise ValueError("directional contrast disappeared")
+    metal = np.zeros_like(clear)
+    metal[groups[1]] = True
+    metal &= original[:, :, 3] == 1
     return {"pixels": int(np.prod(clear.shape)), "clear_pixels": int(clear.sum()),
             "double_exposure_peak_error": peak_error,
-            "solid_backdrop_raw_master_equal": True, "matte_response": results}
+            "solid_backdrop_raw_master_equal": True, "matte_response": results,
+            "glossy_response": glossy_response(original, rotated, uniform, metal)}
 
 
 def check(directory):
@@ -112,9 +157,15 @@ class ContractTest(unittest.TestCase):
         for col, rgb in ((slice(2, 8), [0.2, 88/256, 0.4]), (slice(8, 14), [0.8, 88/256, 0.6])):
             a[3:15, col, :3] = rgb
             b[3:15, col, :3] = [rgb[2], rgb[1], 1-rgb[0]]
+        # Unequal steel reflectance avoids blessing unnormalized RGB checks.
+        metal_tint = np.asarray([.81, .84, .88])
+        for col, rgb in ((slice(34, 40), [.17, 88/256, .33]), (slice(40, 46), [.71, 88/256, .81])):
+            a[3:15, col, :3] = np.asarray(rgb) * metal_tint
+            b[3:15, col, :3] = np.asarray([rgb[2], rgb[1], 1-rgb[0]]) * metal_tint
         d[:, :, :3] = 2*a[:, :, :3]
         s[:] = a
         w[3:15, 2:14, :3] = .35
+        w[3:15, 34:46, :3] = .35 * metal_tint
         return [a, b, d, s, w]
 
     def test_reference_arrays_pass(self):
@@ -135,6 +186,27 @@ class ContractTest(unittest.TestCase):
         a[0][0, 0, :3] = a[3][0, 0, :3] = 1
         with self.assertRaisesRegex(ValueError, "premultiplied"):
             audit_arrays(*a)
+
+    def test_glossy_failures_do_not_hide_behind_working_matte(self):
+        frames = self.arrays()
+        frames[1][:,34:46] = frames[0][:,34:46]
+        with self.assertRaisesRegex(ValueError, "glossy direction/rotation"):
+            audit_arrays(*frames)
+        frames = self.arrays()
+        for frame in frames:
+            frame[:,34:46,:3] = 0
+        with self.assertRaisesRegex(ValueError, "glossy uniform-sky"):
+            audit_arrays(*frames)
+
+    def test_glossy_flattening_cannot_pass_rotation_invariance(self):
+        a,b,d,s,w = self.arrays()
+        steel = np.asarray([.81,.84,.88])
+        flattened = np.asarray([.5, 88/256, .5]) * steel
+        for frame in (a,b,s):
+            frame[3:15,34:46,:3] = flattened
+        d[3:15,34:46,:3] = 2 * flattened
+        with self.assertRaisesRegex(ValueError, "glossy directional reflection lost contrast"):
+            audit_arrays(a,b,d,s,w)
 
     def test_hdr_has_deterministic_color_primaries_and_nonzero_source(self):
         b = synthetic_hdr()

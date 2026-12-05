@@ -803,6 +803,37 @@ fn render_lights_solo_and_mute_filter_preview_and_render_copies_without_saving_o
     assert!(!h.app.render_workspace.view.lights.visibility.active());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn penumbra_dirty_launch_keeps_authored_lights_until_native_preparation() {
+    let mut h = render_lights_fixture();
+    h.app
+        .run(
+            "render.settings.set",
+            json!({"name":"Studio","set":{"job":{"method":"gpu_path","options":{"lighting":{"area_lights":[
+                {"center":[0,0,100],"u":[6,0,0],"v":[0,6,0],"radiance":[3,2,1]},
+                {"center":[20,0,100],"u":[4,0,0],"v":[0,4,0],"radiance":[1,2,4]}
+            ]}}}}}),
+        )
+        .unwrap();
+    setups::load(&mut h.app);
+    h.app.render_workspace.view.dirty = true;
+    h.app.run("render.lights.mute", json!({"id":"area:0","mute":true})).unwrap();
+    let before = h.app.session.doc.clone();
+
+    let draft = penumbra::request(&h.app, false).unwrap();
+    let area = |request: &serde_json::Value| request["settings"]["job"]["options"]["lighting"]["area_lights"].clone();
+    assert_eq!(draft["experimental_executor"], solidcraft_engine::render::PENUMBRA_EXECUTOR_ID);
+    assert_eq!(area(&draft)[0]["radiance"], json!([3.0, 2.0, 1.0]));
+    let prepared = light::filter_request(&h.app, draft.clone()).unwrap();
+    assert_eq!(area(&prepared)[0]["radiance"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(area(&prepared)[1]["radiance"], json!([1.0, 2.0, 4.0]));
+
+    h.app.run("render.lights.mute", json!({"id":"area:0","mute":false})).unwrap();
+    assert_eq!(light::filter_request(&h.app, draft.clone()).unwrap(), draft);
+    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+}
+
 #[test]
 fn render_lights_editor_opening_is_read_only_and_gpu_point_conversion_is_one_undoable_edit() {
     let mut h = render_lights_fixture();

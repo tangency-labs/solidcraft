@@ -69,3 +69,12 @@ The [live-preview contract](../../tools/penumbra/workspace_live_contract.md) and
 - `tools/penumbra/checks/check_denoise_temporal.py` compares consecutive EXRs against a pinned independent reference. Synthetic EXR tests distinguish reduced static flicker from a lagged moving edge. It does not replace the per-frame quality gate, qualify all silhouette types, or qualify OIDN on Opus V animation.
 
 See the [code review and prioritized status matrix](QUALITY_REVIEW.md) for the current ten implementation lanes and how each is verified.
+
+**Current gate order (20:20 UTC):** bind an authoritative saved shot and
+ordered world-geometry digest; qualify optics and original finite lighting
+together on a small authored Opus V output; compare retained materials
+and edge/alpha fidelity at that resolution; then increase resolution and
+test interruptions, raw publication and denoising independently. Keep
+the desktop/cold-reopen and Animation Workspace lanes parallel. No
+encoder-only success or compatibility render satisfies the authored
+output gate.

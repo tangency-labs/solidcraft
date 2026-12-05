@@ -99,21 +99,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     use wgpu::BufferUsages as B;
 
-    for (name, mode, shell_z, opaque_flag, expect_hit) in [
-        ("matte", 0, 0., 0., true),
-        ("opaque metallic", 0, 0., -0.5, true),
-        ("analytic box before opaque", 1, 0., 0., false),
-        ("mesh glass before opaque", 2, 1., 0., false),
-        ("mesh glass behind opaque", 2, -1., 0., true),
+    // Each dispatch is one pixel; the tile controls deliberately select
+    // different full-film pixels with otherwise identical camera/geometry.
+    for (name, mode, shell_z, opaque_flag, eye_mode, film, expect_hit) in [
+        ("matte", 0, 0., 0., 1., [1, 1, 0, 0], true),
+        ("opaque metallic", 0, 0., -0.5, 1., [1, 1, 0, 0], true),
+        (
+            "analytic box before opaque",
+            1,
+            0.,
+            0.,
+            1.,
+            [1, 1, 0, 0],
+            false,
+        ),
+        (
+            "mesh glass before opaque",
+            2,
+            1.,
+            0.,
+            1.,
+            [1, 1, 0, 0],
+            false,
+        ),
+        (
+            "mesh glass behind opaque",
+            2,
+            -1.,
+            0.,
+            1.,
+            [1, 1, 0, 0],
+            true,
+        ),
+        (
+            "orthographic film tile inside triangle",
+            0,
+            0.,
+            0.,
+            0.,
+            [4, 4, 1, 2],
+            true,
+        ),
+        (
+            "orthographic film tile outside x",
+            0,
+            0.,
+            0.,
+            0.,
+            [4, 4, 3, 2],
+            false,
+        ),
+        (
+            "orthographic film tile outside y",
+            0,
+            0.,
+            0.,
+            0.,
+            [4, 4, 1, 0],
+            false,
+        ),
+        (
+            "depth of field is unsupported",
+            0,
+            0.,
+            0.,
+            1.,
+            [1, 1, 0, 0],
+            false,
+        ),
     ] {
+        let span = if film[0] == 1 { 1. } else { 3. };
         let mut cam = [0u32; 2004];
         words_f(
             &mut cam,
             0,
-            &[0., 0., 2., 1., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
+            &[
+                0., 0., 2., eye_mode, span, 0., 0., 0., 0., span, 0., 0., 0., 0., 1.,
+            ],
         );
+        if name == "depth of field is unsupported" {
+            words_f(&mut cam, 23, &[0.05]);
+        }
         cam[28..30].copy_from_slice(&[1, 1]);
-        cam[1836..1838].copy_from_slice(&[1, 1]);
+        cam[1836..1840].copy_from_slice(&film);
         let mut tris = triangle(0., 7., opaque_flag).to_vec();
         if mode > 0 {
             cam[32] = 1;
@@ -176,10 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(w(4), 7, "{name}: opaque occurrence");
             assert_eq!(w(5), 0.3f32.to_bits(), "{name}: exact face color");
         } else {
-            assert!(
-                (0..8).all(|i| w(i) == 0),
-                "{name}: glass must not emit an opaque guide"
-            );
+            assert!((0..8).all(|i| w(i) == 0), "{name}: expected an empty guide");
         }
         println!("{}: {name} PASS", info.name);
     }

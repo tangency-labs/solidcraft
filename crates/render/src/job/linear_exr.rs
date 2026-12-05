@@ -105,6 +105,7 @@ pub struct ExrScanlineWriter<W> {
     height: u32,
     row: u32,
     buffer: Vec<u8>,
+    sink_failed: bool,
     cancel: CancelToken,
 }
 impl<W: std::io::Write> ExrScanlineWriter<W> {
@@ -120,28 +121,43 @@ impl<W: std::io::Write> ExrScanlineWriter<W> {
         for row in 0..height {
             output.write_all(&(first + u64::from(row) * (row_bytes + 8)).to_le_bytes()).map_err(write_error)?;
         }
-        Ok(Self { output, width: width as usize, height, row: 0, buffer, cancel })
+        Ok(Self { output, width: width as usize, height, row: 0, buffer, sink_failed: false, cancel })
     }
 
     pub fn write_row(&mut self, row: u32, rgba: &[[f32; 4]]) -> Result<()> {
         self.cancel.check()?;
+        self.check_sink()?;
         if row != self.row || row >= self.height || rgba.len() != self.width {
             return Err(invalid("EXR scanline is out of order or differs from its declared dimensions"));
         }
         self.buffer.clear();
         append_scanline(&mut self.buffer, row, rgba)?;
-        self.output.write_all(&self.buffer).map_err(write_error)?;
+        if let Err(error) = self.output.write_all(&self.buffer) {
+            // Write can accept a prefix before returning an error. Repeating
+            // this row would append at the wrong offset, even if IO recovers.
+            self.sink_failed = true;
+            return Err(write_error(error));
+        }
         self.row += 1;
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<W> {
         self.cancel.check()?;
+        self.check_sink()?;
         if self.row != self.height {
             return Err(invalid("EXR encoder is not complete"));
         }
         self.output.flush().map_err(write_error)?;
         Ok(self.output)
+    }
+
+    fn check_sink(&self) -> Result<()> {
+        if self.sink_failed {
+            Err(JobError::new(ErrorCode::EncodingFailed, "EXR sink failed during a scanline; discard partial output"))
+        } else {
+            Ok(())
+        }
     }
 }
 fn write_error(error: std::io::Error) -> JobError {
@@ -274,6 +290,51 @@ mod tests {
         }
         assert!((bytes.len() as u64) <= encoded_limit(2, 2).unwrap());
     }
+    #[test]
+    fn short_write_then_error_permanently_invalidates_scanline_stream() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            remaining: Option<usize>,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let count = self.remaining.map_or(bytes.len(), |left| bytes.len().min(left));
+                if count == 0 && !bytes.is_empty() {
+                    return Err(std::io::Error::other("injected partial write"));
+                }
+                self.bytes.extend_from_slice(&bytes[..count]);
+                if let Some(left) = &mut self.remaining {
+                    *left -= count;
+                }
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = ExrScanlineWriter::new(Sink::default(), 1, 1, CancelToken::default()).unwrap();
+        let initial_size = writer.output.bytes.len();
+        writer.output.remaining = Some(5);
+        assert!(matches!(writer.write_row(0, &[[1.; 4]]), Err(error) if error.code == ErrorCode::EncodingFailed));
+        assert_eq!(writer.output.bytes.len(), initial_size + 5);
+        writer.output.remaining = None;
+        assert!(matches!(writer.write_row(0, &[[1.; 4]]), Err(error) if error.code == ErrorCode::EncodingFailed));
+        assert_eq!(writer.output.bytes.len(), initial_size + 5);
+        assert!(matches!(writer.finish(), Err(error) if error.code == ErrorCode::EncodingFailed));
+    }
+
+    #[test]
+    fn rejected_row_before_io_does_not_invalidate_scanline_stream() {
+        let mut writer = ExrScanlineWriter::new(Vec::new(), 1, 1, CancelToken::default()).unwrap();
+        let initial_size = writer.output.len();
+        assert!(writer.write_row(1, &[[1.; 4]]).is_err());
+        assert!(writer.write_row(0, &[[f32::NAN, 1., 1., 1.]]).is_err());
+        assert_eq!(writer.output.len(), initial_size);
+        writer.write_row(0, &[[1.; 4]]).unwrap();
+        assert_eq!(writer.finish().unwrap().len(), initial_size + 24);
+    }
+
     #[test]
     fn malformed_dimensions_radiance_partial_output_and_cancel_fail_closed() {
         for (w, h) in [(0, 1), (1, 0), (8193, 1), (8192, 8192), (u32::MAX, u32::MAX)] {
