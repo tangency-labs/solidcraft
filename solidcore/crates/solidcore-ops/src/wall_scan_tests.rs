@@ -403,3 +403,46 @@ fn a_point_over_a_chamfered_edge_of_the_face_is_off() {
     let (s, _) = scan(&plate, &q);
     assert_eq!(s.points, vec![Off, Flat], "{s:?}");
 }
+
+#[test]
+fn a_holed_faces_open_and_off_cost_few_rays() {
+    // a 200 square plate 20 thick with two Ø22 holes at x = ±50: each hole's centre and 16 rim
+    // points 9 out, and 4 lines across both holes and past the plate's edges
+    let plate = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 20.0]).unwrap();
+    let left = make_cylinder([-50.0, 0.0, -1.0], 11.0, 22.0).unwrap();
+    let right = make_cylinder([50.0, 0.0, -1.0], 11.0, 22.0).unwrap();
+    let b = subtract(subtract(plate, left), right);
+    let face = face_hit(&b, [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+    let mut q = query(face, [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    for cx in [-50.0, 50.0] {
+        q.points.push([cx, 0.0]);
+        for i in 0..16 {
+            let a = f64::from(i) * std::f64::consts::PI / 8.0;
+            q.points.push([cx + 9.0 * a.cos(), 9.0 * a.sin()]);
+        }
+    }
+    q.points.push([150.0, 0.0]);
+    q.lines = [-6.0, -2.0, 2.0, 6.0]
+        .iter()
+        .map(|&y| ([-150.0, y], [150.0, y]))
+        .collect();
+    let (_, order) = b.to_record().unwrap();
+    let (s, rays) = b
+        .probe(&order, "wall_scan test", |p| {
+            (wall_scan(p, &q).unwrap(), p.rays())
+        })
+        .unwrap();
+    let (last, open) = s.points.split_last().unwrap();
+    assert!(open.iter().all(|&v| v == Open), "{s:?}");
+    assert_eq!(*last, Off);
+    for runs in &s.lines {
+        let verdicts: Vec<WallVerdict> = runs.iter().map(|r| r.verdict).collect();
+        assert_eq!(
+            verdicts,
+            vec![Off, Flat, Open, Flat, Open, Flat, Off],
+            "{runs:?}"
+        );
+    }
+    // 1 368 when Open and Off were told apart by rays along the plane, 655 by the face's loops
+    assert!(rays < 900, "{rays} rays");
+}

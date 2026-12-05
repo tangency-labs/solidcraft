@@ -134,6 +134,10 @@ struct Frame {
     tol: f64,
     /// The face's back faces.
     backs: Vec<Back>,
+    /// The face is a plane and the query's plane is its plane (every grid ray of [`backs`] that
+    /// entered by it did so within `tol` of the plane): a point the ray misses the face at is
+    /// judged by the face's outer loop.
+    outline: bool,
     /// The faces met so far: a planar one's outward normal, `None` for a curved one.
     planes: HashMap<usize, Option<[f64; 3]>>,
     /// Whether the space between a wall's back face and the next face entered is enclosed, by
@@ -255,6 +259,7 @@ fn frame(p: &mut Probe<'_>, q: &WallQuery) -> Option<Frame> {
         far: sum(q.front, q.reach),
         tol: p.zone_tolerance(),
         backs: Vec::new(),
+        outline: false,
         planes: HashMap::new(),
         hollows: HashMap::new(),
     })
@@ -268,6 +273,7 @@ fn backs(p: &mut Probe<'_>, f: &mut Frame) -> Option<Vec<Back>> {
     let sx = span_along(lo, hi, f.origin, f.x).ok()?;
     let sy = span_along(lo, hi, f.origin, f.y).ok()?;
     let mut out: Vec<Back> = Vec::new();
+    let mut on_plane = p.planar(f.face).then_some(false);
     // ponytail: a back face narrower than a grid cell can be missed; a finer grid if one is
     for i in 0..BACK_GRID {
         for j in 0..BACK_GRID {
@@ -276,9 +282,11 @@ fn backs(p: &mut Probe<'_>, f: &mut Frame) -> Option<Vec<Back>> {
             let on = parallelogram_point(f.origin, f.x, f.y, along(sx, s), along(sy, t));
             let start = point_along_line(on, f.z, minus(f.front))?;
             let hits = crossings(p, f, start)?;
-            if !hits.first().is_some_and(|c| c.entering && c.face == f.face) {
+            let Some(entry) = hits.first().filter(|c| c.entering && c.face == f.face) else {
                 continue;
-            }
+            };
+            let level = less(entry.distance, f.front).abs() <= f.tol;
+            on_plane = on_plane.filter(|_| level).map(|_| true);
             for c in hits.iter().skip(1) {
                 let back = !c.entering
                     && c.cos >= TAPER_COS
@@ -295,6 +303,7 @@ fn backs(p: &mut Probe<'_>, f: &mut Frame) -> Option<Vec<Back>> {
             }
         }
     }
+    f.outline = on_plane == Some(true);
     Some(out)
 }
 
@@ -480,13 +489,26 @@ fn bend(p: &mut Probe<'_>, f: &Frame, c: &Crossing, depth: f64) -> Option<WallVe
     within_radius(depth, k).then_some(verdict)
 }
 
-/// A point the ray misses the face at: in one of the face's holes when rays along the plane,
-/// halfway through the wall there (just behind the plane when the face has no back face), meet
-/// the body every way, else off the face. Halfway, the rays keep clear of the face itself and
-/// the radii tangent to it, which the kernel's ray query is slow to graze. When the ray first
-/// meets the body `entry` behind the plane (a chamfer, a lower step), they start no deeper than
-/// halfway to it, outside the material: from inside it every ray would meet the body.
+/// A point the ray misses the face at: in one of the face's holes when it lies inside the face's
+/// outer loop, else off the face. When the loop can't say (the query's plane is not the face's,
+/// the kernel refuses), in one of its holes when rays along the plane, halfway through the wall
+/// there (just behind the plane when the face has no back face), meet the body every way, else
+/// off the face. Halfway, the rays keep clear of the face itself and the radii tangent to it,
+/// which the kernel's ray query is slow to graze. When the ray first meets the body `entry`
+/// behind the plane (a chamfer, a lower step), they start no deeper than halfway to it, outside
+/// the material: from inside it every ray would meet the body.
 fn open_or_off(p: &mut Probe<'_>, f: &Frame, on: [f64; 3], entry: Option<f64>) -> Option<Column> {
+    if let Some(inside) = f
+        .outline
+        .then(|| p.within_outline(f.face, on, f.tol))
+        .flatten()
+    {
+        return Some(only(if inside {
+            WallVerdict::Open
+        } else {
+            WallVerdict::Off
+        }));
+    }
     let wall = nearest_back(f, on).map_or(skin(f.tol), |(d, _)| middle(0.0, d));
     let depth = entry.map_or(wall, |e| wall.min(middle(0.0, e)));
     let behind = point_along_line(on, f.z, depth)?;

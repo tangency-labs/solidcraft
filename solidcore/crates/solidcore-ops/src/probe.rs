@@ -121,6 +121,17 @@ impl Probe<'_> {
         )
     }
 
+    /// Whether `p`, within `tolerance` of record face `face`'s surface, lies inside the face's
+    /// outer boundary or on it, over an opening its inner loops cut too
+    /// (`query::face::p1::point_within_face_outline`); a point farther from the surface is not.
+    /// `None` for a face past the record's or a query that fails.
+    pub fn within_outline(&mut self, face: usize, p: [f64; 3], tolerance: f64) -> Option<bool> {
+        let f = self.face(face)?;
+        face_p1::point_within_face_outline(self.k, self.b, f, p3(p), tolerance)
+            .ok()
+            .map(|n| n.is_some())
+    }
+
     /// Whether record face `face` lies on a plane: its surface is the kernel's plane. `false`
     /// for a face past the record's or one without a surface.
     pub fn planar(&mut self, face: usize) -> bool {
