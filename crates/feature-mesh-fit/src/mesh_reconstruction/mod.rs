@@ -421,7 +421,8 @@ fn restore_closing_needles(kept: &mut Vec<[u32; 3]>, users: &BTreeMap<(u32, u32)
             let Some(&needle) = needles.get(i) else { continue };
             group.push(needle);
             for side in sides(needle) {
-                for &j in on_side.get(&side).into_iter().flatten() {
+                // Every needle on a side joins the group the first time the side is read.
+                for j in on_side.remove(&side).into_iter().flatten() {
                     if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
                         *s = true;
                         stack.push(j);
